@@ -6,7 +6,7 @@ import type { AdapterContext, AdapterResult, ProviderAdapter, SyncOutput, Worker
 import { ASSET_DIR } from "../../db.ts";
 import { assetPath, sha256Hex } from "./shared.ts";
 
-export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "completed" | "failed";
+export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
 
 export type JimengAutomationCheckpoint =
@@ -184,6 +184,10 @@ export type JimengBrowserTask = {
     resolvedAt: string;
     source: "selected-shot-video";
   };
+  pausedFromState?: JimengBrowserTaskState;
+  pausedAt?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
   error?: string;
   automation: JimengAutomationProgress;
 };
@@ -285,10 +289,90 @@ export function cancelQueuedJimengBrowserTask(id: string): PrioritizeJimengTaskR
     ok: true,
     task: saveTask({
       ...current,
-      state: "failed",
+      state: "cancelled",
       priority: 0,
       prioritizedAt: undefined,
       error: "用户在网页接管前取消了排队任务。",
+      cancelledAt: now,
+      cancelReason: "用户在网页接管前取消了排队任务。",
+      updatedAt: now,
+    }),
+  };
+}
+
+export type JimengTaskControlResult =
+  | { ok: true; task: JimengBrowserTask }
+  | { ok: false; reason: "not_found" | "terminal" | "not_paused" | "cannot_pause"; task?: JimengBrowserTask };
+
+const JIMENG_TERMINAL_STATES: JimengBrowserTaskState[] = ["completed", "failed", "cancelled"];
+const JIMENG_PAUSABLE_STATES: JimengBrowserTaskState[] = [
+  "awaiting_browser",
+  "filling",
+  "auto_confirming",
+  "awaiting_confirmation",
+  "blocked_setup",
+  "blocked_interference",
+];
+
+export function pauseJimengBrowserTask(id: string): JimengTaskControlResult {
+  const current = getJimengBrowserTask(id);
+  if (!current) return { ok: false, reason: "not_found" };
+  if (current.state === "paused") return { ok: true, task: current };
+  if (JIMENG_TERMINAL_STATES.includes(current.state)) return { ok: false, reason: "terminal", task: current };
+  if (!JIMENG_PAUSABLE_STATES.includes(current.state)) return { ok: false, reason: "cannot_pause", task: current };
+  const now = new Date().toISOString();
+  return {
+    ok: true,
+    task: saveTask({
+      ...current,
+      state: "paused",
+      pausedFromState: current.state,
+      pausedAt: now,
+      error: "",
+      automation: { ...current.automation, lease: undefined },
+      updatedAt: now,
+    }),
+  };
+}
+
+export function resumeJimengBrowserTask(id: string): JimengTaskControlResult {
+  const current = getJimengBrowserTask(id);
+  if (!current) return { ok: false, reason: "not_found" };
+  if (current.state !== "paused") return { ok: false, reason: "not_paused", task: current };
+  const resumeState = current.pausedFromState && !JIMENG_TERMINAL_STATES.includes(current.pausedFromState)
+    ? current.pausedFromState
+    : "awaiting_browser";
+  const now = new Date().toISOString();
+  return {
+    ok: true,
+    task: saveTask({
+      ...current,
+      state: resumeState,
+      pausedFromState: undefined,
+      pausedAt: undefined,
+      error: "",
+      updatedAt: now,
+    }),
+  };
+}
+
+export function cancelJimengBrowserTask(id: string, reason = "用户取消了网页自动化任务"): JimengTaskControlResult {
+  const current = getJimengBrowserTask(id);
+  if (!current) return { ok: false, reason: "not_found" };
+  if (current.state === "cancelled") return { ok: true, task: current };
+  if (current.state === "completed") return { ok: false, reason: "terminal", task: current };
+  const now = new Date().toISOString();
+  return {
+    ok: true,
+    task: saveTask({
+      ...current,
+      state: "cancelled",
+      error: "",
+      cancelReason: reason,
+      cancelledAt: now,
+      pausedFromState: undefined,
+      pausedAt: undefined,
+      automation: { ...current.automation, lease: undefined },
       updatedAt: now,
     }),
   };
@@ -303,14 +387,17 @@ export function verifyJimengLease(task: JimengBrowserTask, token: string): boole
 
 export type JimengClaimResult =
   | { ok: true; task: JimengBrowserTask; leaseToken: string }
-  | { ok: false; reason: "not_found" | "terminal" | "locked" | "manual_attention" | "attempts_exhausted" | "not_next"; task?: JimengBrowserTask };
+  | { ok: false; reason: "not_found" | "terminal" | "locked" | "manual_attention" | "paused" | "attempts_exhausted" | "not_next"; task?: JimengBrowserTask };
 
 /** 一个即梦任务同一时刻只能由一个网页接管回合持有。 */
 export function claimJimengBrowserTask(id: string, owner: string, leaseSeconds = 300): JimengClaimResult {
   const current = getJimengBrowserTask(id);
   if (!current) return { ok: false, reason: "not_found" };
-  if (current.state === "completed" || current.state === "failed") {
+  if (JIMENG_TERMINAL_STATES.includes(current.state)) {
     return { ok: false, reason: "terminal", task: current };
+  }
+  if (current.state === "paused") {
+    return { ok: false, reason: "paused", task: current };
   }
   if (current.state === "awaiting_manual") {
     return { ok: false, reason: "manual_attention", task: current };
@@ -318,7 +405,7 @@ export function claimJimengBrowserTask(id: string, owner: string, leaseSeconds =
   if (isJimengLeaseActive(current)) return { ok: false, reason: "locked", task: current };
   if (isJimengTaskQueuePending(current)) {
     const next = listJimengBrowserTasks()
-      .filter((task) => task.state !== "completed" && task.state !== "failed" && task.state !== "awaiting_manual")
+      .filter((task) => task.state !== "completed" && task.state !== "failed" && task.state !== "cancelled" && task.state !== "awaiting_manual" && task.state !== "paused")
       .sort(compareJimengAutomationQueue)[0];
     if (next && next.id !== current.id) return { ok: false, reason: "not_next", task: current };
   }

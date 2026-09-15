@@ -116,7 +116,7 @@ export type Job = {
 export type JimengBrowserTask = {
   id: string;
   jobId: string;
-  state: "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "completed" | "failed";
+  state: "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
   pageUrl: string;
   browserModel: string;
   conversationTitle: string;
@@ -149,6 +149,10 @@ export type JimengBrowserTask = {
   remoteProgressPercent?: number;
   remoteProgressAt?: string;
   manualResolution?: { assetId: string; resolvedAt: string; source: "selected-shot-video" };
+  pausedFromState?: JimengBrowserTask["state"];
+  pausedAt?: string;
+  cancelledAt?: string;
+  cancelReason?: string;
   error?: string;
   automation: {
     checkpoint: "task_created" | "page_opened" | "model_selected" | "references_uploaded" | "prompt_filled" | "submitted" | "conversation_renamed" | "result_watch_installed" | "result_detected" | "result_collected";
@@ -592,6 +596,12 @@ export const api = {
       `/api/browser-automation/jimeng/tasks/${id}/resolve-manual`,
       { assetId },
     ),
+  pauseJimengTask: (id: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask }>("POST", `/api/browser-automation/jimeng/tasks/${id}/pause`),
+  resumeJimengTask: (id: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask }>("POST", `/api/browser-automation/jimeng/tasks/${id}/resume`),
+  cancelJimengTask: (id: string, reason?: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask; job: Job | null }>("POST", `/api/browser-automation/jimeng/tasks/${id}/cancel`, { reason }),
   selectAsset: (shotId: string, assetId: string) =>
     call<{ ok: boolean }>("POST", `/api/shots/${shotId}/assets/${assetId}/select`),
   rejectShotAsset: (shotId: string, assetId: string, reason: string) =>

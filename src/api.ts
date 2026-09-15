@@ -59,6 +59,7 @@ import { adapterConfigFields, getAdapter, listAdapters, validateProfile } from "
 import {
   collectJimengBrowserResult,
   collectJimengBrowserResultFile,
+  cancelJimengBrowserTask,
   cancelQueuedJimengBrowserTask,
   claimJimengBrowserTask,
   evaluateJimengConfirmation,
@@ -70,9 +71,11 @@ import {
   listJimengBrowserTasks,
   compareJimengAutomationQueue,
   normalizeJimengBrowserModel,
+  pauseJimengBrowserTask,
   prioritizeJimengBrowserTask,
   releaseJimengBrowserTask,
   resetJimengBrowserTask,
+  resumeJimengBrowserTask,
   updateJimengBrowserTask,
   verifyJimengLease,
   verifyJimengResultCallbackToken,
@@ -2078,7 +2081,7 @@ api.get("/browser-automation/jimeng/tasks", (c) => {
   // 接管队列必须 FIFO。底层列表为方便后台页展示采用“最新优先”，不能直接把第一条
   // 当成最早任务，否则新任务会持续插队、旧任务永远得不到处理。
   const activeTasks = tasks
-    .filter((task) => task.state !== "completed" && task.state !== "failed" && task.state !== "awaiting_manual")
+    .filter((task) => task.state !== "completed" && task.state !== "failed" && task.state !== "cancelled" && task.state !== "awaiting_manual" && task.state !== "paused")
     .sort(compareJimengAutomationQueue);
   const attentionTasks = tasks
     .filter((task) => task.state === "awaiting_manual")
@@ -2094,7 +2097,7 @@ api.get("/browser-automation/jimeng/tasks/:id", (c) => {
   const task = getJimengBrowserTask(c.req.param("id"));
   if (task) {
     const activeQueue = listJimengBrowserTasks()
-      .filter((item) => item.state !== "completed" && item.state !== "failed" && item.state !== "awaiting_manual")
+      .filter((item) => item.state !== "completed" && item.state !== "failed" && item.state !== "cancelled" && item.state !== "awaiting_manual" && item.state !== "paused")
       .sort(compareJimengAutomationQueue);
     const queueIndex = activeQueue.findIndex((item) => item.id === task.id);
     return c.json({
@@ -2113,6 +2116,52 @@ api.get("/browser-automation/jimeng/tasks/:id", (c) => {
     return c.json({ ok: true, pending: true, task: null, queuePosition: null, queueDepth: null }, 202);
   }
   return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+});
+
+api.post("/browser-automation/jimeng/tasks/:id/pause", (c) => {
+  const result = pauseJimengBrowserTask(c.req.param("id"));
+  if (result.ok) return c.json({ ok: true, task: result.task });
+  if (result.reason === "not_found") return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  if (result.reason === "cannot_pause") {
+    return fail(c as never, 409, "JIMENG_TASK_CANNOT_PAUSE", "任务已提交到即梦或正在等待人工处理，不能暂停；可取消任务但远端可能已经扣费。");
+  }
+  return fail(c as never, 409, "JIMENG_TASK_TERMINAL", "任务已经结束，不能暂停。");
+});
+
+api.post("/browser-automation/jimeng/tasks/:id/resume", (c) => {
+  const current = getJimengBrowserTask(c.req.param("id"));
+  if (!current) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  const currentJob = getJob(current.jobId);
+  if (!currentJob || currentJob.status === "cancelled" || currentJob.status === "failed") {
+    return fail(c as never, 409, "JIMENG_JOB_TERMINAL", "对应视频 Job 已结束，不能恢复；请重新提交生成任务。");
+  }
+  const result = resumeJimengBrowserTask(current.id);
+  if (!result.ok) return fail(c as never, 409, "JIMENG_TASK_NOT_PAUSED", "该自动化任务当前不在暂停状态。");
+  return c.json({ ok: true, task: result.task }, 202);
+});
+
+api.post("/browser-automation/jimeng/tasks/:id/cancel", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+  const result = cancelJimengBrowserTask(c.req.param("id"), body.reason?.trim() || "用户取消了网页自动化任务");
+  if (!result.ok) {
+    if (result.reason === "not_found") return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+    return fail(c as never, 409, "JIMENG_TASK_TERMINAL", "任务已经完成，不能取消。");
+  }
+
+  const currentJob = getJob(result.task.jobId);
+  const cancelled = currentJob?.status === "running" ? cancelReservedJimengJob(currentJob.id) : null;
+  const shot = currentJob?.targetType === "shot" ? getShot(currentJob.targetId) : undefined;
+  if (currentJob && shot) {
+    const pipeline = getEpisodePipeline(shot.episodeId);
+    if (pipeline?.activeJobId === currentJob.id) {
+      pauseEpisodePipeline(shot.episodeId);
+    }
+  }
+  return c.json({
+    ok: true,
+    task: result.task,
+    job: cancelled?.ok ? cancelled.job : currentJob ?? null,
+  });
 });
 
 /** 网页自动化接管租约：同一任务同一时刻只允许一个执行回合操作。 */
@@ -2136,6 +2185,9 @@ api.post("/browser-automation/jimeng/tasks/:id/claim", async (c) => {
   }
   if (result.reason === "manual_attention") {
     return fail(c as never, 409, "JIMENG_MANUAL_ATTENTION_REQUIRED", result.task?.error ?? "该任务需要人工处理，不能自动接管");
+  }
+  if (result.reason === "paused") {
+    return fail(c as never, 409, "JIMENG_TASK_PAUSED", "该即梦任务已由用户暂停；恢复后才会重新进入自动化队列");
   }
   return fail(c as never, 409, "JIMENG_TASK_TERMINAL", "该即梦任务已经结束");
 });
@@ -2331,7 +2383,7 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
   if (isJimengLeaseActive(current) && !verifyJimengLease(current, body.leaseToken ?? "")) {
     return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该即梦任务已锁定，拒绝无租约的页面状态改动");
   }
-  const allowedStates: JimengBrowserTaskState[] = ["awaiting_browser", "filling", "auto_confirming", "awaiting_confirmation", "submitted", "awaiting_collection", "collecting_result", "blocked_setup", "blocked_interference", "awaiting_manual", "completed", "failed"];
+  const allowedStates: JimengBrowserTaskState[] = ["awaiting_browser", "filling", "auto_confirming", "awaiting_confirmation", "submitted", "awaiting_collection", "collecting_result", "blocked_setup", "blocked_interference", "awaiting_manual", "paused", "cancelled", "completed", "failed"];
   const allowedCheckpoints: JimengAutomationCheckpoint[] = ["task_created", "page_opened", "model_selected", "references_uploaded", "prompt_filled", "submitted", "conversation_renamed", "result_watch_installed", "result_detected", "result_collected"];
   if (body.state && !allowedStates.includes(body.state)) {
     return fail(c as never, 400, "INVALID_JIMENG_STATE", "即梦网页任务状态无效");
@@ -2350,6 +2402,8 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     blocked_setup: ["blocked_setup", "filling", "awaiting_manual", "failed"],
     blocked_interference: ["blocked_setup", "blocked_interference", "filling", "awaiting_manual", "failed"],
     awaiting_manual: ["awaiting_manual", "collecting_result", "completed", "failed"],
+    paused: ["paused"],
+    cancelled: ["cancelled"],
     completed: ["completed"],
     failed: ["failed"],
   };

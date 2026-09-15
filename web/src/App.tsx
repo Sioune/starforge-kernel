@@ -3800,6 +3800,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [jimengTask, setJimengTask] = useState<JimengBrowserTask | null>(null);
   const [jimengTaskPending, setJimengTaskPending] = useState(false);
   const [jimengTaskError, setJimengTaskError] = useState("");
+  const [jimengControlBusy, setJimengControlBusy] = useState("");
   const [jimengManualResolveBusy, setJimengManualResolveBusy] = useState(false);
   const [jimengQueuePosition, setJimengQueuePosition] = useState<number | null>(null);
   const [jimengQueueDepth, setJimengQueueDepth] = useState<number | null>(null);
@@ -3829,7 +3830,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   );
   const jimengTaskActive = Boolean(
     activeJimengJob
-    || (jimengTask && jimengTask.state !== "completed" && jimengTask.state !== "failed"),
+    || (jimengTask && jimengTask.state !== "completed" && jimengTask.state !== "failed" && jimengTask.state !== "cancelled"),
   );
   const referenceVersion = [
     ...(data?.assetRefs ?? []).map((ref) => `${ref.id}:${ref.resolvedAssetId ?? "blocked"}`),
@@ -4287,6 +4288,16 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       title: "需要人工处理，已退出自动队列",
       detail: jimengTask.error || "该任务存在无法安全自动裁决的情况，已经隔离，不会阻塞后续视频任务。",
     },
+    paused: {
+      title: "网页自动化已暂停",
+      detail: jimengTask.pausedAt
+        ? `暂停于 ${jimengTask.pausedAt.replace("T", " ").slice(0, 19)}；恢复后会从原检查点继续，不会重复提交。`
+        : "恢复后会从原检查点继续，不会重复提交。",
+    },
+    cancelled: {
+      title: "网页自动化已取消",
+      detail: jimengTask.cancelReason || "任务已终止；如远端已经提交，积分是否扣除以即梦账户为准。",
+    },
     completed: {
       title: "即梦任务已完成",
       detail: jimengTask.manualResolution
@@ -4298,6 +4309,10 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       detail: jimengTask.error || "网页自动化未完成，可检查页面后重新提交。",
     },
   }[jimengTask.state] : null;
+  const jimengCanPause = Boolean(jimengTask && [
+    "awaiting_browser", "filling", "auto_confirming", "awaiting_confirmation", "blocked_setup", "blocked_interference",
+  ].includes(jimengTask.state));
+  const jimengCanCancel = Boolean(jimengTask && !["completed", "failed", "cancelled"].includes(jimengTask.state));
 
   const resolveJimengManually = async () => {
     if (!jimengTask || jimengTask.state !== "awaiting_manual") return;
@@ -4326,6 +4341,58 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       setJimengTaskError(e instanceof Error ? e.message : String(e));
     } finally {
       setJimengManualResolveBusy(false);
+    }
+  };
+
+  const pauseJimengTask = async () => {
+    if (!jimengTask) return;
+    setJimengControlBusy("pause");
+    setJimengTaskError("");
+    try {
+      const result = await api.pauseJimengTask(jimengTask.id);
+      setJimengTask(result.task);
+    } catch (e) {
+      setJimengTaskError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setJimengControlBusy("");
+    }
+  };
+
+  const resumeJimengTask = async () => {
+    if (!jimengTask) return;
+    setJimengControlBusy("resume");
+    setJimengTaskError("");
+    try {
+      const result = await api.resumeJimengTask(jimengTask.id);
+      setJimengTask(result.task);
+      reload();
+    } catch (e) {
+      setJimengTaskError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setJimengControlBusy("");
+    }
+  };
+
+  const cancelJimengTask = async () => {
+    if (!jimengTask) return;
+    const submitted = Boolean(jimengTask.submittedAt || ["submitted", "awaiting_collection", "collecting_result"].includes(jimengTask.state));
+    const accepted = window.confirm(
+      submitted
+        ? `取消 ${jimengTask.id}？\n\n远端任务可能已经提交并扣除积分，取消后系统不会继续回收该结果。`
+        : `取消 ${jimengTask.id}？\n\n任务尚未提交到即梦，取消不会消耗积分。`,
+    );
+    if (!accepted) return;
+    setJimengControlBusy("cancel");
+    setJimengTaskError("");
+    try {
+      const result = await api.cancelJimengTask(jimengTask.id, "用户在自动化工作页取消了任务");
+      setJimengTask(result.task);
+      window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+      reload();
+    } catch (e) {
+      setJimengTaskError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setJimengControlBusy("");
     }
   };
 
@@ -4569,11 +4636,40 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
                   {jimengManualResolveBusy ? "正在核验并继续…" : preferredVideo ? "确认已人工处理" : "等待优选视频"}
                 </button>
               )}
+              {jimengTask.state === "paused" ? (
+                <button
+                  className="jimeng-task-pause"
+                  type="button"
+                  disabled={jimengControlBusy !== ""}
+                  onClick={() => void resumeJimengTask()}
+                >
+                  {jimengControlBusy === "resume" ? "恢复中…" : "恢复自动化"}
+                </button>
+              ) : jimengCanPause && (
+                <button
+                  className="jimeng-task-pause"
+                  type="button"
+                  disabled={jimengControlBusy !== ""}
+                  onClick={() => void pauseJimengTask()}
+                >
+                  {jimengControlBusy === "pause" ? "暂停中…" : "暂停自动化"}
+                </button>
+              )}
+              {jimengCanCancel && (
+                <button
+                  className="jimeng-task-cancel"
+                  type="button"
+                  disabled={jimengControlBusy !== ""}
+                  onClick={() => void cancelJimengTask()}
+                >
+                  {jimengControlBusy === "cancel" ? "取消中…" : "取消任务"}
+                </button>
+              )}
               <button
                 className="jimeng-task-open"
                 type="button"
-                disabled={!["awaiting_confirmation", "blocked_setup", "blocked_interference", "awaiting_manual", "failed", "completed"].includes(jimengTask.state)}
-                title={!["awaiting_confirmation", "blocked_setup", "blocked_interference", "awaiting_manual", "failed", "completed"].includes(jimengTask.state)
+                disabled={!["awaiting_confirmation", "blocked_setup", "blocked_interference", "awaiting_manual", "paused", "cancelled", "failed", "completed"].includes(jimengTask.state)}
+                title={!["awaiting_confirmation", "blocked_setup", "blocked_interference", "awaiting_manual", "paused", "cancelled", "failed", "completed"].includes(jimengTask.state)
                   ? "自动执行期间工作页已锁定，避免人工操作破坏检查点"
                   : undefined}
                 onClick={() => window.open(jimengTask.remoteUrl || jimengTask.pageUrl, "_blank", "noopener,noreferrer")}
@@ -4586,6 +4682,10 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
                     ? "打开页面核对 ↗"
                     : jimengTask.state === "awaiting_manual"
                       ? "打开并人工处理 ↗"
+                    : jimengTask.state === "paused"
+                      ? "暂停中查看页面 ↗"
+                    : jimengTask.state === "cancelled"
+                      ? "查看已取消任务页 ↗"
                     : ["failed", "completed"].includes(jimengTask.state)
                       ? "查看即梦页面 ↗"
                       : "自动化工作页已锁定"}

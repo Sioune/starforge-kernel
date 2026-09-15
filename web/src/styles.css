@@ -1371,6 +1371,10 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
 .jimeng-task-open:disabled { cursor: not-allowed; color: #77828c; border-color: rgba(119, 130, 140, .2); background: rgba(119, 130, 140, .06); opacity: .86; }
 .jimeng-task-resolve { min-height: 36px; padding: 8px 12px; border-color: rgba(106, 201, 152, .48); color: #d4f5e3; background: linear-gradient(135deg, rgba(64, 151, 109, .3), rgba(45, 118, 83, .18)); font-size: 10.5px; font-weight: 720; white-space: nowrap; }
 .jimeng-task-resolve:hover:not(:disabled) { border-color: rgba(126, 224, 175, .78); background: linear-gradient(135deg, rgba(64, 151, 109, .44), rgba(45, 118, 83, .28)); }
+.jimeng-task-pause { min-height: 34px; padding: 7px 11px; border-color: rgba(229, 181, 103, .4); color: #f2ce91; background: rgba(229, 181, 103, .08); font-size: 10.5px; white-space: nowrap; }
+.jimeng-task-pause:hover:not(:disabled) { border-color: rgba(229, 181, 103, .7); background: rgba(229, 181, 103, .15); }
+.jimeng-task-cancel { min-height: 34px; padding: 7px 11px; border-color: rgba(237, 124, 121, .42); color: #f2aaa7; background: rgba(237, 124, 121, .08); font-size: 10.5px; white-space: nowrap; }
+.jimeng-task-cancel:hover:not(:disabled) { border-color: rgba(237, 124, 121, .72); background: rgba(237, 124, 121, .16); }
 .jimeng-task-card.is-initializing { border-color: rgba(91, 175, 235, .28); background: linear-gradient(125deg, rgba(91, 175, 235, .09), rgba(17, 22, 28, .82) 58%); }
 .jimeng-task-card.is-initializing .jimeng-task-status-mark span { background: #6bb7eb; box-shadow: 0 0 0 5px rgba(91, 175, 235, .09); }
 .jimeng-task-card.is-completed { border-color: rgba(106, 201, 152, .3); background: linear-gradient(125deg, rgba(73, 158, 116, .1), rgba(17, 22, 28, .82) 58%); }
@@ -1421,7 +1425,7 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
   .prompt-engine-mode { grid-column: auto; }
   .jimeng-task-card { grid-template-columns: auto minmax(0, 1fr); }
   .jimeng-task-actions { grid-column: 1 / -1; width: 100%; }
-  .jimeng-task-open, .jimeng-task-resolve { width: 100%; }
+  .jimeng-task-open, .jimeng-task-resolve, .jimeng-task-pause, .jimeng-task-cancel { width: 100%; }
   .asset-generation-head { align-items: stretch; flex-direction: column; gap: 12px; }
   .asset-generation-controls { align-items: stretch; flex-wrap: wrap; }
   .asset-generation-engine { min-width: min(100%, 260px); flex: 1 1 230px; }
