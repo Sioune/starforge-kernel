@@ -138,7 +138,7 @@ function ReferencePackingPreviewCard({ result, error }: {
     <div className={`reference-packing-preview${overBudget || blocked.length > 0 ? " is-error" : ""}`}>
       <div className="reference-packing-head">
         <span className="reference-packing-kicker">REFERENCE PACK</span>
-        <strong>{preview.logicalCount} 项逻辑资产 → {preview.physicalCount}/{preview.maxReferences} 张物理参考图</strong>
+        <strong>{preview.logicalCount} 项逻辑资产 → {preview.physicalCount}/{preview.maxReferences} 张物理参考图 · {preview.strategy === "individual" ? "逐张直传" : "机械拼版"}</strong>
         <span>{preview.profileLabel}</span>
       </div>
       {preview.slots.length > 0 ? (
@@ -3838,12 +3838,17 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     ...(data?.references ?? []).map((ref) => ref.id),
   ].join("|");
   const imagePacking = useAsync(
-    () => api.referencePacking(shotId, "image", imageProfileId || undefined),
-    [shotId, imageProfileId, referenceVersion],
+    () => api.referencePacking(shotId, "image", imageProfileId || undefined, String(selectedImageProfile?.config.model ?? "")),
+    [shotId, imageProfileId, selectedImageProfile?.config.model, referenceVersion],
   );
   const videoPacking = useAsync(
-    () => api.referencePacking(shotId, "video", videoProfileId || undefined),
-    [shotId, videoProfileId, referenceVersion],
+    () => api.referencePacking(
+      shotId,
+      "video",
+      videoProfileId || undefined,
+      videoUsesJimeng ? selectedJimengVideoModel : String(selectedVideoProfile?.config.model ?? ""),
+    ),
+    [shotId, videoProfileId, videoUsesJimeng, selectedJimengVideoModel, selectedVideoProfile?.config.model, referenceVersion],
   );
   const imageReferenceBlocked = imagePacking.loading || Boolean(
     imagePacking.data && (

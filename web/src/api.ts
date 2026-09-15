@@ -446,7 +446,8 @@ export type ReferencePackingSlot = {
 };
 export type ReferencePackingPreview = {
   version: 1; profileId: string; profileLabel: string; maxReferences: number;
-  logicalCount: number; physicalCount: number; slots: ReferencePackingSlot[]; warnings: string[];
+  logicalCount: number; physicalCount: number; strategy: "individual" | "merged";
+  slots: ReferencePackingSlot[]; warnings: string[];
 };
 export type ReferencePackingResponse = {
   preview: ReferencePackingPreview;
@@ -574,9 +575,10 @@ export const api = {
   updateShot: (id: string, patch: Partial<Shot>) => call<{ shot: Shot }>("PATCH", `/api/shots/${id}`, patch),
   generate: (shotId: string, body: { capability: string; profileId?: string; prompt?: string; options?: Record<string, unknown> }) =>
     call<{ job: Job; referencePacking?: ReferencePackingPreview }>("POST", `/api/shots/${shotId}/generate`, body),
-  referencePacking: (shotId: string, capability: "image" | "video", profileId?: string) => {
+  referencePacking: (shotId: string, capability: "image" | "video", profileId?: string, model?: string) => {
     const query = new URLSearchParams({ capability });
     if (profileId) query.set("profileId", profileId);
+    if (model) query.set("model", model);
     return call<ReferencePackingResponse>("GET", `/api/shots/${shotId}/reference-packing?${query.toString()}`);
   },
   jobs: (targetId?: string, limit = 50, scope: "all" | "active" | "completed" = "all") => {

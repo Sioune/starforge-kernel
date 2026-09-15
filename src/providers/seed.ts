@@ -191,7 +191,7 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
       pageUrl: "https://jimeng.jianying.com/ai-tool/generate",
       model: "Seedance 2.0 mini",
       autoConfirmMaxCredits: 300,
-      maxReferences: 5,
+      maxReferences: 9,
       faceGridPreprocess: false,
     },
     transfer: {
@@ -208,7 +208,7 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
       supportsTextOnly: true,
       supportsFirstFrame: true,
       supportsMultiReference: true,
-      maxReferences: 5,
+      maxReferences: 9,
     },
   },
   {

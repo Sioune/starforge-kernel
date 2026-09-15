@@ -2623,7 +2623,12 @@ api.get("/shots/:id/reference-packing", (c) => {
   });
   if (!selection.ok) return fail(c as never, 409, selection.error.code, selection.error.message);
   const referencePlan = planShotReferences(shot.id, capability);
-  const preview = planReferencePacking({ prompt: "", referenceImages: referencePlan.references }, selection.profile);
+  const requestedModel = c.req.query("model")?.trim();
+  const preview = planReferencePacking({
+    prompt: "",
+    referenceImages: referencePlan.references,
+    options: requestedModel ? { model: requestedModel } : {},
+  }, selection.profile);
   const { plannedSlots: _plannedSlots, ...publicPreview } = preview;
   return c.json({ ok: true, preview: publicPreview, blocked: referencePlan.blocked });
 });

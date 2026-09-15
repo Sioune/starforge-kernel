@@ -30,6 +30,8 @@ export type ReferencePackingPreview = {
   maxReferences: number;
   logicalCount: number;
   physicalCount: number;
+  /** individual = 原图逐张直传；merged = 超出模型上限后启用机械拼版。 */
+  strategy: "individual" | "merged";
   slots: ReferencePackingSlot[];
   warnings: string[];
 };
@@ -53,7 +55,23 @@ function positiveInteger(value: unknown): number | undefined {
   return Number.isFinite(parsed) && parsed > 0 ? Math.max(1, Math.floor(parsed)) : undefined;
 }
 
-export function profileReferenceLimit(profile: ProviderProfile): number {
+function modelReferenceLimit(profile: ProviderProfile, request?: WorkerRequest): number | undefined {
+  const model = String(
+    request?.options?.browserModel
+    ?? request?.options?.model
+    ?? profile.config.model
+    ?? "",
+  ).trim().toLowerCase();
+  if (!model.includes("seedance")) return undefined;
+  if (/seedance[\s._-]*2[\s._-]*5/.test(model)) return 30;
+  if (/seedance[\s._-]*2(?:[\s._-]*0)?[\s._-]*mini/.test(model)) return 9;
+  if (/seedance[\s._-]*2[\s._-]*0/.test(model)) return 9;
+  return undefined;
+}
+
+export function profileReferenceLimit(profile: ProviderProfile, request?: WorkerRequest): number {
+  const byModel = modelReferenceLimit(profile, request);
+  if (byModel) return byModel;
   if (profile.features.supportsMultiReference === false) return 1;
   return positiveInteger(profile.features.maxReferences)
     ?? positiveInteger(profile.config.maxReferences)
@@ -119,6 +137,18 @@ function standalone(key: string, label: string, reference: ReferenceImage, index
   };
 }
 
+function individualSlot(reference: ReferenceImage, index: number): PlannedSlot {
+  const label = reference.uid || refTitle(reference) || `参考图${index + 1}`;
+  return {
+    key: `reference-${String(index + 1).padStart(2, "0")}`,
+    label,
+    kind: "standalone",
+    role: reference.role,
+    members: [member(reference, index, reference.uid || `REF-${String(index + 1).padStart(2, "0")}`)],
+    references: [reference],
+  };
+}
+
 function board(
   key: string,
   label: string,
@@ -168,13 +198,28 @@ function canCompose(references: ReferenceImage[]): boolean {
 
 /**
  * 将逻辑资产转为供应商可接收的物理附件规划。
- * 优先为每个角色单独制作身份板，避免多角色共用拼版后串脸；只有供应商参考位不足时，
- * 才回退为所有角色共用一张人物板。核心/常驻场景当前镜头第一张保持独占。
+ * 总参考图不超模型上限时保持原顺序逐张直传；只有超限时才进行人物/道具/场景拼版，
+ * 避免为了拼版而降低单张参考图的清晰度和身份约束。
  */
 export function planReferencePacking(request: WorkerRequest, profile: ProviderProfile): PackingPlan {
   const references = request.referenceImages ?? [];
-  const maxReferences = profileReferenceLimit(profile);
+  const maxReferences = profileReferenceLimit(profile, request);
   const indexed = references.map((ref, index) => ({ ref, index }));
+  if (references.length <= maxReferences) {
+    const individual = indexed.map(({ ref, index }) => individualSlot(ref, index));
+    return {
+      version: 1,
+      profileId: profile.id,
+      profileLabel: profile.label,
+      maxReferences,
+      logicalCount: references.length,
+      physicalCount: individual.length,
+      strategy: "individual",
+      slots: individual.map(({ references: _references, boardKind: _boardKind, ...slot }) => slot),
+      warnings: [],
+      plannedSlots: individual,
+    };
+  }
   const used = new Set<ReferenceImage>();
   const plannedSlots: PlannedSlot[] = [];
   const warnings: string[] = [];
@@ -312,6 +357,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     maxReferences,
     logicalCount: references.length,
     physicalCount: compacted.length,
+    strategy: "merged",
     slots: compacted.map(({ references: _references, boardKind: _boardKind, ...slot }) => slot),
     warnings,
     plannedSlots: compacted,
@@ -416,12 +462,12 @@ function composeBoard(slot: PlannedSlot): { path: string; members: ReferencePack
   return { path: outputPath, members };
 }
 
-export function buildReferencePackingManifest(preview: Pick<ReferencePackingPreview, "slots" | "logicalCount" | "maxReferences">): string {
+export function buildReferencePackingManifest(preview: Pick<ReferencePackingPreview, "slots" | "logicalCount" | "maxReferences" | "strategy">): string {
   const { slots, logicalCount, maxReferences } = preview;
   if (slots.length === 0) return "";
   const lines = [
     "",
-    `【实际参考附件映射（系统自动编排：${logicalCount} 项逻辑资产 → ${slots.length}/${maxReferences} 张物理参考图）】`,
+    `【实际参考附件映射（${preview.strategy === "individual" ? "逐张直传，无机械拼版" : "超出模型上限，已机械拼版"}：${logicalCount} 项逻辑资产 → ${slots.length}/${maxReferences} 张物理参考图）】`,
   ];
   slots.forEach((slot, index) => {
     lines.push(`- 附件${index + 1}：${slot.label}${slot.kind === "board" ? "（机械拼版）" : ""}`);
@@ -490,6 +536,7 @@ export function packReferenceBundle(request: WorkerRequest, profile: ProviderPro
       maxReferences: plan.maxReferences,
       logicalCount: plan.logicalCount,
       physicalCount: plan.physicalCount,
+      strategy: plan.strategy,
       slots: packedSlots,
       warnings: plan.warnings,
     };
