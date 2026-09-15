@@ -403,7 +403,7 @@ export function directorEvidenceFile(assemblyId: string, analysisId: string, fil
 export async function askAssemblyAdvisor(
   assemblyId: string,
   message: string,
-  options: { localImagePaths?: string[]; visualEvidenceNote?: string } = {},
+  options: { localImagePaths?: string[]; visualEvidenceNote?: string; profileId?: string } = {},
 ): Promise<{ ok: true; answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] } | { ok: false; error: string }> {
   const clean = message.trim();
   if (!clean) return { ok: false, error: "请输入要分析的剪辑问题" };
@@ -555,6 +555,7 @@ export async function askAssemblyAdvisor(
   } else {
     const invoked = await invokeText({
       prompt: userPrompt,
+      profileId: options.profileId,
       localImagePaths: options.localImagePaths,
       systemPromptOverride: systemPrompt,
       configOverrides: { maxTokens: 8192 },
@@ -691,6 +692,7 @@ function buildSafeDirectorOverview(
 export async function runSafeAssemblyDirector(
   assemblyId: string,
   runKey: string,
+  options: { profileId?: string } = {},
 ): Promise<{ ok: true; assembly: NonNullable<ReturnType<typeof getAssembly>>; summary: SafeDirectorRunSummary } | { ok: false; error: string }> {
   const existing = get<{ status: string; result_json: string }>(
     "SELECT status, result_json FROM assembly_automation_runs WHERE run_key=? AND assembly_id=?",
@@ -741,6 +743,7 @@ export async function runSafeAssemblyDirector(
   ].join("\n"), {
     localImagePaths: [overview.sheetPath],
     visualEvidenceNote: overview.evidenceNote,
+    profileId: options.profileId,
   });
   if (!reviewed.ok) {
     run(

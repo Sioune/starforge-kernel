@@ -737,10 +737,10 @@ export const api = {
   prioritizeAssemblySubtitle: (id: string, pinned: boolean) =>
     call<{ track: AssemblySubtitleTrack }>("POST", `/api/assembly-subtitles/${id}/priority`, { pinned }),
   assemblyAiMessages: (id: string) => call<{ messages: AssemblyAiMessage[] }>("GET", `/api/assemblies/${id}/ai-messages`),
-  askAssemblyAdvisor: (id: string, message: string) =>
-    call<{ answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/ai-ask`, { message }),
-  runAssemblyDirector: (id: string) =>
-    call<{ assembly: AssemblyDetail; summary: SafeDirectorRunSummary; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/director-run`, {}),
+  askAssemblyAdvisor: (id: string, message: string, profileId?: string) =>
+    call<{ answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/ai-ask`, { message, profileId }),
+  runAssemblyDirector: (id: string, profileId?: string) =>
+    call<{ assembly: AssemblyDetail; summary: SafeDirectorRunSummary; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/director-run`, { profileId }),
   assemblyRenderFeed: (limit = 50) => call<{ renders: AssemblyRenderFeedItem[] }>("GET", `/api/assembly-renders?limit=${limit}`),
   assemblyRender: (id: string) => call<{ render: AssemblyRender }>("GET", `/api/assembly-renders/${id}`),
   prioritizeAssemblyRender: (id: string, pinned: boolean) =>

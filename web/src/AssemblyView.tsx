@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary } from "./api.ts";
+import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type Profile } from "./api.ts";
 
 function statusLabel(status: string): string {
   return {
@@ -305,6 +305,10 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
   const [aiMessages, setAiMessages] = useState<AssemblyAiMessage[]>([]);
   const [aiInput, setAiInput] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
+  const [directorProfiles, setDirectorProfiles] = useState<Profile[]>([]);
+  const [directorProfileId, setDirectorProfileId] = useState(() =>
+    window.localStorage.getItem("kernel.engine.assembly-director.text") || "text-codex-local"
+  );
   const [appliedAdvice, setAppliedAdvice] = useState<Set<string>>(new Set());
   const [applyingAdvice, setApplyingAdvice] = useState("");
   const [playheadMs, setPlayheadMs] = useState(0);
@@ -354,6 +358,12 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
   useEffect(() => {
     void api.assemblyAiMessages(assemblyId).then((result) => setAiMessages(result.messages)).catch(() => {});
   }, [assemblyId]);
+  useEffect(() => {
+    void api.profilesByCapability("text").then((result) => setDirectorProfiles(result.profiles)).catch(() => {});
+  }, []);
+  useEffect(() => {
+    window.localStorage.setItem("kernel.engine.assembly-director.text", directorProfileId);
+  }, [directorProfileId]);
 
   const activeRender = assembly?.renders.find((render) => render.status === "queued" || render.status === "running");
   useEffect(() => {
@@ -523,7 +533,7 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
     if (!message || aiBusy) return;
     setAiBusy(true); setError("");
     try {
-      const result = await api.askAssemblyAdvisor(assemblyId, message);
+      const result = await api.askAssemblyAdvisor(assemblyId, message, directorProfileId || undefined);
       setAiMessages(result.messages);
       setAiInput("");
     } catch (e) {
@@ -780,7 +790,7 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
     }
     setAiBusy(true); setError(""); setNote("");
     try {
-      const result = await api.runAssemblyDirector(assemblyId);
+      const result = await api.runAssemblyDirector(assemblyId, directorProfileId || undefined);
       setAssembly(result.assembly);
       setClips(result.assembly.clips);
       setExcludedShotIds(result.assembly.excludedShotIds ?? []);
@@ -1245,6 +1255,21 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
             <div className="hint">描述你看到的问题；若要切掉中间一段，可写“SH003 中间人物转身后停顿太久，只切掉这段、前后保留”，系统会读取真实视频定位边界并保护台词。</div>
           </div>
           <div className="row">
+            <label className="keyframe-generation-engine">
+              <span>AI 引擎</span>
+              <select
+                value={directorProfileId}
+                disabled={aiBusy}
+                onChange={(event) => setDirectorProfileId(event.target.value)}
+              >
+                <option value="">自动选择（按优先级）</option>
+                {directorProfiles.map((profile) => (
+                  <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
+                    {profile.label}{!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
             {aiBusy && <span className="tag warn">正在逐镜审片并核验应用…</span>}
             <button className="primary" disabled={aiBusy || dirty} onClick={() => void runDirector()}>
               {aiBusy ? "全剧审片中…" : "全剧审片并安全应用"}

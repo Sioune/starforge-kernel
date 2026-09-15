@@ -1050,9 +1050,9 @@ api.get("/assemblies/:id/ai-messages", (c) => {
 });
 
 api.post("/assemblies/:id/ai-ask", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as { message?: string };
+  const body = (await c.req.json().catch(() => ({}))) as { message?: string; profileId?: string };
   if (!body.message?.trim()) return fail(c as never, 400, "MESSAGE_REQUIRED", "请输入要分析的问题");
-  const result = await askAssemblyAdvisor(c.req.param("id"), body.message);
+  const result = await askAssemblyAdvisor(c.req.param("id"), body.message, { profileId: body.profileId });
   if (!result.ok) return fail(c as never, 502, "AI_ADVISOR_FAILED", result.error);
   return c.json({ ok: true, answer: result.answer, profileLabel: result.profileLabel, messages: result.messages });
 });
@@ -1060,8 +1060,9 @@ api.post("/assemblies/:id/ai-ask", async (c) => {
 api.post("/assemblies/:id/director-run", async (c) => {
   const assemblyId = c.req.param("id");
   if (!getAssembly(assemblyId)) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
   const runKey = `manual:safe-director-v2:${newId("adr")}`;
-  const result = await runSafeAssemblyDirector(assemblyId, runKey);
+  const result = await runSafeAssemblyDirector(assemblyId, runKey, { profileId: body.profileId });
   if (!result.ok) return fail(c as never, 502, "ASSEMBLY_DIRECTOR_FAILED", result.error);
   return c.json({
     ok: true,
