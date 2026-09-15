@@ -1,0 +1,1538 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary } from "./api.ts";
+
+function statusLabel(status: string): string {
+  return {
+    draft: "草稿",
+    ready: "可渲染",
+    rendering: "渲染中",
+    rendered: "已出片",
+    failed: "渲染失败",
+    queued: "排队中",
+    running: "渲染中",
+    succeeded: "成功",
+  }[status] ?? status;
+}
+
+function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const min = Math.floor(total / 60);
+  const sec = total % 60;
+  return `${min}:${String(sec).padStart(2, "0")}`;
+}
+
+function clipSpeed(clip: AssemblyClip): number {
+  const speed = Number(clip.speed ?? 1);
+  return Number.isFinite(speed) ? Math.max(0.25, Math.min(4, speed)) : 1;
+}
+
+function clipDuration(clip: AssemblyClip): number {
+  return Math.max(0, clip.sourceOutMs - clip.sourceInMs) / clipSpeed(clip);
+}
+
+function transitionOverlapMs(clips: AssemblyClip[], index: number): number {
+  if (index <= 0) return 0;
+  const clip = clips[index];
+  if (!clip || clip.transitionIn?.type !== "fade") return 0;
+  return Math.min(clip.transitionIn.durationMs, clipDuration(clips[index - 1]) / 2, clipDuration(clip) / 2);
+}
+
+function clipTimelineStartMs(clips: AssemblyClip[], targetIndex: number): number {
+  let startMs = 0;
+  for (let index = 0; index < targetIndex; index += 1) {
+    startMs += clipDuration(clips[index]) - transitionOverlapMs(clips, index);
+  }
+  return Math.max(0, startMs - transitionOverlapMs(clips, targetIndex));
+}
+
+function timelineDuration(clips: AssemblyClip[]): number {
+  return clips.reduce((sum, clip, index) => {
+    return sum + clipDuration(clip) - transitionOverlapMs(clips, index);
+  }, 0);
+}
+
+function formatTimecode(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  const minutes = Math.floor(safe / 60000);
+  const seconds = Math.floor((safe % 60000) / 1000);
+  const millis = safe % 1000;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(millis).padStart(3, "0")}`;
+}
+
+function fragmentLabel(clips: AssemblyClip[], clip: AssemblyClip): string {
+  const siblings = clips.filter((item) => item.shotId === clip.shotId);
+  if (siblings.length <= 1) return "";
+  const index = siblings.findIndex((item) => item.id === clip.id);
+  return `保留段 ${index + 1}/${siblings.length}`;
+}
+
+function formatSystemDateTime(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  // 不指定 timeZone：始终跟随用户当前操作系统 / 浏览器的本地时区。
+  return new Intl.DateTimeFormat("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).format(date).replaceAll("/", "-");
+}
+
+function subtitleStatusLabel(status: AssemblySubtitleTrack["status"]): string {
+  return {
+    draft: "字幕底稿",
+    queued: "等待烧录",
+    running: "正在烧录",
+    succeeded: "字幕版已完成",
+    failed: "字幕版生成失败",
+  }[status];
+}
+
+const EMPTY_SUBTITLE_STYLE: AssemblySubtitleStyle = {
+  fontName: "Microsoft YaHei",
+  fontSize: 46,
+  primaryColor: "#FFFFFF",
+  narrationColor: "#FFE0B2",
+  outlineColor: "#11151A",
+  outlineWidth: 3,
+  marginBottom: 116,
+  maxCharsPerLine: 16,
+  showSpeaker: false,
+};
+
+function TimelineTrimEditor({
+  clip, playheadMs, onSeek, onChange, cutStartMs, cutEndMs, onCutChange,
+}: {
+  clip: AssemblyClip;
+  playheadMs: number;
+  onSeek: (ms: number) => void;
+  onChange: (patch: Partial<AssemblyClip>) => void;
+  cutStartMs?: number | null;
+  cutEndMs?: number | null;
+  onCutChange?: (startMs: number | null, endMs: number | null) => void;
+}) {
+  const trackRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState<"in" | "out" | "cut-in" | "cut-out" | "playhead" | "">("");
+  const duration = Math.max(400, clip.sourceDurationMs ?? clip.sourceOutMs);
+  const inPct = Math.max(0, Math.min(100, clip.sourceInMs / duration * 100));
+  const outPct = Math.max(0, Math.min(100, clip.sourceOutMs / duration * 100));
+  const cutInPct = cutStartMs == null ? null : Math.max(inPct, Math.min(outPct, cutStartMs / duration * 100));
+  const cutOutPct = cutEndMs == null ? null : Math.max(inPct, Math.min(outPct, cutEndMs / duration * 100));
+
+  const positionFromPointer = (clientX: number) => {
+    const rect = trackRef.current?.getBoundingClientRect();
+    if (!rect || rect.width <= 0) return 0;
+    return Math.max(0, Math.min(duration, Math.round((clientX - rect.left) / rect.width * duration)));
+  };
+
+  const handleMove = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragging) return;
+    const value = positionFromPointer(event.clientX);
+    if (dragging === "in") onChange({ sourceInMs: Math.min(value, clip.sourceOutMs - 400) });
+    else if (dragging === "out") onChange({ sourceOutMs: Math.max(value, clip.sourceInMs + 400) });
+    else if (dragging === "cut-in" && onCutChange) {
+      onCutChange(Math.max(clip.sourceInMs, Math.min(value, (cutEndMs ?? clip.sourceOutMs) - 80)), cutEndMs ?? null);
+    } else if (dragging === "cut-out" && onCutChange) {
+      onCutChange(cutStartMs ?? null, Math.min(clip.sourceOutMs, Math.max(value, (cutStartMs ?? clip.sourceInMs) + 80)));
+    }
+    else {
+      const bounded = Math.max(clip.sourceInMs, Math.min(clip.sourceOutMs, value));
+      onSeek(bounded);
+    }
+  };
+
+  const startDrag = (kind: "in" | "out" | "cut-in" | "cut-out" | "playhead") => (event: React.PointerEvent<HTMLElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    setDragging(kind);
+  };
+
+  return (
+    <div className="trim-editor">
+      <div className="trim-readout">
+        <span>入点 <strong>{formatTimecode(clip.sourceInMs)}</strong></span>
+        <span>播放头 <strong>{formatTimecode(playheadMs)}</strong></span>
+        <span>出点 <strong>{formatTimecode(clip.sourceOutMs)}</strong></span>
+      </div>
+      <div className="trim-legend"><span className="keep">保留范围</span><span className="remove">待切除</span><span className="head">播放头</span></div>
+      <div
+        ref={trackRef}
+        className={`trim-track ${dragging ? "dragging" : ""}`}
+        onPointerDown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          const value = positionFromPointer(event.clientX);
+          const bounded = Math.max(clip.sourceInMs, Math.min(clip.sourceOutMs, value));
+          onSeek(bounded);
+          (event.currentTarget as HTMLDivElement).setPointerCapture(event.pointerId);
+          setDragging("playhead");
+        }}
+        onPointerMove={handleMove}
+        onPointerUp={() => setDragging("")}
+        onPointerCancel={() => setDragging("")}
+      >
+        <div className="trim-selected" style={{ left: `${inPct}%`, width: `${Math.max(0, outPct - inPct)}%` }} />
+        {cutInPct !== null && cutOutPct !== null && cutOutPct > cutInPct && (
+          <div className="trim-cut-selection" style={{ left: `${cutInPct}%`, width: `${cutOutPct - cutInPct}%` }} />
+        )}
+        <button className="trim-handle in" aria-label="拖动入点" style={{ left: `${inPct}%` }} onPointerDown={startDrag("in")} />
+        <button className="trim-handle out" aria-label="拖动出点" style={{ left: `${outPct}%` }} onPointerDown={startDrag("out")} />
+        {cutInPct !== null && <button className="cut-handle in" aria-label="拖动切除起点" style={{ left: `${cutInPct}%` }} onPointerDown={startDrag("cut-in")} />}
+        {cutOutPct !== null && <button className="cut-handle out" aria-label="拖动切除终点" style={{ left: `${cutOutPct}%` }} onPointerDown={startDrag("cut-out")} />}
+        <button className="trim-playhead" aria-label="拖动播放头" style={{ left: `${Math.max(0, Math.min(100, playheadMs / duration * 100))}%` }} onPointerDown={startDrag("playhead")} />
+      </div>
+      <div className="trim-ticks"><span>{formatTimecode(0)}</span><span>{formatTimecode(duration / 2)}</span><span>{formatTimecode(duration)}</span></div>
+    </div>
+  );
+}
+
+export function AssemblyOverview() {
+  const [candidates, setCandidates] = useState<AssemblyCandidate[]>([]);
+  const [assemblies, setAssemblies] = useState<AssemblySummary[]>([]);
+  const [error, setError] = useState("");
+  const [busyId, setBusyId] = useState("");
+
+  const load = async () => {
+    try {
+      const [candidateResult, assemblyResult] = await Promise.all([api.assemblyCandidates(), api.assemblies()]);
+      setCandidates(candidateResult.candidates);
+      setAssemblies(assemblyResult.assemblies);
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  useEffect(() => { void load(); }, []);
+
+  const grouped = useMemo(() => {
+    const map = new Map<string, AssemblyCandidate[]>();
+    for (const item of candidates) {
+      if (item.selectedVideoCount === 0 && !item.assemblyId) continue;
+      const list = map.get(item.dramaTitle) ?? [];
+      list.push(item);
+      map.set(item.dramaTitle, list);
+    }
+    return map;
+  }, [candidates]);
+
+  const openOrCreate = async (item: AssemblyCandidate) => {
+    if (item.assemblyId) {
+      location.hash = `#/assembly/${item.assemblyId}`;
+      return;
+    }
+    setBusyId(item.episodeId);
+    try {
+      const result = await api.createAssembly(item.episodeId);
+      location.hash = `#/assembly/${result.assembly.id}`;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyId("");
+    }
+  };
+
+  return (
+    <>
+      <h1>总装</h1>
+      <p className="sub">既可手工精剪，也可由剧集自动流水线在全镜视频完成后接管；所有操作只更新 EDL，不修改任何原始分镜素材。</p>
+      {error && <div className="err-box">{error}</div>}
+
+      {assemblies.length > 0 && (
+        <div className="card">
+          <h2>已有总装</h2>
+          <div className="assembly-list">
+            {assemblies.map((item) => (
+              <a key={item.id} className="assembly-list-item" href={`#/assembly/${item.id}`}>
+                <div>
+                  <strong className="episode-complete-label">
+                    {item.status === "rendered" && <span className="asset-complete-dot" aria-label="总装已完成" />}
+                    <span>{item.episodeCode} {item.episodeTitle}</span>
+                  </strong>
+                  <div className="hint">{item.dramaTitle} · {item.clipCount} 个片段 · {formatDuration(item.totalDurationMs)}</div>
+                </div>
+                <span className={`tag ${item.status === "rendered" ? "ok" : item.status === "failed" ? "err" : "warn"}`}>
+                  {statusLabel(item.status)}
+                </span>
+              </a>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <h2>按剧集建立总装</h2>
+      {grouped.size === 0 && <div className="empty">还没有可用素材。至少为一个分镜优选视频后，这里会出现剧集。</div>}
+      {[...grouped.entries()].map(([dramaTitle, episodes]) => (
+        <div className="card" key={dramaTitle}>
+          <h2>{dramaTitle}</h2>
+          <div className="assembly-list">
+            {episodes.map((item) => (
+              <div key={item.episodeId} className="assembly-list-item">
+                <div>
+                  <strong className="episode-complete-label">
+                    {item.assemblyStatus === "rendered" && <span className="asset-complete-dot" aria-label="总装已完成" />}
+                    <span>{item.episodeCode} {item.episodeTitle}</span>
+                  </strong>
+                  <div className="hint">
+                    已优选 {item.selectedVideoCount}/{item.shotCount} 个分镜
+                    {item.missingCodes.length > 0 && ` · 缺少 ${item.missingCodes.join("、")}`}
+                  </div>
+                </div>
+                <button className="primary" disabled={busyId === item.episodeId} onClick={() => void openOrCreate(item)}>
+                  {busyId === item.episodeId ? "建立中…" : item.assemblyId ? "打开总装" : "建立总装"}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </>
+  );
+}
+
+export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
+  const [assembly, setAssembly] = useState<AssemblyDetail | null>(null);
+  const [clips, setClips] = useState<AssemblyClip[]>([]);
+  const [excludedShotIds, setExcludedShotIds] = useState<string[]>([]);
+  const [selectedId, setSelectedId] = useState("");
+  const [error, setError] = useState("");
+  const [note, setNote] = useState("");
+  const [busy, setBusy] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [aiMessages, setAiMessages] = useState<AssemblyAiMessage[]>([]);
+  const [aiInput, setAiInput] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [appliedAdvice, setAppliedAdvice] = useState<Set<string>>(new Set());
+  const [applyingAdvice, setApplyingAdvice] = useState("");
+  const [playheadMs, setPlayheadMs] = useState(0);
+  const [cutSelection, setCutSelection] = useState<{ clipId: string; startMs: number | null; endMs: number | null } | null>(null);
+  const [rangeCutBusy, setRangeCutBusy] = useState(false);
+  const [rangeCutFeedback, setRangeCutFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [subtitle, setSubtitle] = useState<AssemblySubtitleTrack | null>(null);
+  const [subtitleCues, setSubtitleCues] = useState<AssemblySubtitleCue[]>([]);
+  const [subtitleStyle, setSubtitleStyle] = useState<AssemblySubtitleStyle>(EMPTY_SUBTITLE_STYLE);
+  const [subtitleDirty, setSubtitleDirty] = useState(false);
+  const [subtitleBusy, setSubtitleBusy] = useState("");
+  const [subtitlePreviewEnabled, setSubtitlePreviewEnabled] = useState(true);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const pendingSeekRef = useRef<number | null>(null);
+  const seekingRef = useRef(false);
+  const resumeAfterSeekRef = useRef(false);
+
+  const load = async () => {
+    try {
+      const result = await api.assembly(assemblyId);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setSelectedId((current) => current || result.assembly.clips[0]?.id || "");
+      setDirty(false);
+      setError("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  useEffect(() => { void load(); }, [assemblyId]);
+  const loadSubtitles = async () => {
+    try {
+      const result = await api.assemblySubtitles(assemblyId);
+      setSubtitle(result.track);
+      if (result.track) {
+        setSubtitleCues(result.track.cues);
+        setSubtitleStyle(result.track.style);
+      }
+      setSubtitleDirty(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+  useEffect(() => { void loadSubtitles(); }, [assemblyId]);
+  useEffect(() => {
+    void api.assemblyAiMessages(assemblyId).then((result) => setAiMessages(result.messages)).catch(() => {});
+  }, [assemblyId]);
+
+  const activeRender = assembly?.renders.find((render) => render.status === "queued" || render.status === "running");
+  useEffect(() => {
+    if (!activeRender) return;
+    const timer = window.setInterval(() => { void load(); }, 2000);
+    return () => window.clearInterval(timer);
+  }, [activeRender?.id, activeRender?.status]);
+
+  const activeSubtitle = subtitle?.status === "queued" || subtitle?.status === "running";
+  useEffect(() => {
+    if (!activeSubtitle) return;
+    const timer = window.setInterval(() => { void loadSubtitles(); }, 2000);
+    return () => window.clearInterval(timer);
+  }, [subtitle?.id, subtitle?.status]);
+
+  const selectedIndex = clips.findIndex((clip) => clip.id === selectedId);
+  const selected = clips[selectedIndex];
+  const selectedCut = cutSelection?.clipId === selectedId ? cutSelection : null;
+  const previewTimelineMs = selected
+    ? clipTimelineStartMs(clips, selectedIndex) + Math.max(0, playheadMs - selected.sourceInMs) / clipSpeed(selected)
+    : 0;
+  const activeSubtitleCues = subtitle && subtitlePreviewEnabled
+    ? subtitleCues.filter((cue) => cue.text.trim() && previewTimelineMs >= cue.startMs && previewTimelineMs < cue.endMs)
+    : [];
+  useEffect(() => {
+    setCutSelection(null);
+    setRangeCutFeedback(null);
+  }, [selectedId]);
+  useEffect(() => {
+    const clip = clips.find((item) => item.id === selectedId);
+    if (!clip) return;
+    const target = pendingSeekRef.current ?? clip.sourceInMs;
+    setPlayheadMs(target);
+    const video = videoRef.current;
+    if (video && video.readyState >= 1) {
+      if (Math.abs(video.currentTime * 1000 - target) <= 10) {
+        pendingSeekRef.current = null;
+        seekingRef.current = false;
+        setPlayheadMs(Math.round(video.currentTime * 1000));
+      } else {
+        seekingRef.current = true;
+        video.currentTime = target / 1000;
+      }
+    }
+  }, [selectedId, assembly?.updatedAt]);
+
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.playbackRate = selected ? clipSpeed(selected) : 1;
+  }, [selectedId, selected?.speed]);
+
+  const seekPreview = (ms: number) => {
+    const clipped = Math.max(0, ms);
+    resumeAfterSeekRef.current = false;
+    pendingSeekRef.current = clipped;
+    seekingRef.current = true;
+    setPlayheadMs(clipped);
+    const video = videoRef.current;
+    if (video && !video.paused) video.pause();
+    if (video && video.readyState >= 1) {
+      if (Math.abs(video.currentTime * 1000 - clipped) <= 10) {
+        pendingSeekRef.current = null;
+        seekingRef.current = false;
+        setPlayheadMs(Math.round(video.currentTime * 1000));
+      } else {
+        try {
+          seekingRef.current = true;
+          video.currentTime = clipped / 1000;
+        } catch {
+          // 元数据还没准备好时保留 pending，由 loadedmetadata/canplay 再次执行。
+        }
+      }
+    }
+  };
+
+  const updateClip = (patch: Partial<AssemblyClip>) => {
+    if (!selected) return;
+    setClips((current) => current.map((clip) => clip.id === selected.id ? { ...clip, ...patch } : clip));
+    setDirty(true);
+    setNote("");
+  };
+
+  const moveClip = (direction: -1 | 1) => {
+    if (selectedIndex < 0) return;
+    const target = selectedIndex + direction;
+    if (target < 0 || target >= clips.length) return;
+    const next = [...clips];
+    [next[selectedIndex], next[target]] = [next[target], next[selectedIndex]];
+    setClips(next);
+    setDirty(true);
+  };
+
+  const removeClip = () => {
+    if (!selected) return;
+    const next = clips.filter((clip) => clip.id !== selected.id);
+    setClips(next);
+    if (!next.some((clip) => clip.shotId === selected.shotId)) {
+      setExcludedShotIds((current) => [...new Set([...current, selected.shotId])]);
+    }
+    setSelectedId(next[0]?.id ?? "");
+    setDirty(true);
+  };
+
+  const seekAssemblyTimeline = (timelineMs: number) => {
+    if (clips.length === 0) return;
+    const targetTime = Math.max(0, Math.min(timelineDuration(clips), timelineMs));
+    let targetIndex = clips.length - 1;
+    for (let index = 0; index < clips.length; index += 1) {
+      const start = clipTimelineStartMs(clips, index);
+      const end = start + clipDuration(clips[index]);
+      if (targetTime >= start && targetTime < end) {
+        targetIndex = index;
+        break;
+      }
+    }
+    const targetClip = clips[targetIndex];
+    const start = clipTimelineStartMs(clips, targetIndex);
+    const sourceMs = Math.max(
+      targetClip.sourceInMs,
+      Math.min(targetClip.sourceOutMs, Math.round(targetClip.sourceInMs + (targetTime - start) * clipSpeed(targetClip))),
+    );
+    pendingSeekRef.current = sourceMs;
+    setPlayheadMs(sourceMs);
+    setSelectedId(targetClip.id);
+    if (targetClip.id === selectedId) seekPreview(sourceMs);
+  };
+
+  const restoreExcludedShot = async (shotId: string) => {
+    if (busy) return;
+    setBusy(`restore:${shotId}`); setError(""); setNote("");
+    try {
+      const nextExcluded = excludedShotIds.filter((id) => id !== shotId);
+      await api.saveAssembly(assemblyId, {
+        clips,
+        excludedShotIds: nextExcluded,
+        historyReason: "恢复人工移出的分镜",
+      });
+      const result = await api.resyncAssembly(assemblyId);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setSelectedId(result.assembly.clips.find((clip) => clip.shotId === shotId)?.id ?? result.assembly.clips[0]?.id ?? "");
+      setDirty(false);
+      setNote("已恢复分镜并重新加入总装时间线");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const save = async () => {
+    setBusy("save"); setError(""); setNote("");
+    try {
+      const result = await api.saveAssembly(assemblyId, { clips, excludedShotIds, historyReason: "手工保存剪辑" });
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setDirty(false);
+      setNote("总装已保存");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(""); }
+  };
+
+  const sendAi = async () => {
+    const message = aiInput.trim();
+    if (!message || aiBusy) return;
+    setAiBusy(true); setError("");
+    try {
+      const result = await api.askAssemblyAdvisor(assemblyId, message);
+      setAiMessages(result.messages);
+      setAiInput("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const applyAdvice = async (advice: AssemblyAdvice, adviceKey: string) => {
+    const clipIndex = clips.findIndex((item) => item.id === advice.clipId || item.shotId === advice.shotId || item.shotCode === advice.shotCode);
+    if (clipIndex < 0) {
+      setError(`找不到建议对应的片段：${advice.shotCode ?? advice.clipId ?? "未知"}`);
+      return;
+    }
+    const clip = clips[clipIndex];
+    const parameters = advice.parameters ?? {};
+    const previous = clips;
+    const next = clips.map((item) => ({ ...item, transitionIn: { ...item.transitionIn } }));
+
+    if (advice.action === "trim") {
+      const sourceDuration = clip.sourceDurationMs ?? clip.sourceOutMs;
+      const requestedIn = Number(parameters.sourceInMs ?? clip.sourceInMs);
+      const requestedOut = Number(parameters.sourceOutMs ?? clip.sourceOutMs);
+      const sourceInMs = Math.max(0, Math.min(requestedIn, sourceDuration - 400));
+      const sourceOutMs = Math.max(sourceInMs + 400, Math.min(requestedOut, sourceDuration));
+      next[clipIndex] = { ...next[clipIndex], sourceInMs, sourceOutMs };
+    } else if (advice.action === "remove-range") {
+      const startSourceMs = Math.round(Number(parameters.sourceStartMs));
+      const endSourceMs = Math.round(Number(parameters.sourceEndMs));
+      const confidence = Number(parameters.confidence ?? 0);
+      const conflicts = Array.isArray(parameters.speechConflicts)
+        ? parameters.speechConflicts as { speaker?: string; text?: string; startSourceMs?: number; endSourceMs?: number }[]
+        : [];
+      if (parameters.visualStatus !== "located" || !Number.isFinite(startSourceMs) || !Number.isFinite(endSourceMs)) {
+        setError(String(parameters.visualError ?? "AI 尚未确认画面边界，请用播放头手工设置入点/出点。"));
+        return;
+      }
+      if (startSourceMs - clip.sourceInMs < 400 || clip.sourceOutMs - endSourceMs < 400 || endSourceMs <= startSourceMs) {
+        setError("中段切除必须让前后两段各至少保留 400ms，请先人工微调边界。");
+        return;
+      }
+      const conflictText = conflicts.length > 0
+        ? `\n\n⚠ 将覆盖 ${conflicts.length} 段语音：\n${conflicts.map((item) => `• ${item.speaker ?? "角色"}：${item.text ?? "未命名台词"}（${formatTimecode(Number(item.startSourceMs ?? 0))}–${formatTimecode(Number(item.endSourceMs ?? 0))}）`).join("\n")}`
+        : "";
+      const accepted = window.confirm(
+        `确认切除 ${clip.shotCode} 源视频 ${formatTimecode(startSourceMs)}–${formatTimecode(endSourceMs)}（${((endSourceMs - startSourceMs) / 1000).toFixed(2)} 秒）？\n视觉定位置信度 ${Math.round(confidence * 100)}%。前后内容会拆成两段并以硬切连接。${conflictText}\n\n该操作保存后仍可点“撤销上次剪辑”。`,
+      );
+      if (!accepted) return;
+      const rightId = `acl_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const left = { ...next[clipIndex], sourceOutMs: startSourceMs };
+      const right = {
+        ...next[clipIndex],
+        id: rightId,
+        sourceInMs: endSourceMs,
+        transitionIn: { type: "hard-cut" as const, durationMs: 0 },
+      };
+      next.splice(clipIndex, 1, left, right);
+    } else if (advice.action === "transition") {
+      const type = parameters.type === "fade" ? "fade" : "hard-cut";
+      const durationMs = type === "fade" ? Math.max(80, Math.min(1500, Number(parameters.durationMs ?? 300))) : 0;
+      next[clipIndex] = { ...next[clipIndex], transitionIn: { type, durationMs } };
+    } else if (advice.action === "speed") {
+      const speed = Math.max(0.25, Math.min(4, Number(parameters.rate ?? 1)));
+      next[clipIndex] = { ...next[clipIndex], speed };
+    } else if (advice.action === "reorder" && Number.isInteger(Number(parameters.targetIndex))) {
+      const target = Math.max(0, Math.min(clips.length - 1, Number(parameters.targetIndex)));
+      const [moved] = next.splice(clipIndex, 1);
+      next.splice(target, 0, moved);
+    } else {
+      setError("这类建议需要人工判断，系统不会自动应用。");
+      return;
+    }
+
+    setApplyingAdvice(adviceKey);
+    setError("");
+    setClips(next);
+    setDirty(true);
+    setSelectedId(clip.id);
+    try {
+      const result = await api.saveAssembly(assemblyId, { clips: next, excludedShotIds, historyReason: `AI 建议：${advice.instruction}` });
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setDirty(false);
+      setAppliedAdvice((current) => new Set(current).add(adviceKey));
+      setNote(`已应用并保存 AI 建议：${clip.shotCode}`);
+      window.setTimeout(() => setNote(""), 3500);
+    } catch (error) {
+      setClips(previous);
+      setDirty(false);
+      setError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setApplyingAdvice("");
+    }
+  };
+
+  const autoTrim = async () => {
+    if (dirty && !confirm("自动修剪会基于当前保存版本更新入点/出点，未保存修改会丢失。继续？")) return;
+    setBusy("trim"); setError(""); setNote("");
+    try {
+      const result = await api.autoTrimAssembly(assemblyId);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setDirty(false);
+      const count = result.changes.length;
+      setNote(count > 0 ? `自动修剪了 ${count} 个片段，只处理片头/片尾黑帧和冻结帧` : "未检测到需要自动删除的黑帧或冻结帧");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(""); }
+  };
+
+  const resync = async () => {
+    if (dirty && !confirm("重新同步会以当前优选视频为准，已有修改未保存。继续？")) return;
+    setBusy("resync"); setError(""); setNote("");
+    try {
+      const result = await api.resyncAssembly(assemblyId);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setSelectedId(result.assembly.clips[0]?.id ?? "");
+      setDirty(false);
+      setNote("已同步最新优选视频");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(""); }
+  };
+
+  const runQc = async () => {
+    setBusy("qc"); setError(""); setNote("");
+    try {
+      const result = await api.qcAssembly(assemblyId);
+      setAssembly(result.assembly);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setNote(result.report.ok ? "QC 通过，可以渲染" : `QC 未通过：${result.report.issues.filter((issue) => issue.level === "error").length} 个错误`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(""); }
+  };
+
+  const render = async () => {
+    if (dirty) {
+      setError("请先保存当前剪辑清单，再提交渲染。");
+      return;
+    }
+    setBusy("render"); setError(""); setNote("");
+    try {
+      const result = await api.renderAssembly(assemblyId);
+      window.dispatchEvent(new CustomEvent("starforge:assembly-render-created", {
+        detail: {
+          ...result.render,
+          assemblyTitle: assembly?.title ?? "",
+          dramaTitle: assembly?.dramaTitle ?? "",
+          episodeCode: assembly?.episodeCode ?? "",
+          episodeTitle: assembly?.episodeTitle ?? "",
+        },
+      }));
+      await load();
+      setNote("已加入后台渲染队列，可以离开本页面继续其他工作");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(""); }
+  };
+
+  const updateCutSelection = (startMs: number | null, endMs: number | null) => {
+    if (!selected) return;
+    setCutSelection({ clipId: selected.id, startMs, endMs });
+    setRangeCutFeedback(null);
+    setError("");
+  };
+
+  const setCutStartFromPlayhead = () => {
+    if (!selected) return;
+    const startMs = Math.max(selected.sourceInMs, Math.min(selected.sourceOutMs - 80, playheadMs));
+    updateCutSelection(startMs, selectedCut?.endMs != null && selectedCut.endMs > startMs ? selectedCut.endMs : null);
+  };
+
+  const setCutEndFromPlayhead = () => {
+    if (!selected) return;
+    if (selectedCut?.startMs == null) {
+      setError("请先把播放头移到要删除画面的开始位置，并点击“设为切除起点”。");
+      return;
+    }
+    const endMs = Math.min(selected.sourceOutMs, Math.max(selected.sourceInMs + 80, playheadMs));
+    if (endMs <= selectedCut.startMs) {
+      setError("切除终点必须晚于切除起点，请向后移动播放头。");
+      return;
+    }
+    updateCutSelection(selectedCut.startMs, endMs);
+  };
+
+  const applySelectedCut = async () => {
+    if (!selected || selectedCut?.startMs == null || selectedCut.endMs == null || rangeCutBusy) return;
+    const request = {
+      startSourceMs: selectedCut.startMs,
+      endSourceMs: selectedCut.endMs,
+    };
+    setRangeCutBusy(true); setRangeCutFeedback(null); setError(""); setNote("");
+    try {
+      // 区间切除必须基于用户眼前的时间线，而不是数据库中可能较旧的 EDL。
+      // 先自动保存尚未提交的入点、出点、顺序等编辑，再执行删除。
+      if (dirty) {
+        const savedCurrent = await api.saveAssembly(assemblyId, {
+          clips,
+          excludedShotIds,
+          historyReason: "区间切除前自动保存当前时间线",
+        });
+        setAssembly(savedCurrent.assembly);
+        setClips(savedCurrent.assembly.clips);
+        setExcludedShotIds(savedCurrent.assembly.excludedShotIds ?? []);
+        setDirty(false);
+      }
+      let result = await api.removeAssemblyClipRange(assemblyId, selected.id, request);
+      if (!result.applied && result.requiresConfirmation) {
+        const detail = result.conflicts.map((item) => `• ${item.speaker}：${item.text || "未命名语音"}（${formatTimecode(item.startSourceMs)}–${formatTimecode(item.endSourceMs)}）`).join("\n");
+        const accepted = window.confirm(`所选区间覆盖 ${result.conflicts.length} 段对白/旁白：\n${detail}\n\n继续会同时删除这些声音。仍要切除吗？`);
+        if (!accepted) return;
+        result = await api.removeAssemblyClipRange(assemblyId, selected.id, { ...request, confirmSpeech: true });
+      }
+      if (!result.applied || !result.assembly) return;
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setDirty(false);
+      setCutSelection(null);
+      const keptIndex = result.assembly.clips.findIndex((clip) => clip.id === selected.id);
+      const kept = result.assembly.clips[keptIndex >= 0 ? keptIndex : 0];
+      if (kept) {
+        const joinPreviewMs = result.mode === "middle" || result.mode === "tail"
+          ? Math.max(kept.sourceInMs, kept.sourceOutMs - 650)
+          : kept.sourceInMs;
+        pendingSeekRef.current = joinPreviewMs;
+        setPlayheadMs(joinPreviewMs);
+        setSelectedId(kept.id);
+      }
+      const successMessage = `删除成功：${selected.shotCode} 已缩短 ${((result.removedDurationMs ?? 0) / 1000).toFixed(2)} 秒。播放头已定位到接缝前，播放即可连续检查保留下来的前后画面。`;
+      setRangeCutFeedback({ kind: "success", text: successMessage });
+      setNote(successMessage);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : String(e);
+      setRangeCutFeedback({ kind: "error", text: `未能删除：${message}` });
+      setError(message);
+    } finally {
+      setRangeCutBusy(false);
+    }
+  };
+
+  const runDirector = async () => {
+    if (aiBusy) return;
+    if (dirty) {
+      setError("请先保存当前手工剪辑，再运行全剧审片，避免覆盖未保存修改。");
+      return;
+    }
+    setAiBusy(true); setError(""); setNote("");
+    try {
+      const result = await api.runAssemblyDirector(assemblyId);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setAiMessages(result.messages);
+      setDirty(false);
+      setNote(`全剧审片完成：已安全应用 ${result.summary.applied.length} 项，保护性跳过 ${result.summary.skipped.length} 项。`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const undoLastEdit = async () => {
+    if (!assembly?.canUndo || busy) return;
+    setBusy("undo"); setError(""); setNote("");
+    try {
+      const result = await api.undoAssembly(assemblyId);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setSelectedId((current) => result.assembly.clips.some((clip) => clip.id === current) ? current : (result.assembly.clips[0]?.id ?? ""));
+      setDirty(false);
+      setAppliedAdvice(new Set());
+      setNote(`已撤销：${result.undoneReason}`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const applySubtitleTrack = (track: AssemblySubtitleTrack) => {
+    setSubtitle(track);
+    setSubtitleCues(track.cues);
+    setSubtitleStyle(track.style);
+    setSubtitleDirty(false);
+  };
+
+  const generateSubtitles = async () => {
+    if (subtitleDirty && !window.confirm("重新生成会覆盖尚未保存的字幕修改，继续？")) return;
+    setSubtitleBusy("generate"); setError(""); setNote("");
+    try {
+      const result = await api.generateAssemblySubtitles(assemblyId);
+      applySubtitleTrack(result.track);
+      setSubtitlePreviewEnabled(true);
+      if (result.track.cues[0]) seekAssemblyTimeline(result.track.cues[0].startMs + 30);
+      setNote(result.track.cues.length > 0
+        ? `已从分镜对白与旁白生成 ${result.track.cues.length} 条字幕底稿`
+        : "字幕底稿已建立，但当前分镜没有结构化对白或旁白，可以手动添加。"
+      );
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setSubtitleBusy(""); }
+  };
+
+  const saveSubtitles = async (): Promise<AssemblySubtitleTrack | null> => {
+    if (!subtitle) return null;
+    setSubtitleBusy("save"); setError(""); setNote("");
+    try {
+      const result = await api.saveAssemblySubtitles(assemblyId, { cues: subtitleCues, style: subtitleStyle });
+      applySubtitleTrack(result.track);
+      setNote("字幕文本、时间和样式已保存，同时更新了 SRT/ASS 文件");
+      return result.track;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return null;
+    } finally { setSubtitleBusy(""); }
+  };
+
+  const renderSubtitles = async () => {
+    setSubtitleBusy("render"); setError(""); setNote("");
+    try {
+      if (subtitleDirty) {
+        const saved = await api.saveAssemblySubtitles(assemblyId, { cues: subtitleCues, style: subtitleStyle });
+        applySubtitleTrack(saved.track);
+      }
+      const result = await api.renderAssemblySubtitles(assemblyId);
+      applySubtitleTrack(result.track);
+      window.dispatchEvent(new CustomEvent("starforge:assembly-subtitle-created", { detail: result.track }));
+      setNote("字幕版已进入后台烧录队列，可以离开本页面继续其他工作");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setSubtitleBusy(""); }
+  };
+
+  const updateSubtitleCue = (id: string, patch: Partial<AssemblySubtitleCue>) => {
+    setSubtitleCues((current) => current.map((cue) => cue.id === id ? { ...cue, ...patch } : cue));
+    setSubtitleDirty(true);
+  };
+
+  const addSubtitleCue = () => {
+    const startMs = subtitleCues.reduce((max, cue) => Math.max(max, cue.endMs), 0) + 200;
+    setSubtitleCues((current) => [...current, {
+      id: `manual_${Date.now()}`,
+      kind: "dialogue",
+      speaker: "",
+      text: "",
+      startMs,
+      endMs: startMs + 2000,
+      shotId: "",
+      shotCode: "手动",
+    }]);
+    setSubtitleDirty(true);
+  };
+
+  if (!assembly) return <><h1>总装</h1>{error && <div className="err-box">{error}</div>}</>;
+
+  const qc = assembly.qc;
+  const durationMs = timelineDuration(clips);
+
+  return (
+    <>
+      <div className="crumbs"><a href="#/assembly">总装</a> / <span>{assembly.episodeCode}</span></div>
+      <div className="between" style={{ alignItems: "flex-start", gap: 18 }}>
+        <div>
+          <h1>{assembly.episodeCode} {assembly.episodeTitle}</h1>
+          <p className="sub">{assembly.dramaTitle} · {assembly.canvas.width}×{assembly.canvas.height} · {assembly.canvas.fps}fps · {clips.length} 个片段 · {formatDuration(durationMs)}</p>
+        </div>
+        <div className="row" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
+          <button disabled={busy !== ""} onClick={() => void resync()}>同步最新优选素材</button>
+          <button disabled={busy !== ""} onClick={() => void autoTrim()}>{busy === "trim" ? "分析中…" : "自动修剪头尾"}</button>
+          <button disabled={busy !== "" || !assembly.canUndo} onClick={() => void undoLastEdit()}>{busy === "undo" ? "撤销中…" : "撤销上次剪辑"}</button>
+          <button disabled={busy !== ""} onClick={() => void runQc()}>{busy === "qc" ? "检查中…" : "运行 QC"}</button>
+          <button disabled={busy !== "" || !dirty} onClick={() => void save()}>{busy === "save" ? "保存中…" : "保存剪辑"}</button>
+          <button className="primary" disabled={busy !== "" || activeRender !== undefined} onClick={() => void render()}>
+            {activeRender ? `渲染中 ${activeRender.progress == null ? "" : `${Math.round(activeRender.progress * 100)}%`}` : "渲染成片"}
+          </button>
+        </div>
+      </div>
+
+      {error && <div className="err-box">{error}</div>}
+      {note && <div className="hint" style={{ color: "#3ecf8e" }}>{note}</div>}
+      <div className="assembly-steps">
+        <span><b>1</b> 同步优选素材</span>
+        <span><b>2</b> 调整片段或应用 AI 建议</span>
+        <span><b>3</b> 保存剪辑</span>
+        <span><b>4</b> 运行 QC</span>
+        <span><b>5</b> 渲染成片</span>
+        <span><b>6</b> 生成并校对字幕</span>
+        <span><b>7</b> 导出成片</span>
+      </div>
+      {qc && !qc.ok && (
+        <div className="err-box">
+          <strong>QC 未通过</strong>
+          {qc.issues.filter((issue) => issue.level === "error").map((issue) => <div key={`${issue.code}-${issue.clipId ?? issue.shotId ?? ""}`}>• {issue.message}</div>)}
+        </div>
+      )}
+      {qc?.ok && (qc.excludedShots?.length ?? 0) > 0 && (
+        <div className="qc-excluded-note">
+          <strong>QC 已通过</strong>
+          <span>{qc.excludedShots!.map((shot) => `${shot.code} ${shot.title}`).join("、")} 为人工移出，不计作素材缺失。</span>
+        </div>
+      )}
+
+      <div className="assembly-workspace">
+        <div className="card assembly-clip-list">
+          <div className="between"><h2>镜头顺序</h2><span className="hint">{clips.length} 段</span></div>
+          {clips.map((clip, index) => {
+            const fragment = fragmentLabel(clips, clip);
+            return (
+              <button key={clip.id} className={`assembly-clip-row${clip.id === selectedId ? " active" : ""}`} onClick={() => setSelectedId(clip.id)}>
+                <span className="assembly-clip-index">{String(index + 1).padStart(2, "0")}</span>
+                <span className="assembly-clip-name"><strong>{clip.shotCode}</strong> {clip.shotTitle}{fragment && <small>{fragment}</small>}</span>
+                <span className="hint">{formatDuration(clipDuration(clip))}</span>
+              </button>
+            );
+          })}
+          {clips.length === 0 && <div className="empty">没有可用片段，请先同步素材。</div>}
+          {assembly.excludedShots.filter((shot) => excludedShotIds.includes(shot.id)).length > 0 && (
+            <div className="excluded-shot-list">
+              <strong>已人工移出</strong>
+              {assembly.excludedShots.filter((shot) => excludedShotIds.includes(shot.id)).map((shot) => (
+                <div key={shot.id}>
+                  <span><b>{shot.code}</b>{shot.title}</span>
+                  <button className="ghost" disabled={busy !== ""} onClick={() => void restoreExcludedShot(shot.id)}>
+                    {busy === `restore:${shot.id}` ? "恢复中…" : "恢复到总装"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {excludedShotIds.length > assembly.excludedShots.length && <div className="hint">有分镜已移出，保存后将登记为人工排除。</div>}
+        </div>
+
+        <div className="card assembly-preview">
+          <div className="between assembly-preview-head">
+            <h2>片段预览</h2>
+            {subtitle && (
+              <label className="subtitle-preview-toggle">
+                <input type="checkbox" checked={subtitlePreviewEnabled} onChange={(event) => setSubtitlePreviewEnabled(event.target.checked)} />
+                <span>字幕预览</span>
+              </label>
+            )}
+          </div>
+          {selected ? (
+            <>
+              <div className="assembly-video-stage">
+                <video
+                  ref={videoRef}
+                  key={selected.assetId}
+                  src={`/api/assets/${selected.assetId}/file`}
+                  controls
+                  preload="auto"
+                onTimeUpdate={(event) => {
+                  // seek 期间浏览器常先发旧时间（通常是 0）的 timeupdate，必须忽略，
+                  // 否则界面会立刻跳回开头，造成“点了但没生效”的假象。
+                  if (seekingRef.current || pendingSeekRef.current !== null) return;
+                  const currentMs = Math.round(event.currentTarget.currentTime * 1000);
+                  if (currentMs >= selected.sourceOutMs - 24) {
+                    const nextClip = clips[selectedIndex + 1];
+                    if (nextClip) {
+                      const shouldResume = !event.currentTarget.paused;
+                      pendingSeekRef.current = nextClip.sourceInMs;
+                      seekingRef.current = true;
+                      resumeAfterSeekRef.current = shouldResume;
+                      setPlayheadMs(nextClip.sourceInMs);
+                      setSelectedId(nextClip.id);
+                    } else {
+                      event.currentTarget.pause();
+                      event.currentTarget.currentTime = selected.sourceInMs / 1000;
+                      setPlayheadMs(selected.sourceInMs);
+                    }
+                    return;
+                  }
+                  setPlayheadMs(currentMs);
+                }}
+                onLoadedMetadata={(event) => {
+                  const target = pendingSeekRef.current ?? selected.sourceInMs;
+                  event.currentTarget.playbackRate = clipSpeed(selected);
+                  if (Math.abs(event.currentTarget.currentTime * 1000 - target) <= 10) {
+                    pendingSeekRef.current = null;
+                    seekingRef.current = false;
+                    setPlayheadMs(target);
+                    if (resumeAfterSeekRef.current) {
+                      resumeAfterSeekRef.current = false;
+                      void event.currentTarget.play().catch(() => {});
+                    }
+                  } else {
+                    seekingRef.current = true;
+                    event.currentTarget.currentTime = target / 1000;
+                  }
+                }}
+                onCanPlay={(event) => {
+                  const target = pendingSeekRef.current;
+                  if (target === null) return;
+                  if (Math.abs(event.currentTarget.currentTime * 1000 - target) <= 10) {
+                    pendingSeekRef.current = null;
+                    seekingRef.current = false;
+                    setPlayheadMs(Math.round(event.currentTarget.currentTime * 1000));
+                    if (resumeAfterSeekRef.current) {
+                      resumeAfterSeekRef.current = false;
+                      void event.currentTarget.play().catch(() => {});
+                    }
+                    return;
+                  }
+                  seekingRef.current = true;
+                  event.currentTarget.currentTime = target / 1000;
+                }}
+                onSeeked={(event) => {
+                  const actualMs = Math.round(event.currentTarget.currentTime * 1000);
+                  // 如果浏览器落到关键帧附近，继续把 pending 目标设回去，直到真正命中。
+                  const target = pendingSeekRef.current;
+                  if (target !== null && Math.abs(actualMs - target) > 80) {
+                    event.currentTarget.currentTime = target / 1000;
+                    return;
+                  }
+                  pendingSeekRef.current = null;
+                  seekingRef.current = false;
+                  setPlayheadMs(actualMs);
+                  if (resumeAfterSeekRef.current) {
+                    resumeAfterSeekRef.current = false;
+                    void event.currentTarget.play().catch(() => {});
+                  }
+                  }}
+                />
+                {subtitlePreviewEnabled && subtitle && (
+                  <div
+                    className={`assembly-live-subtitles${subtitle.stale ? " stale" : ""}`}
+                    style={{ bottom: `${Math.max(5, Math.min(38, subtitleStyle.marginBottom / Math.max(1, assembly.canvas.height) * 100))}%` }}
+                    aria-label="字幕实时预览"
+                  >
+                    {activeSubtitleCues.map((cue) => (
+                      <div
+                        key={cue.id}
+                        className={`assembly-live-subtitle ${cue.kind}`}
+                        style={{
+                          color: cue.kind === "narration" ? subtitleStyle.narrationColor : subtitleStyle.primaryColor,
+                          fontFamily: subtitleStyle.fontName,
+                          fontSize: `${Math.max(14, Math.min(38, subtitleStyle.fontSize * .58))}px`,
+                          maxWidth: `${Math.max(8, Math.min(30, subtitleStyle.maxCharsPerLine))}em`,
+                          textShadow: `0 1px ${Math.max(1, subtitleStyle.outlineWidth * .7)}px ${subtitleStyle.outlineColor}, 0 1px ${Math.max(2, subtitleStyle.outlineWidth * 1.4)}px ${subtitleStyle.outlineColor}, 1px 0 ${subtitleStyle.outlineColor}, -1px 0 ${subtitleStyle.outlineColor}`,
+                        }}
+                      >
+                        {subtitleStyle.showSpeaker && cue.kind === "dialogue" && cue.speaker.trim() ? `${cue.speaker.trim()}：` : ""}{cue.text}
+                      </div>
+                    ))}
+                    {subtitle.stale && <span className="subtitle-preview-stale">时间线已变化 · 请重新生成字幕底稿</span>}
+                  </div>
+                )}
+              </div>
+              <div className="preview-scrubber-wrap">
+                <input
+                  className="preview-scrubber"
+                  type="range"
+                  min={selected.sourceInMs}
+                  max={Math.max(selected.sourceInMs + 1, selected.sourceOutMs)}
+                  step={1}
+                  value={Math.max(selected.sourceInMs, Math.min(selected.sourceOutMs, playheadMs))}
+                  onChange={(event) => seekPreview(Number(event.target.value))}
+                />
+                <div className="preview-timecode">
+                  <span>源 {formatTimecode(playheadMs)}</span>
+                  <span>总装 {formatTimecode(previewTimelineMs)}</span>
+                  <span>片段尾 {formatTimecode(selected.sourceOutMs)}</span>
+                </div>
+              </div>
+              <div className="between" style={{ marginTop: 8 }}>
+                <strong>{selected.shotCode} {selected.shotTitle}</strong>
+                <span className="hint">原片 {formatTimecode(selected.sourceDurationMs ?? 0)}</span>
+              </div>
+              <div className="trim-section-label">片段头尾裁剪</div>
+              <div className="row trim-actions">
+                <button onClick={() => seekPreview(selected.sourceInMs)}>跳到入点</button>
+                <button onClick={() => updateClip({ sourceInMs: Math.min(playheadMs, selected.sourceOutMs - 400) })}>当前设为入点</button>
+                <button onClick={() => updateClip({ sourceOutMs: Math.max(playheadMs, selected.sourceInMs + 400) })}>当前设为出点</button>
+              </div>
+            </>
+          ) : <div className="empty">选择一个片段开始调整。</div>}
+        </div>
+
+        <div className="card assembly-inspector">
+          <h2>片段设置</h2>
+          {selected ? (
+            <>
+              <label className="assembly-field">入点（毫秒）
+                <input type="number" value={selected.sourceInMs} onChange={(e) => updateClip({ sourceInMs: Number(e.target.value) })} />
+                <span className="timecode-value">{formatTimecode(selected.sourceInMs)}</span>
+              </label>
+              <label className="assembly-field">出点（毫秒）
+                <input type="number" value={selected.sourceOutMs} onChange={(e) => updateClip({ sourceOutMs: Number(e.target.value) })} />
+                <span className="timecode-value">{formatTimecode(selected.sourceOutMs)}</span>
+              </label>
+              <label className="assembly-field">播放头（毫秒）
+                <input type="number" value={playheadMs} onChange={(e) => seekPreview(Number(e.target.value))} />
+                <span className="timecode-value">{formatTimecode(playheadMs)}</span>
+              </label>
+              <div className="hint">片段保留：{formatDuration(clipDuration(selected))}（原片 {formatDuration(selected.sourceOutMs - selected.sourceInMs)}，{clipSpeed(selected).toFixed(2)}×）</div>
+              <label className="assembly-field">播放速度（倍速）
+                <input type="number" min={0.25} max={4} step={0.05} value={clipSpeed(selected)}
+                  onChange={(e) => updateClip({ speed: Math.max(0.25, Math.min(4, Number(e.target.value) || 1)) })} />
+              </label>
+              <div className="row speed-presets">
+                {[0.8, 1, 1.2, 1.5, 2].map((speed) => (
+                  <button key={speed} className={clipSpeed(selected) === speed ? "primary" : "ghost"}
+                    onClick={() => updateClip({ speed })}>{speed}×</button>
+                ))}
+              </div>
+              <label className="assembly-field">入片转场
+                <select value={selected.transitionIn.type} onChange={(e) => updateClip({ transitionIn: { type: e.target.value as "hard-cut" | "fade", durationMs: e.target.value === "fade" ? Math.max(250, selected.transitionIn.durationMs) : 0 } })}>
+                  <option value="hard-cut">硬切</option>
+                  <option value="fade">交叉溶解</option>
+                </select>
+              </label>
+              {selected.transitionIn.type === "fade" && (
+                <label className="assembly-field">溶解时长（毫秒）<input type="number" min={80} max={1500} value={selected.transitionIn.durationMs} onChange={(e) => updateClip({ transitionIn: { type: "fade", durationMs: Number(e.target.value) } })} /></label>
+              )}
+              <div className="row" style={{ marginTop: 12 }}>
+                <button onClick={() => moveClip(-1)} disabled={selectedIndex <= 0}>上移</button>
+                <button onClick={() => moveClip(1)} disabled={selectedIndex < 0 || selectedIndex >= clips.length - 1}>下移</button>
+                <button className="ghost" onClick={removeClip}>移出总装</button>
+              </div>
+              <p className="hint">移出总装只影响 EDL，不删除源视频和分镜优选状态。</p>
+            </>
+          ) : <div className="empty">尚未选择片段。</div>}
+        </div>
+      </div>
+
+      <div className="card assembly-edit-timeline">
+        <div className="between assembly-timeline-heading">
+          <div><h2>剪辑时间线</h2><span>点击片段选择镜头；拖动下方播放头时，上方画面会同步移动</span></div>
+          <strong>{formatDuration(durationMs)}</strong>
+        </div>
+        <div className="assembly-timeline">
+          {clips.map((clip, index) => {
+            // 25px/秒保持真实时长比例；删除区间后，时间线会按删掉的时长立即收缩。
+            const width = Math.max(40, clipDuration(clip) / 40);
+            const fragment = fragmentLabel(clips, clip);
+            return (
+              <button key={clip.id} className={`assembly-timeline-clip${clip.id === selectedId ? " active" : ""}`}
+                style={{ flex: `0 0 ${width}px` }}
+                onPointerDown={(event) => {
+                  event.preventDefault();
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+                  const targetMs = Math.round(clip.sourceInMs + (clip.sourceOutMs - clip.sourceInMs) * ratio);
+                  pendingSeekRef.current = targetMs;
+                  setPlayheadMs(targetMs);
+                  setSelectedId(clip.id);
+                  if (clip.id === selectedId) seekPreview(targetMs);
+                }}>
+                <span>{String(index + 1).padStart(2, "0")} · {clip.shotCode}</span>
+                <small>{formatDuration(clipDuration(clip))} · {clipSpeed(clip).toFixed(2)}×</small>
+                {fragment && <em className="fragment-label">{fragment}</em>}
+                {clip.transitionIn.type === "fade" && <em>溶解 {clip.transitionIn.durationMs}ms</em>}
+                {clip.id === selectedId && selected && (
+                  <i className="assembly-timeline-playhead" style={{
+                    left: `${Math.max(0, Math.min(100, (playheadMs - selected.sourceInMs) / Math.max(1, selected.sourceOutMs - selected.sourceInMs) * 100))}%`,
+                  }} />
+                )}
+              </button>
+            );
+          })}
+        </div>
+        {selected && (
+          <div className="assembly-cut-editor">
+            <div className="assembly-cut-editor-title">
+              <strong>{selected.shotCode} {selected.shotTitle}</strong>
+              <span>当前片段 {formatDuration(clipDuration(selected))} · 源视频 {formatTimecode(selected.sourceDurationMs ?? selected.sourceOutMs)}</span>
+            </div>
+            <TimelineTrimEditor
+              clip={selected}
+              playheadMs={playheadMs}
+              onSeek={seekPreview}
+              onChange={updateClip}
+              cutStartMs={selectedCut?.startMs}
+              cutEndMs={selectedCut?.endMs}
+              onCutChange={updateCutSelection}
+            />
+            <div className={`range-cut-workbench${selectedCut?.startMs != null && selectedCut.endMs != null ? " ready" : ""}`}>
+              <div className="range-cut-head">
+                <div><strong>删除时间线选区</strong><span>先移动白色播放头，再依次设置红色选区的起点和终点</span></div>
+                {selectedCut && <button className="ghost" onClick={() => setCutSelection(null)}>清除选区</button>}
+              </div>
+              <div className="range-cut-steps">
+                <button className={selectedCut?.startMs != null ? "done" : ""} onClick={setCutStartFromPlayhead}>
+                  <b>1</b><span>{selectedCut?.startMs != null ? formatTimecode(selectedCut.startMs) : "设为删除起点"}</span>
+                </button>
+                <i>→</i>
+                <button className={selectedCut?.endMs != null ? "done" : ""} onClick={setCutEndFromPlayhead}>
+                  <b>2</b><span>{selectedCut?.endMs != null ? formatTimecode(selectedCut.endMs) : "设为删除终点"}</span>
+                </button>
+                <button
+                  className="range-cut-apply"
+                  disabled={rangeCutBusy || selectedCut?.startMs == null || selectedCut.endMs == null}
+                  onClick={() => void applySelectedCut()}
+                >
+                  {rangeCutBusy ? "删除中…" : selectedCut?.startMs != null && selectedCut.endMs != null ? `删除选中 ${((selectedCut.endMs - selectedCut.startMs) / 1000).toFixed(2)}s` : "删除选中区域"}
+                </button>
+              </div>
+              <p>删除后红色区域会从时间线上消失，左右保留段自动紧贴并连续播放；未保存的时间线调整会先自动保存。若覆盖对白或旁白，删除前仍会单独提醒。</p>
+              {rangeCutFeedback && <div className={`range-cut-feedback ${rangeCutFeedback.kind}`}>{rangeCutFeedback.text}</div>}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="card assembly-ai-card">
+        <div className="between">
+          <div>
+            <h2 style={{ marginBottom: 3 }}>AI 总装导演</h2>
+            <div className="hint">描述你看到的问题；若要切掉中间一段，可写“SH003 中间人物转身后停顿太久，只切掉这段、前后保留”，系统会读取真实视频定位边界并保护台词。</div>
+          </div>
+          <div className="row">
+            {aiBusy && <span className="tag warn">正在逐镜审片并核验应用…</span>}
+            <button className="primary" disabled={aiBusy || dirty} onClick={() => void runDirector()}>
+              {aiBusy ? "全剧审片中…" : "全剧审片并安全应用"}
+            </button>
+          </div>
+        </div>
+        <div className="assembly-ai-quick">
+          {[
+            "检查所有分镜衔接是否连贯",
+            "找出节奏拖沓和精神重复的地方",
+            "哪些切点适合硬切，哪些适合短溶解",
+            "给我一版优先调整顺序",
+          ].map((prompt) => (
+            <button key={prompt} className="ghost" disabled={aiBusy} onClick={() => setAiInput(prompt)}>{prompt}</button>
+          ))}
+        </div>
+        <div className="assembly-ai-messages">
+          {aiMessages.length === 0 && <div className="empty">还没有对话。先描述一个剪辑问题。</div>}
+          {aiMessages.map((message) => (
+            <div key={message.id} className={`assembly-ai-message ${message.role}`}>
+              <div className="assembly-ai-role">{message.role === "user" ? "你" : "AI 总装导演"}</div>
+              <div className="assembly-ai-content">{message.content}</div>
+              {message.role === "assistant" && message.payload?.reviewCoverage && (
+                <div className="assembly-review-coverage">
+                  {([
+                    ["continuity", "全镜头连贯性", message.payload.reviewCoverage.continuity],
+                    ["pace", "节奏拖沓与精神重复", message.payload.reviewCoverage.paceAndRepetition],
+                  ] as const).map(([key, label, check]) => (
+                    <div key={key} className={`assembly-review-check ${check.status}`}>
+                      <div><strong>{label}</strong><span>{check.status === "passed" ? "已检查 · 通过" : check.status === "issues" ? "已检查 · 发现问题" : "未完整检查"}</span></div>
+                      <p>{check.summary || "AI 未提供独立结论"}</p>
+                      <small>覆盖 {check.checkedClipCount} 个分镜 · {check.checkedBoundaryCount} 个相邻切点{check.affectedShotCodes.length > 0 ? ` · 涉及 ${check.affectedShotCodes.join("、")}` : ""}</small>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {message.role === "assistant" && message.payload?.application && (
+                <div className="assembly-application-summary">
+                  <strong>执行结果</strong>
+                  <span>已安全应用 {message.payload.application.appliedCount} 项</span>
+                  <span>保护性跳过 {message.payload.application.skippedCount} 项</span>
+                  <small>所有改动均已保存，可通过“撤销上次剪辑”恢复。</small>
+                </div>
+              )}
+              {message.role === "assistant" && message.payload?.suggestions?.map((advice, index) => {
+                const target = clips.find((clip) => clip.id === advice.clipId || clip.shotId === advice.shotId || clip.shotCode === advice.shotCode);
+                const parameters = advice.parameters ?? {};
+                const canApply = advice.action === "trim" || advice.action === "transition" || advice.action === "speed"
+                  || (advice.action === "reorder" && parameters.targetIndex !== undefined)
+                  || (advice.action === "remove-range" && parameters.visualStatus === "located" && parameters.sourceStartMs !== undefined && parameters.sourceEndMs !== undefined);
+                const confidence = Number(parameters.confidence ?? 0);
+                const conflicts = Array.isArray(parameters.speechConflicts)
+                  ? parameters.speechConflicts as { speaker?: string; text?: string; startSourceMs?: number; endSourceMs?: number }[]
+                  : [];
+                const evidence = Array.isArray(parameters.evidence)
+                  ? parameters.evidence as { label: string; sourceTimeMs: number; url: string }[]
+                  : [];
+                const actionLabel = advice.action === "remove-range" ? "中段切除" : advice.action;
+                const applicationStatus = String(parameters.applicationStatus ?? "");
+                const persistedApplied = applicationStatus === "applied";
+                return (
+                  <div className="assembly-advice" key={`${message.id}-${index}`}>
+                    <div className="between">
+                      <strong>{advice.shotCode ?? target?.shotCode ?? "时间线"} · {advice.instruction}</strong>
+                      <span className="tag accent">{actionLabel}</span>
+                    </div>
+                    <div className="hint">{advice.reason}</div>
+                    {applicationStatus === "skipped" && (
+                      <div className="assembly-advice-skipped"><strong>未自动应用</strong><span>{String(parameters.applicationReason ?? "未达到安全自动执行条件")}</span></div>
+                    )}
+                    {advice.action === "remove-range" && parameters.visualStatus === "located" && (
+                      <div className="assembly-visual-result">
+                        <div className="assembly-visual-metrics">
+                          <span><b>源视频区间</b> {formatTimecode(Number(parameters.sourceStartMs))}–{formatTimecode(Number(parameters.sourceEndMs))}</span>
+                          <span><b>切除</b> {(Number(parameters.removedDurationMs ?? 0) / 1000).toFixed(2)} 秒</span>
+                          <span className={confidence >= .82 ? "confidence-high" : "confidence-low"}><b>置信度</b> {Math.round(confidence * 100)}%</span>
+                          <span><b>连接</b> 前后硬切</span>
+                        </div>
+                        {Boolean(parameters.rationale) && <div className="hint">视觉依据：{String(parameters.rationale)}</div>}
+                        {conflicts.length > 0 && (
+                          <div className="assembly-speech-warning">
+                            <strong>语音保护：该区间覆盖 {conflicts.length} 段对白/旁白，应用前必须再次确认</strong>
+                            {conflicts.map((item, conflictIndex) => (
+                              <div key={conflictIndex}>{item.speaker ?? "角色"}：{item.text || "未命名台词"} · {formatTimecode(Number(item.startSourceMs ?? 0))}–{formatTimecode(Number(item.endSourceMs ?? 0))}</div>
+                            ))}
+                          </div>
+                        )}
+                        {evidence.length > 0 && (
+                          <div className="assembly-evidence-grid">
+                            {evidence.map((frame) => (
+                              <button key={`${frame.label}-${frame.sourceTimeMs}`} type="button" onClick={() => {
+                                if (!target) return;
+                                pendingSeekRef.current = frame.sourceTimeMs;
+                                setPlayheadMs(frame.sourceTimeMs);
+                                setSelectedId(target.id);
+                                if (target.id === selectedId) seekPreview(frame.sourceTimeMs);
+                              }}>
+                                <img src={frame.url} alt={`${frame.label} ${formatTimecode(frame.sourceTimeMs)}`} />
+                                <span>{frame.label}<small>{formatTimecode(frame.sourceTimeMs)}</small></span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {advice.action === "remove-range" && parameters.visualStatus === "needs-manual" && (
+                      <div className="assembly-speech-warning"><strong>未自动执行</strong>：{String(parameters.visualError ?? "视觉证据不足，请人工定位边界")}</div>
+                    )}
+                    <div className="row" style={{ marginTop: 7 }}>
+                      {target && <button className="ghost" onClick={() => setSelectedId(target.id)}>定位片段</button>}
+                      {canApply && (
+                        appliedAdvice.has(`${message.id}-${index}`) || persistedApplied
+                          ? <span className="tag ok">已应用并保存</span>
+                          : <button className="primary" disabled={applyingAdvice !== ""}
+                              onClick={() => void applyAdvice(advice, `${message.id}-${index}`)}>
+                              {applyingAdvice === `${message.id}-${index}` ? "应用中…" : advice.action === "remove-range" ? (conflicts.length > 0 || confidence < .82 ? "复核并切除" : "确认切除中段") : "应用建议"}
+                            </button>
+                      )}
+                      {advice.action === "regenerate" && target && (
+                        <a className="assembly-download" href={`#/shot/${target.shotId}`}>回到分镜重生成</a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+        <div className="assembly-ai-input">
+          <textarea value={aiInput} onChange={(e) => setAiInput(e.target.value)}
+            placeholder="例如：SH003 中间人物转身后有一段停顿，请切掉停顿画面，前后内容保留。" rows={3} />
+          <button className="primary" disabled={aiBusy || !aiInput.trim()} onClick={() => void sendAi()}>
+            {aiBusy ? "分析中…" : "发送给 AI"}
+          </button>
+        </div>
+      </div>
+
+      <div className="card assembly-subtitle-card">
+        <div className="assembly-subtitle-head">
+          <div>
+            <span className="assembly-subtitle-kicker">POST PRODUCTION · SUBTITLES</span>
+            <h2>字幕制作</h2>
+            <div className="hint">从分镜结构化对白和旁白生成整集时间轴，并按剪入点、倍速及转场自动换算。语音识别通路后续只负责校准实际开口时间。</div>
+          </div>
+          <div className="assembly-subtitle-actions">
+            {subtitle && <span className={`tag ${subtitle.status === "succeeded" ? "ok" : subtitle.status === "failed" ? "err" : "warn"}`}>{subtitleStatusLabel(subtitle.status)}</span>}
+            <button disabled={subtitleBusy !== "" || activeSubtitle || !assembly.renders.some((item) => item.status === "succeeded")} onClick={() => void generateSubtitles()}>
+              {subtitleBusy === "generate" ? "生成中…" : subtitle ? "重新生成底稿" : "生成字幕底稿"}
+            </button>
+            {subtitle && <button disabled={subtitleBusy !== "" || activeSubtitle || !subtitleDirty} onClick={() => void saveSubtitles()}>{subtitleBusy === "save" ? "保存中…" : "保存字幕"}</button>}
+            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || subtitleCues.every((cue) => !cue.text.trim()) || subtitle.stale} onClick={() => void renderSubtitles()}>
+              {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `烧录中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : "生成字幕版成片"}
+            </button>}
+          </div>
+        </div>
+
+        {!assembly.renders.some((item) => item.status === "succeeded") && <div className="assembly-subtitle-empty">请先完成一次无字幕总装成片渲染。</div>}
+        {subtitle?.stale && <div className="assembly-subtitle-warning">总装剪辑已在字幕生成后发生变化。请重新生成字幕底稿，避免字幕与画面错位。</div>}
+        {subtitle?.sourceRenderRepairable && <div className="assembly-subtitle-source-note">检测到字幕仍绑定旧母版；点击“生成字幕版成片”时会保留当前字幕，并自动切换到最新的同版无字幕母版。</div>}
+        {subtitle?.error && <div className="err-box">{subtitle.error.message}</div>}
+        {activeSubtitle && (
+          <div className="assembly-subtitle-rendering">
+            <div><span style={{ width: `${Math.max(2, Math.round((subtitle?.progress ?? 0) * 100))}%` }} /></div>
+            <small>{subtitle?.status === "queued" ? "等待字幕渲染器" : `正在烧录字幕 ${Math.round((subtitle?.progress ?? 0) * 100)}%`}</small>
+          </div>
+        )}
+
+        {subtitle && (
+          <>
+            <div className="assembly-subtitle-toolbar">
+              <div className="assembly-subtitle-metrics">
+                <span><strong>{subtitleCues.length}</strong> 条字幕</span>
+                <span><strong>{subtitleCues.filter((cue) => cue.kind === "dialogue").length}</strong> 条对白</span>
+                <span><strong>{subtitleCues.filter((cue) => cue.kind === "narration").length}</strong> 条旁白</span>
+                <span>{subtitle.alignmentMode === "speech-aligned" ? "语音校准" : "结构化时间轴"}</span>
+              </div>
+              <div className="row">
+                {subtitle.files.srt && <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=srt`} download>下载 SRT</a>}
+                {subtitle.files.ass && <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=ass`} download>下载 ASS</a>}
+                <button type="button" onClick={addSubtitleCue} disabled={activeSubtitle}>新增字幕</button>
+              </div>
+            </div>
+
+            <div className="assembly-subtitle-layout">
+              <div className="assembly-subtitle-cues">
+                {subtitleCues.length === 0 && <div className="empty">当前没有字幕。可以新增字幕，或者先回到分镜补齐对白与旁白。</div>}
+                {subtitleCues.map((cue, index) => (
+                  <div className={`assembly-subtitle-cue ${cue.kind}${activeSubtitleCues.some((item) => item.id === cue.id) ? " active-preview" : ""}`} key={cue.id}>
+                    <span className="assembly-subtitle-index">{String(index + 1).padStart(2, "0")}</span>
+                    <select value={cue.kind} disabled={activeSubtitle} onChange={(event) => updateSubtitleCue(cue.id, { kind: event.target.value as "dialogue" | "narration", speaker: event.target.value === "narration" ? "旁白" : cue.speaker })}>
+                      <option value="dialogue">对白</option>
+                      <option value="narration">旁白</option>
+                    </select>
+                    <input className="assembly-subtitle-speaker" value={cue.speaker} disabled={activeSubtitle || cue.kind === "narration"} placeholder="说话人" onChange={(event) => updateSubtitleCue(cue.id, { speaker: event.target.value })} />
+                    <textarea value={cue.text} disabled={activeSubtitle} rows={2} placeholder="字幕文字" onChange={(event) => updateSubtitleCue(cue.id, { text: event.target.value })} />
+                    <div className="assembly-subtitle-time">
+                      <label>开始<input type="number" min={0} step={0.1} disabled={activeSubtitle} value={(cue.startMs / 1000).toFixed(1)} onChange={(event) => updateSubtitleCue(cue.id, { startMs: Math.max(0, Math.round(Number(event.target.value) * 1000)) })} /></label>
+                      <label>结束<input type="number" min={0.3} step={0.1} disabled={activeSubtitle} value={(cue.endMs / 1000).toFixed(1)} onChange={(event) => updateSubtitleCue(cue.id, { endMs: Math.max(cue.startMs + 300, Math.round(Number(event.target.value) * 1000)) })} /></label>
+                      <span>{cue.shotCode || "手动"}</span>
+                    </div>
+                    <div className="assembly-subtitle-cue-actions">
+                      <button type="button" onClick={() => { setSubtitlePreviewEnabled(true); seekAssemblyTimeline(cue.startMs + 30); }}>预览</button>
+                      <button className="assembly-subtitle-delete" type="button" disabled={activeSubtitle} onClick={() => { setSubtitleCues((current) => current.filter((item) => item.id !== cue.id)); setSubtitleDirty(true); }}>删除</button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <aside className="assembly-subtitle-style">
+                <h3>字幕样式</h3>
+                <div className="assembly-subtitle-preview" style={{
+                  color: subtitleStyle.primaryColor,
+                  fontFamily: subtitleStyle.fontName,
+                  fontSize: `${Math.max(18, Math.min(32, subtitleStyle.fontSize * .58))}px`,
+                  textShadow: `0 1px ${subtitleStyle.outlineWidth}px ${subtitleStyle.outlineColor}, 0 1px ${subtitleStyle.outlineWidth * 1.8}px ${subtitleStyle.outlineColor}`,
+                }}>
+                  {subtitleStyle.showSpeaker ? "林见星：石砾，带人去找材料。" : "石砾，带人去找材料。"}
+                </div>
+                <label>字体<input value={subtitleStyle.fontName} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, fontName: event.target.value })); setSubtitleDirty(true); }} /></label>
+                <div className="assembly-subtitle-style-grid">
+                  <label>字号<input type="number" min={18} max={96} value={subtitleStyle.fontSize} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, fontSize: Number(event.target.value) })); setSubtitleDirty(true); }} /></label>
+                  <label>底部边距<input type="number" min={20} max={500} value={subtitleStyle.marginBottom} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, marginBottom: Number(event.target.value) })); setSubtitleDirty(true); }} /></label>
+                  <label>每行字数<input type="number" min={8} max={30} value={subtitleStyle.maxCharsPerLine} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, maxCharsPerLine: Number(event.target.value) })); setSubtitleDirty(true); }} /></label>
+                  <label>描边<input type="number" min={0} max={8} step={0.5} value={subtitleStyle.outlineWidth} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, outlineWidth: Number(event.target.value) })); setSubtitleDirty(true); }} /></label>
+                  <label>对白颜色<input type="color" value={subtitleStyle.primaryColor} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, primaryColor: event.target.value.toUpperCase() })); setSubtitleDirty(true); }} /></label>
+                  <label>旁白颜色<input type="color" value={subtitleStyle.narrationColor} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, narrationColor: event.target.value.toUpperCase() })); setSubtitleDirty(true); }} /></label>
+                </div>
+                <label className="assembly-subtitle-check"><input type="checkbox" checked={subtitleStyle.showSpeaker} disabled={activeSubtitle} onChange={(event) => { setSubtitleStyle((current) => ({ ...current, showSpeaker: event.target.checked })); setSubtitleDirty(true); }} />字幕中显示说话人</label>
+                <p className="hint">默认按 3:4 漫剧安全区设置，两行字幕、每行约 16 个汉字；旁白使用暖色区分。</p>
+              </aside>
+            </div>
+
+          </>
+        )}
+      </div>
+
+      <div className="card">
+        <h2>成片列表</h2>
+        {assembly.renders.length === 0 && !subtitle?.files.video && <div className="hint">还没有渲染记录。</div>}
+        {subtitle && (subtitle.files.video || subtitle.status === "queued" || subtitle.status === "running" || subtitle.status === "failed") && (
+          <div className="job assembly-output-row subtitle" key={`subtitle-${subtitle.id}`}>
+            <div className="assembly-output-main">
+              <div className="assembly-output-head">
+                <span className={`tag ${subtitle.status === "succeeded" ? "ok" : subtitle.status === "failed" ? "err" : "warn"}`}>{statusLabel(subtitle.status)}</span>
+                <span className="tag accent">带字幕版</span>
+                <span>{formatSystemDateTime(subtitle.finishedAt ?? subtitle.createdAt)}</span>
+                {subtitle.progress != null && subtitle.status === "running" && ` · ${Math.round(subtitle.progress * 100)}%`}
+              </div>
+              <strong className="assembly-output-filename" title={subtitle.fileName ?? undefined}>
+                {subtitle.fileName ?? "字幕版 · 文件生成中"}
+              </strong>
+              {subtitle.error && <span className="err-text">{subtitle.error.message}</span>}
+            </div>
+            {subtitle.status === "succeeded" && subtitle.files.video && (
+              <span className="row">
+                <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=video`} target="_blank" rel="noreferrer">打开成片</a>
+                <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=video&download=1`} download>下载</a>
+              </span>
+            )}
+          </div>
+        )}
+        {assembly.renders.map((render) => (
+          <div className="job assembly-output-row" key={render.id}>
+            <div className="assembly-output-main">
+              <div className="assembly-output-head">
+                <span className={`tag ${render.status === "succeeded" ? "ok" : render.status === "failed" ? "err" : "warn"}`}>{statusLabel(render.status)}</span>
+                <span className="tag">无字幕母版</span>
+                <span>{formatSystemDateTime(render.finishedAt ?? render.createdAt)}</span>
+                {render.progress != null && render.status === "running" && ` · ${Math.round(render.progress * 100)}%`}
+              </div>
+              <strong className="assembly-output-filename" title={render.fileName ?? undefined}>
+                {render.fileName ?? "无字幕母版 · 文件生成中"}
+              </strong>
+              {render.error && <span className="err-text">{render.error.message}</span>}
+            </div>
+            {render.status === "succeeded" && (
+              <span className="row">
+                <a className="assembly-download" href={`/api/assembly-renders/${render.id}/file`} target="_blank" rel="noreferrer">打开成片</a>
+                <a className="assembly-download" href={`/api/assembly-renders/${render.id}/file?download=1`} download>下载</a>
+              </span>
+            )}
+          </div>
+        ))}
+        {assembly.renders.find((render) => render.status === "succeeded") && (
+          <video style={{ marginTop: 12, width: "100%", maxHeight: 520 }} controls
+            src={`/api/assembly-renders/${assembly.renders.find((render) => render.status === "succeeded")!.id}/file`} />
+        )}
+      </div>
+    </>
+  );
+}

@@ -1,0 +1,1004 @@
+import { ASSET_DIR, ROOT, all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
+import { getAdapter } from "../providers/adapters/index.ts";
+import { resolveProfile, resolveSecretValue } from "../providers/registry.ts";
+import { publishReferenceImage } from "../reference-host.ts";
+import type {
+  AdapterContext,
+  Capability,
+  ProviderProfile,
+  SyncOutput,
+  TransferRequirement,
+  WorkerRequest,
+} from "../providers/types.ts";
+import { mimeForPath, sha256Hex } from "../providers/adapters/shared.ts";
+import { getAsset, getDrama, getEpisode, getShot } from "../domain.ts";
+import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
+import { getAssetItem } from "../assets/asset-items.ts";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { packReferenceBundle, type ReferencePackingPreview } from "../shots/reference-packer.ts";
+
+export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+/**
+ * 任务按用途进入独立的执行通道。每条 Codex 通道都会由适配器创建自己的 Thread，
+ * 不同类型互不占用名额；外部 API 仍保留原有适配器机制。
+ */
+export type WorkerLane =
+  | "codex-keyframe-image"
+  | "codex-asset-image"
+  | "codex-asset-brief"
+  | "codex-prompt-writing"
+  | "codex-episode-resplit"
+  | "codex-asset-mount"
+  | "codex-analysis"
+  | "browser-automation"
+  | "external";
+
+export const WORKER_LANES: WorkerLane[] = [
+  "codex-keyframe-image",
+  "codex-asset-image",
+  "codex-asset-brief",
+  "codex-prompt-writing",
+  "codex-episode-resplit",
+  "codex-asset-mount",
+  "codex-analysis",
+  "browser-automation",
+  "external",
+];
+
+export const WORKER_LANE_LABELS: Record<WorkerLane, string> = {
+  "codex-keyframe-image": "关键帧生图智能体",
+  "codex-asset-image": "资产候选生图智能体",
+  "codex-asset-brief": "资产设定智能体",
+  "codex-prompt-writing": "提示词写作智能体",
+  "codex-episode-resplit": "剧集拆镜智能体",
+  "codex-asset-mount": "资产挂载智能体",
+  "codex-analysis": "通用分析智能体",
+  "browser-automation": "网页自动化队列",
+  external: "外部 API 队列",
+};
+
+export type JobRecord = {
+  id: string;
+  capability: Capability;
+  profile_id: string;
+  profile_snapshot_json: string;
+  target_type: string;
+  target_id: string;
+  input_json: string;
+  status: JobStatus;
+  attempt: number;
+  remote_task_id: string | null;
+  progress: number | null;
+  output_json: string | null;
+  error_json: string | null;
+  cost_micros: number;
+  priority: number;
+  prioritized_at: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+export type PublicJob = {
+  id: string;
+  capability: Capability;
+  profileId: string;
+  profileLabel: string;
+  adapter: string;
+  workerLane: WorkerLane;
+  workerLaneLabel: string;
+  targetType: string;
+  targetId: string;
+  /** 便于全局任务通知直接显示“剧集 / 分镜”，不要求前端再逐条查询。 */
+  targetLabel: string | null;
+  /** 浏览器可据此恢复需要人工确认的业务结果，不暴露原始提示词。 */
+  reviewKind: "keyframe-prompt" | "video-prompt" | "asset-brief" | "episode-resplit" | "asset-mount" | null;
+  /** 自动修正任务所属的首轮任务；任务中心据此只展示一个业务任务。 */
+  retryOfJobId: string | null;
+  status: JobStatus;
+  attempt: number;
+  progress: number | null;
+  output: SyncOutput | null;
+  error: { code: string; message: string } | null;
+  costMicros: number;
+  pinned: boolean;
+  prioritizedAt: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+};
+
+export function classifyWorkerLane(
+  profile: Pick<ProviderProfile, "adapter"> | null,
+  request: Pick<WorkerRequest, "options">,
+): WorkerLane {
+  const options = request.options as {
+    taskRole?: unknown;
+    taskKind?: unknown;
+    assetBriefTask?: unknown;
+    promptTarget?: unknown;
+    resplit?: unknown;
+    mountingAttempt?: unknown;
+  } | undefined;
+  if (profile?.adapter === "codex-image-agent") {
+    return options?.taskRole === "asset-candidate-image" || options?.taskKind === "asset-candidate"
+      ? "codex-asset-image"
+      : "codex-keyframe-image";
+  }
+  if (profile?.adapter === "jimeng-browser") return "browser-automation";
+  if (profile?.adapter !== "codex-agent") return "external";
+  if (options?.taskRole === "asset-brief" || options?.assetBriefTask === true) return "codex-asset-brief";
+  if (options?.taskRole === "prompt-writing") return "codex-prompt-writing";
+  if (options?.promptTarget === "keyframe" || options?.promptTarget === "video") {
+    return "codex-prompt-writing";
+  }
+  if (options?.taskRole === "episode-resplit" || options?.resplit) return "codex-episode-resplit";
+  if (options?.taskRole === "asset-mount" || options?.mountingAttempt !== undefined) return "codex-asset-mount";
+  return "codex-analysis";
+}
+
+function workerLaneForJob(row: JobRecord): WorkerLane {
+  return classifyWorkerLane(
+    fromJson<ProviderProfile | null>(row.profile_snapshot_json, null),
+    fromJson<WorkerRequest>(row.input_json, { prompt: "" }),
+  );
+}
+
+type BusinessRetry = {
+  field: "mountingAttempt" | "resplitAttempt" | "assetBriefAttempt" | "promptAttempt";
+  attempt: number;
+};
+
+function businessRetryFor(options: Record<string, unknown> | undefined): BusinessRetry | null {
+  if (!options) return null;
+  for (const field of ["mountingAttempt", "resplitAttempt", "assetBriefAttempt", "promptAttempt"] as const) {
+    const attempt = options[field];
+    if (typeof attempt === "number" && attempt > 0) return { field, attempt };
+  }
+  return null;
+}
+
+/** 兼容修复前的任务：按同目标、同专属通道及相邻修正轮次找回首轮父任务。 */
+function inferLegacyRetryParent(row: JobRecord, request: WorkerRequest): string | null {
+  const options = request.options as Record<string, unknown> | undefined;
+  const retry = businessRetryFor(options);
+  if (!retry) return null;
+  const candidates = all<JobRecord>(
+    `SELECT * FROM jobs
+       WHERE target_type=? AND target_id=? AND profile_id=? AND created_at<?
+       ORDER BY created_at DESC LIMIT 30`,
+    row.target_type,
+    row.target_id,
+    row.profile_id,
+    row.created_at,
+  );
+  const lane = workerLaneForJob(row);
+  const parent = candidates.find((candidate) => {
+    if (workerLaneForJob(candidate) !== lane) return false;
+    const candidateRequest = fromJson<WorkerRequest>(candidate.input_json, { prompt: "" });
+    const candidateOptions = candidateRequest.options as Record<string, unknown> | undefined;
+    return Number(candidateOptions?.[retry.field] ?? -1) === retry.attempt - 1;
+  });
+  return parent?.id ?? null;
+}
+
+export function publicJob(row: JobRecord): PublicJob {
+  const profile = fromJson<ProviderProfile | null>(row.profile_snapshot_json, null);
+  const request = fromJson<WorkerRequest>(row.input_json, { prompt: "" });
+  const requestOptions = request.options as {
+    promptTarget?: unknown;
+    assetBriefTask?: unknown;
+    resplit?: unknown;
+    taskRole?: unknown;
+    mountingAttempt?: unknown;
+    retryOfJobId?: unknown;
+  } | undefined;
+  const promptTarget = requestOptions?.promptTarget;
+  const workerLane = classifyWorkerLane(profile, request);
+  const reviewKind = row.target_type === "asset-item" && requestOptions?.assetBriefTask === true
+    ? "asset-brief"
+    : row.target_type === "episode" && requestOptions?.resplit
+      ? "episode-resplit"
+    : row.target_type === "episode" && (requestOptions?.taskRole === "asset-mount" || requestOptions?.mountingAttempt !== undefined)
+      ? "asset-mount"
+    : row.target_type === "shot" && profile?.adapter === "codex-agent"
+    ? promptTarget === "keyframe"
+      ? "keyframe-prompt"
+      : promptTarget === "video"
+        ? "video-prompt"
+        : null
+    : null;
+  return {
+    id: row.id,
+    capability: row.capability,
+    profileId: row.profile_id,
+    profileLabel: profile?.label ?? row.profile_id,
+    adapter: profile?.adapter ?? "",
+    workerLane,
+    workerLaneLabel: WORKER_LANE_LABELS[workerLane],
+    targetType: row.target_type,
+    targetId: row.target_id,
+    targetLabel: publicTargetLabel(row),
+    reviewKind,
+    retryOfJobId: typeof requestOptions?.retryOfJobId === "string"
+      ? requestOptions.retryOfJobId
+      : inferLegacyRetryParent(row, request),
+    status: row.status,
+    attempt: row.attempt,
+    progress: row.progress,
+    output: fromJson<SyncOutput | null>(row.output_json, null),
+    error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+    costMicros: row.cost_micros,
+    pinned: row.status === "queued" && row.priority > 0,
+    prioritizedAt: row.prioritized_at,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+
+function publicTargetLabel(row: JobRecord): string | null {
+  if (row.target_type === "episode") {
+    const episode = getEpisode(row.target_id);
+    if (!episode) return null;
+    const drama = getDrama(episode.dramaId);
+    return [drama?.title, `${episode.code} ${episode.title}`].filter(Boolean).join(" · ");
+  }
+  if (row.target_type === "shot") {
+    const shot = getShot(row.target_id);
+    if (!shot) return null;
+    const episode = getEpisode(shot.episodeId);
+    const drama = episode ? getDrama(episode.dramaId) : undefined;
+    const episodeLabel = episode ? `E${String(episode.ord).padStart(2, "0")} ${episode.title}` : "未知剧集";
+    const shotLabel = `${shot.code} ${shot.title}`.trim();
+    return [drama?.title, episodeLabel, shotLabel].filter(Boolean).join(" · ");
+  }
+  if (row.target_type === "asset-item") {
+    const item = getAssetItem(row.target_id);
+    if (!item) return null;
+    return [item.entityName, item.title, item.uid].filter(Boolean).join(" · ");
+  }
+  return null;
+}
+
+export type CreateJobInput = {
+  capability: Capability;
+  targetType: "shot" | "episode" | "asset-item";
+  targetId: string;
+  request: WorkerRequest;
+  profileId?: string;
+  transfer?: TransferRequirement;
+  /** 永久幂等键：同一自动修正无论被轮询多少次，都只创建一条任务。 */
+  idempotencyKey?: string;
+  /** 活跃期幂等键：仅 queued/running 时复用，任务结束后仍允许用户主动重做。 */
+  activeTaskKey?: string;
+  /** 记录自动修正与首轮任务的业务关系。 */
+  retryOfJobId?: string;
+};
+
+export type CreateJobResult =
+  | { ok: true; job: PublicJob; referencePacking?: ReferencePackingPreview }
+  | { ok: false; error: { code: string; message: string; skipped?: unknown } };
+
+type InternalJobOptions = {
+  idempotencyKey?: unknown;
+  activeTaskKey?: unknown;
+};
+
+function findReusableJob(input: CreateJobInput): JobRecord | undefined {
+  const idempotencyKey = input.idempotencyKey?.trim();
+  const activeTaskKey = input.activeTaskKey?.trim();
+  if (!idempotencyKey && !activeTaskKey) return undefined;
+
+  const rows = all<JobRecord>(
+    "SELECT * FROM jobs WHERE target_type=? AND target_id=? ORDER BY created_at DESC",
+    input.targetType,
+    input.targetId,
+  );
+  return rows.find((row) => {
+    const options = fromJson<WorkerRequest>(row.input_json, { prompt: "" }).options as InternalJobOptions | undefined;
+    if (idempotencyKey && options?.idempotencyKey === idempotencyKey) return true;
+    return Boolean(
+      activeTaskKey
+      && options?.activeTaskKey === activeTaskKey
+      && (row.status === "queued" || row.status === "running"),
+    );
+  });
+}
+
+/** 建任务：先选型，再把选中的组合快照进任务，保证历史可复现 */
+export function createJob(input: CreateJobInput): CreateJobResult {
+  // createJob 全程同步；查重与 INSERT 之间不会被同一 Node 进程中的另一轮询请求插入。
+  const reusable = findReusableJob(input);
+  if (reusable) return { ok: true, job: publicJob(reusable) };
+
+  const selection = resolveProfile({
+    capability: input.capability,
+    profileId: input.profileId,
+    transfer: input.transfer,
+    needs: input.request.options,
+  });
+  if (!selection.ok) {
+    return {
+      ok: false,
+      error: {
+        code: selection.error.code,
+        message: selection.error.message,
+        skipped: selection.error.skipped,
+      },
+    };
+  }
+
+  const profile = selection.profile;
+  const adapter = getAdapter(profile.adapter);
+  let request: WorkerRequest = {
+    ...input.request,
+    options: {
+      ...(input.request.options ?? {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      ...(input.activeTaskKey ? { activeTaskKey: input.activeTaskKey } : {}),
+      ...(input.retryOfJobId ? { retryOfJobId: input.retryOfJobId } : {}),
+    },
+  };
+  let referencePacking: ReferencePackingPreview | undefined;
+  if ((input.capability === "image" || input.capability === "video") && (request.referenceImages?.length ?? 0) > 0) {
+    const packed = packReferenceBundle(request, profile);
+    referencePacking = packed.preview;
+    if (!packed.ok) return { ok: false, error: packed.error };
+    request = packed.request;
+  }
+  const estimate = adapter?.estimate?.(profile, request);
+  const id = newId("job");
+  const now = nowIso();
+  run(
+    `INSERT INTO jobs
+       (id, capability, profile_id, profile_snapshot_json, target_type, target_id, input_json,
+        status, attempt, remote_task_id, progress, output_json, error_json, cost_micros,
+        created_at, started_at, finished_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL)`,
+    id,
+    input.capability,
+    profile.id,
+    toJson(profile),
+    input.targetType,
+    input.targetId,
+    toJson(request),
+    estimate?.micros ?? 0,
+    now,
+  );
+  const row = get<JobRecord>("SELECT * FROM jobs WHERE id = ?", id)!;
+  return { ok: true, job: publicJob(row), referencePacking };
+}
+
+function archiveShotImage(
+  job: JobRecord,
+  output: SyncOutput,
+  bytes: Uint8Array,
+  assetId: string,
+): { path: string; originalPath?: string; error?: string } {
+  if (job.target_type !== "shot" || job.capability !== "image" || output.kind !== "file" || !output.path) {
+    return { path: output.path ?? "" };
+  }
+  const shot = getShot(job.target_id);
+  const episode = shot ? getEpisode(shot.episodeId) : undefined;
+  const drama = episode ? getDrama(episode.dramaId) : undefined;
+  if (!shot || !episode || !drama) return { path: output.path };
+
+  const destination = buildShotMediaPath({
+    assetDir: ASSET_DIR,
+    dramaId: drama.id,
+    dramaTitle: drama.title,
+    seasonNo: episode.seasonNo,
+    episodeCode: episode.code,
+    shotCode: shot.code,
+    assetType: "KF",
+    createdAt: nowIso(),
+    sha256: sha256Hex(bytes),
+    assetId,
+    path: output.path,
+  });
+  if (destination === output.path) return { path: output.path };
+  try {
+    mkdirSync(dirname(destination), { recursive: true });
+    renameSync(output.path, destination);
+    return { path: destination, originalPath: output.path };
+  } catch (error) {
+    return { path: output.path, error: String(error) };
+  }
+}
+
+function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, meta?: Record<string, unknown>) {
+  const now = nowIso();
+  let assetId: string | null = null;
+  let storage: { path: string; originalPath?: string; error?: string } | undefined;
+  if (output.kind === "file" && output.path) {
+    const bytes = (() => {
+      try {
+        return readFileSync(output.path);
+      } catch {
+        return Buffer.alloc(0);
+      }
+    })();
+    assetId = newId("ast");
+    storage = archiveShotImage(job, output, bytes, assetId);
+    const storedPath = storage.path || output.path;
+    const storedSha256 = sha256Hex(bytes);
+
+    // 资产条目的产出挂到 asset_item_id；分镜的产出挂到 shot_id。两者互斥。
+    const isAssetItem = job.target_type === "asset-item";
+    run(
+      `INSERT INTO assets
+         (id, job_id, shot_id, asset_item_id, kind, mime, path, bytes, width, height, duration_ms, sha256, selected, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+      assetId,
+      job.id,
+      isAssetItem ? null : job.target_type === "shot" ? job.target_id : null,
+      isAssetItem ? job.target_id : null,
+      job.capability === "image" ? "image" : job.capability === "video" ? "video" : "text",
+      output.mime ?? mimeForPath(storedPath),
+      storedPath,
+      bytes.byteLength || (output.bytes ?? 0),
+      output.width ?? null,
+      output.height ?? null,
+      output.durationMs ?? null,
+      storedSha256,
+      now,
+    );
+    if (isAssetItem) {
+      run(
+        "UPDATE asset_items SET status = 'generated', updated_at = ? WHERE id = ? AND status <> 'approved'",
+        now,
+        job.target_id,
+      );
+    }
+  }
+
+  const outputForHistory = storage
+    ? { ...output, path: storage.path, originalPath: storage.originalPath, namingError: storage.error }
+    : output;
+  run(
+    "UPDATE jobs SET status='succeeded', output_json=?, error_json=NULL, cost_micros=?, finished_at=?, progress=1 WHERE id=?",
+    toJson({ ...outputForHistory, assetId, meta: meta ?? null }),
+    costMicros,
+    now,
+    job.id,
+  );
+}
+
+function failJob(job: JobRecord, code: string, message: string) {
+  const now = nowIso();
+  run(
+    "UPDATE jobs SET status='failed', error_json=?, finished_at=? WHERE id=?",
+    toJson({ code, message }),
+    now,
+    job.id,
+  );
+  // 资产条目生成失败时别卡在 generating，退回草稿好让用户改了再试
+  if (job.target_type === "asset-item") {
+    run(
+      "UPDATE asset_items SET status = CASE WHEN status = 'generating' THEN 'draft' ELSE status END, updated_at = ? WHERE id = ?",
+      now,
+      job.target_id,
+    );
+  }
+}
+
+function makeContext(
+  profile: ProviderProfile,
+  jobId: string,
+  log: (m: string, e?: unknown) => void,
+): { context: AdapterContext; dispose: () => void } {
+  const controller = new AbortController();
+  const timeoutMs = Number(profile.config.timeoutMs ?? 15 * 60 * 1000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  timer.unref?.();
+  return {
+    context: {
+      profile,
+      jobId,
+      secret: resolveSecretValue(profile),
+      dataDir: ASSET_DIR,
+      fetch,
+      signal: controller.signal,
+      log: (message, extra) => log(`[${jobId}] ${message}`, extra),
+    },
+    dispose: () => clearTimeout(timer),
+  };
+}
+
+/**
+ * 按适配器声明的投递方式准备参考图。
+ * 需要公网 URL 的供应商（如 GPTsAPI 的 gpt-image-2 / Gemini 图像模型），
+ * 这里会把本地文件自动上传到参考图外链，再替换成可下载的直链；
+ * 已经有 url 的参考图原样保留。同一个文件只上传一次（有缓存）。
+ */
+async function prepareRequest(
+  adapter: { referenceDelivery?: string },
+  request: WorkerRequest,
+  log: (message: string, extra?: unknown) => void,
+): Promise<
+  { ok: true; request: WorkerRequest } | { ok: false; error: { code: string; message: string } }
+> {
+  const refs = request.referenceImages ?? [];
+  if (refs.length === 0 || adapter.referenceDelivery !== "public-url") {
+    return { ok: true, request };
+  }
+  const resolved: NonNullable<WorkerRequest["referenceImages"]> = [];
+  for (const ref of refs) {
+    if (ref.url) {
+      resolved.push(ref);
+      continue;
+    }
+    if (!ref.path) {
+      return {
+        ok: false,
+        error: { code: "REFERENCE_SOURCE_MISSING", message: "参考图既没有本地文件路径，也没有公网 URL" },
+      };
+    }
+    const published = await publishReferenceImage(ref.path, log);
+    if (!published.ok) {
+      return {
+        ok: false,
+        error: {
+          code: `REFERENCE_PUBLISH_FAILED_${published.error.code}`,
+          message: `参考图外链失败：${published.error.message}`,
+        },
+      };
+    }
+    log("参考图已取得公网直链", { role: ref.role, provider: published.provider });
+    resolved.push({ ...ref, url: published.url });
+  }
+  return { ok: true, request: { ...request, referenceImages: resolved } };
+}
+
+function applyFaceGridPreprocess(
+  job: JobRecord,
+  request: WorkerRequest,
+  log: (message: string, extra?: unknown) => void,
+): { ok: true; request: WorkerRequest } | { ok: false; error: { code: string; message: string } } {
+  const references = request.referenceImages ?? [];
+  if (references.length === 0) return { ok: true, request };
+  const outputDir = join(ASSET_DIR, "face-grid-preprocess", job.id);
+  mkdirSync(outputDir, { recursive: true });
+  const payloadPath = join(outputDir, "request.json");
+  const payload = {
+    outputDir,
+    references: references.map((ref, index) => ({
+      index,
+      path: ref.path,
+      role: ref.role,
+      itemType: (ref as { itemType?: string }).itemType ?? "",
+    })),
+  };
+  writeFileSync(payloadPath, JSON.stringify(payload), "utf8");
+  const result = spawnSync(
+    process.env.PYTHON ?? "python",
+    [join(ROOT, "scripts", "face-grid-preprocess.py"), payloadPath],
+    {
+      cwd: ROOT,
+      encoding: "utf8",
+      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      timeout: 180_000,
+      windowsHide: true,
+    },
+  );
+  if (result.error) {
+    return { ok: false, error: { code: "FACE_GRID_PROCESS_FAILED", message: String(result.error) } };
+  }
+  if (result.status !== 0) {
+    return {
+      ok: false,
+      error: {
+        code: "FACE_GRID_PROCESS_FAILED",
+        message: (result.stderr || result.stdout || "人脸井字预处理失败").slice(0, 800),
+      },
+    };
+  }
+  let parsed: { ok?: boolean; references?: { index: number; processedPath?: string | null; faceCount?: number }[] };
+  try {
+    parsed = JSON.parse(result.stdout.trim()) as typeof parsed;
+  } catch (error) {
+    return { ok: false, error: { code: "FACE_GRID_INVALID_OUTPUT", message: String(error) } };
+  }
+  const byIndex = new Map((parsed.references ?? []).map((item) => [item.index, item]));
+  const processedRefs = references.map((ref, index) => {
+    const mapped = byIndex.get(index);
+    return mapped?.processedPath ? { ...ref, path: mapped.processedPath } : ref;
+  });
+  const changed = processedRefs.filter((ref, index) => ref.path !== references[index]?.path).length;
+  log("视频参考图已完成人脸井字预处理", { jobId: job.id, processed: changed, total: references.length });
+  return { ok: true, request: { ...request, referenceImages: processedRefs } };
+}
+
+export type TickResult =
+  | { did: false; reason: string }
+  | { did: true; jobId: string; status: JobStatus; detail?: string };
+
+const inFlightJobIds = new Set<string>();
+// 异步任务可能长期等待网页或远端结果。记录本进程内最近轮询时间，采用轮转顺序，
+// 避免最早的一条人工阻塞任务被每个 tick 反复选中、饿死同通道后续任务。
+const asyncPollAt = new Map<string, number>();
+
+type ReservedJob = { job: JobRecord; startedNow: boolean };
+
+/**
+ * 同步完成任务占用，必须发生在第一个 await 之前。SQLite 的条件 UPDATE 让多个通道
+ * 即使同时唤醒，也只有一个能把 queued 改成 running。
+ */
+function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
+  // 先让至少一个新任务完成“提交/任务包落盘”，再轮询已经提交的异步任务。
+  // 旧逻辑永久优先 running：只要即梦存在一个等待网页处理的任务，每次 tick
+  // 都会重复轮询它，后续 queued Job 永远无法进入 adapter.submit，前端因此一直
+  // 停在“正在创建即梦任务包”。浏览器接管层自身已有 FIFO 与租约，提前落盘多个
+  // 任务包不会并发操作即梦工作页，反而能让队列状态真实、可见、可取消。
+  const queued = all<JobRecord>(
+    `SELECT * FROM jobs WHERE status='queued'
+      ORDER BY priority DESC,
+               CASE WHEN priority > 0 THEN prioritized_at END DESC,
+               created_at ASC`,
+  );
+  for (const candidate of queued) {
+    if (inFlightJobIds.has(candidate.id)) continue;
+    if (lane && workerLaneForJob(candidate) !== lane) continue;
+    const startedAt = nowIso();
+    const claimed = run(
+      "UPDATE jobs SET status='running', started_at=?, finished_at=NULL, progress=NULL, attempt=attempt+1 WHERE id=? AND status='queued'",
+      startedAt,
+      candidate.id,
+    );
+    if (Number(claimed.changes) !== 1) continue;
+    const claimedJob = get<JobRecord>("SELECT * FROM jobs WHERE id=?", candidate.id);
+    if (!claimedJob) continue;
+    inFlightJobIds.add(candidate.id);
+    return { job: claimedJob, startedNow: true };
+  }
+
+  const running = all<JobRecord>(
+    "SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at ASC",
+  );
+  const runningIds = new Set(running.map((candidate) => candidate.id));
+  for (const id of asyncPollAt.keys()) {
+    if (!runningIds.has(id)) asyncPollAt.delete(id);
+  }
+  running.sort((left, right) => {
+    const lastPollDelta = (asyncPollAt.get(left.id) ?? 0) - (asyncPollAt.get(right.id) ?? 0);
+    if (lastPollDelta !== 0) return lastPollDelta;
+    return Date.parse(left.started_at ?? left.created_at) - Date.parse(right.started_at ?? right.created_at);
+  });
+  for (const candidate of running) {
+    if (inFlightJobIds.has(candidate.id)) continue;
+    if (lane && workerLaneForJob(candidate) !== lane) continue;
+    inFlightJobIds.add(candidate.id);
+    asyncPollAt.set(candidate.id, Date.now());
+    return { job: candidate, startedNow: false };
+  }
+  return undefined;
+}
+
+/**
+ * 服务重启后，同步任务对应的 Promise 已经不存在。把它们重新排队；已经拿到
+ * remote_task_id 的外部异步任务则保留 running，继续轮询而不是重复提交。
+ */
+export function recoverInterruptedLocalJobs(): number {
+  const recovered = run(
+    "UPDATE jobs SET status='queued', started_at=NULL, progress=NULL WHERE status='running' AND remote_task_id IS NULL",
+  );
+  return Number(recovered.changes);
+}
+
+function isAutomaticBusinessRetry(request: WorkerRequest): boolean {
+  return businessRetryFor(request.options as Record<string, unknown> | undefined) !== null;
+}
+
+/**
+ * 清理由旧版并发轮询留下、尚未开始的完全相同自动修正任务。
+ * 只碰 queued + 自动修正 + input_json 完全相同的记录；正常重做和已执行历史都保留。
+ */
+export function pruneQueuedDuplicateAutoRetries(): number {
+  const rows = all<JobRecord>("SELECT * FROM jobs ORDER BY created_at ASC");
+  const seen = new Set<string>();
+  let removed = 0;
+  for (const row of rows) {
+    const request = fromJson<WorkerRequest>(row.input_json, { prompt: "" });
+    if (!isAutomaticBusinessRetry(request)) continue;
+    const key = [row.capability, row.profile_id, row.target_type, row.target_id, row.input_json].join("\u0000");
+    if (!seen.has(key)) {
+      seen.add(key);
+      continue;
+    }
+    if (row.status !== "queued") continue;
+    const deleted = run("DELETE FROM jobs WHERE id=? AND status='queued'", row.id);
+    removed += Number(deleted.changes);
+  }
+  return removed;
+}
+
+/**
+ * 推进一个任务。同步供应商一步跑完；异步供应商先提交、后续 tick 轮询。
+ * 由 server 里的定时器周期性调用，因此不依赖任何外部 worker 来"领任务"。
+ */
+export async function tick(
+  log: (m: string, e?: unknown) => void = () => {},
+  lane?: WorkerLane,
+): Promise<TickResult> {
+  const reserved = reserveJob(lane);
+  if (!reserved) return { did: false, reason: lane ? `${WORKER_LANE_LABELS[lane]}没有待推进的任务` : "没有待推进的任务" };
+
+  const { job, startedNow } = reserved;
+  let disposeContext = () => {};
+  try {
+    const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
+    if (!profile) {
+      failJob(job, "PROFILE_SNAPSHOT_MISSING", "任务里的组合快照损坏，无法复现当时的接入方式");
+      return { did: true, jobId: job.id, status: "failed", detail: "组合快照损坏" };
+    }
+    const adapter = getAdapter(profile.adapter);
+    if (!adapter) {
+      failJob(job, "ADAPTER_NOT_FOUND", `找不到适配器 ${profile.adapter}`);
+      return { did: true, jobId: job.id, status: "failed", detail: "适配器缺失" };
+    }
+
+    let request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+    const contextHandle = makeContext(profile, job.id, log);
+    const ctx = contextHandle.context;
+    disposeContext = contextHandle.dispose;
+    if (startedNow) {
+      if (
+        profile.capability === "video"
+        && request.options?.faceGridPreprocess === true
+        && profile.config.faceGridPreprocess !== false
+      ) {
+        const preprocessed = applyFaceGridPreprocess(job, request, log);
+        if (!preprocessed.ok) {
+          failJob(job, preprocessed.error.code, preprocessed.error.message);
+          return { did: true, jobId: job.id, status: "failed", detail: preprocessed.error.message };
+        }
+        request = preprocessed.request;
+      }
+      const prepared = await prepareRequest(adapter, request, log);
+      if (!prepared.ok) {
+        failJob(job, prepared.error.code, prepared.error.message);
+        return { did: true, jobId: job.id, status: "failed", detail: prepared.error.message };
+      }
+      request = prepared.request;
+    }
+    const estimated = adapter.estimate?.(profile, request)?.micros ?? job.cost_micros;
+
+    if (startedNow) {
+      if (adapter.execution === "sync" && adapter.run) {
+        const result = await adapter.run(ctx, request);
+        if (result.ok) {
+          finishSuccess(job, result.output, estimated, result.meta);
+          log(`任务完成 ${job.id}`, { profile: profile.id });
+          return { did: true, jobId: job.id, status: "succeeded" };
+        }
+        failJob(job, result.error.code, result.error.message);
+        return { did: true, jobId: job.id, status: "failed", detail: result.error.message };
+      }
+
+      if (adapter.execution === "async-poll" && adapter.submit) {
+        const submitted = await adapter.submit(ctx, request);
+        if (!submitted.ok) {
+          failJob(job, submitted.error.code, submitted.error.message);
+          return { did: true, jobId: job.id, status: "failed", detail: submitted.error.message };
+        }
+        run(
+          "UPDATE jobs SET remote_task_id=?, progress=0 WHERE id=?",
+          submitted.output.taskId,
+          job.id,
+        );
+        return { did: true, jobId: job.id, status: "running", detail: `已提交 ${submitted.output.taskId}` };
+      }
+
+      failJob(job, "UNSUPPORTED_EXECUTION", `适配器 ${adapter.id} 不支持 ${adapter.execution}`);
+      return { did: true, jobId: job.id, status: "failed", detail: "执行形态不受支持" };
+    }
+
+    // running + 异步：轮询
+    if (adapter.execution === "async-poll" && adapter.poll && job.remote_task_id) {
+      const polled = await adapter.poll(ctx, job.remote_task_id);
+      if (!polled.ok) {
+        failJob(job, polled.error.code, polled.error.message);
+        return { did: true, jobId: job.id, status: "failed", detail: polled.error.message };
+      }
+      if (!polled.output.done) {
+        run("UPDATE jobs SET progress=? WHERE id=?", polled.output.progress ?? job.progress ?? 0, job.id);
+        return { did: true, jobId: job.id, status: "running", detail: "仍在生成中" };
+      }
+      const out = polled.output.output!;
+      finishSuccess(job, out, estimated, { ...polled.meta, ...(polled.output.raw ? {} : {}) });
+      log(`任务完成 ${job.id}`, { profile: profile.id });
+      return { did: true, jobId: job.id, status: "succeeded" };
+    }
+
+    failJob(job, "UNSUPPORTED_EXECUTION", `适配器 ${adapter.id} 无法继续推进`);
+    return { did: true, jobId: job.id, status: "failed", detail: "执行形态不受支持" };
+  } catch (error) {
+    failJob(job, "RUNNER_ERROR", String(error));
+    return { did: true, jobId: job.id, status: "failed", detail: String(error) };
+  } finally {
+    disposeContext();
+    inFlightJobIds.delete(job.id);
+  }
+}
+
+export type JobListScope = "all" | "active" | "completed";
+
+export function listJobs(limit = 50, targetId?: string, scope: JobListScope = "all"): PublicJob[] {
+  // 任务中心需要把进行中和历史完成记录分开取数。若只按 created_at 截取一个全局窗口，
+  // 大批新建的排队任务会把“刚刚完成、但创建较早”的长耗时视频挤出完成列表。
+  const rows = targetId
+    ? scope === "active"
+      ? all<JobRecord>("SELECT * FROM jobs WHERE target_id=? AND status IN ('queued','running') ORDER BY CASE WHEN status='queued' AND priority>0 THEN 0 WHEN status='running' THEN 1 ELSE 2 END, prioritized_at DESC, created_at DESC LIMIT ?", targetId, limit)
+      : scope === "completed"
+        ? all<JobRecord>("SELECT * FROM jobs WHERE target_id=? AND status IN ('succeeded','failed','cancelled') ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?", targetId, limit)
+        : all<JobRecord>("SELECT * FROM jobs WHERE target_id=? ORDER BY created_at DESC LIMIT ?", targetId, limit)
+    : scope === "active"
+      ? all<JobRecord>("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY CASE WHEN status='queued' AND priority>0 THEN 0 WHEN status='running' THEN 1 ELSE 2 END, prioritized_at DESC, created_at DESC LIMIT ?", limit)
+      : scope === "completed"
+        ? all<JobRecord>("SELECT * FROM jobs WHERE status IN ('succeeded','failed','cancelled') ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?", limit)
+        : all<JobRecord>("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", limit);
+  return rows.map(publicJob);
+}
+
+export function getJob(id: string): PublicJob | undefined {
+  const row = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  return row ? publicJob(row) : undefined;
+}
+
+export type CompleteJimengJobManuallyResult =
+  | { ok: true; job: PublicJob }
+  | { ok: false; reason: "not_found" | "not_running" | "wrong_job" | "asset_invalid"; job?: PublicJob };
+
+/**
+ * 将已经人工回传并优选的视频作为网页自动化 Job 的最终产物。
+ *
+ * 这里不复制文件、不新建素材，只把原 Job 指向已有 asset。条件 UPDATE 防止后台轮询
+ * 与人工确认同时发生时重复完成；同一 asset 的重复确认是幂等的。
+ */
+export function completeJimengJobWithExistingAsset(
+  jobId: string,
+  assetId: string,
+): CompleteJimengJobManuallyResult {
+  const before = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
+  if (!before) return { ok: false, reason: "not_found" };
+  const publicBefore = publicJob(before);
+  const asset = getAsset(assetId);
+  if (
+    before.capability !== "video"
+    || before.target_type !== "shot"
+    || publicBefore.adapter !== "jimeng-browser"
+  ) {
+    return { ok: false, reason: "wrong_job", job: publicBefore };
+  }
+  if (
+    !asset
+    || asset.kind !== "video"
+    || asset.shotId !== before.target_id
+    || !asset.selected
+    || asset.bytes < 1_024
+    || !asset.path
+    || !existsSync(asset.path)
+  ) {
+    return { ok: false, reason: "asset_invalid", job: publicBefore };
+  }
+
+  const existingOutput = fromJson<(SyncOutput & { assetId?: string }) | null>(before.output_json, null);
+  if (before.status === "succeeded" && existingOutput?.assetId === asset.id) {
+    return { ok: true, job: publicBefore };
+  }
+  if (before.status !== "running") return { ok: false, reason: "not_running", job: publicBefore };
+
+  const finishedAt = nowIso();
+  const output = {
+    kind: "file" as const,
+    path: asset.path,
+    mime: asset.mime,
+    bytes: asset.bytes,
+    width: asset.width ?? undefined,
+    height: asset.height ?? undefined,
+    durationMs: asset.durationMs ?? undefined,
+    assetId: asset.id,
+    raw: {
+      manualResolution: true,
+      source: "selected-shot-video",
+      resolvedAt: finishedAt,
+    },
+  };
+  const changed = run(
+    "UPDATE jobs SET status='succeeded', output_json=?, error_json=NULL, finished_at=?, progress=1 WHERE id=? AND status='running'",
+    toJson(output),
+    finishedAt,
+    before.id,
+  );
+  const after = get<JobRecord>("SELECT * FROM jobs WHERE id=?", before.id);
+  if (!after) return { ok: false, reason: "not_found" };
+  if (Number(changed.changes) !== 1) {
+    const currentOutput = fromJson<(SyncOutput & { assetId?: string }) | null>(after.output_json, null);
+    return after.status === "succeeded" && currentOutput?.assetId === asset.id
+      ? { ok: true, job: publicJob(after) }
+      : { ok: false, reason: "not_running", job: publicJob(after) };
+  }
+  return { ok: true, job: publicJob(after) };
+}
+
+export type CancelQueuedJobResult =
+  | { ok: true; job: PublicJob }
+  | { ok: false; reason: "not_found" | "not_queued"; job?: PublicJob };
+
+/**
+ * 只取消还没有被执行器占用的任务。条件 UPDATE 与 reserveJob 使用相同的 queued
+ * 前置条件，因此点击取消与后台取任务即使紧邻发生，也不会出现“已执行又显示取消”。
+ */
+export function cancelQueuedJob(id: string): CancelQueuedJobResult {
+  const before = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  if (!before) return { ok: false, reason: "not_found" };
+  if (before.status !== "queued") return { ok: false, reason: "not_queued", job: publicJob(before) };
+  const cancelledAt = nowIso();
+  const result = run(
+    "UPDATE jobs SET status='cancelled', progress=NULL, cost_micros=0, finished_at=? WHERE id=? AND status='queued'",
+    cancelledAt,
+    id,
+  );
+  const after = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  if (!after) return { ok: false, reason: "not_found" };
+  if (Number(result.changes) !== 1) return { ok: false, reason: "not_queued", job: publicJob(after) };
+  return { ok: true, job: publicJob(after) };
+}
+
+/**
+ * 网页适配器提交任务包后，内核 Job 已被 reserve 为 running，但网页尚未接管时仍是业务排队态。
+ * 调用方必须先核对公开 Job 的适配器，并用即梦任务包状态确认尚未开始；这里再用 status 条件更新避免误取消。
+ */
+export function cancelReservedJimengJob(id: string): CancelQueuedJobResult {
+  const before = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  if (!before) return { ok: false, reason: "not_found" };
+  if (before.status !== "running") {
+    return { ok: false, reason: "not_queued", job: publicJob(before) };
+  }
+  const cancelledAt = nowIso();
+  const result = run(
+    "UPDATE jobs SET status='cancelled', progress=NULL, cost_micros=0, finished_at=? WHERE id=? AND status='running'",
+    cancelledAt,
+    id,
+  );
+  const after = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  if (!after) return { ok: false, reason: "not_found" };
+  if (Number(result.changes) !== 1) return { ok: false, reason: "not_queued", job: publicJob(after) };
+  return { ok: true, job: publicJob(after) };
+}
+
+export type PrioritizeQueuedJobResult =
+  | { ok: true; job: PublicJob }
+  | { ok: false; reason: "not_found" | "not_queued"; job?: PublicJob };
+
+/** 置顶仅对 queued 生效；与 reserveJob 使用相同条件，避免已经开跑后仍显示提权成功。 */
+export function prioritizeQueuedJob(id: string, pinned: boolean): PrioritizeQueuedJobResult {
+  const before = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  if (!before) return { ok: false, reason: "not_found" };
+  if (before.status !== "queued") return { ok: false, reason: "not_queued", job: publicJob(before) };
+  const changed = run(
+    "UPDATE jobs SET priority=?, prioritized_at=? WHERE id=? AND status='queued'",
+    pinned ? 1 : 0,
+    pinned ? nowIso() : null,
+    id,
+  );
+  const after = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  if (!after) return { ok: false, reason: "not_found" };
+  if (Number(changed.changes) !== 1) return { ok: false, reason: "not_queued", job: publicJob(after) };
+  return { ok: true, job: publicJob(after) };
+}
+
+/**
+ * 只给内核业务端读取任务原始请求。对外仍只暴露 PublicJob，避免把提示词或参考路径
+ * 直接下发到浏览器。
+ */
+export function getJobExecution(id: string): { job: PublicJob; request: WorkerRequest } | undefined {
+  const row = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
+  if (!row) return undefined;
+  return { job: publicJob(row), request: fromJson<WorkerRequest>(row.input_json, { prompt: "" }) };
+}

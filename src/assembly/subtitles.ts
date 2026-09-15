@@ -1,0 +1,625 @@
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { basename, dirname, extname, join } from "node:path";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { ASSET_DIR, all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
+import { getShot } from "../domain.ts";
+import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
+import type { AssemblyClip } from "./assembly.ts";
+
+export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
+export type AssemblySubtitleCueKind = "dialogue" | "narration";
+
+export type AssemblySubtitleCue = {
+  id: string;
+  kind: AssemblySubtitleCueKind;
+  speaker: string;
+  text: string;
+  startMs: number;
+  endMs: number;
+  shotId: string;
+  shotCode: string;
+};
+
+export type AssemblySubtitleStyle = {
+  fontName: string;
+  fontSize: number;
+  primaryColor: string;
+  narrationColor: string;
+  outlineColor: string;
+  outlineWidth: number;
+  marginBottom: number;
+  maxCharsPerLine: number;
+  showSpeaker: boolean;
+};
+
+type AssemblyRow = {
+  id: string;
+  episode_id: string;
+  edl_json: string;
+  canvas_width: number;
+  canvas_height: number;
+};
+
+type RenderRow = {
+  id: string;
+  assembly_id: string;
+  status: string;
+  output_path: string | null;
+  duration_ms: number | null;
+  source_edl_hash: string;
+  created_at: string;
+};
+
+type SubtitleRow = {
+  id: string;
+  assembly_id: string;
+  source_render_id: string | null;
+  source_edl_hash: string;
+  alignment_mode: string;
+  status: AssemblySubtitleStatus;
+  progress: number | null;
+  priority: number;
+  prioritized_at: string | null;
+  cues_json: string;
+  style_json: string;
+  srt_path: string | null;
+  ass_path: string | null;
+  output_path: string | null;
+  error_json: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+type AssemblyEdl = { version: 1; clips: AssemblyClip[] };
+
+function edlHash(edlJson: string): string {
+  return createHash("sha256").update(edlJson).digest("hex");
+}
+
+export function defaultSubtitleStyle(canvasHeight = 1112): AssemblySubtitleStyle {
+  const scale = Math.max(0.7, Math.min(1.5, canvasHeight / 1112));
+  return {
+    fontName: "Microsoft YaHei",
+    fontSize: Math.round(46 * scale),
+    primaryColor: "#FFFFFF",
+    narrationColor: "#FFE0B2",
+    outlineColor: "#11151A",
+    outlineWidth: Math.max(2, Math.round(3 * scale)),
+    marginBottom: Math.round(116 * scale),
+    maxCharsPerLine: 16,
+    showSpeaker: false,
+  };
+}
+
+function normalizeHex(value: unknown, fallback: string): string {
+  const text = String(value ?? "").trim().toUpperCase();
+  return /^#[0-9A-F]{6}$/.test(text) ? text : fallback;
+}
+
+function normalizeStyle(value: Partial<AssemblySubtitleStyle> | null | undefined, canvasHeight = 1112): AssemblySubtitleStyle {
+  const fallback = defaultSubtitleStyle(canvasHeight);
+  return {
+    fontName: String(value?.fontName ?? fallback.fontName).trim().slice(0, 80) || fallback.fontName,
+    fontSize: Math.max(18, Math.min(96, Math.round(Number(value?.fontSize ?? fallback.fontSize)))),
+    primaryColor: normalizeHex(value?.primaryColor, fallback.primaryColor),
+    narrationColor: normalizeHex(value?.narrationColor, fallback.narrationColor),
+    outlineColor: normalizeHex(value?.outlineColor, fallback.outlineColor),
+    outlineWidth: Math.max(0, Math.min(8, Number(value?.outlineWidth ?? fallback.outlineWidth))),
+    marginBottom: Math.max(20, Math.min(500, Math.round(Number(value?.marginBottom ?? fallback.marginBottom)))),
+    maxCharsPerLine: Math.max(8, Math.min(30, Math.round(Number(value?.maxCharsPerLine ?? fallback.maxCharsPerLine)))),
+    showSpeaker: value?.showSpeaker === true,
+  };
+}
+
+function clipSpeed(clip: AssemblyClip): number {
+  const value = Number(clip.speed ?? 1);
+  return Number.isFinite(value) ? Math.max(0.25, Math.min(4, value)) : 1;
+}
+
+function clipDurationMs(clip: AssemblyClip): number {
+  return Math.max(0, clip.sourceOutMs - clip.sourceInMs) / clipSpeed(clip);
+}
+
+function mappedCue(
+  raw: ShotDialogue | ShotNarration,
+  kind: AssemblySubtitleCueKind,
+  clip: AssemblyClip,
+  clipStartMs: number,
+  shotId: string,
+  shotCode: string,
+): AssemblySubtitleCue | null {
+  const rawStart = Math.round(Number(raw.startSec) * 1000);
+  const rawEnd = Math.round(Number(raw.endSec) * 1000);
+  const sourceStart = Math.max(rawStart, clip.sourceInMs);
+  const sourceEnd = Math.min(rawEnd, clip.sourceOutMs);
+  if (!Number.isFinite(sourceStart) || !Number.isFinite(sourceEnd) || sourceEnd <= sourceStart) return null;
+  const speed = clipSpeed(clip);
+  const startMs = Math.max(0, Math.round(clipStartMs + (sourceStart - clip.sourceInMs) / speed));
+  const endMs = Math.max(startMs + 300, Math.round(clipStartMs + (sourceEnd - clip.sourceInMs) / speed));
+  const speaker = kind === "dialogue" ? String((raw as ShotDialogue).speaker ?? "").trim() : "旁白";
+  const text = String(raw.line ?? "").trim();
+  if (!text) return null;
+  return { id: newId("sub"), kind, speaker, text, startMs, endMs, shotId, shotCode };
+}
+
+function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
+  const edl = fromJson<AssemblyEdl>(row.edl_json, { version: 1, clips: [] });
+  const cues: AssemblySubtitleCue[] = [];
+  let cursorMs = 0;
+  let previousDurationMs = 0;
+
+  edl.clips.forEach((clip, index) => {
+    const durationMs = clipDurationMs(clip);
+    const requestedFade = index > 0 && clip.transitionIn?.type === "fade" ? Math.max(0, clip.transitionIn.durationMs) : 0;
+    const fadeMs = Math.min(requestedFade, previousDurationMs / 2, durationMs / 2);
+    const clipStartMs = Math.max(0, cursorMs - fadeMs);
+    const shot = getShot(clip.shotId);
+    if (shot && clip.audioEnabled !== false) {
+      const spec = fromJson<Partial<ResplitShot>>(shot.specJson, {});
+      for (const dialogue of spec.dialogue ?? []) {
+        const cue = mappedCue(dialogue, "dialogue", clip, clipStartMs, shot.id, shot.code);
+        if (cue) cues.push(cue);
+      }
+      for (const narration of spec.narration ?? []) {
+        const cue = mappedCue(narration, "narration", clip, clipStartMs, shot.id, shot.code);
+        if (cue) cues.push(cue);
+      }
+    }
+    cursorMs = clipStartMs + durationMs;
+    previousDurationMs = durationMs;
+  });
+
+  return cues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+}
+
+function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
+  return input
+    .map((cue) => ({
+      id: String(cue.id || newId("sub")),
+      kind: cue.kind === "narration" ? "narration" as const : "dialogue" as const,
+      speaker: String(cue.speaker ?? "").trim().slice(0, 80),
+      text: String(cue.text ?? "").replace(/\s+/g, " ").trim().slice(0, 500),
+      startMs: Math.max(0, Math.round(Number(cue.startMs))),
+      endMs: Math.max(0, Math.round(Number(cue.endMs))),
+      shotId: String(cue.shotId ?? ""),
+      shotCode: String(cue.shotCode ?? "").trim().slice(0, 40),
+    }))
+    .filter((cue) => cue.text && Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) && cue.endMs >= cue.startMs + 300)
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+}
+
+function wrapSubtitle(text: string, maxChars: number): string {
+  const compact = text.replace(/\s+/g, " ").trim();
+  if (compact.length <= maxChars) return compact;
+  const lines: string[] = [];
+  let rest = compact;
+  while (rest.length > maxChars && lines.length < 2) {
+    const window = rest.slice(0, maxChars + 1);
+    let cut = -1;
+    for (let index = window.length - 1; index >= Math.floor(maxChars * 0.58); index -= 1) {
+      if (/[，。！？；：、,.!?;:\s]/u.test(window[index])) { cut = index + 1; break; }
+    }
+    if (cut < 1) cut = maxChars;
+    lines.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) lines.push(rest);
+  return lines.slice(0, 2).join("\n");
+}
+
+function srtTime(ms: number): string {
+  const safe = Math.max(0, Math.round(ms));
+  const hours = Math.floor(safe / 3_600_000);
+  const minutes = Math.floor((safe % 3_600_000) / 60_000);
+  const seconds = Math.floor((safe % 60_000) / 1000);
+  const millis = safe % 1000;
+  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")},${String(millis).padStart(3, "0")}`;
+}
+
+function assTime(ms: number): string {
+  const safe = Math.max(0, Math.round(ms / 10));
+  const hours = Math.floor(safe / 360_000);
+  const minutes = Math.floor((safe % 360_000) / 6000);
+  const seconds = Math.floor((safe % 6000) / 100);
+  const centis = safe % 100;
+  return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}.${String(centis).padStart(2, "0")}`;
+}
+
+function assColor(hex: string): string {
+  const [, rr, gg, bb] = /^#([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})$/i.exec(hex) ?? ["", "FF", "FF", "FF"];
+  return `&H00${bb}${gg}${rr}`.toUpperCase();
+}
+
+function assEscape(text: string): string {
+  return text.replace(/[{}]/g, "").replace(/\n/g, "\\N");
+}
+
+function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle): string {
+  const prefix = style.showSpeaker && cue.kind === "dialogue" && cue.speaker ? `${cue.speaker}：` : "";
+  return wrapSubtitle(`${prefix}${cue.text}`, style.maxCharsPerLine);
+}
+
+function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: AssemblySubtitleStyle): { srtPath: string; assPath: string } {
+  const directory = join(ASSET_DIR, "assembly", assembly.id, "subtitles", row.id);
+  mkdirSync(directory, { recursive: true });
+  const srtPath = join(directory, "subtitles.srt");
+  const assPath = join(directory, "subtitles.ass");
+  const srt = cues.map((cue, index) => [
+    String(index + 1),
+    `${srtTime(cue.startMs)} --> ${srtTime(cue.endMs)}`,
+    subtitleText(cue, style),
+  ].join("\r\n")).join("\r\n\r\n") + (cues.length ? "\r\n" : "");
+  const ass = [
+    "[Script Info]",
+    "ScriptType: v4.00+",
+    `PlayResX: ${assembly.canvas_width}`,
+    `PlayResY: ${assembly.canvas_height}`,
+    "WrapStyle: 0",
+    "ScaledBorderAndShadow: yes",
+    "",
+    "[V4+ Styles]",
+    "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+    `Style: Dialogue,${style.fontName},${style.fontSize},${assColor(style.primaryColor)},${assColor(style.primaryColor)},${assColor(style.outlineColor)},&H70000000,-1,0,0,0,100,100,0,0,1,${style.outlineWidth},1,2,48,48,${style.marginBottom},1`,
+    `Style: Narration,${style.fontName},${style.fontSize},${assColor(style.narrationColor)},${assColor(style.narrationColor)},${assColor(style.outlineColor)},&H70000000,-1,0,0,0,100,100,0,0,1,${style.outlineWidth},1,2,48,48,${style.marginBottom},1`,
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ...cues.map((cue) => `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style))}`),
+    "",
+  ].join("\r\n");
+  writeFileSync(srtPath, `\uFEFF${srt}`, "utf8");
+  writeFileSync(assPath, `\uFEFF${ass}`, "utf8");
+  return { srtPath, assPath };
+}
+
+function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
+  const currentAssembly = assembly ?? get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", row.assembly_id);
+  const cues = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
+  const style = normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), currentAssembly?.canvas_height ?? 1112);
+  const currentEdlHash = currentAssembly ? edlHash(currentAssembly.edl_json) : "";
+  const sourceRender = row.source_render_id ? resolveSourceRender(row.assembly_id, row.source_render_id) : undefined;
+  const latestCurrentRender = currentAssembly ? resolveSourceRender(row.assembly_id, undefined, currentEdlHash) : undefined;
+  const sourceRenderMatches = Boolean(
+    sourceRender
+    && sourceRender.output_path
+    && existsSync(sourceRender.output_path)
+    && sourceRender.source_edl_hash === currentEdlHash,
+  );
+  const currentRenderAvailable = Boolean(
+    latestCurrentRender?.output_path && existsSync(latestCurrentRender.output_path),
+  );
+  const timelineStale = currentAssembly ? row.source_edl_hash !== currentEdlHash : true;
+  const sourceRenderRepairable = !timelineStale && !sourceRenderMatches && currentRenderAvailable;
+  return {
+    id: row.id,
+    assemblyId: row.assembly_id,
+    sourceRenderId: row.source_render_id,
+    alignmentMode: row.alignment_mode === "speech-aligned" ? "speech-aligned" : "structured",
+    status: row.status,
+    progress: row.progress,
+    pinned: row.status === "queued" && row.priority > 0,
+    prioritizedAt: row.prioritized_at,
+    cues,
+    style,
+    // 字幕时间轴和被烧录的无字幕母版都必须来自当前 EDL。过去只检查前者，
+    // 会出现“预览正确，但字幕被烧进旧版成片”的隐蔽错配。
+    stale: timelineStale || !currentRenderAvailable,
+    sourceRenderCurrent: sourceRenderMatches,
+    sourceRenderRepairable,
+    files: {
+      srt: Boolean(row.srt_path && existsSync(row.srt_path)),
+      ass: Boolean(row.ass_path && existsSync(row.ass_path)),
+      // 旧母版上烧出的文件不能继续作为当前版本下载。
+      video: Boolean(sourceRenderMatches && row.output_path && existsSync(row.output_path)),
+    },
+    fileName: row.output_path ? basename(row.output_path) : null,
+    error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+  };
+}
+
+export function getAssemblySubtitleTrack(assemblyId: string) {
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
+  return row ? publicTrack(row) : null;
+}
+
+export function getAssemblySubtitleTrackById(id: string) {
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id);
+  return row ? { row, track: publicTrack(row) } : null;
+}
+
+export function prioritizeQueuedAssemblySubtitle(id: string, pinned: boolean) {
+  const before = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id);
+  if (!before) return { ok: false as const, reason: "not_found" as const };
+  if (before.status !== "queued") return { ok: false as const, reason: "not_queued" as const, track: publicTrack(before) };
+  const changed = run(
+    "UPDATE assembly_subtitle_tracks SET priority=?, prioritized_at=? WHERE id=? AND status='queued'",
+    pinned ? 1 : 0, pinned ? nowIso() : null, id,
+  );
+  const after = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id)!;
+  if (Number(changed.changes) !== 1) return { ok: false as const, reason: "not_queued" as const, track: publicTrack(after) };
+  return { ok: true as const, track: publicTrack(after) };
+}
+
+export function listAssemblySubtitleFeed(limit = 50) {
+  const rows = all<SubtitleRow & {
+    assembly_title: string;
+    drama_title: string;
+    episode_code: string;
+    episode_title: string;
+  }>(
+    `SELECT st.*, a.title AS assembly_title, d.title AS drama_title,
+            e.code AS episode_code, e.title AS episode_title
+       FROM assembly_subtitle_tracks st
+       JOIN assemblies a ON a.id=st.assembly_id
+       JOIN episodes e ON e.id=a.episode_id
+       JOIN dramas d ON d.id=e.drama_id
+      ORDER BY CASE WHEN st.status='queued' AND st.priority>0 THEN 0 WHEN st.status='running' THEN 1 ELSE 2 END,
+               st.prioritized_at DESC, st.updated_at DESC
+      LIMIT ?`,
+    Math.max(1, Math.min(500, limit)),
+  );
+  return rows.map((row) => ({
+    ...publicTrack(row),
+    assemblyTitle: row.assembly_title,
+    dramaTitle: row.drama_title,
+    episodeCode: row.episode_code,
+    episodeTitle: row.episode_title,
+  }));
+}
+
+function resolveSourceRender(assemblyId: string, renderId?: string, requiredEdlHash?: string): RenderRow | undefined {
+  if (renderId) {
+    const render = get<RenderRow>(
+      "SELECT id, assembly_id, status, output_path, duration_ms, source_edl_hash, created_at FROM assembly_renders WHERE id=? AND assembly_id=? AND status='succeeded'",
+      renderId, assemblyId,
+    );
+    return render && (!requiredEdlHash || render.source_edl_hash === requiredEdlHash) ? render : undefined;
+  }
+  return requiredEdlHash
+    ? get<RenderRow>(
+      "SELECT id, assembly_id, status, output_path, duration_ms, source_edl_hash, created_at FROM assembly_renders WHERE assembly_id=? AND status='succeeded' AND source_edl_hash=? ORDER BY created_at DESC LIMIT 1",
+      assemblyId, requiredEdlHash,
+    )
+    : get<RenderRow>(
+      "SELECT id, assembly_id, status, output_path, duration_ms, source_edl_hash, created_at FROM assembly_renders WHERE assembly_id=? AND status='succeeded' ORDER BY created_at DESC LIMIT 1",
+      assemblyId,
+    );
+}
+
+export function generateAssemblySubtitles(assemblyId: string, renderId?: string) {
+  const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", assemblyId);
+  if (!assembly) return { ok: false as const, error: "总装不存在" };
+  const currentEdlHash = edlHash(assembly.edl_json);
+  const sourceRender = resolveSourceRender(assemblyId, renderId, currentEdlHash);
+  if (!sourceRender?.output_path || !existsSync(sourceRender.output_path)) {
+    return {
+      ok: false as const,
+      error: "当前剪辑版本还没有对应的无字幕母版。请先完成本版总装渲染，再生成字幕底稿，系统不会使用旧版成片。",
+    };
+  }
+  const cues = buildStructuredCues(assembly);
+  const existing = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
+  const id = existing?.id ?? newId("str");
+  const now = nowIso();
+  const style = existing ? normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(existing.style_json, {}), assembly.canvas_height) : defaultSubtitleStyle(assembly.canvas_height);
+  if (existing) {
+    run(
+      `UPDATE assembly_subtitle_tracks
+          SET source_render_id=?, source_edl_hash=?, alignment_mode='structured', status='draft', progress=NULL,
+              cues_json=?, style_json=?, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL
+        WHERE id=?`,
+      sourceRender.id, currentEdlHash, toJson(cues), toJson(style), now, id,
+    );
+  } else {
+    run(
+      `INSERT INTO assembly_subtitle_tracks
+         (id, assembly_id, source_render_id, source_edl_hash, alignment_mode, status, cues_json, style_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'structured', 'draft', ?, ?, ?, ?)`,
+      id, assemblyId, sourceRender.id, currentEdlHash, toJson(cues), toJson(style), now, now,
+    );
+  }
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id)!;
+  const paths = writeSidecars(row, assembly, cues, style);
+  run("UPDATE assembly_subtitle_tracks SET srt_path=?, ass_path=? WHERE id=?", paths.srtPath, paths.assPath, id);
+  return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
+}
+
+export function saveAssemblySubtitles(
+  assemblyId: string,
+  input: { cues?: AssemblySubtitleCue[]; style?: Partial<AssemblySubtitleStyle> },
+) {
+  const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", assemblyId);
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
+  if (!assembly || !row) return { ok: false as const, error: "请先生成字幕底稿" };
+  if (row.status === "queued" || row.status === "running") return { ok: false as const, error: "字幕版正在渲染，暂时不能修改" };
+  const cues = input.cues ? normalizeCues(input.cues) : normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
+  const style = normalizeStyle(input.style ?? fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height);
+  const paths = writeSidecars(row, assembly, cues, style);
+  run(
+    `UPDATE assembly_subtitle_tracks
+        SET status='draft', progress=NULL, cues_json=?, style_json=?, srt_path=?, ass_path=?, output_path=NULL,
+            error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL
+      WHERE id=?`,
+    toJson(cues), toJson(style), paths.srtPath, paths.assPath, nowIso(), row.id,
+  );
+  return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
+}
+
+export function queueAssemblySubtitleRender(assemblyId: string) {
+  const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", assemblyId);
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
+  if (!assembly || !row) return { ok: false as const, error: "请先生成字幕底稿" };
+  if (row.status === "queued" || row.status === "running") return { ok: true as const, track: publicTrack(row, assembly) };
+  const currentEdlHash = edlHash(assembly.edl_json);
+  if (row.source_edl_hash !== currentEdlHash) return { ok: false as const, error: "总装剪辑已经变化，请重新生成字幕后再烧录。" };
+  const cues = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
+  if (cues.length === 0) return { ok: false as const, error: "字幕轨中没有可渲染字幕" };
+  // 字幕可能在本版母版仍渲染时生成过，当时旧逻辑会错误绑定上一版母版。
+  // 若字幕时间轴确属当前 EDL，自动重绑到最新的同版母版，保留人工调好的字幕。
+  const boundSource = row.source_render_id
+    ? resolveSourceRender(assemblyId, row.source_render_id, currentEdlHash)
+    : undefined;
+  const source = boundSource ?? resolveSourceRender(assemblyId, undefined, currentEdlHash);
+  if (!source?.output_path || !existsSync(source.output_path)) {
+    return { ok: false as const, error: "当前剪辑版本没有可用的无字幕母版，请先渲染本版总装；旧版母版不会再被用于字幕导出。" };
+  }
+  if (row.source_render_id !== source.id) {
+    run(
+      "UPDATE assembly_subtitle_tracks SET source_render_id=?, output_path=NULL, updated_at=? WHERE id=?",
+      source.id, nowIso(), row.id,
+    );
+  }
+  run(
+    "UPDATE assembly_subtitle_tracks SET status='queued', progress=0, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL WHERE id=?",
+    nowIso(), row.id,
+  );
+  return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
+}
+
+async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
+  const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", row.assembly_id);
+  if (!assembly) throw new Error("总装不存在");
+  const currentEdlHash = edlHash(assembly.edl_json);
+  if (row.source_edl_hash !== currentEdlHash) throw new Error("字幕入队后总装剪辑发生变化，已停止烧录；请重新生成字幕底稿");
+  const source = row.source_render_id
+    ? resolveSourceRender(row.assembly_id, row.source_render_id, currentEdlHash)
+    : undefined;
+  if (!source?.output_path || !existsSync(source.output_path)) {
+    throw new Error("字幕绑定的无字幕母版不是当前剪辑版本，已停止烧录");
+  }
+  const cues = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
+  const style = normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height);
+  const paths = writeSidecars(row, assembly, cues, style);
+  const outputExt = extname(source.output_path) || ".mp4";
+  const stem = basename(source.output_path, outputExt);
+  const outputPath = join(dirname(source.output_path), `${stem}_字幕版_${row.id}${outputExt}`);
+  const totalDurationMs = Math.max(1000, source.duration_ms ?? cues.reduce((max, cue) => Math.max(max, cue.endMs), 0));
+  const args = [
+    "-hide_banner", "-y", "-i", source.output_path,
+    "-vf", `ass=${basename(paths.assPath)}`,
+    "-map", "0:v:0", "-map", "0:a?",
+    "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+    "-c:a", "copy", "-movflags", "+faststart",
+    "-progress", "pipe:1", "-nostats", outputPath,
+  ];
+  const child = spawn("ffmpeg", args, { cwd: dirname(paths.assPath), windowsHide: true });
+  let stderr = "";
+  let lastUpdate = 0;
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    for (const line of chunk.split(/\r?\n/)) {
+      const match = /^out_time_us=(\d+)/.exec(line.trim());
+      if (!match || Date.now() - lastUpdate < 900) continue;
+      lastUpdate = Date.now();
+      run("UPDATE assembly_subtitle_tracks SET progress=?, updated_at=? WHERE id=?", Math.min(0.99, Number(match[1]) / 1000 / totalDurationMs), nowIso(), row.id);
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-10_000); });
+  await new Promise<void>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", (code) => code === 0 ? resolve() : reject(new Error(stderr || `ffmpeg 退出码 ${code}`)));
+  });
+  if (!existsSync(outputPath) || statSync(outputPath).size < 1024) throw new Error("字幕版成片输出为空");
+  const probe = spawnSync("ffprobe", [
+    "-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath,
+  ], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
+  if (probe.status !== 0) throw new Error(`字幕版成片无法解码：${(probe.stderr || "ffprobe 失败").trim()}`);
+  const metadata = JSON.parse(probe.stdout || "{}") as {
+    streams?: { codec_type?: string; width?: number; height?: number }[];
+    format?: { duration?: string };
+  };
+  const video = metadata.streams?.find((stream) => stream.codec_type === "video");
+  const audio = metadata.streams?.find((stream) => stream.codec_type === "audio");
+  const durationMs = Math.round(Number(metadata.format?.duration ?? 0) * 1000);
+  if (!video?.width || !video.height || !Number.isFinite(durationMs) || durationMs <= 0) {
+    throw new Error("字幕版成片缺少有效的视频流或时长");
+  }
+  if (video.width !== assembly.canvas_width || video.height !== assembly.canvas_height) {
+    throw new Error(`字幕版成片画幅 ${video.width}×${video.height} 与总装 ${assembly.canvas_width}×${assembly.canvas_height} 不一致`);
+  }
+  if (Math.abs(durationMs - totalDurationMs) > 1_500) {
+    throw new Error(`字幕版成片时长 ${durationMs}ms 与无字幕母版 ${totalDurationMs}ms 不一致`);
+  }
+  if (!audio) throw new Error("字幕版成片缺少音轨");
+  const decoded = spawnSync("ffmpeg", [
+    "-v", "error", "-i", outputPath,
+    "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
+  ], { encoding: "utf8", windowsHide: true, timeout: 240_000 });
+  if (decoded.status !== 0) throw new Error(`字幕版成片完整解码校验失败：${(decoded.stderr || "ffmpeg 失败").trim()}`);
+  run(
+    `UPDATE assembly_subtitle_tracks
+        SET status='succeeded', progress=1, srt_path=?, ass_path=?, output_path=?, error_json=NULL, updated_at=?, finished_at=?
+      WHERE id=?`,
+    paths.srtPath, paths.assPath, outputPath, nowIso(), nowIso(), row.id,
+  );
+}
+
+export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trackId?: string; status?: AssemblySubtitleStatus }> {
+  const active = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE status='running' LIMIT 1");
+  if (active) return { did: false };
+  const queued = get<SubtitleRow>(
+    `SELECT * FROM assembly_subtitle_tracks WHERE status='queued'
+      ORDER BY priority DESC,
+               CASE WHEN priority > 0 THEN prioritized_at END DESC,
+               updated_at ASC LIMIT 1`,
+  );
+  if (!queued) return { did: false };
+  run("UPDATE assembly_subtitle_tracks SET status='running', progress=0, started_at=?, updated_at=? WHERE id=?", nowIso(), nowIso(), queued.id);
+  try {
+    await burnSubtitleTrack(queued);
+    return { did: true, trackId: queued.id, status: "succeeded" };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    run(
+      "UPDATE assembly_subtitle_tracks SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=?",
+      toJson({ code: "SUBTITLE_RENDER_FAILED", message }), nowIso(), nowIso(), queued.id,
+    );
+    return { did: true, trackId: queued.id, status: "failed" };
+  }
+}
+
+/**
+ * node --watch、系统重启或进程异常退出时，FFmpeg 子进程不会留下可恢复句柄，
+ * 但数据库可能仍是 running。服务启动时将这类孤儿任务退回队首重跑；输出使用
+ * FFmpeg -y 覆盖同名临时成片，不会碰无字幕母版。
+ */
+export function recoverInterruptedSubtitleRenders(): number {
+  const recovered = run(
+    `UPDATE assembly_subtitle_tracks
+        SET status='queued', progress=0, output_path=NULL, error_json=NULL,
+            started_at=NULL, finished_at=NULL
+      WHERE status='running'`,
+  );
+  return Number(recovered.changes);
+}
+
+export function assemblySubtitleFile(id: string, kind: "video" | "srt" | "ass") {
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id);
+  if (!row) return null;
+  const path = kind === "video" ? row.output_path : kind === "srt" ? row.srt_path : row.ass_path;
+  if (!path || !existsSync(path)) return null;
+  return { path, mime: kind === "video" ? "video/mp4" : kind === "srt" ? "application/x-subrip; charset=utf-8" : "text/x-ssa; charset=utf-8", kind };
+}
+
+export function assemblySubtitleDownloadName(id: string, kind: "video" | "srt" | "ass"): string {
+  const info = get<{ drama_title: string; episode_code: string }>(
+    `SELECT d.title AS drama_title, e.code AS episode_code
+       FROM assembly_subtitle_tracks st
+       JOIN assemblies a ON a.id=st.assembly_id
+       JOIN episodes e ON e.id=a.episode_id
+       JOIN dramas d ON d.id=e.drama_id
+      WHERE st.id=?`,
+    id,
+  );
+  const safe = String(info?.drama_title ?? "漫剧").normalize("NFC").replace(/[\s<>:"/\\|?*，。！？、·]+/g, "").slice(0, 60) || "漫剧";
+  const suffix = kind === "video" ? "字幕版.mp4" : kind === "srt" ? "字幕.srt" : "字幕.ass";
+  return `${safe}_${info?.episode_code ?? "E00"}_${suffix}`;
+}

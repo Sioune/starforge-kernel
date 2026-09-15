@@ -1,0 +1,767 @@
+import { invokeText } from "../engine/invoke.ts";
+
+/**
+ * 基于 EP 方法论的分镜重拆
+ *
+ * 规则来源：EP 逐镜字段、快节奏分镜约束与已批准的对白优先规则。
+ * 核心约束：
+ *  - 正式工作流默认单镜 10–15 秒、整集目标 90 秒，具体范围仍可由调用参数锁定
+ *  - 分段从 0 覆盖到 duration，不留空档、不越界
+ *  - 一镜一个主视觉任务、至多一处主要情绪转折、至多一个主运镜
+ *  - 台词不得因时长被删改；长台词按原文顺序拆到多镜
+ *  - 首末态写具体，跨镜继承位置/朝向/道具/接触
+ *  - 禁止用"开始动作/情绪变化/完成动作/终态稳定"这类通用模板凑数
+ */
+
+export type ResplitOptions = {
+  minSeconds: number;
+  maxSeconds: number;
+  targetSeconds?: number;
+  profileId?: string;
+  /** 正式叙事规则：对白优先补足叙事，旁白仅承担角色无法自然说出的信息。 */
+  narrativeEnhancement?: boolean;
+};
+
+export type ShotBeat = { startSec: number; endSec: number; action: string };
+export type ShotDialogue = { speaker: string; line: string; startSec: number; endSec: number };
+export type ShotNarrationPurpose = "context" | "causality" | "stakes" | "transition" | "hook";
+export type ShotNarration = {
+  line: string;
+  startSec: number;
+  endSec: number;
+  purpose: ShotNarrationPurpose;
+};
+
+export type ResplitShot = {
+  title: string;
+  durationSec: number;
+  logline: string;
+  firstFrame: string;
+  beats: ShotBeat[];
+  performance: string;
+  camera: string;
+  dialogue: ShotDialogue[];
+  narration: ShotNarration[];
+  lastFrame: string;
+  /** 由结构化字段推导，供生成关键帧图使用（冻结首帧那个瞬间） */
+  imagePrompt: string;
+  /** 由结构化字段推导，供图生视频使用（完整动作弧线） */
+  videoPrompt: string;
+};
+
+export type ResplitPlan = {
+  shots: ResplitShot[];
+  totalSeconds: number;
+  warnings: string[];
+  profileLabel?: string;
+  variantLabel?: string;
+  narrativeAudit?: NarrativeAudit;
+};
+
+export type NarrativeAudit = {
+  dialogueSeconds: number;
+  narrationSeconds: number;
+  speechSeconds: number;
+  speechCoveragePercent: number;
+  dialogueCoveragePercent: number;
+  narrationCoveragePercent: number;
+  narrationSharePercent: number;
+  narrationCount: number;
+  silentShotCount: number;
+};
+
+export type ResplitSource = {
+  code: string;
+  title: string;
+  synopsis: string;
+  sourceScript: string;
+  durationSec: number;
+};
+
+/** Codex SDK 的结构化输出约束。字段质量仍由 validateResplitPlan 二次审查。 */
+export const RESPLIT_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["shots"],
+  properties: {
+    shots: {
+      type: "array",
+      minItems: 1,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["title", "durationSec", "logline", "firstFrame", "beats", "performance", "camera", "dialogue", "narration", "lastFrame"],
+        properties: {
+          title: { type: "string" },
+          durationSec: { type: "integer" },
+          logline: { type: "string" },
+          firstFrame: { type: "string" },
+          beats: {
+            type: "array",
+            minItems: 1,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["startSec", "endSec", "action"],
+              properties: {
+                startSec: { type: "integer" }, endSec: { type: "integer" }, action: { type: "string" },
+              },
+            },
+          },
+          performance: { type: "string" },
+          camera: { type: "string" },
+          dialogue: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["speaker", "line", "startSec", "endSec"],
+              properties: {
+                speaker: { type: "string" }, line: { type: "string" }, startSec: { type: "integer" }, endSec: { type: "integer" },
+              },
+            },
+          },
+          narration: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["line", "startSec", "endSec", "purpose"],
+              properties: {
+                line: { type: "string" },
+                startSec: { type: "integer" },
+                endSec: { type: "integer" },
+                purpose: { type: "string", enum: ["context", "causality", "stakes", "transition", "hook"] },
+              },
+            },
+          },
+          lastFrame: { type: "string" },
+        },
+      },
+    },
+  },
+} as const;
+
+const FORBIDDEN_TEMPLATES = ["开始动作", "情绪变化", "完成动作", "终态稳定"];
+const FORBIDDEN_APPEARANCE_TERMS = [
+  "身穿", "穿着", "着装", "衣着", "服装", "衣服", "上衣", "外套", "夹克",
+  "战袍", "盔甲", "铠甲", "裙子", "裤子", "披风", "斗篷", "头盔", "帽子",
+  "靴子", "鞋子", "手套", "护腕", "腰带", "领口", "袖口", "肩甲", "围巾",
+];
+
+export function buildSystemPrompt(options: ResplitOptions): string {
+  const { minSeconds, maxSeconds } = options;
+  const resolvedTargetSeconds = options.targetSeconds ?? 90;
+  const targetRule = resolvedTargetSeconds > 0
+    ? `
+
+# 本集总时长硬上限
+- 本集所有分镜的 durationSec 算术总和**不得超过 ${resolvedTargetSeconds} 秒**。
+- 这是硬性上限，不是参考值，也不允许用“内容较多”作为超时理由。
+- 必须优先压缩非必要停顿、减少空镜和重复表演，让所有必要动作与台词完整保留并控制在总时长内。
+- 如需更多镜头，可以增加分镜数量，但增加后的总秒数仍不得超过上限。`
+    : "";
+  const narrativeRule = options.narrativeEnhancement ? `
+
+# 快节奏漫剧正式叙事规则（对白优先）
+- 先在内部列出观众必须理解的剧情事实，再按“画面能讲清 → 角色对白 → 最后才用旁白”的顺序分配；不得遗漏“为什么这样做、失败会怎样、结果改变了什么”。
+- **对白优先是硬规则**：命令、请求、决定、计划说明、现场判断、警告、质问、回应和人物当下知道的风险，必须优先让在场角色自然说出来。示例：不要旁白“先找陶瓷片和铜线”，应让林见星说“石砾，带人去找陶瓷片和铜线。”。
+- 原剧本已有对白必须逐字、按原顺序保留；允许新增简短对白来表达原剧本已经存在的动作意图、因果或风险，但不得新增剧情事实、世界设定、人物关系或改变人物动机。新增对白必须交给当场知道该信息、且有理由开口的已登记角色，保持角色口吻，并给足口型与反应时间。
+- **旁白是最后手段**：只有信息无法由画面讲清、也没有在场角色能自然说出时，才可使用 narration，例如跨场时间流逝、角色不可知的背景、需要极短压缩的场外进展或无人能承接的结尾钩子。
+- 每写一段旁白前必须自问：“这句话能否由当前镜头中的某个角色自然说出？”只要答案是“能”，就必须改进 dialogue，不能留在 narration。
+- 禁止用旁白承担命令、请求、人物决定或现场解说；禁止逐字复述画面中已经一目了然的动作。
+- narration 的 purpose 只能是 context / causality / stakes / transition / hook；旁白是画外音，不做人物口型。
+- 同一时段旁白不得与人物对白重叠。按约 3–5 个汉字/秒安排，并在重要动作、音效和情绪反应处保留呼吸空间。
+- 全集“对白＋旁白”的有效有声覆盖建议为 45%–65%；其中旁白应少于有声时长的 25%，且旁白覆盖原则上不超过整集时长的 12%。
+- 关键因果段不应出现超过 8 秒、且没有明确叙事理由的连续静默。相邻两个分镜若都没有对白或旁白且合计超过 10 秒，先补角色对白；确实无人可说时才补旁白。
+- 旁白必须提供比画面动作多一层、且不能由角色自然说出的信息；“她让某人去找材料”只是把角色指令伪装成旁白，不合格。
+- 快节奏来自信息清楚、镜头短和因果紧，不得靠加速长台词或把多个独立视觉任务塞进一镜。`
+    : `
+
+# 旁白字段
+- narration 必须输出数组；没有必要旁白时输出 []。
+- 不得把新增对白伪装成旁白，也不得发明原剧本不存在的剧情事实。`;
+  return `你是国漫3D漫剧的分镜导演，负责把一集的剧情重新拆成可执行的分镜。你遵守「EP 方法论」的硬约束，不写空话。${targetRule}${narrativeRule}
+
+# 硬约束（违反即为不合格）
+1. 每个分镜时长必须在 ${minSeconds}–${maxSeconds} 秒之间（整数）。
+   **时长必须由这一镜实际承载的内容量算出来，不是随便取一个合规值。**
+   按下面的依据逐镜判断，不允许整集都取同一个数字（例如全部 12 秒）：
+   - 【${minSeconds}–${minSeconds + 1} 秒】：只有单一动作、没有台词；或只有一句极短台词（≤8 字）
+   - 【${minSeconds + 2}–${minSeconds + 3} 秒】：一个主要动作 + 一到两句台词；或两个连续小动作
+   - 【${minSeconds + 4}–${maxSeconds} 秒】：多个连续动作（如接近→接触→脱离）；或台词较长需要留出倾听与反应时间
+   额外要求：镜头数 ≥ 3 时，整集至少出现 3 种不同的时长取值；不要连续三镜以上使用相同时长。
+2. 每个分镜的 beats 必须从 0 连续覆盖到 durationSec，不留未说明空档、不越界、不重叠。
+3. 一个分镜只承载【一个主视觉任务】、【至多一处主要情绪转折】、【至多一个主运镜】。接触或复杂物理动作必须拆到不同分镜。
+4. 动作预算上限：10 秒最多 2 个主要动作 + 2 个辅助动作 + 3 个微表情 + 1 个运镜。预算是上限，不是必须用满。
+5. 台词不得因为时长限制被删除、改写或重复。长台词按原文顺序拆到多个分镜，并保留"说话→反应"的先后因果。
+6. 必须写清首帧与尾帧的可观察状态（在场人物、位置、朝向、视线、姿态、服装道具、接触关系），相邻分镜之间要能继承。
+7. 禁止使用"开始动作""情绪变化""完成动作""终态稳定"这类通用模板句代替具体导演描写。每一段都要写清：谁、受什么触发、朝哪里、动作如何开始/变化/结束。
+8. **所有描述必须完整，不得压缩或截断**：beats.action、firstFrame、performance、camera、lastFrame 都要写成完整句子，不得用"……""..."结尾，不得只写关键词。每个 beat 至少写清触发、动作过程、接触/方向和可见结果；单个 beat 建议不少于 20 个汉字。
+9. **禁止自行补充人物着装和外观**。所有角色的脸型、发型、服装、体型、材质与造型都已经由资产库参考图锁定。不要写"身穿""穿着""白色战甲""银色外套"等服装、颜色、材质、款式或身体比例描述；人物只写动作、位置、朝向、视线、表情、姿态、接触关系与道具状态。
+
+# 取舍原则
+- 优先保证观众能看清这一镜要交代的事情，而不是把动作塞满。
+- 没有必要的通道不要强行加动作；"保持不动""沉默倾听"也可以是有效表演。
+- 剧情必需的动作（例如"再次拦住"）不能因为拆镜而丢失。
+- 台词剩余的时间里，安排有动机的倾听、迟疑或沉默，不要凭空加台词。
+
+# 输出格式
+只输出一个 JSON 对象，不要任何解释文字、不要 Markdown 代码围栏。
+**不要写"生成提示词"字段**——生成用提示词由系统从你写的首帧/分段/摄影/尾帧/台词/旁白自动拼装，你写了也不会被采用。
+结构如下：
+{
+  "shots": [
+    {
+      "title": "6 字以内的短标题",
+      "durationSec": 12,
+      "logline": "本镜向观众交代什么，一句",
+      "firstFrame": "首帧可观察状态",
+      "beats": [
+        { "startSec": 0, "endSec": 2, "action": "这一段具体发生什么" }
+      ],
+      "performance": "可见表演：眼神/面部/呼吸/手势/重心",
+      "camera": "景别、机位、运镜起止与方向（至多一个主运镜）",
+      "dialogue": [
+        { "speaker": "角色名", "line": "原文台词逐字保留；可补充基于原剧情的短对白", "startSec": 2, "endSec": 5 }
+      ],
+      "narration": [
+        { "line": "仅填写无法由在场角色自然说出的画外信息", "startSec": 0, "endSec": 2, "purpose": "causality" }
+      ],
+      "lastFrame": "尾帧可观察状态，供下一镜继承"
+    }
+  ]
+}`;
+}
+
+export function buildUserPrompt(source: ResplitSource, options: ResplitOptions): string {
+  const target = options.targetSeconds ?? 90;
+  const parts = [
+    `# 本集信息`,
+    `剧集：${source.code}《${source.title}》`,
+    `原始标注时长：${source.durationSec} 秒`,
+  ];
+  if (target > 0) {
+    parts.push(
+      `本次目标总时长：${target} 秒（**硬上限**）。` +
+      `所有分镜 durationSec 的合计不得超过 ${target} 秒；请尽量接近但绝不超出。` +
+      `单镜仍需保持 ${options.minSeconds}–${options.maxSeconds} 秒。`,
+    );
+  }
+  parts.push("", "# 剧情梗概", source.synopsis || "（无）");
+  parts.push("", "# 原始剧本", source.sourceScript || source.synopsis || "（无）");
+  parts.push(
+    "",
+    "# 任务",
+    `把上面这一集重新拆成合规的分镜。按剧情因果重新组织，不要照抄原有分段；` +
+      `原文台词必须逐字保留；允许用符合角色口吻的新增短对白补足原剧情已有的意图、因果和风险。` +
+      (options.narrativeEnhancement
+        ? `本次执行正式“快节奏＋对白优先”规则：角色能自然说出的命令、计划、判断、风险和回应写入 dialogue；只有画面和角色都无法承担的信息才写 narration。`
+        : `narration 没有必要时输出空数组。`) +
+      `人物形象和着装只引用资产库参考图，文字中禁止自行补充任何服装、颜色、材质或造型描述。`,
+  );
+  return parts.join("\n");
+}
+
+/** 从模型输出里抠出 JSON（容忍代码围栏与前后废话） */
+export function extractJson(text: string): unknown {
+  const trimmed = text.trim();
+  const fence = /```(?:json)?\s*([\s\S]*?)```/.exec(trimmed);
+  const candidate = fence ? fence[1] : trimmed;
+  const start = candidate.indexOf("{");
+  const end = candidate.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("模型输出里找不到 JSON 对象");
+  return JSON.parse(candidate.slice(start, end + 1));
+}
+
+function descriptionLength(value: string): number {
+  return Array.from(value.replace(/\s+/g, "")).length;
+}
+
+function isTruncatedDescription(value: string): boolean {
+  return /(?:…|\.{3,})\s*$/.test(value.trim());
+}
+
+function appearanceTerms(value: string): string[] {
+  return FORBIDDEN_APPEARANCE_TERMS.filter((term) => value.includes(term));
+}
+
+/** 去掉结尾的句读，避免拼接时出现"。，"这种重复标点 */
+function trimEndPunct(text: string): string {
+  return text.trim().replace(/[。．.，,；;：:！!？?]+$/u, "");
+}
+
+/**
+ * 从结构化字段拼装"关键帧图"提示词。
+ *
+ * 关键帧要的是**首帧那一个瞬间**：后面图生视频会以它为起点，
+ * 所以这里不能写动作过程，只写冻结的那一帧。
+ */
+export function composeImagePrompt(spec: {
+  firstFrame: string;
+  performance: string;
+  camera: string;
+  logline?: string;
+}): string {
+  // 从摄影里取"景别与机位"，丢掉运镜——静帧没有运动
+  const stillCamera = spec.camera.split(/[，,。]/)[0]?.trim() ?? "";
+  const performance = spec.performance
+    .split(/[，,。]/)
+    .slice(0, 3)
+    .join("，")
+    .trim();
+  return [
+    trimEndPunct(spec.firstFrame),
+    trimEndPunct(performance),
+    trimEndPunct(stillCamera),
+    "国漫3D渲染，电影感光影，画面干净",
+  ]
+    .filter((part) => part && part.length > 0)
+    .join("，");
+}
+
+/**
+ * 从结构化字段拼装"图生视频"提示词。
+ *
+ * 视频要的是**动作弧线**：起点 → 过程 → 收束，加上摄影运动与台词。
+ * 全部来自拆镜结果，因此不可能与剧情脱节。
+ */
+export function composeVideoPrompt(spec: {
+  firstFrame: string;
+  beats: ShotBeat[];
+  camera: string;
+  lastFrame: string;
+  dialogue: ShotDialogue[];
+  narration: ShotNarration[];
+  durationSec: number;
+}): string {
+  const parts: string[] = [];
+  parts.push(`起始画面：${trimEndPunct(spec.firstFrame)}`);
+  if (spec.beats.length > 0) {
+    const arcs = spec.beats
+      .map((b) => `${b.startSec}-${b.endSec}秒 ${trimEndPunct(b.action)}`)
+      .join("；");
+    parts.push(`动作过程：${arcs}`);
+  }
+  if (spec.camera) parts.push(`摄影：${trimEndPunct(spec.camera)}`);
+  if (spec.dialogue.length > 0) {
+    const lines = spec.dialogue
+      .map((d) => `${d.speaker}在${d.startSec}-${d.endSec}秒说「${d.line}」`)
+      .join("；");
+    parts.push(`台词与口型：${lines}`);
+  }
+  if (spec.narration.length > 0) {
+    const lines = spec.narration
+      .map((n) => `${n.startSec}-${n.endSec}秒画外旁白「${n.line}」（不做人物口型，作用：${n.purpose}）`)
+      .join("；");
+    parts.push(`旁白轨：${lines}`);
+  }
+  if (spec.lastFrame) parts.push(`结束画面：${trimEndPunct(spec.lastFrame)}`);
+  parts.push(`时长约 ${spec.durationSec} 秒，国漫3D渲染，动作连贯自然，人物形象前后一致`);
+  return parts.join("。") + "。";
+}
+
+function asString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function asNumber(value: unknown): number {
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
+const NARRATION_PURPOSES = new Set<ShotNarrationPurpose>(["context", "causality", "stakes", "transition", "hook"]);
+const SPEAKABLE_NARRATION_PATTERNS = [
+  /^(?:先|请|快|去|别|不要|立刻|马上|带人|跟我|把)/u,
+  /(?:你|我们|大家|跟我|给我|听我).{0,10}(?:去|来|找|拿|做|走|撤|停|带|接|把)/u,
+  /(?:让|叫|命令|要求).{0,12}(?:去|找|拿|做|带|检查|连接)/u,
+];
+
+function looksLikeSpeakableNarration(line: string): boolean {
+  return SPEAKABLE_NARRATION_PATTERNS.some((pattern) => pattern.test(line.trim()));
+}
+
+function mergedDuration(intervals: { startSec: number; endSec: number }[]): number {
+  const sorted = intervals
+    .filter((item) => Number.isFinite(item.startSec) && Number.isFinite(item.endSec) && item.endSec > item.startSec)
+    .sort((a, b) => a.startSec - b.startSec);
+  let total = 0;
+  let start = Number.NaN;
+  let end = Number.NaN;
+  for (const item of sorted) {
+    if (!Number.isFinite(start)) {
+      start = item.startSec;
+      end = item.endSec;
+    } else if (item.startSec <= end) {
+      end = Math.max(end, item.endSec);
+    } else {
+      total += end - start;
+      start = item.startSec;
+      end = item.endSec;
+    }
+  }
+  return Number.isFinite(start) ? total + end - start : total;
+}
+
+export function summarizeNarrative(shots: Pick<ResplitShot, "durationSec" | "dialogue" | "narration">[]): NarrativeAudit {
+  const dialogueSeconds = shots.reduce((sum, shot) => sum + mergedDuration(shot.dialogue), 0);
+  const narrationSeconds = shots.reduce((sum, shot) => sum + mergedDuration(shot.narration), 0);
+  const speechSeconds = shots.reduce(
+    (sum, shot) => sum + mergedDuration([...shot.dialogue, ...shot.narration]),
+    0,
+  );
+  const totalSeconds = shots.reduce((sum, shot) => sum + shot.durationSec, 0);
+  const percent = (value: number, total: number) => total > 0 ? Math.round((value / total) * 1000) / 10 : 0;
+  return {
+    dialogueSeconds,
+    narrationSeconds,
+    speechSeconds,
+    speechCoveragePercent: percent(speechSeconds, totalSeconds),
+    dialogueCoveragePercent: percent(dialogueSeconds, totalSeconds),
+    narrationCoveragePercent: percent(narrationSeconds, totalSeconds),
+    narrationSharePercent: percent(narrationSeconds, speechSeconds),
+    narrationCount: shots.reduce((sum, shot) => sum + shot.narration.length, 0),
+    silentShotCount: shots.filter((shot) => mergedDuration([...shot.dialogue, ...shot.narration]) === 0).length,
+  };
+}
+
+/** 校验是否符合 EP 硬约束，返回问题列表 */
+export function validateResplitPlan(
+  plan: unknown,
+  options: ResplitOptions,
+): { shots: ResplitShot[]; problems: string[]; advisories: string[] } {
+  const problems: string[] = [];
+  const advisories: string[] = [];
+  const root = plan as { shots?: unknown } | null;
+  if (!root || typeof root !== "object" || !Array.isArray(root.shots)) {
+    return { shots: [], problems: ["输出里没有 shots 数组"], advisories: [] };
+  }
+
+  const shots: ResplitShot[] = [];
+  root.shots.forEach((item, index) => {
+    const row = item as Record<string, unknown>;
+    const label = `第 ${index + 1} 镜`;
+    const durationSec = asNumber(row.durationSec);
+    if (!Number.isFinite(durationSec)) {
+      problems.push(`${label} 缺少 durationSec`);
+      return;
+    }
+    if (durationSec < options.minSeconds || durationSec > options.maxSeconds) {
+      problems.push(`${label} 时长 ${durationSec} 秒，超出 ${options.minSeconds}–${options.maxSeconds} 秒`);
+    }
+
+    const rawBeats = Array.isArray(row.beats) ? row.beats : [];
+    if (rawBeats.length === 0) problems.push(`${label} 没有 beats`);
+    const beats: ShotBeat[] = [];
+    let cursor = 0;
+    let previous = 0;
+    for (const raw of rawBeats) {
+      const b = raw as Record<string, unknown>;
+      const startSec = asNumber(b.startSec);
+      const endSec = asNumber(b.endSec);
+      const action = asString(b.action);
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+        problems.push(`${label} 有一段的时间区间无效`);
+        continue;
+      }
+      if (Math.abs(startSec - cursor) > 0.01) {
+        problems.push(
+          startSec < cursor
+            ? `${label} 分段在第 ${startSec} 秒处重叠`
+            : `${label} 在第 ${cursor}–${startSec} 秒之间有空档`,
+        );
+      }
+      cursor = endSec;
+      previous = endSec;
+      if (!action) {
+        problems.push(`${label} 有一段的 action 为空`);
+      } else if (FORBIDDEN_TEMPLATES.some((t) => action === t || action.length <= t.length + 2)) {
+        problems.push(`${label} 使用了通用模板句：${action}`);
+      } else if (isTruncatedDescription(action)) {
+        problems.push(`${label} 的 beat 描述被截断或以省略号结尾：${action}`);
+      } else if (descriptionLength(action) < 16) {
+        problems.push(`${label} 的 beat 描述过短（${descriptionLength(action)} 字），必须完整写清动作过程与结果：${action}`);
+      } else {
+        const terms = appearanceTerms(action);
+        if (terms.length > 0) {
+          problems.push(`${label} 的 beat 出现人物着装/外观描述（${terms.join("、")}），必须删除；人物造型只由参考图决定。`);
+        }
+      }
+      beats.push({ startSec, endSec, action });
+    }
+    if (beats.length > 0 && Math.abs(previous - durationSec) > 0.01) {
+      problems.push(`${label} 的分段没有覆盖到 ${durationSec} 秒（只到 ${previous} 秒）`);
+    }
+
+    const dialogue: ShotDialogue[] = [];
+    for (const raw of Array.isArray(row.dialogue) ? row.dialogue : []) {
+      const d = raw as Record<string, unknown>;
+      const startSec = asNumber(d.startSec);
+      const endSec = asNumber(d.endSec);
+      const line = asString(d.line);
+      if (!line) continue;
+      if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > durationSec + 0.01) {
+        problems.push(`${label} 的台词结束时间 ${endSec} 超出镜头时长`);
+      }
+      dialogue.push({ speaker: asString(d.speaker) || "未知", line, startSec, endSec });
+    }
+
+    const narration: ShotNarration[] = [];
+    for (const raw of Array.isArray(row.narration) ? row.narration : []) {
+      const n = raw as Record<string, unknown>;
+      const startSec = asNumber(n.startSec);
+      const endSec = asNumber(n.endSec);
+      const line = asString(n.line);
+      const rawPurpose = asString(n.purpose) as ShotNarrationPurpose;
+      const purpose = NARRATION_PURPOSES.has(rawPurpose) ? rawPurpose : "causality";
+      if (!line) continue;
+      if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+        problems.push(`${label} 有一段旁白时间区间无效`);
+        continue;
+      }
+      if (endSec > durationSec + 0.01) {
+        problems.push(`${label} 的旁白结束时间 ${endSec} 超出镜头时长`);
+      }
+      if (rawPurpose && !NARRATION_PURPOSES.has(rawPurpose)) {
+        problems.push(`${label} 的旁白 purpose「${rawPurpose}」不受支持`);
+      }
+      const overlapsDialogue = dialogue.some((d) => Math.max(startSec, d.startSec) < Math.min(endSec, d.endSec));
+      const overlapsNarration = narration.some((item) => Math.max(startSec, item.startSec) < Math.min(endSec, item.endSec));
+      if (overlapsDialogue) problems.push(`${label} 的旁白「${line}」与人物对白重叠`);
+      if (overlapsNarration) problems.push(`${label} 的旁白「${line}」与另一段旁白重叠`);
+      if (options.narrativeEnhancement && looksLikeSpeakableNarration(line)) {
+        problems.push(`${label} 的旁白「${line}」像角色可直接说出的命令或请求；请分配给合适的在场角色，改写为 dialogue`);
+      }
+      const charsPerSecond = descriptionLength(line) / Math.max(0.1, endSec - startSec);
+      if (charsPerSecond > 6) advisories.push(`${label} 的旁白语速约 ${charsPerSecond.toFixed(1)} 字/秒，建议放慢或缩短文本`);
+      narration.push({ line, startSec, endSec, purpose });
+    }
+
+    const required: [keyof ResplitShot, string][] = [
+      ["title", "title"],
+      ["logline", "logline"],
+      ["firstFrame", "firstFrame"],
+      ["performance", "performance"],
+      ["camera", "camera"],
+      ["lastFrame", "lastFrame"],
+    ];
+    const minDescriptionLength: Partial<Record<keyof ResplitShot, number>> = {
+      title: 2,
+      logline: 8,
+      firstFrame: 12,
+      performance: 12,
+      camera: 12,
+      lastFrame: 12,
+    };
+    for (const [field, name] of required) {
+      const text = asString(row[field]);
+      if (!text) {
+        problems.push(`${label} 缺少 ${name}`);
+      } else if (isTruncatedDescription(text)) {
+        problems.push(`${label} 的 ${name} 以省略号结尾，描述不完整`);
+      } else if (descriptionLength(text) < (minDescriptionLength[field] ?? 1)) {
+        problems.push(`${label} 的 ${name} 描述过短，必须完整表述`);
+      } else {
+        const terms = appearanceTerms(text);
+        if (terms.length > 0) {
+          problems.push(`${label} 的 ${name} 出现人物着装/外观描述（${terms.join("、")}），必须删除；人物造型只由参考图决定。`);
+        }
+      }
+    }
+
+    const partial = {
+      title: asString(row.title) || `镜头 ${index + 1}`,
+      durationSec,
+      logline: asString(row.logline),
+      firstFrame: asString(row.firstFrame),
+      beats,
+      performance: asString(row.performance),
+      camera: asString(row.camera),
+      dialogue,
+      narration,
+      lastFrame: asString(row.lastFrame),
+    };
+    // 生成用提示词一律由结构化字段推导，模型写的任何 prompt 都被忽略——
+    // 这是为了避免"提示词与剧情脱节"（模型会把整镜压缩成尾帧那一个瞬间）。
+    shots.push({
+      ...partial,
+      imagePrompt: composeImagePrompt(partial),
+      videoPrompt: composeVideoPrompt(partial),
+    });
+  });
+
+  const targetSeconds = options.targetSeconds ?? 90;
+  const totalSeconds = shots.reduce((sum, shot) => sum + shot.durationSec, 0);
+  if (targetSeconds > 0 && totalSeconds > targetSeconds) {
+    problems.push(
+      `总时长 ${totalSeconds} 秒，超过硬上限 ${targetSeconds} 秒，超出 ${totalSeconds - targetSeconds} 秒。` +
+      `必须压缩非必要表演、减少空镜或重新拆镜，确保所有分镜 durationSec 合计不超过 ${targetSeconds} 秒。`,
+    );
+  }
+
+  if (options.narrativeEnhancement && shots.length > 0) {
+    const audit = summarizeNarrative(shots);
+    if (audit.speechCoveragePercent < 40) {
+      advisories.push(`对白＋旁白覆盖仅 ${audit.speechCoveragePercent}%，低于快节奏漫剧建议下限 45%`);
+    } else if (audit.speechCoveragePercent > 72) {
+      advisories.push(`对白＋旁白覆盖达到 ${audit.speechCoveragePercent}%，可能挤压动作、音效和情绪呼吸空间`);
+    }
+    if (audit.narrationSharePercent > 35) {
+      problems.push(`旁白占全部有声时长 ${audit.narrationSharePercent}%，超过 35% 硬上限；请把角色能自然表达的内容改成对白`);
+    } else if (audit.narrationSharePercent > 25) {
+      advisories.push(`旁白占全部有声时长 ${audit.narrationSharePercent}%，高于对白优先建议上限 25%`);
+    }
+    if (audit.narrationCoveragePercent > 12) {
+      advisories.push(`旁白覆盖整集 ${audit.narrationCoveragePercent}%，建议继续把现场命令、判断和风险说明交给角色对白`);
+    }
+    if (audit.speechCoveragePercent >= 40 && audit.dialogueCoveragePercent < 35) {
+      advisories.push(`角色对白仅覆盖整集 ${audit.dialogueCoveragePercent}%，叙事增强不应主要依赖画外旁白`);
+    }
+    const longSilent = shots
+      .map((shot, index) => ({ index, silent: shot.durationSec - mergedDuration([...shot.dialogue, ...shot.narration]) }))
+      .filter((item) => item.silent > 8);
+    if (longSilent.length > 0) {
+      advisories.push(`第 ${longSilent.map((item) => item.index + 1).join("、")} 镜存在超过 8 秒的无语音区，请确认画面能独立讲清因果`);
+    }
+    for (let index = 1; index < shots.length; index += 1) {
+      const previousSpeech = mergedDuration([...shots[index - 1].dialogue, ...shots[index - 1].narration]);
+      const currentSpeech = mergedDuration([...shots[index].dialogue, ...shots[index].narration]);
+      const combinedDuration = shots[index - 1].durationSec + shots[index].durationSec;
+      if (previousSpeech === 0 && currentSpeech === 0 && combinedDuration > 10) {
+        problems.push(`第 ${index}、${index + 1} 镜连续 ${combinedDuration} 秒完全无语音；请优先补充角色对白，确实无人可说时才使用旁白`);
+      }
+    }
+  }
+
+  // 时长单调：EP 要求时长由内容量决定，整集清一色说明模型偷懒取了默认值。
+  // 这属于"能过合规但不够好"，所以放顾问项：先重试一次，仍如此就返回并附带提醒。
+  if (shots.length >= 3) {
+    const unique = new Set(shots.map((s) => s.durationSec));
+    if (unique.size === 1) {
+      advisories.push(
+        `整集 ${shots.length} 个镜头时长完全相同（都是 ${shots[0].durationSec} 秒）。` +
+          `EP 要求时长由本镜动作与台词量决定，请按各镜内容量重新分配（${minLabel(options)}）。`,
+      );
+    } else if (unique.size === 2 && shots.length >= 5) {
+      advisories.push(`整集只用了 2 种时长取值，建议按内容量再拉开差异。`);
+    }
+    let run = 1;
+    for (let i = 1; i < shots.length; i += 1) {
+      run = shots[i].durationSec === shots[i - 1].durationSec ? run + 1 : 1;
+      if (run >= 4) {
+        advisories.push(`连续 ${run} 个镜头都是 ${shots[i].durationSec} 秒，建议其中若干镜按时长依据调整。`);
+        break;
+      }
+    }
+  }
+
+  return { shots, problems, advisories };
+}
+
+function minLabel(options: ResplitOptions): string {
+  const a = options.minSeconds;
+  const b = options.minSeconds + 1;
+  const c = options.minSeconds + 2;
+  const d = options.minSeconds + 3;
+  return `${a}–${b} 秒／${c}–${d} 秒／${options.maxSeconds} 秒三档`;
+}
+
+function repairPrompt(problems: string[]): string {
+  return [
+    "# 上一次输出不合格",
+    "你的上一次输出存在下列问题，请修正后**重新输出完整 JSON**（不要只给修改部分，不要解释）：",
+    ...problems.slice(0, 20).map((p) => `- ${p}`),
+    "",
+    "特别注意：时长必须在范围内；beats 必须从 0 连续覆盖到镜头结束；不得使用模板句；原文台词必须逐字保留，新增短对白不得创造新剧情事实；角色能说出的命令、计划、判断和风险必须写成对白，旁白只作最后手段且不得与对白重叠；所有描述字段必须写成完整句子，禁止省略号、截断和关键词式缩写；禁止补充人物服装、颜色、材质或造型描述。",
+  ].join("\n");
+}
+
+export type ResplitResult =
+  | { ok: true; plan: ResplitPlan }
+  | { ok: false; error: { code: string; message: string; detail?: string[] } };
+
+/**
+ * 调用文本模型重拆分镜。
+ * 校验不通过时会带着具体问题重试一次——EP 的硬约束不靠"信任模型"来保证。
+ */
+export async function resplitEpisode(
+  source: ResplitSource,
+  options: ResplitOptions,
+): Promise<ResplitResult> {
+  const systemPrompt = buildSystemPrompt(options);
+  const basePrompt = buildUserPrompt(source, options);
+
+  let prompt = basePrompt;
+  let lastProblems: string[] = [];
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const invoked = await invokeText({
+      prompt,
+      profileId: options.profileId,
+      systemPromptOverride: systemPrompt,
+      // 推理模型会把推理 token 也算进 max_tokens，且详细分镜字段比以前长得多。
+      // 64k 预算用于避免“正文被截断后仍然看起来像成功”的情况。
+      configOverrides: { maxTokens: 65536 },
+      requestOptions: { codexOutputSchema: RESPLIT_OUTPUT_SCHEMA },
+    });
+    if (!invoked.ok) {
+      return { ok: false, error: { code: invoked.error.code, message: invoked.error.message } };
+    }
+
+    let parsed: unknown;
+    try {
+      parsed = extractJson(invoked.text);
+    } catch (error) {
+      lastProblems = [`输出不是合法 JSON：${String(error)}`];
+      prompt = `${basePrompt}\n\n${repairPrompt(lastProblems)}`;
+      continue;
+    }
+
+    const { shots, problems, advisories } = validateResplitPlan(parsed, options);
+    if (problems.length === 0 && advisories.length > 0 && attempt === 0) {
+      // 合规但不理想（例如时长清一色）→ 带着具体问题再要一次，而不是直接接受
+      lastProblems = advisories;
+      prompt = `${basePrompt}\n\n${repairPrompt(advisories)}`;
+      continue;
+    }
+    if (problems.length === 0 && shots.length > 0) {
+      const totalSeconds = shots.reduce((sum, s) => sum + s.durationSec, 0);
+      const warnings: string[] = [...advisories];
+
+      const target = options.targetSeconds ?? 90;
+      if (target > 0 && totalSeconds > target) {
+        // 防御性保护：validator 已拦截，正常不会走到这里。
+        return {
+          ok: false,
+          error: {
+            code: "RESPLIT_TOTAL_EXCEEDED",
+            message: `拆镜总时长 ${totalSeconds} 秒超过硬上限 ${target} 秒。`,
+          },
+        };
+      }
+
+      return {
+        ok: true,
+        plan: {
+          shots,
+          totalSeconds,
+          warnings,
+          profileLabel: invoked.profileLabel,
+          variantLabel: options.narrativeEnhancement ? "正式工作流 · 对白优先" : "历史兼容 · 标准 EP",
+          narrativeAudit: summarizeNarrative(shots),
+        },
+      };
+    }
+    lastProblems = problems.length ? problems : ["输出里没有可用的分镜"];
+    prompt = `${basePrompt}\n\n${repairPrompt(lastProblems)}`;
+  }
+
+  return {
+    ok: false,
+    error: {
+      code: "RESPLIT_INVALID",
+      message: "模型连续两次都没有产出符合 EP 约束的分镜，请稍后重试或换个文本模型。",
+      detail: lastProblems,
+    },
+  };
+}

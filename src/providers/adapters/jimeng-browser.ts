@@ -1,0 +1,1053 @@
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { dirname, extname, join, resolve } from "node:path";
+import type { AdapterContext, AdapterResult, ProviderAdapter, SyncOutput, WorkerRequest } from "../types.ts";
+import { ASSET_DIR } from "../../db.ts";
+import { assetPath, sha256Hex } from "./shared.ts";
+
+export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "completed" | "failed";
+export type JimengConfirmationDecision = "auto_approved" | "manual_required";
+
+export type JimengAutomationCheckpoint =
+  | "task_created"
+  | "page_opened"
+  | "model_selected"
+  | "references_uploaded"
+  | "prompt_filled"
+  | "submitted"
+  | "conversation_renamed"
+  | "result_watch_installed"
+  | "result_detected"
+  | "result_collected";
+
+export type JimengAutomationLease = {
+  owner: string;
+  token: string;
+  acquiredAt: string;
+  heartbeatAt: string;
+  expiresAt: string;
+};
+
+/** 网页模型选择的双重可见证据；不能只相信自动化自己回写的规范模型名。 */
+export type JimengModelAudit = {
+  requestedModel: string;
+  /** 下拉列表中实际点击的完整选项原文。 */
+  optionText: string;
+  /** 关闭下拉列表后，模型选择按钮实际显示的完整原文。 */
+  selectorText: string;
+  verifiedAt: string;
+};
+
+/** 视频生成页全部关键参数的可见证据；缺一项都不允许确认积分或提交。 */
+export type JimengGenerationSettingsAudit = {
+  requestedMode: "视频生成";
+  /** 页面实际显示的生成模式，必须是视频生成，禁止 Agent。 */
+  modeText: string;
+  requestedAspectRatio: string;
+  aspectRatioText: string;
+  requestedResolution: string;
+  resolutionText: string;
+  requestedDurationSeconds: number;
+  durationText: string;
+  verifiedAt: string;
+};
+
+export type JimengAutomationProgress = {
+  checkpoint: JimengAutomationCheckpoint;
+  checkpointAt: string;
+  uploadedReferenceCount: number;
+  stageAttempt: number;
+  maxStageAttempts: number;
+  dedicatedSessionName: string;
+  selectedModel?: string;
+  modelAudit?: JimengModelAudit;
+  generationSettingsAudit?: JimengGenerationSettingsAudit;
+  promptHash?: string;
+  workPageFingerprint?: string;
+  interferenceDetectedAt?: string;
+  lease?: JimengAutomationLease;
+};
+
+export const DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS = 300;
+export const JIMENG_BROWSER_MODELS = ["Seedance 2.0 mini", "Seedance 2.5"] as const;
+export type JimengBrowserModel = typeof JIMENG_BROWSER_MODELS[number];
+export const JIMENG_UPLOAD_CONTROL_SELECTOR = '[data-content-generator-references="true"] [id*="-reference-upload-"]';
+export const JIMENG_UPLOAD_BRIDGE_MARKER_SELECTOR = 'html[data-starforge-jimeng-upload-bridge="input-file-v1"]';
+
+/** 兼容旧任务里带“即梦”前缀的显示名，但落盘只保存网页可核对的规范值。 */
+export function normalizeJimengBrowserModel(value: unknown): JimengBrowserModel | undefined {
+  const normalized = String(value ?? "").trim().replace(/^即梦\s*/u, "");
+  return JIMENG_BROWSER_MODELS.find((model) => model === normalized);
+}
+
+export type JimengConfirmationPolicy = {
+  mode: "auto-below-limit";
+  /** 单个视频等于此上限时也允许自动确认。 */
+  maxCreditsPerVideo: number;
+};
+
+export type JimengResultCallback = {
+  url: string;
+  token: string;
+  pollIntervalMs: number;
+  installedAt?: string;
+};
+
+export type JimengBrowserUploadAudit = {
+  expectedCount: number;
+  receivedCount: number;
+  uniqueCount: number;
+  duplicateCount: number;
+  fingerprints: string[];
+  fingerprintMode: "remote-url" | "remote-asset-id" | "manual";
+  verifiedAt: string;
+};
+
+type JimengBrowserReference = {
+  index: number;
+  role: string;
+  path: string;
+  title: string;
+  /** 文件选择器实际上传的规范化文件；所有参考图位于同一个任务暂存目录。 */
+  uploadPath?: string;
+  /** 旧任务兼容字段；新任务禁止再通过剪贴板粘贴。 */
+  clipboardPath?: string;
+  sha256?: string;
+};
+
+export type JimengBrowserTask = {
+  version: 1 | 2;
+  id: string;
+  jobId: string;
+  state: JimengBrowserTaskState;
+  pageUrl: string;
+  /** 网页接管必须精确使用的模型；禁止接管智能体自行切换。 */
+  browserModel: string;
+  /** 即梦左侧对话标题，提交后由网页接管程序自动重命名。 */
+  conversationTitle: string;
+  prompt: string;
+  /** 接管程序回写提示词时必须核对该哈希，防止页面被人工改动后继续提交。 */
+  promptSha256: string;
+  negativePrompt: string;
+  referenceImages: JimengBrowserReference[];
+  uploadPolicy?: {
+    expectedUniqueCount: number;
+    requireRemoteAudit: boolean;
+    rejectDuplicates: boolean;
+    /** 新任务统一通过一次原生文件选择器多选上传；旧值只用于读取历史任务。 */
+    strategy: "file-picker-multiselect" | "clipboard-paste-prune-transient-duplicate";
+    /** 仅包含本任务参考图、并按 01..N 排序的上传暂存目录。 */
+    folderPath?: string;
+    selectAllAtOnce?: boolean;
+    preserveNumericOrder?: boolean;
+    /** 即梦“+参考内容”自定义控件；末尾序号会随已上传附件数量变化。 */
+    uploadControlSelector?: string;
+    /** 上传桥把 showOpenFilePicker 降级为标准 input[type=file]，供浏览器安全上传接口接管。 */
+    chooserMode?: "playwright-then-native-dialog" | "playwright-html-input-bridge";
+    browserBridge?: {
+      kind: "force-html-file-input";
+      version: 1;
+      required: true;
+      markerSelector: string;
+      extensionPath: string;
+    };
+    verifyAfterEachImage: boolean;
+    maxTransientCopiesPerImage?: number;
+  };
+  uploadAudit?: JimengBrowserUploadAudit;
+  options: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  /** 只在网页尚未接管时生效；数值保留为后续扩展多级优先级。 */
+  priority: number;
+  prioritizedAt?: string;
+  submittedAt?: string;
+  estimatedCredits?: number;
+  confirmationPolicy: JimengConfirmationPolicy;
+  confirmationDecision?: JimengConfirmationDecision;
+  confirmationDecidedAt?: string;
+  conversationRenamedAt?: string;
+  resultCallback: JimengResultCallback;
+  resultDetectedAt?: string;
+  resultCollectionStartedAt?: string;
+  remoteMediaUrl?: string;
+  remoteUrl?: string;
+  /** 即梦网页展示的生成进度，仅用于向用户反馈，不参与任务状态裁决。 */
+  remoteProgressPercent?: number;
+  remoteProgressAt?: string;
+  resultPath?: string;
+  archivedPath?: string;
+  /** 人工已从多个网页结果中裁决，并用镜头现有优选视频完成原任务。 */
+  manualResolution?: {
+    assetId: string;
+    resolvedAt: string;
+    source: "selected-shot-video";
+  };
+  error?: string;
+  automation: JimengAutomationProgress;
+};
+
+const TASK_DIR = join(ASSET_DIR, "jimeng-browser", "tasks");
+
+function taskPath(id: string): string {
+  if (!/^job_[A-Za-z0-9_-]+$/.test(id)) throw new Error("即梦网页任务 id 非法");
+  return join(TASK_DIR, `${id}.json`);
+}
+
+function saveTask(task: JimengBrowserTask): JimengBrowserTask {
+  mkdirSync(TASK_DIR, { recursive: true });
+  writeFileSync(taskPath(task.id), JSON.stringify(task, null, 2), "utf8");
+  return task;
+}
+
+const CHECKPOINTS: JimengAutomationCheckpoint[] = [
+  "task_created",
+  "page_opened",
+  "model_selected",
+  "references_uploaded",
+  "prompt_filled",
+  "submitted",
+  "conversation_renamed",
+  "result_watch_installed",
+  "result_detected",
+  "result_collected",
+];
+
+function checkpointRank(value: JimengAutomationCheckpoint): number {
+  return CHECKPOINTS.indexOf(value);
+}
+
+function defaultAutomation(task: Pick<JimengBrowserTask, "conversationTitle" | "createdAt">): JimengAutomationProgress {
+  return {
+    checkpoint: "task_created",
+    checkpointAt: task.createdAt,
+    uploadedReferenceCount: 0,
+    stageAttempt: 0,
+    maxStageAttempts: 3,
+    dedicatedSessionName: `🤖 ${task.conversationTitle}`.slice(0, 60),
+  };
+}
+
+export function isJimengLeaseActive(task: JimengBrowserTask, at = Date.now()): boolean {
+  return Boolean(task.automation.lease && Date.parse(task.automation.lease.expiresAt) > at);
+}
+
+/** 任务包已经落盘、但网页尚未开始操作，才属于可安全调整顺序的内部队列。 */
+export function isJimengTaskQueuePending(task: JimengBrowserTask): boolean {
+  return task.state === "awaiting_browser"
+    && task.automation.checkpoint === "task_created"
+    && !task.automation.workPageFingerprint
+    && !isJimengLeaseActive(task);
+}
+
+/** 已开始的任务保持原 FIFO；置顶只改变尚未接管任务之间的先后。 */
+export function compareJimengAutomationQueue(a: JimengBrowserTask, b: JimengBrowserTask): number {
+  const aPending = isJimengTaskQueuePending(a);
+  const bPending = isJimengTaskQueuePending(b);
+  if (aPending && bPending) {
+    const priorityDelta = Number(b.priority > 0) - Number(a.priority > 0);
+    if (priorityDelta !== 0) return priorityDelta;
+    if (a.priority > 0 || b.priority > 0) {
+      const pinnedDelta = Date.parse(b.prioritizedAt ?? b.createdAt) - Date.parse(a.prioritizedAt ?? a.createdAt);
+      if (pinnedDelta !== 0) return pinnedDelta;
+    }
+  }
+  return Date.parse(a.createdAt) - Date.parse(b.createdAt);
+}
+
+export type PrioritizeJimengTaskResult =
+  | { ok: true; task: JimengBrowserTask }
+  | { ok: false; reason: "not_found" | "already_started"; task?: JimengBrowserTask };
+
+export function prioritizeJimengBrowserTask(id: string, pinned: boolean): PrioritizeJimengTaskResult {
+  const current = getJimengBrowserTask(id);
+  if (!current) return { ok: false, reason: "not_found" };
+  if (!isJimengTaskQueuePending(current)) return { ok: false, reason: "already_started", task: current };
+  const now = new Date().toISOString();
+  return {
+    ok: true,
+    task: saveTask({
+      ...current,
+      priority: pinned ? 1 : 0,
+      prioritizedAt: pinned ? now : undefined,
+      updatedAt: now,
+    }),
+  };
+}
+
+export function cancelQueuedJimengBrowserTask(id: string): PrioritizeJimengTaskResult {
+  const current = getJimengBrowserTask(id);
+  if (!current) return { ok: false, reason: "not_found" };
+  if (!isJimengTaskQueuePending(current)) return { ok: false, reason: "already_started", task: current };
+  const now = new Date().toISOString();
+  return {
+    ok: true,
+    task: saveTask({
+      ...current,
+      state: "failed",
+      priority: 0,
+      prioritizedAt: undefined,
+      error: "用户在网页接管前取消了排队任务。",
+      updatedAt: now,
+    }),
+  };
+}
+
+export function verifyJimengLease(task: JimengBrowserTask, token: string): boolean {
+  if (!isJimengLeaseActive(task) || !task.automation.lease?.token || !token) return false;
+  const expected = Buffer.from(task.automation.lease.token);
+  const received = Buffer.from(token);
+  return expected.byteLength === received.byteLength && timingSafeEqual(expected, received);
+}
+
+export type JimengClaimResult =
+  | { ok: true; task: JimengBrowserTask; leaseToken: string }
+  | { ok: false; reason: "not_found" | "terminal" | "locked" | "manual_attention" | "attempts_exhausted" | "not_next"; task?: JimengBrowserTask };
+
+/** 一个即梦任务同一时刻只能由一个网页接管回合持有。 */
+export function claimJimengBrowserTask(id: string, owner: string, leaseSeconds = 300): JimengClaimResult {
+  const current = getJimengBrowserTask(id);
+  if (!current) return { ok: false, reason: "not_found" };
+  if (current.state === "completed" || current.state === "failed") {
+    return { ok: false, reason: "terminal", task: current };
+  }
+  if (current.state === "awaiting_manual") {
+    return { ok: false, reason: "manual_attention", task: current };
+  }
+  if (isJimengLeaseActive(current)) return { ok: false, reason: "locked", task: current };
+  if (isJimengTaskQueuePending(current)) {
+    const next = listJimengBrowserTasks()
+      .filter((task) => task.state !== "completed" && task.state !== "failed" && task.state !== "awaiting_manual")
+      .sort(compareJimengAutomationQueue)[0];
+    if (next && next.id !== current.id) return { ok: false, reason: "not_next", task: current };
+  }
+
+  // 只有提交前的网页填写/确认属于“执行尝试”。视频提交后的周期性结果监听
+  // 可能跨越很多个心跳，不能因为正常轮询而耗尽重试次数。
+  // 同一阶段可能跨越多个心跳回合；普通 claim 不是失败重试，不能每分钟消耗一次额度。
+  // 只有自动化明确报告 blocked_interference 后再次接管，才记为一次恢复尝试。
+  const countsAsExecutionAttempt = current.state === "blocked_interference";
+  const stageAttempt = current.automation.stageAttempt + (countsAsExecutionAttempt ? 1 : 0);
+  if (countsAsExecutionAttempt && stageAttempt > current.automation.maxStageAttempts) {
+    const failed = saveTask({
+      ...current,
+      state: "failed",
+      error: `网页自动化在明确受阻后已自动恢复 ${current.automation.maxStageAttempts} 次，仍无法继续，已停止重试。`,
+      automation: { ...current.automation, lease: undefined },
+      updatedAt: new Date().toISOString(),
+    });
+    return { ok: false, reason: "attempts_exhausted", task: failed };
+  }
+
+  const now = new Date();
+  const boundedLeaseSeconds = Math.min(600, Math.max(60, Math.floor(leaseSeconds)));
+  const token = randomBytes(24).toString("base64url");
+  const nowIso = now.toISOString();
+  const task = saveTask({
+    ...current,
+    state: current.state === "awaiting_browser" || current.state === "blocked_setup" || current.state === "blocked_interference" ? "filling" : current.state,
+    error: "",
+    automation: {
+      ...current.automation,
+      stageAttempt,
+      interferenceDetectedAt: undefined,
+      lease: {
+        owner,
+        token,
+        acquiredAt: nowIso,
+        heartbeatAt: nowIso,
+        expiresAt: new Date(now.getTime() + boundedLeaseSeconds * 1000).toISOString(),
+      },
+    },
+    updatedAt: nowIso,
+  });
+  return { ok: true, task, leaseToken: token };
+}
+
+export function heartbeatJimengBrowserTask(id: string, token: string, leaseSeconds = 300): JimengBrowserTask | undefined {
+  const current = getJimengBrowserTask(id);
+  if (!current || !verifyJimengLease(current, token)) return undefined;
+  const now = new Date();
+  const boundedLeaseSeconds = Math.min(600, Math.max(60, Math.floor(leaseSeconds)));
+  return saveTask({
+    ...current,
+    automation: {
+      ...current.automation,
+      lease: {
+        ...current.automation.lease!,
+        heartbeatAt: now.toISOString(),
+        expiresAt: new Date(now.getTime() + boundedLeaseSeconds * 1000).toISOString(),
+      },
+    },
+    updatedAt: now.toISOString(),
+  });
+}
+
+export function releaseJimengBrowserTask(id: string, token: string): JimengBrowserTask | undefined {
+  const current = getJimengBrowserTask(id);
+  if (!current || !verifyJimengLease(current, token)) return undefined;
+  return saveTask({
+    ...current,
+    automation: { ...current.automation, lease: undefined },
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+export type JimengResetResult =
+  | { ok: true; task: JimengBrowserTask }
+  | { ok: false; reason: "not_found" | "locked" | "not_resettable"; task?: JimengBrowserTask };
+
+/**
+ * 放弃一次尚未提交的网页填写尝试，重新建立干净工作页。
+ *
+ * 这不会新建或重复提交视频 Job，也不会触碰已经提交/已扣积分的任务；它只清除
+ * 浏览器页签、附件审计和填写检查点，让接管程序可以在全新页面安全地上传一次。
+ */
+export function resetJimengBrowserTask(id: string): JimengResetResult {
+  const current = getJimengBrowserTask(id);
+  if (!current) return { ok: false, reason: "not_found" };
+  if (isJimengLeaseActive(current)) return { ok: false, reason: "locked", task: current };
+  const submitted = Boolean(
+    current.submittedAt
+    || checkpointRank(current.automation.checkpoint) >= checkpointRank("submitted")
+    || ["submitted", "awaiting_collection", "collecting_result", "completed"].includes(current.state),
+  );
+  if (submitted) return { ok: false, reason: "not_resettable", task: current };
+
+  const now = new Date().toISOString();
+  const task = saveTask({
+    ...current,
+    state: "awaiting_browser",
+    error: "",
+    submittedAt: undefined,
+    estimatedCredits: undefined,
+    confirmationDecision: undefined,
+    confirmationDecidedAt: undefined,
+    conversationRenamedAt: undefined,
+    resultDetectedAt: undefined,
+    resultCollectionStartedAt: undefined,
+    remoteMediaUrl: undefined,
+    remoteUrl: undefined,
+    remoteProgressPercent: undefined,
+    remoteProgressAt: undefined,
+    resultPath: undefined,
+    archivedPath: undefined,
+    uploadAudit: undefined,
+    resultCallback: { ...current.resultCallback, installedAt: undefined },
+    automation: defaultAutomation({ conversationTitle: current.conversationTitle, createdAt: now }),
+    updatedAt: now,
+  });
+  return { ok: true, task };
+}
+
+function taskUploadFolder(taskId: string): string {
+  return join(TASK_DIR, `${taskId}-upload`);
+}
+
+function browserUploadPolicy(taskId: string, referenceCount: number): NonNullable<JimengBrowserTask["uploadPolicy"]> {
+  return {
+    expectedUniqueCount: referenceCount,
+    requireRemoteAudit: referenceCount > 0,
+    rejectDuplicates: true,
+    strategy: "file-picker-multiselect",
+    folderPath: taskUploadFolder(taskId),
+    selectAllAtOnce: true,
+    preserveNumericOrder: true,
+    uploadControlSelector: JIMENG_UPLOAD_CONTROL_SELECTOR,
+    chooserMode: "playwright-html-input-bridge",
+    browserBridge: {
+      kind: "force-html-file-input",
+      version: 1,
+      required: true,
+      markerSelector: JIMENG_UPLOAD_BRIDGE_MARKER_SELECTOR,
+      extensionPath: resolve("tools", "jimeng-upload-bridge"),
+    },
+    verifyAfterEachImage: true,
+  };
+}
+
+function resetTaskUploadFolder(taskId: string): void {
+  const outputDir = taskUploadFolder(taskId);
+  mkdirSync(outputDir, { recursive: true });
+  for (const entry of readdirSync(outputDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    unlinkSync(join(outputDir, entry.name));
+  }
+}
+
+/**
+ * 为原生文件选择器准备一个只包含本任务素材的目录。
+ * 统一转为 JPEG 可绕开网页端对部分 PNG/WebP 解码不稳定的问题；文件名前缀保证多选后的顺序。
+ */
+function prepareUploadReference(taskId: string, index: number, sourcePath: string): string | undefined {
+  const outputDir = join(TASK_DIR, `${taskId}-upload`);
+  const outputPath = join(outputDir, `${String(index).padStart(2, "0")}-reference.jpg`);
+  try {
+    mkdirSync(outputDir, { recursive: true });
+    if (existsSync(outputPath) && statSync(outputPath).size > 0) return outputPath;
+    const result = spawnSync(
+      "ffmpeg",
+      [
+        "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath,
+        "-vf", "scale=2048:2048:force_original_aspect_ratio=decrease",
+        "-frames:v", "1", "-q:v", "2", outputPath,
+      ],
+      { encoding: "utf8", windowsHide: true, timeout: 60_000 },
+    );
+    if (result.status === 0 && existsSync(outputPath) && statSync(outputPath).size > 0) return outputPath;
+
+    // 极少数 ffmpeg 无法解码的图片仍放入同一目录，文件选择器无需跨目录寻找。
+    const fallbackExtension = extname(sourcePath) || ".img";
+    const fallbackPath = join(outputDir, `${String(index).padStart(2, "0")}-reference${fallbackExtension}`);
+    copyFileSync(sourcePath, fallbackPath);
+    return statSync(fallbackPath).size > 0 ? fallbackPath : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 即梦通道只向浏览器暴露内容唯一的物理参考图。
+ * 先按文件内容哈希去重，读取失败时再回落到规范化路径。
+ */
+function buildTaskReferences(
+  taskId: string,
+  references: NonNullable<WorkerRequest["referenceImages"]>,
+): JimengBrowserReference[] {
+  // 文件选择器会在该目录内全选，因此每次重建任务包前先清空旧素材，避免夹带历史附件。
+  resetTaskUploadFolder(taskId);
+  const seen = new Set<string>();
+  const unique: JimengBrowserReference[] = [];
+  for (const ref of references) {
+    if (!ref.path) continue;
+    const sourcePath = resolve(ref.path);
+    let sourceSha256: string | undefined;
+    try {
+      sourceSha256 = sha256Hex(readFileSync(sourcePath));
+    } catch {
+      // 路径仍保留在任务包中，由浏览器接管时给出可读的素材错误。
+    }
+    const fingerprint = sourceSha256 ? `sha256:${sourceSha256}` : `path:${sourcePath.toLowerCase()}`;
+    if (seen.has(fingerprint)) continue;
+    seen.add(fingerprint);
+    const index = unique.length + 1;
+    unique.push({
+      index,
+      role: ref.role,
+      path: sourcePath,
+      title: ref.title || ref.uid || `参考图${index}`,
+      uploadPath: prepareUploadReference(taskId, index, sourcePath),
+      sha256: sourceSha256,
+    });
+  }
+  return unique;
+}
+
+export function getJimengBrowserTask(id: string): JimengBrowserTask | undefined {
+  try {
+    const path = taskPath(id);
+    if (!existsSync(path)) return undefined;
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as JimengBrowserTask;
+    // 旧任务在策略上线前没有该字段；读取时补齐，保证在途任务也立即遵守 300 积分规则。
+    const fallbackCallback: JimengResultCallback = {
+      url: `http://127.0.0.1:8787/api/browser-automation/jimeng/tasks/${parsed.id}/result-callback`,
+      token: "",
+      pollIntervalMs: 5_000,
+    };
+    const browserModel = normalizeJimengBrowserModel(parsed.browserModel)
+      ?? normalizeJimengBrowserModel(parsed.options?.browserModel)
+      ?? JIMENG_BROWSER_MODELS[0];
+    const referenceImages = (parsed.referenceImages ?? []).map((reference) => ({
+      ...reference,
+      // 历史任务已经生成的 clipboardPath 本身也是同目录 JPG，可直接由文件选择器选取。
+      uploadPath: reference.uploadPath
+        ?? reference.clipboardPath
+        ?? prepareUploadReference(parsed.id, reference.index, reference.path),
+    }));
+    const automation = parsed.automation ?? defaultAutomation({
+      conversationTitle: parsed.conversationTitle ?? parsed.id,
+      createdAt: parsed.createdAt,
+    });
+    // 旧版本把“任务在 FIFO 队列等待超过 15 分钟”误记成了页面干扰。
+    // 这类任务尚未打开工作页、未上传、未提交，读取时直接恢复为正常排队，
+    // 避免误导用户，也避免下一次 claim 白白消耗一次真正的恢复额度。
+    const legacyUnclaimedQueueTimeout = parsed.state === "blocked_interference"
+      && automation.checkpoint === "task_created"
+      && !automation.workPageFingerprint
+      && !automation.lease
+      && automation.uploadedReferenceCount === 0
+      && !parsed.submittedAt
+      && /超过\s*15\s*分钟无人接管/.test(parsed.error ?? "");
+    return {
+      ...parsed,
+      state: legacyUnclaimedQueueTimeout ? "awaiting_browser" : parsed.state,
+      error: legacyUnclaimedQueueTimeout ? "" : parsed.error,
+      referenceImages,
+      browserModel,
+      promptSha256: parsed.promptSha256 || sha256Hex(Buffer.from(parsed.prompt ?? "", "utf8")),
+      uploadPolicy: referenceImages.length > 0
+        ? { ...(parsed.uploadPolicy ?? {}), ...browserUploadPolicy(parsed.id, referenceImages.length) }
+        : undefined,
+      conversationTitle: parsed.conversationTitle
+        ?? (typeof parsed.options?.jimengConversationTitle === "string" ? parsed.options.jimengConversationTitle : parsed.id),
+      confirmationPolicy: parsed.confirmationPolicy ?? {
+        mode: "auto-below-limit",
+        maxCreditsPerVideo: DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS,
+      },
+      resultCallback: parsed.resultCallback ?? fallbackCallback,
+      priority: Number(parsed.priority ?? 0) > 0 ? 1 : 0,
+      prioritizedAt: parsed.prioritizedAt,
+      automation: legacyUnclaimedQueueTimeout
+        ? { ...automation, interferenceDetectedAt: undefined }
+        : automation,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+export function listJimengBrowserTasks(): JimengBrowserTask[] {
+  if (!existsSync(TASK_DIR)) return [];
+  return readdirSync(TASK_DIR)
+    .filter((name) => name.endsWith(".json"))
+    .flatMap((name) => {
+      const task = getJimengBrowserTask(name.slice(0, -5));
+      return task ? [task] : [];
+    })
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+export function updateJimengBrowserTask(
+  id: string,
+  patch: Partial<Pick<JimengBrowserTask, "state" | "conversationTitle" | "remoteUrl" | "remoteProgressPercent" | "remoteProgressAt" | "resultPath" | "error" | "submittedAt" | "estimatedCredits" | "confirmationDecision" | "confirmationDecidedAt" | "conversationRenamedAt" | "resultDetectedAt" | "resultCollectionStartedAt" | "remoteMediaUrl" | "uploadAudit" | "manualResolution">> & {
+    resultWatchInstalledAt?: string;
+    automationCheckpoint?: JimengAutomationCheckpoint;
+    uploadedReferenceCount?: number;
+    selectedModel?: string;
+    modelAudit?: JimengModelAudit;
+    generationSettingsAudit?: JimengGenerationSettingsAudit;
+    promptHash?: string;
+    workPageFingerprint?: string;
+    interferenceDetectedAt?: string;
+  },
+): JimengBrowserTask | undefined {
+  const current = getJimengBrowserTask(id);
+  if (!current) return undefined;
+  const definedPatch = Object.fromEntries(
+    Object.entries(patch).filter(([, value]) => value !== undefined),
+  ) as typeof patch;
+  const resultCallback = definedPatch.resultWatchInstalledAt
+    ? { ...current.resultCallback, installedAt: definedPatch.resultWatchInstalledAt }
+    : current.resultCallback;
+  const nextCheckpoint = definedPatch.automationCheckpoint
+    && checkpointRank(definedPatch.automationCheckpoint) >= checkpointRank(current.automation.checkpoint)
+    ? definedPatch.automationCheckpoint
+    : current.automation.checkpoint;
+  const checkpointChanged = nextCheckpoint !== current.automation.checkpoint;
+  const automation: JimengAutomationProgress = {
+    ...current.automation,
+    checkpoint: nextCheckpoint,
+    checkpointAt: checkpointChanged ? new Date().toISOString() : current.automation.checkpointAt,
+    uploadedReferenceCount: definedPatch.uploadedReferenceCount ?? current.automation.uploadedReferenceCount,
+    selectedModel: definedPatch.selectedModel ?? current.automation.selectedModel,
+    modelAudit: definedPatch.modelAudit ?? current.automation.modelAudit,
+    generationSettingsAudit: definedPatch.generationSettingsAudit ?? current.automation.generationSettingsAudit,
+    promptHash: definedPatch.promptHash ?? current.automation.promptHash,
+    workPageFingerprint: definedPatch.workPageFingerprint ?? current.automation.workPageFingerprint,
+    interferenceDetectedAt: definedPatch.interferenceDetectedAt ?? current.automation.interferenceDetectedAt,
+  };
+  delete definedPatch.resultWatchInstalledAt;
+  delete definedPatch.automationCheckpoint;
+  delete definedPatch.uploadedReferenceCount;
+  delete definedPatch.selectedModel;
+  delete definedPatch.modelAudit;
+  delete definedPatch.generationSettingsAudit;
+  delete definedPatch.promptHash;
+  delete definedPatch.workPageFingerprint;
+  delete definedPatch.interferenceDetectedAt;
+  return saveTask({ ...current, ...definedPatch, resultCallback, automation, updatedAt: new Date().toISOString() });
+}
+
+export function verifyJimengResultCallbackToken(task: JimengBrowserTask, token: string): boolean {
+  if (!task.resultCallback.token || !token) return false;
+  const expected = Buffer.from(task.resultCallback.token);
+  const received = Buffer.from(token);
+  return expected.byteLength === received.byteLength && timingSafeEqual(expected, received);
+}
+
+function isAllowedJimengMediaUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    return url.protocol === "https:" && /(^|\.)vlabvod\.com$/i.test(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function expectedResolutionShortEdge(value: unknown): number | undefined {
+  const match = String(value ?? "").trim().toUpperCase().match(/^(\d{3,4})P$/);
+  return match ? Number(match[1]) : undefined;
+}
+
+export type JimengVideoValidation = {
+  ok: boolean;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  error?: string;
+};
+
+/** 对实际落盘文件做最终质量闸门，防止播放器 360×480 预览流冒充 720P 原片。 */
+export function validateJimengVideoFile(
+  filePath: string,
+  options: Record<string, unknown>,
+): JimengVideoValidation {
+  const probed = probeVideo(filePath);
+  if (!probed.width || !probed.height || !probed.durationMs) {
+    return { ok: false, ...probed, error: "ffprobe 无法读取有效的视频尺寸或时长" };
+  }
+  const requiredShortEdge = expectedResolutionShortEdge(options.resolution ?? "720P");
+  const actualShortEdge = Math.min(probed.width, probed.height);
+  if (requiredShortEdge && actualShortEdge < requiredShortEdge) {
+    return {
+      ok: false,
+      ...probed,
+      error: `任务要求 ${requiredShortEdge}P，但取得的是 ${probed.width}×${probed.height} 播放器预览流；请点击结果卡“下载”获取原文件`,
+    };
+  }
+  const expectedDurationMs = Math.max(1, Number(options.durationSeconds ?? 10)) * 1000;
+  if (Math.abs(probed.durationMs - expectedDurationMs) > 2_500) {
+    return {
+      ok: false,
+      ...probed,
+      error: `下载视频时长 ${Math.round(probed.durationMs / 100) / 10} 秒，与任务要求 ${Math.round(expectedDurationMs / 100) / 10} 秒不符`,
+    };
+  }
+  return { ok: true, ...probed };
+}
+
+function resultDestination(id: string): string {
+  const outputDir = join(ASSET_DIR, "jimeng-browser", "results", id);
+  mkdirSync(outputDir, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  return join(outputDir, `${id}-${stamp}.mp4`);
+}
+
+function finishJimengDownloadedResult(
+  current: JimengBrowserTask,
+  resultPath: string,
+  remoteMediaUrl?: string,
+): JimengBrowserTask {
+  const validation = validateJimengVideoFile(resultPath, current.options);
+  if (!validation.ok) {
+    try { unlinkSync(resultPath); } catch { /* 失败文件不参与落档，清理失败不覆盖主错误 */ }
+    throw new Error(validation.error ?? "即梦视频质量校验失败");
+  }
+  const completed = updateJimengBrowserTask(current.id, {
+    state: "completed",
+    resultPath,
+    remoteMediaUrl,
+    remoteProgressPercent: 100,
+    remoteProgressAt: new Date().toISOString(),
+    error: "",
+  });
+  if (!completed) throw new Error("即梦任务完成状态写入失败");
+  return completed;
+}
+
+/** 即梦页只回传媒体 URL；实际下载、校验与落盘全部由本机内核完成。 */
+export async function collectJimengBrowserResult(id: string, remoteMediaUrl: string): Promise<JimengBrowserTask> {
+  const current = getJimengBrowserTask(id);
+  if (!current) throw new Error("即梦网页任务不存在");
+  if (current.state === "completed" && current.resultPath && existsSync(current.resultPath)) return current;
+  if (!isAllowedJimengMediaUrl(remoteMediaUrl)) throw new Error("即梦结果地址不在允许的视频域名内");
+
+  const now = new Date().toISOString();
+  updateJimengBrowserTask(id, {
+    state: "collecting_result",
+    remoteMediaUrl,
+    resultDetectedAt: current.resultDetectedAt ?? now,
+    resultCollectionStartedAt: now,
+    error: "",
+  });
+  try {
+    const response = await fetch(remoteMediaUrl, { signal: AbortSignal.timeout(120_000) });
+    if (!response.ok) throw new Error(`下载响应 ${response.status}`);
+    const declaredBytes = Number(response.headers.get("content-length") ?? 0);
+    if (declaredBytes > 250 * 1024 * 1024) throw new Error("视频文件超过 250MB 安全上限");
+    const bytes = Buffer.from(await response.arrayBuffer());
+    if (bytes.byteLength < 1_024) throw new Error("下载结果不是有效视频文件");
+    if (bytes.byteLength > 250 * 1024 * 1024) throw new Error("视频文件超过 250MB 安全上限");
+    const resultPath = resultDestination(id);
+    writeFileSync(resultPath, bytes);
+    return finishJimengDownloadedResult(current, resultPath, remoteMediaUrl);
+  } catch (error) {
+    updateJimengBrowserTask(id, {
+      state: "awaiting_collection",
+      remoteMediaUrl,
+      error: `结果已出现但自动回收失败：${error instanceof Error ? error.message : String(error)}`,
+    });
+    throw error;
+  }
+}
+
+/**
+ * 浏览器点击即梦结果卡“下载”后，把下载管理器返回的本机原文件交给内核归档。
+ * 源文件只读复制，不移动、不删除。
+ */
+export function collectJimengBrowserResultFile(id: string, localPath: string): JimengBrowserTask {
+  const current = getJimengBrowserTask(id);
+  if (!current) throw new Error("即梦网页任务不存在");
+  if (current.state === "completed" && current.resultPath && existsSync(current.resultPath)) return current;
+  const sourcePath = resolve(String(localPath ?? "").trim());
+  if (!sourcePath || !existsSync(sourcePath)) throw new Error("即梦下载文件不存在");
+  const source = statSync(sourcePath);
+  if (!source.isFile()) throw new Error("即梦下载结果不是文件");
+  if (source.size < 1_024) throw new Error("即梦下载结果不是有效视频文件");
+  if (source.size > 250 * 1024 * 1024) throw new Error("视频文件超过 250MB 安全上限");
+  const ext = sourcePath.toLowerCase().split(".").pop();
+  if (ext !== "mp4" && ext !== "mov" && ext !== "m4v") throw new Error("即梦下载结果不是支持的视频格式");
+
+  const now = new Date().toISOString();
+  updateJimengBrowserTask(id, {
+    state: "collecting_result",
+    resultDetectedAt: current.resultDetectedAt ?? now,
+    resultCollectionStartedAt: now,
+    error: "",
+  });
+  const resultPath = resultDestination(id);
+  try {
+    copyFileSync(sourcePath, resultPath);
+    return finishJimengDownloadedResult(current, resultPath);
+  } catch (error) {
+    updateJimengBrowserTask(id, {
+      state: "awaiting_collection",
+      error: `原文件回收失败：${error instanceof Error ? error.message : String(error)}`,
+    });
+    throw error;
+  }
+}
+
+function positiveCreditLimit(value: unknown): number {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed >= 0
+    ? Math.floor(parsed)
+    : DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS;
+}
+
+/** 积分确认由内核统一裁决，所有网页接管实现只执行这个结果。 */
+export function evaluateJimengConfirmation(
+  task: JimengBrowserTask,
+  estimatedCredits: number,
+): { decision: JimengConfirmationDecision; nextState: JimengBrowserTaskState; maxCreditsPerVideo: number } {
+  const maxCreditsPerVideo = positiveCreditLimit(
+    task.confirmationPolicy?.maxCreditsPerVideo ?? DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS,
+  );
+  const decision: JimengConfirmationDecision = estimatedCredits <= maxCreditsPerVideo
+    ? "auto_approved"
+    : "manual_required";
+  return {
+    decision,
+    nextState: decision === "auto_approved" ? "auto_confirming" : "awaiting_confirmation",
+    maxCreditsPerVideo,
+  };
+}
+
+export function replaceJimengBrowserTaskReferences(
+  id: string,
+  references: NonNullable<WorkerRequest["referenceImages"]>,
+): JimengBrowserTask | undefined {
+  const current = getJimengBrowserTask(id);
+  if (!current) return undefined;
+  const referenceImages = buildTaskReferences(id, references);
+  return saveTask({
+    ...current,
+    referenceImages,
+    uploadPolicy: browserUploadPolicy(id, referenceImages.length),
+    uploadAudit: undefined,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function probeVideo(filePath: string): { durationMs?: number; width?: number; height?: number } {
+  try {
+    const result = spawnSync(
+      "ffprobe",
+      ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json", filePath],
+      { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+    );
+    const parsed = JSON.parse(result.stdout || "{}") as { streams?: { width?: number; height?: number }[]; format?: { duration?: string } };
+    const seconds = Number(parsed.format?.duration ?? 0);
+    return {
+      width: parsed.streams?.[0]?.width,
+      height: parsed.streams?.[0]?.height,
+      durationMs: seconds > 0 ? Math.round(seconds * 1000) : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<AdapterResult<{ taskId: string }>> {
+  const now = new Date().toISOString();
+  if (!ctx.jobId) {
+    return { ok: false, error: { code: "JIMENG_JOB_ID_MISSING", message: "即梦网页适配器缺少本机任务 id" } };
+  }
+  const referenceImages = buildTaskReferences(ctx.jobId, request.referenceImages ?? []);
+  const requestedConversationTitle = typeof request.options?.jimengConversationTitle === "string"
+    ? request.options.jimengConversationTitle.trim()
+    : "";
+  const requestedModel = normalizeJimengBrowserModel(
+    request.options?.browserModel ?? ctx.profile.config.model ?? JIMENG_BROWSER_MODELS[0],
+  );
+  if (!requestedModel) {
+    return {
+      ok: false,
+      error: {
+        code: "JIMENG_MODEL_UNSUPPORTED",
+        message: `即梦网页任务仅支持：${JIMENG_BROWSER_MODELS.join(" / ")}`,
+      },
+    };
+  }
+  const task: JimengBrowserTask = {
+    version: 2,
+    id: ctx.jobId,
+    jobId: ctx.jobId,
+    state: "awaiting_browser",
+    pageUrl: String(ctx.profile.config.pageUrl || "https://jimeng.jianying.com/ai-tool/generate"),
+    browserModel: requestedModel,
+    conversationTitle: requestedConversationTitle || `视频任务 ${ctx.jobId}`,
+    prompt: request.prompt,
+    promptSha256: sha256Hex(Buffer.from(request.prompt, "utf8")),
+    negativePrompt: request.negativePrompt ?? "",
+    referenceImages,
+    uploadPolicy: browserUploadPolicy(ctx.jobId, referenceImages.length),
+    options: {
+      ...(request.options ?? {}),
+      browserModel: requestedModel,
+      generationMode: "视频生成",
+      resolution: "720P",
+    },
+    confirmationPolicy: {
+      mode: "auto-below-limit",
+      maxCreditsPerVideo: positiveCreditLimit(ctx.profile.config.autoConfirmMaxCredits),
+    },
+    resultCallback: {
+      url: `http://127.0.0.1:8787/api/browser-automation/jimeng/tasks/${ctx.jobId}/result-callback`,
+      token: randomBytes(24).toString("base64url"),
+      pollIntervalMs: 5_000,
+    },
+    createdAt: now,
+    updatedAt: now,
+    priority: 0,
+    prioritizedAt: undefined,
+    automation: defaultAutomation({
+      conversationTitle: requestedConversationTitle || `视频任务 ${ctx.jobId}`,
+      createdAt: now,
+    }),
+  };
+  saveTask(task);
+  ctx.log("即梦网页任务包已就绪，等待浏览器自动化接管", { taskId: task.id, references: task.referenceImages.length });
+  return { ok: true, output: { taskId: task.id } };
+}
+
+async function poll(_ctx: AdapterContext, taskId: string): Promise<AdapterResult<{ done: boolean; progress?: number; output?: SyncOutput }>> {
+  let task = getJimengBrowserTask(taskId);
+  if (!task) return { ok: false, error: { code: "JIMENG_TASK_MISSING", message: "即梦网页任务包不存在" } };
+  if (task.state === "filling" && !isJimengLeaseActive(task)) {
+    // awaiting_browser 只是持久化 FIFO 排队：排多久都不等于失败，更不等于页面被改动。
+    // 只有已经被接管并进入 filling 的工作页长时间失去活动，才需要安全暂停。
+    if (Date.now() - Date.parse(task.updatedAt) > 20 * 60_000) {
+      const now = new Date().toISOString();
+      task = updateJimengBrowserTask(task.id, {
+        state: "blocked_interference",
+        error: `网页自动化在“${task.automation.checkpoint}”阶段超过 20 分钟没有活动，已暂停并等待自动恢复。`,
+        interferenceDetectedAt: now,
+      }) ?? task;
+    }
+  }
+  if (task.state === "submitted" && task.submittedAt) {
+    const expectedSeconds = Math.max(1, Number(task.options.durationSeconds ?? 10));
+    const collectionDueAt = Date.parse(task.submittedAt) + Math.max(3 * 60_000, expectedSeconds * 20_000);
+    if (Date.now() > collectionDueAt) {
+      task = updateJimengBrowserTask(task.id, {
+        state: "awaiting_collection",
+        error: task.resultCallback.installedAt
+          ? "即梦生成监听已超时，等待浏览器接管程序重新检查并回收结果。"
+          : "结果监听器未安装，等待浏览器接管程序检查即梦并回收结果。",
+      }) ?? task;
+    }
+  }
+  if (task.state === "failed") {
+    return { ok: false, error: { code: "JIMENG_BROWSER_FAILED", message: task.error || "即梦网页自动化失败" } };
+  }
+  if (task.state !== "completed") {
+    const progress = task.state === "collecting_result" ? 0.9
+      : task.state === "awaiting_collection" ? 0.8
+        : task.state === "submitted" ? (task.resultCallback.installedAt ? 0.65 : 0.55)
+      : task.state === "auto_confirming" ? 0.4
+      : task.state === "awaiting_confirmation" ? 0.35
+        : task.state === "blocked_setup" || task.state === "blocked_interference" || task.state === "awaiting_manual" ? 0.15
+        : task.state === "filling" ? 0.2 : 0.05;
+    return { ok: true, output: { done: false, progress } };
+  }
+  const source = task.archivedPath || task.resultPath;
+  if (!source || !existsSync(source)) {
+    return { ok: false, error: { code: "JIMENG_RESULT_MISSING", message: "即梦任务已标记完成，但下载的视频文件不存在" } };
+  }
+  let archivedPath = task.archivedPath;
+  if (!archivedPath || !existsSync(archivedPath)) {
+    archivedPath = assetPath(ASSET_DIR, "jimeng-browser", ".mp4");
+    mkdirSync(dirname(archivedPath), { recursive: true });
+    copyFileSync(source, archivedPath);
+    saveTask({ ...task, archivedPath, updatedAt: new Date().toISOString() });
+  }
+  const bytes = readFileSync(archivedPath);
+  const probed = probeVideo(archivedPath);
+  return {
+    ok: true,
+    output: {
+      done: true,
+      output: {
+        kind: "file",
+        path: archivedPath,
+        mime: "video/mp4",
+        bytes: bytes.byteLength,
+        ...probed,
+        raw: {
+          jimengTaskId: task.id,
+          remoteUrl: task.remoteUrl,
+          browserModel: typeof task.options.browserModel === "string" ? task.options.browserModel : undefined,
+        },
+      },
+    },
+    meta: { sha256: sha256Hex(bytes), source: "jimeng-browser" },
+  };
+}
+
+export const jimengBrowserAdapter: ProviderAdapter = {
+  id: "jimeng-browser",
+  label: "即梦网页自动化（本机浏览器）",
+  capability: "video",
+  execution: "async-poll",
+  referenceDelivery: "multipart",
+  validate() { return []; },
+  submit,
+  poll,
+  async testConnection() {
+    return { ok: true, output: { models: [...JIMENG_BROWSER_MODELS], note: "本通道复用本机浏览器登录态，不使用 API 密钥。" } };
+  },
+  modelSuggestions: [...JIMENG_BROWSER_MODELS],
+  configFields: [
+    { key: "pageUrl", label: "即梦创作页", placeholder: "https://jimeng.jianying.com/ai-tool/generate" },
+    { key: "model", label: "网页模型", placeholder: "Seedance 2.0 mini" },
+    {
+      key: "autoConfirmMaxCredits",
+      label: "单视频自动确认上限（积分）",
+      kind: "number",
+      placeholder: String(DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS),
+      help: "预计积分不超过此值时自动点击确认；超过后暂停等待人工确认。",
+    },
+  ],
+};

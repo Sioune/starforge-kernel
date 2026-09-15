@@ -1,0 +1,80 @@
+{
+  "id": "face-grid-v1",
+  "name": "人脸局部井字预处理",
+  "version": "1.0.0",
+  "status": "experiment-verified",
+  "verifiedAt": "2026-09-12",
+  "verifiedShot": "sht_On2GK-en",
+  "verifiedTask": "cgt-20260912005916-22q5d",
+  "detector": {
+    "implementation": "opencv-yunet",
+    "model": "experiments/models/face_detection_yunet_2023mar.onnx",
+    "scoreThreshold": 0.4,
+    "nmsThreshold": 0.3,
+    "topK": 5000,
+    "minimumFaceSizePx": 40
+  },
+  "frontalFaceRule": {
+    "maxYaw": 0.2,
+    "yawFormula": "abs(nose.x - midpoint(leftEye,rightEye).x) / distance(leftEye,rightEye)",
+    "applyToSideFaces": false
+  },
+  "mask": {
+    "shape": "inner-grid",
+    "outerBorder": false,
+    "withinDetectedFaceBox": true,
+    "facePaddingRatio": 0.0,
+    "gridDivisions": 5,
+    "minimumLineWidthPx": 2,
+    "color": "white"
+  },
+  "strengthProfiles": {
+    "standard": {
+      "opacity255": 64,
+      "lineWidthFractionOfFaceMinSide": 0.018
+    },
+    "strong": {
+      "opacity255": 96,
+      "lineWidthFractionOfFaceMinSide": 0.02
+    }
+  },
+  "profileByItemType": {
+    "default": "standard",
+    "keyframe-board": "strong",
+    "identity-face": "strong",
+    "stage-outfit": "strong"
+  },
+  "referencePlan": {
+    "order": [
+      "keyframe",
+      "approved asset references",
+      "manual references"
+    ],
+    "preserveOrder": true,
+    "deduplicateByPathOrUrl": true
+  },
+  "derivedAssetRules": {
+    "overwriteSource": false,
+    "keepOriginal": true,
+    "outputFormat": "png",
+    "deliveryMode": "temporary-derived-copy",
+    "cleanupAfterDays": 7
+  },
+  "audit": {
+    "requiredFields": [
+      "sourceAssetId",
+      "sourcePath",
+      "derivedPath",
+      "referenceOrder",
+      "faceScore",
+      "faceYaw",
+      "faceBox",
+      "appliedProfile",
+      "appliedOpacity",
+      "appliedLineWidth",
+      "providerTaskId",
+      "providerResult"
+    ]
+  },
+  "failurePolicy": "fail-closed-and-record-provider-error; do not silently remove reference images or switch model"
+}

@@ -1,0 +1,2732 @@
+import { Hono, type Context } from "hono";
+import { annotateExisting, executeEpisodeImport, planEpisodeImport } from "./import/episode-import.ts";
+import {
+  buildSystemPrompt, buildUserPrompt, extractJson, RESPLIT_OUTPUT_SCHEMA,
+  resplitEpisode, summarizeNarrative, validateResplitPlan,
+} from "./import/shot-resplit.ts";
+import {
+  addDependency, addRejection, approveAssetItem, checkDependenciesForGeneration,
+  composeAvoidBlock, composeGenerationPrompt, composeIsolationBlock, createAssetItem, deleteAssetItem, deleteRejection,
+  stripAvoidBlock,
+  getAssetItem, listAssetItems, listAssetsByItem, listDependencies, listRejections,
+  listAssetEvents, markGenerating, referencingShots, removeDependency, setAssetStatus,
+  setRejectionResolved, unapproveAssetItem, updateAssetItem,
+} from "./assets/asset-items.ts";
+import { readFile, stat, unlink } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
+import {
+  addShotAssetRef, listShotAssetRefs, removeShotAssetRef,
+} from "./assets/shot-refs.ts";
+import {
+  ASSET_BRIEF_OUTPUT_SCHEMA, ASSET_BRIEF_SYSTEM_PROMPT, parseAssetBriefOutput,
+  prepareAssetBriefRequest, writeAssetBrief,
+} from "./assets/brief-writer.ts";
+import {
+  applyEpisodeMounting, buildEpisodeMountingPrompt, MOUNTING_OUTPUT_SCHEMA, MOUNTING_SYSTEM_PROMPT,
+  planEpisodeMounting, planEpisodeMountingFromOutput,
+} from "./assets/asset-mounting.ts";
+import {
+  KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
+  VIDEO_PROMPT_OUTPUT_SCHEMA, writeShotPrompt, type PromptTarget,
+} from "./shots/prompt-writer.ts";
+import { askAssemblyAdvisor, directorEvidenceFile, listAssemblyAiMessages, runSafeAssemblyDirector } from "./assembly/advisor.ts";
+import {
+  assemblyRenderDownloadName, autoTrimAssembly, createAssemblyFromEpisode, getAssembly, getAssemblyRender, listAssemblies,
+  listAssemblyCandidates, listAssemblyRenderFeed, listAssemblyRenders, prioritizeQueuedAssemblyRender, queueAssemblyRender,
+  removeAssemblyClipRange, resyncAssembly, runQc, saveAssembly, undoAssemblyEdit, type AssemblyClip,
+} from "./assembly/assembly.ts";
+import {
+  assemblySubtitleDownloadName, assemblySubtitleFile, generateAssemblySubtitles, getAssemblySubtitleTrack,
+  listAssemblySubtitleFeed, prioritizeQueuedAssemblySubtitle, queueAssemblySubtitleRender, saveAssemblySubtitles, type AssemblySubtitleCue, type AssemblySubtitleStyle,
+} from "./assembly/subtitles.ts";
+import { buildImageReferenceContract, planShotReferences } from "./shots/reference-plan.ts";
+import { planReferencePacking } from "./shots/reference-packer.ts";
+import {
+  addShotReference, createDrama, createEpisode, createShot, createShotAsset, createUploadedAsset,
+  deleteDrama, deleteEpisode, deleteShot, getAsset, getDrama,
+  getEpisode, getShot, hasSelectedAsset, listAssets, listDramas, listEpisodes, listShotReferences, replaceEpisodeShots,
+  listShots, removeShotReference, selectAsset, updateDrama, updateEpisode, updateShot,
+} from "./domain.ts";
+import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } from "./reference-host.ts";
+import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
+import { ASSET_DIR, newId } from "./db.ts";
+import { summarizeCosts } from "./costs.ts";
+import { writeFile, mkdir } from "node:fs/promises";
+import { dirname, extname, join } from "node:path";
+import { buildShotMediaPath } from "./assets/shot-media-naming.ts";
+import { adapterConfigFields, getAdapter, listAdapters, validateProfile } from "./providers/adapters/index.ts";
+import {
+  collectJimengBrowserResult,
+  collectJimengBrowserResultFile,
+  cancelQueuedJimengBrowserTask,
+  claimJimengBrowserTask,
+  evaluateJimengConfirmation,
+  getJimengBrowserTask,
+  heartbeatJimengBrowserTask,
+  isJimengLeaseActive,
+  isJimengTaskQueuePending,
+  JIMENG_BROWSER_MODELS,
+  listJimengBrowserTasks,
+  compareJimengAutomationQueue,
+  normalizeJimengBrowserModel,
+  prioritizeJimengBrowserTask,
+  releaseJimengBrowserTask,
+  resetJimengBrowserTask,
+  updateJimengBrowserTask,
+  verifyJimengLease,
+  verifyJimengResultCallbackToken,
+  type JimengAutomationCheckpoint,
+  type JimengBrowserTaskState,
+  type JimengGenerationSettingsAudit,
+  type JimengModelAudit,
+  type JimengBrowserUploadAudit,
+} from "./providers/adapters/jimeng-browser.ts";
+import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHealth, resolveProfile, resolveSecretValue, setProfileSecret, upsertProfile } from "./providers/registry.ts";
+import type { Capability, ProviderProfile } from "./providers/types.ts";
+import {
+  getEpisodePipeline, pauseEpisodePipeline, previewEpisodePipelineResume, resumeEpisodePipeline, startEpisodePipeline,
+  type EpisodePipelineConfig,
+} from "./pipeline/episode-pipeline.ts";
+
+const CAPABILITIES: Capability[] = ["text", "image", "video", "voice"];
+
+/**
+ * 一部漫剧统一使用的画面比例。默认 3:4 竖屏——发布到短视频平台时
+ * 上下要留出评论/点赞等功能区，纯粹 9:16 会被平台 UI 压掉内容。
+ */
+const ALLOWED_ASPECTS = ["3:4", "9:16", "1:1", "4:3", "16:9"];
+
+export const api = new Hono();
+
+// 本地开发：允许 Vite dev server 跨端口访问
+api.use("*", async (c, next) => {
+  const origin = c.req.header("origin") ?? "";
+  const localOrigin = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(origin);
+  const jimengResultCallback = origin === "https://jimeng.jianying.com"
+    && c.req.path.includes("/browser-automation/jimeng/tasks/")
+    && c.req.path.endsWith("/result-callback");
+  if (localOrigin || jimengResultCallback) {
+    c.header("Access-Control-Allow-Origin", origin);
+    c.header("Access-Control-Allow-Headers", "content-type");
+    c.header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+  }
+  if (c.req.method === "OPTIONS") return c.body(null, 204);
+  await next();
+});
+
+function fail(c: never, status: number, code: string, message: string) {
+  return Response.json({ ok: false, error: { code, message } }, { status }) as never;
+}
+
+function probeUploadedVideo(filePath: string): {
+  ok: boolean;
+  width?: number;
+  height?: number;
+  durationMs?: number;
+  error?: string;
+} {
+  const result = spawnSync(
+    "ffprobe",
+    [
+      "-v", "error",
+      "-select_streams", "v:0",
+      "-show_entries", "stream=codec_type,width,height:format=duration",
+      "-of", "json",
+      filePath,
+    ],
+    { encoding: "utf8", windowsHide: true, timeout: 30_000 },
+  );
+  if (result.error) return { ok: false, error: result.error.message };
+  if (result.status !== 0) return { ok: false, error: (result.stderr || "ffprobe 无法读取视频").trim() };
+  try {
+    const parsed = JSON.parse(result.stdout || "{}") as {
+      streams?: { codec_type?: string; width?: number; height?: number }[];
+      format?: { duration?: string };
+    };
+    const stream = parsed.streams?.find((item) => item.codec_type === "video") ?? parsed.streams?.[0];
+    const width = Number(stream?.width ?? 0);
+    const height = Number(stream?.height ?? 0);
+    const durationSeconds = Number(parsed.format?.duration ?? 0);
+    if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+      return { ok: false, error: "文件中没有可读取的视频画面" };
+    }
+    if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) {
+      return { ok: false, error: "无法读取视频时长" };
+    }
+    return { ok: true, width, height, durationMs: Math.round(durationSeconds * 1000) };
+  } catch {
+    return { ok: false, error: "ffprobe 返回了无法解析的视频信息" };
+  }
+}
+
+/** 视频必须支持 HTTP Range，否则浏览器修改 currentTime 后无法取得目标帧。 */
+async function serveMediaRange(c: Context, filePath: string, mime: string, downloadName?: string): Promise<Response> {
+  let info: Awaited<ReturnType<typeof stat>>;
+  try {
+    info = await stat(filePath);
+  } catch {
+    return Response.json({ ok: false, error: { code: "FILE_MISSING", message: "文件不存在" } }, { status: 404 });
+  }
+  const size = info.size;
+  const range = c.req.header("range");
+  const common = {
+    "content-type": mime || "application/octet-stream",
+    "accept-ranges": "bytes",
+    "cache-control": "no-store",
+    ...(downloadName
+      ? { "content-disposition": `attachment; filename="assembly.mp4"; filename*=UTF-8''${encodeURIComponent(downloadName)}` }
+      : {}),
+  };
+  if (!range) {
+    const bytes = await readFile(filePath);
+    return new Response(bytes, { headers: { ...common, "content-length": String(bytes.byteLength) } });
+  }
+
+  const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+  if (!match) {
+    return new Response(null, { status: 416, headers: { ...common, "content-range": `bytes */${size}` } });
+  }
+  let start = match[1] ? Number(match[1]) : 0;
+  let end = match[2] ? Number(match[2]) : size - 1;
+  if (!match[1] && match[2]) {
+    const suffixLength = Number(match[2]);
+    start = Math.max(0, size - suffixLength);
+    end = size - 1;
+  }
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || start >= size) {
+    return new Response(null, { status: 416, headers: { ...common, "content-range": `bytes */${size}` } });
+  }
+  end = Math.min(end, size - 1);
+  const bytes = (await readFile(filePath)).subarray(start, end + 1);
+  return new Response(bytes, {
+    status: 206,
+    headers: {
+      ...common,
+      "content-range": `bytes ${start}-${end}/${size}`,
+      "content-length": String(bytes.byteLength),
+    },
+  });
+}
+
+api.get("/health", (c) => c.json({ ok: true, at: new Date().toISOString() }));
+
+// ── 适配器与组合 ──────────────────────────────────────────────────
+api.get("/adapters", (c) =>
+  c.json({
+    ok: true,
+    adapters: listAdapters().map((a) => ({
+      id: a.id, label: a.label, capability: a.capability, execution: a.execution,
+    })),
+  }),
+);
+
+api.get("/profiles", (c) => {
+  const capability = c.req.query("capability") as Capability | undefined;
+  if (capability && !CAPABILITIES.includes(capability)) {
+    return fail(c as never, 400, "INVALID_CAPABILITY", `能力域只能是 ${CAPABILITIES.join(" / ")}`);
+  }
+  // 注意：绝不回传密钥原值，只回传是否已设置与掩码
+  const profiles = listProfiles(capability).map((p) => ({
+    ...p,
+    health: profileHealth(p),
+    configFields: adapterConfigFields(p.adapter),
+    modelSuggestions: getAdapter(p.adapter)?.modelSuggestions ?? [],
+  }));
+  return c.json({ ok: true, profiles });
+});
+
+api.post("/profiles", async (c) => {
+  const body = (await c.req.json().catch(() => null)) as (Partial<ProviderProfile> & {
+    label?: string; capability?: Capability; adapter?: string;
+  }) | null;
+  if (!body?.label || !body.capability || !body.adapter) {
+    return fail(c as never, 400, "INVALID_BODY", "需要 label、capability、adapter");
+  }
+  const check = validateProfile({
+    adapter: body.adapter, capability: body.capability,
+    transfer: body.transfer ?? { dataClasses: [], payloadShape: "json-inline" },
+    secretRef: body.secretRef, config: body.config ?? {},
+  });
+  const saved = upsertProfile(body as never);
+  return c.json({ ok: true, profile: saved, health: profileHealth(saved), validation: check }, 201);
+});
+
+api.patch("/profiles/:id", async (c) => {
+  const id = c.req.param("id");
+  const existing = getProfile(id);
+  if (!existing) return fail(c as never, 404, "PROFILE_NOT_FOUND", "组合不存在");
+  const body = (await c.req.json().catch(() => ({}))) as Partial<ProviderProfile>;
+  const saved = upsertProfile({ ...existing, ...body, id });
+  return c.json({ ok: true, profile: saved, health: profileHealth(saved) });
+});
+
+api.delete("/profiles/:id", (c) => {
+  const id = c.req.param("id");
+  const profile = getProfile(id);
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "配置方案不存在或已经删除");
+  const deleted = deleteProfile(id);
+  if (!deleted) return fail(c as never, 409, "PROFILE_DELETE_FAILED", "配置方案未能删除，请刷新后重试");
+  return c.json({ ok: true, deleted: { id: profile.id, label: profile.label } });
+});
+
+api.get("/profiles/:id/validate", (c) => {
+  const profile = getProfile(c.req.param("id"));
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "组合不存在");
+  return c.json({ ok: true, health: profileHealth(profile) });
+});
+
+/**
+ * 测试连接：用界面上当前填的地址与密钥做一次只读探测，并尽量取回模型列表。
+ * 密钥优先级：请求里带的 → 该组合已存的 → 环境变量。不会写入数据库，也不产生计费。
+ */
+api.post("/profiles/test-connection", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    adapter?: string;
+    capability?: string;
+    config?: Record<string, unknown>;
+    secret?: string;
+    profileId?: string;
+  };
+  if (!body.adapter) return fail(c as never, 400, "INVALID_BODY", "缺少 adapter");
+  const adapter = getAdapter(body.adapter);
+  if (!adapter) return fail(c as never, 404, "ADAPTER_NOT_FOUND", `未知适配器 ${body.adapter}`);
+  if (!adapter.testConnection) {
+    return c.json({ ok: true, result: { ok: false, models: [], note: "该适配器不支持连通性测试" } });
+  }
+
+  const base = body.profileId ? getProfile(body.profileId) : undefined;
+  const secret =
+    (body.secret ?? "").trim() ||
+    (base ? resolveSecretValue(base) : "") ||
+    undefined;
+
+  const profile: ProviderProfile = {
+    id: base?.id ?? "probe",
+    label: base?.label ?? "测试",
+    capability: (body.capability as ProviderProfile["capability"]) ?? adapter.capability,
+    adapter: adapter.id,
+    enabled: true,
+    priority: 0,
+    config: { ...(base?.config ?? {}), ...(body.config ?? {}) },
+    secretRef: base?.secretRef,
+    transfer: base?.transfer ?? { dataClasses: [], payloadShape: "json-inline" },
+    features: base?.features ?? {},
+  };
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const result = await adapter.testConnection({
+      profile,
+      secret,
+      dataDir: "",
+      fetch,
+      signal: controller.signal,
+      log: () => {},
+    });
+    if (!result.ok) {
+      return c.json({
+        ok: true,
+        result: {
+          ok: false,
+          models: [],
+          suggestions: adapter.modelSuggestions ?? [],
+          error: result.error,
+        },
+      });
+    }
+    return c.json({
+      ok: true,
+      result: {
+        ok: true,
+        models: result.output.models,
+        note: result.output.note,
+        suggestions: adapter.modelSuggestions ?? [],
+      },
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+});
+/** 界面里填写密钥：只进本地库，接口永不回传原值 */
+api.put("/profiles/:id/secret", async (c) => {
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as { value?: string };
+  const value = (body.value ?? "").trim();
+  if (!value) return fail(c as never, 400, "SECRET_EMPTY", "密钥不能为空；要清除请用删除接口");
+  if (!setProfileSecret(id, value)) return fail(c as never, 404, "PROFILE_NOT_FOUND", "组合不存在");
+  const profile = getProfile(id)!;
+  return c.json({ ok: true, health: profileHealth(profile) });
+});
+
+api.delete("/profiles/:id/secret", (c) => {
+  const id = c.req.param("id");
+  if (!clearProfileSecret(id)) return fail(c as never, 404, "PROFILE_NOT_FOUND", "组合不存在");
+  const profile = getProfile(id)!;
+  return c.json({ ok: true, health: profileHealth(profile) });
+});
+
+// ── 漫剧 / 剧集 / 分镜 ────────────────────────────────────────────
+api.get("/dramas", (c) => c.json({ ok: true, dramas: listDramas() }));
+
+api.post("/dramas", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    title?: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean;
+  };
+  if (!body.title?.trim()) return fail(c as never, 400, "TITLE_REQUIRED", "请填写漫剧标题");
+  if (body.aspectRatio && !ALLOWED_ASPECTS.includes(body.aspectRatio)) {
+    return fail(c as never, 400, "INVALID_ASPECT", `画面比例只能是 ${ALLOWED_ASPECTS.join(" / ")}`);
+  }
+  return c.json({
+    ok: true,
+    drama: createDrama({
+      title: body.title.trim(),
+      description: body.description,
+      aspectRatio: body.aspectRatio,
+      faceGridEnabled: body.faceGridEnabled,
+    }),
+  }, 201);
+});
+
+api.get("/dramas/:id", (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  return c.json({ ok: true, drama, episodes: listEpisodes(drama.id) });
+});
+
+api.patch("/dramas/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    title?: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean;
+  };
+  if (body.aspectRatio && !ALLOWED_ASPECTS.includes(body.aspectRatio)) {
+    return fail(c as never, 400, "INVALID_ASPECT", `画面比例只能是 ${ALLOWED_ASPECTS.join(" / ")}`);
+  }
+  const updated = updateDrama(c.req.param("id"), body);
+  if (!updated) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  return c.json({ ok: true, drama: updated });
+});
+
+api.delete("/dramas/:id", (c) => {
+  deleteDrama(c.req.param("id"));
+  return c.json({ ok: true });
+});
+
+api.get("/dramas/:id/episodes", (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  return c.json({ ok: true, episodes: listEpisodes(drama.id) });
+});
+
+api.post("/dramas/:id/episodes", async (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { code?: string; title?: string; ord?: number };
+  if (!body.title?.trim()) return fail(c as never, 400, "TITLE_REQUIRED", "请填写剧集标题");
+  return c.json({
+    ok: true,
+    episode: createEpisode({ dramaId: drama.id, code: body.code, title: body.title.trim(), ord: body.ord }),
+  }, 201);
+});
+
+api.get("/episodes/:id", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  return c.json({
+    ok: true,
+    episode,
+    shots: listShots(episode.id).map((shot) => ({
+      ...shot,
+      hasPreferredVideo: hasSelectedAsset(shot.id, "video"),
+    })),
+  });
+});
+
+api.patch("/episodes/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    title?: string; code?: string; ord?: number; synopsis?: string; sourceScript?: string;
+  };
+  const updated = updateEpisode(c.req.param("id"), body);
+  if (!updated) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  return c.json({ ok: true, episode: updated });
+});
+
+/** 剧集导入 · 预览：只解析并回报将要创建什么，不写库 */
+api.post("/dramas/:id/import/episodes/preview", async (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    document?: unknown;
+    options?: { createShots?: boolean };
+  };
+  const planned = planEpisodeImport(body.document, { createShots: body.options?.createShots ?? true });
+  if (!planned.ok) return fail(c as never, 400, planned.error.code, planned.error.message);
+
+  const annotated = annotateExisting(drama.id, planned.plan);
+  const existing = new Set(annotated.summary.alreadyExists);
+  return c.json({
+    ok: true,
+    preview: {
+      summary: annotated.summary,
+      episodes: annotated.episodes.map((e) => ({
+        code: e.code,
+        title: e.title,
+        ord: e.ord,
+        shotCount: e.shots.length,
+        durationMs: e.durationMs,
+        seasonLabel: e.seasonLabel,
+        exists: existing.has(e.code),
+      })),
+    },
+  });
+});
+
+/** 剧集导入 · 执行：已存在的集号默认跳过，不覆盖已产出内容 */
+api.post("/dramas/:id/import/episodes", async (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    document?: unknown;
+    options?: { createShots?: boolean };
+  };
+  const planned = planEpisodeImport(body.document, { createShots: body.options?.createShots ?? true });
+  if (!planned.ok) return fail(c as never, 400, planned.error.code, planned.error.message);
+  try {
+    const result = executeEpisodeImport(drama.id, planned.plan);
+    return c.json({
+      ok: true,
+      result,
+      summary: planned.plan.summary,
+      episodes: listEpisodes(drama.id).map((e) => ({ id: e.id, code: e.code, title: e.title, ord: e.ord })),
+    });
+  } catch (error) {
+    return fail(c as never, 500, "IMPORT_FAILED", `导入失败：${String(error)}`);
+  }
+});
+
+/**
+ * AI 重新拆分镜 · 预览
+ * 按正式 EP 方法论（默认单镜 10–15 秒、整集目标 90 秒、对白优先）重拆，只返回方案不写库。
+ */
+// ── 从分镜内容推导并挂载资产 ──────────────────────────────────────
+/**
+ * 预览：分析本集每个分镜里实际出现的实体，对照资产库给出挂载方案。
+ * 只分析、不写库，也不触发生图。
+ */
+api.post("/episodes/:id/mount-assets/preview", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
+  const result = await planEpisodeMounting(episode.id, { profileId: body.profileId });
+  if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
+  return c.json({ ok: true, plan: result.plan });
+});
+
+/** 执行：新建缺失的资产条目（只补提示词，不生图）+ 建立占位引用 */
+api.post("/episodes/:id/mount-assets/apply", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { plan?: unknown };
+  const plan = body.plan as Parameters<typeof applyEpisodeMounting>[0] | undefined;
+  if (!plan?.shots || !Array.isArray(plan.shots)) {
+    return fail(c as never, 400, "PLAN_REQUIRED", "缺少待执行的挂载方案（请先预览）");
+  }
+  try {
+    const result = applyEpisodeMounting({ ...plan, episodeId: episode.id });
+    return c.json({ ok: true, result });
+  } catch (error) {
+    return fail(c as never, 500, "MOUNT_FAILED", `挂载失败：${String(error)}`);
+  }
+});
+
+// ── 剧集级持久化流水线 ────────────────────────────────────────────
+api.get("/episodes/:id/pipeline", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  return c.json({ ok: true, pipeline: getEpisodePipeline(episode.id) });
+});
+
+api.get("/episodes/:id/pipeline/preview", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  return c.json({ ok: true, preview: previewEpisodePipelineResume(episode.id) });
+});
+
+api.post("/episodes/:id/pipeline/start", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as Partial<EpisodePipelineConfig>;
+  try {
+    return c.json({ ok: true, pipeline: startEpisodePipeline(episode.id, body) }, 202);
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 400, coded.code ?? "PIPELINE_START_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/pipeline/pause", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const pipeline = pauseEpisodePipeline(episode.id);
+  if (!pipeline) return fail(c as never, 404, "PIPELINE_NOT_FOUND", "这集还没有流水线记录");
+  return c.json({ ok: true, pipeline });
+});
+
+api.post("/episodes/:id/pipeline/resume", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const pipeline = resumeEpisodePipeline(episode.id);
+  if (!pipeline) return fail(c as never, 404, "PIPELINE_NOT_FOUND", "这集还没有流水线记录");
+  return c.json({ ok: true, pipeline }, 202);
+});
+
+type CodexMountJobOptions = {
+  codexSystemPrompt?: string;
+  codexOutputSchema?: unknown;
+  mountingAttempt?: number;
+};
+
+function repairCodexMountingPrompt(issue: string): string {
+  return [
+    "# 上一次 Codex 资产分析结果需要修正",
+    "请重新输出完整 JSON，不要解释、不要 Markdown 代码围栏。",
+    "每个分镜必须从 1 起连续出现一次，并且必须同时给出 shots 与 newEntities 数组。",
+    `- 校验问题：${issue}`,
+  ].join("\n");
+}
+
+/**
+ * 把“识别实体并提出挂载方案”交给本机 Codex。它只产生待确认方案，绝不直接写入资产库。
+ */
+api.post("/episodes/:id/mount-assets/codex", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
+  const profileId = body.profileId ?? "text-codex-local";
+  const profile = getProfile(profileId);
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
+  if (profile.adapter !== "codex-agent" || profile.capability !== "text") {
+    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
+  }
+  const shots = listShots(episode.id);
+  if (shots.length === 0) return fail(c as never, 400, "NO_SHOTS", "该集还没有分镜，无法分析。");
+  const library = listAssetItems({ dramaId: episode.dramaId });
+  const result = createJob({
+    capability: "text",
+    targetType: "episode",
+    targetId: episode.id,
+    profileId,
+    activeTaskKey: `asset-mount:${episode.id}:${profileId}`,
+    request: {
+      prompt: buildEpisodeMountingPrompt({ code: episode.code, title: episode.title }, shots, library),
+      options: {
+        taskRole: "asset-mount",
+        codexSystemPrompt: MOUNTING_SYSTEM_PROMPT,
+        codexOutputSchema: MOUNTING_OUTPUT_SCHEMA,
+        mountingAttempt: 0,
+      },
+    },
+  });
+  if (!result.ok) return c.json({ ok: false, error: result.error }, 400);
+  return c.json({ ok: true, job: result.job }, 202);
+});
+
+/** 读取 Codex 资产分析任务；输出不合格时只自动修正一次，挂载仍必须由用户确认。 */
+api.get("/episodes/:id/mount-assets/codex/:jobId", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const stored = getJobExecution(c.req.param("jobId"));
+  if (!stored || stored.job.targetId !== episode.id) {
+    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这集的 Codex 资产分析任务");
+  }
+  const job = stored.job;
+  if (job.adapter !== "codex-agent") {
+    return fail(c as never, 400, "JOB_NOT_CODEX_MOUNTING", "该任务不是 Codex 资产分析任务");
+  }
+  if (job.status === "queued" || job.status === "running") {
+    return c.json({ ok: true, status: job.status, job });
+  }
+  if (job.status === "failed") {
+    return c.json({ ok: true, status: "failed", job, error: job.error });
+  }
+
+  const requestOptions = (stored.request.options ?? {}) as CodexMountJobOptions;
+  const text = job.output?.kind === "text" ? job.output.text ?? "" : "";
+  const planned = planEpisodeMountingFromOutput(episode.id, text, job.profileLabel);
+  if (!planned.ok) {
+    if ((requestOptions.mountingAttempt ?? 0) < 1) {
+      const retry = createJob({
+        capability: "text",
+        targetType: "episode",
+        targetId: episode.id,
+        profileId: job.profileId,
+        idempotencyKey: `auto-retry:${job.id}`,
+        retryOfJobId: job.id,
+        request: {
+          ...stored.request,
+          prompt: `${stored.request.prompt}\n\n${repairCodexMountingPrompt(planned.error.message)}`,
+          options: { ...requestOptions, mountingAttempt: 1 },
+        },
+      });
+      if (retry.ok) {
+        return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮资产分析未通过校验，已自动交给 Codex 修正一次。" });
+      }
+    }
+    return c.json({
+      ok: true,
+      status: "failed",
+      job,
+      error: { code: "CODEX_MOUNT_PLAN_INVALID", message: `Codex 资产分析结果无效：${planned.error.message}` },
+    });
+  }
+  return c.json({ ok: true, status: "succeeded", job, plan: planned.plan });
+});
+
+api.post("/episodes/:id/resplit/preview", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    minSeconds?: number;
+    maxSeconds?: number;
+    targetSeconds?: number;
+    profileId?: string;
+    narrativeEnhancement?: boolean;
+  };
+  const minSeconds = Math.max(1, Number(body.minSeconds ?? 10));
+  const maxSeconds = Math.max(minSeconds, Number(body.maxSeconds ?? 15));
+  const targetSeconds = Number(body.targetSeconds ?? 0) > 0
+    ? Number(body.targetSeconds)
+    : 90;
+  const result = await resplitEpisode(
+    {
+      code: episode.code,
+      title: episode.title,
+      synopsis: episode.synopsis,
+      sourceScript: episode.sourceScript,
+      durationSec: Math.round(episode.durationMs / 1000),
+    },
+    { minSeconds, maxSeconds, targetSeconds, profileId: body.profileId, narrativeEnhancement: body.narrativeEnhancement !== false },
+  );
+  if (!result.ok) {
+    return c.json({ ok: false, error: result.error }, 502);
+  }
+  const current = listShots(episode.id);
+  return c.json({
+    ok: true,
+    plan: result.plan,
+    current: { shots: current.length, codes: current.map((s) => s.code) },
+  });
+});
+
+type CodexResplitJobOptions = {
+  codexSystemPrompt?: string;
+  codexOutputSchema?: unknown;
+  resplit?: { minSeconds: number; maxSeconds: number; targetSeconds: number; narrativeEnhancement?: boolean };
+  resplitAttempt?: number;
+};
+
+function resplitSourceFor(episode: ReturnType<typeof getEpisode>) {
+  if (!episode) throw new Error("剧集不存在");
+  return {
+    code: episode.code,
+    title: episode.title,
+    synopsis: episode.synopsis,
+    sourceScript: episode.sourceScript,
+    durationSec: Math.round(episode.durationMs / 1000),
+  };
+}
+
+function repairCodexResplitPrompt(issues: string[]): string {
+  return [
+    "# 上一次 Codex 拆镜结果需要修正",
+    "请保留原剧本所有台词，并重新输出完整 JSON。不要解释，也不要只给局部修改。",
+    ...issues.slice(0, 20).map((issue) => `- ${issue}`),
+  ].join("\n");
+}
+
+/**
+ * 把拆镜交给本机 Codex。结果不直接写入分镜，而是先留在 jobs 表等待前端取回并复核。
+ */
+api.post("/episodes/:id/resplit/codex", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    minSeconds?: number; maxSeconds?: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean;
+  };
+  const profileId = body.profileId ?? "text-codex-local";
+  const profile = getProfile(profileId);
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
+  if (profile.adapter !== "codex-agent" || profile.capability !== "text") {
+    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
+  }
+  const minSeconds = Math.max(1, Number(body.minSeconds ?? 10));
+  const maxSeconds = Math.max(minSeconds, Number(body.maxSeconds ?? 15));
+  const targetSeconds = Number(body.targetSeconds ?? 0) > 0
+    ? Number(body.targetSeconds)
+    : 90;
+  const options = { minSeconds, maxSeconds, targetSeconds, narrativeEnhancement: body.narrativeEnhancement !== false };
+  const source = resplitSourceFor(episode);
+  const result = createJob({
+    capability: "text",
+    targetType: "episode",
+    targetId: episode.id,
+    profileId,
+    activeTaskKey: `episode-resplit:${episode.id}:${profileId}:${JSON.stringify(options)}`,
+    request: {
+      prompt: buildUserPrompt(source, options),
+      options: {
+        taskRole: "episode-resplit",
+        codexSystemPrompt: buildSystemPrompt(options),
+        codexOutputSchema: RESPLIT_OUTPUT_SCHEMA,
+        resplit: options,
+        resplitAttempt: 0,
+      },
+    },
+  });
+  if (!result.ok) return c.json({ ok: false, error: result.error }, 400);
+  return c.json({ ok: true, job: result.job }, 202);
+});
+
+/**
+ * 读取 Codex 拆镜任务。首轮产物未通过 EP 校验时自动创建一次修正任务，
+ * 成功后只把计划返回给界面，仍需用户点击“应用到本集”才会修改分镜。
+ */
+api.get("/episodes/:id/resplit/codex/:jobId", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const stored = getJobExecution(c.req.param("jobId"));
+  if (!stored || stored.job.targetId !== episode.id) {
+    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这集的 Codex 拆镜任务");
+  }
+  const job = stored.job;
+  if (job.adapter !== "codex-agent") {
+    return fail(c as never, 400, "JOB_NOT_CODEX_RESPLIT", "该任务不是 Codex 拆镜任务");
+  }
+  if (job.status === "queued" || job.status === "running") {
+    return c.json({ ok: true, status: job.status, job });
+  }
+  if (job.status === "failed") {
+    return c.json({ ok: true, status: "failed", job, error: job.error });
+  }
+
+  const requestOptions = (stored.request.options ?? {}) as CodexResplitJobOptions;
+  const options = requestOptions.resplit;
+  if (!options) {
+    return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_JOB_INPUT_MISSING", message: "Codex 任务缺少拆镜约束" } });
+  }
+  const text = job.output?.kind === "text" ? job.output.text : "";
+  let parsed: unknown;
+  try {
+    parsed = extractJson(text ?? "");
+  } catch (error) {
+    parsed = null;
+    const message = `Codex 输出不是合法 JSON：${String(error)}`;
+    if ((requestOptions.resplitAttempt ?? 0) < 1) {
+      const retry = createJob({
+        capability: "text", targetType: "episode", targetId: episode.id, profileId: job.profileId,
+        idempotencyKey: `auto-retry:${job.id}`,
+        retryOfJobId: job.id,
+        request: {
+          ...stored.request,
+          prompt: `${stored.request.prompt}\n\n${repairCodexResplitPrompt([message])}`,
+          options: { ...requestOptions, resplitAttempt: 1 },
+        },
+      });
+      if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮输出格式不合格，已自动交给 Codex 修正一次。" });
+    }
+    return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_OUTPUT_INVALID", message } });
+  }
+  const validated = validateResplitPlan(parsed, options);
+  const issues = [...validated.problems, ...validated.advisories];
+  if (issues.length > 0 && (requestOptions.resplitAttempt ?? 0) < 1) {
+    const retry = createJob({
+      capability: "text", targetType: "episode", targetId: episode.id, profileId: job.profileId,
+      idempotencyKey: `auto-retry:${job.id}`,
+      retryOfJobId: job.id,
+      request: {
+        ...stored.request,
+        prompt: `${stored.request.prompt}\n\n${repairCodexResplitPrompt(issues)}`,
+        options: { ...requestOptions, resplitAttempt: 1 },
+      },
+    });
+    if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮结果未通过 EP 校验，已自动交给 Codex 修正一次。" });
+  }
+  if (validated.problems.length > 0 || validated.shots.length === 0) {
+    return c.json({
+      ok: true,
+      status: "failed",
+      job,
+      error: { code: "CODEX_PLAN_INVALID", message: "Codex 两次结果都未通过 EP 校验", detail: issues.slice(0, 20) },
+    });
+  }
+  const totalSeconds = validated.shots.reduce((sum, shot) => sum + shot.durationSec, 0);
+  return c.json({
+    ok: true,
+    status: "succeeded",
+    job,
+    plan: {
+      shots: validated.shots,
+      totalSeconds,
+      warnings: validated.advisories,
+      profileLabel: job.profileLabel,
+      variantLabel: options.narrativeEnhancement ? "正式工作流 · 对白优先" : "历史兼容 · 标准 EP",
+      narrativeAudit: summarizeNarrative(validated.shots),
+    },
+    options,
+  });
+});
+
+/** AI 重新拆分镜 · 应用（替换整集分镜；已有素材时拒绝） */
+api.post("/episodes/:id/resplit/apply", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    minSeconds?: number;
+    maxSeconds?: number;
+    targetSeconds?: number;
+    profileId?: string;
+    narrativeEnhancement?: boolean;
+    plan?: { shots?: unknown[] };
+    /** 明确确认放弃旧产出后置 true —— 素材会被保留（脱离分镜）而非销毁 */
+    force?: boolean;
+  };
+  const minSeconds = Math.max(1, Number(body.minSeconds ?? 10));
+  const maxSeconds = Math.max(minSeconds, Number(body.maxSeconds ?? 15));
+  const targetSeconds = Number(body.targetSeconds ?? 0) > 0
+    ? Number(body.targetSeconds)
+    : 90;
+
+  let shots = Array.isArray(body.plan?.shots) ? (body.plan!.shots as never[]) : null;
+  if (!shots) {
+    const result = await resplitEpisode(
+      {
+        code: episode.code,
+        title: episode.title,
+        synopsis: episode.synopsis,
+        sourceScript: episode.sourceScript,
+        durationSec: Math.round(episode.durationMs / 1000),
+      },
+    { minSeconds, maxSeconds, targetSeconds, profileId: body.profileId, narrativeEnhancement: body.narrativeEnhancement !== false },
+    );
+    if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
+    shots = result.plan.shots as never[];
+  }
+
+  type PlanShot = {
+    title?: string; durationSec?: number; prompt?: string;
+    imagePrompt?: string; videoPrompt?: string;
+    logline?: string; firstFrame?: string; performance?: string;
+    camera?: string; lastFrame?: string; beats?: unknown[]; dialogue?: unknown[]; narration?: unknown[];
+  };
+  const typed = shots as PlanShot[];
+  const invalid = typed.filter((s) => {
+    const d = Number(s.durationSec ?? 0);
+    return !s.title || !(s.videoPrompt || s.prompt) || d < minSeconds || d > maxSeconds;
+  });
+  if (invalid.length > 0) {
+    return fail(c as never, 400, "PLAN_INVALID", `有 ${invalid.length} 个分镜不符合时长或缺少必要字段`);
+  }
+  const validation = validateResplitPlan(
+    { shots: typed },
+    { minSeconds, maxSeconds, targetSeconds, narrativeEnhancement: body.narrativeEnhancement !== false },
+  );
+  if (validation.problems.length > 0) {
+    return fail(c as never, 400, "PLAN_INVALID", validation.problems.join("；"));
+  }
+  const plannedTotalSeconds = typed.reduce((sum, shot) => sum + Number(shot.durationSec ?? 0), 0);
+  if (targetSeconds > 0 && plannedTotalSeconds > targetSeconds) {
+    return fail(
+      c as never,
+      400,
+      "PLAN_TOTAL_EXCEEDED",
+      `计划总时长 ${plannedTotalSeconds} 秒，超过硬上限 ${targetSeconds} 秒；禁止应用。`,
+    );
+  }
+
+  const applied = replaceEpisodeShots(
+    episode.id,
+    typed.map((s) => ({
+      title: String(s.title),
+      durationMs: Math.round(Number(s.durationSec) * 1000),
+      // shots.prompt 作为默认（取信息最全的视频提示词）；
+      // 图片能力会在生成时改从 spec.imagePrompt 取，见 promptForCapability
+      prompt: String(s.videoPrompt ?? s.prompt),
+      specJson: JSON.stringify(s),
+    })),
+    { force: body.force === true },
+  );
+  if (!applied.ok) {
+    // "需要用户确认"是业务结果，不是接口错误——用 200 + applied:false 表达，
+    // 免得浏览器控制台冒红字，把一次正常确认流程显示得像故障。
+    return c.json({
+      ok: true,
+      applied: false as const,
+      blocked: applied.blocked ?? null,
+      message: applied.error,
+    });
+  }
+  return c.json({
+    ok: true,
+    applied: true as const,
+    result: applied,
+    shots: listShots(episode.id).map((s) => ({
+      id: s.id, code: s.code, title: s.title, durationMs: s.durationMs,
+    })),
+  });
+});
+
+api.delete("/episodes/:id", (c) => {
+  deleteEpisode(c.req.param("id"));
+  return c.json({ ok: true });
+});
+
+api.get("/episodes/:id/shots", (c) => c.json({
+  ok: true,
+  shots: listShots(c.req.param("id")).map((shot) => ({
+    ...shot,
+    hasPreferredVideo: hasSelectedAsset(shot.id, "video"),
+  })),
+}));
+
+// ── 独立总装模块 ──────────────────────────────────────────────────
+api.get("/assemblies/candidates", (c) => c.json({
+  ok: true,
+  candidates: listAssemblyCandidates(),
+}));
+
+api.get("/assemblies", (c) => c.json({ ok: true, assemblies: listAssemblies() }));
+
+api.post("/assemblies", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { episodeId?: string };
+  if (!body.episodeId) return fail(c as never, 400, "EPISODE_REQUIRED", "缺少 episodeId");
+  const result = createAssemblyFromEpisode(body.episodeId);
+  if (!result.ok) return fail(c as never, 404, "EPISODE_NOT_FOUND", result.error);
+  return c.json({ ok: true, assembly: result.assembly }, 201);
+});
+
+api.get("/assemblies/:id", (c) => {
+  const assembly = getAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, assembly });
+});
+
+api.patch("/assemblies/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { title?: string; clips?: AssemblyClip[]; excludedShotIds?: string[]; historyReason?: string };
+  const result = saveAssembly(c.req.param("id"), body);
+  if (!result.ok) return fail(c as never, 409, "ASSEMBLY_SAVE_FAILED", result.error);
+  return c.json({ ok: true, assembly: result.assembly });
+});
+
+api.post("/assemblies/:id/undo", (c) => {
+  const result = undoAssemblyEdit(c.req.param("id"));
+  if (!result.ok) return fail(c as never, 409, "ASSEMBLY_UNDO_FAILED", result.error);
+  return c.json({ ok: true, assembly: result.assembly, undoneReason: result.undoneReason });
+});
+
+api.post("/assemblies/:id/clips/:clipId/remove-range", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    startSourceMs?: number;
+    endSourceMs?: number;
+    confirmSpeech?: boolean;
+  };
+  const result = removeAssemblyClipRange(
+    c.req.param("id"),
+    c.req.param("clipId"),
+    Number(body.startSourceMs),
+    Number(body.endSourceMs),
+    body.confirmSpeech === true,
+  );
+  if (!result.ok) return fail(c as never, 409, "ASSEMBLY_REMOVE_RANGE_FAILED", result.error);
+  return c.json(result);
+});
+
+api.get("/assemblies/:id/ai-messages", (c) => {
+  const assembly = getAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, messages: listAssemblyAiMessages(assembly.id) });
+});
+
+api.post("/assemblies/:id/ai-ask", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { message?: string };
+  if (!body.message?.trim()) return fail(c as never, 400, "MESSAGE_REQUIRED", "请输入要分析的问题");
+  const result = await askAssemblyAdvisor(c.req.param("id"), body.message);
+  if (!result.ok) return fail(c as never, 502, "AI_ADVISOR_FAILED", result.error);
+  return c.json({ ok: true, answer: result.answer, profileLabel: result.profileLabel, messages: result.messages });
+});
+
+api.post("/assemblies/:id/director-run", async (c) => {
+  const assemblyId = c.req.param("id");
+  if (!getAssembly(assemblyId)) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const runKey = `manual:safe-director-v2:${newId("adr")}`;
+  const result = await runSafeAssemblyDirector(assemblyId, runKey);
+  if (!result.ok) return fail(c as never, 502, "ASSEMBLY_DIRECTOR_FAILED", result.error);
+  return c.json({
+    ok: true,
+    assembly: result.assembly,
+    summary: result.summary,
+    messages: listAssemblyAiMessages(assemblyId),
+  });
+});
+
+api.get("/assemblies/:id/director-evidence/:analysisId/:fileName", async (c) => {
+  const path = directorEvidenceFile(c.req.param("id"), c.req.param("analysisId"), c.req.param("fileName"));
+  if (!path) return fail(c as never, 404, "DIRECTOR_EVIDENCE_NOT_FOUND", "视觉定位证据不存在");
+  return serveMediaRange(c, path, "image/jpeg");
+});
+
+api.post("/assemblies/:id/auto-trim", (c) => {
+  const result = autoTrimAssembly(c.req.param("id"));
+  if (!result) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, assembly: result.assembly, changes: result.changes });
+});
+
+api.post("/assemblies/:id/resync", (c) => {
+  const assembly = resyncAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, assembly });
+});
+
+api.post("/assemblies/:id/qc", (c) => {
+  const report = runQc(c.req.param("id"));
+  if (!report) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, report, assembly: getAssembly(c.req.param("id")) });
+});
+
+api.post("/assemblies/:id/render", (c) => {
+  const result = queueAssemblyRender(c.req.param("id"));
+  if (!result.ok) return fail(c as never, 409, "ASSEMBLY_RENDER_BLOCKED", result.error);
+  return c.json({ ok: true, render: result.render }, 202);
+});
+
+api.get("/assembly-renders", (c) => {
+  const limit = Number(c.req.query("limit") ?? 50) || 50;
+  return c.json({ ok: true, renders: listAssemblyRenderFeed(limit) });
+});
+
+api.get("/assembly-renders/:id", (c) => {
+  const render = getAssemblyRender(c.req.param("id"));
+  if (!render) return fail(c as never, 404, "RENDER_NOT_FOUND", "渲染任务不存在");
+  return c.json({ ok: true, render });
+});
+
+api.post("/assembly-renders/:id/priority", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { pinned?: boolean };
+  const result = prioritizeQueuedAssemblyRender(c.req.param("id"), body.pinned !== false);
+  if (!result.ok && result.reason === "not_found") return fail(c as never, 404, "RENDER_NOT_FOUND", "渲染任务不存在");
+  if (!result.ok) return fail(c as never, 409, "RENDER_ALREADY_STARTED", "只有排队中的母版渲染可以调整优先级");
+  return c.json({ ok: true, render: result.render });
+});
+
+api.get("/assemblies/:id/renders", (c) => {
+  const assembly = getAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, renders: listAssemblyRenders(assembly.id) });
+});
+
+api.get("/assembly-renders/:id/file", async (c) => {
+  const render = getAssemblyRender(c.req.param("id"));
+  if (!render?.outputPath) return fail(c as never, 404, "RENDER_FILE_NOT_FOUND", "成片文件不存在");
+  return serveMediaRange(
+    c,
+    render.outputPath,
+    "video/mp4",
+    c.req.query("download") ? (assemblyRenderDownloadName(render.id) ?? "assembly.mp4") : undefined,
+  );
+});
+
+api.get("/assemblies/:id/subtitles", (c) => {
+  const assembly = getAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, track: getAssemblySubtitleTrack(assembly.id) });
+});
+
+api.get("/assembly-subtitles", (c) => {
+  const limit = Number(c.req.query("limit") ?? 50);
+  return c.json({ ok: true, tracks: listAssemblySubtitleFeed(limit) });
+});
+
+api.post("/assembly-subtitles/:id/priority", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { pinned?: boolean };
+  const result = prioritizeQueuedAssemblySubtitle(c.req.param("id"), body.pinned !== false);
+  if (!result.ok && result.reason === "not_found") return fail(c as never, 404, "SUBTITLE_NOT_FOUND", "字幕任务不存在");
+  if (!result.ok) return fail(c as never, 409, "SUBTITLE_ALREADY_STARTED", "只有排队中的字幕渲染可以调整优先级");
+  return c.json({ ok: true, track: result.track });
+});
+
+api.post("/assemblies/:id/subtitles/generate", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { renderId?: string };
+  const result = generateAssemblySubtitles(c.req.param("id"), body.renderId);
+  if (!result.ok) return fail(c as never, 409, "SUBTITLE_GENERATE_BLOCKED", result.error);
+  return c.json({ ok: true, track: result.track }, 201);
+});
+
+api.patch("/assemblies/:id/subtitles", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    cues?: AssemblySubtitleCue[];
+    style?: Partial<AssemblySubtitleStyle>;
+  };
+  const result = saveAssemblySubtitles(c.req.param("id"), body);
+  if (!result.ok) return fail(c as never, 409, "SUBTITLE_SAVE_BLOCKED", result.error);
+  return c.json({ ok: true, track: result.track });
+});
+
+api.post("/assemblies/:id/subtitles/render", (c) => {
+  const result = queueAssemblySubtitleRender(c.req.param("id"));
+  if (!result.ok) return fail(c as never, 409, "SUBTITLE_RENDER_BLOCKED", result.error);
+  return c.json({ ok: true, track: result.track }, 202);
+});
+
+api.get("/assembly-subtitles/:id/file", async (c) => {
+  const rawKind = c.req.query("kind") ?? "video";
+  if (rawKind !== "video" && rawKind !== "srt" && rawKind !== "ass") {
+    return fail(c as never, 400, "SUBTITLE_FILE_KIND_INVALID", "字幕文件类型只支持 video、srt 或 ass");
+  }
+  const file = assemblySubtitleFile(c.req.param("id"), rawKind);
+  if (!file) return fail(c as never, 404, "SUBTITLE_FILE_NOT_FOUND", "字幕文件不存在");
+  const downloadName = assemblySubtitleDownloadName(c.req.param("id"), rawKind);
+  if (rawKind === "video") {
+    return serveMediaRange(c, file.path, file.mime, c.req.query("download") ? downloadName : undefined);
+  }
+  const bytes = await readFile(file.path);
+  return new Response(bytes, {
+    headers: {
+      "content-type": file.mime,
+      "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
+      "cache-control": "no-store",
+    },
+  });
+});
+
+api.post("/episodes/:id/shots", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    code?: string; title?: string; ord?: number; durationMs?: number; prompt?: string; negativePrompt?: string;
+  };
+  if (!body.title?.trim()) return fail(c as never, 400, "TITLE_REQUIRED", "请填写分镜标题");
+  return c.json({ ok: true, shot: createShot({ ...body, title: body.title.trim(), episodeId: episode.id }) }, 201);
+});
+
+api.get("/shots/:id", (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const shotEpisode = getEpisode(shot.episodeId);
+  const shotDrama = shotEpisode ? getDrama(shotEpisode.dramaId) : undefined;
+  return c.json({
+    ok: true,
+    shot,
+    dramaAspect: shotDrama?.aspectRatio ?? "3:4",
+    dramaTitle: shotDrama?.title ?? "",
+    dramaFaceGridEnabled: Boolean(shotDrama?.faceGridEnabled),
+    assets: listAssets(shot.id),
+    references: listShotReferences(shot.id),
+    assetRefs: listShotAssetRefs(shot.id),
+    rejections: listRejections("shot", shot.id),
+    jobs: listJobs(20, shot.id),
+  });
+});
+
+api.patch("/shots/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, never>;
+  const updated = updateShot(c.req.param("id"), body);
+  if (!updated) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  return c.json({ ok: true, shot: updated });
+});
+
+api.delete("/shots/:id", (c) => {
+  deleteShot(c.req.param("id"));
+  return c.json({ ok: true });
+});
+
+// ── 产物 ──────────────────────────────────────────────────────────
+api.get("/shots/:id/assets", (c) => c.json({ ok: true, assets: listAssets(c.req.param("id")) }));
+
+api.post("/shots/:id/assets/:assetId/select", (c) => {
+  const shotId = c.req.param("id");
+  const assetId = c.req.param("assetId");
+  const rejected = listRejections("shot", shotId).some((r) => !r.resolved && r.assetId === assetId);
+  if (rejected) return fail(c as never, 409, "ASSET_REJECTED", "这张候选已驳回，不能继续设为优选；请先解决驳回理由。");
+  const ok = selectAsset(shotId, assetId);
+  if (!ok) return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在或不属于该分镜");
+  return c.json({ ok: true });
+});
+
+api.post("/shots/:id/assets/:assetId/reject", async (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const asset = getAsset(c.req.param("assetId"));
+  if (!asset || asset.shotId !== shot.id) {
+    return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在或不属于该分镜");
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+  const result = addRejection({
+    targetType: "shot",
+    targetId: shot.id,
+    assetId: asset.id,
+    reason: body.reason ?? "",
+  });
+  if (!result.ok) return fail(c as never, 400, "REASON_REQUIRED", result.error);
+  return c.json({ ok: true, rejection: result.rejection }, 201);
+});
+
+api.get("/assets/:id/file", async (c) => {
+  const asset = getAsset(c.req.param("id"));
+  if (!asset) return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在");
+  return serveMediaRange(c, asset.path, asset.mime || "application/octet-stream");
+});
+
+// ── 资产库 ────────────────────────────────────────────────────────
+api.get("/asset-items", (c) => {
+  const items = listAssetItems({
+    dramaId: c.req.query("dramaId"),
+    kind: c.req.query("kind"),
+    category: c.req.query("category"),
+    itemType: c.req.query("itemType"),
+    status: c.req.query("status"),
+  });
+  return c.json({
+    ok: true,
+    items: items.map((i) => ({
+      ...i,
+      dependencies: listDependencies(i.id).map((d) => ({
+        id: d.id, role: d.role, required: d.required,
+        dependsOnId: d.dependsOnId, upstream: d.dependsOn,
+      })),
+      rejectionCount: listRejections("asset-item", i.id).filter((r) => !r.resolved).length,
+    })),
+  });
+});
+
+api.post("/asset-items", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, string>;
+  if (!body.kind || !body.entityName || !body.itemType || !body.title) {
+    return fail(c as never, 400, "INVALID_BODY", "需要 kind、entityName、itemType、title");
+  }
+  const item = createAssetItem({
+    dramaId: body.dramaId ?? null,
+    kind: body.kind as never,
+    category: body.category,
+    entityCode: body.entityCode ?? "",
+    entityName: body.entityName,
+    itemType: body.itemType as never,
+    variant: body.variant,
+    seq: body.seq ? Number(body.seq) : undefined,
+    uid: body.uid,
+    title: body.title,
+    prompt: body.prompt,
+    negativePrompt: body.negativePrompt,
+    aspectRatio: body.aspectRatio,
+    specJson: body.specJson,
+  });
+  return c.json({ ok: true, item }, 201);
+});
+
+api.get("/asset-items/:id", (c) => {
+  const item = getAssetItem(c.req.param("id"));
+  if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  return c.json({
+    ok: true,
+    item,
+    // 统一成 upstream 字段名，与列表接口保持一致（之前详情用 dependsOn、列表用 upstream，
+    // 界面只认一个，导致详情页的上游依赖显示不出来）
+    dependencies: listDependencies(item.id).map((d) => ({
+      id: d.id, role: d.role, required: d.required,
+      dependsOnId: d.dependsOnId, upstream: d.dependsOn,
+    })),
+    candidates: listAssetsByItem(item.id),
+    rejections: listRejections("asset-item", item.id),
+    events: listAssetEvents(item.id),
+    referencedBy: referencingShots(item.id),
+    generation: checkDependenciesForGeneration(item.id),
+    // 把系统级注入的约束一并回传，界面要如实展示"实际发出去的是什么"
+    isolationBlock: composeIsolationBlock(item.itemType),
+  });
+});
+
+api.patch("/asset-items/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, never>;
+  const item = updateAssetItem(c.req.param("id"), body);
+  if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  return c.json({ ok: true, item });
+});
+
+api.delete("/asset-items/:id", (c) => {
+  const result = deleteAssetItem(c.req.param("id"));
+  if (!result.ok) return fail(c as never, 409, "ITEM_REFERENCED", result.error);
+  return c.json({ ok: true });
+});
+
+// 依赖
+api.post("/asset-items/:id/dependencies", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { dependsOnId?: string; role?: string; required?: boolean };
+  if (!body.dependsOnId) return fail(c as never, 400, "INVALID_BODY", "缺少 dependsOnId");
+  const result = addDependency({
+    itemId: c.req.param("id"),
+    dependsOnId: body.dependsOnId,
+    role: body.role,
+    required: body.required,
+  });
+  if (!result.ok) return fail(c as never, 409, result.error.code, result.error.message);
+  return c.json({ ok: true, dependency: result.dependency }, 201);
+});
+
+api.delete("/asset-items/:id/dependencies/:depId", (c) => {
+  const item = getAssetItem(c.req.param("id"));
+  const dependency = item ? listDependencies(item.id).find((candidate) => candidate.id === c.req.param("depId")) : undefined;
+  const upstream = dependency ? getAssetItem(dependency.dependsOnId) : undefined;
+  if (item?.kind === "character" && item.itemType === "stage-outfit"
+      && upstream?.kind === "character" && upstream.itemType === "identity-face"
+      && item.dramaId === upstream.dramaId && item.entityName === upstream.entityName) {
+    return fail(c as never, 409, "MANDATORY_FACE_DEPENDENCY", "全身造型必须继承同角色面部锚点，不能移除这条必需依赖");
+  }
+  const ok = removeDependency(c.req.param("id"), c.req.param("depId"));
+  if (!ok) return fail(c as never, 404, "DEPENDENCY_NOT_FOUND", "依赖不存在");
+  return c.json({ ok: true });
+});
+
+type AssetBriefJobOptions = {
+  codexSystemPrompt?: string;
+  codexOutputSchema?: unknown;
+  assetBriefTask?: boolean;
+  assetBriefAttempt?: number;
+};
+
+function repairAssetBriefPrompt(issue: string): string {
+  return [
+    "# 上一次资产设定结果需要修正",
+    "请重新输出完整 JSON，不要解释、不要 Markdown 代码围栏。",
+    "必须完整提供稳定视觉身份、美术方向、材质配色、氛围、使用语境、一致性规则、正向提示词、负向提示词和 warnings。",
+    `- 校验问题：${issue}`,
+  ].join("\n");
+}
+
+/**
+ * 通用资产设定生成入口。业务结果与供应商无关：外部文本 API 即时返回，
+ * Codex 作为本机后台通道入队；两者使用同一上下文、schema、校验和人工保存流程。
+ */
+api.post("/asset-items/:id/design-brief", async (c) => {
+  const item = getAssetItem(c.req.param("id"));
+  if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
+  const selection = resolveProfile({ capability: "text", profileId: body.profileId });
+  if (!selection.ok) return c.json({ ok: false, error: selection.error }, 400);
+  const profile = selection.profile;
+
+  if (profile.adapter !== "codex-agent") {
+    const written = await writeAssetBrief(item.id, profile.id);
+    if (!written.ok) return c.json({ ok: false, error: written.error }, 502);
+    return c.json({ ok: true, mode: "immediate", result: written.result });
+  }
+
+  const prepared = prepareAssetBriefRequest(item.id);
+  if (!prepared.ok) return c.json({ ok: false, error: prepared.error }, 400);
+  const queued = createJob({
+    capability: "text",
+    targetType: "asset-item",
+    targetId: item.id,
+    profileId: profile.id,
+    activeTaskKey: `asset-brief:${item.id}:${profile.id}`,
+    request: {
+      prompt: prepared.request.prompt,
+      options: {
+        taskRole: "asset-brief",
+        codexSystemPrompt: ASSET_BRIEF_SYSTEM_PROMPT,
+        codexOutputSchema: ASSET_BRIEF_OUTPUT_SCHEMA,
+        assetBriefTask: true,
+        assetBriefAttempt: 0,
+      },
+    },
+  });
+  if (!queued.ok) return c.json({ ok: false, error: queued.error }, 400);
+  return c.json({ ok: true, mode: "background", job: queued.job }, 202);
+});
+
+/** 统一读取后台资产设定任务；产物仅返回审核，不自动修改资产。 */
+api.get("/asset-items/:id/design-brief/:jobId", (c) => {
+  const item = getAssetItem(c.req.param("id"));
+  if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  const stored = getJobExecution(c.req.param("jobId"));
+  if (!stored || stored.job.targetType !== "asset-item" || stored.job.targetId !== item.id) {
+    return fail(c as never, 404, "ASSET_BRIEF_JOB_NOT_FOUND", "找不到这个资产的设定生成任务");
+  }
+  const options = (stored.request.options ?? {}) as AssetBriefJobOptions;
+  if (options.assetBriefTask !== true) {
+    return fail(c as never, 400, "JOB_NOT_ASSET_BRIEF", "该任务不是资产设定生成任务");
+  }
+  const job = stored.job;
+  if (job.status === "queued" || job.status === "running") {
+    return c.json({ ok: true, status: job.status, job });
+  }
+  if (job.status === "failed") return c.json({ ok: true, status: "failed", job, error: job.error });
+
+  const text = job.output?.kind === "text" ? job.output.text ?? "" : "";
+  const parsed = parseAssetBriefOutput(text, job.profileLabel);
+  if (!parsed.ok) {
+    if ((options.assetBriefAttempt ?? 0) < 1) {
+      const retry = createJob({
+        capability: "text",
+        targetType: "asset-item",
+        targetId: item.id,
+        profileId: job.profileId,
+        idempotencyKey: `auto-retry:${job.id}`,
+        retryOfJobId: job.id,
+        request: {
+          ...stored.request,
+          prompt: `${stored.request.prompt}\n\n${repairAssetBriefPrompt(parsed.error.message)}`,
+          options: { ...options, assetBriefAttempt: 1 },
+        },
+      });
+      if (retry.ok) {
+        return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮资产设定未通过校验，已自动修正一次。" });
+      }
+    }
+    return c.json({ ok: true, status: "failed", job, error: parsed.error });
+  }
+  return c.json({ ok: true, status: "succeeded", job, result: parsed.result });
+});
+
+// 生成候选
+api.post("/asset-items/:id/generate", async (c) => {
+  const item = getAssetItem(c.req.param("id"));
+  if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    profileId?: string; options?: Record<string, unknown>;
+  };
+
+  // fail-closed：上游未批准就不允许生成下游
+  const deps = checkDependenciesForGeneration(item.id);
+  if (!deps.ok) {
+    return c.json({ ok: false, error: { code: "UPSTREAM_NOT_APPROVED", message: deps.error }, missing: deps.missing }, 200);
+  }
+
+  // 提示词 = 条目提示词 + 未解决的驳回理由
+  const composed = composeGenerationPrompt(item);
+  const result = createJob({
+    capability: "image",
+    targetType: "asset-item",
+    targetId: item.id,
+    profileId: body.profileId,
+    request: {
+      prompt: composed.prompt,
+      negativePrompt: item.negativePrompt,
+      referenceImages: deps.references,
+      options: {
+        ...(body.options ?? {}),
+        taskRole: "asset-candidate-image",
+        aspectRatio: item.aspectRatio,
+        taskKind: "asset-candidate",
+        assetKind: item.kind,
+        assetTitle: item.title,
+      },
+    },
+  });
+  if (!result.ok) return fail(c as never, 409, result.error.code, result.error.message);
+  markGenerating(item.id);
+  return c.json({
+    ok: true,
+    job: result.job,
+    avoidCount: composed.avoidCount,
+    truncated: composed.truncated,
+    referenceCount: deps.references.length,
+    referencePacking: result.referencePacking,
+  }, 202);
+});
+
+api.get("/asset-items/:id/candidates", (c) => {
+  const item = getAssetItem(c.req.param("id"));
+  if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  return c.json({ ok: true, candidates: listAssetsByItem(item.id) });
+});
+
+api.post("/asset-items/:id/approve", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { assetId?: string };
+  if (!body.assetId) return fail(c as never, 400, "INVALID_BODY", "缺少 assetId");
+  const result = approveAssetItem(c.req.param("id"), body.assetId);
+  if (!result.ok) return fail(c as never, 409, "APPROVE_FAILED", result.error);
+  return c.json({ ok: true, item: result.item });
+});
+
+api.post("/asset-items/:id/reject", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { assetId?: string; reason?: string };
+  const result = addRejection({
+    targetType: "asset-item",
+    targetId: c.req.param("id"),
+    assetId: body.assetId,
+    reason: body.reason ?? "",
+  });
+  if (!result.ok) return fail(c as never, 400, "REASON_REQUIRED", result.error);
+  return c.json({ ok: true, rejection: result.rejection }, 201);
+});
+
+api.get("/asset-items/:id/rejections", (c) =>
+  c.json({ ok: true, rejections: listRejections("asset-item", c.req.param("id")) }),
+);
+
+api.get("/asset-items/:id/events", (c) =>
+  c.json({ ok: true, events: listAssetEvents(c.req.param("id")) }),
+);
+
+/** 撤下正式版，回到待审。正式版的撤销必须写明理由并留痕。 */
+api.post("/asset-items/:id/unapprove", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
+  const reason = (body.reason ?? "").trim();
+  if (!reason) {
+    return fail(c as never, 400, "REASON_REQUIRED", "撤下正式版必须填写理由——这条记录会进入审计时间线。");
+  }
+  const result = unapproveAssetItem(c.req.param("id"), reason);
+  if (!result.ok) return fail(c as never, 409, "UNAPPROVE_FAILED", result.error);
+  return c.json({ ok: true, item: result.item });
+});
+
+api.post("/asset-items/:id/archive", (c) => {
+  const ok = setAssetStatus(c.req.param("id"), "archived");
+  if (!ok) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  return c.json({ ok: true });
+});
+
+// 驳回理由的解决与删除（资产与分镜共用）
+api.patch("/rejections/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { resolved?: boolean };
+  const ok = setRejectionResolved(c.req.param("id"), body.resolved !== false);
+  if (!ok) return fail(c as never, 404, "REJECTION_NOT_FOUND", "驳回理由不存在");
+  return c.json({ ok: true });
+});
+
+api.delete("/rejections/:id", (c) => {
+  const ok = deleteRejection(c.req.param("id"));
+  if (!ok) return fail(c as never, 404, "REJECTION_NOT_FOUND", "驳回理由不存在");
+  return c.json({ ok: true });
+});
+
+// ── 素材上传 ──────────────────────────────────────────────────────
+/** 上传参考图（人物 / 环境 / 设备 / 首帧 / 尾帧）。返回一个可复用的 asset。 */
+api.post("/uploads", async (c) => {
+  const body = await c.req.parseBody();
+  const file = body["file"];
+  if (!(file instanceof File)) {
+    return fail(c as never, 400, "FILE_REQUIRED", "请选择要上传的图片文件");
+  }
+  if (file.size > 20 * 1024 * 1024) {
+    return fail(c as never, 413, "FILE_TOO_LARGE", "单张图片不能超过 20MB");
+  }
+  const ext = (file.name.split(".").pop() ?? "png").toLowerCase().replace(/[^a-z0-9]/g, "") || "png";
+  const dir = join(ASSET_DIR, "uploads");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, `${newId("up")}.${ext}`);
+  const bytes = Buffer.from(await file.arrayBuffer());
+  await writeFile(path, bytes);
+  const size = imageSize(bytes);
+  const asset = createUploadedAsset({
+    kind: "image",
+    mime: file.type || "image/png",
+    path,
+    bytes: bytes.byteLength,
+    width: size?.width,
+    height: size?.height,
+    sha256: sha256Hex(bytes),
+  });
+  return c.json({ ok: true, asset }, 201);
+});
+
+/**
+ * 系统外制作的视频回传到指定分镜。通过 ffprobe 后作为普通视频候选入库，
+ * 可直接优选，从而无缝进入现有总装链路。
+ */
+api.post("/shots/:id/video-uploads", async (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const episode = getEpisode(shot.episodeId);
+  const drama = episode ? getDrama(episode.dramaId) : undefined;
+  if (!episode || !drama) return fail(c as never, 409, "SHOT_CONTEXT_MISSING", "分镜所属剧集信息不完整");
+
+  const body = await c.req.parseBody();
+  const file = body["file"];
+  if (!(file instanceof File)) {
+    return fail(c as never, 400, "FILE_REQUIRED", "请选择要回传的视频文件");
+  }
+  if (file.size < 1_024) {
+    return fail(c as never, 400, "VIDEO_TOO_SMALL", "视频文件无效或内容为空");
+  }
+  if (file.size > 250 * 1024 * 1024) {
+    return fail(c as never, 413, "FILE_TOO_LARGE", "单个回传视频不能超过 250MB");
+  }
+  const ext = extname(file.name).toLowerCase();
+  const allowedExtensions = new Set([".mp4", ".mov", ".m4v", ".webm"]);
+  if (!allowedExtensions.has(ext)) {
+    return fail(c as never, 415, "VIDEO_FORMAT_UNSUPPORTED", "仅支持 MP4、MOV、M4V 或 WebM 视频");
+  }
+
+  const bytes = Buffer.from(await file.arrayBuffer());
+  const digest = sha256Hex(bytes);
+  const existing = listAssets(shot.id).find((asset) => asset.kind === "video" && asset.sha256 === digest);
+  const shouldSelect = body["select"] !== "false" && body["select"] !== "0";
+  if (existing) {
+    if (shouldSelect) selectAsset(shot.id, existing.id);
+    return c.json({ ok: true, asset: getAsset(existing.id), duplicate: true });
+  }
+
+  const assetId = newId("ast");
+  const createdAt = new Date().toISOString();
+  const destination = buildShotMediaPath({
+    assetDir: ASSET_DIR,
+    dramaId: drama.id,
+    dramaTitle: drama.title,
+    seasonNo: episode.seasonNo,
+    episodeCode: episode.code,
+    shotCode: shot.code,
+    assetType: "VIDEO",
+    createdAt,
+    sha256: digest,
+    assetId,
+    path: file.name,
+  });
+  await mkdir(dirname(destination), { recursive: true });
+  await writeFile(destination, bytes);
+  const probed = probeUploadedVideo(destination);
+  if (!probed.ok || !probed.width || !probed.height || !probed.durationMs) {
+    await unlink(destination).catch(() => undefined);
+    return fail(c as never, 422, "VIDEO_INVALID", `视频校验失败：${probed.error ?? "无法读取媒体信息"}`);
+  }
+
+  const mimeByExtension: Record<string, string> = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/x-m4v",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+  };
+  let asset;
+  try {
+    asset = createShotAsset({
+      id: assetId,
+      shotId: shot.id,
+      kind: "video",
+      mime: mimeByExtension[ext] ?? (file.type || "video/mp4"),
+      path: destination,
+      bytes: bytes.byteLength,
+      width: probed.width,
+      height: probed.height,
+      durationMs: probed.durationMs,
+      sha256: digest,
+    });
+  } catch (error) {
+    await unlink(destination).catch(() => undefined);
+    throw error;
+  }
+  if (shouldSelect) selectAsset(shot.id, asset.id);
+  return c.json({ ok: true, asset: getAsset(asset.id), duplicate: false }, 201);
+});
+
+// ── 分镜参考图 ────────────────────────────────────────────────────
+api.get("/shots/:id/references", (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  return c.json({ ok: true, references: listShotReferences(shot.id) });
+});
+
+api.post("/shots/:id/references", async (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { assetId?: string; role?: string; label?: string };
+  if (!body.assetId) return fail(c as never, 400, "ASSET_REQUIRED", "缺少 assetId");
+  const created = addShotReference({
+    shotId: shot.id,
+    assetId: body.assetId,
+    role: (body.role ?? "reference").trim(),
+    label: body.label,
+  });
+  if (!created) return fail(c as never, 404, "ASSET_NOT_FOUND", "素材不存在");
+  return c.json({ ok: true, reference: created }, 201);
+});
+
+api.delete("/shots/:id/references/:refId", (c) => {
+  const ok = removeShotReference(c.req.param("id"), c.req.param("refId"));
+  if (!ok) return fail(c as never, 404, "REFERENCE_NOT_FOUND", "参考图不存在");
+  return c.json({ ok: true });
+});
+
+// ── 分镜引用资产（P2）────────────────────────────────────────────
+api.get("/shots/:id/asset-refs", (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  return c.json({ ok: true, refs: listShotAssetRefs(shot.id) });
+});
+
+api.post("/shots/:id/asset-refs", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { itemId?: string; role?: string };
+  if (!body.itemId) return fail(c as never, 400, "INVALID_BODY", "缺少 itemId");
+  const result = addShotAssetRef({
+    shotId: c.req.param("id"),
+    itemId: body.itemId,
+    role: body.role ?? "character",
+  });
+  if (!result.ok) return fail(c as never, 409, result.error.code, result.error.message);
+  return c.json({ ok: true, ref: result.ref }, 201);
+});
+
+api.delete("/shots/:id/asset-refs/:refId", (c) => {
+  const ok = removeShotAssetRef(c.req.param("id"), c.req.param("refId"));
+  if (!ok) return fail(c as never, 404, "REF_NOT_FOUND", "引用不存在");
+  return c.json({ ok: true });
+});
+
+// ── 参考图外链（图床）─────────────────────────────────────────────
+api.get("/reference-host", (c) => c.json({ ok: true, config: getReferenceHostConfig() }));
+
+api.put("/reference-host", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const adapter = String(body.adapter ?? "auto");
+  const allowed = ["auto", "tmpfiles", "uguu", "x0", "self", "custom", "none"];
+  if (!allowed.includes(adapter)) {
+    return fail(c as never, 400, "INVALID_ADAPTER", `adapter 只能是 ${allowed.join(" / ")}`);
+  }
+  const config = saveReferenceHostConfig({
+    adapter: adapter as "auto" | "tmpfiles" | "uguu" | "x0" | "self" | "custom" | "none",
+    publicBaseUrl: typeof body.publicBaseUrl === "string" ? body.publicBaseUrl : undefined,
+    customEndpoint: typeof body.customEndpoint === "string" ? body.customEndpoint : undefined,
+    customField: typeof body.customField === "string" ? body.customField : undefined,
+  });
+  return c.json({ ok: true, config });
+});
+
+api.post("/reference-host/probe", async (c) => {
+  const result = await probeReferenceHost((m, e) => console.log(m, e ?? ""));
+  return c.json({ ok: true, result });
+});
+
+
+/**
+ * 把"哪张参考图是干什么用的"写成文字，拼在提示词后面。
+ *
+ * 为什么必须写：这批图是按顺序传给供应商的，但模型并不知道第 N 张是什么。
+ * 不写清楚就会出现"人物脸取自场景图、场景结构取自人物图"这类串用。
+ * 说明里的顺序**与真正传过去的图片顺序严格一致**（同一个数组）。
+ */
+/**
+ * 判断实际产物是否满足剧级画幅契约。
+ * width/height 缺失、比例误差超过 2% 都视为不可用于视频参考。
+ */
+function matchesAspect(width: number | null, height: number | null, aspectRatio: string): boolean {
+  if (!width || !height) return false;
+  const [rw, rh] = aspectRatio.split(":").map(Number);
+  if (!rw || !rh) return false;
+  const expected = rw / rh;
+  const actual = width / height;
+  return Math.abs(actual - expected) / expected <= 0.02;
+}
+
+/**
+ * 关键帧总图的版式要求：系统强制附加，不依赖模型自觉。
+ *
+ * 固定 2×2 四宫格，位置语义是这套设计的一部分：
+ * 左上 First / 右上 过渡1 / 左下 过渡2 / 右下 Last。
+ * 因为每格与成片同比例、又是 2×2，拼合后总图比例天然等于成片比例，
+ * 可以直接作为视频生成的起点而不发生比例错位。
+ */
+function buildKeyframeLayoutNote(aspectRatio: string): string {
+  return [
+    "",
+    "【版面要求（必须严格遵守）】",
+    `- 只生成一张完整图片，禁止生成四张独立图片或图片组；画布比例 ${aspectRatio}` +
+      "（每格比例与成片一致，因此拼合后的总图比例也是该比例）",
+    "- 四格位置语义固定：左上 = First（起始画面）／右上 = 过渡状态1／左下 = 过渡状态2／右下 = Last（结束画面）",
+    "- 四格为同一人物、同一场景、同一光线与画风，差别只在动作与构图的推进",
+    "- 四格之间用细白线分隔；画面中不出现任何文字、编号、箭头或品牌",
+  ].join("\n");
+}
+
+/**
+ * 按生成能力挑选提示词。
+ *
+ * 同一条分镜，生图和生视频要的文本不一样：
+ *  - 生图要固定 2×2 四宫格关键帧总图
+ *  - 生视频要"完整动作弧线 + 摄影运动 + 台词 + 四格区域映射"
+ * 两者都由拆镜的结构化字段推导得出，不再让模型自由发挥，因此不会与剧情脱节。
+ */
+function resolveGenerationPrompt(
+  shot: { prompt: string; title: string; specJson: string; keyframePrompt?: string; videoPrompt?: string },
+  capability: string,
+  override?: string,
+): string {
+  if (override && override.trim()) return override.trim();
+
+  // 优先用 AI 为本镜专门写的那一类提示词：
+  //   生图 → 关键帧总图提示词（多格）；生视频 → 视频提示词（动作与运镜）
+  const dedicated = capability === "image" ? shot.keyframePrompt : capability === "video" ? shot.videoPrompt : "";
+  if (dedicated && dedicated.trim()) return dedicated.trim();
+
+  // 其次用由结构化字段推导的提示词
+  if (shot.specJson) {
+    try {
+      const spec = JSON.parse(shot.specJson) as { imagePrompt?: string; videoPrompt?: string };
+      const composed = capability === "image" ? spec.imagePrompt : capability === "video" ? spec.videoPrompt : "";
+      if (composed && composed.trim()) return composed.trim();
+    } catch {
+      // 结构化结果损坏时退回默认提示词
+    }
+  }
+  return (shot.prompt ?? "").trim() || shot.title;
+}
+
+// ── AI 写分镜提示词（关键帧 / 生视频 分开）───────────────────────
+api.post("/shots/:id/write-prompt", async (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { target?: string; profileId?: string };
+  const target = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
+  if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
+  const result = await writeShotPrompt(shot.id, target, { profileId: body.profileId });
+  if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
+  return c.json({ ok: true, ...result.result });
+});
+
+type CodexPromptJobOptions = {
+  codexSystemPrompt?: string;
+  codexOutputSchema?: unknown;
+  promptTarget?: PromptTarget;
+  promptAttempt?: number;
+  videoReferenceManifest?: string;
+};
+
+function repairCodexPromptWritingPrompt(target: PromptTarget, issue: string): string {
+  return [
+    `# 上一次 Codex ${target === "keyframe" ? "关键帧" : "视频"}提示词需要修正`,
+    "请重新输出完整 JSON，不要解释、不要 Markdown 代码围栏。",
+    `- 校验问题：${issue}`,
+    target === "video"
+      ? "必须保留全部原始台词和时间，并按左上→右上→左下→右下连续标注关键帧区域。跨区域台词只在开始区域完整写一次，后一格仅标注承接至结束秒数。"
+      : "必须严格输出四格，位置与角色依次为：左上 First、右上 过渡1、左下 过渡2、右下 Last。",
+  ].join("\n");
+}
+
+/** 把单镜关键帧/视频提示词写作交给 Codex 后台任务，结果只返回预览，不直接写入分镜。 */
+api.post("/shots/:id/write-prompt/codex", async (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { target?: string; profileId?: string };
+  const target: PromptTarget | null = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
+  if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
+  const profileId = body.profileId ?? "text-codex-local";
+  const profile = getProfile(profileId);
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
+  if (profile.adapter !== "codex-agent" || profile.capability !== "text") {
+    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
+  }
+  const prepared = prepareShotPromptRequest(shot.id, target);
+  if (!prepared.ok) return c.json({ ok: false, error: prepared.error }, 400);
+  const request = prepared.request;
+  const result = createJob({
+    capability: "text",
+    targetType: "shot",
+    targetId: shot.id,
+    profileId,
+    activeTaskKey: `prompt-writing:${shot.id}:${target}:${profileId}`,
+    request: {
+      prompt: request.prompt,
+      options: {
+        taskRole: "prompt-writing",
+        codexSystemPrompt: request.systemPrompt,
+        codexOutputSchema: target === "keyframe" ? KEYFRAME_PROMPT_OUTPUT_SCHEMA : VIDEO_PROMPT_OUTPUT_SCHEMA,
+        promptTarget: target,
+        promptAttempt: 0,
+        videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
+      },
+    },
+  });
+  if (!result.ok) return c.json({ ok: false, error: result.error }, 400);
+  return c.json({ ok: true, job: result.job }, 202);
+});
+
+/** 读取 Codex 提示词任务；未通过四格/台词/时间校验时自动修正一次。 */
+api.get("/shots/:id/write-prompt/codex/:jobId", (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const stored = getJobExecution(c.req.param("jobId"));
+  if (!stored || stored.job.targetId !== shot.id) {
+    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这个分镜的 Codex 提示词任务");
+  }
+  const job = stored.job;
+  if (job.adapter !== "codex-agent") {
+    return fail(c as never, 400, "JOB_NOT_CODEX_PROMPT", "该任务不是 Codex 提示词任务");
+  }
+  const requestOptions = (stored.request.options ?? {}) as CodexPromptJobOptions;
+  const target = requestOptions.promptTarget;
+  if (target !== "keyframe" && target !== "video") {
+    return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_JOB_INPUT_MISSING", message: "Codex 任务缺少提示词类型" } });
+  }
+  if (job.status === "queued" || job.status === "running") {
+    return c.json({ ok: true, status: job.status, target, job });
+  }
+  if (job.status === "failed") return c.json({ ok: true, status: "failed", target, job, error: job.error });
+  const text = job.output?.kind === "text" ? job.output.text ?? "" : "";
+  const parsed = parseShotPromptOutput(
+    shot.id,
+    target,
+    text,
+    job.profileLabel,
+    requestOptions.videoReferenceManifest,
+  );
+  if (!parsed.ok) {
+    if ((requestOptions.promptAttempt ?? 0) < 1) {
+      const retry = createJob({
+        capability: "text",
+        targetType: "shot",
+        targetId: shot.id,
+        profileId: job.profileId,
+        idempotencyKey: `auto-retry:${job.id}`,
+        retryOfJobId: job.id,
+        request: {
+          ...stored.request,
+          prompt: `${stored.request.prompt}\n\n${repairCodexPromptWritingPrompt(target, parsed.error.message)}`,
+          options: { ...requestOptions, promptAttempt: 1 },
+        },
+      });
+      if (retry.ok) {
+        return c.json({ ok: true, status: "retrying", target, job: retry.job, note: "首轮提示词未通过校验，已自动交给 Codex 修正一次。" });
+      }
+    }
+    return c.json({
+      ok: true,
+      status: "failed",
+      target,
+      job,
+      error: { code: "CODEX_PROMPT_INVALID", message: `Codex 提示词结果无效：${parsed.error.message}` },
+    });
+  }
+  return c.json({ ok: true, status: "succeeded", target, job, result: parsed.result });
+});
+
+// ── 任务 ──────────────────────────────────────────────────────────
+function withBrowserQueueState<T extends ReturnType<typeof getJob>>(job: T): T & {
+  queuePending?: boolean;
+  queueLabel?: string | null;
+} {
+  if (!job || job.adapter !== "jimeng-browser") return job as T & { queuePending?: boolean; queueLabel?: string | null };
+  const task = getJimengBrowserTask(job.id);
+  if (!task || !isJimengTaskQueuePending(task)) return { ...job, queuePending: job.status === "queued", queueLabel: null };
+  return {
+    ...job,
+    pinned: task.priority > 0,
+    prioritizedAt: task.prioritizedAt ?? null,
+    queuePending: true,
+    queueLabel: "等待网页接管",
+  };
+}
+
+api.get("/jobs", (c) => {
+  const limit = Math.min(500, Number(c.req.query("limit") ?? 50) || 50);
+  const requestedScope = c.req.query("scope");
+  const scope = requestedScope === "active" || requestedScope === "completed" ? requestedScope : "all";
+  return c.json({ ok: true, jobs: listJobs(limit, c.req.query("targetId"), scope).map(withBrowserQueueState) });
+});
+
+api.get("/jobs/:id", (c) => {
+  const job = getJob(c.req.param("id"));
+  if (!job) return fail(c as never, 404, "JOB_NOT_FOUND", "任务不存在");
+  return c.json({ ok: true, job: withBrowserQueueState(job) });
+});
+
+api.post("/jobs/:id/cancel", (c) => {
+  const id = c.req.param("id");
+  let result = cancelQueuedJob(id);
+  if (!result.ok && result.reason === "not_queued" && result.job?.adapter === "jimeng-browser") {
+    const browserResult = cancelQueuedJimengBrowserTask(id);
+    if (browserResult.ok) result = cancelReservedJimengJob(id);
+  }
+  if (!result.ok && result.reason === "not_found") {
+    return fail(c as never, 404, "JOB_NOT_FOUND", "任务不存在");
+  }
+  if (!result.ok) {
+    return fail(
+      c as never,
+      409,
+      "JOB_ALREADY_STARTED",
+      "任务已开始实际执行，只有尚未接管的排队任务可以取消",
+    );
+  }
+  return c.json({ ok: true, job: result.job });
+});
+
+api.post("/jobs/:id/priority", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { pinned?: boolean };
+  const id = c.req.param("id");
+  const pinned = body.pinned !== false;
+  const result = prioritizeQueuedJob(id, pinned);
+  if (!result.ok && result.reason === "not_queued" && result.job?.adapter === "jimeng-browser") {
+    const browserResult = prioritizeJimengBrowserTask(id, pinned);
+    if (browserResult.ok) {
+      const job = getJob(id);
+      if (job) return c.json({ ok: true, job: withBrowserQueueState(job) });
+    }
+  }
+  if (!result.ok && result.reason === "not_found") return fail(c as never, 404, "JOB_NOT_FOUND", "任务不存在");
+  if (!result.ok) return fail(c as never, 409, "JOB_ALREADY_STARTED", "任务已开始实际执行，只有尚未接管的排队任务可以调整优先级");
+  return c.json({ ok: true, job: withBrowserQueueState(result.job) });
+});
+
+/** 本机浏览器桥接：读取等待接管的即梦任务包。只在 localhost 服务中使用。 */
+api.get("/browser-automation/jimeng/tasks", (c) => {
+  const tasks = listJimengBrowserTasks();
+  const activeOnly = c.req.query("active") !== "false";
+  // 接管队列必须 FIFO。底层列表为方便后台页展示采用“最新优先”，不能直接把第一条
+  // 当成最早任务，否则新任务会持续插队、旧任务永远得不到处理。
+  const activeTasks = tasks
+    .filter((task) => task.state !== "completed" && task.state !== "failed" && task.state !== "awaiting_manual")
+    .sort(compareJimengAutomationQueue);
+  const attentionTasks = tasks
+    .filter((task) => task.state === "awaiting_manual")
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  return c.json({
+    ok: true,
+    tasks: activeOnly ? activeTasks : tasks,
+    attentionTasks,
+  });
+});
+
+api.get("/browser-automation/jimeng/tasks/:id", (c) => {
+  const task = getJimengBrowserTask(c.req.param("id"));
+  if (task) {
+    const activeQueue = listJimengBrowserTasks()
+      .filter((item) => item.state !== "completed" && item.state !== "failed" && item.state !== "awaiting_manual")
+      .sort(compareJimengAutomationQueue);
+    const queueIndex = activeQueue.findIndex((item) => item.id === task.id);
+    return c.json({
+      ok: true,
+      pending: false,
+      task,
+      queuePosition: queueIndex >= 0 ? queueIndex + 1 : null,
+      queueDepth: activeQueue.length,
+    });
+  }
+
+  // Job 入队和适配器 submit 写入任务包之间存在短暂窗口。此时属于正常初始化，
+  // 不能向界面抛“任务不存在”，否则每次点击都会闪一次假错误。
+  const job = getJob(c.req.param("id"));
+  if (job?.adapter === "jimeng-browser" && (job.status === "queued" || job.status === "running")) {
+    return c.json({ ok: true, pending: true, task: null, queuePosition: null, queueDepth: null }, 202);
+  }
+  return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+});
+
+/** 网页自动化接管租约：同一任务同一时刻只允许一个执行回合操作。 */
+api.post("/browser-automation/jimeng/tasks/:id/claim", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { owner?: string; leaseSeconds?: number };
+  const owner = body.owner?.trim();
+  if (!owner || owner.length > 100) {
+    return fail(c as never, 400, "JIMENG_OWNER_REQUIRED", "接管任务必须提供有效的 owner");
+  }
+  const result = claimJimengBrowserTask(c.req.param("id"), owner, Number(body.leaseSeconds ?? 300));
+  if (result.ok) return c.json({ ok: true, task: result.task, leaseToken: result.leaseToken });
+  if (result.reason === "not_found") return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  if (result.reason === "locked") {
+    return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该即梦任务正由另一个自动化回合接管，请等待租约释放");
+  }
+  if (result.reason === "not_next") {
+    return fail(c as never, 409, "JIMENG_TASK_NOT_NEXT", "该任务尚未轮到接管；请先处理队列中置顶或更早的任务");
+  }
+  if (result.reason === "attempts_exhausted") {
+    return fail(c as never, 409, "JIMENG_ATTEMPTS_EXHAUSTED", result.task?.error ?? "即梦自动化重试次数已用尽");
+  }
+  if (result.reason === "manual_attention") {
+    return fail(c as never, 409, "JIMENG_MANUAL_ATTENTION_REQUIRED", result.task?.error ?? "该任务需要人工处理，不能自动接管");
+  }
+  return fail(c as never, 409, "JIMENG_TASK_TERMINAL", "该即梦任务已经结束");
+});
+
+api.post("/browser-automation/jimeng/tasks/:id/heartbeat", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { leaseToken?: string; leaseSeconds?: number };
+  const task = heartbeatJimengBrowserTask(c.req.param("id"), body.leaseToken ?? "", Number(body.leaseSeconds ?? 300));
+  if (!task) return fail(c as never, 423, "JIMENG_LEASE_INVALID", "接管租约无效或已经过期");
+  return c.json({ ok: true, task });
+});
+
+api.post("/browser-automation/jimeng/tasks/:id/release", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { leaseToken?: string };
+  const task = releaseJimengBrowserTask(c.req.param("id"), body.leaseToken ?? "");
+  if (!task) return fail(c as never, 423, "JIMENG_LEASE_INVALID", "接管租约无效或已经过期");
+  return c.json({ ok: true, task });
+});
+
+/** 仅重置尚未提交的网页填写尝试；已提交任务绝不允许借此重复扣积分。 */
+api.post("/browser-automation/jimeng/tasks/:id/reset", (c) => {
+  const result = resetJimengBrowserTask(c.req.param("id"));
+  if (result.ok) return c.json({ ok: true, task: result.task });
+  if (result.reason === "not_found") {
+    return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  }
+  if (result.reason === "locked") {
+    return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该即梦任务正由自动化接管，请等待本轮释放后再重置");
+  }
+  return fail(c as never, 409, "JIMENG_TASK_ALREADY_SUBMITTED", "已提交或已完成的即梦任务不能重置，避免重复扣积分");
+});
+
+/**
+ * 浏览器桥接专用素材读取端点。
+ *
+ * 浏览器桥接可按任务和 1-based 序号读取确定的参考素材。默认返回文件选择器
+ * 使用的规范化上传副本；source=original 时返回原素材。路径只能来自任务包。
+ */
+api.get("/browser-automation/jimeng/tasks/:id/references/:index", (c) => {
+  const task = getJimengBrowserTask(c.req.param("id"));
+  if (!task) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  const index = Number.parseInt(c.req.param("index"), 10);
+  const reference = task.referenceImages.find((item) => item.index === index);
+  if (!reference) return fail(c as never, 404, "JIMENG_REFERENCE_NOT_FOUND", "即梦任务参考素材不存在");
+  const requestedPath = c.req.query("source") === "original"
+    ? reference.path
+    : reference.uploadPath ?? reference.path;
+  const mime = extname(requestedPath).toLowerCase() === ".png"
+    ? "image/png"
+    : extname(requestedPath).toLowerCase() === ".webp"
+      ? "image/webp"
+      : "image/jpeg";
+  c.header("Content-Disposition", `inline; filename=\"reference-${index}${extname(requestedPath)}\"`);
+  return serveMediaRange(c, requestedPath, mime);
+});
+
+/**
+ * 即梦页面结果监听器回调。令牌随任务随机生成，且只接受即梦视频 CDN，
+ * 页面只负责报告 URL；下载、大小校验、归档和任务完成都在本机完成。
+ */
+api.post("/browser-automation/jimeng/tasks/:id/result-callback", async (c) => {
+  const current = getJimengBrowserTask(c.req.param("id"));
+  if (!current) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  const raw = await c.req.text();
+  let body: { token?: string; mediaUrl?: string; localPath?: string } = {};
+  try { body = JSON.parse(raw) as typeof body; } catch { /* 返回统一的参数错误 */ }
+  if (!verifyJimengResultCallbackToken(current, body.token ?? "")) {
+    return fail(c as never, 403, "JIMENG_CALLBACK_FORBIDDEN", "即梦结果回调令牌无效");
+  }
+  if (!body.mediaUrl && !body.localPath) {
+    return fail(c as never, 400, "JIMENG_RESULT_SOURCE_REQUIRED", "缺少即梦原文件路径或视频地址");
+  }
+  try {
+    const task = body.localPath
+      ? collectJimengBrowserResultFile(current.id, body.localPath)
+      : await collectJimengBrowserResult(current.id, body.mediaUrl!);
+    return c.json({ ok: true, task: { id: task.id, state: task.state, resultPath: task.resultPath } });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const lowResolution = /播放器预览流|任务要求 \d+P/u.test(message);
+    return fail(c as never, lowResolution ? 409 : 502, lowResolution ? "JIMENG_RESULT_RESOLUTION_TOO_LOW" : "JIMENG_RESULT_COLLECTION_FAILED", message);
+  }
+});
+
+/**
+ * 多结果冲突等情况由人工在即梦页裁决、再通过现有“系统外成片回传”上传。
+ * 本接口只认当前镜头已优选且在任务创建后入库的视频，确认后终结原 Job，
+ * 让剧集级持久化流水线沿用该成果继续推进。
+ */
+api.post("/browser-automation/jimeng/tasks/:id/resolve-manual", async (c) => {
+  const task = getJimengBrowserTask(c.req.param("id"));
+  if (!task) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  if (isJimengLeaseActive(task)) {
+    return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该任务仍由网页自动化接管，请等待释放后再人工确认");
+  }
+  if (task.state === "completed" && task.manualResolution) {
+    const job = getJob(task.jobId);
+    const asset = getAsset(task.manualResolution.assetId);
+    const shot = job?.targetType === "shot" ? getShot(job.targetId) : undefined;
+    const currentPipeline = shot ? getEpisodePipeline(shot.episodeId) : null;
+    const pipeline = currentPipeline?.status === "attention" && currentPipeline.activeJobId === task.jobId
+      ? resumeEpisodePipeline(shot!.episodeId)
+      : currentPipeline;
+    return c.json({ ok: true, task, job, asset, pipeline, duplicate: true });
+  }
+  if (task.state !== "awaiting_manual") {
+    return fail(c as never, 409, "JIMENG_NOT_AWAITING_MANUAL", "只有“需要人工处理”的即梦任务可以这样完成");
+  }
+
+  const job = getJob(task.jobId);
+  if (!job || job.adapter !== "jimeng-browser" || job.targetType !== "shot" || job.capability !== "video") {
+    return fail(c as never, 409, "JIMENG_JOB_INVALID", "即梦任务关联的生成 Job 不完整，不能人工结案");
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { assetId?: string };
+  const selectedVideo = body.assetId
+    ? getAsset(body.assetId)
+    : listAssets(job.targetId).find((asset) => asset.kind === "video" && asset.selected);
+  if (!selectedVideo || selectedVideo.shotId !== job.targetId || selectedVideo.kind !== "video") {
+    return fail(c as never, 409, "JIMENG_MANUAL_VIDEO_REQUIRED", "请先把人工选定的视频上传到当前分镜并设为优选");
+  }
+  if (!selectedVideo.selected) {
+    return fail(c as never, 409, "JIMENG_MANUAL_VIDEO_NOT_SELECTED", "请先将人工上传的视频设为本镜优选，再确认已处理");
+  }
+  if (Date.parse(selectedVideo.createdAt) < Date.parse(task.createdAt)) {
+    return fail(c as never, 409, "JIMENG_MANUAL_VIDEO_TOO_OLD", "当前优选视频早于本次即梦任务，请选择或上传本次人工处理的结果");
+  }
+  try {
+    const info = await stat(selectedVideo.path);
+    if (!info.isFile() || info.size < 1_024) throw new Error("视频文件无效");
+  } catch {
+    return fail(c as never, 409, "JIMENG_MANUAL_VIDEO_MISSING", "当前优选视频文件不存在或无效，请重新上传");
+  }
+
+  const completedJob = completeJimengJobWithExistingAsset(task.jobId, selectedVideo.id);
+  if (!completedJob.ok) {
+    const message = completedJob.reason === "not_running"
+      ? "原生成任务已被其他流程结束，请刷新后检查任务状态"
+      : completedJob.reason === "asset_invalid"
+        ? "优选视频未通过文件与归属校验"
+        : "原生成任务无法人工结案";
+    return fail(c as never, 409, "JIMENG_MANUAL_RESOLUTION_FAILED", message);
+  }
+  const resolvedAt = new Date().toISOString();
+  const completedTask = updateJimengBrowserTask(task.id, {
+    state: "completed",
+    resultPath: selectedVideo.path,
+    remoteProgressPercent: 100,
+    remoteProgressAt: resolvedAt,
+    error: "",
+    automationCheckpoint: "result_collected",
+    manualResolution: {
+      assetId: selectedVideo.id,
+      resolvedAt,
+      source: "selected-shot-video",
+    },
+  });
+  if (!completedTask) {
+    return fail(c as never, 500, "JIMENG_MANUAL_STATE_WRITE_FAILED", "生成 Job 已完成，但即梦任务状态写入失败，请重试确认");
+  }
+  const shot = getShot(job.targetId);
+  const currentPipeline = shot ? getEpisodePipeline(shot.episodeId) : null;
+  const pipeline = currentPipeline?.status === "attention" && currentPipeline.activeJobId === task.jobId
+    ? resumeEpisodePipeline(shot!.episodeId)
+    : currentPipeline;
+  return c.json({ ok: true, task: completedTask, job: completedJob.job, asset: selectedVideo, pipeline, duplicate: false });
+});
+
+api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    state?: JimengBrowserTaskState;
+    conversationTitle?: string;
+    remoteUrl?: string;
+    remoteProgressPercent?: number;
+    remoteProgressAt?: string;
+    resultPath?: string;
+    error?: string;
+    submittedAt?: string;
+    estimatedCredits?: number;
+    resultWatchInstalledAt?: string;
+    conversationRenamedAt?: string;
+    uploadAudit?: JimengBrowserUploadAudit;
+    leaseToken?: string;
+    automationCheckpoint?: JimengAutomationCheckpoint;
+    uploadedReferenceCount?: number;
+    selectedModel?: string;
+    modelAudit?: JimengModelAudit;
+    generationSettingsAudit?: JimengGenerationSettingsAudit;
+    promptHash?: string;
+    workPageFingerprint?: string;
+    interferenceDetectedAt?: string;
+  };
+  const current = getJimengBrowserTask(c.req.param("id"));
+  if (!current) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  if (isJimengLeaseActive(current) && !verifyJimengLease(current, body.leaseToken ?? "")) {
+    return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该即梦任务已锁定，拒绝无租约的页面状态改动");
+  }
+  const allowedStates: JimengBrowserTaskState[] = ["awaiting_browser", "filling", "auto_confirming", "awaiting_confirmation", "submitted", "awaiting_collection", "collecting_result", "blocked_setup", "blocked_interference", "awaiting_manual", "completed", "failed"];
+  const allowedCheckpoints: JimengAutomationCheckpoint[] = ["task_created", "page_opened", "model_selected", "references_uploaded", "prompt_filled", "submitted", "conversation_renamed", "result_watch_installed", "result_detected", "result_collected"];
+  if (body.state && !allowedStates.includes(body.state)) {
+    return fail(c as never, 400, "INVALID_JIMENG_STATE", "即梦网页任务状态无效");
+  }
+  if (body.automationCheckpoint && !allowedCheckpoints.includes(body.automationCheckpoint)) {
+    return fail(c as never, 400, "INVALID_JIMENG_CHECKPOINT", "即梦自动化检查点无效");
+  }
+  const transitions: Record<JimengBrowserTaskState, JimengBrowserTaskState[]> = {
+    awaiting_browser: ["awaiting_browser", "filling", "blocked_setup", "blocked_interference", "awaiting_manual", "failed"],
+    filling: ["filling", "auto_confirming", "awaiting_confirmation", "blocked_setup", "blocked_interference", "awaiting_manual", "failed"],
+    auto_confirming: ["auto_confirming", "submitted", "blocked_interference", "awaiting_manual", "failed"],
+    awaiting_confirmation: ["awaiting_confirmation", "submitted", "blocked_interference", "awaiting_manual", "failed"],
+    submitted: ["submitted", "awaiting_collection", "collecting_result", "blocked_interference", "awaiting_manual", "completed", "failed"],
+    awaiting_collection: ["awaiting_collection", "collecting_result", "blocked_interference", "awaiting_manual", "completed", "failed"],
+    collecting_result: ["collecting_result", "awaiting_collection", "awaiting_manual", "completed", "failed"],
+    blocked_setup: ["blocked_setup", "filling", "awaiting_manual", "failed"],
+    blocked_interference: ["blocked_setup", "blocked_interference", "filling", "awaiting_manual", "failed"],
+    awaiting_manual: ["awaiting_manual", "collecting_result", "completed", "failed"],
+    completed: ["completed"],
+    failed: ["failed"],
+  };
+  if (body.state && !transitions[current.state].includes(body.state)) {
+    return fail(c as never, 409, "JIMENG_STATE_REGRESSION", `即梦任务不能从 ${current.state} 回退到 ${body.state}`);
+  }
+  if (body.conversationTitle != null && (!body.conversationTitle.trim() || body.conversationTitle.trim().length > 80)) {
+    return fail(c as never, 400, "INVALID_JIMENG_CONVERSATION_TITLE", "即梦对话标题不能为空且不能超过 80 个字符");
+  }
+  if (body.state === "completed" && !body.resultPath) {
+    return fail(c as never, 400, "JIMENG_RESULT_REQUIRED", "完成即梦任务时必须提供下载视频路径");
+  }
+  if (body.selectedModel != null && body.selectedModel.trim() !== current.browserModel) {
+    return fail(
+      c as never,
+      409,
+      "JIMENG_MODEL_MISMATCH",
+      `任务指定模型为“${current.browserModel}”，禁止切换为“${body.selectedModel.trim()}”`,
+    );
+  }
+  const visibleModelKey = (value: unknown) => String(value ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^即梦\s*/u, "")
+    .replace(/^seedance\s*/u, "")
+    .replace(/\s+/g, "");
+  const modelAuditValid = (audit: JimengModelAudit | undefined) => {
+    if (!audit) return false;
+    const expectedKey = visibleModelKey(current.browserModel);
+    const verifiedAt = Date.parse(audit.verifiedAt);
+    return audit.requestedModel.trim() === current.browserModel
+      && visibleModelKey(audit.optionText) === expectedKey
+      && visibleModelKey(audit.selectorText) === expectedKey
+      && !/fast/i.test(audit.optionText)
+      && !/fast/i.test(audit.selectorText)
+      && Number.isFinite(verifiedAt)
+      && verifiedAt >= Date.parse(current.createdAt)
+      && verifiedAt <= Date.now() + 60_000;
+  };
+  const expectedAspectRatio = String(current.options.aspectRatio ?? "3:4").trim();
+  const expectedResolution = String(current.options.resolution ?? "720P").trim().toUpperCase();
+  const expectedDurationSeconds = Math.max(1, Number(current.options.durationSeconds ?? 10));
+  const visibleRatioKey = (value: unknown) => String(value ?? "").trim().replace(/：/g, ":").replace(/\s+/g, "");
+  const visibleResolutionKey = (value: unknown) => String(value ?? "").trim().toUpperCase().replace(/\s+/g, "");
+  const visibleDurationSeconds = (value: unknown) => {
+    const match = String(value ?? "").match(/(\d+(?:\.\d+)?)\s*(?:秒|s)/i);
+    return match ? Number(match[1]) : Number.NaN;
+  };
+  const generationSettingsAuditValid = (audit: JimengGenerationSettingsAudit | undefined) => {
+    if (!audit) return false;
+    const verifiedAt = Date.parse(audit.verifiedAt);
+    return audit.requestedMode === "视频生成"
+      && /视频/u.test(audit.modeText)
+      && !/agent/i.test(audit.modeText)
+      && audit.requestedAspectRatio === expectedAspectRatio
+      && visibleRatioKey(audit.aspectRatioText) === visibleRatioKey(expectedAspectRatio)
+      && audit.requestedResolution.trim().toUpperCase() === expectedResolution
+      && visibleResolutionKey(audit.resolutionText) === visibleResolutionKey(expectedResolution)
+      && Number(audit.requestedDurationSeconds) === expectedDurationSeconds
+      && visibleDurationSeconds(audit.durationText) === expectedDurationSeconds
+      && Number.isFinite(verifiedAt)
+      && verifiedAt >= Date.parse(current.createdAt)
+      && verifiedAt <= Date.now() + 60_000;
+  };
+  if ((body.selectedModel != null || body.automationCheckpoint === "model_selected") && !modelAuditValid(body.modelAudit)) {
+    return fail(
+      c as never,
+      409,
+      "JIMENG_MODEL_AUDIT_REQUIRED",
+      `必须同时回传下拉选项原文和关闭下拉后的按钮原文，且两处都精确显示“${current.browserModel}”；2.0 Fast 不能视为 2.0 mini。`,
+    );
+  }
+  if (body.generationSettingsAudit != null && !generationSettingsAuditValid(body.generationSettingsAudit)) {
+    return fail(
+      c as never,
+      409,
+      "JIMENG_VIDEO_SETTINGS_MISMATCH",
+      `即梦必须选择视频生成模式、${expectedAspectRatio}、${expectedResolution}、${expectedDurationSeconds} 秒；禁止 Agent 模式。`,
+    );
+  }
+  const uploadedReferenceCount = body.uploadedReferenceCount == null
+    ? undefined
+    : Number(body.uploadedReferenceCount);
+  if (uploadedReferenceCount != null && (!Number.isInteger(uploadedReferenceCount) || uploadedReferenceCount < 0 || uploadedReferenceCount > current.referenceImages.length)) {
+    return fail(c as never, 400, "INVALID_JIMENG_REFERENCE_PROGRESS", "已上传参考图数量无效");
+  }
+  if (body.promptHash != null && body.promptHash !== current.promptSha256) {
+    return fail(c as never, 409, "JIMENG_PROMPT_CHANGED", "即梦页面提示词与任务包不一致，已拒绝继续提交");
+  }
+  const effectiveCheckpoint = body.automationCheckpoint ?? current.automation.checkpoint;
+  const effectiveSelectedModel = body.selectedModel?.trim() ?? current.automation.selectedModel;
+  const effectiveModelAudit = body.modelAudit ?? current.automation.modelAudit;
+  const effectiveGenerationSettingsAudit = body.generationSettingsAudit ?? current.automation.generationSettingsAudit;
+  const effectivePromptHash = body.promptHash ?? current.automation.promptHash;
+  const effectiveUploadedCount = uploadedReferenceCount ?? current.automation.uploadedReferenceCount;
+  const enteringConfirmationOrSubmission = body.state === "auto_confirming"
+    || body.state === "awaiting_confirmation"
+    || body.state === "submitted";
+  if (enteringConfirmationOrSubmission) {
+    if (effectiveSelectedModel !== current.browserModel) {
+      return fail(c as never, 409, "JIMENG_MODEL_NOT_VERIFIED", `提交前必须确认网页模型为“${current.browserModel}”`);
+    }
+    if (!modelAuditValid(effectiveModelAudit)) {
+      return fail(c as never, 409, "JIMENG_MODEL_VISIBLE_TEXT_NOT_VERIFIED", `网页下拉选项与闭合后的模型按钮都必须精确显示“${current.browserModel}”`);
+    }
+    if (!generationSettingsAuditValid(effectiveGenerationSettingsAudit)) {
+      return fail(
+        c as never,
+        409,
+        "JIMENG_VIDEO_SETTINGS_NOT_VERIFIED",
+        `提交前必须从网页重新核对：视频生成模式、${expectedAspectRatio}、${expectedResolution}、${expectedDurationSeconds} 秒；Agent 模式禁止提交。`,
+      );
+    }
+    if (effectivePromptHash !== current.promptSha256) {
+      return fail(c as never, 409, "JIMENG_PROMPT_NOT_VERIFIED", "提交前必须核对网页提示词哈希");
+    }
+    if (effectiveUploadedCount !== current.referenceImages.length) {
+      return fail(c as never, 409, "JIMENG_REFERENCES_INCOMPLETE", `提交前必须确认 ${current.referenceImages.length} 张唯一参考图全部上传`);
+    }
+    if (allowedCheckpoints.indexOf(effectiveCheckpoint) < allowedCheckpoints.indexOf("prompt_filled")) {
+      return fail(c as never, 409, "JIMENG_CHECKPOINT_INCOMPLETE", "提交前必须完成模型、附件和提示词检查点");
+    }
+  }
+  if (body.state === "submitted" && !body.submittedAt) {
+    return fail(c as never, 400, "JIMENG_SUBMITTED_AT_REQUIRED", "提交即梦生成时必须记录 submittedAt");
+  }
+  if (body.state === "blocked_interference" && !body.interferenceDetectedAt) {
+    body.interferenceDetectedAt = new Date().toISOString();
+  }
+  if (body.state === "submitted" && current.referenceImages.length > 0) {
+    const audit = body.uploadAudit ?? current.uploadAudit;
+    const expected = current.referenceImages.length;
+    const fingerprints = audit?.fingerprints.filter((value) => typeof value === "string" && value.trim()) ?? [];
+    const distinctFingerprints = new Set(fingerprints).size;
+    const auditPassed = Boolean(
+      audit
+      && audit.expectedCount === expected
+      && audit.receivedCount === expected
+      && audit.uniqueCount === expected
+      && audit.duplicateCount === 0
+      && fingerprints.length === expected
+      && distinctFingerprints === expected,
+    );
+    if (!auditPassed) {
+      return fail(
+        c as never,
+        409,
+        "JIMENG_REFERENCE_AUDIT_FAILED",
+        `即梦远端附件未通过去重审计：期望 ${expected} 个且无重复，实际 ${audit?.receivedCount ?? 0} 个、唯一 ${audit?.uniqueCount ?? 0} 个。`,
+      );
+    }
+  }
+  const estimatedCredits = body.estimatedCredits == null ? undefined : Number(body.estimatedCredits);
+  if (estimatedCredits != null && (!Number.isFinite(estimatedCredits) || estimatedCredits < 0)) {
+    return fail(c as never, 400, "INVALID_JIMENG_CREDITS", "即梦预估积分必须是非负数字");
+  }
+  const remoteProgressPercent = body.remoteProgressPercent == null ? undefined : Number(body.remoteProgressPercent);
+  if (remoteProgressPercent != null && (!Number.isFinite(remoteProgressPercent) || remoteProgressPercent < 0 || remoteProgressPercent > 100)) {
+    return fail(c as never, 400, "INVALID_JIMENG_REMOTE_PROGRESS", "即梦生成进度必须在 0 到 100 之间");
+  }
+  const confirmation = estimatedCredits == null
+    ? undefined
+    : evaluateJimengConfirmation(current, estimatedCredits);
+  const requestedConfirmation = body.state === "awaiting_confirmation" || body.state === "auto_confirming";
+  const task = updateJimengBrowserTask(c.req.param("id"), {
+    state: requestedConfirmation && confirmation ? confirmation.nextState : body.state,
+    conversationTitle: body.conversationTitle?.trim(),
+    remoteUrl: body.remoteUrl,
+    remoteProgressPercent,
+    remoteProgressAt: remoteProgressPercent == null
+      ? body.remoteProgressAt
+      : body.remoteProgressAt ?? new Date().toISOString(),
+    resultPath: body.resultPath,
+    error: body.error,
+    submittedAt: body.submittedAt,
+    estimatedCredits,
+    confirmationDecision: confirmation?.decision,
+    confirmationDecidedAt: confirmation ? new Date().toISOString() : undefined,
+    resultWatchInstalledAt: body.resultWatchInstalledAt,
+    conversationRenamedAt: body.conversationRenamedAt,
+    uploadAudit: body.uploadAudit,
+    automationCheckpoint: body.automationCheckpoint,
+    uploadedReferenceCount,
+    selectedModel: body.selectedModel?.trim(),
+    modelAudit: body.modelAudit,
+    generationSettingsAudit: body.generationSettingsAudit,
+    promptHash: body.promptHash,
+    workPageFingerprint: body.workPageFingerprint,
+    interferenceDetectedAt: body.interferenceDetectedAt,
+  });
+  if (!task) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  return c.json({ ok: true, task });
+});
+
+/** 只预演语义编排，不建立任务、不调用供应商，供分镜页提交前核对参考位。 */
+api.get("/shots/:id/reference-packing", (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const rawCapability = c.req.query("capability") ?? "image";
+  if (rawCapability !== "image" && rawCapability !== "video") {
+    return fail(c as never, 400, "INVALID_CAPABILITY", "参考图编排仅支持 image / video");
+  }
+  const capability = rawCapability as Capability;
+  const episode = getEpisode(shot.episodeId);
+  const drama = episode ? getDrama(episode.dramaId) : undefined;
+  const needs = capability === "image"
+    ? { aspectRatio: drama?.aspectRatio ?? "3:4" }
+    : {
+        aspectRatio: drama?.aspectRatio ?? "3:4",
+        durationSeconds: Math.round(shot.durationMs / 1000),
+        faceGridPreprocess: Boolean(drama?.faceGridEnabled),
+      };
+  const selection = resolveProfile({
+    capability,
+    profileId: c.req.query("profileId") || undefined,
+    needs,
+  });
+  if (!selection.ok) return fail(c as never, 409, selection.error.code, selection.error.message);
+  const referencePlan = planShotReferences(shot.id, capability);
+  const preview = planReferencePacking({ prompt: "", referenceImages: referencePlan.references }, selection.profile);
+  const { plannedSlots: _plannedSlots, ...publicPreview } = preview;
+  return c.json({ ok: true, preview: publicPreview, blocked: referencePlan.blocked });
+});
+
+/** 从分镜发起一次生成：文本 / 生图 / 生视频 */
+api.post("/shots/:id/generate", async (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    capability?: Capability;
+    profileId?: string;
+    prompt?: string;
+    negativePrompt?: string;
+    options?: Record<string, unknown>;
+    allowedDataClasses?: string[];
+    forbidTrainingOnInput?: boolean;
+  };
+  const capability = body.capability ?? "image";
+  if (!CAPABILITIES.includes(capability)) {
+    return fail(c as never, 400, "INVALID_CAPABILITY", `能力域只能是 ${CAPABILITIES.join(" / ")}`);
+  }
+  const requestedProfile = body.profileId ? getProfile(body.profileId) : undefined;
+  if (capability === "video" && requestedProfile?.adapter === "jimeng-browser") {
+    const browserModel = normalizeJimengBrowserModel(
+      body.options?.browserModel ?? requestedProfile.config.model,
+    );
+    if (!browserModel) {
+      return fail(
+        c as never,
+        400,
+        "JIMENG_MODEL_UNSUPPORTED",
+        `即梦网页任务请选择 ${JIMENG_BROWSER_MODELS.join(" 或 ")}`,
+      );
+    }
+    body.options = { ...(body.options ?? {}), browserModel };
+  }
+  // 参考图顺序由共享计划统一计算：提示词、自动 API、手动上传清单都使用它。
+  const referencePlan = planShotReferences(shot.id, capability);
+  if (referencePlan.blocked.length > 0) {
+    // fail-closed：引用的资产没批准就说明这次生成的输入不完整，
+    // 与其生成一张缺了关键角色的图，不如直接告诉用户缺什么。
+    const list = referencePlan.blocked.map((b) => `${b.uid}《${b.title}》（${b.reason}）`).join("；");
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "ASSET_REF_NOT_READY",
+          message: `本分镜引用的资产尚未就绪：${list}。请先批准对应资产，或解除该引用。`,
+        },
+        blocked: referencePlan.blocked,
+      },
+      200,
+    );
+  }
+  const allRefs = referencePlan.references;
+
+  // 画面比例取自所属漫剧（一部剧统一一个比例），而不是写死在分镜上
+  const shotEpisode = getEpisode(shot.episodeId);
+  const shotDrama = shotEpisode ? getDrama(shotEpisode.dramaId) : undefined;
+  const dramaAspect = shotDrama?.aspectRatio ?? "3:4";
+
+  const preferredKeyframe = referencePlan.keyframe;
+  if (capability === "video" && shot.keyframePanels.length !== 4) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "KEYFRAME_LAYOUT_REQUIRED",
+          message: "本分镜还没有完整的四格关键帧拆解。请先用「AI 写关键帧提示词」生成 2×2 四宫格方案。",
+        },
+      },
+      409,
+    );
+  }
+  if (capability === "video" && !preferredKeyframe) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "KEYFRAME_REQUIRED",
+          message: "生视频必须先在本分镜的「关键帧图」区域生成并“优选”一张关键帧总图。",
+        },
+      },
+      409,
+    );
+  }
+  if (preferredKeyframe && !matchesAspect(preferredKeyframe.width, preferredKeyframe.height, dramaAspect)) {
+    return c.json(
+      {
+        ok: false,
+        error: {
+          code: "KEYFRAME_ASPECT_MISMATCH",
+          message: `优选关键帧是 ${preferredKeyframe.width ?? "?"}×${preferredKeyframe.height ?? "?"}，与剧集比例 ${dramaAspect} 不一致。请重新生成或改选符合比例的总图。`,
+        },
+      },
+      409,
+    );
+  }
+
+  const basePrompt = stripAvoidBlock(resolveGenerationPrompt(shot, capability, body.prompt));
+  // 生图 = 关键帧总图，强制附加四宫格版式要求；视频附参考图说明和视频专属规避项。
+  // 手动模式保存的 videoPrompt 自带参考图作业单；自动调用前先移除旧清单，
+  // 再按本次实际 referenceImages 顺序重写，避免图号漂移或重复说明。
+  const promptWithoutManualManifest = capability === "video"
+    ? basePrompt
+        .split(/\n\n?【参考图上传顺序与作用/)[0]
+        .replace(/\n?【实际参考附件映射（系统自动编排：[\s\S]*$/u, "")
+    : basePrompt;
+  const avoidBlock = capability === "image"
+    ? composeAvoidBlock("shot", shot.id, "image").block
+    : capability === "video"
+      ? composeAvoidBlock("shot", shot.id, "video").block
+      : "";
+  const withLegend =
+    capability === "image"
+      ? basePrompt + buildKeyframeLayoutNote(dramaAspect) +
+        buildImageReferenceContract(allRefs) + avoidBlock
+      : capability === "video"
+        ? promptWithoutManualManifest + avoidBlock
+        : basePrompt;
+
+  // 画面比例是剧级契约，不能被单次请求的 options 覆盖掉。
+  // 生视频时长同样以分镜规划为准，避免调用方漏传后落到供应商默认值。
+  const requestedOptions = body.options ?? {};
+  const generationOptions = capability === "image"
+    ? { ...requestedOptions, taskRole: "keyframe-image", aspectRatio: dramaAspect }
+    : capability === "video"
+      ? {
+          ...requestedOptions,
+          aspectRatio: dramaAspect,
+          durationSeconds: Math.round(shot.durationMs / 1000),
+          faceGridPreprocess: Boolean(shotDrama?.faceGridEnabled),
+          jimengConversationTitle: `${shotEpisode?.code ?? "未知集"} ${shot.code} ${shot.title}`.trim(),
+          ...(requestedProfile?.adapter === "jimeng-browser"
+            ? { generationMode: "视频生成", resolution: "720P" }
+            : {}),
+        }
+      : requestedOptions;
+
+  const result = createJob({
+    capability,
+    targetType: "shot",
+    targetId: shot.id,
+    profileId: body.profileId,
+    transfer: {
+      allowedDataClasses: body.allowedDataClasses as never,
+      forbidTrainingOnInput: body.forbidTrainingOnInput,
+    },
+    request: {
+      prompt: withLegend,
+      negativePrompt: body.negativePrompt ?? shot.negativePrompt,
+      referenceImages: allRefs,
+      options: generationOptions,
+    },
+  });
+  if (!result.ok) return fail(c as never, 409, result.error.code, result.error.message);
+  return c.json({ ok: true, job: result.job, referencePacking: result.referencePacking }, 202);
+});
+
+/** 手动推进一次任务，便于本地调试（正常由后台循环自动推进） */
+api.post("/jobs/tick", async (c) => {
+  const result = await tick((m, e) => console.log(m, e ?? ""));
+  return c.json({ ok: true, result });
+});
+
+// ── 成本估算 ──────────────────────────────────────────────────────
+// 只汇总本机 jobs 的快照价格；不向供应商查询账单，避免在配置页产生额外外部请求。
+api.get("/costs", (c) => c.json({ ok: true, summary: summarizeCosts() }));
