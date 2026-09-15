@@ -1829,7 +1829,7 @@ function buildKeyframeLayoutNote(aspectRatio: string): string {
     `- 只生成一张完整图片，禁止生成四张独立图片或图片组；画布比例 ${aspectRatio}` +
       "（每格比例与成片一致，因此拼合后的总图比例也是该比例）",
     "- 四格位置语义固定：左上 = First（起始画面）／右上 = 过渡状态1／左下 = 过渡状态2／右下 = Last（结束画面）",
-    "- 四格为同一人物、同一场景、同一光线与画风，差别只在动作与构图的推进",
+    "- 四格中的每个人物必须保持各自的身份、脸型、发型、服装与体型；多个角色之间禁止互换或融合特征，同时保持同一场景、同一光线与画风",
     "- 四格之间用细白线分隔；画面中不出现任何文字、编号、箭头或品牌",
   ].join("\n");
 }
@@ -1896,6 +1896,14 @@ function repairCodexPromptWritingPrompt(target: PromptTarget, issue: string): st
       ? "必须保留全部原始台词和时间，并按左上→右上→左下→右下连续标注关键帧区域。跨区域台词只在开始区域完整写一次，后一格仅标注承接至结束秒数。"
       : "必须严格输出四格，位置与角色依次为：左上 First、右上 过渡1、左下 过渡2、右下 Last。",
   ].join("\n");
+}
+
+/** 旧提示词可能已保存过人物硬约束；提交前剥离，确保本次只追加一份最新契约。 */
+function stripLegacyImageReferenceContract(prompt: string): string {
+  return prompt
+    .replace(/\n?【关键帧人物参考图硬约束（逐格检查，违反即不合格）】[\s\S]*?(?=\n【|$)/u, "")
+    .replace(/\n?【关键帧人物身份锁定（逐格检查，违反即不合格）】[\s\S]*?(?=\n【|$)/u, "")
+    .trim();
 }
 
 /** 把单镜关键帧/视频提示词写作交给 Codex 后台任务，结果只返回预览，不直接写入分镜。 */
@@ -2661,7 +2669,8 @@ api.post("/shots/:id/generate", async (c) => {
     );
   }
 
-  const basePrompt = stripAvoidBlock(resolveGenerationPrompt(shot, capability, body.prompt));
+  const resolvedPrompt = stripAvoidBlock(resolveGenerationPrompt(shot, capability, body.prompt));
+  const basePrompt = capability === "image" ? stripLegacyImageReferenceContract(resolvedPrompt) : resolvedPrompt;
   // 生图 = 关键帧总图，强制附加四宫格版式要求；视频附参考图说明和视频专属规避项。
   // 手动模式保存的 videoPrompt 自带参考图作业单；自动调用前先移除旧清单，
   // 再按本次实际 referenceImages 顺序重写，避免图号漂移或重复说明。

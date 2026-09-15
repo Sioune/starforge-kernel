@@ -127,14 +127,30 @@ export function buildImageReferenceContract(references: GenerationReference[]): 
   const faceRefs = references.filter((ref) => ref.itemType === "identity-face");
   const outfitRefs = references.filter((ref) => ref.itemType === "stage-outfit");
   if (faceRefs.length === 0 && outfitRefs.length === 0) return "";
-  const names = (refs: GenerationReference[]) => refs.map((ref) => ref.uid || ref.title || ref.entityName || "人物资产").join("、");
-  const lines = ["", "【关键帧人物参考图硬约束（逐格检查，违反即不合格）】"];
-  if (faceRefs.length > 0) lines.push(`- 人物脸型、五官、发型、发色只以人物身份板中的面部单元（${names(faceRefs)}）为准；不得从全身造型或其他资产复制面部特征。`);
-  if (outfitRefs.length > 0) {
-    lines.push(`- 人物服装、体型、身体轮廓、姿态比例和材质必须逐格参考人物身份板中的全身造型单元（${names(outfitRefs)}）；四格中任何一格都不允许自行改服装、改体型或忽略全身造型。`);
-    lines.push(`- 全身造型单元不是风格参考，也不是可选补充；生成每一格前都要检查服装、轮廓和体态是否与它一致。`);
+  const characterKey = (ref: GenerationReference) => ref.entityName || ref.entityCode || ref.uid || ref.title || "未知角色";
+  const groups = new Map<string, { face: GenerationReference[]; outfit: GenerationReference[] }>();
+  for (const ref of [...faceRefs, ...outfitRefs]) {
+    const key = characterKey(ref);
+    const group = groups.get(key) ?? { face: [], outfit: [] };
+    if (ref.itemType === "identity-face") group.face.push(ref);
+    if (ref.itemType === "stage-outfit") group.outfit.push(ref);
+    groups.set(key, group);
   }
-  lines.push("- 如果面部锚点和全身造型图来自同一角色，脸部取面部锚点，服装与身体取全身造型，二者必须同时遵守，不能只选其中一张。");
+  const refName = (ref: GenerationReference) => ref.uid || ref.title || ref.entityName || "人物资产";
+  const lines = [
+    "",
+    "【关键帧人物身份锁定（逐格检查，违反即不合格）】",
+    "- 本镜出现的是彼此独立的不同角色，禁止互换、融合或套用彼此的脸型、五官、发型、发色、服装、体型与身体轮廓。",
+  ];
+  for (const [name, group] of groups) {
+    const rules: string[] = [];
+    if (group.face.length > 0) rules.push(`面部只使用 ${group.face.map(refName).join("、")}`);
+    if (group.outfit.length > 0) rules.push(`服装、体型与身体轮廓只使用 ${group.outfit.map(refName).join("、")}`);
+    if (rules.length > 0) lines.push(`- ${name}：${rules.join("；")}。`);
+  }
+  if (faceRefs.length > 0) lines.push("- 面部参考图只锁定脸型、五官、发型和发色，不得从全身造型图推断或复制面部特征。");
+  if (outfitRefs.length > 0) lines.push("- 全身造型参考图只锁定服装、体型、身体轮廓和材质，不是风格图或可选补充；每一格都必须逐人核对。");
+  lines.push("- 同一角色的面部与全身造型必须成对使用；不同角色之间不得串脸、换装或共享配饰。");
   return lines.join("\n");
 }
 

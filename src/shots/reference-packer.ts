@@ -46,7 +46,7 @@ type PackingPlan = ReferencePackingPreview & {
 // v2 changes the physical layout and guarantees that generated boards stay
 // inside common provider image-ratio limits. Bumping the version invalidates
 // previously cached, overly tall character boards.
-const BOARD_VERSION = "semantic-reference-board-v2-safe-aspect";
+const BOARD_VERSION = "semantic-reference-board-v3-per-character-identity";
 
 function positiveInteger(value: unknown): number | undefined {
   const parsed = Number(value);
@@ -95,6 +95,19 @@ function member(ref: ReferenceImage, index: number, label: string): ReferencePac
   };
 }
 
+function characterEntityKey(ref: ReferenceImage): string {
+  return ref.entityCode || ref.entityName || ref.uid || "CHARACTER";
+}
+
+function characterEntityOrder(references: ReferenceImage[]): string[] {
+  const order: string[] = [];
+  for (const ref of references) {
+    const key = characterEntityKey(ref);
+    if (!order.includes(key)) order.push(key);
+  }
+  return order;
+}
+
 function standalone(key: string, label: string, reference: ReferenceImage, index: number): PlannedSlot {
   return {
     key,
@@ -113,25 +126,22 @@ function board(
   references: ReferenceImage[],
   allReferences: ReferenceImage[],
   boardKind: PlannedSlot["boardKind"],
+  entityOrderOverride?: string[],
 ): PlannedSlot {
-  if (references.length === 1) {
+  if (references.length === 1 && boardKind !== "character") {
     const index = allReferences.indexOf(references[0]);
     return standalone(key, label, references[0], index);
   }
-  const entityOrder: string[] = [];
-  if (boardKind === "character") {
-    for (const ref of references) {
-      const entity = ref.entityCode || ref.entityName || ref.uid || "CHARACTER";
-      if (!entityOrder.includes(entity)) entityOrder.push(entity);
-    }
-  }
+  const entityOrder = boardKind === "character"
+    ? entityOrderOverride ?? characterEntityOrder(references)
+    : [];
   const labelFor = (ref: ReferenceImage, index: number) => {
     if (boardKind === "prop") return `P${String(index + 1).padStart(2, "0")}`;
     if (boardKind === "supplement") return `S${String(index + 1).padStart(2, "0")}`;
-    const entity = ref.entityCode || ref.entityName || ref.uid || "CHARACTER";
+    const entity = characterEntityKey(ref);
     const entityIndex = Math.max(0, entityOrder.indexOf(entity)) + 1;
     const sameTypeBefore = references.slice(0, index).filter((candidate) =>
-      (candidate.entityCode || candidate.entityName || candidate.uid || "CHARACTER") === entity
+      characterEntityKey(candidate) === entity
       && candidate.itemType === ref.itemType
     ).length;
     const suffix = ref.itemType === "identity-face"
@@ -157,8 +167,9 @@ function canCompose(references: ReferenceImage[]): boolean {
 }
 
 /**
- * 将逻辑资产转为供应商可接收的物理附件规划。人物始终先合并；核心/常驻场景中
- * 当前镜头的第一张保持独占；一次性场景、普通道具和临时参考进入语义板。
+ * 将逻辑资产转为供应商可接收的物理附件规划。
+ * 优先为每个角色单独制作身份板，避免多角色共用拼版后串脸；只有供应商参考位不足时，
+ * 才回退为所有角色共用一张人物板。核心/常驻场景当前镜头第一张保持独占。
  */
 export function planReferencePacking(request: WorkerRequest, profile: ProviderProfile): PackingPlan {
   const references = request.referenceImages ?? [];
@@ -176,7 +187,31 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
 
   const characters = indexed.filter(({ ref }) => !used.has(ref) && isCharacter(ref)).map(({ ref }) => ref);
   characters.forEach((ref) => used.add(ref));
-  if (characters.length > 0) plannedSlots.push(board("character", "人物身份板", "character-board", characters, references, "character"));
+  if (characters.length > 0) {
+    const entityOrder = characterEntityOrder(characters);
+    const byEntity = new Map<string, ReferenceImage[]>();
+    for (const ref of characters) {
+      const key = characterEntityKey(ref);
+      const list = byEntity.get(key) ?? [];
+      list.push(ref);
+      byEntity.set(key, list);
+    }
+    for (const [entity, refs] of byEntity) {
+      const entityIndex = entityOrder.indexOf(entity) + 1;
+      const entityLabel = refs[0]?.entityName || entity;
+      plannedSlots.push(
+        board(
+          `character-c${String(entityIndex).padStart(2, "0")}`,
+          `${entityLabel}身份板`,
+          "character-board",
+          refs,
+          references,
+          "character",
+          entityOrder,
+        ),
+      );
+    }
+  }
 
   const locations = indexed.filter(({ ref }) => !used.has(ref) && isLocation(ref)).map(({ ref }) => ref);
   const primaryLocation = locations.find((ref) => ref.category === "location-core" || ref.category === "location-recurring") ?? locations[0];
@@ -221,6 +256,36 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
   });
   let compacted = expandUncomposable(plannedSlots);
 
+  // 每个角色独占一张身份板时可能超过供应商上限；先合并人物，再压缩其他语义板。
+  if (compacted.length > maxReferences) {
+    const characterSlots = compacted.filter((slot) => slot.key.startsWith("character-c"));
+    if (characterSlots.length > 1) {
+      const characterRefs = characterSlots.flatMap((slot) => slot.references);
+      const combinedCharacter = board(
+        "character",
+        "人物身份板",
+        "character-board",
+        characterRefs,
+        references,
+        "character",
+      );
+      const next: PlannedSlot[] = [];
+      let inserted = false;
+      for (const slot of compacted) {
+        if (slot.key.startsWith("character-c")) {
+          if (!inserted) {
+            next.push(combinedCharacter);
+            inserted = true;
+          }
+          continue;
+        }
+        next.push(slot);
+      }
+      compacted = expandUncomposable(next);
+      warnings.push(`供应商最多接收 ${maxReferences} 张，已回退为合并人物身份板。`);
+    }
+  }
+
   if (compacted.length > maxReferences) {
     const keyframeSlots = compacted.filter((slot) => slot.key.startsWith("keyframe-"));
     const characterSlots = compacted.filter((slot) => slot.key === "character");
@@ -257,12 +322,12 @@ function characterCells(slot: PlannedSlot) {
   const labels = new Map(slot.members.map((item) => [item.logicalId, item.label]));
   const byEntity = new Map<string, ReferenceImage[]>();
   for (const ref of slot.references) {
-    const key = ref.entityCode || ref.entityName || ref.uid || "CHARACTER";
+    const key = characterEntityKey(ref);
     const list = byEntity.get(key) ?? [];
     list.push(ref);
     byEntity.set(key, list);
   }
-  const entitySpan = Math.min(3, Math.max(2, ...[...byEntity.values()].map((refs) => refs.length)));
+  const entitySpan = Math.min(3, Math.max(1, ...[...byEntity.values()].map((refs) => refs.length)));
   // A face/outfit pair per row works well for up to four characters. Five or
   // more pairs made the board extremely tall (for example 1328x3896), which
   // Ark rejects. Pack two complete pairs per row while keeping each pair
@@ -364,7 +429,7 @@ export function buildReferencePackingManifest(preview: Pick<ReferencePackingPrev
       lines.push(`  - ${item.label} = ${item.uid ? `${item.uid} ` : ""}${item.title}；用途：${item.role}`);
     }
   });
-  lines.push("- 人物身份板按人物分区：FACE 单元只锁定脸型、五官、发型和发色；OUTFIT/LOOK 单元锁定体型、服装与材质，二者是补充关系，不能互相替代。");
+  lines.push("- 人物身份板按附件和人物分区：每张身份板只服务映射中列出的角色；FACE 单元只锁定脸型、五官、发型和发色，OUTFIT/LOOK 单元锁定体型、服装与材质，二者是补充关系，不能互相替代或跨人物套用。");
   lines.push("- 主要场景附件独立控制空间结构；道具板与补充资产板中的每个编号格子都是独立资产，禁止把不同格子的外形融合成一个物体或空间。");
   lines.push("- 所有拼版只用于一致性参考；最终画面禁止出现拼版布局、格子边框、编号、标签或留白。");
   return lines.join("\n");
