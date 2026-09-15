@@ -19,6 +19,8 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLOUDFLARED = resolve(ROOT, ".tools/cloudflared.exe");
 const API = process.env.KERNEL_API ?? "http://127.0.0.1:8787";
 const TARGET = process.env.KERNEL_TUNNEL_TARGET ?? "http://127.0.0.1:8787";
+// 部分网络会阻断或限速 QUIC/UDP；HTTP2 走稳定的 TCP 443/7844，更适合长期连接。
+const PROTOCOL = process.env.KERNEL_TUNNEL_PROTOCOL ?? "http2";
 
 if (!existsSync(CLOUDFLARED)) {
   console.error(`找不到 cloudflared：${CLOUDFLARED}`);
@@ -35,8 +37,8 @@ try {
   process.exit(1);
 }
 
-console.log("[隧道] 正在建立 Cloudflare 快速隧道…");
-const child = spawn(CLOUDFLARED, ["tunnel", "--url", TARGET, "--no-autoupdate"], {
+console.log(`[隧道] 正在建立 Cloudflare 快速隧道（协议：${PROTOCOL}）…`);
+const child = spawn(CLOUDFLARED, ["tunnel", "--url", TARGET, "--no-autoupdate", "--protocol", PROTOCOL], {
   cwd: resolve(ROOT, ".tools"),
   windowsHide: true,
 });
