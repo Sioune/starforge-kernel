@@ -601,6 +601,8 @@ h2 { color: #edf1f4; font-size: 14px; font-weight: 670; letter-spacing: .01em; }
 .asset .bar { min-height: 39px; padding: 8px 10px; border-top: 1px solid #2f3944; color: #9aa7b5; }
 .asset.selected { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(232, 136, 91, .18), 0 14px 28px rgba(3, 6, 10, .2); }
 .asset.selected .bar { color: #ffc09b; }
+.asset.rejected { border-color: rgba(237, 124, 121, .5); }
+.asset.rejected .bar { background: rgba(237, 124, 121, .05); }
 .external-video-upload { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px 22px; align-items: center; margin: 10px 0 14px; padding: 18px 20px; border: 1px solid rgba(102, 190, 255, .2); border-radius: 16px; background: linear-gradient(135deg, rgba(18, 39, 55, .9), rgba(12, 20, 29, .82)); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .04); }
 .external-video-upload__copy { display: grid; gap: 4px; }
 .external-video-upload__copy strong { font-size: 16px; color: #eef8ff; }

@@ -1961,6 +1961,19 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
     } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
   };
 
+  const cancelRejections = async (rejections: Rejection[]) => {
+    if (rejections.length === 0) return;
+    setLocalError("");
+    setNote("");
+    try {
+      await Promise.all(rejections.map((rejection) => api.resolveRejection(rejection.id, true)));
+      setNote("已取消驳回；候选恢复为可审核状态，原驳回理由保留在历史记录中");
+      reload();
+    } catch (e) {
+      setLocalError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const doUnapprove = async () => {
     setLocalError("");
     try {
@@ -1974,6 +1987,17 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
 
   const activeRejections = (data?.rejections ?? []).filter((r: Rejection) => !r.resolved);
   const resolvedRejections = (data?.rejections ?? []).filter((r: Rejection) => r.resolved);
+  const activeRejectionsByAsset = useMemo(() => {
+    const map = new Map<string, Rejection[]>();
+    for (const rejection of activeRejections) {
+      if (!rejection.assetId) continue;
+      const list = map.get(rejection.assetId) ?? [];
+      list.push(rejection);
+      map.set(rejection.assetId, list);
+    }
+    return map;
+  }, [activeRejections]);
+  const viewingRejections = viewing ? activeRejectionsByAsset.get(viewing.id) ?? [] : [];
 
   if (!item) {
     return (
@@ -2184,7 +2208,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
               <span>• {r.reason}</span>
               <span className="row" style={{ gap: 6 }}>
                 <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
-                  onClick={() => void api.resolveRejection(r.id, true).then(reload)}>标记已解决</button>
+                  onClick={() => void api.resolveRejection(r.id, true).then(reload)}>取消驳回</button>
                 <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
                   onClick={() => void api.deleteRejection(r.id).then(reload)}>删除</button>
               </span>
@@ -2194,7 +2218,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
             <div className="job" key={r.id} style={{ opacity: 0.5 }}>
               <span>• {r.reason}（已解决，不再拼进提示词）</span>
               <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
-                onClick={() => void api.resolveRejection(r.id, false).then(reload)}>恢复</button>
+                onClick={() => void api.resolveRejection(r.id, false).then(reload)}>恢复驳回</button>
             </div>
           ))}
         </div>
@@ -2206,8 +2230,11 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
       {data && data.candidates.length > 0 && (
         <>
         <div className="assets">
-          {data.candidates.map((c) => (
-            <div className={`asset clickable${c.selected ? " selected" : ""}`} key={c.id}>
+          {data.candidates.map((c) => {
+            const rejections = activeRejectionsByAsset.get(c.id) ?? [];
+            const rejected = rejections.length > 0;
+            return (
+            <div className={`asset clickable${c.selected ? " selected" : ""}${rejected ? " rejected" : ""}`} key={c.id}>
               <img src={`/api/assets/${c.id}/file`} alt="" title="点击查看原图"
                 onClick={() => setViewing(c)} />
               <div className="bar">
@@ -2215,7 +2242,15 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
                   {c.width}×{c.height}
                   {c.bytes ? ` · ${(c.bytes / 1024 / 1024).toFixed(2)}MB` : ""}
                 </span>
-                {c.selected ? <span>正式版</span> : (
+                {rejected ? (
+                  <span className="row" style={{ gap: 4 }}>
+                    <span className="tag err">已驳回</span>
+                    <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
+                      onClick={() => void cancelRejections(rejections)}>取消驳回</button>
+                    <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
+                      onClick={() => setViewing(c)}>看原图</button>
+                  </span>
+                ) : c.selected ? <span>正式版</span> : (
                   <span className="row" style={{ gap: 4 }}>
                     <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
                       onClick={() => setViewing(c)}>看原图</button>
@@ -2226,8 +2261,14 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
                   </span>
                 )}
               </div>
+              {rejected && (
+                <div className="hint" style={{ padding: "0 9px 9px", color: "#e5b567", lineHeight: 1.6 }}>
+                  驳回理由：{rejections.map((rejection) => rejection.reason).join("；")}
+                </div>
+              )}
             </div>
-          ))}
+            );
+          })}
         </div>
 
         {viewing && (
@@ -2236,7 +2277,11 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
             kind="image"
             title={item.title}
             meta={`${viewing.width}×${viewing.height} · ${(viewing.bytes / 1024 / 1024).toFixed(2)}MB · ${viewing.selected ? "当前正式版" : "候选"}`}
-            actions={viewing.selected ? null : (
+            actions={viewingRejections.length > 0 ? (
+              <button className="primary" onClick={() => void cancelRejections(viewingRejections).then(() => setViewing(null))}>
+                取消驳回
+              </button>
+            ) : viewing.selected ? null : (
               <>
                 <button className="primary" onClick={() => { void approve(viewing.id); setViewing(null); }}>
                   批准为正式版
@@ -2281,6 +2326,8 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
               approved: "批准为正式版",
               unapproved: "撤下正式版",
               rejected: "驳回候选",
+              rejection_cancelled: "取消驳回",
+              rejection_restored: "恢复驳回",
               candidate_deleted: "删除候选",
             };
             const cls = e.action === "approved" ? "ok" : e.action === "unapproved" ? "warn" : "err";
@@ -4159,16 +4206,39 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   }, [data]);
   const preferredKeyframe = data?.assets.find((a) => a.kind === "image" && a.selected);
   const preferredVideo = data?.assets.find((a) => a.kind === "video" && a.selected);
-  const activeRejectionByAsset = useMemo(() => {
-    const map = new Map<string, Rejection>();
+  const activeRejectionsByAsset = useMemo(() => {
+    const map = new Map<string, Rejection[]>();
     for (const rejection of data?.rejections ?? []) {
-      if (!rejection.resolved && rejection.assetId) map.set(rejection.assetId, rejection);
+      if (rejection.resolved || !rejection.assetId) continue;
+      const list = map.get(rejection.assetId) ?? [];
+      list.push(rejection);
+      map.set(rejection.assetId, list);
     }
     return map;
   }, [data?.rejections]);
+  const activeRejectionByAsset = useMemo(() => {
+    const map = new Map<string, Rejection>();
+    for (const [assetId, rejections] of activeRejectionsByAsset) {
+      if (rejections[0]) map.set(assetId, rejections[0]);
+    }
+    return map;
+  }, [activeRejectionsByAsset]);
   const activeShotRejections = (data?.rejections ?? []).filter((r) => !r.resolved);
   const activeKeyframeRejections = activeShotRejections.filter((r) => r.mediaKind !== "video");
   const activeVideoRejections = activeShotRejections.filter((r) => r.mediaKind === "video");
+  const cancelRejections = async (asset: Asset) => {
+    const rejections = activeRejectionsByAsset.get(asset.id) ?? [];
+    if (rejections.length === 0) return;
+    const setCurrentError = asset.kind === "video" ? setVideoAssetError : setKeyframeAssetError;
+    setCurrentError("");
+    try {
+      await Promise.all(rejections.map((rejection) => api.resolveRejection(rejection.id, true)));
+      if (asset.kind === "video") window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+      reload();
+    } catch (e) {
+      setCurrentError(e instanceof Error ? e.message : String(e));
+    }
+  };
   const rejectingLabel = rejectingAsset?.kind === "video" ? "视频" : "关键帧总图";
   const jimengStateCopy = jimengTask ? {
     awaiting_browser: {
@@ -4567,6 +4637,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               rejectedReason={activeRejectionByAsset.get(a.id)?.reason}
               onPick={() => void pick(a)}
               onReject={() => { setRejectingAsset(a); setRejectReason(""); setRejectError(""); }}
+              onUnreject={() => void cancelRejections(a)}
             />
           ))}
         </div>
@@ -4625,6 +4696,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               rejectedReason={activeRejectionByAsset.get(a.id)?.reason}
               onPick={() => void pick(a)}
               onReject={() => { setRejectingAsset(a); setRejectReason(""); setRejectError(""); }}
+              onUnreject={() => void cancelRejections(a)}
             />
           ))}
         </div>
@@ -4679,7 +4751,7 @@ function RejectionListCard({
           <span>• {r.reason}</span>
           <span className="row" style={{ gap: 6 }}>
             <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
-              onClick={() => void api.resolveRejection(r.id, true).then(onChanged)}>标记已解决</button>
+              onClick={() => void api.resolveRejection(r.id, true).then(onChanged)}>取消驳回</button>
             <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
               onClick={() => void api.deleteRejection(r.id).then(onChanged)}>删除</button>
           </span>
@@ -4740,12 +4812,13 @@ function JobRow({ job }: { job: Job }) {
 }
 
 function AssetCard({
-  asset, onPick, rejectedReason, onReject,
+  asset, onPick, rejectedReason, onReject, onUnreject,
 }: {
   asset: Asset;
   onPick: () => void;
   rejectedReason?: string;
   onReject?: () => void;
+  onUnreject?: () => void;
 }) {
   const [viewing, setViewing] = useState(false);
   const url = `/api/assets/${asset.id}/file`;
@@ -4776,6 +4849,9 @@ function AssetCard({
             {!rejected && onReject && (
               <button className="ghost" style={{ padding: "2px 8px" }} onClick={onReject}>驳回</button>
             )}
+            {rejected && onUnreject && (
+              <button className="ghost" style={{ padding: "2px 8px" }} onClick={onUnreject}>取消驳回</button>
+            )}
             {asset.kind === "image" && (
               <button className="ghost" style={{ padding: "2px 8px" }} onClick={() => setViewing(true)}>看全图</button>
             )}
@@ -4793,6 +4869,9 @@ function AssetCard({
           kind={asset.kind}
           title={asset.kind === "image" ? "关键帧总图" : "视频"}
           meta={`${asset.width}×${asset.height}${asset.bytes ? ` · ${(asset.bytes / 1024 / 1024).toFixed(2)}MB` : ""}${asset.selected ? " · 已优选" : ""}`}
+          actions={rejected && onUnreject ? (
+            <button className="primary" onClick={() => { setViewing(false); onUnreject(); }}>取消驳回</button>
+          ) : null}
           onClose={() => setViewing(false)}
         />
       )}

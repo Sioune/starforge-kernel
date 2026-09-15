@@ -210,7 +210,7 @@ CREATE TABLE IF NOT EXISTS shot_asset_refs (
 CREATE TABLE IF NOT EXISTS asset_events (
   id               TEXT PRIMARY KEY,
   item_id          TEXT NOT NULL REFERENCES asset_items(id) ON DELETE CASCADE,
-  action           TEXT NOT NULL,   -- approved | unapproved | rejected | candidate_deleted
+  action           TEXT NOT NULL,   -- approved | unapproved | rejected | rejection_cancelled | rejection_restored | candidate_deleted
   asset_id         TEXT,            -- 本次动作针对的候选图
   previous_asset_id TEXT,           -- 被替换掉的上一张正式版（批准时用）
   reason           TEXT NOT NULL DEFAULT '',

@@ -290,7 +290,7 @@ export type ShotAssetRef = {
 
 export type AssetEvent = {
   id: string; itemId: string;
-  action: "approved" | "unapproved" | "rejected" | "candidate_deleted";
+  action: "approved" | "unapproved" | "rejected" | "candidate_deleted" | "rejection_cancelled" | "rejection_restored";
   assetId: string | null; previousAssetId: string | null;
   reason: string; actor: string; createdAt: string;
 };

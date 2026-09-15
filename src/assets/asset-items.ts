@@ -524,8 +524,36 @@ export function addRejection(input: {
 }
 
 export function setRejectionResolved(id: string, resolved: boolean): boolean {
-  if (!get<{ id: string }>("SELECT id FROM asset_rejections WHERE id = ?", id)) return false;
+  const rejection = get<{ target_type: string; target_id: string; asset_id: string | null }>(
+    "SELECT target_type, target_id, asset_id FROM asset_rejections WHERE id = ?",
+    id,
+  );
+  if (!rejection) return false;
   run("UPDATE asset_rejections SET resolved = ? WHERE id = ?", resolved ? 1 : 0, id);
+
+  if (rejection.target_type === "asset-item") {
+    logAssetEvent({
+      itemId: rejection.target_id,
+      action: resolved ? "rejection_cancelled" : "rejection_restored",
+      assetId: rejection.asset_id ?? undefined,
+      reason: resolved ? "取消驳回，保留驳回记录并恢复候选可审核状态" : "恢复驳回，重新加入需避免清单",
+    });
+
+    if (!resolved) {
+      refreshStatusAfterRejection(rejection.target_id);
+    } else {
+      const item = getAssetItem(rejection.target_id);
+      const rejectedIds = new Set(
+        listRejections("asset-item", rejection.target_id)
+          .filter((r) => !r.resolved && r.assetId)
+          .map((r) => r.assetId as string),
+      );
+      const usable = listAssetsByItem(rejection.target_id).filter((candidate) => !rejectedIds.has(candidate.id));
+      if (item?.status === "draft" && usable.length > 0) {
+        run("UPDATE asset_items SET status = 'generated', updated_at = ? WHERE id = ?", nowIso(), rejection.target_id);
+      }
+    }
+  }
   return true;
 }
 
@@ -665,7 +693,7 @@ export function unapproveAssetItem(
 export type AssetEvent = {
   id: string;
   itemId: string;
-  action: "approved" | "unapproved" | "rejected" | "candidate_deleted";
+  action: "approved" | "unapproved" | "rejected" | "candidate_deleted" | "rejection_cancelled" | "rejection_restored";
   assetId: string | null;
   previousAssetId: string | null;
   reason: string;
