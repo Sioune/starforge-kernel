@@ -31,6 +31,8 @@ export type Shot = {
   keyframePanels: ShotPanel[];
   /** AI 写的生视频提示词（动作与运镜） */
   videoPrompt: string;
+  /** 生成/保存这份视频提示词时选择的视频模型。 */
+  videoPromptModel: string;
   specJson: string; createdAt: string; updatedAt: string;
 };
 export type Asset = {
@@ -52,7 +54,7 @@ type EpisodeRow = {
 type ShotRow = {
   id: string; episode_id: string; code: string; title: string; ord: number; duration_ms: number;
   prompt: string; negative_prompt: string; spec_json: string;
-  keyframe_prompt: string; keyframe_panels_json: string; video_prompt: string; created_at: string; updated_at: string;
+  keyframe_prompt: string; keyframe_panels_json: string; video_prompt: string; video_prompt_model: string; created_at: string; updated_at: string;
 };
 type AssetRow = {
   id: string; job_id: string | null; shot_id: string | null; kind: string; mime: string; path: string;
@@ -81,6 +83,7 @@ const shot = (r: ShotRow): Shot => ({
   keyframePrompt: r.keyframe_prompt ?? "",
   keyframePanels: fromJson<ShotPanel[]>(r.keyframe_panels_json, []),
   videoPrompt: r.video_prompt ?? "",
+  videoPromptModel: r.video_prompt_model ?? "",
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
 const asset = (r: AssetRow): Asset => ({
@@ -191,7 +194,7 @@ export function listShots(episodeId: string): Shot[] {
 export function createShot(input: {
   episodeId: string; code?: string; title: string; ord?: number; durationMs?: number;
   prompt?: string; negativePrompt?: string; specJson?: string;
-  keyframePrompt?: string; keyframePanels?: ShotPanel[]; videoPrompt?: string;
+  keyframePrompt?: string; keyframePanels?: ShotPanel[]; videoPrompt?: string; videoPromptModel?: string;
 }): Shot {
   const now = nowIso();
   const id = newId("sht");
@@ -202,11 +205,11 @@ export function createShot(input: {
   const code = input.code?.trim() || `SH${String(ord).padStart(3, "0")}`;
   run(
     `INSERT INTO shots (id, episode_id, code, title, ord, duration_ms, prompt, negative_prompt, spec_json,
-                          keyframe_prompt, keyframe_panels_json, video_prompt, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                          keyframe_prompt, keyframe_panels_json, video_prompt, video_prompt_model, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id, input.episodeId, code, input.title, ord, input.durationMs ?? 5000,
     input.prompt ?? "", input.negativePrompt ?? "", input.specJson ?? "",
-    input.keyframePrompt ?? "", toJson(input.keyframePanels ?? []), input.videoPrompt ?? "", now, now,
+    input.keyframePrompt ?? "", toJson(input.keyframePanels ?? []), input.videoPrompt ?? "", input.videoPromptModel ?? "", now, now,
   );
   return shot(get<ShotRow>("SELECT * FROM shots WHERE id=?", id)!);
 }
@@ -219,14 +222,16 @@ export function updateShot(id: string, input: Partial<Omit<Shot, "id" | "episode
   if (!current) return undefined;
   run(
     `UPDATE shots SET code=?, title=?, ord=?, duration_ms=?, prompt=?, negative_prompt=?,
-                        keyframe_prompt=?, keyframe_panels_json=?, video_prompt=?, updated_at=?
+                        keyframe_prompt=?, keyframe_panels_json=?, video_prompt=?, video_prompt_model=?, updated_at=?
      WHERE id=?`,
     input.code ?? current.code, input.title ?? current.title, input.ord ?? current.ord,
     input.durationMs ?? current.durationMs, input.prompt ?? current.prompt,
     input.negativePrompt ?? current.negativePrompt,
     input.keyframePrompt ?? current.keyframePrompt,
     toJson(input.keyframePanels ?? current.keyframePanels),
-    input.videoPrompt ?? current.videoPrompt, nowIso(), id,
+    input.videoPrompt ?? current.videoPrompt,
+    input.videoPromptModel ?? current.videoPromptModel,
+    nowIso(), id,
   );
   return getShot(id);
 }

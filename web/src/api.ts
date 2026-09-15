@@ -90,7 +90,7 @@ export type ShotPanel = {
 export type Shot = {
   id: string; episodeId: string; code: string; title: string; ord: number;
   durationMs: number; prompt: string; negativePrompt: string; specJson: string;
-  keyframePrompt: string; keyframePanels: ShotPanel[]; videoPrompt: string;
+  keyframePrompt: string; keyframePanels: ShotPanel[]; videoPrompt: string; videoPromptModel: string;
   /** 剧集接口附加：该分镜是否已有优选视频，用于左侧导航状态点。 */
   hasPreferredVideo?: boolean;
 };
@@ -447,7 +447,7 @@ export type ReferencePackingSlot = {
 export type ReferencePackingPreview = {
   version: 1; profileId: string; profileLabel: string; maxReferences: number;
   logicalCount: number; physicalCount: number; strategy: "individual" | "merged";
-  slots: ReferencePackingSlot[]; warnings: string[];
+  manifest: string; slots: ReferencePackingSlot[]; warnings: string[];
 };
 export type ReferencePackingResponse = {
   preview: ReferencePackingPreview;
@@ -562,10 +562,10 @@ export const api = {
     call<{ result: { createdItems: number; addedRefs: number; createdUids: string[]; skipped: { shotCode: string; name: string; reason: string }[] } }>(
       "POST", `/api/episodes/${episodeId}/mount-assets/apply`, { plan },
     ),
-  writePrompt: (shotId: string, target: "keyframe" | "video", profileId?: string) =>
-    call<WrittenPrompt>("POST", `/api/shots/${shotId}/write-prompt`, { target, profileId }),
-  queueCodexPrompt: (shotId: string, target: "keyframe" | "video", profileId?: string) =>
-    call<{ job: Job }>("POST", `/api/shots/${shotId}/write-prompt/codex`, { target, profileId }),
+  writePrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
+    call<WrittenPrompt>("POST", `/api/shots/${shotId}/write-prompt`, { target, profileId, videoModel, videoProfileId }),
+  queueCodexPrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
+    call<{ job: Job }>("POST", `/api/shots/${shotId}/write-prompt/codex`, { target, profileId, videoModel, videoProfileId }),
   codexPromptTask: (shotId: string, jobId: string) =>
     call<CodexPromptTask>("GET", `/api/shots/${shotId}/write-prompt/codex/${jobId}`),
   addShotAssetRef: (shotId: string, body: { itemId: string; role: string }) =>

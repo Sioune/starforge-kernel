@@ -28,7 +28,7 @@ import {
 } from "./assets/asset-mounting.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
-  VIDEO_PROMPT_OUTPUT_SCHEMA, writeShotPrompt, type PromptTarget,
+  stripManagedVideoPrompt, VIDEO_PROMPT_OUTPUT_SCHEMA, writeShotPrompt, type PromptTarget,
 } from "./shots/prompt-writer.ts";
 import { askAssemblyAdvisor, directorEvidenceFile, listAssemblyAiMessages, runSafeAssemblyDirector } from "./assembly/advisor.ts";
 import {
@@ -1230,8 +1230,14 @@ api.get("/shots/:id", (c) => {
 });
 
 api.patch("/shots/:id", async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as Record<string, never>;
-  const updated = updateShot(c.req.param("id"), body);
+  const body = (await c.req.json().catch(() => ({}))) as {
+    videoPrompt?: string;
+    videoPromptModel?: string;
+  } & Record<string, unknown>;
+  const patch = body.videoPrompt === undefined
+    ? body
+    : { ...body, videoPrompt: stripManagedVideoPrompt(body.videoPrompt) };
+  const updated = updateShot(c.req.param("id"), patch as never);
   if (!updated) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   return c.json({ ok: true, shot: updated });
 });
@@ -1874,10 +1880,16 @@ function resolveGenerationPrompt(
 api.post("/shots/:id/write-prompt", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
-  const body = (await c.req.json().catch(() => ({}))) as { target?: string; profileId?: string };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string;
+  };
   const target = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
-  const result = await writeShotPrompt(shot.id, target, { profileId: body.profileId });
+  const result = await writeShotPrompt(shot.id, target, {
+    profileId: body.profileId,
+    videoModel: target === "video" ? body.videoModel : undefined,
+    videoProfileId: target === "video" ? body.videoProfileId : undefined,
+  });
   if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
   return c.json({ ok: true, ...result.result });
 });
@@ -1888,6 +1900,7 @@ type CodexPromptJobOptions = {
   promptTarget?: PromptTarget;
   promptAttempt?: number;
   videoReferenceManifest?: string;
+  videoPromptModel?: string;
 };
 
 function repairCodexPromptWritingPrompt(target: PromptTarget, issue: string): string {
@@ -1913,7 +1926,9 @@ function stripLegacyImageReferenceContract(prompt: string): string {
 api.post("/shots/:id/write-prompt/codex", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
-  const body = (await c.req.json().catch(() => ({}))) as { target?: string; profileId?: string };
+  const body = (await c.req.json().catch(() => ({}))) as {
+    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string;
+  };
   const target: PromptTarget | null = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
   const profileId = body.profileId ?? "text-codex-local";
@@ -1922,7 +1937,10 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
   if (profile.adapter !== "codex-agent" || profile.capability !== "text") {
     return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
   }
-  const prepared = prepareShotPromptRequest(shot.id, target);
+  const prepared = prepareShotPromptRequest(shot.id, target, {
+    videoModel: target === "video" ? body.videoModel : undefined,
+    videoProfileId: target === "video" ? body.videoProfileId : undefined,
+  });
   if (!prepared.ok) return c.json({ ok: false, error: prepared.error }, 400);
   const request = prepared.request;
   const result = createJob({
@@ -1940,6 +1958,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
         promptTarget: target,
         promptAttempt: 0,
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
+        videoPromptModel: target === "video" ? request.videoModel : undefined,
       },
     },
   });
@@ -1975,6 +1994,7 @@ api.get("/shots/:id/write-prompt/codex/:jobId", (c) => {
     text,
     job.profileLabel,
     requestOptions.videoReferenceManifest,
+    requestOptions.videoPromptModel,
   );
   if (!parsed.ok) {
     if ((requestOptions.promptAttempt ?? 0) < 1) {
@@ -2734,9 +2754,7 @@ api.post("/shots/:id/generate", async (c) => {
   // 手动模式保存的 videoPrompt 自带参考图作业单；自动调用前先移除旧清单，
   // 再按本次实际 referenceImages 顺序重写，避免图号漂移或重复说明。
   const promptWithoutManualManifest = capability === "video"
-    ? basePrompt
-        .split(/\n\n?【参考图上传顺序与作用/)[0]
-        .replace(/\n?【实际参考附件映射（系统自动编排：[\s\S]*$/u, "")
+    ? stripManagedVideoPrompt(basePrompt)
     : basePrompt;
   const avoidBlock = capability === "image"
     ? composeAvoidBlock("shot", shot.id, "image").block

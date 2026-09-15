@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS shots (
   keyframe_prompt TEXT NOT NULL DEFAULT '',
   keyframe_panels_json TEXT NOT NULL DEFAULT '[]',
   video_prompt    TEXT NOT NULL DEFAULT '',
+  video_prompt_model TEXT NOT NULL DEFAULT '',
   created_at      TEXT NOT NULL,
   updated_at      TEXT NOT NULL,
   UNIQUE (episode_id, code)

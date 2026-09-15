@@ -126,6 +126,17 @@ function ErrorLine({ text }: { text: string }) {
   return <div className="err-box">{text}</div>;
 }
 
+function stripClientReferenceManifests(prompt: string): string {
+  let current = prompt;
+  const pattern = /\n?【(?:实际参考附件映射|参考图上传顺序与作用)[^】]*】[\s\S]*?(?=\n【(?:必须优先规避|实际参考附件映射|参考图上传顺序与作用)|$)/gu;
+  let next = current.replace(pattern, "");
+  while (next !== current) {
+    current = next;
+    next = current.replace(pattern, "");
+  }
+  return current.trimEnd();
+}
+
 function ReferencePackingPreviewCard({ result, error }: {
   result: ReferencePackingResponse | null;
   error: string;
@@ -2428,7 +2439,7 @@ function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void }) {
   }, [shot.specJson]);
   const [prompt, setPrompt] = useState(shot.prompt);
   const [keyframePrompt, setKeyframePrompt] = useState(shot.keyframePrompt || spec?.imagePrompt || "");
-  const [videoPrompt, setVideoPrompt] = useState(shot.videoPrompt || spec?.videoPrompt || "");
+  const [videoPrompt, setVideoPrompt] = useState(stripClientReferenceManifests(shot.videoPrompt || spec?.videoPrompt || ""));
   const [saving, setSaving] = useState(false);
   const [note, setNote] = useState("");
   const [error, setError] = useState("");
@@ -2436,7 +2447,7 @@ function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void }) {
   useEffect(() => {
     setPrompt(shot.prompt);
     setKeyframePrompt(shot.keyframePrompt || spec?.imagePrompt || "");
-    setVideoPrompt(shot.videoPrompt || spec?.videoPrompt || "");
+    setVideoPrompt(stripClientReferenceManifests(shot.videoPrompt || spec?.videoPrompt || ""));
     setNote("");
     setError("");
   }, [shot.id, shot.prompt, shot.keyframePrompt, shot.videoPrompt, spec?.imagePrompt, spec?.videoPrompt]);
@@ -3786,6 +3797,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [textOutput, setTextOutput] = useState("");
   const [keyframePrompt, setKeyframePrompt] = useState("");
   const [videoPrompt, setVideoPrompt] = useState("");
+  const [videoPromptModelDraft, setVideoPromptModelDraft] = useState("");
   const [panels, setPanels] = useState<PromptPanel[]>([]);
   const [promptProfileId, setPromptProfileId] = useEnginePreference("kernel.engine.shot-prompt.text", "text-codex-local");
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.keyframe.image", "image-codex-local");
@@ -3794,7 +3806,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     "kernel.engine.video.jimeng-model",
     JIMENG_VIDEO_MODELS[0],
   );
-  const [codexPromptJob, setCodexPromptJob] = useState<{ id: string; target: "keyframe" | "video" } | null>(null);
+  const [codexPromptJob, setCodexPromptJob] = useState<{ id: string; target: "keyframe" | "video"; videoModel?: string } | null>(null);
   const [keyframeWriteNote, setKeyframeWriteNote] = useState("");
   const [videoWriteNote, setVideoWriteNote] = useState("");
   const [jimengTask, setJimengTask] = useState<JimengBrowserTask | null>(null);
@@ -3824,6 +3836,13 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const videoUsesJimeng = selectedVideoProfile?.adapter === "jimeng-browser" || videoProfileId === "video-jimeng-browser";
   const selectedJimengVideoModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengVideoModel)
     ?? JIMENG_VIDEO_MODELS[0];
+  const currentVideoModel = videoUsesJimeng
+    ? selectedJimengVideoModel
+    : String(selectedVideoProfile?.config.model ?? "");
+  const videoPromptModelChanged = Boolean(
+    videoPromptModelDraft && currentVideoModel && videoPromptModelDraft !== currentVideoModel,
+  );
+  const videoPromptModelUnknown = Boolean(videoPrompt.trim() && !videoPromptModelDraft && currentVideoModel);
   const latestJimengJob = data?.jobs.find((job) => job.adapter === "jimeng-browser");
   const activeJimengJob = data?.jobs.find((job) =>
     job.adapter === "jimeng-browser" && (job.status === "queued" || job.status === "running"),
@@ -3867,7 +3886,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     if (data && promptLoaded.current !== data.shot.id) {
       setPrompt(data.shot.prompt);
       setKeyframePrompt(data.shot.keyframePrompt ?? "");
-      setVideoPrompt(data.shot.videoPrompt ?? "");
+      setVideoPrompt(stripClientReferenceManifests(data.shot.videoPrompt ?? ""));
+      setVideoPromptModelDraft(data.shot.videoPromptModel ?? "");
       setPanels(data.shot.keyframePanels ?? []);
       setPromptError("");
       setKeyframeError("");
@@ -4040,17 +4060,32 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     setCodexPromptJob(null);
     try {
       if (promptUsesCodex) {
-        const queued = await api.queueCodexPrompt(shotId, target, promptProfileId || undefined);
-        setCodexPromptJob({ id: queued.job.id, target });
+        const videoModel = target === "video" ? currentVideoModel : undefined;
+        const queued = await api.queueCodexPrompt(
+          shotId,
+          target,
+          promptProfileId || undefined,
+          videoModel,
+          target === "video" ? videoProfileId : undefined,
+        );
+        setCodexPromptJob({ id: queued.job.id, target, videoModel });
         setCurrentNote(`已交给本机 Codex 编写${target === "keyframe" ? "关键帧" : "视频"}提示词，正在后台执行。`);
         return;
       }
-      const res = await api.writePrompt(shotId, target, promptProfileId || undefined);
+      const videoModel = target === "video" ? currentVideoModel : undefined;
+      const res = await api.writePrompt(
+        shotId,
+        target,
+        promptProfileId || undefined,
+        videoModel,
+        target === "video" ? videoProfileId : undefined,
+      );
       if (target === "keyframe") {
         setKeyframePrompt(res.prompt);
         setPanels(res.panels ?? []);
       } else {
         setVideoPrompt(res.prompt);
+        setVideoPromptModelDraft(videoModel ?? "");
       }
       reload();
     } catch (e) {
@@ -4077,7 +4112,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           return;
         }
         if (task.status === "retrying") {
-          setCodexPromptJob({ id: task.job.id, target });
+          setCodexPromptJob({ id: task.job.id, target, videoModel: codexPromptJob.videoModel });
           setCurrentNote(task.note ?? "Codex 正在根据校验结果修正提示词。");
           return;
         }
@@ -4089,6 +4124,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
             setPanels(task.result.panels ?? []);
           } else {
             setVideoPrompt(task.result.prompt);
+            setVideoPromptModelDraft(codexPromptJob.videoModel ?? currentVideoModel);
           }
           setCurrentNote(`Codex 已完成并通过校验。请复核后点击“保存提示词”。`);
           return;
@@ -4127,19 +4163,24 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   };
   const saveVideoPrompt = async () => {
     setBusyKind("save-video"); setVideoError("");
-    try { await api.updateShot(shotId, { videoPrompt }); reload(); }
+    try {
+      await api.updateShot(shotId, { videoPrompt, videoPromptModel: currentVideoModel });
+      setVideoPromptModelDraft(currentVideoModel);
+      reload();
+    }
     catch (e) { setVideoError(e instanceof Error ? e.message : String(e)); }
     finally { setBusyKind(""); }
   };
 
   const copyVideoPrompt = async () => {
     if (!videoPrompt.trim()) return;
+    const copyText = stripClientReferenceManifests(videoPrompt) + (videoPacking.data?.preview.manifest ?? "");
     try {
-      await navigator.clipboard.writeText(videoPrompt);
+      await navigator.clipboard.writeText(copyText);
     } catch {
       // 某些本地浏览器上下文没有 Clipboard API，用临时 textarea 兜底。
       const area = document.createElement("textarea");
-      area.value = videoPrompt;
+      area.value = copyText;
       area.style.position = "fixed";
       area.style.opacity = "0";
       document.body.appendChild(area);
@@ -4546,8 +4587,19 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         <ReferencePackingPreviewCard result={videoPacking.data} error={videoPacking.error} />
         <textarea value={videoPrompt} onChange={(e) => setVideoPrompt(e.target.value)}
           placeholder="点右上角「AI 写视频提示词」，或直接手写这一镜怎么动…" />
+        {(videoPromptModelChanged || videoPromptModelUnknown) && (
+          <div className="prompt-write-note" style={{ marginTop: 8 }}>
+            {videoPromptModelChanged
+              ? <>当前提示词保存于 <strong>{videoPromptModelDraft}</strong>，但当前选择的是 <strong>{currentVideoModel}</strong>。</>
+              : <>这份旧提示词尚未记录所属模型，当前选择的是 <strong>{currentVideoModel}</strong>。</>}
+            参考图会在提交时按当前模型重新编排；建议用当前模型重写提示词后再生成。
+            <button className="ghost" style={{ marginLeft: 10, padding: "2px 8px", fontSize: 12 }}
+              disabled={busyKind !== ""}
+              onClick={() => void writePrompt("video")}>按当前模型重写</button>
+          </div>
+        )}
         <div className="row" style={{ marginTop: 10, flexWrap: "wrap" }}>
-          <button disabled={busyKind !== "" || videoPrompt === data?.shot.videoPrompt}
+          <button disabled={busyKind !== "" || (videoPrompt === data?.shot.videoPrompt && videoPromptModelDraft === data?.shot.videoPromptModel)}
             onClick={() => void saveVideoPrompt()}>
             {busyKind === "save-video" ? "保存中…" : "保存提示词"}
           </button>

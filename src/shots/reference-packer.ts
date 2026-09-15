@@ -32,6 +32,8 @@ export type ReferencePackingPreview = {
   physicalCount: number;
   /** individual = 原图逐张直传；merged = 超出模型上限后启用机械拼版。 */
   strategy: "individual" | "merged";
+  /** 与当前物理附件顺序一致的提示词清单，可直接附加到手动复制的提示词。 */
+  manifest: string;
   slots: ReferencePackingSlot[];
   warnings: string[];
 };
@@ -207,16 +209,22 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
   const indexed = references.map((ref, index) => ({ ref, index }));
   if (references.length <= maxReferences) {
     const individual = indexed.map(({ ref, index }) => individualSlot(ref, index));
-    return {
-      version: 1,
+    const slots = individual.map(({ references: _references, boardKind: _boardKind, ...slot }) => slot);
+    const preview = {
+      version: 1 as const,
       profileId: profile.id,
       profileLabel: profile.label,
       maxReferences,
       logicalCount: references.length,
       physicalCount: individual.length,
-      strategy: "individual",
-      slots: individual.map(({ references: _references, boardKind: _boardKind, ...slot }) => slot),
-      warnings: [],
+      strategy: "individual" as const,
+      manifest: "",
+      slots,
+      warnings: [] as string[],
+    };
+    return {
+      ...preview,
+      manifest: buildReferencePackingManifest(preview),
       plannedSlots: individual,
     };
   }
@@ -350,16 +358,21 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     warnings.push(`供应商最多接收 ${maxReferences} 张，但关键参考至少需要 ${compacted.length} 张；提交时将阻止任务，不会静默丢弃资产。`);
   }
 
-  return {
-    version: 1,
+  const preview = {
+    version: 1 as const,
     profileId: profile.id,
     profileLabel: profile.label,
     maxReferences,
     logicalCount: references.length,
     physicalCount: compacted.length,
-    strategy: "merged",
+    strategy: "merged" as const,
+    manifest: "",
     slots: compacted.map(({ references: _references, boardKind: _boardKind, ...slot }) => slot),
     warnings,
+  };
+  return {
+    ...preview,
+    manifest: buildReferencePackingManifest(preview),
     plannedSlots: compacted,
   };
 }
@@ -537,9 +550,11 @@ export function packReferenceBundle(request: WorkerRequest, profile: ProviderPro
       logicalCount: plan.logicalCount,
       physicalCount: plan.physicalCount,
       strategy: plan.strategy,
+      manifest: "",
       slots: packedSlots,
       warnings: plan.warnings,
     };
+    preview.manifest = buildReferencePackingManifest(preview);
     const prompt = request.prompt.replace(/\n?【实际参考附件映射（系统自动编排：[\s\S]*$/u, "")
       + buildReferencePackingManifest(preview);
     return {

@@ -1,7 +1,7 @@
 import { invokeText } from "../engine/invoke.ts";
 import { getDrama, getEpisode, getShot, updateShot, type Shot, type ShotPanel } from "../domain.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
-import { composeAvoidBlock } from "../assets/asset-items.ts";
+import { composeAvoidBlock, stripAvoidBlock } from "../assets/asset-items.ts";
 import { buildImageReferenceContract, planShotReferences } from "./reference-plan.ts";
 import { resolveProfile } from "../providers/registry.ts";
 import type { ProviderProfile } from "../providers/types.ts";
@@ -379,6 +379,7 @@ export type PreparedShotPromptRequest = {
   systemPrompt: string;
   outputSchema: unknown;
   aspectRatio: string;
+  videoModel: string;
   imageReferenceContract: string;
   avoidBlock: string;
   videoReferencePlan?: ReturnType<typeof planShotReferences>;
@@ -402,10 +403,13 @@ function videoReferencePackingManifest(
   aspectRatio: string,
   faceGridEnabled: boolean,
   referencePlan: ReturnType<typeof planShotReferences> | undefined,
+  videoModel = "",
+  videoProfileId = "",
 ): string {
   if (!referencePlan) return "";
   const selection = resolveProfile({
     capability: "video",
+    profileId: videoProfileId || undefined,
     needs: {
       aspectRatio,
       durationSeconds: Math.round(shot.durationMs / 1000),
@@ -413,16 +417,29 @@ function videoReferencePackingManifest(
     },
   });
   const profile = selection.ok ? selection.profile : MANUAL_VIDEO_PROFILE;
-  const preview = planReferencePacking({ prompt: "", referenceImages: referencePlan.references }, profile);
+  const preview = planReferencePacking({
+    prompt: "",
+    referenceImages: referencePlan.references,
+    options: videoModel ? { model: videoModel } : {},
+  }, profile);
   return buildReferencePackingManifest(preview);
 }
 
-function replaceReferenceManifest(prompt: string, manifest: string): string {
-  const withoutOldManifest = prompt
-    .split(/\n\n?【参考图上传顺序与作用/)[0]
-    .replace(/\n?【实际参考附件映射（系统自动编排：[\s\S]*$/u, "")
-    .trimEnd();
-  return withoutOldManifest + manifest;
+/** 移除系统动态生成的参考图附件清单，避免模型切换后残留旧编号。 */
+export function stripReferenceManifests(prompt: string): string {
+  let current = prompt;
+  const pattern = /\n?【(?:实际参考附件映射|参考图上传顺序与作用)[^】]*】[\s\S]*?(?=\n【(?:必须优先规避|实际参考附件映射|参考图上传顺序与作用)|$)/gu;
+  let next = current.replace(pattern, "");
+  while (next !== current) {
+    current = next;
+    next = current.replace(pattern, "");
+  }
+  return current.trimEnd();
+}
+
+/** 视频提示词的语义正文与系统动态区块分离；保存和提交时不会固化旧模型编号。 */
+export function stripManagedVideoPrompt(prompt: string): string {
+  return stripAvoidBlock(stripReferenceManifests(prompt)).trim();
 }
 
 type PromptWriterResult =
@@ -430,7 +447,11 @@ type PromptWriterResult =
   | { ok: false; error: { code: string; message: string } };
 
 /** 构建可交给同步模型或 Codex 后台任务的完整写作请求，但不调用模型、不写入分镜。 */
-export function prepareShotPromptRequest(shotId: string, target: PromptTarget):
+export function prepareShotPromptRequest(
+  shotId: string,
+  target: PromptTarget,
+  options: { videoModel?: string; videoProfileId?: string } = {},
+):
   | { ok: true; request: PreparedShotPromptRequest }
   | { ok: false; error: { code: string; message: string } } {
   const shot = getShot(shotId);
@@ -479,6 +500,8 @@ export function prepareShotPromptRequest(shotId: string, target: PromptTarget):
       aspectRatio,
       Boolean(drama?.faceGridEnabled),
       videoReferencePlan,
+      options.videoModel,
+      options.videoProfileId,
     );
   }
 
@@ -487,6 +510,9 @@ export function prepareShotPromptRequest(shotId: string, target: PromptTarget):
     shotContext(shot, aspectRatio),
     "",
     target === "video" ? keyframePanelContext(shot) : "",
+    "",
+    target === "video" && options.videoModel ? `# 当前视频模型\n${options.videoModel}` : "",
+    target === "video" && options.videoModel ? `参考图编排：${videoReferenceManifest}` : "",
     "",
     "# 本镜已挂载的资产（关键帧总图会作为参考图传入）",
     assets.text,
@@ -507,6 +533,7 @@ export function prepareShotPromptRequest(shotId: string, target: PromptTarget):
       systemPrompt: target === "keyframe" ? SYSTEM_KEYFRAME : SYSTEM_VIDEO,
       outputSchema: target === "keyframe" ? KEYFRAME_PROMPT_OUTPUT_SCHEMA : VIDEO_PROMPT_OUTPUT_SCHEMA,
       aspectRatio,
+      videoModel: options.videoModel ?? "",
       imageReferenceContract,
       avoidBlock,
       videoReferencePlan,
@@ -522,8 +549,9 @@ export function parseShotPromptOutput(
   text: string,
   profileLabel?: string,
   videoReferenceManifestOverride?: string,
+  videoModelOverride?: string,
 ): PromptWriterResult {
-  const prepared = prepareShotPromptRequest(shotId, target);
+  const prepared = prepareShotPromptRequest(shotId, target, { videoModel: videoModelOverride });
   if (!prepared.ok) return prepared;
   const context = prepared.request;
   let parsed: { prompt?: string; panels?: PromptPanel[] };
@@ -555,17 +583,14 @@ export function parseShotPromptOutput(
       error: { code: "VIDEO_PROMPT_INVALID", message: `视频提示词未通过台词/区域校验：${issues.join("；")}` },
     };
   }
-  const finalPrompt = replaceReferenceManifest(
-    prompt,
-    videoReferenceManifestOverride ?? context.videoReferenceManifest,
-  ) + context.avoidBlock;
+  const finalPrompt = stripManagedVideoPrompt(prompt) + context.avoidBlock;
   return { ok: true, result: { target, prompt: finalPrompt, profileLabel } };
 }
 
 export async function writeShotPrompt(
   shotId: string,
   target: PromptTarget,
-  options: { profileId?: string } = {},
+  options: { profileId?: string; videoModel?: string; videoProfileId?: string } = {},
 ): Promise<{ ok: true; result: WrittenPrompt } | { ok: false; error: { code: string; message: string } }> {
   const shot = getShot(shotId);
   if (!shot) return { ok: false, error: { code: "SHOT_NOT_FOUND", message: "分镜不存在" } };
@@ -621,6 +646,8 @@ export async function writeShotPrompt(
       aspectRatio,
       Boolean(drama?.faceGridEnabled),
       videoReferencePlan,
+      options.videoModel,
+      options.videoProfileId,
     );
   }
 
@@ -629,6 +656,9 @@ export async function writeShotPrompt(
     shotContext(shot, aspectRatio),
     "",
     target === "video" ? keyframePanelContext(shot) : "",
+    "",
+    target === "video" && options.videoModel ? `# 当前视频模型\n${options.videoModel}` : "",
+    target === "video" && options.videoModel ? `参考图编排：${videoReferenceManifest}` : "",
     "",
     "# 本镜已挂载的资产（关键帧总图会作为参考图传入）",
     assets.text,
@@ -722,7 +752,7 @@ export async function writeShotPrompt(
   // 第一备选方案：手动上传第三方平台时，复制的提示词必须自带语义图板作业单。
   // 附件与板内编号使用和自动 API 相同的 reference packing，不靠用户二次核对。
   // 历史视频驳回理由放在最末尾，保证手动复制和自动调用都能看到同一组硬约束。
-  const finalPrompt = replaceReferenceManifest(prompt, videoReferenceManifest) + avoidBlock;
-  updateShot(shotId, { videoPrompt: finalPrompt });
+  const finalPrompt = stripManagedVideoPrompt(prompt) + avoidBlock;
+  updateShot(shotId, { videoPrompt: finalPrompt, videoPromptModel: options.videoModel ?? "" });
   return { ok: true, result: { target, prompt: finalPrompt, profileLabel: invoked.profileLabel } };
 }

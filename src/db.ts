@@ -133,6 +133,43 @@ ensureColumn("dramas", "face_grid_enabled", "face_grid_enabled INTEGER NOT NULL 
 ensureColumn("shots", "keyframe_prompt", "keyframe_prompt TEXT NOT NULL DEFAULT ''");
 ensureColumn("shots", "keyframe_panels_json", "keyframe_panels_json TEXT NOT NULL DEFAULT '[]'");
 ensureColumn("shots", "video_prompt", "video_prompt TEXT NOT NULL DEFAULT ''");
+ensureColumn("shots", "video_prompt_model", "video_prompt_model TEXT NOT NULL DEFAULT ''");
+
+function cleanManagedVideoPrompt(prompt: string): string {
+  let current = prompt;
+  const manifest = /\n?【(?:实际参考附件映射|参考图上传顺序与作用)[^】]*】[\s\S]*?(?=\n【(?:必须优先规避|实际参考附件映射|参考图上传顺序与作用)|$)/gu;
+  let next = current.replace(manifest, "");
+  while (next !== current) {
+    current = next;
+    next = current.replace(manifest, "");
+  }
+  const avoidMarker = "【必须优先规避（历史驳回，逐条检查，违反即不合格）】";
+  const avoidIndex = current.indexOf(avoidMarker);
+  return (avoidIndex >= 0 ? current.slice(0, avoidIndex) : current).trim();
+}
+
+const videoPromptCleanup = db.prepare(
+  "SELECT value_json FROM app_settings WHERE key = 'video_prompt_cleanup_v1'",
+).get() as { value_json: string } | undefined;
+if (!videoPromptCleanup) {
+  const rows = db.prepare("SELECT id, video_prompt FROM shots WHERE video_prompt <> ''").all() as {
+    id: string;
+    video_prompt: string;
+  }[];
+  const update = db.prepare("UPDATE shots SET video_prompt = ?, updated_at = ? WHERE id = ?");
+  let cleaned = 0;
+  for (const row of rows) {
+    const nextPrompt = cleanManagedVideoPrompt(row.video_prompt);
+    if (nextPrompt !== row.video_prompt) {
+      update.run(nextPrompt, new Date().toISOString(), row.id);
+      cleaned += 1;
+    }
+  }
+  db.prepare(
+    "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('video_prompt_cleanup_v1', ?, ?)",
+  ).run(JSON.stringify({ cleaned }), new Date().toISOString());
+  if (cleaned > 0) console.log(`[内核] 已清理 ${cleaned} 条视频提示词中的旧参考图清单`);
+}
 
 // 总装版本历史最初只保存 EDL；补齐状态与 QC 后，撤销才能完整回到“已出片”等原状态。
 ensureColumn("assembly_edl_history", "status", "status TEXT NOT NULL DEFAULT 'draft'");
