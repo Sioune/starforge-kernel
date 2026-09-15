@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLOUDFLARED = resolve(ROOT, ".tools/cloudflared.exe");
 const API = process.env.KERNEL_API ?? "http://127.0.0.1:8787";
-const TARGET = process.env.KERNEL_TUNNEL_TARGET ?? "http://localhost:8787";
+const TARGET = process.env.KERNEL_TUNNEL_TARGET ?? "http://127.0.0.1:8787";
 
 if (!existsSync(CLOUDFLARED)) {
   console.error(`找不到 cloudflared：${CLOUDFLARED}`);
