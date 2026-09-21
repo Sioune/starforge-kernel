@@ -1,10 +1,11 @@
 import { serve } from "@hono/node-server";
+import { serveStatic } from "@hono/node-server/serve-static";
 import { Hono } from "hono";
 import { readFile } from "node:fs/promises";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
-import { join } from "node:path";
-import { DATA_DIR } from "./db.ts";
+import { join, resolve } from "node:path";
+import { DATA_DIR, ROOT } from "./db.ts";
 import { REF_DIR, cleanupSelfHostedRefs } from "./reference-host.ts";
 import { api } from "./api.ts";
 import {
@@ -46,6 +47,8 @@ import {
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
 const distributionAutomationEnabled = process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0";
+const serveWeb = process.env.KERNEL_SERVE_WEB === "1" || process.env.NODE_ENV === "production";
+const webDistDir = resolve(process.env.KERNEL_WEB_DIST_DIR ?? join(ROOT, "dist", "web"));
 
 const seeded = seedProfilesIfEmpty();
 if (seeded.seeded) {
@@ -107,11 +110,42 @@ app.get("/ref/:file", async (c) => {
 
 app.route("/api", api);
 
+// 生产环境由同一个进程提供 Vite 构建产物，避免再维持一套开发服务器。
+// /api 与 /ref 始终优先，SPA fallback 只处理浏览器页面路由。
+if (serveWeb) {
+  const indexPath = join(webDistDir, "index.html");
+  if (!existsSync(indexPath)) {
+    throw new Error(`生产前端不存在：${indexPath}；请先运行 npm run build:web`);
+  }
+  app.use(
+    "/*",
+    serveStatic({
+      root: webDistDir,
+      onFound: (path, c) => {
+        if (/[/\\]assets[/\\]/.test(path)) {
+          c.header("cache-control", "public, max-age=31536000, immutable");
+        }
+      },
+    }),
+  );
+  app.get("*", async (c) => {
+    if (/^\/(?:api|ref)(?:\/|$)/.test(c.req.path)) return c.notFound();
+    const html = await readFile(indexPath);
+    return new Response(html, {
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-cache",
+      },
+    });
+  });
+}
+
 const removedRefs = await cleanupSelfHostedRefs();
 if (removedRefs > 0) console.log(`[内核] 已清理 ${removedRefs} 个过期参考图`);
 
 const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
   console.log(`[内核] API 已启动 http://${hostname}:${info.port}`);
+  if (serveWeb) console.log(`[内核] 生产前端已启用：${webDistDir}`);
   const cfg = getReferenceHostConfig();
   if (cfg.adapter === "self" || cfg.publicBaseUrl) {
     console.log(`[内核] 参考图公网地址：${cfg.publicBaseUrl ?? "（未配置）"}`);

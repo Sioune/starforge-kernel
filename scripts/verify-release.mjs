@@ -1,0 +1,63 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import process from "node:process";
+
+const root = resolve(import.meta.dirname, "..");
+
+function run(command, args) {
+  console.log(`\n> ${command} ${args.join(" ")}`);
+  const result = spawnSync(command, args, {
+    cwd: root,
+    stdio: "inherit",
+    shell: false,
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
+
+const nodeMajor = Number(process.versions.node.split(".")[0]);
+if (!Number.isFinite(nodeMajor) || nodeMajor < 22) {
+  throw new Error(`Node.js 22+ is required; current version is ${process.versions.node}`);
+}
+
+const revision = spawnSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
+const worktree = spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" });
+const dirty = worktree.status === 0 && worktree.stdout.trim().length > 0;
+if (dirty && !process.argv.includes("--allow-dirty")) {
+  throw new Error("Working tree is dirty. Commit the release or rerun with --allow-dirty for local verification only.");
+}
+
+const npmCli = process.env.npm_execpath
+  ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+if (!existsSync(npmCli)) throw new Error(`npm CLI not found: ${npmCli}`);
+run(process.execPath, [npmCli, "run", "typecheck"]);
+run(process.execPath, [npmCli, "run", "build:web"]);
+
+for (const script of [
+  "scripts/audit-distribution-platforms.mjs",
+  "scripts/bilibili-publisher.mjs",
+  "scripts/douyin-publisher.mjs",
+  "scripts/kuaishou-publisher.mjs",
+  "scripts/xiaohongshu-publisher.mjs",
+  "scripts/backup-database.mjs",
+  "scripts/start-production.mjs",
+]) {
+  run(process.execPath, ["--check", script]);
+}
+
+const indexPath = join(root, "dist", "web", "index.html");
+if (!existsSync(indexPath)) throw new Error(`Missing production frontend: ${indexPath}`);
+
+const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+const manifest = {
+  name: packageJson.name,
+  version: packageJson.version,
+  revision: revision.status === 0 ? revision.stdout.trim() : null,
+  dirty,
+  node: process.versions.node,
+  verifiedAt: new Date().toISOString(),
+};
+writeFileSync(join(root, "dist", "release-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+console.log("\nRelease verification passed.");
+console.log(JSON.stringify(manifest, null, 2));

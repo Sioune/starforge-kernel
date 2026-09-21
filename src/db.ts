@@ -8,6 +8,9 @@ const here = dirname(fileURLToPath(import.meta.url));
 
 /** 项目根目录 */
 export const ROOT = resolve(here, "..");
+if (process.env.NODE_ENV === "production" && !process.env.KERNEL_DATA_DIR?.trim()) {
+  throw new Error("生产模式必须显式设置 KERNEL_DATA_DIR，且该目录必须位于 release 目录之外");
+}
 /** 数据目录：SQLite、产物文件都放这里，便于整体备份/搬迁 */
 export const DATA_DIR = process.env.KERNEL_DATA_DIR ?? join(ROOT, "data");
 export const ASSET_DIR = join(DATA_DIR, "assets");

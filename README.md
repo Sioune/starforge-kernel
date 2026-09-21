@@ -29,7 +29,13 @@ H.264/AAC MP4，并通过完整解码校验；总装完成后也会进入全局�
 ```powershell
 npm install
 npm run dev:all      # 同时起 API(8787) 与前端(4173)
+npm run release:verify # 类型检查、生产构建和发行脚本语法检查
+npm run start:prod   # 读取可选 .env.production，启动 API + 已构建前端
+npm run backup:db -- C:\Starforge\shared\backups # 在线一致性 SQLite 快照
 ```
+
+生产环境不要运行 `dev:all`。生产数据、浏览器 Profile 和密钥必须放在发布目录之外；完整流程见
+[生产发布手册](docs/PRODUCTION_DEPLOYMENT.md)。
 
 打开 <http://127.0.0.1:4173>。前端端口固定为 4173；如果端口已被占用，启动会明确报错，不会静默漂移到其他地址。
 

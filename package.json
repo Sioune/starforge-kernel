@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "node --watch src/server.ts",
     "start": "node src/server.ts",
+    "start:prod": "node --env-file-if-exists=.env.production scripts/start-production.mjs",
     "web": "vite",
     "dev:all": "node scripts/dev-all.mjs",
     "typecheck": "tsc --noEmit",
@@ -19,6 +20,8 @@
     "rename:shot-images": "node scripts/rename-shot-images.ts",
     "pilot:cognition": "node scripts/pilot-character-cognition.ts",
     "distribution:audit": "node scripts/audit-distribution-platforms.mjs",
+    "release:verify": "node scripts/verify-release.mjs",
+    "backup:db": "node scripts/backup-database.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
