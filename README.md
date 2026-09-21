@@ -1,6 +1,6 @@
 # 星火内核 · Starforge Kernel
 
-平台发行已支持快手、小红书与抖音。抖音通道使用独立 Chrome Profile、CDP 端口和串行队列；详见 `docs/DISTRIBUTION_CENTER_DOUYIN.md`。
+平台发行已支持快手、小红书、抖音与哔哩哔哩。四个平台分别使用独立 Chrome Profile、CDP 端口和串行队列；详见 `docs/DISTRIBUTION_CENTER_*.md`。
 
 漫剧生产的薄内核：**漫剧 → 剧集 → 分镜**，在分镜上完成
 「AI 写提示词 → 生成关键帧图 → 图生视频 → 优选」的闭环。
@@ -37,6 +37,14 @@ API 已启动后，可在另一个终端执行完整链路冒烟测试：
 
 ```powershell
 npm run smoke
+```
+
+只读核对真实平台状态时，应显式关闭发行 worker，再运行审计命令。该模式不会恢复或修复发行任务，也不会启动任何发布队列：
+
+```powershell
+$env:KERNEL_DISTRIBUTION_AUTOMATION_ENABLED='0'
+npm run dev:all
+npm run distribution:audit -- --platform all
 ```
 
 默认使用 `image-local` 和 `video-local` 占位供应商，不会调用真实付费 API；可通过 `KERNEL_SMOKE_IMAGE_PROFILE` / `KERNEL_SMOKE_VIDEO_PROFILE` 指定其他组合。

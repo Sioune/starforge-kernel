@@ -18,6 +18,7 @@
     "seed:assets": "node scripts/seed-assets.mjs",
     "rename:shot-images": "node scripts/rename-shot-images.ts",
     "pilot:cognition": "node scripts/pilot-character-cognition.ts",
+    "distribution:audit": "node scripts/audit-distribution-platforms.mjs",
     "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {

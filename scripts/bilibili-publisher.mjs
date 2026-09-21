@@ -45,7 +45,8 @@ async function safeFail(error) {
     : /验证码|账号风险|身份验证|安全验证|风控/.test(message) ? "BILIBILI_RISK_VERIFICATION_REQUIRED"
       : /工作页被改动|人工切换|人工干扰/.test(message) ? "BILIBILI_WORKSPACE_INTERRUPTED"
         : /双封面|4:3|16:9|等比例/.test(message) ? "BILIBILI_DUAL_COVER_INVALID"
-          : "BILIBILI_AUTOMATION_FAILED";
+          : /稿件管理页没有找到|提交标记或平台稿件编号/.test(message) ? "BILIBILI_RECEIPT_NOT_FOUND"
+            : "BILIBILI_AUTOMATION_FAILED";
   try { await action("failed", { code, message }); } catch {}
   throw error;
 }
@@ -1015,9 +1016,16 @@ async function reconcile(page, task, afterSubmit = false) {
     } else {
       const expectedTimes = [submitClickedAt, Date.parse(String(task.scheduledAt || ""))].filter(Number.isFinite);
       card = sameTitle
-        .map((candidate) => ({ candidate, distance: Math.min(...expectedTimes.map((expected) => Math.abs(parseBilibiliLocalTime(candidate.dateText) - expected))) }))
-        .filter((item) => Number.isFinite(item.distance) && item.distance <= 30 * 60_000)
-        .sort((a, b) => a.distance - b.distance)[0]?.candidate ?? null;
+        .map((candidate) => {
+          const candidateTime = parseBilibiliLocalTime(candidate.dateText);
+          const deltas = expectedTimes.map((expected) => candidateTime - expected).filter(Number.isFinite);
+          const validDeltas = deltas.filter((delta) => delta >= -2 * 60_000 && delta <= 30 * 60_000);
+          return { candidate, delta: validDeltas.sort((a, b) => Math.abs(a) - Math.abs(b))[0] };
+        })
+        // 平台卡片只能略早于本机提交时间（允许两分钟时钟误差），不能把十几分钟前
+        // 的同名稿件误认成当前任务；这曾导致 E4/E6 共用同一个 BV。
+        .filter((item) => Number.isFinite(item.delta))
+        .sort((a, b) => Math.abs(a.delta) - Math.abs(b.delta))[0]?.candidate ?? null;
     }
     if (card) break;
     await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});

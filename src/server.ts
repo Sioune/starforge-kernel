@@ -45,6 +45,7 @@ import {
 
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
+const distributionAutomationEnabled = process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0";
 
 const seeded = seedProfilesIfEmpty();
 if (seeded.seeded) {
@@ -334,21 +335,25 @@ const recoveredSubtitleRenders = recoverInterruptedSubtitleRenders();
 if (recoveredSubtitleRenders > 0) console.log(`[内核] 已恢复 ${recoveredSubtitleRenders} 个被重启中断的字幕渲染任务`);
 const recoveredAssemblyRenders = recoverInterruptedAssemblyRenders();
 if (recoveredAssemblyRenders > 0) console.log(`[内核] 已恢复 ${recoveredAssemblyRenders} 个被重启中断的总装渲染任务`);
-const recoveredDistributionTasks = recoverInterruptedDistributionTasks();
-if (recoveredDistributionTasks > 0) {
-  console.log(`[发行中心] 已释放 ${recoveredDistributionTasks} 个被重启中断的网页发行任务`);
-}
-const repairedDistributionMedia = repairDistributionSubtitleBindings();
-if (repairedDistributionMedia.rebound > 0 || repairedDistributionMedia.blocked > 0) {
-  console.log("[发行中心] 已校正快手字幕成片绑定", repairedDistributionMedia);
-}
-const repairedDistributionCovers = repairDistributionCoverBindings();
-if (repairedDistributionCovers.rebound > 0 || repairedDistributionCovers.invalid > 0) {
-  console.log("[发行中心] 已校正快手 3:4 封面绑定", repairedDistributionCovers);
-}
-const repairedDistributionMetadata = repairPendingDistributionMetadata();
-if (repairedDistributionMetadata > 0) {
-  console.log(`[发行中心] 已同步 ${repairedDistributionMetadata} 个待发行任务的作品标题与描述`);
+if (distributionAutomationEnabled) {
+  const recoveredDistributionTasks = recoverInterruptedDistributionTasks();
+  if (recoveredDistributionTasks > 0) {
+    console.log(`[发行中心] 已释放 ${recoveredDistributionTasks} 个被重启中断的网页发行任务`);
+  }
+  const repairedDistributionMedia = repairDistributionSubtitleBindings();
+  if (repairedDistributionMedia.rebound > 0 || repairedDistributionMedia.blocked > 0) {
+    console.log("[发行中心] 已校正快手字幕成片绑定", repairedDistributionMedia);
+  }
+  const repairedDistributionCovers = repairDistributionCoverBindings();
+  if (repairedDistributionCovers.rebound > 0 || repairedDistributionCovers.invalid > 0) {
+    console.log("[发行中心] 已校正快手 3:4 封面绑定", repairedDistributionCovers);
+  }
+  const repairedDistributionMetadata = repairPendingDistributionMetadata();
+  if (repairedDistributionMetadata > 0) {
+    console.log(`[发行中心] 已同步 ${repairedDistributionMetadata} 个待发行任务的作品标题与描述`);
+  }
+} else {
+  console.log("[发行中心] 只读审计模式：跳过任务恢复、绑定修复和四平台自动发行队列");
 }
 const prunedDuplicateRetries = pruneQueuedDuplicateAutoRetries();
 if (prunedDuplicateRetries > 0) console.log(`[内核] 已清理 ${prunedDuplicateRetries} 个重复排队的自动修正任务`);
@@ -403,8 +408,10 @@ function pumpKuaishouPublisher(): void {
   child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); kuaishouPublisherBusy = false; });
   child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); kuaishouPublisherBusy = false; });
 }
-setInterval(pumpKuaishouPublisher, Math.max(3_000, tickMs));
-pumpKuaishouPublisher();
+if (distributionAutomationEnabled) {
+  setInterval(pumpKuaishouPublisher, Math.max(3_000, tickMs));
+  pumpKuaishouPublisher();
+}
 
 // 小红书使用完全独立的浏览器 Profile、CDP 端口和串行队列，避免与快手草稿互相污染。
 let xiaohongshuPublisherBusy = false;
@@ -428,8 +435,10 @@ function pumpXiaohongshuPublisher(): void {
   child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); xiaohongshuPublisherBusy = false; });
   child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); xiaohongshuPublisherBusy = false; });
 }
-setInterval(pumpXiaohongshuPublisher, Math.max(3_000, tickMs));
-pumpXiaohongshuPublisher();
+if (distributionAutomationEnabled) {
+  setInterval(pumpXiaohongshuPublisher, Math.max(3_000, tickMs));
+  pumpXiaohongshuPublisher();
+}
 
 // 抖音拥有第三套独立 Chrome Profile、CDP 端口和严格串行队列。它不与
 // 快手、小红书或即梦共享工作页，Kernel 页面切换也不会影响接管进程。
@@ -455,8 +464,10 @@ function pumpDouyinPublisher(): void {
   child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); douyinPublisherBusy = false; });
   child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); douyinPublisherBusy = false; });
 }
-setInterval(pumpDouyinPublisher, Math.max(3_000, tickMs));
-pumpDouyinPublisher();
+if (distributionAutomationEnabled) {
+  setInterval(pumpDouyinPublisher, Math.max(3_000, tickMs));
+  pumpDouyinPublisher();
+}
 
 // 哔哩哔哩使用第四套独立 Chrome Profile、CDP 端口和严格串行队列。
 // Profile 按 dramaId 分目录，避免多部剧的账号、草稿、封面和回执互相污染。
@@ -482,8 +493,10 @@ function pumpBilibiliPublisher(): void {
   child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); bilibiliPublisherBusy = false; });
   child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); bilibiliPublisherBusy = false; });
 }
-setInterval(pumpBilibiliPublisher, Math.max(3_000, tickMs));
-pumpBilibiliPublisher();
+if (distributionAutomationEnabled) {
+  setInterval(pumpBilibiliPublisher, Math.max(3_000, tickMs));
+  pumpBilibiliPublisher();
+}
 
 // 提示词写作任务完成后，即使页面已关闭也要自动执行驳回吸收审计与一次定向返工。
 let remediationReviewBusy = false;

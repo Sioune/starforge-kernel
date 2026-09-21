@@ -57,12 +57,13 @@ type TaskRow = {
   created_at: string; updated_at: string; prepared_at: string | null; published_at: string | null;
   priority: number; prioritized_at: string | null;
   file_name?: string; media_output_path?: string | null; drama_title?: string; episode_code?: string; episode_title?: string;
-  assembly_id?: string;
+  assembly_id?: string; media_duration_ms?: number | null;
 };
 
 export type DistributionInteraction = { allowDuet: boolean; allowDownload: boolean; showInLocal: boolean };
 export type DistributionPlatformOptions = {
   configurationVersion?: number;
+  collectionPolicy?: "required" | "omit";
   partitionPrimary?: string;
   partitionSecondary?: string;
   syncDynamic?: boolean;
@@ -139,6 +140,7 @@ const DEFAULT_DOUYIN_CONFIG: DistributionChannelConfig = {
   visibility: "public",
   interaction: DEFAULT_INTERACTION,
   publishUrl: "https://creator.douyin.com/creator-micro/content/upload?enter_from=dou_web",
+  platformOptions: { collectionPolicy: "required" },
 };
 const DEFAULT_BILIBILI_CONFIG: DistributionChannelConfig = {
   collectionName: "流放垃圾星 我把废品炼成了星舰",
@@ -225,6 +227,7 @@ function publicTask(row: TaskRow) {
       fileName: row.file_name || (row.media_output_path ? basename(row.media_output_path) : ""),
       exists: Boolean(row.media_output_path && existsSync(row.media_output_path)),
       outputPath: row.media_output_path ?? null,
+      durationMs: row.media_duration_ms ?? null,
     },
     dramaTitle: row.drama_title ?? "",
     episodeCode: row.episode_code ?? "",
@@ -381,6 +384,7 @@ export function listDistributionCandidates(dramaId: string, platform: Distributi
 
 function taskSelect(where: string) {
   return `SELECT dt.*, CASE WHEN dt.media_kind='subtitle-burned' THEN st.output_path ELSE r.output_path END AS media_output_path,
+                 r.duration_ms AS media_duration_ms,
                  d.title AS drama_title, e.code AS episode_code, e.title AS episode_title,
                  a.id AS assembly_id
             FROM distribution_tasks dt
@@ -789,6 +793,23 @@ export function transitionDistributionTask(id: string, action: DistributionTaskA
     }
     if (action === "confirm-publish" && current.platform === "bilibili" && current.browser.landscapeCoverUploaded !== true) {
       return { ok: false as const, error: "哔哩哔哩 16:9 封面尚未上传或未通过网页复核，不能投稿" };
+    }
+  }
+  if (action === "published" && current.platform === "bilibili") {
+    const platformPostId = String(detail.platformPostId ?? current.platformPostId ?? "").trim();
+    if (!platformPostId) {
+      return { ok: false as const, error: "哔哩哔哩稿件没有 BV/av 编号，不能仅凭管理页或同名标题判定已发布" };
+    }
+    const duplicate = get<{ id: string; description: string }>(
+      "SELECT id,description FROM distribution_tasks WHERE platform='bilibili' AND platform_post_id=? AND id<>? LIMIT 1",
+      platformPostId,
+      id,
+    );
+    if (duplicate) {
+      return {
+        ok: false as const,
+        error: `哔哩哔哩稿件 ${platformPostId} 已绑定任务 ${duplicate.id}（${duplicate.description}），不能重复绑定到当前任务`,
+      };
     }
   }
   const transitions: Record<DistributionTaskAction, { from: DistributionTaskStatus[]; to: DistributionTaskStatus }> = {

@@ -365,6 +365,10 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
               </>}
               <div className="distribution-form-grid">
                 <label>加入合集<input value={draft.collectionName} onChange={(event) => setDraft({ ...draft, collectionName: event.target.value })} />{selected.platform === "bilibili" && <small>账号具备合集权限时自动选择；当前页面无入口则记录为“不支持”，不阻塞投稿。</small>}</label>
+                {selected.platform === "douyin" && <label>合集策略<select value={draft.platformOptions.collectionPolicy ?? "required"} onChange={(event) => setDraft({ ...draft, platformOptions: { ...draft.platformOptions, collectionPolicy: event.target.value as "required" | "omit" } })}>
+                  <option value="required">必须加入正确集数；不可选就停止</option>
+                  <option value="omit">明确不加入合集；发布后人工补入</option>
+                </select><small>默认严格模式。只有明确选择“不加入合集”时，自动化才会跳过合集，不会静默选错集数。</small></label>}
                 <label>{selected.platform === "bilibili" ? "创作声明" : "平台声明"}<input readOnly value={selected.platform === "douyin" ? "内容由 AI 生成（抖音自主声明为单选）" : selected.platform === "bilibili" ? (draft.platformOptions.creationStatement ?? "含AI生成内容") : selected.authorDeclaration} /></label>
                 {selected.platform === "bilibili" && <>
                   <label>分区<input value={draft.platformOptions.partitionPrimary ?? "影视"} onChange={(event) => setDraft({ ...draft, platformOptions: { ...draft.platformOptions, partitionPrimary: event.target.value } })} /></label>

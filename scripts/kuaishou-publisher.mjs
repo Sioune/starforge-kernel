@@ -40,7 +40,10 @@ const action = async (name, detail = {}) => (await request(`/api/distribution/ta
 async function safeFail(error) {
   const message = error instanceof Error ? error.message : String(error);
   const loginRequired = /尚未登录|扫码登录|手机号登录|密码登录|登录后发布/.test(message);
-  try { await action("failed", { code: loginRequired ? "KUAISHOU_LOGIN_REQUIRED" : "KUAISHOU_AUTOMATION_FAILED", message }); } catch {}
+  const code = loginRequired ? "KUAISHOU_LOGIN_REQUIRED"
+    : /作品管理页未找到|提交后.*未在/.test(message) ? "KUAISHOU_RECEIPT_NOT_FOUND"
+      : "KUAISHOU_AUTOMATION_FAILED";
+  try { await action("failed", { code, message }); } catch {}
   throw error;
 }
 
@@ -332,6 +335,12 @@ async function waitForWorkInManager(page, task, timeoutMs = 120000) {
 }
 
 async function prepare(page, task) {
+  if (task.browser?.submitClickedAt) {
+    await action("prepared", { worker: "kuaishou-cdp-v2", resumedAfterSubmit: true, coverUploaded: true });
+    await action("confirm-publish", { worker: "kuaishou-cdp-v2", resumedAfterSubmit: true });
+    const publishingTask = await action("publishing", { worker: "kuaishou-cdp-v2", resumedAfterSubmit: true, submitClickedAt: task.browser.submitClickedAt });
+    return reconcileManualPublish(page, publishingTask, true);
+  }
   await action("preparing", { worker: "kuaishou-cdp-v1" });
   await page.goto("https://cp.kuaishou.com/article/publish/video?tabType=1", { waitUntil: "domcontentloaded", timeout: 60000 });
   await waitForPublishWorkspace(page);
@@ -412,7 +421,9 @@ async function prepare(page, task) {
 }
 
 async function publish(page, task) {
-  await action("publishing", { worker: "kuaishou-cdp-v1" });
+  if (task.browser?.submitClickedAt) return reconcileManualPublish(page, task, true);
+  const submitClickedAt = new Date().toISOString();
+  await action("publishing", { worker: "kuaishou-cdp-v2", submitAttemptId: task.id, submitClickedAt });
   const control = await publishButton(page, task);
   await control.click();
   // 部分账号会多弹一层最终确认。用户已启用全自动发行，因此在内容审计通过后
@@ -464,8 +475,12 @@ function nextReconcileAt(task) {
   return new Date(Math.max(now + 60_000, Number.isFinite(scheduled) ? scheduled : 0)).toISOString();
 }
 
-async function reconcileManualPublish(page, task) {
-  await action("reconciling", { worker: "kuaishou-cdp-v1", reconciliation: "manual-platform-action" });
+async function reconcileManualPublish(page, task, afterSubmit = false) {
+  if (task.status === "queued_reconcile") {
+    await action("reconciling", { worker: "kuaishou-cdp-v2", reconciliation: "manual-platform-action" });
+  } else if (!afterSubmit && task.status !== "reconciling") {
+    throw new Error(`快手任务状态 ${task.status} 不能执行只读平台核对`);
+  }
   await page.goto("https://cp.kuaishou.com/article/manage/video", { waitUntil: "domcontentloaded", timeout: 60000 });
   await page.getByText("视频管理", { exact: true }).waitFor({ state: "visible", timeout: 30000 });
 

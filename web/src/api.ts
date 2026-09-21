@@ -693,6 +693,7 @@ export type DistributionTaskStatus = "draft" | "queued_prepare" | "preparing" | 
 export type DistributionInteraction = { allowDuet: boolean; allowDownload: boolean; showInLocal: boolean };
 export type DistributionPlatformOptions = {
   configurationVersion?: number;
+  collectionPolicy?: "required" | "omit";
   partitionPrimary?: string; partitionSecondary?: string; syncDynamic?: boolean;
   commentsEnabled?: boolean; danmakuEnabled?: boolean; allowRepost?: boolean;
   coverIndependent?: boolean; aiDisclosure?: string; originality?: string;
@@ -723,7 +724,7 @@ export type DistributionTask = {
   authorDeclaration: string; collectionName: string; interaction: DistributionInteraction;
   browser: Record<string, unknown>; platformPostId: string | null; platformPostUrl: string | null;
   error: { code: string; message: string } | null;
-  media: { fileName: string; exists: boolean; outputPath: string | null };
+  media: { fileName: string; exists: boolean; outputPath: string | null; durationMs: number | null };
   dramaTitle: string; episodeCode: string; episodeTitle: string; assemblyId: string;
   createdAt: string; updatedAt: string; preparedAt: string | null; publishedAt: string | null;
   pinned: boolean; prioritizedAt: string | null;

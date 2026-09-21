@@ -43,7 +43,9 @@ async function safeFail(error) {
   const code = /尚未登录|扫码登录|手机号登录|密码登录|登录后/.test(message) ? "DOUYIN_LOGIN_REQUIRED"
     : /验证码|账号风险|身份验证|安全验证|风控/.test(message) ? "DOUYIN_RISK_VERIFICATION_REQUIRED"
       : /工作页被改动|页面被人工切换/.test(message) ? "DOUYIN_WORKSPACE_INTERRUPTED"
-        : "DOUYIN_AUTOMATION_FAILED";
+        : /合集集数不可用/.test(message) ? "DOUYIN_COLLECTION_EPISODE_UNAVAILABLE"
+          : /作品管理页在只读核对时未找到/.test(message) ? "DOUYIN_RECEIPT_NOT_FOUND"
+            : "DOUYIN_AUTOMATION_FAILED";
   try { await action("failed", { code, message }); } catch {}
   throw error;
 }
@@ -448,6 +450,10 @@ function episodeNumber(code) {
 }
 
 async function configureCollection(page, task) {
+  const collectionPolicy = task.platformOptions?.collectionPolicy === "omit" ? "omit" : "required";
+  if (collectionPolicy === "omit") {
+    return { collectionName: null, collectionEpisode: null, collectionPolicy, collectionDeferred: true };
+  }
   if (!task.collectionName) return { collectionName: null, collectionEpisode: null };
   const current = page.getByText(task.collectionName, { exact: true }).last();
   if (!(await visible(current))) {
@@ -463,12 +469,20 @@ async function configureCollection(page, task) {
     if ((await currentEpisode.innerText()).trim() !== `第${number}集`) {
       await currentEpisode.click();
       const option = page.getByRole("option", { name: `第${number}集`, exact: true });
-      await option.waitFor({ state: "visible", timeout: 10000 });
+      const optionVisible = await option.waitFor({ state: "visible", timeout: 10000 }).then(() => true).catch(() => false);
+      if (!optionVisible) {
+        const available = await page.getByRole("option").allInnerTexts().catch(() => []);
+        const availableEpisodes = [...new Set(available.map((item) => item.trim()).filter((item) => /^第\d+集$/.test(item)))];
+        throw new Error(
+          `抖音合集集数不可用：需要第${number}集，当前可选${availableEpisodes.length ? availableEpisodes.join("、") : "列表为空"}。`
+          + "任务已停在可恢复状态且未点击发布；如确需先发后补，请在发行中心明确选择“不加入合集”。",
+        );
+      }
       await option.click();
     }
   }
   if (!(await visible(page.getByText(task.collectionName, { exact: true }).last()))) throw new Error(`抖音合集“${task.collectionName}”未选中`);
-  return { collectionName: task.collectionName, collectionEpisode: number ? `第${number}集` : null };
+  return { collectionName: task.collectionName, collectionEpisode: number ? `第${number}集` : null, collectionPolicy };
 }
 
 async function configureDeclaration(page) {

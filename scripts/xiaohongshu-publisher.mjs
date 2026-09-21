@@ -40,7 +40,9 @@ async function safeFail(error) {
   const message = error instanceof Error ? error.message : String(error);
   const code = message.includes("登录") ? "XIAOHONGSHU_LOGIN_REQUIRED"
     : message.includes("原创声明须知") ? "XIAOHONGSHU_ORIGINAL_DECLARATION_REQUIRED"
-      : "XIAOHONGSHU_AUTOMATION_FAILED";
+      : message.includes("无法唯一匹配") ? "XIAOHONGSHU_RECONCILE_AMBIGUOUS"
+        : message.includes("没有找到本任务") ? "XIAOHONGSHU_RECEIPT_NOT_FOUND"
+          : "XIAOHONGSHU_AUTOMATION_FAILED";
   try { await action("failed", { code, message }); } catch {}
   throw error;
 }
@@ -347,6 +349,12 @@ async function configurePublish(page, task) {
 }
 
 async function prepare(page, task) {
+  if (task.browser?.submitClickedAt) {
+    await action("prepared", { worker: "xiaohongshu-cdp-v2", resumedAfterSubmit: true, coverUploaded: true });
+    await action("confirm-publish", { worker: "xiaohongshu-cdp-v2", resumedAfterSubmit: true });
+    const publishingTask = await action("publishing", { worker: "xiaohongshu-cdp-v2", resumedAfterSubmit: true, submitClickedAt: task.browser.submitClickedAt });
+    return reconcile(page, publishingTask, true);
+  }
   await action("preparing", { worker: "xiaohongshu-cdp-v1" });
   const mediaPath = String(task.media?.outputPath || "");
   if (!mediaPath || !existsSync(mediaPath)) throw new Error(`发行成片不存在：${mediaPath || "未记录路径"}`);
@@ -384,7 +392,9 @@ async function prepare(page, task) {
 }
 
 async function publish(page, task) {
-  await action("publishing", { worker: "xiaohongshu-cdp-v1" });
+  if (task.browser?.submitClickedAt) return reconcile(page, task, true);
+  const submitClickedAt = new Date().toISOString();
+  const publishingTask = await action("publishing", { worker: "xiaohongshu-cdp-v2", submitAttemptId: task.id, submitClickedAt });
   const label = task.publishMode === "scheduled" ? "定时发布" : "发布";
   await clickPublishControl(page, label);
   await page.waitForTimeout(5000);
@@ -392,33 +402,76 @@ async function publish(page, task) {
   if (!/发布成功|发布完成|笔记管理/.test(body) && !/published=true|note-manager/.test(page.url())) {
     throw new Error("已点击发布，但未识别到小红书成功回执；禁止自动重复提交");
   }
-  if (task.publishMode === "scheduled") {
-    await action("platform-scheduled", {
-      worker: "xiaohongshu-cdp-v1",
-      remoteStatus: "待发布",
-      nextCheckAt: task.scheduledAt || null,
-      platformPostUrl: page.url(),
-      receiptText: body.slice(0, 500),
-    });
-  } else {
-    await action("published", { worker: "xiaohongshu-cdp-v1", platformPostUrl: page.url(), receiptText: body.slice(0, 500) });
-  }
+  await reconcile(page, publishingTask, true);
 }
 
-async function reconcile(page, task) {
-  await action("reconciling", { worker: "xiaohongshu-cdp-v1", reconciliation: "manual-platform-action" });
+function localMinute(value) {
+  const date = new Date(String(value || ""));
+  if (!Number.isFinite(date.getTime())) return "";
+  const parts = new Intl.DateTimeFormat("zh-CN", {
+    timeZone: "Asia/Shanghai", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
+  }).formatToParts(date);
+  const part = (type) => parts.find((item) => item.type === type)?.value || "";
+  return `${part("year")}-${part("month")}-${part("day")} ${part("hour")}:${part("minute")}`;
+}
+
+async function xiaohongshuNoteCards(page) {
+  return page.locator(".note-card").evaluateAll((nodes) => nodes.map((node) => {
+    const text = (node.innerText || node.textContent || "").replace(/\s+/g, " ").trim();
+    let noteId = "";
+    try { noteId = JSON.parse(node.getAttribute("data-impression") || "{}").noteTarget?.value?.noteId || ""; } catch {}
+    const duration = text.match(/\b(\d{2}):(\d{2})\b/);
+    return {
+      title: (node.querySelector(".note-card__title")?.textContent || "").trim(),
+      text,
+      noteId,
+      durationSec: duration ? Number(duration[1]) * 60 + Number(duration[2]) : null,
+    };
+  }));
+}
+
+async function reconcile(page, task, afterSubmit = false) {
+  if (task.status === "queued_reconcile") {
+    await action("reconciling", { worker: "xiaohongshu-cdp-v2", reconciliation: "manual-platform-action" });
+  } else if (!afterSubmit && task.status !== "reconciling") {
+    throw new Error(`小红书任务状态 ${task.status} 不能执行只读平台核对`);
+  }
   await page.goto("https://creator.xiaohongshu.com/new/note-manager?source=official", { waitUntil: "domcontentloaded", timeout: 60000 });
   await page.getByText("笔记管理", { exact: true }).first().waitFor({ state: "visible", timeout: 30000 });
-  await page.waitForTimeout(1500);
-  const body = await page.locator("body").innerText().catch(() => "");
-  const found = body.includes(task.title) || body.includes(task.description);
-  if (!found) throw new Error(`小红书笔记管理页未找到“${task.title}”；请确认当前登录账号与标题`);
-  const scheduled = /定时|待发布/.test(body.slice(Math.max(0, body.indexOf(task.title) - 100), body.indexOf(task.title) + 500));
-  if (scheduled) {
-    await action("platform-scheduled", { worker: "xiaohongshu-cdp-v1", manualReconciled: true, remoteStatus: "待发布", nextCheckAt: task.scheduledAt || new Date(Date.now() + 60_000).toISOString(), platformPostUrl: page.url() });
-  } else {
-    await action("published", { worker: "xiaohongshu-cdp-v1", manualReconciled: true, remoteStatus: "已发布", platformPostUrl: page.url() });
+  // 小红书卡片按整秒向下显示时长（例如 74.636s 显示 01:14），必须用 floor
+  // 精确匹配；若容忍 ±1 秒，同标题、同定时时间的相邻两集会再次变成歧义。
+  const expectedDuration = Number.isFinite(Number(task.media?.durationMs)) ? Math.floor(Number(task.media.durationMs) / 1000) : null;
+  const expectedSchedule = task.publishMode === "scheduled" ? localMinute(task.scheduledAt) : "";
+  const deadline = Date.now() + (afterSubmit ? 120_000 : 30_000);
+  let candidates = [];
+  let observed = [];
+  while (Date.now() < deadline) {
+    await page.waitForTimeout(1500);
+    observed = await xiaohongshuNoteCards(page);
+    candidates = observed.filter((card) => card.title === String(task.title || "").trim())
+      .filter((card) => expectedDuration === null || card.durationSec === expectedDuration)
+      .filter((card) => !expectedSchedule || card.text.includes(expectedSchedule));
+    if (candidates.length === 1) break;
+    if (!afterSubmit) break;
+    await page.reload({ waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
   }
+  const audit = observed.slice(0, 8).map((card) => ({ title: card.title, durationSec: card.durationSec, noteId: card.noteId, text: card.text.slice(0, 180) }));
+  if (candidates.length === 0) {
+    throw new Error(`小红书笔记管理页没有找到本任务的唯一回执（标题 + 时长 + 定时时间）：${JSON.stringify(audit)}`);
+  }
+  if (candidates.length > 1) {
+    throw new Error(`小红书笔记管理页无法唯一匹配本任务；同标题候选 ${candidates.length} 条，禁止据此判定成功：${JSON.stringify(candidates)}`);
+  }
+  const card = candidates[0];
+  const rejected = /未通过|审核不通过/.test(card.text);
+  const reviewing = /审核中/.test(card.text);
+  const scheduled = /定时发布|待发布/.test(card.text);
+  const platformPostUrl = card.noteId ? `https://www.xiaohongshu.com/explore/${card.noteId}` : page.url();
+  const receipt = { worker: "xiaohongshu-cdp-v2", manualReconciled: !afterSubmit, platformPostId: card.noteId || null, platformPostUrl, receiptText: card.text, reconciledAt: new Date().toISOString() };
+  if (rejected) await action("rejected", { ...receipt, remoteStatus: "审核未通过" });
+  else if (reviewing) await action("platform-reviewing", { ...receipt, remoteStatus: "审核中", nextCheckAt: new Date(Date.now() + 60_000).toISOString() });
+  else if (scheduled) await action("platform-scheduled", { ...receipt, remoteStatus: "待发布", scheduledText: expectedSchedule, nextCheckAt: task.scheduledAt || new Date(Date.now() + 60_000).toISOString() });
+  else await action("published", { ...receipt, remoteStatus: "已发布" });
 }
 
 let browser;
