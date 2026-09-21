@@ -231,24 +231,53 @@ async function comparePlatformCover(page, localPath, remoteUrl) {
   }, { localSource: localDataUrl, platformSource: remoteSource });
 }
 
-async function readAppliedCover(page, task, root) {
-  const coverPath = String(task.coverPath || task.cover?.path || "");
-  const urls = await root.evaluate((element) => {
+async function readCoverCandidateUrls(root) {
+  return root.evaluate((element) => {
     const result = [];
     for (const node of [element, ...element.querySelectorAll("*")]) {
       if (node instanceof HTMLImageElement && node.src) result.push(node.src);
       const background = getComputedStyle(node).backgroundImage || "";
       for (const match of background.matchAll(/url\(["']?([^"')]+)["']?\)/g)) result.push(match[1]);
     }
-    return [...new Set(result)];
+    return [...new Set(result)].filter((url) => /cover\/view\?coverKey=|cp_video_upload_cover|^blob:/.test(url));
   });
-  const remoteUrl = urls.find((url) => /cover\/view\?coverKey=|cp_video_upload_cover|^blob:/.test(url));
-  if (!remoteUrl) throw new Error("快手提示封面应用成功，但页面没有返回已保存封面地址");
-  const comparison = await comparePlatformCover(page, coverPath, remoteUrl);
-  if (comparison.similarity < 0.82) {
-    throw new Error(`快手实际保存的封面与本集正式封面不一致：相似度 ${(comparison.similarity * 100).toFixed(1)}%`);
+}
+
+async function readAppliedCover(page, task, root, timeoutMs = 45000) {
+  const coverPath = String(task.coverPath || task.cover?.path || "");
+  const deadline = Date.now() + timeoutMs;
+  let best = null;
+  let candidateCount = 0;
+  let lastReadError = "";
+
+  // “封面应用成功”会先于封面预览的 React 节点/CDN 地址刷新出现；同时节点里
+  // 可能保留视频自动截帧。逐轮比较全部候选，避免把第一个旧地址误判成正式封面。
+  while (Date.now() < deadline) {
+    const urls = await readCoverCandidateUrls(root).catch((error) => {
+      lastReadError = error instanceof Error ? error.message : String(error);
+      return [];
+    });
+    candidateCount = Math.max(candidateCount, urls.length);
+    for (let index = 0; index < urls.length; index += 1) {
+      const remoteUrl = urls[index];
+      try {
+        const comparison = await comparePlatformCover(page, coverPath, remoteUrl);
+        const candidate = { remoteUrl, candidateIndex: index, candidateCount: urls.length, ...comparison };
+        if (!best || candidate.similarity > best.similarity) best = candidate;
+        if (candidate.similarity >= 0.82) return candidate;
+      } catch (error) {
+        lastReadError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    await page.waitForTimeout(1000);
   }
-  return { remoteUrl, ...comparison };
+
+  if (!best) {
+    throw new Error(`快手提示封面应用成功，但等待 ${Math.round(timeoutMs / 1000)} 秒仍未回读到可用封面候选`
+      + `${candidateCount ? `（最多发现 ${candidateCount} 个候选）` : ""}${lastReadError ? `：${lastReadError}` : ""}`);
+  }
+  throw new Error(`快手实际保存的封面与本集正式封面不一致：${candidateCount} 个候选中的最高相似度 ${(best.similarity * 100).toFixed(1)}%`
+    + `（本地 ${best.localSize}，平台 ${best.platformSize}，候选 #${best.candidateIndex + 1}）`);
 }
 
 async function publishButton(page, task, timeoutMs = 120000) {
