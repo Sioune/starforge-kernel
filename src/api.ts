@@ -84,10 +84,14 @@ import type { AutomationMode } from "./shared/automation-mode.ts";
 import { planReferencePacking } from "./shots/reference-packer.ts";
 import {
   addShotReference, createDrama, createEpisode, createShot, createShotAsset, createUploadedAsset,
-  deleteDrama, deleteEpisode, deleteShot, getAsset, getDrama,
+  deleteShot, getAsset, getDrama,
   getEpisode, getShot, hasSelectedAsset, listAssets, listDramas, listEpisodes, listShotReferences, replaceEpisodeShots,
   listShots, removeShotReference, selectAsset, updateDrama, updateEpisode, updateShot,
 } from "./domain.ts";
+import {
+  deleteDramaForManagement, deleteEpisodeForManagement, DramaManagementError, EpisodeManagementError,
+  getDramaManagementImpact, getEpisodeManagementImpact, resetDramaForManagement, resetEpisodeForManagement,
+} from "./episodes/episode-management.ts";
 import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } from "./reference-host.ts";
 import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
 import { ASSET_DIR, ensureProjectDirectories, newId, projectAssetDir } from "./db.ts";
@@ -520,9 +524,32 @@ api.patch("/dramas/:id/engine-preferences", async (c) => {
   return c.json({ ok: true, drama: updated });
 });
 
-api.delete("/dramas/:id", (c) => {
-  deleteDrama(c.req.param("id"));
-  return c.json({ ok: true });
+api.get("/dramas/:id/management-impact", (c) => {
+  const impact = getDramaManagementImpact(c.req.param("id"));
+  if (!impact) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  return c.json({ ok: true, impact });
+});
+
+api.post("/dramas/:id/management-reset", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { confirmTitle?: string };
+  try {
+    return c.json({ ok: true, result: resetDramaForManagement(c.req.param("id"), body.confirmTitle ?? "") });
+  } catch (error) {
+    if (!(error instanceof DramaManagementError)) throw error;
+    const status = error.code === "DRAMA_NOT_FOUND" ? 404 : error.code === "DRAMA_MANAGEMENT_BLOCKED" ? 409 : 400;
+    return fail(c as never, status, error.code, error.message);
+  }
+});
+
+api.delete("/dramas/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { confirmTitle?: string };
+  try {
+    return c.json({ ok: true, result: deleteDramaForManagement(c.req.param("id"), body.confirmTitle ?? "") });
+  } catch (error) {
+    if (!(error instanceof DramaManagementError)) throw error;
+    const status = error.code === "DRAMA_NOT_FOUND" ? 404 : error.code === "DRAMA_MANAGEMENT_BLOCKED" ? 409 : 400;
+    return fail(c as never, status, error.code, error.message);
+  }
 });
 
 api.get("/dramas/:id/episodes", (c) => {
@@ -1257,9 +1284,34 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
   });
 });
 
-api.delete("/episodes/:id", (c) => {
-  deleteEpisode(c.req.param("id"));
-  return c.json({ ok: true });
+api.get("/episodes/:id/management-impact", (c) => {
+  const impact = getEpisodeManagementImpact(c.req.param("id"));
+  if (!impact) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  return c.json({ ok: true, impact });
+});
+
+api.post("/episodes/:id/management-reset", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { confirmCode?: string };
+  try {
+    return c.json({ ok: true, result: resetEpisodeForManagement(c.req.param("id"), body.confirmCode ?? "") });
+  } catch (error) {
+    if (!(error instanceof EpisodeManagementError)) throw error;
+    const coded = error;
+    const status = coded.code === "EPISODE_NOT_FOUND" ? 404 : coded.code === "EPISODE_MANAGEMENT_BLOCKED" ? 409 : 400;
+    return fail(c as never, status, coded.code ?? "EPISODE_RESET_FAILED", coded.message || String(error));
+  }
+});
+
+api.delete("/episodes/:id", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { confirmCode?: string };
+  try {
+    return c.json({ ok: true, result: deleteEpisodeForManagement(c.req.param("id"), body.confirmCode ?? "") });
+  } catch (error) {
+    if (!(error instanceof EpisodeManagementError)) throw error;
+    const coded = error;
+    const status = coded.code === "EPISODE_NOT_FOUND" ? 404 : coded.code === "EPISODE_MANAGEMENT_BLOCKED" ? 409 : 400;
+    return fail(c as never, status, coded.code ?? "EPISODE_DELETE_FAILED", coded.message || String(error));
+  }
 });
 
 api.get("/episodes/:id/shots", (c) => c.json({

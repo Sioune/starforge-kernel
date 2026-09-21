@@ -108,12 +108,14 @@ function logStep(label, detail = "") {
 }
 
 let dramaId = "";
+let dramaTitle = "";
 try {
   const health = await request("GET", "/api/health");
   assert(health.ok === true, "API 健康检查失败");
 
   const drama = (await request("POST", "/api/dramas", { title: `内核验证剧 ${new Date().toISOString()}` })).drama;
   dramaId = drama.id;
+  dramaTitle = drama.title;
   logStep("建漫剧", `${drama.id} ${drama.title}`);
   const normalizedMode = (await request("PATCH", `/api/dramas/${drama.id}`, {
     enginePreferences: {
@@ -292,7 +294,7 @@ try {
       console.log(`[smoke] KERNEL_SMOKE_KEEP=1，保留测试漫剧 ${dramaId}`);
     } else {
       try {
-        await request("DELETE", `/api/dramas/${dramaId}`);
+        await request("DELETE", `/api/dramas/${dramaId}`, { confirmTitle: dramaTitle });
         console.log(`[smoke] 已清理测试漫剧 ${dramaId}`);
       } catch (error) {
         console.error(`[smoke] 清理测试漫剧失败：${error instanceof Error ? error.message : String(error)}`);

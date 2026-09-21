@@ -443,6 +443,20 @@ export type ImportResult = {
   skippedEpisodes: string[];
 };
 
+export type EpisodeManagementImpact = {
+  episode: { id: string; dramaId: string; code: string; title: string };
+  shots: number; assets: number; assemblies: number; renders: number; subtitles: number;
+  distributionTasks: number; jobs: number; activeTasks: number;
+  blockers: string[]; canReset: boolean; canDelete: boolean;
+};
+
+export type DramaManagementImpact = {
+  drama: { id: string; title: string };
+  episodes: number; shots: number; assets: number; assemblies: number; renders: number; subtitles: number;
+  distributionTasks: number; jobs: number; activeTasks: number;
+  blockers: string[]; canReset: boolean; canDelete: boolean;
+};
+
 export type AssetCategory =
   | "visual-system"
   | "character-main" | "character-supporting" | "character-one-off"
@@ -861,6 +875,12 @@ export const api = {
     call<{ drama: Drama }>("PATCH", `/api/dramas/${id}/engine-preferences`, { patch }),
   drama: (id: string) => call<{ drama: Drama; episodes: EpisodeSummary[] }>("GET", `/api/dramas/${id}`, undefined, { cacheMs: 15_000 }),
   dramaDashboard: (id: string) => call<{ dashboard: ProjectDashboard }>("GET", `/api/dramas/${id}/dashboard`),
+  dramaManagementImpact: (id: string) =>
+    call<{ impact: DramaManagementImpact }>("GET", `/api/dramas/${id}/management-impact`),
+  resetDramaForManagement: (id: string, confirmTitle: string) =>
+    call<{ result: { impact: DramaManagementImpact; detachedAssets: number } }>("POST", `/api/dramas/${id}/management-reset`, { confirmTitle }),
+  deleteDrama: (id: string, confirmTitle: string) =>
+    call<{ result: { impact: DramaManagementImpact; detachedAssets: number } }>("DELETE", `/api/dramas/${id}`, { confirmTitle }),
   createEpisode: (dramaId: string, title: string) =>
     call<{ episode: Episode }>("POST", `/api/dramas/${dramaId}/episodes`, { title }),
   episode: (id: string) => call<{ episode: Episode; shots: Shot[] }>("GET", `/api/episodes/${id}`, undefined, { cacheMs: 4_000 }),
@@ -904,6 +924,12 @@ export const api = {
   }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/reset`, body),
   updateEpisode: (id: string, patch: { title?: string; code?: string; ord?: number; synopsis?: string; sourceScript?: string }) =>
     call<{ episode: Episode }>("PATCH", `/api/episodes/${id}`, patch),
+  episodeManagementImpact: (id: string) =>
+    call<{ impact: EpisodeManagementImpact }>("GET", `/api/episodes/${id}/management-impact`),
+  resetEpisodeForManagement: (id: string, confirmCode: string) =>
+    call<{ result: { impact: EpisodeManagementImpact; detachedAssets: number } }>("POST", `/api/episodes/${id}/management-reset`, { confirmCode }),
+  deleteEpisode: (id: string, confirmCode: string) =>
+    call<{ result: { impact: EpisodeManagementImpact; detachedAssets: number } }>("DELETE", `/api/episodes/${id}`, { confirmCode }),
   createShot: (episodeId: string, title: string) =>
     call<{ shot: Shot }>("POST", `/api/episodes/${episodeId}/shots`, { title }),
   shot: (id: string) => call<{

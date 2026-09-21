@@ -1471,7 +1471,17 @@ function TaskCenterView({ dramaId }: { dramaId?: string }) {
       setCopiedId(id);
       window.setTimeout(() => setCopiedId((current) => current === id ? "" : current), 1500);
     } catch {
-      window.prompt("复制任务编号", id);
+      const field = document.createElement("textarea");
+      field.value = id;
+      field.setAttribute("readonly", "");
+      field.style.position = "fixed";
+      field.style.opacity = "0";
+      document.body.appendChild(field);
+      field.select();
+      document.execCommand("copy");
+      field.remove();
+      setCopiedId(id);
+      window.setTimeout(() => setCopiedId((current) => current === id ? "" : current), 1500);
     }
   }, []);
 
@@ -1619,6 +1629,89 @@ function Crumbs({ items }: { items: { label: string; href?: string }[] }) {
       ))}
     </div>
   );
+}
+
+type ManagementConfirmationRequest = {
+  id: number;
+  title: string;
+  message: string;
+  confirmLabel: string;
+  requiredText?: string;
+  danger?: boolean;
+};
+
+function ManagementConfirmationDialog({ request, onResolve }: {
+  request: ManagementConfirmationRequest;
+  onResolve: (accepted: boolean) => void;
+}) {
+  const [value, setValue] = useState("");
+  const inputRef = useRef<HTMLInputElement>(null);
+  const matches = request.requiredText === undefined || value.trim() === request.requiredText;
+
+  useEffect(() => {
+    if (request.requiredText) inputRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onResolve(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [request.requiredText, onResolve]);
+
+  return (
+    <div className="management-confirm-backdrop" role="presentation"
+      onMouseDown={(event) => { if (event.target === event.currentTarget) onResolve(false); }}>
+      <form className="management-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby={`management-confirm-title-${request.id}`}
+        onSubmit={(event) => { event.preventDefault(); if (matches) onResolve(true); }}>
+        <span className="management-confirm-kicker">{request.danger ? "DESTRUCTIVE ACTION" : "PROJECT RESET"}</span>
+        <h2 id={`management-confirm-title-${request.id}`}>{request.title}</h2>
+        <p>{request.message}</p>
+        {request.requiredText !== undefined && (
+          <label>
+            <span>请输入 <strong>{request.requiredText}</strong> 确认</span>
+            <input ref={inputRef} value={value} autoComplete="off" spellCheck={false}
+              onChange={(event) => setValue(event.target.value)} />
+          </label>
+        )}
+        <div className="management-confirm-actions">
+          <button type="button" className="ghost" onClick={() => onResolve(false)}>取消</button>
+          <button type="submit" className={request.danger ? "danger-action" : "primary"} disabled={!matches}>
+            {request.confirmLabel}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function useManagementConfirmation() {
+  const [request, setRequest] = useState<ManagementConfirmationRequest | null>(null);
+  const resolverRef = useRef<((accepted: boolean) => void) | null>(null);
+  const sequenceRef = useRef(0);
+
+  const resolve = useCallback((accepted: boolean) => {
+    const resolver = resolverRef.current;
+    resolverRef.current = null;
+    setRequest(null);
+    resolver?.(accepted);
+  }, []);
+
+  const requestConfirmation = useCallback((options: Omit<ManagementConfirmationRequest, "id">) => {
+    resolverRef.current?.(false);
+    return new Promise<boolean>((resolver) => {
+      resolverRef.current = resolver;
+      setRequest({ ...options, id: ++sequenceRef.current });
+    });
+  }, []);
+
+  useEffect(() => () => {
+    resolverRef.current?.(false);
+    resolverRef.current = null;
+  }, []);
+
+  return {
+    requestConfirmation,
+    confirmationDialog: request ? <ManagementConfirmationDialog key={request.id} request={request} onResolve={resolve} /> : null,
+  };
 }
 
 // ── 漫剧列表 ──────────────────────────────────────────────────────
@@ -1937,9 +2030,16 @@ function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved: () =>
 
 function DramaView({ dramaId }: { dramaId: string }) {
   const { data, error, reload } = useAsync(() => api.drama(dramaId), [dramaId]);
+  const { requestConfirmation, confirmationDialog } = useManagementConfirmation();
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState("");
+  const [episodeAction, setEpisodeAction] = useState<{ id: string; kind: "reset" | "delete" } | null>(null);
+  const [episodeActionError, setEpisodeActionError] = useState("");
+  const [episodeActionNote, setEpisodeActionNote] = useState("");
+  const [dramaAction, setDramaAction] = useState<"reset" | "delete" | null>(null);
+  const [dramaActionError, setDramaActionError] = useState("");
+  const [dramaActionNote, setDramaActionNote] = useState("");
   const [showImport, setShowImport] = useState(false);
 
   useEffect(() => {
@@ -1954,6 +2054,133 @@ function DramaView({ dramaId }: { dramaId: string }) {
     try { await api.createEpisode(dramaId, title.trim()); setTitle(""); reload(); }
     catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
+  };
+
+  const refreshEpisodeLists = (episodeId: string, operation: "reset" | "delete") => {
+    reload();
+    window.dispatchEvent(new CustomEvent("starforge:episode-list-changed", {
+      detail: { dramaId, episodeId, operation },
+    }));
+  };
+
+  const resetEpisode = async (ep: EpisodeSummary) => {
+    setEpisodeAction({ id: ep.id, kind: "reset" });
+    setEpisodeActionError("");
+    setEpisodeActionNote("");
+    try {
+      const { impact } = await api.episodeManagementImpact(ep.id);
+      if (!impact.canReset) {
+        setEpisodeActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `重置 ${ep.code}《${ep.title}》？`,
+        message: `将清空 ${impact.shots} 个分镜、${impact.assemblies} 个总装及当前制作状态，但保留剧集编号、标题、梗概和原始剧本。\n${impact.assets} 个生成素材会保留为未挂载归档；系统不会自动重新启动任务。`,
+        confirmLabel: "确认重置剧集",
+      });
+      if (!accepted) return;
+      const response = await api.resetEpisodeForManagement(ep.id, ep.code);
+      setEpisodeActionNote(
+        `${ep.code} 已重置，可重新进入剧集拆镜。${response.result.detachedAssets > 0 ? ` 已保留 ${response.result.detachedAssets} 个历史素材。` : ""}`,
+      );
+      refreshEpisodeLists(ep.id, "reset");
+    } catch (e) {
+      setEpisodeActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEpisodeAction(null);
+    }
+  };
+
+  const deleteManagedEpisode = async (ep: EpisodeSummary) => {
+    setEpisodeAction({ id: ep.id, kind: "delete" });
+    setEpisodeActionError("");
+    setEpisodeActionNote("");
+    try {
+      const { impact } = await api.episodeManagementImpact(ep.id);
+      if (!impact.canDelete) {
+        setEpisodeActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `删除 ${ep.code}《${ep.title}》？`,
+        message: `剧集档案、${impact.shots} 个分镜和制作状态会被删除；${impact.assets} 个生成素材会保留为未挂载归档。`,
+        confirmLabel: "确认删除剧集",
+        requiredText: ep.code,
+        danger: true,
+      });
+      if (!accepted) return;
+      const response = await api.deleteEpisode(ep.id, ep.code);
+      setEpisodeActionNote(
+        `${ep.code} 已删除。${response.result.detachedAssets > 0 ? ` 已保留 ${response.result.detachedAssets} 个历史素材。` : ""}`,
+      );
+      refreshEpisodeLists(ep.id, "delete");
+    } catch (e) {
+      setEpisodeActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEpisodeAction(null);
+    }
+  };
+
+  const resetManagedDrama = async () => {
+    const drama = data?.drama;
+    if (!drama) return;
+    setDramaAction("reset");
+    setDramaActionError("");
+    setDramaActionNote("");
+    try {
+      const { impact } = await api.dramaManagementImpact(drama.id);
+      if (!impact.canReset) {
+        setDramaActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `重置整部剧《${drama.title}》？`,
+        message: `将保留项目设置，以及 ${impact.episodes} 个剧集的编号、标题、梗概和原始剧本。\n将清空 ${impact.shots} 个分镜、${impact.assemblies} 个总装和全部制作状态；${impact.assets} 个生成素材会保留为未挂载归档。\n\n系统不会自动重新启动任何任务。`,
+        confirmLabel: "确认重置整部剧",
+      });
+      if (!accepted) return;
+      const response = await api.resetDramaForManagement(drama.id, drama.title);
+      setDramaActionNote(
+        `《${drama.title}》已整体重置，所有剧集可重新拆镜。` +
+        (response.result.detachedAssets > 0 ? ` 已保留 ${response.result.detachedAssets} 个历史素材。` : ""),
+      );
+      reload();
+      window.dispatchEvent(new CustomEvent("starforge:episode-list-changed", { detail: { dramaId: drama.id, operation: "reset" } }));
+    } catch (e) {
+      setDramaActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDramaAction(null);
+    }
+  };
+
+  const deleteManagedDrama = async () => {
+    const drama = data?.drama;
+    if (!drama) return;
+    setDramaAction("delete");
+    setDramaActionError("");
+    setDramaActionNote("");
+    try {
+      const { impact } = await api.dramaManagementImpact(drama.id);
+      if (!impact.canDelete) {
+        setDramaActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `删除整部剧《${drama.title}》？`,
+        message: `将从系统中删除该项目、${impact.episodes} 个剧集、${impact.shots} 个分镜及全部制作状态。${impact.assets} 个生成素材会保留为未挂载恢复资料。`,
+        confirmLabel: "确认删除整部剧",
+        requiredText: drama.title,
+        danger: true,
+      });
+      if (!accepted) return;
+      await api.deleteDrama(drama.id, drama.title);
+      window.dispatchEvent(new CustomEvent("starforge:drama-list-changed", { detail: { dramaId: drama.id, operation: "delete" } }));
+      window.location.hash = "/dramas";
+    } catch (e) {
+      setDramaActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDramaAction(null);
+    }
   };
 
   return (
@@ -2015,26 +2242,68 @@ function DramaView({ dramaId }: { dramaId: string }) {
 
       {showImport && <EpisodeImportPanel dramaId={dramaId} onDone={reload} />}
 
+      {data?.drama && (
+        <section className="card drama-management-card">
+          <div className="drama-management-copy">
+            <span className="drama-management-kicker">WHOLE PROJECT MANAGEMENT</span>
+            <h2>整部剧管理</h2>
+            <p>重置会保留项目设置与各集原始剧本；删除会移除整部剧。执行前都会检查运行任务和发行记录。</p>
+          </div>
+          <div className="drama-management-summary">
+            <span><strong>{data.episodes.length}</strong> 个剧集</span>
+            <span>操作范围：整部剧</span>
+          </div>
+          <div className="drama-management-actions">
+            <button className="ghost" disabled={dramaAction !== null || data.episodes.length === 0}
+              title={data.episodes.length === 0 ? "当前没有剧集，无需重置" : undefined}
+              onClick={() => void resetManagedDrama()}>
+              {dramaAction === "reset" ? "检查全剧中…" : "重置整部剧"}
+            </button>
+            <button className="danger-action" disabled={dramaAction !== null}
+              onClick={() => void deleteManagedDrama()}>
+              {dramaAction === "delete" ? "检查全剧中…" : "删除整部剧"}
+            </button>
+          </div>
+          {dramaActionNote && <p className="episode-management-note">{dramaActionNote}</p>}
+          <ErrorLine text={dramaActionError} />
+        </section>
+      )}
+
       <ErrorLine text={error} />
+      {episodeActionNote && <p className="episode-management-note">{episodeActionNote}</p>}
+      <ErrorLine text={episodeActionError} />
       {data && data.episodes.length === 0 && <div className="empty">还没有剧集，可以手动新建，也可以导入。</div>}
       <div className="list">
         {data?.episodes.map((ep) => (
-          <a className="item" key={ep.id} href={`#/episode/${ep.id}`}
-            onMouseEnter={() => prefetchEpisodeNavigation(ep.id)}
-            onFocus={() => prefetchEpisodeNavigation(ep.id)}
-            title={ep.assemblyComplete ? "该集总装已完成" : undefined}>
-            <span className="episode-complete-label">
-              {ep.assemblyComplete && <span className="asset-complete-dot" aria-label="总装已完成" />}
-              <span><span className="code">{ep.code}</span>{ep.title}</span>
+          <div className="item episode-management-row" key={ep.id}>
+            <a className="episode-management-link" href={`#/episode/${ep.id}`}
+              onMouseEnter={() => prefetchEpisodeNavigation(ep.id)}
+              onFocus={() => prefetchEpisodeNavigation(ep.id)}
+              title={ep.assemblyComplete ? "该集总装已完成" : undefined}>
+              <span className="episode-complete-label">
+                {ep.assemblyComplete && <span className="asset-complete-dot" aria-label="总装已完成" />}
+                <span><span className="code">{ep.code}</span>{ep.title}</span>
+              </span>
+              <span className="meta">
+                {ep.seasonLabel && <span className="tag" style={{ marginRight: 8 }}>{ep.seasonLabel}</span>}
+                第 {ep.ord} 集
+                {ep.durationMs > 0 && ` · 原标注 ${Math.round(ep.durationMs / 1000)} 秒`}
+              </span>
+            </a>
+            <span className="episode-management-actions">
+              <button className="ghost" disabled={episodeAction !== null}
+                onClick={() => void resetEpisode(ep)}>
+                {episodeAction?.id === ep.id && episodeAction.kind === "reset" ? "检查中…" : "重置剧集"}
+              </button>
+              <button className="ghost danger" disabled={episodeAction !== null}
+                onClick={() => void deleteManagedEpisode(ep)}>
+                {episodeAction?.id === ep.id && episodeAction.kind === "delete" ? "检查中…" : "删除剧集"}
+              </button>
             </span>
-            <span className="meta">
-              {ep.seasonLabel && <span className="tag" style={{ marginRight: 8 }}>{ep.seasonLabel}</span>}
-              第 {ep.ord} 集
-              {ep.durationMs > 0 && ` · 原标注 ${Math.round(ep.durationMs / 1000)} 秒`}
-            </span>
-          </a>
+          </div>
         ))}
       </div>
+      {confirmationDialog}
     </>
   );
 }
@@ -6853,6 +7122,56 @@ function DramaNavTree({ route }: { route: Route }) {
     };
     window.addEventListener("starforge:assembly-status-changed", refresh);
     return () => window.removeEventListener("starforge:assembly-status-changed", refresh);
+  }, [episodesByDrama]);
+
+  useEffect(() => {
+    const refresh = (event: Event) => {
+      const dramaId = (event as CustomEvent<{ dramaId?: string }>).detail?.dramaId;
+      dramas.reload();
+      if (!dramaId) return;
+      setEpisodesByDrama((prev) => {
+        const next = { ...prev };
+        delete next[dramaId];
+        return next;
+      });
+      setExpandedDramas((prev) => {
+        const next = new Set(prev);
+        next.delete(dramaId);
+        return next;
+      });
+    };
+    window.addEventListener("starforge:drama-list-changed", refresh);
+    return () => window.removeEventListener("starforge:drama-list-changed", refresh);
+  }, [dramas.reload]);
+
+  // 管理页重置或删除剧集后，同步左侧树，避免仍显示已经失效的分镜或剧集。
+  useEffect(() => {
+    const refresh = async (event: Event) => {
+      const detail = (event as CustomEvent<{
+        dramaId?: string; episodeId?: string; operation?: "reset" | "delete";
+      }>).detail;
+      if (!detail?.dramaId || !episodesByDrama[detail.dramaId]) return;
+      try {
+        const result = await api.drama(detail.dramaId);
+        setEpisodesByDrama((prev) => ({ ...prev, [detail.dramaId!]: result.episodes }));
+        if (detail.episodeId) {
+          setShotsByEpisode((prev) => {
+            const next = { ...prev };
+            delete next[detail.episodeId!];
+            return next;
+          });
+          setExpandedEpisodes((prev) => {
+            const next = new Set(prev);
+            next.delete(detail.episodeId!);
+            return next;
+          });
+        }
+      } catch (e) {
+        setError(e instanceof Error ? e.message : String(e));
+      }
+    };
+    window.addEventListener("starforge:episode-list-changed", refresh);
+    return () => window.removeEventListener("starforge:episode-list-changed", refresh);
   }, [episodesByDrama]);
 
   useEffect(() => {
