@@ -142,6 +142,11 @@ npm run distribution:audit -- --platform all
 
 验收通过后，按需要分别启用生产能力：生成/渲染使用 `KERNEL_BACKGROUND_AUTOMATION_ENABLED=1`；即梦网页视频还必须设置 `KERNEL_JIMENG_AUTO_TAKEOVER=1`；其他平台自动发行另由 `KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=1` 控制。小红书始终保持人工辅助模式。仅修改环境文件不会改变已经运行的进程。
 
+`npm run dev:all` 默认关闭开发端即梦自动接管，并预留开发专用 CDP 端口
+`9322/9323` 和 Profile `chrome-profile-dev-a/b`，避免与生产端 `9222/9223`
+争用同一浏览器。确需在开发环境联调即梦时，必须显式设置
+`KERNEL_JIMENG_AUTO_TAKEOVER=1`；不要把开发端口或 Profile 指向生产配置。
+
 ### 当前本机 `C:\Starforge` 的建议切换顺序
 
 当前生产采用 `releases\<git-sha>` + `current` junction + 计划任务
