@@ -46,30 +46,36 @@ import {
 
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
-const distributionAutomationEnabled = process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0";
+const backgroundAutomationEnabled = process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED !== "0";
+const distributionAutomationEnabled = backgroundAutomationEnabled
+  && process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0";
 const serveWeb = process.env.KERNEL_SERVE_WEB === "1" || process.env.NODE_ENV === "production";
 const webDistDir = resolve(process.env.KERNEL_WEB_DIST_DIR ?? join(ROOT, "dist", "web"));
 
-const seeded = seedProfilesIfEmpty();
-if (seeded.seeded) {
-  console.log(`[内核] 已写入 ${seeded.count} 条默认供应商组合`);
-} else {
-  console.log(`[内核] 已有 ${seeded.count} 条供应商组合`);
-}
+if (backgroundAutomationEnabled) {
+  const seeded = seedProfilesIfEmpty();
+  if (seeded.seeded) {
+    console.log(`[内核] 已写入 ${seeded.count} 条默认供应商组合`);
+  } else {
+    console.log(`[内核] 已有 ${seeded.count} 条供应商组合`);
+  }
 
-const repairedRefs = repairShotAssetRefRoles();
-if (repairedRefs > 0) {
-  console.log(`[内核] 已修复 ${repairedRefs} 条分镜资产引用的错误角色分类`);
-}
-const repairedPairs = repairCharacterAssetRefPairs();
-if (repairedPairs > 0) {
-  console.log(`[内核] 已补齐 ${repairedPairs} 条角色全身/面部成对引用`);
-}
-const repairedOutfitFaces = repairStageOutfitFaceDependencies();
-if (repairedOutfitFaces.added > 0 || repairedOutfitFaces.corrected > 0 || repairedOutfitFaces.missing > 0) {
-  console.log(
-    `[内核] 全身造型面部依赖：新增 ${repairedOutfitFaces.added}，纠正 ${repairedOutfitFaces.corrected}，缺少面部锚点 ${repairedOutfitFaces.missing}`,
-  );
+  const repairedRefs = repairShotAssetRefRoles();
+  if (repairedRefs > 0) {
+    console.log(`[内核] 已修复 ${repairedRefs} 条分镜资产引用的错误角色分类`);
+  }
+  const repairedPairs = repairCharacterAssetRefPairs();
+  if (repairedPairs > 0) {
+    console.log(`[内核] 已补齐 ${repairedPairs} 条角色全身/面部成对引用`);
+  }
+  const repairedOutfitFaces = repairStageOutfitFaceDependencies();
+  if (repairedOutfitFaces.added > 0 || repairedOutfitFaces.corrected > 0 || repairedOutfitFaces.missing > 0) {
+    console.log(
+      `[内核] 全身造型面部依赖：新增 ${repairedOutfitFaces.added}，纠正 ${repairedOutfitFaces.corrected}，缺少面部锚点 ${repairedOutfitFaces.missing}`,
+    );
+  }
+} else {
+  console.log("[内核] 安全验收模式：跳过后台恢复、修复、生成、渲染和发行队列");
 }
 
 const app = new Hono();
@@ -205,7 +211,7 @@ const laneLimits: Record<WorkerLane, number> = {
 };
 const laneActive = new Map<WorkerLane, number>(WORKER_LANES.map((lane) => [lane, 0]));
 
-const JIMENG_AUTO_TAKEOVER = process.env.KERNEL_JIMENG_AUTO_TAKEOVER !== "0";
+const JIMENG_AUTO_TAKEOVER = backgroundAutomationEnabled && process.env.KERNEL_JIMENG_AUTO_TAKEOVER !== "0";
 const JIMENG_AUTOMATION_PROJECT = process.env.KERNEL_JIMENG_AUTOMATION_PROJECT
   ?? join(process.env.USERPROFILE ?? "C:\\Users\\赵元章", "Documents", "codex", "2026-09-14", "jimeng-browser-automation");
 const JIMENG_CODEX_TAKEOVER_MODEL = process.env.KERNEL_JIMENG_CODEX_TAKEOVER_MODEL
@@ -361,14 +367,16 @@ function pumpJimengTakeovers(): void {
     startJimengTakeover(task, worker);
   }
 }
-const repairedAssetSelections = repairApprovedAssetSelections();
-if (repairedAssetSelections > 0) console.log(`[内核] 已修复 ${repairedAssetSelections} 个已批准资产的选中状态`);
-const recoveredJobs = recoverInterruptedLocalJobs();
-if (recoveredJobs > 0) console.log(`[内核] 已恢复 ${recoveredJobs} 个被重启中断的本地任务`);
-const recoveredSubtitleRenders = recoverInterruptedSubtitleRenders();
-if (recoveredSubtitleRenders > 0) console.log(`[内核] 已恢复 ${recoveredSubtitleRenders} 个被重启中断的字幕渲染任务`);
-const recoveredAssemblyRenders = recoverInterruptedAssemblyRenders();
-if (recoveredAssemblyRenders > 0) console.log(`[内核] 已恢复 ${recoveredAssemblyRenders} 个被重启中断的总装渲染任务`);
+if (backgroundAutomationEnabled) {
+  const repairedAssetSelections = repairApprovedAssetSelections();
+  if (repairedAssetSelections > 0) console.log(`[内核] 已修复 ${repairedAssetSelections} 个已批准资产的选中状态`);
+  const recoveredJobs = recoverInterruptedLocalJobs();
+  if (recoveredJobs > 0) console.log(`[内核] 已恢复 ${recoveredJobs} 个被重启中断的本地任务`);
+  const recoveredSubtitleRenders = recoverInterruptedSubtitleRenders();
+  if (recoveredSubtitleRenders > 0) console.log(`[内核] 已恢复 ${recoveredSubtitleRenders} 个被重启中断的字幕渲染任务`);
+  const recoveredAssemblyRenders = recoverInterruptedAssemblyRenders();
+  if (recoveredAssemblyRenders > 0) console.log(`[内核] 已恢复 ${recoveredAssemblyRenders} 个被重启中断的总装渲染任务`);
+}
 if (distributionAutomationEnabled) {
   const recoveredDistributionTasks = recoverInterruptedDistributionTasks();
   if (recoveredDistributionTasks > 0) {
@@ -389,8 +397,10 @@ if (distributionAutomationEnabled) {
 } else {
   console.log("[发行中心] 只读审计模式：跳过任务恢复、绑定修复和四平台自动发行队列");
 }
-const prunedDuplicateRetries = pruneQueuedDuplicateAutoRetries();
-if (prunedDuplicateRetries > 0) console.log(`[内核] 已清理 ${prunedDuplicateRetries} 个重复排队的自动修正任务`);
+if (backgroundAutomationEnabled) {
+  const prunedDuplicateRetries = pruneQueuedDuplicateAutoRetries();
+  if (prunedDuplicateRetries > 0) console.log(`[内核] 已清理 ${prunedDuplicateRetries} 个重复排队的自动修正任务`);
+}
 console.log(
   "[内核] 并发智能体池",
   Object.fromEntries(WORKER_LANES.map((lane) => [WORKER_LANE_LABELS[lane], laneLimits[lane]])),
@@ -411,12 +421,14 @@ function pumpAllLanes() {
   for (const lane of WORKER_LANES) pumpLane(lane);
 }
 
-setInterval(pumpAllLanes, tickMs);
+if (backgroundAutomationEnabled) {
+  setInterval(pumpAllLanes, tickMs);
 
-// 即梦网页任务不属于 DeepSeek/Codex 模型模式；它始终由独立本机浏览器接管线程推进。
-setInterval(pumpJimengTakeovers, Math.max(3_000, tickMs));
-pumpJimengTakeovers();
-pumpAllLanes();
+  // 即梦网页任务不属于 DeepSeek/Codex 模型模式；它始终由独立本机浏览器接管线程推进。
+  setInterval(pumpJimengTakeovers, Math.max(3_000, tickMs));
+  pumpJimengTakeovers();
+  pumpAllLanes();
+}
 
 // 平台发行使用独立 Chrome Profile，与即梦两个工作位完全隔离。快手先保持单线程：
 // 一个账号的发布页有草稿状态，串行才能保证成片、文案和最终确认不会串单。
@@ -534,7 +546,7 @@ if (distributionAutomationEnabled) {
 
 // 提示词写作任务完成后，即使页面已关闭也要自动执行驳回吸收审计与一次定向返工。
 let remediationReviewBusy = false;
-setInterval(async () => {
+if (backgroundAutomationEnabled) setInterval(async () => {
   if (remediationReviewBusy) return;
   remediationReviewBusy = true;
   try {
@@ -555,7 +567,7 @@ setInterval(async () => {
 // 剧集流水线只负责推进持久化检查点；具体 AI / 生图 / 生视频仍进入上面的专属任务池。
 // 页面关闭不会影响它，服务重启后也会从 episode_pipelines 的检查点继续。
 let episodePipelineBusy = false;
-setInterval(async () => {
+if (backgroundAutomationEnabled) setInterval(async () => {
   if (episodePipelineBusy) return;
   episodePipelineBusy = true;
   try {
@@ -570,7 +582,7 @@ setInterval(async () => {
 
 // 字幕版成片单独排队：不覆盖无字幕母版，也不阻塞总装渲染队列。
 let assemblySubtitleBusy = false;
-setInterval(async () => {
+if (backgroundAutomationEnabled) setInterval(async () => {
   if (assemblySubtitleBusy) return;
   assemblySubtitleBusy = true;
   try {
@@ -585,7 +597,7 @@ setInterval(async () => {
 
 // 总装渲染独立队列；不和模型生成任务争用 runner 的状态机。
 let assemblyBusy = false;
-setInterval(async () => {
+if (backgroundAutomationEnabled) setInterval(async () => {
   if (assemblyBusy) return;
   assemblyBusy = true;
   try {

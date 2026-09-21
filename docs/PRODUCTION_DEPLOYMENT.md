@@ -44,8 +44,11 @@ Copy-Item .env.production.example C:\Starforge\shared\production.env
 填入真实路径和密钥。首次启动及每次升级后的验收阶段，必须保持：
 
 ```dotenv
+KERNEL_BACKGROUND_AUTOMATION_ENABLED=0
 KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=0
 ```
+
+前者会停止生成、渲染、流水线、自动修复、即梦接管和发行队列；后者是发行队列的独立二次保险。
 
 生产服务默认监听 `127.0.0.1:8788`。需要局域网访问时，优先通过带访问控制的反向代理；不要直接将 API 端口暴露到公网。
 
@@ -124,7 +127,7 @@ npm run distribution:audit -- --platform all
 - CDP 端口和浏览器 Profile 均指向生产专用路径；
 - 日志里出现“只读审计模式”，且没有发行任务自动启动。
 
-验收通过后，将 `production.env` 中的发行开关改成 `1`，在计划窗口重启服务。仅修改环境文件不会改变已经运行的进程。
+验收通过后，将 `production.env` 中的全局后台开关和发行开关改成 `1`，在计划窗口重启服务。仅修改环境文件不会改变已经运行的进程。
 
 ## 7. 常驻服务与访问控制
 
