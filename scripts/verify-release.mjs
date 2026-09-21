@@ -34,6 +34,7 @@ if (!existsSync(npmCli)) throw new Error(`npm CLI not found: ${npmCli}`);
 run(process.execPath, [npmCli, "run", "typecheck"]);
 run(process.execPath, [
   "--test",
+  "src/db.test.ts",
   "src/runtime.test.ts",
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",

@@ -54,6 +54,52 @@ db.exec("PRAGMA foreign_keys = ON");
 db.exec(readFileSync(join(here, "schema.sql"), "utf8"));
 
 /**
+ * 二进制产物与任务的项目归属回填。
+ *
+ * 项目被删除时会保留已生成素材作为恢复资料：`assets.drama_id` 置空，而
+ * `asset_items` 里仍留着指向已删除项目的旧 ID（这些行没有外键约束，也不会被级联
+ * 清理）。回填若原样采纳这些 ID，`assets.drama_id` 的外键会报
+ * FOREIGN KEY constraint failed，整台服务在启动阶段直接退出——所以只采纳目标项目
+ * 仍然存在的归属，找不到项目的素材就保持“未挂载恢复资料”的原有状态。
+ */
+function backfillTableOwnership(options: { table: "assets" | "jobs"; sourceSql: string }): number {
+  const temp = `pending_owner_${options.table}`;
+  db.exec(`CREATE TEMP TABLE ${temp} AS ${options.sourceSql}`);
+  const changed = Number(db.prepare(
+    `UPDATE ${options.table} SET drama_id = (SELECT drama_id FROM ${temp} p WHERE p.id = ${options.table}.id)
+      WHERE drama_id IS NULL
+        AND EXISTS (SELECT 1 FROM ${temp} p JOIN dramas d ON d.id = p.drama_id WHERE p.id = ${options.table}.id)`,
+  ).run().changes);
+  db.exec(`DROP TABLE ${temp}`);
+  return changed;
+}
+
+export function backfillProjectOwnership(): void {
+  backfillTableOwnership({
+    table: "assets",
+    sourceSql: `SELECT a.id AS id, COALESCE(
+        (SELECT drama_id FROM jobs WHERE jobs.id=a.job_id),
+        (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=a.shot_id),
+        (SELECT drama_id FROM asset_items WHERE asset_items.id=a.asset_item_id),
+        (SELECT e.drama_id FROM shot_references sr JOIN shots s ON s.id=sr.shot_id JOIN episodes e ON e.id=s.episode_id WHERE sr.asset_id=a.id LIMIT 1)
+      ) AS drama_id
+      FROM assets a WHERE a.drama_id IS NULL`,
+  });
+}
+
+export function backfillJobsProjectOwnership(): void {
+  backfillTableOwnership({
+    table: "jobs",
+    sourceSql: `SELECT j.id AS id, CASE j.target_type
+        WHEN 'episode' THEN (SELECT drama_id FROM episodes WHERE id=j.target_id)
+        WHEN 'shot' THEN (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=j.target_id)
+        WHEN 'asset-item' THEN (SELECT drama_id FROM asset_items WHERE id=j.target_id)
+        ELSE j.drama_id END AS drama_id
+      FROM jobs j WHERE j.drama_id IS NULL`,
+  });
+}
+
+/**
  * 极简列迁移：本地优先项目，新增列直接补齐，不需要完整迁移框架。
  * 已存在的库会原地补列，不丢数据。
  */
@@ -171,12 +217,7 @@ ensureColumn("dramas", "template_source_drama_id", "template_source_drama_id TEX
 
 // 二进制产物显式记录项目所有权。旧文件不搬迁，仅补元数据，继续兼容原路径。
 ensureColumn("assets", "drama_id", "drama_id TEXT REFERENCES dramas(id) ON DELETE CASCADE");
-db.exec(`UPDATE assets SET drama_id = COALESCE(
-  (SELECT drama_id FROM jobs WHERE jobs.id=assets.job_id),
-  (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=assets.shot_id),
-  (SELECT drama_id FROM asset_items WHERE asset_items.id=assets.asset_item_id),
-  (SELECT e.drama_id FROM shot_references sr JOIN shots s ON s.id=sr.shot_id JOIN episodes e ON e.id=s.episode_id WHERE sr.asset_id=assets.id LIMIT 1)
-) WHERE drama_id IS NULL`);
+backfillProjectOwnership();
 db.exec("CREATE INDEX IF NOT EXISTS idx_assets_drama_kind ON assets (drama_id, kind, created_at)");
 db.exec(`CREATE TRIGGER IF NOT EXISTS trg_shot_references_project_insert
   BEFORE INSERT ON shot_references
@@ -197,12 +238,7 @@ db.exec(`CREATE TRIGGER IF NOT EXISTS trg_shot_references_project_update
 
 // Job 固化所属项目，任务中心、成本和调度不再依赖 target_type 逐层猜测。
 ensureColumn("jobs", "drama_id", "drama_id TEXT REFERENCES dramas(id) ON DELETE CASCADE");
-db.exec(`UPDATE jobs SET drama_id = CASE target_type
-  WHEN 'episode' THEN (SELECT drama_id FROM episodes WHERE id=jobs.target_id)
-  WHEN 'shot' THEN (SELECT e.drama_id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=jobs.target_id)
-  WHEN 'asset-item' THEN (SELECT drama_id FROM asset_items WHERE id=jobs.target_id)
-  ELSE drama_id END
-  WHERE drama_id IS NULL`);
+backfillJobsProjectOwnership();
 db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_drama_status ON jobs (drama_id, status, priority, created_at)");
 
 // 很早期的任务可能指向后来被“重拆分镜”替换掉的旧 target，无法再通过 JOIN 反查。
