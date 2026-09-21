@@ -2,26 +2,12 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
 import { distributionPoster, findBilibiliPosters, findKuaishouPoster } from "./posters.ts";
+import { canCancelDistributionTask, type DistributionTaskStatus } from "./status.ts";
+
+export type { DistributionTaskStatus } from "./status.ts";
 
 export const DISTRIBUTION_PLATFORMS = ["kuaishou", "xiaohongshu", "douyin", "bilibili"] as const;
 export type DistributionPlatform = typeof DISTRIBUTION_PLATFORMS[number];
-export type DistributionTaskStatus =
-  | "draft"
-  | "awaiting_manual_publish"
-  | "queued_prepare"
-  | "preparing"
-  | "awaiting_confirmation"
-  | "queued_publish"
-  | "publishing"
-  | "queued_reconcile"
-  | "reconciling"
-  | "platform_reviewing"
-  | "platform_scheduled"
-  | "published"
-  | "rejected"
-  | "needs_revision"
-  | "failed"
-  | "cancelled";
 
 export type DistributionTaskAction =
   | "prepare-assisted"
@@ -763,8 +749,44 @@ export function updateDistributionTask(id: string, patch: {
 export function transitionDistributionTask(id: string, action: DistributionTaskAction, detail: Record<string, unknown> = {}) {
   const current = getDistributionTask(id);
   if (!current) return { ok: false as const, error: "发行任务不存在" };
+  if (action === "cancel") {
+    if (!canCancelDistributionTask(current.status)) {
+      return { ok: false as const, error: current.status === "published" ? "任务已经发布完成，不能取消" : "任务已经取消" };
+    }
+    const now = nowIso();
+    const remoteMayContinue = typeof current.browser.submitClickedAt === "string"
+      || Boolean(current.platformPostId || current.platformPostUrl)
+      || ["publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled"].includes(current.status);
+    const manualPlatformActionMayExist = current.platform === "xiaohongshu" && current.status === "awaiting_manual_publish";
+    const reason = String(detail.reason ?? "用户取消发行任务").trim() || "用户取消发行任务";
+    const cancellation = {
+      requestedAt: now,
+      previousStatus: current.status,
+      reason,
+      remoteMayContinue,
+      manualPlatformActionMayExist,
+      platformActionRequired: remoteMayContinue || manualPlatformActionMayExist,
+      note: remoteMayContinue || manualPlatformActionMayExist
+        ? "Starforge 已停止后续处理；平台端已提交或人工操作的内容不会被本地取消，请在对应平台确认并按需撤回。"
+        : "任务在平台最终提交前取消；Starforge 不会继续处理。",
+    };
+    const browser = {
+      ...current.browser,
+      checkpoint: "cancel",
+      checkpointAt: now,
+      cancelledAt: now,
+      cancellation,
+    };
+    run(
+      `UPDATE distribution_tasks
+          SET status='cancelled',browser_json=?,error_json=NULL,priority=0,prioritized_at=NULL,updated_at=?
+        WHERE id=?`,
+      toJson(browser), now, id,
+    );
+    return { ok: true as const, task: getDistributionTask(id)! };
+  }
   const xiaohongshuActions: DistributionTaskAction[] = [
-    "prepare-assisted", "manual-published", "manual-rejected", "manual-needs-revision", "cancel",
+    "prepare-assisted", "manual-published", "manual-rejected", "manual-needs-revision",
   ];
   if (current.platform === "xiaohongshu" && !xiaohongshuActions.includes(action)) {
     return { ok: false as const, error: "小红书已改为人工辅助发行，禁止浏览器自动发布或平台自动核对" };
@@ -928,7 +950,7 @@ export function transitionDistributionTask(id: string, action: DistributionTaskA
     "needs-revision": { from: ["queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled"], to: "needs_revision" },
     failed: { from: ["queued_prepare", "preparing", "awaiting_confirmation", "queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing"], to: "failed" },
     "reset-remote-deleted": { from: [], to: "queued_prepare" },
-    cancel: { from: ["draft", "queued_prepare", "awaiting_confirmation", "awaiting_manual_publish"], to: "cancelled" },
+    cancel: { from: [], to: "cancelled" },
     pin: { from: [], to: "queued_prepare" },
     unpin: { from: [], to: "queued_prepare" },
   };

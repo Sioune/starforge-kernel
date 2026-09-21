@@ -37,6 +37,12 @@ const getTask = async () => (await request(`/api/distribution/tasks/${encodeURIC
 const action = async (name, detail = {}) => (await request(`/api/distribution/tasks/${encodeURIComponent(taskId)}/actions/${name}`, {
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(detail),
 })).task;
+
+async function assertTaskNotCancelled(stage) {
+  const latest = await getTask();
+  if (latest.status === "cancelled") throw new Error(`抖音发行任务已取消，停止${stage}`);
+  return latest;
+}
 const visible = (locator) => locator.isVisible().catch(() => false);
 
 async function safeFail(error) {
@@ -612,7 +618,11 @@ async function confirmFinalDialog(page) {
   const body = await dialog.innerText().catch(() => "");
   if (/验证码|账号风险|身份验证|安全验证/.test(body)) throw new Error(`抖音要求人工安全验证：${body.slice(0, 200)}`);
   const confirm = dialog.getByRole("button", { name: /^(确认发布|确认|确定|继续发布)$/ }).last();
-  if (await visible(confirm)) { await confirm.click(); return true; }
+  if (await visible(confirm)) {
+    await assertTaskNotCancelled("确认发布");
+    await confirm.click();
+    return true;
+  }
   return false;
 }
 
@@ -621,6 +631,7 @@ async function publish(page, task) {
   const submitClickedAt = new Date().toISOString();
   await action("publishing", { worker: "douyin-cdp-v2", workerVersion: 2, submitAttemptId: task.id, submitClickedAt });
   const button = await waitForSubmitReady(page);
+  await assertTaskNotCancelled("点击发布");
   await button.click();
   await confirmFinalDialog(page);
   const deadline = Date.now() + 90_000;
@@ -699,5 +710,7 @@ try {
   await browser.close();
 } catch (error) {
   try { await browser?.close(); } catch {}
-  await safeFail(error);
+  const latest = await getTask().catch(() => null);
+  if (latest?.status === "cancelled") console.log(`[抖音发行 ${taskId}] 任务已取消，接管安全结束`);
+  else await safeFail(error);
 }

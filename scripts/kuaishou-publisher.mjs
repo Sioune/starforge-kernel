@@ -38,6 +38,12 @@ const action = async (name, detail = {}) => (await request(`/api/distribution/ta
   method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(detail),
 })).task;
 
+async function assertTaskNotCancelled(stage) {
+  const latest = await getTask();
+  if (latest.status === "cancelled") throw new Error(`快手发行任务已取消，停止${stage}`);
+  return latest;
+}
+
 async function safeFail(error) {
   const message = error instanceof Error ? error.message : String(error);
   const loginRequired = /尚未登录|扫码登录|手机号登录|密码登录|登录后发布/.test(message);
@@ -455,13 +461,17 @@ async function publish(page, task) {
   const submitClickedAt = new Date().toISOString();
   await action("publishing", { worker: "kuaishou-cdp-v2", submitAttemptId: task.id, submitClickedAt });
   const control = await publishButton(page, task);
+  await assertTaskNotCancelled("点击发布");
   await control.click();
   // 部分账号会多弹一层最终确认。用户已启用全自动发行，因此在内容审计通过后
   // 可以继续确认；不匹配的风控/错误弹窗不会被误点。
   const dialog = page.getByRole("dialog").last();
   if (await dialog.waitFor({ state: "visible", timeout: 2000 }).then(() => true).catch(() => false)) {
     const confirm = dialog.getByRole("button", { name: /^(确认发布|确认|确定)$/ }).last();
-    if (await visible(confirm)) await confirm.click();
+    if (await visible(confirm)) {
+      await assertTaskNotCancelled("确认发布");
+      await confirm.click();
+    }
   }
   let bodyText = "";
   let url = page.url();
@@ -576,5 +586,7 @@ try {
   await browser.close();
 } catch (error) {
   try { await browser?.close(); } catch {}
-  await safeFail(error);
+  const latest = await getTask().catch(() => null);
+  if (latest?.status === "cancelled") console.log(`[快手发行 ${taskId}] 任务已取消，接管安全结束`);
+  else await safeFail(error);
 }

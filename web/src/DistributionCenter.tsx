@@ -52,6 +52,23 @@ function prepareButtonText(platform: DistributionPlatform, status: DistributionT
   return `准备到${platformLabel}`;
 }
 
+function canCancelTask(status: DistributionTaskStatus) {
+  return status !== "published" && status !== "cancelled";
+}
+
+function cancelTaskWarning(task: DistributionTask) {
+  const remoteMayContinue = Boolean(task.browser.submitClickedAt)
+    || Boolean(task.platformPostId || task.platformPostUrl)
+    || ["publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled"].includes(task.status);
+  if (remoteMayContinue) {
+    return "该任务可能已经提交到平台。取消后 Starforge 会立即停止后续处理，但不会自动删除、撤回或取消平台端的作品/定时发布；请随后到对应平台确认并按需撤回。确定取消任务？";
+  }
+  if (task.platform === "xiaohongshu" && task.status === "awaiting_manual_publish") {
+    return "取消后 Starforge 会停止跟踪此任务；如果你已经在小红书人工发布，平台上的内容不会被撤回。确定取消任务？";
+  }
+  return "取消后 Starforge 将停止上传、填写、提交和状态核对。确定取消任务？";
+}
+
 function padTimePart(value: number) {
   return String(value).padStart(2, "0");
 }
@@ -475,7 +492,10 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                   if (!window.confirm('仅当你已在抖音平台删除原作品时使用。系统会保留原任务编号和历史回执，重新上传字幕成片与本集正式封面，并再次执行发布。确认继续？')) return;
                   void run(`remote-deleted:${selected.id}`, () => api.distributionTaskAction(selected.id, "reset-remote-deleted", { reason: '用户在发行中心确认抖音平台原作品已删除' }));
                 }}>{busy === `remote-deleted:${selected.id}` ? "重置中…" : "平台作品已删除，原任务重发"}</button>}
-                {['draft','queued_prepare','awaiting_confirmation','awaiting_manual_publish'].includes(selected.status) && <button className="ghost danger-text" disabled={Boolean(busy)} onClick={() => void run(`cancel:${selected.id}`, () => api.distributionTaskAction(selected.id, "cancel"))}>取消任务</button>}
+                {canCancelTask(selected.status) && <button className="ghost danger-text" disabled={Boolean(busy)} onClick={() => {
+                  if (!window.confirm(cancelTaskWarning(selected))) return;
+                  void run(`cancel:${selected.id}`, () => api.distributionTaskAction(selected.id, "cancel", { reason: "用户在发行中心取消任务" }));
+                }}>{busy === `cancel:${selected.id}` ? "取消中…" : "取消任务"}</button>}
                 {selected.status === 'queued_prepare' && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`pin:${selected.id}`, () => api.distributionTaskAction(selected.id, selected.pinned ? "unpin" : "pin"))}>{selected.pinned ? "取消置顶" : "置顶任务"}</button>}
               </div>
             </>
