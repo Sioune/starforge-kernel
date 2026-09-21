@@ -5,7 +5,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$ResolvedProfile = [System.IO.Path]::GetFullPath((Join-Path $Root $ProfileDir))
+$ResolvedProfile = if ([System.IO.Path]::IsPathRooted($ProfileDir)) {
+  [System.IO.Path]::GetFullPath($ProfileDir)
+} else {
+  [System.IO.Path]::GetFullPath((Join-Path $Root $ProfileDir))
+}
 New-Item -ItemType Directory -Force -Path $ResolvedProfile | Out-Null
 
 $ChromeCandidates = @(
@@ -40,4 +44,3 @@ for ($i = 0; $i -lt 30; $i += 1) {
   } catch {}
 }
 if (-not $Ready) { throw "小红书浏览器工作区启动后未开放 CDP 端口 $Port" }
-

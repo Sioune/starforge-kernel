@@ -5,7 +5,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$ResolvedProfile = [System.IO.Path]::GetFullPath((Join-Path $Root $ProfileDir))
+$ResolvedProfile = if ([System.IO.Path]::IsPathRooted($ProfileDir)) {
+  [System.IO.Path]::GetFullPath($ProfileDir)
+} else {
+  [System.IO.Path]::GetFullPath((Join-Path $Root $ProfileDir))
+}
 New-Item -ItemType Directory -Force -Path $ResolvedProfile | Out-Null
 
 $ChromeCandidates = @(
