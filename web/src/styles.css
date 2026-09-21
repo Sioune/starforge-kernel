@@ -1018,8 +1018,12 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
   text-shadow: none;
 }
 .sidebar .brand:hover { color: #fff; }
-.brand-copy { min-width: 0; overflow: hidden; white-space: nowrap; }
-.sidebar .brand small { color: #7f8994; }
+.brand-copy { display: grid; min-width: 0; overflow: hidden; gap: 3px; white-space: nowrap; }
+.brand-copy > span { display: flex; align-items: center; gap: 7px; }
+.environment-badge { display: inline-flex; align-items: center; padding: 3px 6px; border: 1px solid; border-radius: 999px; font: 700 8px/1 "Cascadia Code", monospace; letter-spacing: .04em; }
+.environment-badge.development { border-color: rgba(86, 181, 255, .38); color: #8bcdff; background: rgba(47, 139, 211, .12); }
+.environment-badge.production { border-color: rgba(255, 164, 86, .4); color: #ffc08b; background: rgba(218, 105, 32, .13); }
+.sidebar .brand small { color: #7f8994; font-size: 8.5px; letter-spacing: .1em; }
 .sidebar-collapse {
   display: grid;
   width: 29px;

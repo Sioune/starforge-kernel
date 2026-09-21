@@ -2,6 +2,7 @@ import { Component, createContext, startTransition, useCallback, useContext, use
 import { api, type Asset, type AssetCandidate, type AssetCategory, type AssetItem, type CostCurrencyAmount, type CostGroup, type CostMetrics, type Drama, type Episode, type EpisodeSummary, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type ImportPreview, type ImportResult, type JimengBrowserTask, type Job, type Profile, type AssetEvent, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type EpisodeMountPlan, type MountedEntity, type ProductionContract, type PromptPanel, type ReferenceHostConfig, type ReferencePackingResponse, type ShotAssetRef, type Rejection, type RejectionRemediationCycle, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotNav, type ShotReference } from "./api.ts";
 import { AssemblyDetailView, AssemblyOverview } from "./AssemblyView.tsx";
 import { DistributionCenter } from "./DistributionCenter.tsx";
+import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode, type WorkflowPreferenceKey } from "../../src/shared/automation-mode.ts";
 
 // ── 极简 hash 路由 ────────────────────────────────────────────────
@@ -1608,7 +1609,7 @@ function StudioHero() {
   return (
     <section className="studio-hero">
       <div className="studio-hero__copy">
-        <span className="studio-hero__eyebrow">星火内核</span>
+        <span className="studio-hero__eyebrow">星火内核 · {APP_ENVIRONMENT_LABEL}</span>
         <h1>从第一句剧情，<br />到每一帧宇宙。</h1>
         <p>剧本、分镜、资产、生成与总装，现在汇入同一条创作链路。</p>
         <div className="studio-hero__actions">
@@ -7272,7 +7273,10 @@ export default function App() {
         <header className="sidebar-brand-row">
           <a className="brand" href="#/dramas" title="返回项目首页">
             <span className="brand-mark" aria-hidden="true">SF</span>
-            <span className="brand-copy">星火内核<small>STARFORGE KERNEL</small></span>
+            <span className="brand-copy">
+              <span>星火内核 <b className={`environment-badge ${APP_ENVIRONMENT}`}>{APP_ENVIRONMENT_LABEL}</b></span>
+              <small>STARFORGE KERNEL · {APP_ENVIRONMENT_LABEL_EN}</small>
+            </span>
           </a>
           <button className="sidebar-collapse" onClick={toggleSidebar}
             title={sidebarCollapsed ? "展开导航" : "收起导航"} aria-label={sidebarCollapsed ? "展开导航" : "收起导航"}>
