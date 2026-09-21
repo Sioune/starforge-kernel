@@ -51,6 +51,11 @@ KERNEL_JIMENG_AUTO_TAKEOVER=0
 
 全局后台开关会停止生成、渲染、流水线、自动修复、即梦接管和发行队列；发行开关是发行队列的独立二次保险；即梦接管开关单独决定网页视频任务是否允许上传和提交。
 
+生产配置还必须固定 `KERNEL_POWERSHELL_PATH`、`KERNEL_FFMPEG_PATH`、
+`KERNEL_FFPROBE_PATH`、`KERNEL_PYTHON_PATH` 的绝对路径。计划任务不会可靠继承交互
+终端的 PATH；未固定时，即梦/发行、占位生图视频、视频质检、字幕和总装会分别在运行到
+外部程序时失败。`/api/health` 的 `systemTools` 必须全部显示 `available: true`。
+
 生产服务默认监听 `127.0.0.1:8788`。需要局域网访问时，优先通过带访问控制的反向代理；不要直接将 API 端口暴露到公网。
 
 ## 3. 构建候选版本
@@ -156,6 +161,9 @@ npm run distribution:audit -- --platform all
 2. 在候选提交运行 `npm run release:verify`，并在 8787 开发 API 完成人工回归。
 3. 保持 `C:\Starforge\shared\production.env` 中后台、即梦接管和发行三个自动化开关为 `0`。
 4. 备份 `C:\Starforge\shared\data\kernel.sqlite`，并确认完整性为 `ok`。
+   首次从开发目录拆分时，还要停止服务后运行两次数据边界迁移：一次把旧开发数据根目录
+   替换为 `C:\Starforge\shared\data`，一次把旧内部 API `8787` 替换为生产 `8788`；两次
+   均传入 `--json-root C:\Starforge\shared\data --backup-dir <仓库外备份目录> --apply`。
 5. 将候选提交导出/检出到 `C:\Starforge\releases\<git-sha>`，在新 release 执行 `npm ci` 与 `npm run release:verify`。
 6. 停止 `StarforgeKernelProduction`，把 `C:\Starforge\current` junction 原子切换到新 release，再启动计划任务。
 7. 验证 8788 健康检查、首页与小红书人工辅助流程。启动时只会把旧小红书在途任务迁移为等待人工发布，不会访问小红书。

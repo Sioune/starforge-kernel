@@ -17,8 +17,9 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLOUDFLARED = resolve(ROOT, ".tools/cloudflared.exe");
-const API = process.env.KERNEL_API ?? "http://127.0.0.1:8787";
-const TARGET = process.env.KERNEL_TUNNEL_TARGET ?? "http://127.0.0.1:8787";
+const LOCAL_API = `http://127.0.0.1:${process.env.PORT ?? "8787"}`;
+const API = process.env.KERNEL_API ?? LOCAL_API;
+const TARGET = process.env.KERNEL_TUNNEL_TARGET ?? LOCAL_API;
 // 部分网络会阻断或限速 QUIC/UDP；HTTP2 走稳定的 TCP 443/7844，更适合长期连接。
 const PROTOCOL = process.env.KERNEL_TUNNEL_PROTOCOL ?? "http2";
 
@@ -117,6 +118,6 @@ process.on("SIGINT", () => {
  *   1. cloudflared tunnel login
  *   2. cloudflared tunnel create starforge-ref
  *   3. cloudflared tunnel route dns starforge-ref ref.你的域名.com
- *   4. cloudflared tunnel run --url http://localhost:8787 starforge-ref
+ *   4. cloudflared tunnel run --url http://localhost:<PORT> starforge-ref
  * 然后把 publicBaseUrl 固定成 https://ref.你的域名.com 即可，不再需要本脚本。
  */

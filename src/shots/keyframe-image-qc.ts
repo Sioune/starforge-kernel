@@ -5,6 +5,7 @@ import { ASSET_DIR, fromJson, get, nowIso, run, toJson } from "../db.ts";
 import { getAsset, getShot } from "../domain.ts";
 import { invokeText } from "../engine/invoke.ts";
 import type { WorkerRequest } from "../providers/types.ts";
+import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 
 export type KeyframeImageQcReport = {
   version: "keyframe-image-qc-v2";
@@ -93,7 +94,7 @@ function buildReferenceSheet(paths: string[], output: string): boolean {
   ).join(";");
   const layout = paths.map((_, index) => `${(index % columns) * 420}_${Math.floor(index / columns) * 560}`).join("|");
   const streams = paths.map((_, index) => `[v${index}]`).join("");
-  const result = spawnSync("ffmpeg", [
+  const result = spawnSync(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", ...inputs,
     "-filter_complex", `${prepared};${streams}xstack=inputs=${paths.length}:layout=${layout}:fill=#151515[out]`,
     "-map", "[out]", "-frames:v", "1", "-q:v", "2", "-y", output,

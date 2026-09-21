@@ -12,6 +12,7 @@ import type {
   SyncOutput,
   WorkerRequest,
 } from "../types.ts";
+import { PYTHON_EXECUTABLE } from "../../system-tools.ts";
 
 const EFFORTS = new Set<ModelReasoningEffort>([
   "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
@@ -77,7 +78,7 @@ function normalizeLocalReferences(
     const outputPath = join(cacheDirectory, `v2-${sha256Hex(sourceBytes)}.jpg`);
     if (!existsSync(outputPath) || statSync(outputPath).size === 0) {
       const converted = spawnSync(
-        process.env.PYTHON ?? "python",
+        PYTHON_EXECUTABLE,
         [join(ROOT, "scripts", "normalize-codex-reference.py"), reference.path, outputPath],
         {
           cwd: ROOT,
@@ -137,7 +138,7 @@ function packReferenceAttachments(
   const boardPath = join(ctx.dataDir, "codex-reference-cache", `board-v2-${boardKey}.jpg`);
   if (!existsSync(boardPath) || statSync(boardPath).size === 0) {
     const composed = spawnSync(
-      process.env.PYTHON ?? "python",
+      PYTHON_EXECUTABLE,
       [
         join(ROOT, "scripts", "compose-codex-reference-board.py"),
         boardPath,

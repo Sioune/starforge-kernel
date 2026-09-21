@@ -5,6 +5,7 @@ import { spawnSync } from "node:child_process";
 import { fromJson, get, nowIso, run, toJson } from "./db.ts";
 import { DATA_DIR, ROOT } from "./db.ts";
 import { mimeForPath } from "./providers/adapters/shared.ts";
+import { PYTHON_EXECUTABLE } from "./system-tools.ts";
 
 /**
  * 参考图外链（图床）
@@ -167,7 +168,7 @@ async function prepareUploadCopy(
 
   try {
     await mkdir(UPLOAD_CACHE_DIR, { recursive: true });
-    const python = process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3");
+    const python = PYTHON_EXECUTABLE;
     const result = spawnSync(
       python,
       [

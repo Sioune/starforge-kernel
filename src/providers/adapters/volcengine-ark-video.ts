@@ -10,6 +10,7 @@ import type {
 } from "../types.ts";
 import { ASSET_DIR, ROOT } from "../../db.ts";
 import { assetPath, cfg, cfgNumber, downloadBytesWithRetry, fetchOpenAiModelList, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
+import { FFPROBE_EXECUTABLE, PYTHON_EXECUTABLE } from "../../system-tools.ts";
 
 const DEFAULT_BASE = "https://ark.cn-beijing.volces.com/api/v3";
 
@@ -20,7 +21,7 @@ const DEFAULT_BASE = "https://ark.cn-beijing.volces.com/api/v3";
 function probeVideo(filePath: string): { durationMs?: number; width?: number; height?: number } {
   try {
     const result = spawnSync(
-      "ffprobe",
+      FFPROBE_EXECUTABLE,
       [
         "-v", "error",
         "-select_streams", "v:0",
@@ -162,7 +163,7 @@ function buildEnhancedPrivacyImage(sourcePath: string, level: number, dataDir = 
   const outputPath = join(outputDir, `${Date.now()}-${basename(sourcePath)}`);
   const script = join(ROOT, "scripts", "privacy-mask-enhanced.py");
   const result = spawnSync(
-    process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3"),
+    PYTHON_EXECUTABLE,
     [script, sourcePath, outputPath, "--level", String(level)],
     { cwd: ROOT, encoding: "utf8", timeout: 60_000, windowsHide: true },
   );

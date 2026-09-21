@@ -7093,6 +7093,9 @@ function workspaceTitle(route: Route): string {
 export default function App() {
   const route = useRoute();
   const runtimeHealth = useAsync(() => api.health(), []);
+  const unavailableSystemTools = Object.entries(runtimeHealth.data?.systemTools ?? {})
+    .filter(([, diagnostic]) => !diagnostic.available)
+    .map(([name]) => name);
   // 项目列表不能只在 App 首次挂载时读取：创建新项目后进入其路由，顶部选择器
   // 必须同步刷新。否则旧缓存会把 activeDramaId 拉回旧项目，而深链接解析又会
   // 拉回新项目，形成持续重绘的更新死循环。
@@ -7368,6 +7371,13 @@ export default function App() {
             <div className="workspace-status"><span />{activeDrama?.title ?? "本机内核"}</div>
           </div>
         </header>
+        {unavailableSystemTools.length > 0 && (
+          <div className="worker-disabled-banner" role="alert">
+            <strong>生产外部运行时不完整</strong>
+            <span>缺少 {unavailableSystemTools.join(" / ")}；生图视频、质检、字幕、总装或浏览器任务可能失败。</span>
+            <a href="#/profiles">检查运行环境</a>
+          </div>
+        )}
         {runtimeHealth.data?.runtime.backgroundAutomationEnabled === false && (
           <div className="worker-disabled-banner" role="status">
             <strong>后台任务 worker 已关闭</strong>

@@ -7,6 +7,7 @@ import { ASSET_DIR, fromJson, get, nowIso, run, toJson } from "../db.ts";
 import { getAsset, getShot, selectedAssets } from "../domain.ts";
 import { invokeText } from "../engine/invoke.ts";
 import { characterSemanticIdentities, type CharacterSemanticIdentity } from "./reference-plan.ts";
+import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 
 export type VideoIdentityQcCharacter = {
   name: string;
@@ -109,7 +110,7 @@ function sampleTimes(durationMs: number): number[] {
 
 function extractFrame(source: string, timeMs: number, output: string, label: string): boolean {
   const fontFile = process.platform === "win32" ? "C\\:/Windows/Fonts/arial.ttf" : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
-  const result = spawnSync("ffmpeg", [
+  const result = spawnSync(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", "-ss", (timeMs / 1000).toFixed(3), "-i", source,
     "-frames:v", "1", "-vf", `scale=720:-2,drawtext=fontfile='${fontFile}':text='${label} ${timeMs}ms':fontcolor=white:fontsize=28:box=1:boxcolor=black@0.72:boxborderw=8:x=12:y=12`,
     "-q:v", "2", "-y", output,
@@ -122,7 +123,7 @@ function contactSheet(frames: string[], output: string): boolean {
   const prepared = frames.map((_, index) => `[${index}:v]scale=360:480:force_original_aspect_ratio=decrease,pad=360:480:(ow-iw)/2:(oh-ih)/2:black[v${index}]`).join(";");
   const layout = frames.map((_, index) => `${(index % 3) * 360}_${Math.floor(index / 3) * 480}`).join("|");
   const streams = frames.map((_, index) => `[v${index}]`).join("");
-  const result = spawnSync("ffmpeg", [
+  const result = spawnSync(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", ...inputs,
     "-filter_complex", `${prepared};${streams}xstack=inputs=${frames.length}:layout=${layout}:fill=black[out]`,
     "-map", "[out]", "-frames:v", "1", "-q:v", "2", "-y", output,

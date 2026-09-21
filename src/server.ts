@@ -39,7 +39,9 @@ import {
   isBackgroundAutomationEnabled,
   isDistributionAutomationEnabled,
   isJimengAutoTakeoverEnabled,
+  localKernelApiBaseUrl,
 } from "./runtime.ts";
+import { inspectSystemTools, powershellExecutable } from "./system-tools.ts";
 import {
   listPendingDistributionTasks,
   migrateXiaohongshuTasksToAssisted,
@@ -57,10 +59,19 @@ if (migratedXiaohongshuTasks > 0) {
 
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
+const internalApiBaseUrl = localKernelApiBaseUrl();
 const backgroundAutomationEnabled = isBackgroundAutomationEnabled();
 const distributionAutomationEnabled = isDistributionAutomationEnabled();
 const serveWeb = process.env.KERNEL_SERVE_WEB === "1" || process.env.NODE_ENV === "production";
 const webDistDir = resolve(process.env.KERNEL_WEB_DIST_DIR ?? join(ROOT, "dist", "web"));
+const unavailableSystemTools = Object.entries(inspectSystemTools())
+  .filter(([, diagnostic]) => !diagnostic.available)
+  .map(([name, diagnostic]) => `${name}: ${diagnostic.error ?? diagnostic.executable}`);
+if (unavailableSystemTools.length > 0) {
+  console.error("[内核] 外部运行时预检失败", unavailableSystemTools);
+} else {
+  console.log("[内核] 外部运行时预检通过：PowerShell / FFmpeg / FFprobe / Python");
+}
 
 if (backgroundAutomationEnabled) {
   const seeded = seedProfilesIfEmpty();
@@ -311,12 +322,12 @@ function startJimengTakeover(
     "-JobId", jobId,
     "-ControllerMode", controller.kind === "codex-agent" ? "Codex" : "DeepSeekCompatible",
     ...(controller.kind === "codex-agent" ? ["-Model", JIMENG_CODEX_TAKEOVER_MODEL] : []),
-    "-KernelApi", `http://${hostname}:${port}`,
+    "-KernelApi", internalApiBaseUrl,
     "-CdpPort", String(worker.cdpPort),
     "-WorkerSlot", worker.slot,
     "-ProfileDir", worker.profileDir,
   ];
-  const powershell = process.env.KERNEL_JIMENG_POWERSHELL ?? "pwsh.exe";
+  const powershell = powershellExecutable("KERNEL_JIMENG_POWERSHELL");
   const child = spawn(powershell, args, {
     cwd: projectDir,
     windowsHide: true,
@@ -463,12 +474,12 @@ function pumpKuaishouPublisher(): void {
   if (!task) return;
   kuaishouPublisherBusy = true;
   const script = join(process.cwd(), "scripts", "run-kuaishou-task.ps1");
-  const powershell = process.env.KERNEL_KUAISHOU_POWERSHELL ?? "pwsh.exe";
+  const powershell = powershellExecutable("KERNEL_KUAISHOU_POWERSHELL");
   const cdpPort = Number(process.env.KERNEL_KUAISHOU_CDP_PORT ?? 9330) || 9330;
   const profileDir = process.env.KERNEL_KUAISHOU_PROFILE ?? "data\\browser-profiles\\kuaishou";
   const child = spawn(powershell, [
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
+    "-TaskId", task.id, "-KernelApi", internalApiBaseUrl, "-NodePath", process.execPath,
     "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
   ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   const prefix = `[快手发行 ${task.id}]`;
@@ -493,13 +504,13 @@ function pumpDouyinPublisher(): void {
   if (!task) return;
   douyinPublisherBusy = true;
   const script = join(process.cwd(), "scripts", "run-douyin-task.ps1");
-  const powershell = process.env.KERNEL_DOUYIN_POWERSHELL ?? "pwsh.exe";
+  const powershell = powershellExecutable("KERNEL_DOUYIN_POWERSHELL");
   const cdpPort = Number(process.env.KERNEL_DOUYIN_CDP_PORT ?? 9350) || 9350;
   const profileRoot = process.env.KERNEL_DOUYIN_PROFILE_ROOT ?? process.env.KERNEL_DOUYIN_PROFILE ?? "data\\browser-profiles\\douyin";
   const profileDir = join(profileRoot, task.dramaId);
   const child = spawn(powershell, [
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
+    "-TaskId", task.id, "-KernelApi", internalApiBaseUrl, "-NodePath", process.execPath,
     "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
   ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   const prefix = `[抖音发行 ${task.id}]`;
@@ -522,13 +533,13 @@ function pumpBilibiliPublisher(): void {
   if (!task) return;
   bilibiliPublisherBusy = true;
   const script = join(process.cwd(), "scripts", "run-bilibili-task.ps1");
-  const powershell = process.env.KERNEL_BILIBILI_POWERSHELL ?? "pwsh.exe";
+  const powershell = powershellExecutable("KERNEL_BILIBILI_POWERSHELL");
   const cdpPort = Number(process.env.KERNEL_BILIBILI_CDP_PORT ?? 9360) || 9360;
   const profileRoot = process.env.KERNEL_BILIBILI_PROFILE_ROOT ?? process.env.KERNEL_BILIBILI_PROFILE ?? "data\\browser-profiles\\bilibili";
   const profileDir = join(profileRoot, task.dramaId);
   const child = spawn(powershell, [
     "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
+    "-TaskId", task.id, "-KernelApi", internalApiBaseUrl, "-NodePath", process.execPath,
     "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
   ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   const prefix = `[哔哩哔哩发行 ${task.id}]`;
@@ -551,7 +562,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
     const pending = listPendingRejectionRemediationReviews(2);
     for (const item of pending) {
       const response = await fetch(
-        `http://${hostname}:${port}/api/shots/${encodeURIComponent(item.shotId)}/write-prompt/codex/${encodeURIComponent(item.jobId)}`,
+        `${internalApiBaseUrl}/api/shots/${encodeURIComponent(item.shotId)}/write-prompt/codex/${encodeURIComponent(item.jobId)}`,
       );
       if (!response.ok) console.error("[驳回修复] 自动审计请求失败", item, response.status);
     }
@@ -569,7 +580,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   if (episodePipelineBusy) return;
   episodePipelineBusy = true;
   try {
-    const result = await tickEpisodePipelines(`http://${hostname}:${port}`);
+    const result = await tickEpisodePipelines(internalApiBaseUrl);
     if (result.did) console.log("[剧集流水线] 推进", result);
   } catch (error) {
     console.error("[剧集流水线] 推进出错", error);

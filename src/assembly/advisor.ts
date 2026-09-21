@@ -8,6 +8,7 @@ import { invokeText } from "../engine/invoke.ts";
 import { getProfile } from "../providers/registry.ts";
 import { automationModeForDramaId } from "../workflow/automation-mode.ts";
 import { getAssembly, saveAssembly, type AssemblyClip } from "./assembly.ts";
+import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 
 export type AssemblyAdvice = {
   clipId?: string;
@@ -214,7 +215,7 @@ function extractFrame(sourcePath: string, sourceTimeMs: number, outputPath: stri
   const fontFile = process.platform === "win32"
     ? "C\\:/Windows/Fonts/arial.ttf"
     : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
-  const result = spawnSync("ffmpeg", [
+  const result = spawnSync(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", "-ss", (sourceTimeMs / 1000).toFixed(3),
     "-i", sourcePath, "-frames:v", "1",
     "-vf", `scale=720:-2,drawtext=fontfile='${fontFile}':text='${label} ${sourceTimeMs}ms':fontcolor=white:fontsize=30:box=1:boxcolor=black@0.72:boxborderw=8:x=12:y=12`,
@@ -232,7 +233,7 @@ function composeContactSheet(framePaths: string[], outputPath: string): boolean 
   ).join(";");
   const layout = framePaths.map((_, index) => `${(index % columns) * 360}_${Math.floor(index / columns) * 240}`).join("|");
   const streams = framePaths.map((_, index) => `[v${index}]`).join("");
-  const result = spawnSync("ffmpeg", [
+  const result = spawnSync(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", ...inputs,
     "-filter_complex", `${prepared};${streams}xstack=inputs=${framePaths.length}:layout=${layout}:fill=black[out]`,
     "-map", "[out]", "-frames:v", "1", "-q:v", "2", "-y", outputPath,

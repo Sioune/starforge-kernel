@@ -19,6 +19,7 @@ import {
 } from "./assets/asset-items.ts";
 import { readFile, stat, unlink } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import { FFPROBE_EXECUTABLE, inspectSystemTools } from "./system-tools.ts";
 import { cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
 import {
   isBackgroundAutomationEnabled,
@@ -178,7 +179,7 @@ function probeUploadedVideo(filePath: string): {
   error?: string;
 } {
   const result = spawnSync(
-    "ffprobe",
+    FFPROBE_EXECUTABLE,
     [
       "-v", "error",
       "-select_streams", "v:0",
@@ -260,6 +261,8 @@ async function serveMediaRange(c: Context, filePath: string, mime: string, downl
   });
 }
 
+const systemTools = inspectSystemTools();
+
 api.get("/health", (c) => c.json({
   ok: true,
   at: new Date().toISOString(),
@@ -268,6 +271,7 @@ api.get("/health", (c) => c.json({
     distributionAutomationEnabled: isDistributionAutomationEnabled(),
     jimengAutoTakeoverEnabled: isJimengAutoTakeoverEnabled(),
   },
+  systemTools,
 }));
 
 // ── 适配器与组合 ──────────────────────────────────────────────────

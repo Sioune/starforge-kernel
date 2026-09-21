@@ -7,6 +7,7 @@ import {
   getDrama, getEpisode, getShot, listDramas, listEpisodes, listShots, selectedAssets,
   type Asset, type Episode, type Shot,
 } from "../domain.ts";
+import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed";
@@ -97,7 +98,7 @@ function readEdl(row: AssemblyRow): AssemblyEdl {
 function probeMedia(filePath: string): Probe {
   if (!existsSync(filePath)) return { ok: false, error: "文件不存在" };
   const result = spawnSync(
-    "ffprobe",
+    FFPROBE_EXECUTABLE,
     [
       "-v", "error", "-show_streams", "-show_format", "-of", "json", filePath,
     ],
@@ -373,7 +374,7 @@ type DetectedTrim = {
 
 function detectBoundaryTrims(filePath: string, sourceInMs: number, sourceOutMs: number): DetectedTrim {
   const result = spawnSync(
-    "ffmpeg",
+    FFMPEG_EXECUTABLE,
     [
       "-hide_banner", "-nostats", "-i", filePath,
       "-vf", "blackdetect=d=0.15:pix_th=0.10,freezedetect=n=-60dB:d=0.45",
@@ -1029,7 +1030,7 @@ async function renderAssembly(assemblyId: string, renderId: string): Promise<voi
   );
 
   let lastProgressUpdate = 0;
-  const child = spawn("ffmpeg", args, { windowsHide: true });
+  const child = spawn(FFMPEG_EXECUTABLE, args, { windowsHide: true });
   let stderr = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk: string) => {
@@ -1057,7 +1058,7 @@ async function renderAssembly(assemblyId: string, renderId: string): Promise<voi
   });
   const outputProbe = probeMedia(outputPath);
   if (!outputProbe.ok) throw new Error(`成片校验失败：${outputProbe.error ?? "未知错误"}`);
-  const decoded = spawnSync("ffmpeg", [
+  const decoded = spawnSync(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
   ], { encoding: "utf8", windowsHide: true, timeout: 240_000 });

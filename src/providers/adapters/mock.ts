@@ -8,6 +8,7 @@ import type {
   WorkerRequest,
 } from "../types.ts";
 import { assetPath, ensureParent, sha256Hex } from "./shared.ts";
+import { FFMPEG_EXECUTABLE } from "../../system-tools.ts";
 
 /**
  * 本地适配器：不访问任何外部供应商，用于在没有密钥时把整条管线跑通。
@@ -15,7 +16,7 @@ import { assetPath, ensureParent, sha256Hex } from "./shared.ts";
  */
 
 function runFfmpeg(args: string[], ctx: AdapterContext): { ok: boolean; message: string } {
-  const result = spawnSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-y", ...args], {
+  const result = spawnSync(FFMPEG_EXECUTABLE, ["-hide_banner", "-loglevel", "error", "-y", ...args], {
     encoding: "utf8",
     windowsHide: true,
   });

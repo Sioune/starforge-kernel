@@ -8,6 +8,7 @@ import type {
 } from "../types.ts";
 import { prepareReferenceImage } from "../../reference-host.ts";
 import { assetPath, cfg, joinUrl, saveBytes, sha256Hex } from "./shared.ts";
+import { FFPROBE_EXECUTABLE } from "../../system-tools.ts";
 
 const DEFAULT_BASE = "https://api.vidu.com/ent/v2";
 const DEFAULT_MODEL = "viduq3-turbo";
@@ -182,7 +183,7 @@ function promptForMode(request: WorkerRequest, mode: ViduMode): string {
 
 function probeVideo(filePath: string): { durationMs?: number; width?: number; height?: number } {
   try {
-    const result = spawnSync("ffprobe", [
+    const result = spawnSync(FFPROBE_EXECUTABLE, [
       "-v", "error",
       "-select_streams", "v:0",
       "-show_entries", "stream=width,height",

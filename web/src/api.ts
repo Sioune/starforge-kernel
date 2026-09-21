@@ -839,6 +839,14 @@ export const api = {
       distributionAutomationEnabled: boolean;
       jimengAutoTakeoverEnabled: boolean;
     };
+    systemTools: Record<"powershell" | "ffmpeg" | "ffprobe" | "python", {
+      executable: string;
+      configured: boolean;
+      absolute: boolean;
+      available: boolean;
+      version?: string;
+      error?: string;
+    }>;
   }>("GET", "/api/health"),
   dramas: () => call<{ dramas: Drama[] }>("GET", "/api/dramas", undefined, { cacheMs: 15_000 }),
   createDrama: (body: { title: string; description?: string; aspectRatio?: string; productionContract?: Partial<ProductionContract>; templateDramaId?: string; copyEnginePreferences?: boolean }) =>

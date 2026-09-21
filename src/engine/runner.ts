@@ -20,6 +20,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { packReferenceBundle, type ReferencePackingPreview } from "../shots/reference-packer.ts";
+import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -660,7 +661,7 @@ function applyFaceGridPreprocess(
   };
   writeFileSync(payloadPath, JSON.stringify(payload), "utf8");
   const result = spawnSync(
-    process.env.PYTHON ?? "python",
+    PYTHON_EXECUTABLE,
     [join(ROOT, "scripts", "face-grid-preprocess.py"), payloadPath],
     {
       cwd: ROOT,

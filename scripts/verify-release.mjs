@@ -32,11 +32,15 @@ const npmCli = process.env.npm_execpath
   ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 if (!existsSync(npmCli)) throw new Error(`npm CLI not found: ${npmCli}`);
 run(process.execPath, [npmCli, "run", "typecheck"]);
-run(process.execPath, ["--test", "src/runtime.test.ts"]);
+run(process.execPath, ["--test", "src/runtime.test.ts", "src/system-tools.test.ts"]);
+run(process.execPath, ["scripts/audit-environment-boundaries.mjs"]);
+run(process.execPath, ["scripts/audit-api-contract.mjs"]);
 run(process.execPath, [npmCli, "run", "build:web"]);
 
 for (const script of [
   "scripts/audit-distribution-platforms.mjs",
+  "scripts/audit-api-contract.mjs",
+  "scripts/audit-environment-boundaries.mjs",
   "scripts/bilibili-publisher.mjs",
   "scripts/douyin-publisher.mjs",
   "scripts/kuaishou-publisher.mjs",

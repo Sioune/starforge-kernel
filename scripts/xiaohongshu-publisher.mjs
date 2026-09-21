@@ -14,9 +14,10 @@ function args() {
 
 const options = args();
 const taskId = String(options.taskId || "");
-const kernelApi = String(options.kernelApi || "http://127.0.0.1:8787").replace(/\/$/, "");
+const kernelApi = String(options.kernelApi || "").replace(/\/$/, "");
 const cdpUrl = String(options.cdpUrl || "http://127.0.0.1:9340");
 if (!taskId) throw new Error("缺少 --taskId");
+if (!kernelApi) throw new Error("缺少 --kernelApi；拒绝猜测开发或生产内核地址");
 throw new Error("小红书浏览器发布器已停用：请在发行中心使用人工辅助材料，并由人工回填发布结果。");
 
 const playwrightPath = join(process.env.USERPROFILE || "C:\\Users\\赵元章", "node_modules", "playwright-core", "index.js");

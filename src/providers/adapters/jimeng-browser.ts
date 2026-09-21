@@ -7,6 +7,7 @@ import { ASSET_DIR } from "../../db.ts";
 import { assetPath, sha256Hex } from "./shared.ts";
 import type { AutomationMode } from "../../shared/automation-mode.ts";
 import { isJimengAutoTakeoverEnabled, localKernelApiBaseUrl } from "../../runtime.ts";
+import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE, PYTHON_EXECUTABLE } from "../../system-tools.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -637,7 +638,7 @@ function prepareUploadReference(taskId: string, index: number, sourcePath: strin
     mkdirSync(outputDir, { recursive: true });
     if (existsSync(outputPath) && statSync(outputPath).size > 0) return outputPath;
     const result = spawnSync(
-      "ffmpeg",
+      FFMPEG_EXECUTABLE,
       [
         "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath,
         "-vf", "scale=1536:1536:force_original_aspect_ratio=decrease",
@@ -679,7 +680,7 @@ function preprocessFaceGrid(taskId: string, references: JimengBrowserReference[]
     })),
   }, null, 2), "utf8");
   const result = spawnSync(
-    "python",
+    PYTHON_EXECUTABLE,
     [resolve("scripts", "face-grid-preprocess.py"), payloadPath],
     { encoding: "utf8", windowsHide: true, timeout: 300_000 },
   );
@@ -1111,7 +1112,7 @@ export function replaceJimengBrowserTaskReferences(
 function probeVideo(filePath: string): { durationMs?: number; width?: number; height?: number } {
   try {
     const result = spawnSync(
-      "ffprobe",
+      FFPROBE_EXECUTABLE,
       ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json", filePath],
       { encoding: "utf8", windowsHide: true, timeout: 20_000 },
     );

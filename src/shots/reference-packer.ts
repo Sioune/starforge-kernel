@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { ASSET_DIR, ROOT } from "../db.ts";
 import { sha256Hex } from "../providers/adapters/shared.ts";
 import type { ProviderProfile, WorkerRequest } from "../providers/types.ts";
+import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 
 export type ReferenceImage = NonNullable<WorkerRequest["referenceImages"]>[number];
 
@@ -580,7 +581,7 @@ function composeBoard(slot: PlannedSlot, assetDir = ASSET_DIR): { path: string; 
   writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
   if (!existsSync(outputPath) || statSync(outputPath).size === 0) {
     const result = spawnSync(
-      process.env.PYTHON ?? "python",
+      PYTHON_EXECUTABLE,
       [join(ROOT, "scripts", "compose-semantic-reference-board.py"), manifestPath],
       {
         cwd: ROOT,

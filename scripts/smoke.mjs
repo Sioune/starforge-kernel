@@ -5,7 +5,9 @@
 //   2. 写入固定四格关键帧结构
 //   3. 生成并优选关键帧
 //   4. 生成并优选视频
-//   5. 校验图/视频产物和优选状态
+//   5. 总装渲染 → 字幕底稿 → 字幕烧录
+//   6. 小红书辅助材料 → 禁止自动发布 → 人工反馈
+//   7. 校验图/视频/母版/字幕版产物和优选状态
 //
 // 用法：
 //   npm run dev
@@ -56,6 +58,45 @@ async function waitJob(jobId) {
     await sleep(500);
   }
   throw new Error(`任务 ${jobId} 在 ${Math.round(JOB_TIMEOUT_MS / 1000)} 秒内未结束，最后状态：${last?.status ?? "unknown"}`);
+}
+
+async function waitAssemblyRender(renderId) {
+  const deadline = Date.now() + JOB_TIMEOUT_MS;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = (await request("GET", `/api/assembly-renders/${encodeURIComponent(renderId)}`)).render;
+    if (["succeeded", "failed", "cancelled"].includes(last.status)) {
+      if (last.status !== "succeeded") {
+        throw new Error(`母版渲染 ${renderId} 终态为 ${last.status}${last.error ? `：${last.error.message}` : ""}`);
+      }
+      return last;
+    }
+    await sleep(500);
+  }
+  throw new Error(`母版渲染 ${renderId} 在 ${Math.round(JOB_TIMEOUT_MS / 1000)} 秒内未结束，最后状态：${last?.status ?? "unknown"}`);
+}
+
+async function waitSubtitleTrack(assemblyId) {
+  const deadline = Date.now() + JOB_TIMEOUT_MS;
+  let last = null;
+  while (Date.now() < deadline) {
+    last = (await request("GET", `/api/assemblies/${encodeURIComponent(assemblyId)}/subtitles`)).track;
+    if (last && ["succeeded", "failed", "cancelled"].includes(last.status)) {
+      if (last.status !== "succeeded") {
+        throw new Error(`字幕渲染 ${last.id} 终态为 ${last.status}${last.error ? `：${last.error.message}` : ""}`);
+      }
+      return last;
+    }
+    await sleep(500);
+  }
+  throw new Error(`字幕渲染在 ${Math.round(JOB_TIMEOUT_MS / 1000)} 秒内未结束，最后状态：${last?.status ?? "unknown"}`);
+}
+
+async function assertRangeFile(path, label) {
+  const response = await fetch(BASE + path, { headers: { range: "bytes=0-1023" } });
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  assert(response.status === 206 || response.status === 200, `${label}读取失败，HTTP ${response.status}`);
+  assert(bytes.byteLength > 0, `${label}为空`);
 }
 
 function assert(condition, message) {
@@ -200,7 +241,47 @@ try {
   assert(selected.some((asset) => asset.id === image.id && asset.selected), "关键帧优选状态未保存");
   assert(selected.some((asset) => asset.id === video.id && asset.selected), "视频优选状态未保存");
 
-  console.log(`\n[smoke] PASS：建剧 → 建集 → 建分镜 → 关键帧 → 优选 → 视频 → 优选 全链路正常`);
+  const assembly = (await request("POST", "/api/assemblies", { episodeId: episode.id })).assembly;
+  const qc = await request("POST", `/api/assemblies/${assembly.id}/qc`);
+  assert(qc.report?.ok === true, "总装 QC 未通过");
+  logStep("总装 QC", `${assembly.id} · ${qc.report.clipCount} 个片段`);
+
+  const renderStart = await request("POST", `/api/assemblies/${assembly.id}/render`);
+  const render = await waitAssemblyRender(renderStart.render.id);
+  assert(render.outputPath, "母版渲染成功但没有输出路径");
+  await assertRangeFile(`/api/assembly-renders/${render.id}/file`, "无字幕母版");
+  logStep("母版渲染完成", `${render.id} · ${render.width}x${render.height} · ${render.durationMs}ms`);
+
+  const subtitleDraft = (await request("POST", `/api/assemblies/${assembly.id}/subtitles/generate`, { renderId: render.id })).track;
+  assert(Array.isArray(subtitleDraft.cues) && subtitleDraft.cues.length > 0, "字幕底稿没有提取到人工台词");
+  const subtitleStart = (await request("POST", `/api/assemblies/${assembly.id}/subtitles/render`)).track;
+  const subtitle = await waitSubtitleTrack(assembly.id);
+  assert(subtitle.id === subtitleStart.id, "字幕队列返回了意外任务");
+  await assertRangeFile(`/api/assembly-subtitles/${subtitle.id}/file?kind=video`, "字幕版成片");
+  await assertRangeFile(`/api/assembly-subtitles/${subtitle.id}/file?kind=srt`, "SRT 字幕");
+  logStep("字幕烧录完成", `${subtitle.id} · ${subtitle.cues.length} 条字幕`);
+
+  const distribution = (await request("POST", "/api/distribution/tasks", {
+    dramaId: drama.id,
+    platform: "xiaohongshu",
+    renderId: render.id,
+  })).task;
+  const assisted = (await request("POST", `/api/distribution/tasks/${distribution.id}/actions/prepare-assisted`, {})).task;
+  assert(assisted.status === "awaiting_manual_publish", `小红书辅助任务状态异常：${assisted.status}`);
+  assert(assisted.browser?.manualOnly === true, "小红书辅助任务没有标记 manualOnly");
+  const forbiddenAutomation = await fetch(`${BASE}/api/distribution/tasks/${distribution.id}/actions/queue-prepare`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: "{}",
+  });
+  assert(forbiddenAutomation.status === 409, `小红书自动发布入口未被阻止，实际 HTTP ${forbiddenAutomation.status}`);
+  const feedback = (await request("POST", `/api/distribution/tasks/${distribution.id}/actions/manual-needs-revision`, {
+    feedback: "冒烟测试：人工确认回路正常",
+  })).task;
+  assert(feedback.status === "needs_revision", `小红书人工反馈状态异常：${feedback.status}`);
+  logStep("小红书辅助发行", "材料就绪、自动入口阻断、人工反馈均正常");
+
+  console.log(`\n[smoke] PASS：建剧 → 建集 → 建分镜 → 关键帧 → 视频 → 总装 → 字幕 → 辅助发行 全链路正常`);
   console.log(`[smoke] 使用组合：image=${IMAGE_PROFILE} / video=${VIDEO_PROFILE}`);
 } catch (error) {
   console.error(`\n[smoke] FAIL：${error instanceof Error ? error.message : String(error)}`);

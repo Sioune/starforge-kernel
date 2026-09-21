@@ -6,6 +6,7 @@ import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from 
 import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
 import type { AssemblyClip } from "./assembly.ts";
+import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
 export type AssemblySubtitleCueKind = "dialogue" | "narration";
@@ -525,7 +526,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     "-c:a", "copy", "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats", outputPath,
   ];
-  const child = spawn("ffmpeg", args, { cwd: dirname(paths.assPath), windowsHide: true });
+  const child = spawn(FFMPEG_EXECUTABLE, args, { cwd: dirname(paths.assPath), windowsHide: true });
   let stderr = "";
   let lastUpdate = 0;
   child.stdout.setEncoding("utf8");
@@ -544,7 +545,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     child.once("close", (code) => code === 0 ? resolve() : reject(new Error(stderr || `ffmpeg 退出码 ${code}`)));
   });
   if (!existsSync(outputPath) || statSync(outputPath).size < 1024) throw new Error("字幕版成片输出为空");
-  const probe = spawnSync("ffprobe", [
+  const probe = spawnSync(FFPROBE_EXECUTABLE, [
     "-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath,
   ], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
   if (probe.status !== 0) throw new Error(`字幕版成片无法解码：${(probe.stderr || "ffprobe 失败").trim()}`);
@@ -565,7 +566,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     throw new Error(`字幕版成片时长 ${durationMs}ms 与无字幕母版 ${totalDurationMs}ms 不一致`);
   }
   if (!audio) throw new Error("字幕版成片缺少音轨");
-  const decoded = spawnSync("ffmpeg", [
+  const decoded = spawnSync(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
   ], { encoding: "utf8", windowsHide: true, timeout: 240_000 });

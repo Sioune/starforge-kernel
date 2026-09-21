@@ -14,7 +14,7 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const BASE = process.env.KERNEL_API ?? "http://127.0.0.1:8787";
+const BASE = process.env.KERNEL_API ?? `http://127.0.0.1:${process.env.PORT ?? "8787"}`;
 const SEED_PATH = resolve(ROOT, "docs/asset-seed-星火仓.json");
 
 const seed = JSON.parse(readFileSync(SEED_PATH, "utf8"));
