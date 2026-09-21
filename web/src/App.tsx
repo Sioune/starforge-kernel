@@ -7393,6 +7393,14 @@ export default function App() {
             <a href="#/tasks">查看后台任务</a>
           </div>
         )}
+        {runtimeHealth.data?.runtime.backgroundAutomationEnabled === true
+          && runtimeHealth.data.runtime.distributionAutomationEnabled === false && (
+          <div className="worker-disabled-banner" role="status">
+            <strong>平台发行接管已关闭</strong>
+            <span>快手、抖音和哔哩哔哩任务会停在等待接管；小红书人工辅助发行不受影响。</span>
+            <a href="#/distribution">查看发行任务</a>
+          </div>
+        )}
         <section className="page-content">
           <AppErrorBoundary resetKey={route.name + ":" + ("id" in route ? route.id : "")}>
           {route.name === "dramas" && <DramaList />}

@@ -1,6 +1,17 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { chromium } from "playwright";
+import { pathToFileURL } from "node:url";
+
+const playwrightPath = process.env.KERNEL_PLAYWRIGHT_PATH
+  ?? join(process.env.USERPROFILE || "C:\\Users\\赵元章", "node_modules", "playwright-core", "index.js");
+if (!existsSync(playwrightPath)) {
+  throw new Error(`缺少浏览器只读审计运行时：${playwrightPath}`);
+}
+const playwrightModule = await import(pathToFileURL(playwrightPath).href);
+const { chromium } = playwrightModule.default ?? playwrightModule;
+if (!chromium?.connectOverCDP) {
+  throw new Error(`浏览器只读审计运行时缺少 chromium.connectOverCDP：${playwrightPath}`);
+}
 
 const platforms = {
   kuaishou: {
@@ -76,6 +87,10 @@ async function auditPlatform(name, config, queries, outputDir) {
 }
 
 const args = parseArgs();
+if (args["check-runtime"] === "1") {
+  console.log(`Distribution audit runtime available: ${playwrightPath}`);
+  process.exit(0);
+}
 if (args.platform === "xiaohongshu") {
   throw new Error("小红书已改为人工辅助发行，禁止通过审计脚本访问平台判断发布结果；请在发行中心人工反馈。");
 }

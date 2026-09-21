@@ -35,6 +35,7 @@ run(process.execPath, [npmCli, "run", "typecheck"]);
 run(process.execPath, ["--test", "src/runtime.test.ts", "src/system-tools.test.ts"]);
 run(process.execPath, ["scripts/audit-environment-boundaries.mjs"]);
 run(process.execPath, ["scripts/audit-api-contract.mjs"]);
+run(process.execPath, ["scripts/audit-distribution-platforms.mjs", "--check-runtime"]);
 run(process.execPath, [npmCli, "run", "build:web"]);
 
 for (const script of [
