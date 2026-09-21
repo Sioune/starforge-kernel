@@ -7092,6 +7092,7 @@ function workspaceTitle(route: Route): string {
 
 export default function App() {
   const route = useRoute();
+  const runtimeHealth = useAsync(() => api.health(), []);
   // 项目列表不能只在 App 首次挂载时读取：创建新项目后进入其路由，顶部选择器
   // 必须同步刷新。否则旧缓存会把 activeDramaId 拉回旧项目，而深链接解析又会
   // 拉回新项目，形成持续重绘的更新死循环。
@@ -7367,6 +7368,13 @@ export default function App() {
             <div className="workspace-status"><span />{activeDrama?.title ?? "本机内核"}</div>
           </div>
         </header>
+        {runtimeHealth.data?.runtime.backgroundAutomationEnabled === false && (
+          <div className="worker-disabled-banner" role="status">
+            <strong>后台任务 worker 已关闭</strong>
+            <span>新提交的生成、渲染和流水线任务只会进入排队，不会自动执行。</span>
+            <a href="#/tasks">查看后台任务</a>
+          </div>
+        )}
         <section className="page-content">
           <AppErrorBoundary resetKey={route.name + ":" + ("id" in route ? route.id : "")}>
           {route.name === "dramas" && <DramaList />}

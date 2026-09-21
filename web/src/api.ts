@@ -832,6 +832,10 @@ export type TestConnectionResult = {
 };
 
 export const api = {
+  health: () => call<{
+    at: string;
+    runtime: { backgroundAutomationEnabled: boolean; distributionAutomationEnabled: boolean };
+  }>("GET", "/api/health"),
   dramas: () => call<{ dramas: Drama[] }>("GET", "/api/dramas", undefined, { cacheMs: 15_000 }),
   createDrama: (body: { title: string; description?: string; aspectRatio?: string; productionContract?: Partial<ProductionContract>; templateDramaId?: string; copyEnginePreferences?: boolean }) =>
     call<{ drama: Drama }>("POST", "/api/dramas", body),

@@ -255,7 +255,16 @@ async function serveMediaRange(c: Context, filePath: string, mime: string, downl
   });
 }
 
-api.get("/health", (c) => c.json({ ok: true, at: new Date().toISOString() }));
+api.get("/health", (c) => c.json({
+  ok: true,
+  at: new Date().toISOString(),
+  runtime: {
+    backgroundAutomationEnabled: process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED !== "0",
+    distributionAutomationEnabled:
+      process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED !== "0"
+      && process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0",
+  },
+}));
 
 // ── 适配器与组合 ──────────────────────────────────────────────────
 api.get("/adapters", (c) =>

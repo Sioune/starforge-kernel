@@ -81,7 +81,7 @@ if (backgroundAutomationEnabled) {
     );
   }
 } else {
-  console.log("[内核] 安全验收模式：跳过后台恢复、修复、生成、渲染和发行队列");
+  console.log("[内核] 安全验收模式：跳过后台修复、生成、渲染和发行队列");
 }
 
 const app = new Hono();
@@ -373,11 +373,21 @@ function pumpJimengTakeovers(): void {
     startJimengTakeover(task, worker);
   }
 }
+// 同步型本地任务没有可在重启后继续等待的远端任务号。无论 worker 是否启用，
+// 都要先把被进程重启打断的 running 任务恢复为 queued，避免界面永久显示
+// “执行中”。worker 关闭时只修正状态，不会实际推进任务。
+const recoveredJobs = recoverInterruptedLocalJobs();
+if (recoveredJobs > 0) {
+  console.log(
+    backgroundAutomationEnabled
+      ? `[内核] 已恢复 ${recoveredJobs} 个被重启中断的本地任务`
+      : `[内核] 后台 worker 已关闭：已将 ${recoveredJobs} 个中断任务恢复为排队，等待 worker 开启`,
+  );
+}
+
 if (backgroundAutomationEnabled) {
   const repairedAssetSelections = repairApprovedAssetSelections();
   if (repairedAssetSelections > 0) console.log(`[内核] 已修复 ${repairedAssetSelections} 个已批准资产的选中状态`);
-  const recoveredJobs = recoverInterruptedLocalJobs();
-  if (recoveredJobs > 0) console.log(`[内核] 已恢复 ${recoveredJobs} 个被重启中断的本地任务`);
   const recoveredSubtitleRenders = recoverInterruptedSubtitleRenders();
   if (recoveredSubtitleRenders > 0) console.log(`[内核] 已恢复 ${recoveredSubtitleRenders} 个被重启中断的字幕渲染任务`);
   const recoveredAssemblyRenders = recoverInterruptedAssemblyRenders();
