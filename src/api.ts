@@ -38,6 +38,9 @@ import {
   planEpisodeMounting, planEpisodeMountingFromOutput,
 } from "./assets/asset-mounting.ts";
 import {
+  createKeyframeRefineJob, listKeyframeRefineCandidates, planKeyframeRefine,
+} from "./shots/keyframe-refine.ts";
+import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
   keyframeSubtitleInstructionIssue, stripKeyframeSubtitleInstructions, stripManagedVideoPrompt,
   syncManualShotPrompt, VIDEO_PROMPT_OUTPUT_SCHEMA, writeShotPrompt, type PromptTarget,
@@ -3677,6 +3680,48 @@ api.post("/shots/:id/generate", async (c) => {
       }
     : result.referencePacking;
   return c.json({ ok: true, job: result.job, referencePacking }, 202);
+});
+
+/**
+ * 带历史驳回档案精修关键帧总图。
+ *
+ * 关键帧往往只是局部不合格：这里把历史每一版被驳回的总图按「图N = 版本 + 驳回理由」
+ * 组成档案一起传给生图通路，以最新一版为底图做局部修改，避免每次都整张重抽。
+ */
+api.get("/shots/:id/refine-keyframe", (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const planned = planKeyframeRefine({ shotId: shot.id });
+  return c.json({
+    ok: true,
+    candidates: listKeyframeRefineCandidates(shot.id),
+    history: planned.ok ? planned.plan.history : [],
+    archivedWithoutImage: planned.ok ? planned.plan.archivedWithoutImage : [],
+    ready: planned.ok,
+    error: planned.ok ? null : planned.error,
+  });
+});
+
+api.post("/shots/:id/refine-keyframe", async (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    assetId?: string; profileId?: string; historyLimit?: number;
+  };
+  const result = createKeyframeRefineJob({
+    shotId: shot.id,
+    assetId: body.assetId,
+    profileId: body.profileId,
+    historyLimit: body.historyLimit,
+  });
+  if (!result.ok) return fail(c as never, result.status, result.error.code, result.error.message);
+  return c.json({
+    ok: true,
+    job: result.job,
+    plan: result.plan,
+    referenceCount: result.referenceCount,
+    referencePacking: result.referencePacking,
+  }, 202);
 });
 
 /** 手动推进一次任务，便于本地调试（正常由后台循环自动推进） */

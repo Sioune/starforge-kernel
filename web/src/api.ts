@@ -1000,6 +1000,24 @@ export const api = {
     call<{ rejection: Rejection; remediation: RejectionRemediationResult | null; remediationSkipped?: string | null }>(
       "POST", `/api/shots/${shotId}/assets/${assetId}/reject`, { reason, profileId },
     ),
+  keyframeRefinePlan: (shotId: string) =>
+    call<{
+      candidates: { assetId: string; width?: number; height?: number; createdAt: string; selected: boolean; rejected: boolean; reason?: string }[];
+      history: { assetId: string; version: number; referenceIndex: number; label: string; reasons: string[]; isBase: boolean }[];
+      archivedWithoutImage: { version: number; reasons: string[] }[];
+      ready: boolean;
+      error: { code: string; message: string } | null;
+    }>("GET", `/api/shots/${shotId}/refine-keyframe`),
+  refineKeyframe: (shotId: string, body: { assetId?: string; profileId?: string; historyLimit?: number } = {}) =>
+    call<{
+      job: Job;
+      referenceCount: number;
+      referencePacking?: ReferencePackingPreview;
+      plan: {
+        history: { assetId: string; version: number; referenceIndex: number; label: string; reasons: string[]; isBase: boolean }[];
+        archivedWithoutImage: { version: number; reasons: string[] }[];
+      };
+    }>("POST", `/api/shots/${shotId}/refine-keyframe`, body),
   retryRejectionRemediation: (shotId: string, profileId?: string) =>
     call<{ remediation: Extract<RejectionRemediationResult, { job: Job }> }>(
       "POST", `/api/shots/${shotId}/rejection-remediation/retry`, { profileId },

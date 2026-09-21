@@ -246,6 +246,7 @@ export function planShotReferences(shotId: string, capability: string): Referenc
 
 const USAGE_BY_ITEM_TYPE: Record<string, string> = {
   "keyframe-board": "整镜的 2×2 关键帧总图，作为动作推进和构图控制；左上 First、右上 过渡1、左下 过渡2、右下 Last",
+  "keyframe-history": "这个分镜历史某版关键帧总图（含该版驳回原因）；除被点名要修的部分外，其余内容保持一致，并避免重复历史错误",
   "identity-face": "人物**面部**特征（脸型、五官、发型、发色）以此为准，不要从这张图取服装",
   "stage-outfit": "人物**服装与体态**以此为准，不要从这张图取面部特征",
   "style-master": "整体色调、材质与画面质感以此为准，不取具体人物或物件",
@@ -255,6 +256,7 @@ const USAGE_BY_ITEM_TYPE: Record<string, string> = {
 
 const REFERENCE_ROLE_LABEL: Record<string, string> = {
   keyframe: "关键帧总图（2×2 四宫格）",
+  "keyframe-history": "历史版本关键帧总图（精修档案）",
   character: "人物",
   location: "场景",
   prop: "道具",

@@ -4885,6 +4885,10 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [videoUploadBusy, setVideoUploadBusy] = useState(false);
   const [identityQcBusy, setIdentityQcBusy] = useState("");
   const [keyframeQcBusy, setKeyframeQcBusy] = useState("");
+  const [refineBusy, setRefineBusy] = useState(false);
+  const [refineNote, setRefineNote] = useState("");
+  const [refineError, setRefineError] = useState("");
+  const [refineBaseId, setRefineBaseId] = useState("");
   const [videoUploadNote, setVideoUploadNote] = useState("");
   const [selectUploadedVideo, setSelectUploadedVideo] = useState(true);
   const [rejectError, setRejectError] = useState("");
@@ -5542,6 +5546,29 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     }
   };
 
+  const refineKeyframe = async () => {
+    setRefineBusy(true);
+    setRefineError("");
+    setRefineNote("");
+    try {
+      const result = await api.refineKeyframe(shotId, {
+        assetId: refineBaseId || undefined,
+        profileId: imageProfileId || undefined,
+      });
+      const base = result.plan.history.find((entry) => entry.isBase);
+      setRefineNote(
+        `已提交精修任务 ${result.job.id}：共 ${result.referenceCount} 张参考图，其中 ${result.plan.history.length} 版历史关键帧档案`
+        + `（${result.plan.history.map((entry) => `图${entry.referenceIndex}=${entry.label}`).join("、")}），以`
+        + `${base ? `图${base.referenceIndex}` : "最新一版"}为底图做局部修改。完成后在下方候选图审核。`,
+      );
+      reload();
+    } catch (e) {
+      setRefineError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRefineBusy(false);
+    }
+  };
+
   const reject = async () => {
     if (!rejectingAsset || !rejectReason.trim()) return;
     setRejectBusy(true); setRejectError("");
@@ -6195,6 +6222,41 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
 
       <h2>关键帧图</h2>
       <ErrorLine text={keyframeAssetError} />
+      {grouped.image.length > 0 && activeKeyframeRejections.length > 0 && (
+        <div className="card" style={{ marginBottom: 12, borderColor: "#5b4a2a" }}>
+          <div className="between" style={{ alignItems: "flex-start", gap: 12 }}>
+            <div style={{ flex: 1 }}>
+              <h2 style={{ margin: 0 }}>带驳回档案精修</h2>
+              <p className="hint" style={{ margin: "6px 0 0", lineHeight: 1.6 }}>
+                不再整张重抽：把历史每一版被驳回的关键帧总图按「图N = 第几版 + 当时的驳回理由」组成档案一起传给生图模型，
+                以选定的一版为底图只改被点名的问题，同时避免重复历史错误。当前有 {activeKeyframeRejections.length} 条未解决驳回。
+              </p>
+            </div>
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <label className="keyframe-generation-engine">
+                <span>精修底图</span>
+                <select value={refineBaseId} disabled={refineBusy} onChange={(event) => setRefineBaseId(event.target.value)}>
+                  <option value="">自动：最新被驳回的一版</option>
+                  {grouped.image.map((asset) => {
+                    const rejected = activeRejectionByAsset.get(asset.id);
+                    return (
+                      <option key={asset.id} value={asset.id}>
+                        {asset.createdAt} · {asset.width}×{asset.height}
+                        {rejected ? " · 已驳回" : asset.selected ? " · 已优选" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+              <button className="primary" disabled={refineBusy || busyKind !== ""} onClick={() => void refineKeyframe()}>
+                {refineBusy ? "精修提交中…" : "带驳回档案精修"}
+              </button>
+            </div>
+          </div>
+          {refineNote && <div className="prompt-write-note">{refineNote}</div>}
+          <ErrorLine text={refineError} />
+        </div>
+      )}
       {grouped.image.length === 0 ? <div className="empty">还没有图。</div> : (
         <div className="assets" style={{ marginBottom: 20 }}>
           {grouped.image.map((a) => (
