@@ -3,6 +3,7 @@ import { api, type DistributionCandidate, type DistributionChannel, type Distrib
 
 const STATUS_COPY: Record<DistributionTaskStatus, { label: string; tone: string; hint: string }> = {
   draft: { label: "待编排", tone: "neutral", hint: "完善文案与发布参数" },
+  awaiting_manual_publish: { label: "等待人工发布", tone: "attention", hint: "辅助材料已就绪，等待人工上传并反馈结果" },
   queued_prepare: { label: "等待接管", tone: "working", hint: "已进入平台网页接管队列" },
   preparing: { label: "上传填写中", tone: "working", hint: "正在上传成片并填写表单" },
   awaiting_confirmation: { label: "自动复核", tone: "working", hint: "网页表单已准备，正在自动复核并提交" },
@@ -42,6 +43,10 @@ const PLATFORM_COPY: Record<DistributionPlatform, { label: string; short: string
 
 function prepareButtonText(platform: DistributionPlatform, status: DistributionTaskStatus, submitting: boolean) {
   const platformLabel = PLATFORM_COPY[platform].label;
+  if (platform === "xiaohongshu") {
+    if (submitting) return "正在整理辅助材料…";
+    return status === "awaiting_manual_publish" ? "更新辅助材料" : "生成辅助材料";
+  }
   if (submitting) return `正在提交到${platformLabel}…`;
   if (status === "awaiting_confirmation") return `重新同步到${platformLabel}`;
   return `准备到${platformLabel}`;
@@ -121,6 +126,9 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
   const [candidateFilter, setCandidateFilter] = useState<"all" | "ready" | "missing-cover" | "tasked">("all");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [copied, setCopied] = useState("");
+  const [manualPostUrl, setManualPostUrl] = useState("");
+  const [manualFeedback, setManualFeedback] = useState("");
 
   const reload = async (preserveDraft = false, preferredSelectedId?: string) => {
     if (!dramaId) return;
@@ -137,6 +145,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
       // 允许旧平台任务进入当前平台编辑器并把按钮文案带回“快手”。
       const currentPlatformTasks = taskResult.tasks.filter((task) => task.platform === platform);
       const nextSelected = currentPlatformTasks.find((task) => task.id === targetSelectedId)
+        ?? currentPlatformTasks.find((task) => task.status === "awaiting_manual_publish")
         ?? currentPlatformTasks.find((task) => task.status === "awaiting_confirmation")
         ?? currentPlatformTasks[0];
       if (nextSelected) {
@@ -156,6 +165,12 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
 
   const platformTasks = useMemo(() => tasks.filter((task) => task.platform === platform), [platform, tasks]);
   const selected = platformTasks.find((task) => task.id === selectedId) ?? null;
+  useEffect(() => {
+    if (!selected || selected.platform !== "xiaohongshu") return;
+    setManualPostUrl(selected.platformPostUrl ?? "");
+    const feedback = selected.browser.manualFeedback;
+    setManualFeedback(feedback && typeof feedback === "object" && "feedback" in feedback ? String((feedback as Record<string, unknown>).feedback ?? "") : "");
+  }, [selected?.id]);
   const candidateCoversReady = (item: DistributionCandidate) => platform === "bilibili"
     ? Boolean(item.cover?.valid && item.coverLandscape?.valid)
     : Boolean(item.cover?.valid);
@@ -173,7 +188,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
   const counts = useMemo(() => ({
     ready: candidates.filter((item) => !item.taskId).length,
     active: platformTasks.filter((item) => !["published", "cancelled"].includes(item.status)).length,
-    confirm: platformTasks.filter((item) => item.status === "awaiting_confirmation").length,
+    confirm: platformTasks.filter((item) => ["awaiting_confirmation", "awaiting_manual_publish"].includes(item.status)).length,
     published: platformTasks.filter((item) => item.status === "published").length,
   }), [candidates, platformTasks]);
 
@@ -189,6 +204,20 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
   const selectTask = (task: DistributionTask) => {
     setSelectedId(task.id);
     setDraft(taskToDraft(task));
+    setManualPostUrl(task.platformPostUrl ?? "");
+    const feedback = task.browser.manualFeedback;
+    setManualFeedback(feedback && typeof feedback === "object" && "feedback" in feedback ? String((feedback as Record<string, unknown>).feedback ?? "") : "");
+  };
+
+  const copyText = async (label: string, value: string | null | undefined) => {
+    if (!value) return;
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(label);
+      window.setTimeout(() => setCopied((current) => current === label ? "" : current), 1600);
+    } catch {
+      setError("复制失败，请手工选择文字复制。");
+    }
   };
 
   const createTask = async (item: DistributionCandidate) => {
@@ -224,7 +253,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
         <div className="distribution-metrics" aria-label="发行概览">
           <span><strong>{counts.ready}</strong><small>可发行成片</small></span>
           <span><strong>{counts.active}</strong><small>进行中</small></span>
-          <span className={counts.confirm ? "is-hot" : ""}><strong>{counts.confirm}</strong><small>自动复核</small></span>
+          <span className={counts.confirm ? "is-hot" : ""}><strong>{counts.confirm}</strong><small>{platform === "xiaohongshu" ? "待人工发布" : "自动复核"}</small></span>
           <span><strong>{counts.published}</strong><small>已发布</small></span>
         </div>
       </header>
@@ -238,11 +267,11 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
       <section className="distribution-platform-strip">
         <div className={`platform-mark ${platformCopy.markClass}`}>{platformCopy.short}</div>
         <div className="platform-copy">
-          <strong>{platformCopy.label} · 视频发布</strong>
-          <span>{channel?.accountLabel || "待连接账号"} · 默认声明“{platformCopy.declaration}” · 合集 {String(channel?.config.collectionName ?? "未设置")}</span>
+          <strong>{platformCopy.label} · {platform === "xiaohongshu" ? "人工辅助发行" : "视频发布"}</strong>
+          <span>{platform === "xiaohongshu" ? "本地仅整理文案与文件位置；上传、发布和结果确认均由人工完成" : `${channel?.accountLabel || "待连接账号"} · 默认声明“${platformCopy.declaration}” · 合集 ${String(channel?.config.collectionName ?? "未设置")}`}</span>
         </div>
-        <span className={`distribution-channel-state ${channel?.enabled ? "online" : ""}`}><i />{channel?.enabled ? "通道已启用" : "通道已停用"}</span>
-        <a className="secondary" href={platformCopy.publishUrl} target="_blank" rel="noreferrer">打开{platformCopy.label}工作页</a>
+        <span className={`distribution-channel-state ${channel?.enabled ? "online" : ""}`}><i />{platform === "xiaohongshu" ? "人工模式" : channel?.enabled ? "通道已启用" : "通道已停用"}</span>
+        <a className="secondary" href={platformCopy.publishUrl} target="_blank" rel="noreferrer">{platform === "xiaohongshu" ? "人工打开发布页" : `打开${platformCopy.label}工作页`}</a>
       </section>
 
       <section className="distribution-source-section">
@@ -351,14 +380,36 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                   ? <a href={`/api/distribution/tasks/${selected.id}/cover?kind=16x9`} target="_blank" rel="noreferrer">预览 16:9 封面</a>
                   : <span className="danger-text">横版封面不可用</span>}
               </div>}
+              {selected.platform === "xiaohongshu" && <section className="distribution-assist-card">
+                <div className="distribution-assist-head">
+                  <div><strong>人工发布参考材料</strong><span>系统只展示和复制本地材料，不会打开、填写或读取小红书网站。</span></div>
+                  <span className="manual-only-badge">MANUAL ONLY</span>
+                </div>
+                <div className="distribution-assist-item">
+                  <span>成片位置</span><code>{selected.media.outputPath ?? "文件不存在"}</code>
+                  <button type="button" className="secondary" disabled={!selected.media.outputPath} onClick={() => void copyText(`video:${selected.id}`, selected.media.outputPath)}>{copied === `video:${selected.id}` ? "已复制" : "复制路径"}</button>
+                </div>
+                <div className="distribution-assist-item">
+                  <span>封面位置</span><code>{selected.coverPath ?? "文件不存在"}</code>
+                  <button type="button" className="secondary" disabled={!selected.coverPath} onClick={() => void copyText(`cover:${selected.id}`, selected.coverPath)}>{copied === `cover:${selected.id}` ? "已复制" : "复制路径"}</button>
+                </div>
+                <div className="distribution-assist-item distribution-assist-copy">
+                  <span>标题</span><code>{draft.title}</code>
+                  <button type="button" className="secondary" onClick={() => void copyText(`title:${selected.id}`, draft.title)}>{copied === `title:${selected.id}` ? "已复制" : "复制标题"}</button>
+                </div>
+                <div className="distribution-assist-item distribution-assist-copy">
+                  <span>正文与话题</span><code className="is-multiline">{`${draft.description}\n\n${draft.hashtags.map((tag) => `#${tag.replace(/^#/, "")}`).join(" ")}`}</code>
+                  <button type="button" className="secondary" onClick={() => void copyText(`body:${selected.id}`, `${draft.description}\n\n${draft.hashtags.map((tag) => `#${tag.replace(/^#/, "")}`).join(" ")}`)}>{copied === `body:${selected.id}` ? "已复制" : "复制正文"}</button>
+                </div>
+              </section>}
               {selected.error && <div className="error"><strong>{selected.error.code}</strong><br />{selected.error.message}</div>}
-              {typeof selected.browser.remoteStatus === "string" && <div className="distribution-safety-note">
+              {selected.platform !== "xiaohongshu" && typeof selected.browser.remoteStatus === "string" && <div className="distribution-safety-note">
                 <strong>平台回执 · {selected.browser.remoteStatus}</strong>
                 <span>{typeof selected.browser.scheduledText === "string" ? `${PLATFORM_COPY[selected.platform].label}定时：${selected.browser.scheduledText}` : `已从${PLATFORM_COPY[selected.platform].label}作品管理页核对`}</span>
               </div>}
-              <label>{selected.platform === "bilibili" ? "标题" : "作品标题"}<input value={draft.title} disabled={!['draft','failed','awaiting_confirmation','rejected','needs_revision'].includes(selected.status)} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
-              <label>{selected.platform === "bilibili" ? "当前集识别描述（任务与回执核对）" : "作品描述"}<textarea rows={selected.platform === "bilibili" ? 2 : 4} value={draft.description} disabled={!['draft','failed','awaiting_confirmation','rejected','needs_revision'].includes(selected.status)} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>
-              <label>{selected.platform === "bilibili" ? "普通标签（不含活动）" : "话题标签"}<input value={draft.hashtags.join(" ")} disabled={!['draft','failed','awaiting_confirmation','rejected','needs_revision'].includes(selected.status)} onChange={(event) => setDraft({ ...draft, hashtags: event.target.value.split(/[\s#]+/).filter(Boolean) })} /></label>
+              <label>{selected.platform === "bilibili" ? "标题" : "作品标题"}<input value={draft.title} disabled={!['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status)} onChange={(event) => setDraft({ ...draft, title: event.target.value })} /></label>
+              <label>{selected.platform === "bilibili" ? "当前集识别描述（任务与回执核对）" : "作品描述"}<textarea rows={selected.platform === "bilibili" ? 2 : 4} value={draft.description} disabled={!['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status)} onChange={(event) => setDraft({ ...draft, description: event.target.value })} /></label>
+              <label>{selected.platform === "bilibili" ? "普通标签（不含活动）" : "话题标签"}<input value={draft.hashtags.join(" ")} disabled={!['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status)} onChange={(event) => setDraft({ ...draft, hashtags: event.target.value.split(/[\s#]+/).filter(Boolean) })} /></label>
               {selected.platform === "bilibili" && <>
                 <label>B站简介<textarea rows={6} value={draft.platformOptions.synopsis ?? ""} onChange={(event) => setDraft({ ...draft, platformOptions: { ...draft.platformOptions, synopsis: event.target.value } })} /></label>
                 <label>粉丝动态<textarea rows={3} value={draft.platformOptions.fanDynamicText ?? ""} onChange={(event) => setDraft({ ...draft, platformOptions: { ...draft.platformOptions, fanDynamicText: event.target.value } })} /></label>
@@ -379,7 +430,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                   const publishMode = event.target.value as EditorDraft['publishMode'];
                   setDraft({ ...draft, publishMode, scheduledAt: publishMode === "scheduled" ? (draft.scheduledAt ?? schedulePreset(1, 20)) : null });
                 }}><option value="immediate">立即发布</option><option value="scheduled">定时发布</option></select></label>
-                {draft.publishMode === "scheduled" && <ScheduledDateTimePicker value={draft.scheduledAt} disabled={!['draft','failed','awaiting_confirmation','rejected','needs_revision'].includes(selected.status)} onChange={(scheduledAt) => setDraft({ ...draft, scheduledAt })} />}
+                {draft.publishMode === "scheduled" && <ScheduledDateTimePicker value={draft.scheduledAt} disabled={!['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status)} onChange={(scheduledAt) => setDraft({ ...draft, scheduledAt })} />}
               </div>
               {selected.platform === "bilibili" ? <><div className="distribution-safety-note"><strong>B站定时规则</strong><span>可选择距当前最早 5 分钟、最晚 15 天的时间；花火、预约、互动视频稿件可能无法修改或取消定时。</span></div><fieldset className="distribution-checks"><legend>B站投稿设置</legend>
                 <label className="distribution-required-check"><input type="checkbox" checked={draft.platformOptions.coverIndependent !== false} onChange={(event) => setDraft({ ...draft, platformOptions: { ...draft.platformOptions, coverIndependent: event.target.checked } })} />去除等比例关系（双封面独立上传）</label>
@@ -397,21 +448,34 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                 <label><input type="checkbox" checked={draft.interaction.allowDownload} onChange={(event) => setDraft({ ...draft, interaction: { ...draft.interaction, allowDownload: event.target.checked } })} />允许下载</label>
                 <label><input type="checkbox" checked={draft.interaction.showInLocal} onChange={(event) => setDraft({ ...draft, interaction: { ...draft.interaction, showInLocal: event.target.checked } })} />展示在同城页</label>
               </fieldset>}
-              {selected.browser.visibleAudit && typeof selected.browser.visibleAudit === "object" && <div className="distribution-safety-note"><strong>网页表单审计</strong><span>{Object.entries(selected.browser.visibleAudit as Record<string, unknown>).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join("、") : String(value)}`).join(" · ")}</span></div>}
-              <div className="distribution-safety-note"><strong>发布保护</strong><span>所有字段与封面审计通过后将自动提交；若已经在平台人工处理，请走平台核对，系统不会再次提交。</span></div>
+              {selected.platform !== "xiaohongshu" && selected.browser.visibleAudit && typeof selected.browser.visibleAudit === "object" && <div className="distribution-safety-note"><strong>网页表单审计</strong><span>{Object.entries(selected.browser.visibleAudit as Record<string, unknown>).map(([key, value]) => `${key}: ${Array.isArray(value) ? value.join("、") : String(value)}`).join(" · ")}</span></div>}
+              {selected.platform === "xiaohongshu" ? <>
+                <div className="distribution-safety-note"><strong>人工辅助边界</strong><span>Starforge 不会启动小红书浏览器、不填写或提交发布页，也不会在发布后访问作品管理页判断结果。任务结果只采用下方人工反馈。</span></div>
+                {selected.status === "awaiting_manual_publish" && <section className="distribution-manual-feedback">
+                  <div><strong>发布后人工反馈</strong><span>完成手机或网页端人工发布后，在这里记录结果。作品链接可选，备注用于留存实际审核反馈。</span></div>
+                  <label>作品链接（可选）<input value={manualPostUrl} onChange={(event) => setManualPostUrl(event.target.value)} placeholder="https://www.xiaohongshu.com/explore/…" /></label>
+                  <label>人工备注（可选）<textarea rows={3} value={manualFeedback} onChange={(event) => setManualFeedback(event.target.value)} placeholder="例如：人工发布成功；平台提示需修改标题；审核未通过原因……" /></label>
+                  <div className="distribution-manual-actions">
+                    <button className="primary" disabled={Boolean(busy)} onClick={() => void run(`manual-published:${selected.id}`, () => api.distributionTaskAction(selected.id, "manual-published", { platformPostUrl: manualPostUrl, feedback: manualFeedback }))}>{busy === `manual-published:${selected.id}` ? "记录中…" : "人工确认已发布"}</button>
+                    <button className="secondary danger-text" disabled={Boolean(busy)} onClick={() => void run(`manual-rejected:${selected.id}`, () => api.distributionTaskAction(selected.id, "manual-rejected", { feedback: manualFeedback }))}>{busy === `manual-rejected:${selected.id}` ? "记录中…" : "人工反馈：平台未通过"}</button>
+                    <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`manual-revision:${selected.id}`, () => api.distributionTaskAction(selected.id, "manual-needs-revision", { feedback: manualFeedback }))}>{busy === `manual-revision:${selected.id}` ? "记录中…" : "人工反馈：需要修改"}</button>
+                  </div>
+                </section>}
+                {selected.browser.manualFeedback && typeof selected.browser.manualFeedback === "object" && <div className="distribution-manual-record"><strong>最近人工反馈</strong><span>{String((selected.browser.manualFeedback as Record<string, unknown>).feedback ?? "已记录")}</span><small>{localDateTime(String((selected.browser.manualFeedback as Record<string, unknown>).confirmedAt ?? ""))} · 未使用平台自动核对</small></div>}
+              </> : <div className="distribution-safety-note"><strong>发布保护</strong><span>所有字段与封面审计通过后将自动提交；若已经在平台人工处理，请走平台核对，系统不会再次提交。</span></div>}
               <div className="distribution-editor-actions">
-                {['draft','failed','awaiting_confirmation','rejected','needs_revision'].includes(selected.status) && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`save:${selected.id}`, () => api.updateDistributionTask(selected.id, draft))}>{busy === `save:${selected.id}` ? "保存中…" : "保存参数"}</button>}
-                {['draft','failed','awaiting_confirmation','rejected','needs_revision'].includes(selected.status) && <button className="primary" disabled={Boolean(busy) || !selected.media.exists || (selected.platform === "bilibili" && draft.platformOptions.coverIndependent === false)} onClick={() => void run(`prepare:${selected.id}`, async () => {
-                  await api.updateDistributionTask(selected.id, draft); await api.distributionTaskAction(selected.id, "queue-prepare");
+                {['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status) && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`save:${selected.id}`, () => api.updateDistributionTask(selected.id, draft))}>{busy === `save:${selected.id}` ? "保存中…" : selected.platform === "xiaohongshu" ? "保存参考材料" : "保存参数"}</button>}
+                {['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status) && <button className="primary" disabled={Boolean(busy) || !selected.media.exists || (selected.platform === "bilibili" && draft.platformOptions.coverIndependent === false)} onClick={() => void run(`prepare:${selected.id}`, async () => {
+                  await api.updateDistributionTask(selected.id, draft); await api.distributionTaskAction(selected.id, selected.platform === "xiaohongshu" ? "prepare-assisted" : "queue-prepare");
                 })}>{prepareButtonText(platform, selected.status, busy === `prepare:${selected.id}`)}</button>}
-                {['awaiting_confirmation','failed','platform_reviewing','platform_scheduled','rejected','needs_revision'].includes(selected.status) && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`reconcile:${selected.id}`, () => api.distributionTaskAction(selected.id, "reconcile-manual"))}>
+                {selected.platform !== "xiaohongshu" && ['awaiting_confirmation','failed','platform_reviewing','platform_scheduled','rejected','needs_revision'].includes(selected.status) && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`reconcile:${selected.id}`, () => api.distributionTaskAction(selected.id, "reconcile-manual"))}>
                   {busy === `reconcile:${selected.id}` ? "提交核对中…" : ['platform_reviewing','platform_scheduled'].includes(selected.status) ? "立即核对平台状态" : "已在平台处理，核对状态"}
                 </button>}
                 {selected.platform === 'douyin' && ['failed','platform_scheduled'].includes(selected.status) && Boolean(selected.browser.submitClickedAt) && <button className="secondary danger-text" disabled={Boolean(busy)} onClick={() => {
                   if (!window.confirm('仅当你已在抖音平台删除原作品时使用。系统会保留原任务编号和历史回执，重新上传字幕成片与本集正式封面，并再次执行发布。确认继续？')) return;
                   void run(`remote-deleted:${selected.id}`, () => api.distributionTaskAction(selected.id, "reset-remote-deleted", { reason: '用户在发行中心确认抖音平台原作品已删除' }));
                 }}>{busy === `remote-deleted:${selected.id}` ? "重置中…" : "平台作品已删除，原任务重发"}</button>}
-                {['draft','queued_prepare','awaiting_confirmation'].includes(selected.status) && <button className="ghost danger-text" disabled={Boolean(busy)} onClick={() => void run(`cancel:${selected.id}`, () => api.distributionTaskAction(selected.id, "cancel"))}>取消任务</button>}
+                {['draft','queued_prepare','awaiting_confirmation','awaiting_manual_publish'].includes(selected.status) && <button className="ghost danger-text" disabled={Boolean(busy)} onClick={() => void run(`cancel:${selected.id}`, () => api.distributionTaskAction(selected.id, "cancel"))}>取消任务</button>}
                 {selected.status === 'queued_prepare' && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`pin:${selected.id}`, () => api.distributionTaskAction(selected.id, selected.pinned ? "unpin" : "pin"))}>{selected.pinned ? "取消置顶" : "置顶任务"}</button>}
               </div>
             </>

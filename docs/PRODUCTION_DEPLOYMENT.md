@@ -8,7 +8,7 @@
 
 - 代码工作目录；
 - `KERNEL_DATA_DIR`，其中包含 SQLite、项目资产和渲染产物；
-- 四个平台及即梦的浏览器 Profile；
+- 快手、抖音、哔哩哔哩及即梦的浏览器 Profile；小红书不再使用生产浏览器 Profile；
 - 环境变量与供应商密钥；
 - API/CDP 端口；
 - 进程生命周期。
@@ -135,8 +135,27 @@ npm run distribution:audit -- --platform all
 - 发行审计没有把不存在的回执判定为成功；
 - CDP 端口和浏览器 Profile 均指向生产专用路径；
 - 日志里出现“只读审计模式”，且没有发行任务自动启动。
+- 小红书旧在途任务已显示为“等待人工发布”，操作区明确显示 `MANUAL ONLY`；
+- 对一条小红书任务调用旧的 `queue-prepare` 或 `reconcile-manual` 操作会返回 HTTP 409；
+- `distribution:audit -- --platform all` 只审计快手、抖音和哔哩哔哩，不访问小红书。
 
-验收通过后，将 `production.env` 中的全局后台开关和发行开关改成 `1`，在计划窗口重启服务。仅修改环境文件不会改变已经运行的进程。
+验收通过后，如仍需要其他平台自动发行，再将 `production.env` 中的全局后台开关和发行开关改成 `1`，在计划窗口重启服务。该开关不会启用小红书自动化；小红书始终保持人工辅助模式。仅修改环境文件不会改变已经运行的进程。
+
+### 当前本机 `C:\Starforge` 的建议切换顺序
+
+当前生产采用 `releases\<git-sha>` + `current` junction + 计划任务
+`StarforgeKernelProduction`。开发验收通过后按以下顺序发布：
+
+1. 将开发改动提交，记录候选提交号；不要从脏工作区直接复制。
+2. 在候选提交运行 `npm run release:verify`，并在 8787 开发 API 完成人工回归。
+3. 保持 `C:\Starforge\shared\production.env` 中两个自动化开关为 `0`。
+4. 备份 `C:\Starforge\shared\data\kernel.sqlite`，并确认完整性为 `ok`。
+5. 将候选提交导出/检出到 `C:\Starforge\releases\<git-sha>`，在新 release 执行 `npm ci` 与 `npm run release:verify`。
+6. 停止 `StarforgeKernelProduction`，把 `C:\Starforge\current` junction 原子切换到新 release，再启动计划任务。
+7. 验证 8788 健康检查、首页与小红书人工辅助流程。启动时只会把旧小红书在途任务迁移为等待人工发布，不会访问小红书。
+8. 验收失败时停止任务，把 `current` 切回原 release。首次发布“小红书人工辅助发行”时必须同时恢复发布前数据库快照，因为新版本会把旧小红书在途任务写成旧界面不认识的 `awaiting_manual_publish` 状态；随后再启动旧计划任务。
+
+小红书改造本身不要求开启任何自动化开关，也不需要迁移或登录浏览器 Profile。
 
 ## 7. 常驻服务与访问控制
 

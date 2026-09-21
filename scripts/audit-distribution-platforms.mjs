@@ -7,10 +7,6 @@ const platforms = {
     port: 9330,
     url: "https://cp.kuaishou.com/article/manage/video",
   },
-  xiaohongshu: {
-    port: 9340,
-    url: "https://creator.xiaohongshu.com/new/note-manager?source=official",
-  },
   douyin: {
     port: 9350,
     url: "https://creator.douyin.com/creator-micro/content/manage",
@@ -80,6 +76,9 @@ async function auditPlatform(name, config, queries, outputDir) {
 }
 
 const args = parseArgs();
+if (args.platform === "xiaohongshu") {
+  throw new Error("小红书已改为人工辅助发行，禁止通过审计脚本访问平台判断发布结果；请在发行中心人工反馈。");
+}
 const selected = args.platform && args.platform !== "all" ? [args.platform] : Object.keys(platforms);
 for (const name of selected) {
   if (!platforms[name]) throw new Error(`未知平台：${name}`);

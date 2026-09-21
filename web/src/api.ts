@@ -689,7 +689,7 @@ export type AssemblyRenderFeedItem = AssemblyRender & {
   dramaId: string; assemblyTitle: string; dramaTitle: string; episodeCode: string; episodeTitle: string;
 };
 export type DistributionPlatform = "kuaishou" | "xiaohongshu" | "douyin" | "bilibili";
-export type DistributionTaskStatus = "draft" | "queued_prepare" | "preparing" | "awaiting_confirmation" | "queued_publish" | "publishing" | "queued_reconcile" | "reconciling" | "platform_reviewing" | "platform_scheduled" | "published" | "rejected" | "needs_revision" | "failed" | "cancelled";
+export type DistributionTaskStatus = "draft" | "awaiting_manual_publish" | "queued_prepare" | "preparing" | "awaiting_confirmation" | "queued_publish" | "publishing" | "queued_reconcile" | "reconciling" | "platform_reviewing" | "platform_scheduled" | "published" | "rejected" | "needs_revision" | "failed" | "cancelled";
 export type DistributionInteraction = { allowDuet: boolean; allowDownload: boolean; showInLocal: boolean };
 export type DistributionPlatformOptions = {
   configurationVersion?: number;
@@ -1126,7 +1126,7 @@ export const api = {
     call<{ task: DistributionTask }>("POST", "/api/distribution/tasks", body),
   updateDistributionTask: (id: string, body: Partial<Pick<DistributionTask, "title" | "description" | "hashtags" | "coverPath" | "coverLandscapePath" | "platformOptions" | "publishMode" | "scheduledAt" | "visibility" | "authorDeclaration" | "collectionName" | "interaction">>) =>
     call<{ task: DistributionTask }>("PATCH", `/api/distribution/tasks/${id}`, body),
-  distributionTaskAction: (id: string, action: "queue-prepare" | "preparing" | "prepared" | "confirm-publish" | "publishing" | "reconcile-manual" | "reconciling" | "platform-reviewing" | "platform-scheduled" | "published" | "rejected" | "needs-revision" | "failed" | "reset-remote-deleted" | "cancel" | "pin" | "unpin", detail: Record<string, unknown> = {}) =>
+  distributionTaskAction: (id: string, action: "prepare-assisted" | "manual-published" | "manual-rejected" | "manual-needs-revision" | "queue-prepare" | "preparing" | "prepared" | "confirm-publish" | "publishing" | "reconcile-manual" | "reconciling" | "platform-reviewing" | "platform-scheduled" | "published" | "rejected" | "needs-revision" | "failed" | "reset-remote-deleted" | "cancel" | "pin" | "unpin", detail: Record<string, unknown> = {}) =>
     call<{ task: DistributionTask }>("POST", `/api/distribution/tasks/${id}/actions/${action}`, detail),
   referenceHost: () => call<{ config: ReferenceHostConfig }>("GET", "/api/reference-host"),
   saveReferenceHost: (config: ReferenceHostConfig) =>

@@ -37,12 +37,18 @@ import {
 import { automationModeForDramaId } from "./workflow/automation-mode.ts";
 import {
   listPendingDistributionTasks,
+  migrateXiaohongshuTasksToAssisted,
   queueDueDistributionReconciliations,
   recoverInterruptedDistributionTasks,
   repairDistributionCoverBindings,
   repairPendingDistributionMetadata,
   repairDistributionSubtitleBindings,
 } from "./distribution/distribution.ts";
+
+const migratedXiaohongshuTasks = migrateXiaohongshuTasksToAssisted();
+if (migratedXiaohongshuTasks > 0) {
+  console.log(`[小红书辅助发行] 已将 ${migratedXiaohongshuTasks} 条旧自动化任务迁移为等待人工发布`);
+}
 
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
@@ -384,18 +390,18 @@ if (distributionAutomationEnabled) {
   }
   const repairedDistributionMedia = repairDistributionSubtitleBindings();
   if (repairedDistributionMedia.rebound > 0 || repairedDistributionMedia.blocked > 0) {
-    console.log("[发行中心] 已校正快手字幕成片绑定", repairedDistributionMedia);
+    console.log("[发行中心] 已校正自动发行平台字幕成片绑定", repairedDistributionMedia);
   }
   const repairedDistributionCovers = repairDistributionCoverBindings();
   if (repairedDistributionCovers.rebound > 0 || repairedDistributionCovers.invalid > 0) {
-    console.log("[发行中心] 已校正快手 3:4 封面绑定", repairedDistributionCovers);
+    console.log("[发行中心] 已校正发行平台封面绑定", repairedDistributionCovers);
   }
   const repairedDistributionMetadata = repairPendingDistributionMetadata();
   if (repairedDistributionMetadata > 0) {
     console.log(`[发行中心] 已同步 ${repairedDistributionMetadata} 个待发行任务的作品标题与描述`);
   }
 } else {
-  console.log("[发行中心] 只读审计模式：跳过任务恢复、绑定修复和四平台自动发行队列");
+  console.log("[发行中心] 安全验收模式：跳过任务恢复、绑定修复和三平台自动发行队列；小红书始终为人工辅助发行");
 }
 if (backgroundAutomationEnabled) {
   const prunedDuplicateRetries = pruneQueuedDuplicateAutoRetries();
@@ -459,35 +465,10 @@ if (distributionAutomationEnabled) {
   pumpKuaishouPublisher();
 }
 
-// 小红书使用完全独立的浏览器 Profile、CDP 端口和串行队列，避免与快手草稿互相污染。
-let xiaohongshuPublisherBusy = false;
-function pumpXiaohongshuPublisher(): void {
-  if (xiaohongshuPublisherBusy) return;
-  const task = listPendingDistributionTasks(1, "xiaohongshu")[0];
-  if (!task) return;
-  xiaohongshuPublisherBusy = true;
-  const script = join(process.cwd(), "scripts", "run-xiaohongshu-task.ps1");
-  const powershell = process.env.KERNEL_XIAOHONGSHU_POWERSHELL ?? "pwsh.exe";
-  const cdpPort = Number(process.env.KERNEL_XIAOHONGSHU_CDP_PORT ?? 9340) || 9340;
-  const profileDir = process.env.KERNEL_XIAOHONGSHU_PROFILE ?? "data\\browser-profiles\\xiaohongshu";
-  const child = spawn(powershell, [
-    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
-    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
-    "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
-  ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-  const prefix = `[小红书发行 ${task.id}]`;
-  child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
-  child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
-  child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); xiaohongshuPublisherBusy = false; });
-  child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); xiaohongshuPublisherBusy = false; });
-}
-if (distributionAutomationEnabled) {
-  setInterval(pumpXiaohongshuPublisher, Math.max(3_000, tickMs));
-  pumpXiaohongshuPublisher();
-}
+// 小红书为纯人工辅助发行，不注册后台发布器，也不会启动浏览器或读取平台页面。
 
-// 抖音拥有第三套独立 Chrome Profile、CDP 端口和严格串行队列。它不与
-// 快手、小红书或即梦共享工作页，Kernel 页面切换也不会影响接管进程。
+// 抖音拥有独立 Chrome Profile、CDP 端口和严格串行队列。它不与
+// 快手或即梦共享工作页，Kernel 页面切换也不会影响接管进程。
 let douyinPublisherBusy = false;
 function pumpDouyinPublisher(): void {
   if (douyinPublisherBusy) return;

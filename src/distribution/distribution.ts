@@ -7,6 +7,7 @@ export const DISTRIBUTION_PLATFORMS = ["kuaishou", "xiaohongshu", "douyin", "bil
 export type DistributionPlatform = typeof DISTRIBUTION_PLATFORMS[number];
 export type DistributionTaskStatus =
   | "draft"
+  | "awaiting_manual_publish"
   | "queued_prepare"
   | "preparing"
   | "awaiting_confirmation"
@@ -23,6 +24,10 @@ export type DistributionTaskStatus =
   | "cancelled";
 
 export type DistributionTaskAction =
+  | "prepare-assisted"
+  | "manual-published"
+  | "manual-rejected"
+  | "manual-needs-revision"
   | "queue-prepare"
   | "preparing"
   | "prepared"
@@ -414,7 +419,9 @@ export function listDistributionTasks(dramaId?: string, platform?: DistributionP
 }
 
 export function listPendingDistributionTasks(limit = 10, platform?: DistributionPlatform) {
-  const platformClause = platform ? " AND dt.platform=?" : "";
+  // 小红书是纯人工辅助通道，任何状态都不得进入浏览器发行队列。
+  if (platform === "xiaohongshu") return [];
+  const platformClause = platform ? " AND dt.platform=?" : " AND dt.platform<>'xiaohongshu'";
   return all<TaskRow>(
     taskSelect(`WHERE dt.status IN ('queued_prepare','awaiting_confirmation','queued_publish','queued_reconcile')${platformClause} ORDER BY dt.priority DESC, COALESCE(dt.prioritized_at,dt.updated_at) ASC, dt.updated_at ASC LIMIT ?`),
     ...(platform ? [platform] : []), Math.max(1, Math.min(50, limit)),
@@ -428,7 +435,7 @@ export function listPendingDistributionTasks(limit = 10, platform?: Distribution
  */
 export function recoverInterruptedDistributionTasks() {
   const rows = all<{ id: string; status: DistributionTaskStatus; browser_json: string }>(
-    "SELECT id,status,browser_json FROM distribution_tasks WHERE status IN ('preparing','publishing','reconciling')",
+    "SELECT id,status,browser_json FROM distribution_tasks WHERE platform<>'xiaohongshu' AND status IN ('preparing','publishing','reconciling')",
   );
   const now = nowIso();
   for (const row of rows) {
@@ -466,7 +473,7 @@ export function queueDueDistributionReconciliations(limit = 4) {
   const now = nowIso();
   const rows = all<{ id: string }>(
     `SELECT id FROM distribution_tasks
-      WHERE status IN ('platform_scheduled','platform_reviewing')
+      WHERE platform<>'xiaohongshu' AND status IN ('platform_scheduled','platform_reviewing')
         AND COALESCE(json_extract(browser_json,'$.nextCheckAt'),scheduled_at,updated_at) <= ?
       ORDER BY COALESCE(json_extract(browser_json,'$.nextCheckAt'),scheduled_at,updated_at) ASC
       LIMIT ?`,
@@ -478,6 +485,38 @@ export function queueDueDistributionReconciliations(limit = 4) {
     if (result.ok) queued += 1;
   }
   return queued;
+}
+
+/**
+ * 将升级前仍处于自动发布/平台核对流程的小红书任务收口到人工辅助状态。
+ * 历史已发布、已取消和明确人工处理结果保持不变；自动化错误不再阻塞人工发布。
+ */
+export function migrateXiaohongshuTasksToAssisted() {
+  const rows = all<{ id: string; status: DistributionTaskStatus; browser_json: string }>(
+    `SELECT id,status,browser_json FROM distribution_tasks
+      WHERE platform='xiaohongshu'
+        AND status NOT IN ('draft','awaiting_manual_publish','published','rejected','needs_revision','cancelled')`,
+  );
+  const now = nowIso();
+  for (const row of rows) {
+    const previous = fromJson<Record<string, unknown>>(row.browser_json, {});
+    const browser = {
+      ...previous,
+      manualOnly: true,
+      checkpoint: "assisted_mode_migrated",
+      checkpointAt: now,
+      migratedFromStatus: row.status,
+      message: "小红书已切换为人工辅助发行；系统不会打开或核对小红书网站。",
+    };
+    run(
+      `UPDATE distribution_tasks
+          SET status='awaiting_manual_publish',browser_json=?,error_json=NULL,
+              prepared_at=COALESCE(prepared_at,?),updated_at=?
+        WHERE id=?`,
+      toJson(browser), now, now, row.id,
+    );
+  }
+  return rows.length;
 }
 
 /**
@@ -663,7 +702,7 @@ export function updateDistributionTask(id: string, patch: {
 }) {
   const current = getDistributionTask(id);
   if (!current) return { ok: false as const, error: "发行任务不存在" };
-  if (!["draft", "failed", "awaiting_confirmation", "rejected", "needs_revision"].includes(current.status)) {
+  if (!["draft", "failed", "awaiting_confirmation", "awaiting_manual_publish", "rejected", "needs_revision"].includes(current.status)) {
     return { ok: false as const, error: "当前状态不能修改发行内容" };
   }
   const publishMode = patch.publishMode ?? current.publishMode;
@@ -724,6 +763,64 @@ export function updateDistributionTask(id: string, patch: {
 export function transitionDistributionTask(id: string, action: DistributionTaskAction, detail: Record<string, unknown> = {}) {
   const current = getDistributionTask(id);
   if (!current) return { ok: false as const, error: "发行任务不存在" };
+  const xiaohongshuActions: DistributionTaskAction[] = [
+    "prepare-assisted", "manual-published", "manual-rejected", "manual-needs-revision", "cancel",
+  ];
+  if (current.platform === "xiaohongshu" && !xiaohongshuActions.includes(action)) {
+    return { ok: false as const, error: "小红书已改为人工辅助发行，禁止浏览器自动发布或平台自动核对" };
+  }
+  if (current.platform !== "xiaohongshu" && xiaohongshuActions.includes(action)) {
+    return { ok: false as const, error: "人工辅助反馈操作仅适用于小红书任务" };
+  }
+  if (action === "prepare-assisted") {
+    if (!(current.status === "draft" || current.status === "failed" || current.status === "rejected" || current.status === "needs_revision" || current.status === "awaiting_manual_publish")) {
+      return { ok: false as const, error: `当前状态 ${current.status} 不能生成小红书辅助材料` };
+    }
+    const cover = distributionPoster(current.coverPath, "3:4");
+    if (!current.media.exists) return { ok: false as const, error: "内嵌字幕成片文件不存在，不能生成人工发布材料" };
+    if (!cover?.exists || !cover.valid) return { ok: false as const, error: "小红书 3:4 封面不存在或比例不合格" };
+    const now = nowIso();
+    const browser = {
+      ...current.browser,
+      manualOnly: true,
+      checkpoint: "prepare-assisted",
+      checkpointAt: now,
+      message: "辅助材料已就绪，等待人工上传发布并回填结果。系统不会访问小红书网站。",
+    };
+    run(
+      `UPDATE distribution_tasks
+          SET status='awaiting_manual_publish',browser_json=?,error_json=NULL,prepared_at=?,updated_at=?
+        WHERE id=?`,
+      toJson(browser), now, now, id,
+    );
+    return { ok: true as const, task: getDistributionTask(id)! };
+  }
+  if (action === "manual-published" || action === "manual-rejected" || action === "manual-needs-revision") {
+    if (current.status !== "awaiting_manual_publish") {
+      return { ok: false as const, error: "只有等待人工发布的小红书任务可以提交人工反馈" };
+    }
+    const now = nowIso();
+    const outcome = action === "manual-published" ? "published" : action === "manual-rejected" ? "rejected" : "needs_revision";
+    const feedback = String(detail.feedback ?? "").trim() || (outcome === "published" ? "人工确认发布成功" : outcome === "rejected" ? "人工确认平台未通过" : "人工确认需要修改");
+    const platformPostUrl = typeof detail.platformPostUrl === "string" ? detail.platformPostUrl.trim() : "";
+    const browser = {
+      ...current.browser,
+      manualOnly: true,
+      checkpoint: action,
+      checkpointAt: now,
+      manualFeedback: { outcome, feedback, confirmedAt: now, source: "human" },
+      message: "结果由人工反馈记录，未使用 AI 或浏览器访问平台核对。",
+    };
+    run(
+      `UPDATE distribution_tasks
+          SET status=?,browser_json=?,error_json=NULL,
+              published_at=CASE WHEN ?='published' THEN ? ELSE published_at END,
+              platform_post_url=CASE WHEN ?<>'' THEN ? ELSE platform_post_url END,updated_at=?
+        WHERE id=?`,
+      outcome, toJson(browser), outcome, now, platformPostUrl, platformPostUrl, now, id,
+    );
+    return { ok: true as const, task: getDistributionTask(id)! };
+  }
   if (action === "reset-remote-deleted") {
     if (current.platform !== "douyin") return { ok: false as const, error: "目前只有抖音通道支持平台删除后的原任务重发" };
     if (!(["failed", "platform_scheduled"] as DistributionTaskStatus[]).includes(current.status)) {
@@ -813,6 +910,10 @@ export function transitionDistributionTask(id: string, action: DistributionTaskA
     }
   }
   const transitions: Record<DistributionTaskAction, { from: DistributionTaskStatus[]; to: DistributionTaskStatus }> = {
+    "prepare-assisted": { from: [], to: "awaiting_manual_publish" },
+    "manual-published": { from: [], to: "published" },
+    "manual-rejected": { from: [], to: "rejected" },
+    "manual-needs-revision": { from: [], to: "needs_revision" },
     "queue-prepare": { from: ["draft", "failed", "awaiting_confirmation", "rejected", "needs_revision"], to: "queued_prepare" },
     preparing: { from: ["queued_prepare"], to: "preparing" },
     prepared: { from: ["queued_prepare", "preparing", "awaiting_confirmation"], to: "awaiting_confirmation" },
@@ -827,7 +928,7 @@ export function transitionDistributionTask(id: string, action: DistributionTaskA
     "needs-revision": { from: ["queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled"], to: "needs_revision" },
     failed: { from: ["queued_prepare", "preparing", "awaiting_confirmation", "queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing"], to: "failed" },
     "reset-remote-deleted": { from: [], to: "queued_prepare" },
-    cancel: { from: ["draft", "queued_prepare", "awaiting_confirmation"], to: "cancelled" },
+    cancel: { from: ["draft", "queued_prepare", "awaiting_confirmation", "awaiting_manual_publish"], to: "cancelled" },
     pin: { from: [], to: "queued_prepare" },
     unpin: { from: [], to: "queued_prepare" },
   };

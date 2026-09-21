@@ -633,7 +633,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
 
         if (distributionResult.status === "fulfilled") {
           const tasks = distributionResult.value.tasks;
-          const activeStatuses = new Set(["queued_prepare", "preparing", "awaiting_confirmation", "queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled", "rejected", "needs_revision"]);
+          const activeStatuses = new Set(["awaiting_manual_publish", "queued_prepare", "preparing", "awaiting_confirmation", "queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled", "rejected", "needs_revision"]);
           const nextActive = tasks.filter((task) => activeStatuses.has(task.status));
           const nextCompleted = tasks.filter((task) => task.status === "published" || task.status === "failed" || task.status === "cancelled");
           const nextKey = [...nextActive, ...nextCompleted]
@@ -926,7 +926,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
                     </div>
                   </div>
                   <div className="job-running-actions">
-                    <a className="job-running-action" href="#/distribution" onClick={() => setActivePanelOpen(false)}>{task.status === "awaiting_confirmation" ? "查看自动复核" : task.status === "platform_scheduled" ? "查看定时状态" : task.status === "platform_reviewing" ? "查看审核状态" : task.status === "rejected" || task.status === "needs_revision" ? "查看退回要求" : "查看任务"}</a>
+                    <a className="job-running-action" href="#/distribution" onClick={() => setActivePanelOpen(false)}>{task.status === "awaiting_manual_publish" ? "查看人工发布材料" : task.status === "awaiting_confirmation" ? "查看自动复核" : task.status === "platform_scheduled" ? "查看定时状态" : task.status === "platform_reviewing" ? "查看审核状态" : task.status === "rejected" || task.status === "needs_revision" ? "查看退回要求" : "查看任务"}</a>
                   </div>
                 </div>
               ))}
@@ -1063,6 +1063,7 @@ const TASK_CENTER_CATEGORIES: { id: TaskCenterCategory; label: string; short: st
 
 const DISTRIBUTION_STATUS_LABEL: Record<DistributionTask["status"], string> = {
   draft: "待编排",
+  awaiting_manual_publish: "等待人工发布",
   queued_prepare: "等待网页接管",
   preparing: "上传视频与封面",
   awaiting_confirmation: "自动复核待提交",
@@ -1086,14 +1087,14 @@ function distributionPlatformLabel(task: DistributionTask) {
 function distributionTaskCenterStatus(task: DistributionTask): TaskCenterStatus {
   if (task.status === "queued_prepare" || task.status === "queued_publish" || task.status === "queued_reconcile") return "queued";
   if (task.status === "preparing" || task.status === "publishing" || task.status === "reconciling") return "running";
-  if (task.status === "draft" || task.status === "awaiting_confirmation" || task.status === "platform_reviewing" || task.status === "platform_scheduled" || task.status === "rejected" || task.status === "needs_revision") return "attention";
+  if (task.status === "draft" || task.status === "awaiting_manual_publish" || task.status === "awaiting_confirmation" || task.status === "platform_reviewing" || task.status === "platform_scheduled" || task.status === "rejected" || task.status === "needs_revision") return "attention";
   if (task.status === "published") return "succeeded";
   return task.status === "cancelled" ? "cancelled" : "failed";
 }
 
 function distributionTaskProgress(task: DistributionTask): number | null {
   const progress: Partial<Record<DistributionTask["status"], number>> = {
-    draft: 0.05, queued_prepare: 0.12, preparing: 0.45, awaiting_confirmation: 0.75,
+    draft: 0.05, awaiting_manual_publish: 0.8, queued_prepare: 0.12, preparing: 0.45, awaiting_confirmation: 0.75,
     queued_publish: 0.82, publishing: 0.92, queued_reconcile: 0.84, reconciling: 0.94,
     platform_reviewing: 0.96, platform_scheduled: 0.97, rejected: 0.96, needs_revision: 0.96, published: 1,
   };
@@ -1345,7 +1346,7 @@ function TaskCenterView({ dramaId }: { dramaId?: string }) {
         typeof task.browser.remoteStatus === "string" ? `平台回执：${task.browser.remoteStatus}` : "",
       ].filter(Boolean) as string[],
       href: "#/distribution",
-      action: task.status === "failed" ? "查看原因" : task.status === "awaiting_confirmation" ? "查看自动复核" : task.status === "platform_scheduled" ? "查看定时状态" : task.status === "platform_reviewing" ? "查看审核状态" : task.status === "rejected" || task.status === "needs_revision" ? "查看退回要求" : "查看发行任务",
+      action: task.status === "failed" ? "查看原因" : task.status === "awaiting_manual_publish" ? "查看人工发布材料" : task.status === "awaiting_confirmation" ? "查看自动复核" : task.status === "platform_scheduled" ? "查看定时状态" : task.status === "platform_reviewing" ? "查看审核状态" : task.status === "rejected" || task.status === "needs_revision" ? "查看退回要求" : "查看发行任务",
       error: task.error?.message ?? null,
       pinned: task.pinned,
       prioritizedAt: task.prioritizedAt,
@@ -1432,7 +1433,7 @@ function TaskCenterView({ dramaId }: { dramaId?: string }) {
 
   const cancelDistribution = useCallback(async (task: DistributionTask) => {
     if (task.status !== "queued_prepare") return;
-    if (!window.confirm(`取消排队发行任务 ${task.id}？\n任务尚未接管抖音/快手/小红书网页，可以安全取消。`)) return;
+    if (!window.confirm(`取消排队发行任务 ${task.id}？\n任务尚未接管抖音/快手网页，可以安全取消；小红书任务不会接管网页。`)) return;
     setCancellingIds((current) => new Set(current).add(task.id));
     try {
       await api.distributionTaskAction(task.id, "cancel");

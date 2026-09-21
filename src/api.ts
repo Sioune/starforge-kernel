@@ -1498,6 +1498,7 @@ api.patch("/distribution/tasks/:id", async (c) => {
 
 api.post("/distribution/tasks/:id/actions/:action", async (c) => {
   const allowed = [
+    "prepare-assisted", "manual-published", "manual-rejected", "manual-needs-revision",
     "queue-prepare", "preparing", "prepared", "confirm-publish", "publishing",
     "reconcile-manual", "reconciling", "platform-reviewing", "platform-scheduled", "published", "rejected", "needs-revision", "failed", "reset-remote-deleted", "cancel", "pin", "unpin",
   ] as const;

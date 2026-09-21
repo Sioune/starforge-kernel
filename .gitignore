@@ -11,6 +11,7 @@ logs/
 *.local
 .tools/
 experiments/
+work/
 .tmp*/
 __pycache__/
 *.py[cod]
