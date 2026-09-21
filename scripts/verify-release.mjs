@@ -41,6 +41,7 @@ for (const script of [
   "scripts/kuaishou-publisher.mjs",
   "scripts/xiaohongshu-publisher.mjs",
   "scripts/backup-database.mjs",
+  "scripts/relocate-data-paths.mjs",
   "scripts/start-production.mjs",
 ]) {
   run(process.execPath, ["--check", script]);

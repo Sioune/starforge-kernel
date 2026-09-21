@@ -86,6 +86,15 @@ npm run backup:db -- C:\Starforge\shared\backups
 
 该命令只备份 SQLite。媒体资产和浏览器 Profile 应使用独立文件备份策略。复制浏览器 Profile 前必须关闭对应 Chrome；生产媒体建议使用 `robocopy /MIR` 复制到版本化备份盘，但不要把源和目标写反。
 
+如果数据库由其他工作目录迁入，应先预览并事务化改写持久化的绝对数据路径：
+
+```powershell
+npm run data:relocate -- --db C:\Starforge\shared\data\kernel.sqlite `
+  --from C:\旧目录\data --to C:\Starforge\shared\data
+```
+
+确认命中范围、完成备份并停止应用后，才追加 `--apply`。脚本同时处理普通字符串与 JSON 中转义的 Windows 路径，并在提交后执行完整性检查。
+
 ## 5. 切换版本
 
 目前数据库字段会在应用启动时自动补齐，因此同一个生产数据库不能同时运行新旧两个版本。使用短暂停机发布：
