@@ -2,8 +2,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { basename, dirname, extname, join } from "node:path";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
-import { ASSET_DIR, all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
-import { getShot } from "../domain.ts";
+import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
 import type { AssemblyClip } from "./assembly.ts";
 
@@ -243,7 +243,9 @@ function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle): s
 }
 
 function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: AssemblySubtitleStyle): { srtPath: string; assPath: string } {
-  const directory = join(ASSET_DIR, "assembly", assembly.id, "subtitles", row.id);
+  const episode = getEpisode(assembly.episode_id);
+  if (!episode) throw new Error("字幕所属剧集不存在");
+  const directory = join(projectAssetDir(episode.dramaId), "assembly", assembly.id, "subtitles", row.id);
   mkdirSync(directory, { recursive: true });
   const srtPath = join(directory, "subtitles.srt");
   const assPath = join(directory, "subtitles.ass");
@@ -347,26 +349,29 @@ export function prioritizeQueuedAssemblySubtitle(id: string, pinned: boolean) {
   return { ok: true as const, track: publicTrack(after) };
 }
 
-export function listAssemblySubtitleFeed(limit = 50) {
+export function listAssemblySubtitleFeed(limit = 50, dramaId?: string) {
   const rows = all<SubtitleRow & {
+    drama_id: string;
     assembly_title: string;
     drama_title: string;
     episode_code: string;
     episode_title: string;
   }>(
-    `SELECT st.*, a.title AS assembly_title, d.title AS drama_title,
+    `SELECT st.*, a.title AS assembly_title, d.id AS drama_id, d.title AS drama_title,
             e.code AS episode_code, e.title AS episode_title
        FROM assembly_subtitle_tracks st
        JOIN assemblies a ON a.id=st.assembly_id
        JOIN episodes e ON e.id=a.episode_id
        JOIN dramas d ON d.id=e.drama_id
+      ${dramaId ? "WHERE d.id=?" : ""}
       ORDER BY CASE WHEN st.status='queued' AND st.priority>0 THEN 0 WHEN st.status='running' THEN 1 ELSE 2 END,
                st.prioritized_at DESC, st.updated_at DESC
       LIMIT ?`,
-    Math.max(1, Math.min(500, limit)),
+    ...(dramaId ? [dramaId] : []), Math.max(1, Math.min(500, limit)),
   );
   return rows.map((row) => ({
     ...publicTrack(row),
+    dramaId: row.drama_id,
     assemblyTitle: row.assembly_title,
     dramaTitle: row.drama_title,
     episodeCode: row.episode_code,
@@ -441,13 +446,24 @@ export function saveAssemblySubtitles(
   if (row.status === "queued" || row.status === "running") return { ok: false as const, error: "字幕版正在渲染，暂时不能修改" };
   const cues = input.cues ? normalizeCues(input.cues) : normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
   const style = normalizeStyle(input.style ?? fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height);
+  const currentEdlHash = edlHash(assembly.edl_json);
+  // 保存人工调整后的字幕时，字幕轴以当前 EDL 为准，并自动绑定当前版本可用的无字幕母版。
+  // 否则会出现“字幕已保存，但仍绑定旧母版，渲染按钮永久禁用”的死锁。
+  const currentSource = resolveSourceRender(assemblyId, undefined, currentEdlHash);
   const paths = writeSidecars(row, assembly, cues, style);
   run(
     `UPDATE assembly_subtitle_tracks
-        SET status='draft', progress=NULL, cues_json=?, style_json=?, srt_path=?, ass_path=?, output_path=NULL,
-            error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL
+        SET source_render_id=?, source_edl_hash=?, status='draft', progress=NULL, cues_json=?, style_json=?,
+            srt_path=?, ass_path=?, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL
       WHERE id=?`,
-    toJson(cues), toJson(style), paths.srtPath, paths.assPath, nowIso(), row.id,
+    currentSource?.id ?? null,
+    currentEdlHash,
+    toJson(cues),
+    toJson(style),
+    paths.srtPath,
+    paths.assPath,
+    nowIso(),
+    row.id,
   );
   return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
 }

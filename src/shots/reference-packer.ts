@@ -41,16 +41,18 @@ export type ReferencePackingPreview = {
 type PlannedSlot = ReferencePackingSlot & {
   references: ReferenceImage[];
   boardKind?: "character" | "prop" | "supplement";
+  /** 超出模型上限时，可优先省略的辅助人物槽位。 */
+  optional?: boolean;
 };
 
 type PackingPlan = ReferencePackingPreview & {
   plannedSlots: PlannedSlot[];
 };
 
-// v2 changes the physical layout and guarantees that generated boards stay
-// inside common provider image-ratio limits. Bumping the version invalidates
-// previously cached, overly tall character boards.
-const BOARD_VERSION = "semantic-reference-board-v3-per-character-identity";
+// v6: keyframe generation keeps every logical asset. Explicit protagonists get
+// their own identity boards; supporting characters are mechanically composed
+// into one partitioned ensemble board, leaving room for locations and props.
+const BOARD_VERSION = "semantic-reference-board-v6-lead-exclusive-zero-loss";
 
 function positiveInteger(value: unknown): number | undefined {
   const parsed = Number(value);
@@ -65,7 +67,7 @@ function modelReferenceLimit(profile: ProviderProfile, request?: WorkerRequest):
     ?? "",
   ).trim().toLowerCase();
   if (!model.includes("seedance")) return undefined;
-  if (/seedance[\s._-]*2[\s._-]*5/.test(model)) return 30;
+  if (/seedance[\s._-]*2[\s._-]*5/.test(model)) return 50;
   if (/seedance[\s._-]*2(?:[\s._-]*0)?[\s._-]*mini/.test(model)) return 9;
   if (/seedance[\s._-]*2[\s._-]*0/.test(model)) return 9;
   return undefined;
@@ -136,6 +138,7 @@ function standalone(key: string, label: string, reference: ReferenceImage, index
     role: reference.role,
     members: [member(reference, index, key.toUpperCase())],
     references: [reference],
+    optional: reference.optionalCharacter === true,
   };
 }
 
@@ -148,6 +151,7 @@ function individualSlot(reference: ReferenceImage, index: number): PlannedSlot {
     role: reference.role,
     members: [member(reference, index, reference.uid || `REF-${String(index + 1).padStart(2, "0")}`)],
     references: [reference],
+    optional: reference.optionalCharacter === true,
   };
 }
 
@@ -191,6 +195,7 @@ function board(
     members: references.map((ref, index) => member(ref, allReferences.indexOf(ref), labelFor(ref, index))),
     references,
     boardKind,
+    optional: references.length > 0 && references.every((ref) => ref.optionalCharacter === true),
   };
 }
 
@@ -198,16 +203,33 @@ function canCompose(references: ReferenceImage[]): boolean {
   return references.length > 1 && references.every((ref) => Boolean(ref.path && existsSync(ref.path)));
 }
 
+function requiresKeyframePackingPolicy(request: WorkerRequest): boolean {
+  return request.options?.taskRole === "keyframe-image";
+}
+
+function hasRepeatedCharacterReferences(references: ReferenceImage[]): boolean {
+  const counts = new Map<string, number>();
+  for (const ref of references.filter(isCharacter)) {
+    const key = characterEntityKey(ref);
+    const next = (counts.get(key) ?? 0) + 1;
+    if (next > 1) return true;
+    counts.set(key, next);
+  }
+  return false;
+}
+
 /**
  * 将逻辑资产转为供应商可接收的物理附件规划。
- * 总参考图不超模型上限时保持原顺序逐张直传；只有超限时才进行人物/道具/场景拼版，
- * 避免为了拼版而降低单张参考图的清晰度和身份约束。
+  * 普通任务在总参考图不超模型上限时保持原顺序逐张直传。关键帧生图额外执行：
+  * 主角独占身份板；配角与固定群像进入带编号分区的合成板；所有挂载资产零丢失。
  */
 export function planReferencePacking(request: WorkerRequest, profile: ProviderProfile): PackingPlan {
   const references = request.referenceImages ?? [];
   const maxReferences = profileReferenceLimit(profile, request);
   const indexed = references.map((ref, index) => ({ ref, index }));
-  if (references.length <= maxReferences) {
+  const keyframePackingPolicy = requiresKeyframePackingPolicy(request);
+  const needsCharacterBoards = keyframePackingPolicy && hasRepeatedCharacterReferences(references);
+  if (references.length <= maxReferences && !needsCharacterBoards) {
     const individual = indexed.map(({ ref, index }) => individualSlot(ref, index));
     const slots = individual.map(({ references: _references, boardKind: _boardKind, ...slot }) => slot);
     const preview = {
@@ -224,7 +246,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     };
     return {
       ...preview,
-      manifest: buildReferencePackingManifest(preview),
+      manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件"),
       plannedSlots: individual,
     };
   }
@@ -249,20 +271,61 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
       list.push(ref);
       byEntity.set(key, list);
     }
-    for (const [entity, refs] of byEntity) {
-      const entityIndex = entityOrder.indexOf(entity) + 1;
-      const entityLabel = refs[0]?.entityName || entity;
-      plannedSlots.push(
-        board(
-          `character-c${String(entityIndex).padStart(2, "0")}`,
-          `${entityLabel}身份板`,
-          "character-board",
-          refs,
-          references,
-          "character",
-          entityOrder,
-        ),
+    if (keyframePackingPolicy) {
+      const explicitLeadEntities = entityOrder.filter((entity) =>
+        (byEntity.get(entity) ?? []).some((ref) => ref.leadCharacter === true)
       );
+      const leadEntities = explicitLeadEntities.length > 0
+        ? explicitLeadEntities
+        : entityOrder.slice(0, 1);
+      for (const entity of leadEntities) {
+        const refs = byEntity.get(entity) ?? [];
+        const entityIndex = entityOrder.indexOf(entity) + 1;
+        const entityLabel = refs[0]?.entityName || entity;
+        plannedSlots.push(
+          board(
+            `character-c${String(entityIndex).padStart(2, "0")}`,
+            `${entityLabel}主角身份板`,
+            "character-board",
+            refs,
+            references,
+            "character",
+            entityOrder,
+          ),
+        );
+      }
+      const supportingRefs = entityOrder
+        .filter((entity) => !leadEntities.includes(entity))
+        .flatMap((entity) => byEntity.get(entity) ?? []);
+      if (supportingRefs.length > 0) {
+        plannedSlots.push(
+          board(
+            "character-supporting",
+            "配角与固定群像身份板",
+            "character-board",
+            supportingRefs,
+            references,
+            "character",
+            entityOrder,
+          ),
+        );
+      }
+    } else {
+      for (const [entity, refs] of byEntity) {
+        const entityIndex = entityOrder.indexOf(entity) + 1;
+        const entityLabel = refs[0]?.entityName || entity;
+        plannedSlots.push(
+          board(
+            `character-c${String(entityIndex).padStart(2, "0")}`,
+            `${entityLabel}身份板`,
+            "character-board",
+            refs,
+            references,
+            "character",
+            entityOrder,
+          ),
+        );
+      }
     }
   }
 
@@ -309,8 +372,51 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
   });
   let compacted = expandUncomposable(plannedSlots);
 
-  // 每个角色独占一张身份板时可能超过供应商上限；先合并人物，再压缩其他语义板。
-  if (compacted.length > maxReferences) {
+  // 数量受限时先牺牲辅助人物参考；主要角色和剧情配角参考不得被静默丢弃。
+  if (!keyframePackingPolicy && compacted.length > maxReferences) {
+    const optionalSlots = compacted.filter((slot) => slot.optional);
+    if (optionalSlots.length > 0) {
+      const omitted = optionalSlots.flatMap((slot) => slot.members.map((item) => item.uid || item.title));
+      compacted = compacted.filter((slot) => !slot.optional);
+      warnings.push(`供应商最多接收 ${maxReferences} 张，已优先省略 ${omitted.length} 项辅助人物参考；主要角色和剧情配角参考继续保留。`);
+    }
+  }
+  // 关键帧策略：主角身份板独立，配角/固定群像允许进入分区拼板；
+  // 场景、道具和风格在需要时继续机械合并，任何逻辑资产都不能被省略。
+  if (keyframePackingPolicy && compacted.length > maxReferences) {
+    const characterSlots = compacted.filter((slot) => slot.role === "character-board");
+    const keyframeSlots = compacted.filter((slot) => slot.key.startsWith("keyframe-"));
+    const protectedSlots = [...keyframeSlots, ...characterSlots];
+    const otherSlots = compacted.filter((slot) => !protectedSlots.includes(slot));
+    const availableOtherSlots = maxReferences - protectedSlots.length;
+    if (availableOtherSlots > 0 && otherSlots.length > availableOtherSlots) {
+      const primaryLocationSlot = availableOtherSlots >= 2
+        ? otherSlots.find((slot) => slot.key === "primary-location")
+        : undefined;
+      const mergeSlots = otherSlots.filter((slot) => slot !== primaryLocationSlot);
+      const mergedRefs = mergeSlots.flatMap((slot) => slot.references);
+      const next = [...protectedSlots];
+      if (primaryLocationSlot) next.push(primaryLocationSlot);
+      if (mergedRefs.length > 0) {
+        next.push(board(
+          "keyframe-supplement",
+          "道具、场景与风格补充板",
+          "supplement-board",
+          mergedRefs,
+          references,
+          "supplement",
+        ));
+      }
+      compacted = expandUncomposable(next);
+      warnings.push(
+        `关键帧已保留 ${characterSlots.filter((slot) => slot.key.startsWith("character-c")).length} 张主角独立身份板，` +
+        `其余人物进入配角群像板，并将剩余场景、道具及风格压缩到可用参考位；没有丢失逻辑资产。`,
+      );
+    }
+  }
+
+  // 视频等其他通路仍沿用通用多人身份总板回退；关键帧使用上面的主角独立策略。
+  if (!keyframePackingPolicy && compacted.length > maxReferences) {
     const characterSlots = compacted.filter((slot) => slot.key.startsWith("character-c"));
     if (characterSlots.length > 1) {
       const characterRefs = characterSlots.flatMap((slot) => slot.references);
@@ -339,7 +445,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     }
   }
 
-  if (compacted.length > maxReferences) {
+  if (!keyframePackingPolicy && compacted.length > maxReferences) {
     const keyframeSlots = compacted.filter((slot) => slot.key.startsWith("keyframe-"));
     const characterSlots = compacted.filter((slot) => slot.key === "character");
     const locationSlots = compacted.filter((slot) => slot.key === "primary-location");
@@ -352,6 +458,26 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     const supplementRefs = remainder.flatMap((slot) => slot.references);
     if (supplementRefs.length > 0) collapsed.push(board("supplement", "补充资产板", "supplement-board", supplementRefs, references, "supplement"));
     compacted = expandUncomposable(collapsed);
+  }
+
+  // 极低上限通道的兜底：关键帧必须独占一席，
+  // 其余场景/道具/人物补充全部压成一张参考板，保证物理附件严格不超过上限。
+  if (!keyframePackingPolicy && compacted.length > maxReferences && maxReferences === 2) {
+    const keyframeSlots = compacted.filter((slot) => slot.key.startsWith("keyframe-"));
+    const remainderSlots = compacted.filter((slot) => !slot.key.startsWith("keyframe-"));
+    if (keyframeSlots.length === 1 && remainderSlots.length > 0) {
+      const remainderRefs = remainderSlots.flatMap((slot) => slot.references);
+      const combined = board(
+        "supplement-all",
+        remainderRefs.some(isCharacter) ? "关键角色与场景补充板" : "场景与道具补充板",
+        "supplement-board",
+        remainderRefs,
+        references,
+        "supplement",
+      );
+      compacted = expandUncomposable([keyframeSlots[0], combined]);
+      warnings.push("当前通道最多接收 2 张参考图，已保留关键帧并将其余资产合并为一张补充参考板。");
+    }
   }
 
   if (compacted.length > maxReferences) {
@@ -372,7 +498,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
   };
   return {
     ...preview,
-    manifest: buildReferencePackingManifest(preview),
+    manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件"),
     plannedSlots: compacted,
   };
 }
@@ -424,7 +550,7 @@ function regularCells(slot: PlannedSlot) {
   };
 }
 
-function composeBoard(slot: PlannedSlot): { path: string; members: ReferencePackingMember[] } {
+function composeBoard(slot: PlannedSlot, assetDir = ASSET_DIR): { path: string; members: ReferencePackingMember[] } {
   const layout = slot.boardKind === "character" ? characterCells(slot) : regularCells(slot);
   const digestParts = [BOARD_VERSION, slot.key, String(layout.columns)];
   for (const cell of layout.cells) {
@@ -432,7 +558,7 @@ function composeBoard(slot: PlannedSlot): { path: string; members: ReferencePack
     if (cell.path) digestParts.push(sha256Hex(readFileSync(cell.path)));
   }
   const hash = sha256Hex(digestParts.join("\n"));
-  const directory = join(ASSET_DIR, "reference-packs");
+  const directory = join(assetDir, "reference-packs");
   mkdirSync(directory, { recursive: true });
   const outputPath = join(directory, `${slot.key}-${hash}.jpg`);
   const manifestPath = join(directory, `${slot.key}-${hash}.json`);
@@ -475,21 +601,43 @@ function composeBoard(slot: PlannedSlot): { path: string; members: ReferencePack
   return { path: outputPath, members };
 }
 
-export function buildReferencePackingManifest(preview: Pick<ReferencePackingPreview, "slots" | "logicalCount" | "maxReferences" | "strategy">): string {
+export function buildReferencePackingManifest(
+  preview: Pick<ReferencePackingPreview, "slots" | "logicalCount" | "maxReferences" | "strategy">,
+  referenceTerm: "附件" | "图片" = "附件",
+): string {
   const { slots, logicalCount, maxReferences } = preview;
   if (slots.length === 0) return "";
   const lines = [
     "",
-    `【实际参考附件映射（${preview.strategy === "individual" ? "逐张直传，无机械拼版" : "超出模型上限，已机械拼版"}：${logicalCount} 项逻辑资产 → ${slots.length}/${maxReferences} 张物理参考图）】`,
+    `【实际参考${referenceTerm}映射（${preview.strategy === "individual" ? "逐张直传，无机械拼版" : "已按人物与资产语义机械拼版"}：${logicalCount} 项逻辑资产 → ${slots.length}/${maxReferences} 张物理参考图）】`,
   ];
   slots.forEach((slot, index) => {
-    lines.push(`- 附件${index + 1}：${slot.label}${slot.kind === "board" ? "（机械拼版）" : ""}`);
+    lines.push(`- ${referenceTerm}${index + 1}：${slot.label}${slot.kind === "board" ? "（机械拼版）" : ""}`);
     for (const item of slot.members) {
       lines.push(`  - ${item.label} = ${item.uid ? `${item.uid} ` : ""}${item.title}；用途：${item.role}`);
     }
   });
-  lines.push("- 人物身份板按附件和人物分区：每张身份板只服务映射中列出的角色；FACE 单元只锁定脸型、五官、发型和发色，OUTFIT/LOOK 单元锁定体型、服装与材质，二者是补充关系，不能互相替代或跨人物套用。");
-  lines.push("- 主要场景附件独立控制空间结构；道具板与补充资产板中的每个编号格子都是独立资产，禁止把不同格子的外形融合成一个物体或空间。");
+  const hasCharacterReferences = slots.some((slot) =>
+    slot.role === "character" || slot.role === "character-board"
+    || slot.members.some((item) => item.role === "character"),
+  );
+  if (hasCharacterReferences) {
+    lines.push(`- 人物身份板按${referenceTerm}和人物分区：每张身份板只服务映射中列出的角色；FACE 单元只锁定脸型、五官、发型和发色，OUTFIT/LOOK 单元锁定体型、服装与材质，二者是补充关系，不能互相替代或跨人物套用。`);
+    const leadCharacterSlots = slots.filter((slot) => slot.key.startsWith("character-c"));
+    const supportingBoard = slots.find((slot) => slot.key === "character-supporting");
+    if (supportingBoard) {
+      lines.push(`- 主角参考位锁定：${leadCharacterSlots.map((slot) => slot.label).join("、") || "主角身份板"}独占参考图；主角面部与全身造型只能使用该板，不得混入其他人物。`);
+      lines.push(`- 配角与固定群像板按 Cxx 分区：不同 Cxx 是不同人物/组合，各自的 FACE 与 OUTFIT/LOOK 必须成对读取，禁止跨分区串脸、换装或融合。`);
+    } else if (leadCharacterSlots.length > 0) {
+      lines.push(`- 人物参考位锁定：同一人物的全部身份资产只能出现在其唯一一张身份板中，不得再额外上传该人物的单独面部、全身或服饰参考图。`);
+    }
+  }
+  const hasEnvironmentReferences = slots.some((slot) =>
+    ["location", "prop", "prop-board", "supplement-board", "style"].includes(slot.role),
+  );
+  if (hasEnvironmentReferences) {
+    lines.push(`- 主要场景${referenceTerm}独立控制空间结构；道具板与补充资产板中的每个编号格子都是独立资产，禁止把不同格子的外形融合成一个物体或空间。`);
+  }
   lines.push("- 所有拼版只用于一致性参考；最终画面禁止出现拼版布局、格子边框、编号、标签或留白。");
   return lines.join("\n");
 }
@@ -498,14 +646,68 @@ export type PackReferenceResult =
   | { ok: true; request: WorkerRequest; preview: ReferencePackingPreview }
   | { ok: false; error: { code: string; message: string }; preview: ReferencePackingPreview };
 
-export function packReferenceBundle(request: WorkerRequest, profile: ProviderProfile): PackReferenceResult {
+function validateKeyframeCharacterPacking(plan: PackingPlan, request: WorkerRequest): string | undefined {
+  if (!requiresKeyframePackingPolicy(request)) return undefined;
+  const slotsByCharacter = new Map<string, Set<string>>();
+  const leadCharacters = new Set(
+    (request.referenceImages ?? []).filter((ref) => isCharacter(ref) && ref.leadCharacter === true).map(characterEntityKey),
+  );
+  for (const slot of plan.plannedSlots) {
+    const characters = new Set(slot.references.filter(isCharacter).map(characterEntityKey));
+    if (characters.size > 1 && slot.key !== "character-supporting") {
+      return `${slot.label}混入了 ${characters.size} 个不同人物；只有配角与固定群像板允许多人分区拼版`;
+    }
+    if (slot.key === "character-supporting" && [...characters].some((character) => leadCharacters.has(character))) {
+      return "配角与固定群像板混入主角；主角的面部与全身造型必须独占一张身份板";
+    }
+    for (const character of characters) {
+      const slots = slotsByCharacter.get(character) ?? new Set<string>();
+      slots.add(slot.key);
+      slotsByCharacter.set(character, slots);
+    }
+  }
+  const duplicated = [...slotsByCharacter.entries()].filter(([, slots]) => slots.size > 1);
+  if (duplicated.length > 0) {
+    return `仍有 ${duplicated.length} 个人物占用了多张物理参考图；同一人物的面部、全身和服饰必须先合成唯一身份板`;
+  }
+  const requiredCharacters = new Set((request.referenceImages ?? []).filter(isCharacter).map(characterEntityKey));
+  const missing = [...requiredCharacters].filter((character) => !slotsByCharacter.has(character));
+  if (missing.length > 0) {
+    return `打包后缺失 ${missing.length} 个正式人物/固定群像参考：${missing.join("、")}；系统已阻止提交，禁止让模型自行生成替代形象`;
+  }
+  for (const lead of leadCharacters) {
+    const leadSlots = plan.plannedSlots.filter((slot) => slot.references.some((ref) => isCharacter(ref) && characterEntityKey(ref) === lead));
+    if (leadSlots.length !== 1 || new Set(leadSlots[0].references.filter(isCharacter).map(characterEntityKey)).size !== 1) {
+      return `主角 ${lead} 没有独占唯一身份板；主角面部与全身造型必须合并后单独提交`;
+    }
+  }
+  const includedReferences = new Set(plan.plannedSlots.flatMap((slot) => slot.references));
+  const missingAssets = (request.referenceImages ?? []).filter((ref) => !includedReferences.has(ref));
+  if (missingAssets.length > 0) {
+    return `关键帧拼版遗漏 ${missingAssets.length} 项资产：${missingAssets.map((ref) => ref.uid || ref.title || ref.logicalId || "未命名资产").join("、")}；系统已阻止提交`;
+  }
+  return undefined;
+}
+
+export function packReferenceBundle(request: WorkerRequest, profile: ProviderProfile, assetDir = ASSET_DIR): PackReferenceResult {
   const plan = planReferencePacking(request, profile);
+  const characterPackingError = validateKeyframeCharacterPacking(plan, request);
+  if (characterPackingError) {
+    return {
+      ok: false,
+      error: { code: "KEYFRAME_CHARACTER_PACKING_INVALID", message: characterPackingError },
+      preview: plan,
+    };
+  }
   if (plan.physicalCount > plan.maxReferences) {
+    const keyframeLocked = requiresKeyframePackingPolicy(request);
     return {
       ok: false,
       error: {
         code: "REFERENCE_BUDGET_EXCEEDED",
-        message: `已尝试按人物、场景和道具进行机械拼版，但 ${plan.logicalCount} 项资产仍需要 ${plan.physicalCount} 张参考图；${profile.label} 最多接收 ${plan.maxReferences} 张。请解除非必要引用或切换高上限通路。`,
+        message: keyframeLocked
+          ? `关键帧已按“主角独占、其余资产拼版、零丢失”压缩，但 ${plan.logicalCount} 项资产仍需 ${plan.physicalCount} 张物理参考图；${profile.label} 最多接收 ${plan.maxReferences} 张。系统已阻止提交，请改用高上限生图通路。`
+          : `已尝试按人物、场景和道具进行机械拼版，但 ${plan.logicalCount} 项资产仍需要 ${plan.physicalCount} 张参考图；${profile.label} 最多接收 ${plan.maxReferences} 张。请解除非必要引用或切换高上限通路。`,
       },
       preview: plan,
     };
@@ -516,7 +718,7 @@ export function packReferenceBundle(request: WorkerRequest, profile: ProviderPro
     const packedSlots: ReferencePackingSlot[] = [];
     for (const slot of plan.plannedSlots) {
       if (slot.kind === "board") {
-        const composed = composeBoard(slot);
+        const composed = composeBoard(slot, assetDir);
         packedReferences.push({
           role: slot.role,
           path: composed.path,
@@ -554,9 +756,10 @@ export function packReferenceBundle(request: WorkerRequest, profile: ProviderPro
       slots: packedSlots,
       warnings: plan.warnings,
     };
-    preview.manifest = buildReferencePackingManifest(preview);
-    const prompt = request.prompt.replace(/\n?【实际参考附件映射（系统自动编排：[\s\S]*$/u, "")
-      + buildReferencePackingManifest(preview);
+    const referenceTerm = profile.adapter === "jimeng-browser" ? "图片" : "附件";
+    preview.manifest = buildReferencePackingManifest(preview, referenceTerm);
+    const prompt = request.prompt.replace(/\n?【实际参考(?:附件|图片)映射（系统自动编排：[\s\S]*$/u, "")
+      + preview.manifest;
     return {
       ok: true,
       request: {

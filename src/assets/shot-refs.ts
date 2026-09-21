@@ -1,6 +1,7 @@
 import { all, get, newId, nowIso, run } from "../db.ts";
 import { getAssetItem, listAssetItems, listAssetsByItem, type AssetCategory, type AssetItem, type AssetItemType, type AssetStatus } from "./asset-items.ts";
 import { getEpisode, getShot } from "../domain.ts";
+import { isPublicUrlFresh } from "../reference-host.ts";
 
 /**
  * 分镜引用资产。
@@ -75,10 +76,11 @@ export function repairShotAssetRefRoles(): number {
   return changed;
 }
 
-function resolveApproved(item: AssetItem): { id: string; path: string } | null {
+function resolveApproved(item: AssetItem): { id: string; path: string; publicUrl?: string } | null {
   if (item.status !== "approved" || !item.approvedAssetId) return null;
   const asset = listAssetsByItem(item.id).find((a) => a.id === item.approvedAssetId);
-  return asset ? { id: asset.id, path: asset.path } : null;
+  const publicUrl = asset && isPublicUrlFresh(asset.publicUrl, asset.publicUrlExpiresAt) ? asset.publicUrl : undefined;
+  return asset ? { id: asset.id, path: asset.path, publicUrl } : null;
 }
 
 function toRef(row: Row): ShotAssetRef {
@@ -194,12 +196,17 @@ export function addShotAssetRef(input: {
   itemId: string;
   role?: string;
 }): { ok: true; ref: ShotAssetRef } | { ok: false; error: { code: string; message: string } } {
-  if (!getShot(input.shotId)) {
+  const shot = getShot(input.shotId);
+  if (!shot) {
     return { ok: false, error: { code: "SHOT_NOT_FOUND", message: "分镜不存在" } };
   }
   const item = getAssetItem(input.itemId);
   if (!item) {
     return { ok: false, error: { code: "ITEM_NOT_FOUND", message: "资产条目不存在" } };
+  }
+  const episode = getEpisode(shot.episodeId);
+  if (!episode || !item.dramaId || episode.dramaId !== item.dramaId) {
+    return { ok: false, error: { code: "CROSS_DRAMA_ASSET_REFERENCE", message: "不能把其他漫剧的资产挂载到当前分镜" } };
   }
   // 引用角色由资产自身种类决定。前端不再靠一个默认“人物”下拉框猜测，
   // 防止道具/场景被写成 character。
@@ -237,7 +244,7 @@ export function removeShotAssetRef(shotId: string, refId: string): boolean {
  */
 export function resolveShotReferenceImages(shotId: string): {
   references: {
-    role: string; path: string; title: string; uid: string; itemType: string;
+    role: string; path: string; url?: string; title: string; uid: string; itemType: string;
     assetKind: string; category: string; entityCode: string; entityName: string; logicalId: string;
   }[];
   blocked: { uid: string; title: string; reason: string }[];
@@ -246,7 +253,7 @@ export function resolveShotReferenceImages(shotId: string): {
   const episode = shot ? getEpisode(shot.episodeId) : undefined;
   const dramaId = episode?.dramaId;
   const references: {
-    role: string; path: string; title: string; uid: string; itemType: string;
+    role: string; path: string; url?: string; title: string; uid: string; itemType: string;
     assetKind: string; category: string; entityCode: string; entityName: string; logicalId: string;
   }[] = [];
   const blocked: { uid: string; title: string; reason: string }[] = [];
@@ -274,6 +281,7 @@ export function resolveShotReferenceImages(shotId: string): {
     references.push({
       role: roleForAssetKind(item.kind),
       path: resolved.path,
+      ...(resolved.publicUrl ? { url: resolved.publicUrl } : {}),
       title: item.title,
       uid: item.uid,
       itemType: item.itemType,

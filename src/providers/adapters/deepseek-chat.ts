@@ -16,7 +16,7 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
   const baseUrl = cfg(ctx.profile, "baseUrl", "https://api.deepseek.com/v1");
   const model = cfg(ctx.profile, "model", "deepseek-chat");
   const path = cfg(ctx.profile, "chatPath", "/chat/completions");
-  const systemPrompt = cfg(ctx.profile, "systemPrompt", "");
+  const systemPrompt = String(request.options?.codexSystemPrompt ?? cfg(ctx.profile, "systemPrompt", ""));
 
   const messages: { role: string; content: string }[] = [];
   if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
@@ -36,7 +36,7 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
         temperature: cfgNumber(ctx.profile, "temperature", 0.7),
         max_tokens: cfgNumber(ctx.profile, "maxTokens", 4096),
         stream: false,
-        ...(cfg(ctx.profile, "responseFormat", "") === "json_object"
+        ...((cfg(ctx.profile, "responseFormat", "") === "json_object" || Boolean(request.options?.codexOutputSchema))
           ? { response_format: { type: "json_object" } }
           : {}),
       }),

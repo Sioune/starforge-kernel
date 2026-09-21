@@ -35,7 +35,14 @@ const SETTINGS_KEY = "reference-host";
 const DEFAULT_CONFIG: ReferenceHostConfig = { adapter: "auto" };
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const REFERENCE_FETCH_TIMEOUT_MS = 45_000;
 
+async function fetchReferenceHost(input: string | URL | Request, init: RequestInit = {}): Promise<Response> {
+  return fetch(input, {
+    ...init,
+    signal: init.signal ?? AbortSignal.timeout(REFERENCE_FETCH_TIMEOUT_MS),
+  });
+}
 export function getReferenceHostConfig(): ReferenceHostConfig {
   const row = get<{ value_json: string }>(
     "SELECT value_json FROM app_settings WHERE key=?",
@@ -78,7 +85,7 @@ async function uploadTmpfiles(
 
   let pageUrl = "";
   try {
-    const res = await fetch("https://tmpfiles.org/api/v1/upload", {
+    const res = await fetchReferenceHost("https://tmpfiles.org/api/v1/upload", {
       method: "POST",
       body: form,
       headers: { "user-agent": UA },
@@ -97,7 +104,7 @@ async function uploadTmpfiles(
   }
 
   try {
-    const page = await fetch(pageUrl, { headers: { "user-agent": UA } });
+    const page = await fetchReferenceHost(pageUrl, { headers: { "user-agent": UA } });
     const html = await page.text();
     const signed = /https:\/\/tmpfiles\.org\/dl\/[^"'\s]+\.(?:png|jpe?g|webp|gif)/i.exec(html);
     if (!signed) {
@@ -270,8 +277,33 @@ async function uploadSelfHosted(
       },
     };
   }
-  log("参考图已由自建图床托管并通过公网校验", { provider: "self", bytes: verified.bytes });
-  return { ok: true, url, provider: "self" };
+
+  // Cloudflare Quick Tunnel 从部分供应商网络拉取时可能极慢。
+  // 保留自建图床作为原始文件源，但把供应商直链包装成 wsrv CDN 代理：
+  // 由 CDN 先拉取并缓存原图，供应商再下载 CDN 副本；代理不可用时自动回退原链。
+  let deliveryUrl = url;
+  let provider = "self";
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host.endsWith(".trycloudflare.com")) {
+      const proxyUrl =
+        `https://wsrv.nl/?url=${encodeURIComponent(url)}` +
+        `&w=${UPLOAD_MAX_DIM}&output=jpg&q=${UPLOAD_JPEG_QUALITY}`;
+      const proxyVerified = await verifyPublicImage(proxyUrl);
+      if (proxyVerified.ok) {
+        deliveryUrl = proxyUrl;
+        provider = "self+wsrv";
+        log("参考图已通过 CDN 代理自验", { provider: "wsrv", bytes: proxyVerified.bytes });
+      } else {
+        log("CDN 代理自验失败，回退自建直链", { reason: proxyVerified.reason });
+      }
+    }
+  } catch (error) {
+    log("CDN 代理地址构造失败，回退自建直链", { error: String(error) });
+  }
+
+  log("参考图已由自建图床托管并通过公网校验", { provider, bytes: verified.bytes });
+  return { ok: true, url: deliveryUrl, provider };
 }
 
 /** 清理过期的自建图床文件，避免无限堆积 */
@@ -306,7 +338,7 @@ async function uploadUguu(bytes: Buffer, filename: string, mime: string, log: Lo
   try {
     const form = new FormData();
     form.set("files[]", new Blob([new Uint8Array(bytes)], { type: mime }), filename);
-    const res = await fetch("https://uguu.se/upload.php", {
+    const res = await fetchReferenceHost("https://uguu.se/upload.php", {
       method: "POST", body: form, headers: { "user-agent": UA }, signal: AbortSignal.timeout(60000),
     });
     const text = await res.text();
@@ -334,7 +366,7 @@ async function uploadX0(bytes: Buffer, filename: string, mime: string, log: Logg
   try {
     const form = new FormData();
     form.set("file", new Blob([new Uint8Array(bytes)], { type: mime }), filename);
-    const res = await fetch("https://x0.at", {
+    const res = await fetchReferenceHost("https://x0.at", {
       method: "POST", body: form, headers: { "user-agent": UA }, signal: AbortSignal.timeout(60000),
     });
     const text = (await res.text()).trim();
@@ -367,7 +399,7 @@ async function uploadCustom(
   const form = new FormData();
   form.set(config.customField?.trim() || "file", new Blob([new Uint8Array(bytes)], { type: mime }), filename);
   try {
-    const res = await fetch(endpoint, { method: "POST", body: form, headers: { "user-agent": UA } });
+    const res = await fetchReferenceHost(endpoint, { method: "POST", body: form, headers: { "user-agent": UA } });
     const text = (await res.text()).trim();
     if (!res.ok) {
       return { ok: false, error: { code: `HTTP_${res.status}`, message: text.slice(0, 300) } };
@@ -410,7 +442,7 @@ async function verifyPublicImage(url: string): Promise<{ ok: true; bytes: number
   for (let attempt = 0; attempt < 3; attempt += 1) {
     if (attempt > 0) await new Promise((r) => setTimeout(r, 1500 * attempt));
     try {
-      const res = await fetch(url, { headers: { "user-agent": UA }, redirect: "follow" });
+      const res = await fetchReferenceHost(url, { headers: { "user-agent": UA }, redirect: "follow" });
       if (!res.ok) continue;
       const buf = new Uint8Array(await res.arrayBuffer());
       // PNG / JPEG / WebP 魔数校验，防止拿到 HTML 拦截页
@@ -429,14 +461,64 @@ async function verifyPublicImage(url: string): Promise<{ ok: true; bytes: number
 /** 同一个文件路径的直链缓存，避免重复上传 */
 const publishCache = new Map<string, { url: string; expiresAt?: string; provider: string }>();
 
-export function cachedPublicUrl(filePath: string): string | null {
-  const hit = publishCache.get(filePath);
-  if (!hit) return null;
-  if (hit.expiresAt && new Date(hit.expiresAt).getTime() < Date.now()) {
-    publishCache.delete(filePath);
+/** 距离过期不足这个时间就重新上传，避免供应商取图时刚好失效。 */
+const PUBLIC_URL_REUSE_MARGIN_MS = 10 * 60 * 1000;
+
+export function isPublicUrlFresh(url: string, expiresAt?: string | null): boolean {
+  const normalized = url.trim();
+  if (!/^https?:\/\//i.test(normalized)) return false;
+  const expiry = expiresAt?.trim();
+  if (!expiry) return true;
+  const expiresMs = Date.parse(expiry);
+  return Number.isFinite(expiresMs) && expiresMs > Date.now() + PUBLIC_URL_REUSE_MARGIN_MS;
+}
+
+type StoredPublicUrl = { url: string; expiresAt?: string; provider: string };
+
+function readStoredPublicUrl(filePath: string): StoredPublicUrl | null {
+  const row = get<{ public_url: string; public_url_expires_at: string | null }>(
+    "SELECT public_url, public_url_expires_at FROM assets WHERE path=? LIMIT 1",
+    filePath,
+  );
+  const url = row?.public_url?.trim() ?? "";
+  if (!url) return null;
+  const expiresAt = row?.public_url_expires_at?.trim() || undefined;
+  if (!isPublicUrlFresh(url, expiresAt)) {
+    run("UPDATE assets SET public_url='', public_url_expires_at=NULL WHERE path=?", filePath);
     return null;
   }
-  return hit.url;
+  return { url, expiresAt, provider: "asset-cache" };
+}
+
+function saveStoredPublicUrl(filePath: string, url: string, expiresAt?: string): void {
+  run(
+    "UPDATE assets SET public_url=?, public_url_expires_at=? WHERE path=?",
+    url,
+    expiresAt ?? null,
+    filePath,
+  );
+}
+
+export function cachedPublicUrl(filePath: string): string | null {
+  const memory = publishCache.get(filePath);
+  if (memory) {
+    if (!memory.expiresAt || new Date(memory.expiresAt).getTime() > Date.now() + PUBLIC_URL_REUSE_MARGIN_MS) {
+      return memory.url;
+    }
+    publishCache.delete(filePath);
+  }
+  const stored = readStoredPublicUrl(filePath);
+  if (!stored) return null;
+  publishCache.set(filePath, stored);
+  return stored.url;
+}
+function referenceHostOrder(config: ReferenceHostConfig): ReferenceHostConfig["adapter"][] {
+  const selfReady = Boolean((config.publicBaseUrl ?? "").trim());
+  if (config.adapter === "auto") {
+    return [...(selfReady ? (["self"] as const) : []), "uguu", "x0", "tmpfiles"];
+  }
+  if (config.adapter === "self") return ["self", "uguu", "x0", "tmpfiles"];
+  return [config.adapter];
 }
 
 export async function publishReferenceImage(
@@ -459,33 +541,47 @@ export async function publishReferenceImage(
   const { bytes, mime, filename } = prepared;
 
   // 免费图床都有各自的毛病：单域名被限流、上传排队、直链一时拉不到。
-  // 所以 auto 模式下依次尝试多个，任何一个成功即返回——
-  // 抗的是"某个域名对供应商下载器限流"这种单点故障。
-  const order: ReferenceHostConfig["adapter"][] =
-    config.adapter === "auto" ? ["uguu", "x0", "tmpfiles"] : [config.adapter];
+  // auto 模式逐个尝试，并把每个通道的失败原因汇总，避免只剩一个模糊的 fetch failed。
+  const order = referenceHostOrder(config);
+  const failures: string[] = [];
+  let last: PublishResult = { ok: false, error: { code: "NOT_ATTEMPTED", message: "未执行" } };
 
-  let result: PublishResult = { ok: false, error: { code: "NOT_ATTEMPTED", message: "未执行" } };
   for (const adapter of order) {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (attempt > 0) await new Promise((r) => setTimeout(r, 1500 * attempt));
-      result =
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) {
+        const waitMs = 700 * 2 ** (attempt - 1) + Math.floor(Math.random() * 350);
+        await new Promise((resolve) => setTimeout(resolve, waitMs));
+      }
+      last =
         adapter === "self" ? await uploadSelfHosted(bytes, filename, mime, log)
         : adapter === "custom" ? await uploadCustom(config, bytes, filename, mime, log)
         : adapter === "uguu" ? await uploadUguu(bytes, filename, mime, log)
         : adapter === "x0" ? await uploadX0(bytes, filename, mime, log)
         : await uploadTmpfiles(bytes, filename, mime, log);
-      if (result.ok) break;
+      if (last.ok) break;
     }
-    if (result.ok) break;
-    log(`图床 ${adapter} 失败，尝试下一个`, { reason: result.error.code });
+    if (last.ok) break;
+    const detail = `${adapter}(${last.error.code}: ${last.error.message.replace(/\s+/g, " ").slice(0, 180)})`;
+    failures.push(detail);
+    log(`图床 ${adapter} 失败，尝试下一个`, { reason: last.error.code });
   }
 
-  if (result.ok) {
-    publishCache.set(filePath, { url: result.url, expiresAt: result.expiresAt, provider: result.provider });
+  if (last.ok) {
+    publishCache.set(filePath, { url: last.url, expiresAt: last.expiresAt, provider: last.provider });
+    saveStoredPublicUrl(filePath, last.url, last.expiresAt);
+    return last;
   }
-  return result;
+
+  return {
+    ok: false,
+    error: {
+      code: "ALL_REFERENCE_HOSTS_FAILED",
+      message: failures.length > 0
+        ? `所有参考图外链均失败：${failures.join("；")}`
+        : last.error.message,
+    },
+  };
 }
-
 /** 自检：确认外链通道可用（会真的上传一张 1×1 图） */
 export async function probeReferenceHost(log: Logger = () => {}): Promise<PublishResult> {
   const onePixelPng = Buffer.from(
@@ -497,17 +593,19 @@ export async function probeReferenceHost(log: Logger = () => {}): Promise<Publis
     return { ok: false, error: { code: "REFERENCE_HOST_DISABLED", message: "外链已关闭" } };
   }
   // 自检同样走多图床，验证的是"当前配置下到底能不能用"
-  const order: ReferenceHostConfig["adapter"][] =
-    config.adapter === "auto" ? ["uguu", "x0", "tmpfiles"] : [config.adapter];
+  const order = referenceHostOrder(config);
   let last: PublishResult = { ok: false, error: { code: "NOT_ATTEMPTED", message: "未执行" } };
   for (const adapter of order) {
-    last =
-      adapter === "self" ? await uploadSelfHosted(onePixelPng, "probe.png", "image/png", log)
-      : adapter === "custom" ? await uploadCustom(config, onePixelPng, "probe.png", "image/png", log)
-      : adapter === "uguu" ? await uploadUguu(onePixelPng, "probe.png", "image/png", log)
-      : adapter === "x0" ? await uploadX0(onePixelPng, "probe.png", "image/png", log)
-      : await uploadTmpfiles(onePixelPng, "probe.png", "image/png", log);
-    if (last.ok) return last;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1500 * attempt));
+      last =
+        adapter === "self" ? await uploadSelfHosted(onePixelPng, "probe.png", "image/png", log)
+        : adapter === "custom" ? await uploadCustom(config, onePixelPng, "probe.png", "image/png", log)
+        : adapter === "uguu" ? await uploadUguu(onePixelPng, "probe.png", "image/png", log)
+        : adapter === "x0" ? await uploadX0(onePixelPng, "probe.png", "image/png", log)
+        : await uploadTmpfiles(onePixelPng, "probe.png", "image/png", log);
+      if (last.ok) return last;
+    }
   }
   return last;
 }

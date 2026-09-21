@@ -9,7 +9,7 @@ import type {
   WorkerRequest,
 } from "../types.ts";
 import { ASSET_DIR, ROOT } from "../../db.ts";
-import { assetPath, cfg, cfgNumber, fetchOpenAiModelList, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
+import { assetPath, cfg, cfgNumber, downloadBytesWithRetry, fetchOpenAiModelList, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
 
 const DEFAULT_BASE = "https://ark.cn-beijing.volces.com/api/v3";
 
@@ -73,7 +73,59 @@ function headers(ctx: AdapterContext) {
   };
 }
 
+/** 轮询/下载遇到临时断网时退避重试；任务已提交后不能因为一次抖动就丢掉远端成果。 */
+async function fetchWithRetry(
+  ctx: AdapterContext,
+  url: string,
+  init: RequestInit,
+  attempts = 4,
+): Promise<Response> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const response = await ctx.fetch(url, { ...init, signal: ctx.signal });
+      const retryable = [408, 425, 429, 500, 502, 503, 504].includes(response.status);
+      if (retryable && attempt < attempts) {
+        await new Promise((resolve) => setTimeout(resolve, 800 * 2 ** (attempt - 1)));
+        continue;
+      }
+      return response;
+    } catch (error) {
+      lastError = error;
+      if (error instanceof Error && error.name === "AbortError") throw error;
+      if (attempt >= attempts) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 800 * 2 ** (attempt - 1)));
+    }
+  }
+  throw lastError;
+}
+
 type ArkReference = { role: string; path: string; itemType?: string };
+
+const ARK_R2V_MIN_SECONDS = 10;
+const ARK_R2V_MAX_SECONDS = 15;
+
+/**
+ * Seedance 参考图模式（r2v）只接受 10–15 秒。
+ * 分镜在重拆前可能仍有 42/45 秒的历史时长；这里自动收敛，
+ * 避免把上游旧数据直接变成供应商 400。
+ */
+function normalizeReferenceDuration(options: Record<string, unknown>, hasReferences: boolean): {
+  options: Record<string, unknown>;
+  changed: boolean;
+  requested: number;
+  applied: number;
+} {
+  const requested = Math.max(1, Math.round(Number(options.durationSeconds ?? ARK_R2V_MIN_SECONDS)));
+  if (!hasReferences) return { options, changed: false, requested, applied: requested };
+  const applied = Math.min(ARK_R2V_MAX_SECONDS, Math.max(ARK_R2V_MIN_SECONDS, requested));
+  return {
+    options: applied === requested ? options : { ...options, durationSeconds: applied },
+    changed: applied !== requested,
+    requested,
+    applied,
+  };
+}
 
 function buildArkContent(
   prompt: string,
@@ -104,14 +156,14 @@ function privacyContentIndexes(text: string): number[] {
   return [...new Set(indexes)];
 }
 
-function buildEnhancedPrivacyImage(sourcePath: string): { ok: true; path: string } | { ok: false; error: string } {
-  const outputDir = join(ASSET_DIR, "privacy-fallback");
+function buildEnhancedPrivacyImage(sourcePath: string, level: number, dataDir = ASSET_DIR): { ok: true; path: string } | { ok: false; error: string } {
+  const outputDir = join(dataDir, "privacy-fallback");
   mkdirSync(outputDir, { recursive: true });
   const outputPath = join(outputDir, `${Date.now()}-${basename(sourcePath)}`);
   const script = join(ROOT, "scripts", "privacy-mask-enhanced.py");
   const result = spawnSync(
     process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3"),
-    [script, sourcePath, outputPath],
+    [script, sourcePath, outputPath, "--level", String(level)],
     { cwd: ROOT, encoding: "utf8", timeout: 60_000, windowsHide: true },
   );
   const lastLine = (result.stdout ?? "").trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
@@ -158,7 +210,16 @@ async function submit(
           (ref): ref is ArkReference => Boolean(ref.path),
         )
       : [];
-  let content = buildArkContent(request.prompt, options, references, defaultRefRole);
+  const duration = normalizeReferenceDuration(options, references.length > 0);
+  const effectiveOptions = duration.options;
+  if (duration.changed) {
+    ctx.log("方舟参考图模式时长已自动适配", {
+      requestedSeconds: duration.requested,
+      appliedSeconds: duration.applied,
+      supportedRange: [ARK_R2V_MIN_SECONDS, ARK_R2V_MAX_SECONDS],
+    });
+  }
+  let content = buildArkContent(request.prompt, effectiveOptions, references, defaultRefRole);
   const submitUrl = joinUrl(baseUrl, cfg(ctx.profile, "submitPath", SUBMIT_PATH));
 
   let response: Response;
@@ -171,35 +232,39 @@ async function submit(
 
   // 方舟可能一次点名多张参考图。每一轮只增强本轮报错涉及的全部图片，
   // 保持图号与顺序不变，最多自动重试两轮；400 拦截不会产生生成费用。
-  const enhancedRefIndexes = new Set<number>();
-  for (let round = 0; round < 2 && !response.ok; round += 1) {
+  const enhancementAttempts = new Map<number, { level: number; originalPath: string }>();
+  for (let round = 0; round < 3 && !response.ok; round += 1) {
     const flaggedContentIndexes = privacyContentIndexes(text);
     const pending = flaggedContentIndexes
       .map((contentIndex) => ({ contentIndex, refIndex: contentIndex - 1 }))
-      .filter(({ refIndex }) => refIndex >= 0 && refIndex < references.length && !enhancedRefIndexes.has(refIndex));
+      .filter(({ refIndex }) => refIndex >= 0 && refIndex < references.length && (enhancementAttempts.get(refIndex)?.level ?? 0) < 3);
     if (pending.length === 0) break;
 
-    const enhancedItems: { contentIndex: number; refIndex: number; path: string; role: string; itemType: string }[] = [];
+    const enhancedItems: { contentIndex: number; refIndex: number; path: string; role: string; itemType: string; level: number }[] = [];
     for (const item of pending) {
       const flagged = references[item.refIndex];
-      const enhanced = buildEnhancedPrivacyImage(flagged.path);
+      const previousAttempt = enhancementAttempts.get(item.refIndex);
+      const originalPath = previousAttempt?.originalPath ?? flagged.path;
+      const nextLevel = (previousAttempt?.level ?? 0) + 1;
+      const enhanced = buildEnhancedPrivacyImage(originalPath, nextLevel, ctx.dataDir);
       if (!enhanced.ok) {
         ctx.log("方舟隐私审核拦截后的增强遮罩失败", { contentIndex: item.contentIndex, error: enhanced.error });
         continue;
       }
       references[item.refIndex] = { ...flagged, path: enhanced.path };
-      enhancedRefIndexes.add(item.refIndex);
+      enhancementAttempts.set(item.refIndex, { level: nextLevel, originalPath });
       enhancedItems.push({
         contentIndex: item.contentIndex,
         refIndex: item.refIndex,
         path: enhanced.path,
         role: flagged.role,
         itemType: flagged.itemType ?? "",
+        level: nextLevel,
       });
     }
     if (enhancedItems.length === 0) break;
 
-    content = buildArkContent(request.prompt, options, references, defaultRefRole);
+    content = buildArkContent(request.prompt, effectiveOptions, references, defaultRefRole);
     ctx.log("方舟隐私审核拦截，已对全部报错参考图增强遮罩并重试", {
       round: round + 1,
       items: enhancedItems,
@@ -250,7 +315,7 @@ async function poll(
 
   let response: Response;
   try {
-    response = await ctx.fetch(joinUrl(baseUrl, path), { headers: headers(ctx), signal: ctx.signal });
+    response = await fetchWithRetry(ctx, joinUrl(baseUrl, path), { headers: headers(ctx) });
   } catch (error) {
     return { ok: false, error: { code: "NETWORK_ERROR", message: String(error), retryable: true } };
   }
@@ -296,15 +361,15 @@ async function poll(
   if (!url) {
     return { ok: false, error: { code: "NO_VIDEO_URL", message: "任务成功但没有返回视频地址", raw: parsed } };
   }
-  const download = await ctx.fetch(url, { signal: ctx.signal });
-  if (!download.ok) {
+  const downloaded = await downloadBytesWithRetry(ctx, url, { attempts: 4, timeoutMs: 120_000 });
+  if (!downloaded.ok) {
     return {
       ok: false,
-      error: { code: "DOWNLOAD_FAILED", message: `视频下载失败 ${download.status}`, retryable: download.status >= 500 },
+      error: { code: "DOWNLOAD_FAILED", message: `视频下载失败：${downloaded.message}`, retryable: downloaded.retryable },
     };
   }
-  const bytes = new Uint8Array(await download.arrayBuffer());
-  const path2 = saveBytes(assetPath(ASSET_DIR, ctx.profile.id, ".mp4"), bytes);
+  const bytes = downloaded.bytes;
+  const path2 = saveBytes(assetPath(ctx.dataDir, ctx.profile.id, ".mp4"), bytes);
   // 时长与分辨率都以实际文件为准，不用请求参数猜
   const probed = probeVideo(path2);
   ctx.log("视频已落盘", { path: path2, bytes: bytes.byteLength, ...probed });

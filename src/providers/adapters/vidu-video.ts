@@ -6,7 +6,6 @@ import type {
   SyncOutput,
   WorkerRequest,
 } from "../types.ts";
-import { ASSET_DIR } from "../../db.ts";
 import { prepareReferenceImage } from "../../reference-host.ts";
 import { assetPath, cfg, joinUrl, saveBytes, sha256Hex } from "./shared.ts";
 
@@ -358,7 +357,7 @@ async function poll(
   if (bytes.byteLength === 0) {
     return { ok: false, error: { code: "EMPTY_VIDEO", message: "Vidu 返回了空视频文件" } };
   }
-  const path = saveBytes(assetPath(ASSET_DIR, ctx.jobId ?? ctx.profile.id, ".mp4"), bytes);
+  const path = saveBytes(assetPath(ctx.dataDir, ctx.jobId ?? ctx.profile.id, ".mp4"), bytes);
   const probed = probeVideo(path);
   const credits = typeof parsed?.credits === "number" ? parsed.credits : undefined;
   ctx.log("Vidu 视频已下载回项目", { path, bytes: bytes.byteLength, credits, ...probed });

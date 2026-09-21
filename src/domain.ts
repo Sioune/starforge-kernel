@@ -1,4 +1,88 @@
-import { all, fromJson, get, newId, nowIso, run, toJson } from "./db.ts";
+import { createHash } from "node:crypto";
+import { all, ensureProjectDirectories, fromJson, get, newId, nowIso, run, toJson } from "./db.ts";
+import type { CharacterCognitionTask } from "./cognition/character-cognition.ts";
+import { isPublicUrlFresh } from "./reference-host.ts";
+
+export type ProductionContract = {
+  schemaVersion: 1;
+  genre: string;
+  visualLanguage: string;
+  palette: string;
+  worldRules: string;
+  characterRules: string;
+  promptRules: string;
+  forbiddenContent: string;
+  pacing: { minShotSeconds: number; maxShotSeconds: number; targetEpisodeSeconds: number; defaultAssemblySpeed: number };
+  dialogue: { dialogueFirst: boolean; narrationPolicy: string };
+  delivery: { aspectRatio: string; resolution: "720P" | "1080P"; fps: number; subtitles: boolean };
+  automation: { mode: "manual" | "safe-auto"; maxConcurrentJobs: number; autoSubtitles: boolean };
+};
+
+export const DEFAULT_PRODUCTION_CONTRACT: ProductionContract = {
+  schemaVersion: 1,
+  genre: "快节奏 AI 漫剧",
+  visualLanguage: "电影化写实动漫，主体清晰，信息密度高",
+  palette: "统一世界观色彩与材质；延续相邻镜头光线",
+  worldRules: "遵守剧本世界观、空间关系、物理因果与前后状态",
+  characterRules: "角色唯一实体；身份、性别、年龄、服装和伤势连续；禁止复制、分身、镜像同脸第二人",
+  promptRules: "一镜一个主导视觉任务；精确时间段；对白优先、旁白仅补足画面无法交代的信息",
+  forbiddenContent: "不得出现与剧情无关的文字、编号、箭头、水印或品牌标识",
+  pacing: { minShotSeconds: 10, maxShotSeconds: 15, targetEpisodeSeconds: 90, defaultAssemblySpeed: 1.2 },
+  dialogue: { dialogueFirst: true, narrationPolicy: "尽量少用旁白，优先由角色对白推动剧情；旁白只补充画面和对白无法清晰交代的信息。" },
+  delivery: { aspectRatio: "3:4", resolution: "720P", fps: 25, subtitles: true },
+  automation: { mode: "safe-auto", maxConcurrentJobs: 3, autoSubtitles: true },
+};
+
+const text = (value: unknown, fallback: string) => typeof value === "string" ? value.trim() || fallback : fallback;
+const finite = (value: unknown, fallback: number, min: number, max: number) => {
+  const next = Number(value);
+  return Number.isFinite(next) ? Math.min(max, Math.max(min, next)) : fallback;
+};
+
+export function normalizeProductionContract(value: unknown, aspectRatio = "3:4"): ProductionContract {
+  const raw = value && typeof value === "object" ? value as Partial<ProductionContract> : {};
+  const pacing = raw.pacing ?? DEFAULT_PRODUCTION_CONTRACT.pacing;
+  const dialogue = raw.dialogue ?? DEFAULT_PRODUCTION_CONTRACT.dialogue;
+  const delivery = raw.delivery ?? DEFAULT_PRODUCTION_CONTRACT.delivery;
+  const automation = raw.automation ?? DEFAULT_PRODUCTION_CONTRACT.automation;
+  const minShotSeconds = finite(pacing.minShotSeconds, 10, 2, 60);
+  const maxShotSeconds = Math.max(minShotSeconds, finite(pacing.maxShotSeconds, 15, 2, 90));
+  return {
+    schemaVersion: 1,
+    genre: text(raw.genre, DEFAULT_PRODUCTION_CONTRACT.genre),
+    visualLanguage: text(raw.visualLanguage, DEFAULT_PRODUCTION_CONTRACT.visualLanguage),
+    palette: text(raw.palette, DEFAULT_PRODUCTION_CONTRACT.palette),
+    worldRules: text(raw.worldRules, DEFAULT_PRODUCTION_CONTRACT.worldRules),
+    characterRules: text(raw.characterRules, DEFAULT_PRODUCTION_CONTRACT.characterRules),
+    promptRules: text(raw.promptRules, DEFAULT_PRODUCTION_CONTRACT.promptRules),
+    forbiddenContent: text(raw.forbiddenContent, DEFAULT_PRODUCTION_CONTRACT.forbiddenContent),
+    pacing: {
+      minShotSeconds,
+      maxShotSeconds,
+      targetEpisodeSeconds: finite(pacing.targetEpisodeSeconds, 90, 15, 1800),
+      defaultAssemblySpeed: finite(pacing.defaultAssemblySpeed, 1.2, 0.25, 4),
+    },
+    dialogue: {
+      dialogueFirst: dialogue.dialogueFirst !== false,
+      narrationPolicy: text(dialogue.narrationPolicy, DEFAULT_PRODUCTION_CONTRACT.dialogue.narrationPolicy),
+    },
+    delivery: {
+      aspectRatio: text(aspectRatio || delivery.aspectRatio, "3:4"),
+      resolution: delivery.resolution === "1080P" ? "1080P" : "720P",
+      fps: Math.round(finite(delivery.fps, 25, 12, 60)),
+      subtitles: delivery.subtitles !== false,
+    },
+    automation: {
+      mode: automation.mode === "manual" ? "manual" : "safe-auto",
+      maxConcurrentJobs: Math.round(finite(automation.maxConcurrentJobs, 3, 1, 12)),
+      autoSubtitles: automation.autoSubtitles !== false,
+    },
+  };
+}
+
+export function productionContractHash(contract: ProductionContract): string {
+  return createHash("sha256").update(JSON.stringify(contract)).digest("hex");
+}
 
 export type Drama = {
   id: string; title: string; description: string;
@@ -6,6 +90,12 @@ export type Drama = {
   aspectRatio: string;
   /** 视频提交前是否对参考图做人脸局部井字预处理 */
   faceGridEnabled: boolean;
+  /** 各工作流在该项目中默认使用的 Provider Profile。 */
+  enginePreferences: Record<string, string>;
+  productionContract: ProductionContract;
+  productionContractVersion: number;
+  productionContractHash: string;
+  templateSourceDramaId: string | null;
   createdAt: string; updatedAt: string;
 };
 export type Episode = {
@@ -33,16 +123,23 @@ export type Shot = {
   videoPrompt: string;
   /** 生成/保存这份视频提示词时选择的视频模型。 */
   videoPromptModel: string;
+  /** 本镜要求观众优先识别的人物；空数组表示沿用历史工作流。 */
+  focusCharacters: string[];
+  /** 人物首次建立、强化、区分、关系或兑现任务。 */
+  cognitionTasks: CharacterCognitionTask[];
   specJson: string; createdAt: string; updatedAt: string;
 };
 export type Asset = {
-  id: string; jobId: string | null; shotId: string | null; kind: string; mime: string; path: string;
+  id: string; dramaId: string | null; jobId: string | null; shotId: string | null; kind: string; mime: string; path: string;
   bytes: number; width: number | null; height: number | null; durationMs: number | null;
   sha256: string; selected: boolean; createdAt: string;
 };
 
 type DramaRow = {
   id: string; title: string; description: string; aspect_ratio: string; face_grid_enabled: number;
+  engine_preferences_json: string;
+  production_contract_json: string; production_contract_version: number; production_contract_hash: string;
+  template_source_drama_id: string | null;
   created_at: string; updated_at: string;
 };
 type EpisodeRow = {
@@ -54,20 +151,35 @@ type EpisodeRow = {
 type ShotRow = {
   id: string; episode_id: string; code: string; title: string; ord: number; duration_ms: number;
   prompt: string; negative_prompt: string; spec_json: string;
-  keyframe_prompt: string; keyframe_panels_json: string; video_prompt: string; video_prompt_model: string; created_at: string; updated_at: string;
+  keyframe_prompt: string; keyframe_panels_json: string; video_prompt: string; video_prompt_model: string;
+  focus_characters_json: string; cognition_tasks_json: string; created_at: string; updated_at: string;
 };
 type AssetRow = {
-  id: string; job_id: string | null; shot_id: string | null; kind: string; mime: string; path: string;
+  id: string; drama_id: string | null; job_id: string | null; shot_id: string | null; kind: string; mime: string; path: string;
   bytes: number; width: number | null; height: number | null; duration_ms: number | null;
   sha256: string; selected: number; created_at: string;
 };
 
-const drama = (r: DramaRow): Drama => ({
-  id: r.id, title: r.title, description: r.description,
-  aspectRatio: r.aspect_ratio ?? "3:4",
-  faceGridEnabled: r.face_grid_enabled === 1,
-  createdAt: r.created_at, updatedAt: r.updated_at,
-});
+const drama = (r: DramaRow): Drama => {
+  const contract = normalizeProductionContract(fromJson<unknown>(r.production_contract_json, {}), r.aspect_ratio ?? "3:4");
+  const contractHash = productionContractHash(contract);
+  // 历史项目首次读取时只补契约身份和目录，不改业务更新时间、不移动旧媒体。
+  if (!r.production_contract_hash || r.production_contract_hash !== contractHash) {
+    run("UPDATE dramas SET production_contract_json=?, production_contract_hash=? WHERE id=?", toJson(contract), contractHash, r.id);
+  }
+  ensureProjectDirectories(r.id);
+  return {
+    id: r.id, title: r.title, description: r.description,
+    aspectRatio: r.aspect_ratio ?? "3:4",
+    faceGridEnabled: r.face_grid_enabled === 1,
+    enginePreferences: fromJson<Record<string, string>>(r.engine_preferences_json, {}),
+    productionContract: contract,
+    productionContractVersion: Number(r.production_contract_version ?? 1),
+    productionContractHash: contractHash,
+    templateSourceDramaId: r.template_source_drama_id ?? null,
+    createdAt: r.created_at, updatedAt: r.updated_at,
+  };
+};
 const episode = (r: EpisodeRow): Episode => ({
   id: r.id, dramaId: r.drama_id, code: r.code, title: r.title, ord: r.ord,
   synopsis: r.synopsis, sourceScript: r.source_script,
@@ -84,10 +196,12 @@ const shot = (r: ShotRow): Shot => ({
   keyframePanels: fromJson<ShotPanel[]>(r.keyframe_panels_json, []),
   videoPrompt: r.video_prompt ?? "",
   videoPromptModel: r.video_prompt_model ?? "",
+  focusCharacters: fromJson<string[]>(r.focus_characters_json, []),
+  cognitionTasks: fromJson<CharacterCognitionTask[]>(r.cognition_tasks_json, []),
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
 const asset = (r: AssetRow): Asset => ({
-  id: r.id, jobId: r.job_id, shotId: r.shot_id, kind: r.kind, mime: r.mime, path: r.path,
+  id: r.id, dramaId: r.drama_id, jobId: r.job_id, shotId: r.shot_id, kind: r.kind, mime: r.mime, path: r.path,
   bytes: r.bytes, width: r.width, height: r.height, durationMs: r.duration_ms,
   sha256: r.sha256, selected: r.selected === 1, createdAt: r.created_at,
 });
@@ -96,28 +210,36 @@ const asset = (r: AssetRow): Asset => ({
 export function listDramas(): Drama[] {
   return all<DramaRow>("SELECT * FROM dramas ORDER BY updated_at DESC").map(drama);
 }
-export function createDrama(input: { title: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean }): Drama {
+export function createDrama(input: { title: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean; enginePreferences?: Record<string, string>; productionContract?: unknown; templateSourceDramaId?: string | null }): Drama {
   const now = nowIso();
   const id = newId("dra");
+  const aspectRatio = input.aspectRatio ?? "3:4";
+  const contract = normalizeProductionContract(input.productionContract, aspectRatio);
   run(
-    "INSERT INTO dramas (id, title, description, aspect_ratio, face_grid_enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    id, input.title, input.description ?? "", input.aspectRatio ?? "3:4", input.faceGridEnabled ? 1 : 0, now, now,
+    "INSERT INTO dramas (id, title, description, aspect_ratio, face_grid_enabled, engine_preferences_json, production_contract_json, production_contract_version, production_contract_hash, template_source_drama_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+    id, input.title, input.description ?? "", input.aspectRatio ?? "3:4", input.faceGridEnabled ? 1 : 0,
+    toJson(input.enginePreferences ?? {}), toJson(contract), productionContractHash(contract), input.templateSourceDramaId ?? null, now, now,
   );
+  ensureProjectDirectories(id);
   return drama(get<DramaRow>("SELECT * FROM dramas WHERE id=?", id)!);
 }
 export function getDrama(id: string): Drama | undefined {
   const row = get<DramaRow>("SELECT * FROM dramas WHERE id=?", id);
   return row ? drama(row) : undefined;
 }
-export function updateDrama(id: string, input: { title?: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean }): Drama | undefined {
+export function updateDrama(id: string, input: { title?: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean; enginePreferences?: Record<string, string>; productionContract?: unknown }): Drama | undefined {
   const current = getDrama(id);
   if (!current) return undefined;
+  const aspectRatio = input.aspectRatio ?? current.aspectRatio;
+  const contract = normalizeProductionContract(input.productionContract ?? current.productionContract, aspectRatio);
+  const contractChanged = productionContractHash(contract) !== productionContractHash(current.productionContract);
   run(
-    "UPDATE dramas SET title=?, description=?, aspect_ratio=?, face_grid_enabled=?, updated_at=? WHERE id=?",
+    "UPDATE dramas SET title=?, description=?, aspect_ratio=?, face_grid_enabled=?, engine_preferences_json=?, production_contract_json=?, production_contract_version=?, production_contract_hash=?, updated_at=? WHERE id=?",
     input.title ?? current.title, input.description ?? current.description,
-    input.aspectRatio ?? current.aspectRatio,
+    aspectRatio,
     input.faceGridEnabled === undefined ? (current.faceGridEnabled ? 1 : 0) : (input.faceGridEnabled ? 1 : 0),
-    nowIso(), id,
+    toJson(input.enginePreferences ?? current.enginePreferences), toJson(contract),
+    current.productionContractVersion + (contractChanged ? 1 : 0), productionContractHash(contract), nowIso(), id,
   );
   return getDrama(id);
 }
@@ -195,6 +317,7 @@ export function createShot(input: {
   episodeId: string; code?: string; title: string; ord?: number; durationMs?: number;
   prompt?: string; negativePrompt?: string; specJson?: string;
   keyframePrompt?: string; keyframePanels?: ShotPanel[]; videoPrompt?: string; videoPromptModel?: string;
+  focusCharacters?: string[]; cognitionTasks?: CharacterCognitionTask[];
 }): Shot {
   const now = nowIso();
   const id = newId("sht");
@@ -205,11 +328,13 @@ export function createShot(input: {
   const code = input.code?.trim() || `SH${String(ord).padStart(3, "0")}`;
   run(
     `INSERT INTO shots (id, episode_id, code, title, ord, duration_ms, prompt, negative_prompt, spec_json,
-                          keyframe_prompt, keyframe_panels_json, video_prompt, video_prompt_model, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                          keyframe_prompt, keyframe_panels_json, video_prompt, video_prompt_model,
+                          focus_characters_json, cognition_tasks_json, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     id, input.episodeId, code, input.title, ord, input.durationMs ?? 5000,
     input.prompt ?? "", input.negativePrompt ?? "", input.specJson ?? "",
-    input.keyframePrompt ?? "", toJson(input.keyframePanels ?? []), input.videoPrompt ?? "", input.videoPromptModel ?? "", now, now,
+    input.keyframePrompt ?? "", toJson(input.keyframePanels ?? []), input.videoPrompt ?? "", input.videoPromptModel ?? "",
+    toJson(input.focusCharacters ?? []), toJson(input.cognitionTasks ?? []), now, now,
   );
   return shot(get<ShotRow>("SELECT * FROM shots WHERE id=?", id)!);
 }
@@ -221,16 +346,20 @@ export function updateShot(id: string, input: Partial<Omit<Shot, "id" | "episode
   const current = getShot(id);
   if (!current) return undefined;
   run(
-    `UPDATE shots SET code=?, title=?, ord=?, duration_ms=?, prompt=?, negative_prompt=?,
-                        keyframe_prompt=?, keyframe_panels_json=?, video_prompt=?, video_prompt_model=?, updated_at=?
+    `UPDATE shots SET code=?, title=?, ord=?, duration_ms=?, prompt=?, negative_prompt=?, spec_json=?,
+                        keyframe_prompt=?, keyframe_panels_json=?, video_prompt=?, video_prompt_model=?,
+                        focus_characters_json=?, cognition_tasks_json=?, updated_at=?
      WHERE id=?`,
     input.code ?? current.code, input.title ?? current.title, input.ord ?? current.ord,
     input.durationMs ?? current.durationMs, input.prompt ?? current.prompt,
     input.negativePrompt ?? current.negativePrompt,
+    input.specJson ?? current.specJson,
     input.keyframePrompt ?? current.keyframePrompt,
     toJson(input.keyframePanels ?? current.keyframePanels),
     input.videoPrompt ?? current.videoPrompt,
     input.videoPromptModel ?? current.videoPromptModel,
+    toJson(input.focusCharacters ?? current.focusCharacters),
+    toJson(input.cognitionTasks ?? current.cognitionTasks),
     nowIso(), id,
   );
   return getShot(id);
@@ -266,6 +395,7 @@ export function selectedAssets(shotId: string, kind: string): Asset | undefined 
 /** 登记系统外制作、回传到某一分镜的成片候选。 */
 export function createShotAsset(input: {
   id?: string;
+  dramaId: string;
   shotId: string;
   kind: string;
   mime: string;
@@ -278,9 +408,9 @@ export function createShotAsset(input: {
 }): Asset {
   const id = input.id ?? newId("ast");
   run(
-    `INSERT INTO assets (id, job_id, shot_id, kind, mime, path, bytes, width, height, duration_ms, sha256, selected, created_at)
-     VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-    id, input.shotId, input.kind, input.mime, input.path, input.bytes,
+    `INSERT INTO assets (id, drama_id, job_id, shot_id, kind, mime, path, bytes, width, height, duration_ms, sha256, selected, created_at)
+     VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+    id, input.dramaId, input.shotId, input.kind, input.mime, input.path, input.bytes,
     input.width ?? null, input.height ?? null, input.durationMs ?? null, input.sha256, nowIso(),
   );
   return getAsset(id)!;
@@ -304,6 +434,7 @@ export type ShotReference = {
   path: string | null;
   mime: string;
   publicUrl: string;
+  publicUrlExpiresAt: string;
   createdAt: string;
 };
 
@@ -317,6 +448,7 @@ type ShotReferenceRow = {
   path: string | null;
   mime: string | null;
   public_url: string | null;
+  public_url_expires_at: string | null;
 };
 
 const shotReference = (r: ShotReferenceRow): ShotReference => ({
@@ -328,13 +460,14 @@ const shotReference = (r: ShotReferenceRow): ShotReference => ({
   path: r.path,
   mime: r.mime ?? "",
   publicUrl: r.public_url ?? "",
+  publicUrlExpiresAt: r.public_url_expires_at ?? "",
   createdAt: r.created_at,
 });
 
 export function listShotReferences(shotId: string): ShotReference[] {
   return all<ShotReferenceRow>(
     `SELECT r.id, r.shot_id, r.role, r.label, r.asset_id, r.created_at,
-            a.path, a.mime, a.public_url
+            a.path, a.mime, a.public_url, a.public_url_expires_at
        FROM shot_references r
        LEFT JOIN assets a ON a.id = r.asset_id
       WHERE r.shot_id = ?
@@ -351,6 +484,9 @@ export function addShotReference(input: {
 }): ShotReference | undefined {
   const asset = getAsset(input.assetId);
   if (!asset) return undefined;
+  const targetShot = getShot(input.shotId);
+  const targetEpisode = targetShot ? getEpisode(targetShot.episodeId) : undefined;
+  if (!targetEpisode || !asset.dramaId || asset.dramaId !== targetEpisode.dramaId) return undefined;
   const id = newId("ref");
   run(
     "INSERT INTO shot_references (id, shot_id, role, label, asset_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
@@ -370,6 +506,7 @@ export function removeShotReference(shotId: string, referenceId: string): boolea
 
 /** 登记一个外部上传的素材（不属于任何分镜，供参考图使用） */
 export function createUploadedAsset(input: {
+  dramaId: string;
   kind: string;
   mime: string;
   path: string;
@@ -380,9 +517,9 @@ export function createUploadedAsset(input: {
 }): Asset {
   const id = newId("ast");
   run(
-    `INSERT INTO assets (id, job_id, shot_id, kind, mime, path, bytes, width, height, duration_ms, sha256, selected, created_at)
-     VALUES (?, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?)`,
-    id, input.kind, input.mime, input.path, input.bytes,
+    `INSERT INTO assets (id, drama_id, job_id, shot_id, kind, mime, path, bytes, width, height, duration_ms, sha256, selected, created_at)
+     VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?)`,
+    id, input.dramaId, input.kind, input.mime, input.path, input.bytes,
     input.width ?? null, input.height ?? null, input.sha256 ?? "", nowIso(),
   );
   return getAsset(id)!;
@@ -397,7 +534,7 @@ export function generationReferences(shotId: string): {
     .map((r) => ({
       role: r.role,
       path: r.path ?? undefined,
-      url: r.publicUrl || undefined,
+      url: isPublicUrlFresh(r.publicUrl, r.publicUrlExpiresAt) ? r.publicUrl : undefined,
       title: r.label || "临时参考图",
       itemType: "manual-reference",
       logicalId: r.id,
@@ -426,6 +563,8 @@ export function replaceEpisodeShots(
     prompt: string;
     negativePrompt?: string;
     specJson?: string;
+    focusCharacters?: string[];
+    cognitionTasks?: CharacterCognitionTask[];
   }[],
   options: { force?: boolean } = {},
 ): { ok: true; created: number; removed: number; detachedAssets: number }
@@ -477,6 +616,8 @@ export function replaceEpisodeShots(
         prompt: s.prompt,
         negativePrompt: s.negativePrompt ?? '',
         specJson: s.specJson ?? '',
+        focusCharacters: s.focusCharacters ?? [],
+        cognitionTasks: s.cognitionTasks ?? [],
       });
     });
     run('COMMIT');

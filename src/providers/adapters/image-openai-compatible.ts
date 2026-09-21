@@ -6,8 +6,7 @@ import type {
   SyncOutput,
   WorkerRequest,
 } from "../types.ts";
-import { ASSET_DIR } from "../../db.ts";
-import { assetPath, cfg, cfgNumber, extensionForMime, fetchOpenAiModelList, imageSize, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
+import { assetPath, cfg, cfgNumber, downloadBytesWithRetry, extensionForMime, fetchOpenAiModelList, imageSize, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
 
 /** 比例 → 尺寸，可由 profile.config.sizeByAspect 覆盖 */
 const DEFAULT_SIZE_BY_ASPECT: Record<string, string> = {
@@ -136,21 +135,20 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
   if (first.b64_json) {
     bytes = Buffer.from(first.b64_json, "base64");
   } else if (first.url) {
-    const download = await ctx.fetch(first.url, { signal: ctx.signal });
-    if (!download.ok) {
+    const downloaded = await downloadBytesWithRetry(ctx, first.url, { attempts: 5, timeoutMs: 30_000 });
+    if (!downloaded.ok) {
       return {
         ok: false,
-        error: { code: "DOWNLOAD_FAILED", message: `产物下载失败 ${download.status}`, retryable: download.status >= 500 },
+        error: { code: "DOWNLOAD_FAILED", message: `产物下载失败：${downloaded.message}`, retryable: downloaded.retryable },
       };
     }
-    bytes = new Uint8Array(await download.arrayBuffer());
-    const mime = download.headers.get("content-type") ?? "image/png";
-    ext = extensionForMime(mime, ".png");
+    bytes = downloaded.bytes;
+    ext = extensionForMime(downloaded.mime || "image/png", ".png");
   } else {
     return { ok: false, error: { code: "EMPTY_RESULT", message: "返回里既没有 b64_json 也没有 url" } };
   }
 
-  const path = saveBytes(assetPath(ASSET_DIR, ctx.profile.id, ext), bytes);
+  const path = saveBytes(assetPath(ctx.dataDir, ctx.profile.id, ext), bytes);
   const dims = imageSize(bytes);
   ctx.log("图片已落盘", { path, bytes: bytes.byteLength, size: dims });
   return {

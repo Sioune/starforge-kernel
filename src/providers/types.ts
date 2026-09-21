@@ -177,6 +177,10 @@ export type WorkerRequest = {
     entityCode?: string;
     entityName?: string;
     logicalId?: string;
+    /** 项目设定中明确标注为主角/男女主；关键帧打包时必须独占人物身份板。 */
+    leadCharacter?: boolean;
+    /** 辅助人物参考可在模型数量受限时优先省略，不影响主要/配角必传规则。 */
+    optionalCharacter?: boolean;
   }[];
   options?: Record<string, unknown>;
 };

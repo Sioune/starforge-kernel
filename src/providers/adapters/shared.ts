@@ -42,6 +42,79 @@ export function saveBytes(filePath: string, bytes: Uint8Array): string {
   return filePath;
 }
 
+export type DownloadBytesResult =
+  | { ok: true; bytes: Uint8Array; mime: string; status: number }
+  | { ok: false; status?: number; message: string; retryable: boolean };
+
+/**
+ * 下载供应商产物字节并自动重试。
+ *
+ * 有些中转的“提交/轮询”接口稳定，但最终图片放在独立的临时 CDN 上，
+ * 会出现 TLS/连接瞬断或 5xx。任务此时已经生成并计费，不能因为一次下载抖动
+ * 就把成果判失败。这里把 fetch 与 arrayBuffer 读取都放进同一个重试范围。
+ */
+export async function downloadBytesWithRetry(
+  ctx: AdapterContext,
+  url: string,
+  options: { attempts?: number; timeoutMs?: number } = {},
+): Promise<DownloadBytesResult> {
+  const attempts = Math.max(1, options.attempts ?? 5);
+  const timeoutMs = Math.max(1_000, options.timeoutMs ?? 30_000);
+  let lastMessage = '未知下载错误';
+  let lastStatus: number | undefined;
+  let retryable = true;
+
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const timeoutSignal = AbortSignal.timeout(timeoutMs);
+      const signal = typeof AbortSignal.any === 'function'
+        ? AbortSignal.any([ctx.signal, timeoutSignal])
+        : ctx.signal;
+      const response = await ctx.fetch(url, { signal });
+      lastStatus = response.status;
+      if (!response.ok) {
+        lastMessage = 'HTTP ' + response.status;
+        retryable =
+          response.status === 408 ||
+          response.status === 425 ||
+          response.status === 429 ||
+          response.status >= 500;
+        if (!retryable || attempt === attempts) {
+          return { ok: false, status: lastStatus, message: lastMessage, retryable };
+        }
+      } else {
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const mime = response.headers.get('content-type') ?? 'application/octet-stream';
+        if (bytes.byteLength === 0) {
+          lastMessage = '下载结果为空';
+          retryable = true;
+        } else if (/^(text\/html|application\/json)/i.test(mime)) {
+          lastMessage = '下载结果不是图片（' + mime + '）';
+          retryable = true;
+        } else {
+          return { ok: true, bytes, mime, status: response.status };
+        }
+      }
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        return { ok: false, status: lastStatus, message: String(error), retryable: false };
+      }
+      const cause = (error as { cause?: { code?: string; message?: string; errno?: string } } | undefined)?.cause;
+      const detail = cause?.code ?? cause?.errno ?? cause?.message;
+      lastMessage = detail ? String(error) + '（' + detail + '）' : String(error);
+      retryable = true;
+    }
+
+    if (attempt < attempts) {
+      const waitMs = Math.min(800 * 2 ** (attempt - 1), 8_000);
+      ctx.log('产物下载暂时失败，准备重试', { attempt, nextAttempt: attempt + 1, waitMs, reason: lastMessage });
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+  }
+
+  return { ok: false, status: lastStatus, message: lastMessage, retryable };
+}
+
 /** 组合出带时间戳的产物路径 */
 export function assetPath(assetDir: string, jobId: string, ext: string): string {
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");

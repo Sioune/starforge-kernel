@@ -6,6 +6,7 @@ import { ASSET_DIR, all, fromJson, get, newId, nowIso, run, toJson } from "../db
 import { getShot, type Shot } from "../domain.ts";
 import { invokeText } from "../engine/invoke.ts";
 import { getProfile } from "../providers/registry.ts";
+import { automationModeForDramaId } from "../workflow/automation-mode.ts";
 import { getAssembly, saveAssembly, type AssemblyClip } from "./assembly.ts";
 
 export type AssemblyAdvice = {
@@ -288,6 +289,8 @@ async function locateRemoveRange(
     parameters: { ...parameters, visualQuery, visualStatus: "needs-manual", visualError: message, requiresConfirmation: true },
   });
   if (!clip.assetPath || !clip.assetExists) return fail("源视频不存在，无法进行视觉定位");
+  const assembly = getAssembly(assemblyId);
+  if (automationModeForDramaId(assembly?.dramaId) !== "codex") return fail("当前为 DeepSeek 模式，未启用 Codex 视觉定位；请手动设置切除入点/出点");
   const profile = getProfile("text-codex-local");
   if (!profile?.enabled || profile.adapter !== "codex-agent") return fail("Codex 视觉定位通路未启用");
 
@@ -431,6 +434,7 @@ export async function askAssemblyAdvisor(
       sourceOutMs: clip.sourceOutMs,
       effectiveDurationMs: clip.effectiveDurationMs,
       sourceDurationMs: clip.sourceDurationMs,
+      speed: clip.speed,
       transitionIn: clip.transitionIn,
       shotContext: shot ? shotContext(shot) : null,
     };
@@ -445,6 +449,8 @@ export async function askAssemblyAdvisor(
 你的目标：
 - 找出镜头衔接、节奏拖沓、精神重复、重复动作、台词、转场、时长和音画问题。
 - 优先建议修剪、调整入点/出点、换硬切/短溶解、重排顺序。
+- 当前总装以 1.2 倍为快节奏基准；每个片段的 speed 已明确提供。只有在 1.2 倍后仍存在可验证的拖沓、重复动作或无效停顿时，才能建议进一步提速，禁止把片段降回低于当前 speed。
+- 进一步提速仅适用于不含对白或旁白的片段，建议范围为大于当前 speed、最高 1.5 倍，并在 parameters.confidence 提供不低于 0.90 的判断置信度。
 - 只有剪辑无法解决人物/动作/剧情缺口时，才建议回分镜重生成。
 - 不要为了掩盖问题给每个切点加转场；硬切仍是默认。
 - 删除任何台词/旁白、剧情信息或超过 1.5 秒内容时，必须标注为需人工确认；删除 0.5–1.5 秒的纯停顿/重复动作，只有视觉证据充分且 parameters.confidence≥0.88 时才可建议安全自动执行。
@@ -490,7 +496,7 @@ export async function askAssemblyAdvisor(
 - remove-range: 用户要求按画面描述切掉片段中间一段、且保留前后内容时使用。只给 {"visualQuery": "要切除的连续画面描述"}，禁止猜时间码；系统会再读取源视频做粗到细视觉定位。
 - transition: {"type": "hard-cut"|"fade", "durationMs": 数字}
 - reorder: {"beforeClipId": "目标前一个 clipId"} 或 {"targetIndex": 数字}
-- speed: {"rate": 数字}
+- speed: {"rate": 大于片段当前 speed 且不超过 1.5 的数字, "confidence": 0到1}
 - regenerate: {"reason": "需要重生成的具体问题"}
 - manual: {"note": "需要人工判断的内容"}`;
 
@@ -535,7 +541,7 @@ export async function askAssemblyAdvisor(
 
   let profileLabel: string | undefined;
   let parsedAnswer: AssemblyAdvisorAnswer;
-  if (directVisualIntent && directVisualClip) {
+  if (directVisualIntent && directVisualClip && automationModeForDramaId(assembly.dramaId) === "codex") {
     // 用户已经明确指出分镜与“切中段”意图，不再浪费一次通用大模型分类；
     // 直接把原句作为视觉查询交给专属 Codex 视觉定位任务。
     profileLabel = "Codex · 总装视觉定位智能体";
@@ -827,10 +833,11 @@ export async function runSafeAssemblyDirector(
     if (advice.action === "speed") {
       const confidence = Number(parameters.confidence ?? 0);
       const rate = Number(parameters.rate ?? 1);
+      const currentRate = Number(original.speed ?? 1);
       const shot = getShot(original.shotId);
       const conflicts = shot ? speechOverlaps(shot, original.sourceInMs, original.sourceOutMs) : [];
-      if (!Number.isFinite(rate) || rate < 1.05 || rate > 1.25 || confidence < 0.9 || conflicts.length > 0) {
-        skip(advice, shotCode, "变速只允许用于无对白/旁白、1.05–1.25 倍且置信度不低于 90% 的拖沓片段");
+      if (!Number.isFinite(rate) || rate <= currentRate || rate > 1.5 || confidence < 0.9 || conflicts.length > 0) {
+        skip(advice, shotCode, "进一步提速只允许用于无对白/旁白、速度高于当前值且不超过 1.5 倍、置信度不低于 90% 的拖沓片段");
         continue;
       }
       clip.speed = rate;

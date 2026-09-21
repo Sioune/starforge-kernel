@@ -7,7 +7,6 @@ import type {
   SyncOutput,
   WorkerRequest,
 } from "../types.ts";
-import { ASSET_DIR } from "../../db.ts";
 import { assetPath, ensureParent, sha256Hex } from "./shared.ts";
 
 /**
@@ -92,7 +91,7 @@ export const mockImageAdapter: ProviderAdapter = {
     const aspect = String(request.options?.aspectRatio ?? "9:16");
     const size = sizeForAspect(aspect, Number(request.options?.width ?? 720));
     const color = colorFromSeed(request.prompt);
-    const path = assetPath(ASSET_DIR, "local-placeholder", ".png");
+    const path = assetPath(ctx.dataDir, "local-placeholder", ".png");
     ensureParent(path);
     const done = runFfmpeg(
       ["-f", "lavfi", "-i", `color=c=${color}:s=${size}`, "-frames:v", "1", path],
@@ -133,7 +132,7 @@ export const mockVideoAdapter: ProviderAdapter = {
     const size = padToEven(sizeForAspect(aspect, Number(request.options?.width ?? 720)));
     const color = colorFromSeed(request.prompt);
     const fps = Number(request.options?.fps ?? 24);
-    const path = assetPath(ASSET_DIR, "local-placeholder", ".mp4");
+    const path = assetPath(ctx.dataDir, "local-placeholder", ".mp4");
     ensureParent(path);
     const done = runFfmpeg(
       [

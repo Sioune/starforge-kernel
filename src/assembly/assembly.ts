@@ -2,7 +2,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
-import { ASSET_DIR, all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
+import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import {
   getDrama, getEpisode, getShot, listDramas, listEpisodes, listShots, selectedAssets,
   type Asset, type Episode, type Shot,
@@ -11,6 +11,9 @@ import {
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed";
 export type AssemblyTransition = { type: "hard-cut" | "fade"; durationMs: number };
+
+/** 快节奏漫剧的总装基准速度；只用于新进入 EDL 的片段，不回写历史成片。 */
+export const DEFAULT_ASSEMBLY_SPEED = 1.2;
 
 export type AssemblyClip = {
   id: string;
@@ -126,7 +129,7 @@ function probeMedia(filePath: string): Probe {
   }
 }
 
-function buildClip(shot: Shot, asset: Asset): AssemblyClip {
+function buildClip(shot: Shot, asset: Asset, speed = DEFAULT_ASSEMBLY_SPEED): AssemblyClip {
   return {
     id: newId("acl"),
     shotId: shot.id,
@@ -135,7 +138,7 @@ function buildClip(shot: Shot, asset: Asset): AssemblyClip {
     sourceOutMs: Math.max(500, asset.durationMs ?? 0),
     transitionIn: { type: "hard-cut", durationMs: 0 },
     audioEnabled: true,
-    speed: 1,
+    speed: Number.isFinite(speed) ? Math.max(0.25, Math.min(4, speed)) : DEFAULT_ASSEMBLY_SPEED,
   };
 }
 
@@ -181,13 +184,13 @@ function canvasForEpisode(episode: Episode, clips: AssemblyClip[]) {
   return { width: 834, height: Math.round(834 / ratio / 2) * 2, fps: 24 };
 }
 
-export function listAssemblyCandidates() {
+export function listAssemblyCandidates(dramaId?: string) {
   const rows: {
     dramaId: string; dramaTitle: string; episodeId: string; episodeCode: string; episodeTitle: string;
     episodeOrd: number; shotCount: number; selectedVideoCount: number; missingCodes: string[];
     assemblyId: string | null; assemblyStatus: AssemblyStatus | null;
   }[] = [];
-  for (const drama of listDramas()) {
+  for (const drama of listDramas().filter((item) => !dramaId || item.id === dramaId)) {
     for (const episode of listEpisodes(drama.id)) {
       const shots = listShots(episode.id);
       const missingCodes: string[] = [];
@@ -216,13 +219,16 @@ export function listAssemblyCandidates() {
   return rows;
 }
 
-export function listAssemblies() {
+export function listAssemblies(dramaId?: string) {
+  const where = dramaId ? "WHERE e.drama_id=?" : "";
   return all<AssemblyRow & { drama_title: string; episode_code: string; episode_title: string }>(
     `SELECT a.*, d.title AS drama_title, e.code AS episode_code, e.title AS episode_title
        FROM assemblies a
        JOIN episodes e ON e.id=a.episode_id
        JOIN dramas d ON d.id=e.drama_id
+      ${where}
       ORDER BY a.updated_at DESC`,
+    ...(dramaId ? [dramaId] : []),
   ).map((row) => {
     const clips = readEdl(row).clips;
     return {
@@ -305,15 +311,16 @@ export function createAssemblyFromEpisode(episodeId: string) {
   const existing = get<AssemblyRow>("SELECT * FROM assemblies WHERE episode_id=?", episodeId);
   if (existing) return { ok: true as const, assembly: getAssembly(existing.id)! };
 
+  const drama = getDrama(episode.dramaId);
+  const defaultSpeed = drama?.productionContract.pacing.defaultAssemblySpeed ?? DEFAULT_ASSEMBLY_SPEED;
   const clips: AssemblyClip[] = [];
   for (const shot of listShots(episodeId)) {
     const asset = selectedAssets(shot.id, "video");
-    if (asset) clips.push(buildClip(shot, asset));
+    if (asset) clips.push(buildClip(shot, asset, defaultSpeed));
   }
   const canvas = canvasForEpisode(episode, clips);
   const id = newId("asm");
   const now = nowIso();
-  const drama = getDrama(episode.dramaId);
   const title = `${drama?.title ?? "漫剧"} · ${episode.code} ${episode.title}`;
   run(
     `INSERT INTO assemblies
@@ -337,6 +344,8 @@ export function resyncAssembly(id: string) {
     group.push(clip);
     oldByShot.set(clip.shotId, group);
   }
+  const episode = getEpisode(row.episode_id)!;
+  const defaultSpeed = getDrama(episode.dramaId)?.productionContract.pacing.defaultAssemblySpeed ?? DEFAULT_ASSEMBLY_SPEED;
   const clips: AssemblyClip[] = [];
   const excludedShotIds = new Set(old.excludedShotIds ?? []);
   for (const shot of shots) {
@@ -345,9 +354,8 @@ export function resyncAssembly(id: string) {
     if (!selected) continue;
     const previous = oldByShot.get(shot.id) ?? [];
     if (previous.length > 0 && previous.every((clip) => clip.assetId === selected.id)) clips.push(...previous);
-    else clips.push(buildClip(shot, selected));
+    else clips.push(buildClip(shot, selected, defaultSpeed));
   }
-  const episode = getEpisode(row.episode_id)!;
   const canvas = canvasForEpisode(episode, clips);
   run(
     "UPDATE assemblies SET edl_json=?, canvas_width=?, canvas_height=?, fps=?, updated_at=? WHERE id=?",
@@ -598,6 +606,86 @@ export function removeAssemblyClipRange(
   };
 }
 
+/** 在播放头位置把一个 EDL 片段拆成两段；不修改源视频，也不丢失任何画面。 */
+export function splitAssemblyClip(assemblyId: string, clipId: string, atSourceMs: number) {
+  const assembly = getAssembly(assemblyId);
+  if (!assembly) return { ok: false as const, error: "总装不存在" };
+  const index = assembly.clips.findIndex((clip) => clip.id === clipId);
+  const clip = assembly.clips[index];
+  if (!clip) return { ok: false as const, error: "找不到要切割的片段" };
+  const at = Math.round(atSourceMs);
+  if (!Number.isFinite(at) || at <= clip.sourceInMs || at >= clip.sourceOutMs) {
+    return { ok: false as const, error: "切割点必须位于当前片段内部" };
+  }
+  if (at - clip.sourceInMs < 400 || clip.sourceOutMs - at < 400) {
+    return { ok: false as const, error: "切割点前后各至少保留 400ms；靠近片头或片尾时请直接调整入点/出点" };
+  }
+  const next = assembly.clips.map((item) => ({
+    id: item.id,
+    shotId: item.shotId,
+    assetId: item.assetId,
+    sourceInMs: item.sourceInMs,
+    sourceOutMs: item.sourceOutMs,
+    transitionIn: { ...item.transitionIn },
+    audioEnabled: item.audioEnabled,
+    speed: item.speed,
+  }));
+  const source = next[index]!;
+  const left: AssemblyClip = { ...source, sourceOutMs: at, transitionIn: { ...source.transitionIn } };
+  const right: AssemblyClip = {
+    ...source,
+    id: newId("acl"),
+    sourceInMs: at,
+    transitionIn: { type: "hard-cut", durationMs: 0 },
+  };
+  next.splice(index, 1, left, right);
+  const saved = saveAssembly(assemblyId, {
+    clips: next,
+    excludedShotIds: assembly.excludedShotIds,
+    historyReason: `人工切割片段 · ${clip.shotCode} @ ${at}ms`,
+  });
+  if (!saved.ok) return saved;
+  return { ok: true as const, assembly: saved.assembly, leftClipId: left.id, rightClipId: right.id, splitSourceMs: at };
+}
+
+/** 删除一个已切出的 EDL 片段；只有删掉该镜头最后一段时才将整镜记为人工排除。 */
+export function deleteAssemblyClip(assemblyId: string, clipId: string) {
+  const assembly = getAssembly(assemblyId);
+  if (!assembly) return { ok: false as const, error: "总装不存在" };
+  const index = assembly.clips.findIndex((clip) => clip.id === clipId);
+  const clip = assembly.clips[index];
+  if (!clip) return { ok: false as const, error: "找不到要删除的片段" };
+  const next = assembly.clips.filter((item) => item.id !== clipId).map((item) => ({
+    id: item.id,
+    shotId: item.shotId,
+    assetId: item.assetId,
+    sourceInMs: item.sourceInMs,
+    sourceOutMs: item.sourceOutMs,
+    transitionIn: { ...item.transitionIn },
+    audioEnabled: item.audioEnabled,
+    speed: item.speed,
+  }));
+  const removedLastShotFragment = !next.some((item) => item.shotId === clip.shotId);
+  const excludedShotIds = removedLastShotFragment
+    ? [...new Set([...(assembly.excludedShotIds ?? []), clip.shotId])]
+    : (assembly.excludedShotIds ?? []).filter((shotId) => shotId !== clip.shotId);
+  const saved = saveAssembly(assemblyId, {
+    clips: next,
+    excludedShotIds,
+    historyReason: `删除所选片段 · ${clip.shotCode} ${clip.sourceInMs}–${clip.sourceOutMs}ms`,
+  });
+  if (!saved.ok) return saved;
+  const nextSelected = saved.assembly.clips[Math.min(index, Math.max(0, saved.assembly.clips.length - 1))] ?? null;
+  return {
+    ok: true as const,
+    assembly: saved.assembly,
+    removedClipId: clipId,
+    removedDurationMs: clip.sourceOutMs - clip.sourceInMs,
+    removedLastShotFragment,
+    nextSelectedClipId: nextSelected?.id ?? null,
+  };
+}
+
 export function undoAssemblyEdit(id: string) {
   const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
   if (!row) return { ok: false as const, error: "总装不存在" };
@@ -735,23 +823,25 @@ export function getAssemblyRender(id: string) {
   return row ? publicRender(row) : null;
 }
 
-export function listAssemblyRenderFeed(limit = 50) {
+export function listAssemblyRenderFeed(limit = 50, dramaId?: string) {
   const rows = all<RenderRow & {
-    assembly_title: string; drama_title: string; episode_code: string; episode_title: string;
+    drama_id: string; assembly_title: string; drama_title: string; episode_code: string; episode_title: string;
   }>(
-    `SELECT r.*, a.title AS assembly_title, d.title AS drama_title,
+    `SELECT r.*, a.title AS assembly_title, d.id AS drama_id, d.title AS drama_title,
             e.code AS episode_code, e.title AS episode_title
        FROM assembly_renders r
        JOIN assemblies a ON a.id=r.assembly_id
        JOIN episodes e ON e.id=a.episode_id
        JOIN dramas d ON d.id=e.drama_id
+      ${dramaId ? "WHERE d.id=?" : ""}
       ORDER BY CASE WHEN r.status='queued' AND r.priority>0 THEN 0 WHEN r.status='running' THEN 1 ELSE 2 END,
                r.prioritized_at DESC, r.created_at DESC
       LIMIT ?`,
-    Math.max(1, Math.min(200, limit)),
+    ...(dramaId ? [dramaId] : []), Math.max(1, Math.min(200, limit)),
   );
   return rows.map((row) => ({
     ...publicRender(row),
+    dramaId: row.drama_id,
     assemblyTitle: row.assembly_title,
     dramaTitle: row.drama_title,
     episodeCode: row.episode_code,
@@ -845,6 +935,8 @@ async function renderAssembly(assemblyId: string, renderId: string): Promise<voi
   const edl = readEdl(assemblyRow);
   if (edl.clips.length === 0) throw new Error("没有可渲染片段");
   const episode = getEpisode(assemblyRow.episode_id);
+  const drama = episode ? getDrama(episode.dramaId) : undefined;
+  if (!episode || !drama) throw new Error("总装所属项目不存在");
   const clips = edl.clips.map((clip) => {
     const shot = getShot(clip.shotId);
     const asset = shot ? selectedAssets(shot.id, "video") : undefined;
@@ -858,11 +950,11 @@ async function renderAssembly(assemblyId: string, renderId: string): Promise<voi
     return { clip, asset, probe, sourceInMs, sourceOutMs, speed, durationMs: (sourceOutMs - sourceInMs) / speed };
   });
 
-  const tempDir = join(ASSET_DIR, "assembly", assemblyId, renderId);
+  const projectAssets = projectAssetDir(drama.id);
+  const tempDir = join(projectAssets, "assembly", assemblyId, renderId);
   mkdirSync(tempDir, { recursive: true });
-  const outputDir = join(ASSET_DIR, "assembly-exports");
+  const outputDir = join(projectAssets, "assembly-exports");
   mkdirSync(outputDir, { recursive: true });
-  const drama = episode ? getDrama(episode.dramaId) : undefined;
   const version = get<{ v: number }>(
     "SELECT COUNT(*) AS v FROM assembly_renders WHERE assembly_id=?",
     assemblyId,

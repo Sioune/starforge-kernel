@@ -16,7 +16,9 @@
     "profiles": "node src/cli/profiles.ts",
     "tunnel": "node scripts/tunnel.mjs",
     "seed:assets": "node scripts/seed-assets.mjs",
-    "rename:shot-images": "node scripts/rename-shot-images.ts"
+    "rename:shot-images": "node scripts/rename-shot-images.ts",
+    "pilot:cognition": "node scripts/pilot-character-cognition.ts",
+    "smoke": "node scripts/smoke.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",

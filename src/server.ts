@@ -1,10 +1,14 @@
 import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { readFile } from "node:fs/promises";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { join } from "node:path";
+import { DATA_DIR } from "./db.ts";
 import { REF_DIR, cleanupSelfHostedRefs } from "./reference-host.ts";
 import { api } from "./api.ts";
 import {
+  getJob,
   pruneQueuedDuplicateAutoRetries,
   recoverInterruptedLocalJobs,
   tick,
@@ -15,10 +19,29 @@ import {
 import { recoverInterruptedAssemblyRenders, tickAssemblyRender } from "./assembly/assembly.ts";
 import { recoverInterruptedSubtitleRenders, tickAssemblySubtitleRender } from "./assembly/subtitles.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
+import { listPendingRejectionRemediationReviews } from "./shots/rejection-remediation.ts";
 import { getReferenceHostConfig } from "./reference-host.ts";
 import { repairCharacterAssetRefPairs, repairShotAssetRefRoles } from "./assets/shot-refs.ts";
-import { repairStageOutfitFaceDependencies } from "./assets/asset-items.ts";
+import { repairApprovedAssetSelections, repairStageOutfitFaceDependencies } from "./assets/asset-items.ts";
 import { tickEpisodePipelines } from "./pipeline/episode-pipeline.ts";
+import {
+  assignJimengWorkerSlot,
+  compareJimengAutomationQueue,
+  freezeJimengTakeoverController,
+  listJimengBrowserTasks,
+  type JimengBrowserTask,
+  type JimengTakeoverController,
+  type JimengWorkerSlot,
+} from "./providers/adapters/jimeng-browser.ts";
+import { automationModeForDramaId } from "./workflow/automation-mode.ts";
+import {
+  listPendingDistributionTasks,
+  queueDueDistributionReconciliations,
+  recoverInterruptedDistributionTasks,
+  repairDistributionCoverBindings,
+  repairPendingDistributionMetadata,
+  repairDistributionSubtitleBindings,
+} from "./distribution/distribution.ts";
 
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
@@ -120,6 +143,14 @@ const laneLimits: Record<WorkerLane, number> = {
     readConcurrency("KERNEL_CODEX_IMAGE_CONCURRENCY", 2),
   ),
   "codex-asset-brief": readConcurrency("KERNEL_CODEX_ASSET_BRIEF_CONCURRENCY", 2),
+  "codex-keyframe-prompt": readConcurrency(
+    "KERNEL_CODEX_KEYFRAME_PROMPT_CONCURRENCY",
+    readConcurrency("KERNEL_CODEX_PROMPT_CONCURRENCY", 2),
+  ),
+  "codex-video-prompt": readConcurrency(
+    "KERNEL_CODEX_VIDEO_PROMPT_CONCURRENCY",
+    readConcurrency("KERNEL_CODEX_PROMPT_CONCURRENCY", 2),
+  ),
   "codex-prompt-writing": readConcurrency("KERNEL_CODEX_PROMPT_CONCURRENCY", 2),
   "codex-episode-resplit": readConcurrency(
     "KERNEL_CODEX_EPISODE_RESPLIT_CONCURRENCY",
@@ -131,22 +162,201 @@ const laneLimits: Record<WorkerLane, number> = {
   ),
   "codex-analysis": readConcurrency("KERNEL_CODEX_ANALYSIS_CONCURRENCY", 1),
   "browser-automation": readConcurrency("KERNEL_BROWSER_AUTOMATION_CONCURRENCY", 1),
-  external: readConcurrency("KERNEL_EXTERNAL_CONCURRENCY", 4),
+  "external-text": readConcurrency("KERNEL_EXTERNAL_TEXT_CONCURRENCY", 4),
+  "external-image": readConcurrency("KERNEL_EXTERNAL_IMAGE_CONCURRENCY", 4),
+  "external-video": readConcurrency("KERNEL_EXTERNAL_VIDEO_CONCURRENCY", 4),
+  "external-voice": readConcurrency("KERNEL_EXTERNAL_VOICE_CONCURRENCY", 2),
+  external: readConcurrency("KERNEL_EXTERNAL_CONCURRENCY", 2),
 };
 const laneActive = new Map<WorkerLane, number>(WORKER_LANES.map((lane) => [lane, 0]));
 
+const JIMENG_AUTO_TAKEOVER = process.env.KERNEL_JIMENG_AUTO_TAKEOVER !== "0";
+const JIMENG_AUTOMATION_PROJECT = process.env.KERNEL_JIMENG_AUTOMATION_PROJECT
+  ?? join(process.env.USERPROFILE ?? "C:\\Users\\赵元章", "Documents", "codex", "2026-09-14", "jimeng-browser-automation");
+const JIMENG_CODEX_TAKEOVER_MODEL = process.env.KERNEL_JIMENG_CODEX_TAKEOVER_MODEL
+  ?? process.env.KERNEL_JIMENG_TAKEOVER_MODEL
+  ?? "gpt-5.6-sol";
+// 即梦确认同账号最多允许两个并发。这里硬限制为 1..2，环境变量不能突破上限。
+const JIMENG_WORKER_COUNT = Math.min(2, Math.max(1, Number(process.env.KERNEL_JIMENG_WORKER_COUNT ?? 2) || 2));
+const JIMENG_TAKEOVER_CDP_PORT = Number(process.env.KERNEL_JIMENG_CDP_PORT ?? 9222) || 9222;
+const JIMENG_WORKERS: { slot: JimengWorkerSlot; cdpPort: number; profileDir: string }[] = [
+  { slot: "A" as const, cdpPort: JIMENG_TAKEOVER_CDP_PORT, profileDir: process.env.KERNEL_JIMENG_PROFILE_A ?? "chrome-profile" },
+  { slot: "B" as const, cdpPort: JIMENG_TAKEOVER_CDP_PORT + 1, profileDir: process.env.KERNEL_JIMENG_PROFILE_B ?? "chrome-profile-2" },
+].slice(0, JIMENG_WORKER_COUNT);
+const JIMENG_TAKEOVER_LOCK_DIR = join(DATA_DIR, "jimeng-takeover");
+const JIMENG_TAKEOVER_BASE_COOLDOWN_MS = 5 * 60_000;
+
+function takeoverLockPath(jobId: string): string {
+  return join(JIMENG_TAKEOVER_LOCK_DIR, `${jobId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
+}
+
+function readTakeoverLock(jobId: string): { attempts: number; lastAt: string } | null {
+  try {
+    const value = JSON.parse(readFileSync(takeoverLockPath(jobId), "utf8")) as { attempts?: unknown; lastAt?: unknown };
+    const attempts = Number(value.attempts ?? 0);
+    const lastAt = String(value.lastAt ?? "");
+    return Number.isFinite(attempts) && lastAt ? { attempts, lastAt } : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeTakeoverLock(jobId: string, attempts: number): void {
+  mkdirSync(JIMENG_TAKEOVER_LOCK_DIR, { recursive: true });
+  writeFileSync(takeoverLockPath(jobId), JSON.stringify({ attempts, lastAt: new Date().toISOString() }, null, 2));
+}
+
+function clearTakeoverLock(jobId: string): void {
+  try { rmSync(takeoverLockPath(jobId), { force: true }); } catch { /* 锁文件清理失败不影响任务 */ }
+}
+
+function jimengController(task: JimengBrowserTask): JimengTakeoverController {
+  if (task.controller) return task.controller;
+  // 兼容升级前已经落盘的在途任务；新任务全部在创建时固化 controller。
+  const job = getJob(task.jobId);
+  const mode = automationModeForDramaId(job?.dramaId);
+  const inferred: JimengTakeoverController = {
+    mode,
+    kind: mode === "codex" ? "codex-agent" : "deepseek-compatible",
+    label: mode === "codex" ? "Codex 智能接管（兼容旧任务）" : "DeepSeek 兼容规则接管（兼容旧任务）",
+    frozenAt: new Date().toISOString(),
+  };
+  // 将兼容推断立即落盘；后续即使用户切换项目模式，这个在途任务也不会换接管器。
+  return freezeJimengTakeoverController(task.id, inferred) ?? inferred;
+}
+
+function jimengTakeoverEligible(task: JimengBrowserTask): boolean {
+  if (task.automation.lease && Date.parse(task.automation.lease.expiresAt) > Date.now()) return false;
+  if (["awaiting_browser", "filling", "blocked_setup", "blocked_interference"].includes(task.state)) return true;
+  if (["submitted", "awaiting_collection", "collecting_result"].includes(task.state)) return true;
+  return (task.state === "awaiting_confirmation" || task.state === "auto_confirming")
+    && task.confirmationDecision !== "manual_required";
+}
+
+/**
+ * 即梦仍是同一条视频生成通道与同一个浏览器互斥队列；差异只在接管层：
+ * Codex 模式使用 Codex 智能体，DeepSeek 模式使用已验证的确定性 CDP/Playwright 流程，
+ * 后者不调用 Codex，从而继续遵守项目大模式的边界。
+ */
+function startJimengTakeover(
+  task: JimengBrowserTask,
+  worker: { slot: JimengWorkerSlot; cdpPort: number; profileDir: string },
+): void {
+  const jobId = task.id;
+  const projectDir = JIMENG_AUTOMATION_PROJECT;
+  const script = join(projectDir, "scripts", "start-takeover.ps1");
+  if (!existsSync(script)) {
+    console.error("[即梦接管] 找不到接管脚本", { script, projectDir });
+    return;
+  }
+  const controller = jimengController(task);
+  const args = [
+    "-NoProfile",
+    "-ExecutionPolicy", "Bypass",
+    "-File", script,
+    "-JobId", jobId,
+    "-ControllerMode", controller.kind === "codex-agent" ? "Codex" : "DeepSeekCompatible",
+    ...(controller.kind === "codex-agent" ? ["-Model", JIMENG_CODEX_TAKEOVER_MODEL] : []),
+    "-KernelApi", `http://${hostname}:${port}`,
+    "-CdpPort", String(worker.cdpPort),
+    "-WorkerSlot", worker.slot,
+    "-ProfileDir", worker.profileDir,
+  ];
+  const powershell = process.env.KERNEL_JIMENG_POWERSHELL ?? "pwsh.exe";
+  const child = spawn(powershell, args, {
+    cwd: projectDir,
+    windowsHide: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const prefix = `[即梦工作位 ${worker.slot} ${jobId}]`;
+  child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
+  child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
+  child.on("error", (error) => console.error(`${prefix} 启动失败`, error));
+  child.on("exit", (code) => {
+    console.log(`${prefix} 启动进程退出`, { code });
+    // 成功完成一个检查点后立即允许下一阶段接管；失败则保留退避锁，避免页面异常时死循环。
+    if (code === 0) clearTakeoverLock(jobId);
+  });
+  console.log(`${prefix} 已启动本机浏览器接管线程`, {
+    controller: controller.label,
+    model: controller.kind === "codex-agent" ? JIMENG_CODEX_TAKEOVER_MODEL : "deterministic-cdp",
+    workerSlot: worker.slot,
+    cdpPort: worker.cdpPort,
+    profileDir: worker.profileDir,
+  });
+}
+
+function pumpJimengTakeovers(): void {
+  if (!JIMENG_AUTO_TAKEOVER) return;
+  const active = listJimengBrowserTasks()
+    .filter((task) => !["completed", "failed", "cancelled", "awaiting_manual", "paused"].includes(task.state))
+    .filter((task) => !(task.state === "awaiting_confirmation" && task.confirmationDecision === "manual_required"))
+    .sort(compareJimengAutomationQueue);
+  const assigned = new Map<JimengWorkerSlot, JimengBrowserTask>();
+  const overflow: JimengBrowserTask[] = [];
+  const enabledSlots = new Set(JIMENG_WORKERS.map((worker) => worker.slot));
+
+  // 服务重启后优先恢复原工作位；重复/已停用的旧绑定重新进入空闲位分配。
+  for (const task of active) {
+    if (task.workerSlot && enabledSlots.has(task.workerSlot) && !assigned.has(task.workerSlot)) {
+      assigned.set(task.workerSlot, task);
+    } else {
+      overflow.push(task);
+    }
+  }
+  for (const worker of JIMENG_WORKERS) {
+    if (assigned.has(worker.slot)) continue;
+    const next = overflow.shift();
+    if (!next) break;
+    const persisted = assignJimengWorkerSlot(next.id, worker.slot);
+    if (persisted) assigned.set(worker.slot, persisted);
+  }
+
+  for (const worker of JIMENG_WORKERS) {
+    const task = assigned.get(worker.slot);
+    if (!task || !jimengTakeoverEligible(task)) continue;
+    const lock = readTakeoverLock(task.id);
+    if (lock) {
+      const elapsed = Date.now() - Date.parse(lock.lastAt);
+      const cooldown = Math.min(30 * 60_000, JIMENG_TAKEOVER_BASE_COOLDOWN_MS * 2 ** Math.max(0, lock.attempts - 1));
+      if (Number.isFinite(elapsed) && elapsed < cooldown) continue;
+    }
+    const attempts = (lock?.attempts ?? 0) + 1;
+    writeTakeoverLock(task.id, attempts);
+    startJimengTakeover(task, worker);
+  }
+}
+const repairedAssetSelections = repairApprovedAssetSelections();
+if (repairedAssetSelections > 0) console.log(`[内核] 已修复 ${repairedAssetSelections} 个已批准资产的选中状态`);
 const recoveredJobs = recoverInterruptedLocalJobs();
 if (recoveredJobs > 0) console.log(`[内核] 已恢复 ${recoveredJobs} 个被重启中断的本地任务`);
 const recoveredSubtitleRenders = recoverInterruptedSubtitleRenders();
 if (recoveredSubtitleRenders > 0) console.log(`[内核] 已恢复 ${recoveredSubtitleRenders} 个被重启中断的字幕渲染任务`);
 const recoveredAssemblyRenders = recoverInterruptedAssemblyRenders();
 if (recoveredAssemblyRenders > 0) console.log(`[内核] 已恢复 ${recoveredAssemblyRenders} 个被重启中断的总装渲染任务`);
+const recoveredDistributionTasks = recoverInterruptedDistributionTasks();
+if (recoveredDistributionTasks > 0) {
+  console.log(`[发行中心] 已释放 ${recoveredDistributionTasks} 个被重启中断的网页发行任务`);
+}
+const repairedDistributionMedia = repairDistributionSubtitleBindings();
+if (repairedDistributionMedia.rebound > 0 || repairedDistributionMedia.blocked > 0) {
+  console.log("[发行中心] 已校正快手字幕成片绑定", repairedDistributionMedia);
+}
+const repairedDistributionCovers = repairDistributionCoverBindings();
+if (repairedDistributionCovers.rebound > 0 || repairedDistributionCovers.invalid > 0) {
+  console.log("[发行中心] 已校正快手 3:4 封面绑定", repairedDistributionCovers);
+}
+const repairedDistributionMetadata = repairPendingDistributionMetadata();
+if (repairedDistributionMetadata > 0) {
+  console.log(`[发行中心] 已同步 ${repairedDistributionMetadata} 个待发行任务的作品标题与描述`);
+}
 const prunedDuplicateRetries = pruneQueuedDuplicateAutoRetries();
 if (prunedDuplicateRetries > 0) console.log(`[内核] 已清理 ${prunedDuplicateRetries} 个重复排队的自动修正任务`);
 console.log(
   "[内核] 并发智能体池",
   Object.fromEntries(WORKER_LANES.map((lane) => [WORKER_LANE_LABELS[lane], laneLimits[lane]])),
 );
+console.log("[内核] 即梦网页双工作位", JIMENG_WORKERS);
 
 function pumpLane(lane: WorkerLane) {
   const vacancies = laneLimits[lane] - (laneActive.get(lane) ?? 0);
@@ -163,7 +373,137 @@ function pumpAllLanes() {
 }
 
 setInterval(pumpAllLanes, tickMs);
+
+// 即梦网页任务不属于 DeepSeek/Codex 模型模式；它始终由独立本机浏览器接管线程推进。
+setInterval(pumpJimengTakeovers, Math.max(3_000, tickMs));
+pumpJimengTakeovers();
 pumpAllLanes();
+
+// 平台发行使用独立 Chrome Profile，与即梦两个工作位完全隔离。快手先保持单线程：
+// 一个账号的发布页有草稿状态，串行才能保证成片、文案和最终确认不会串单。
+let kuaishouPublisherBusy = false;
+function pumpKuaishouPublisher(): void {
+  if (kuaishouPublisherBusy) return;
+  queueDueDistributionReconciliations();
+  const task = listPendingDistributionTasks(1, "kuaishou")[0];
+  if (!task) return;
+  kuaishouPublisherBusy = true;
+  const script = join(process.cwd(), "scripts", "run-kuaishou-task.ps1");
+  const powershell = process.env.KERNEL_KUAISHOU_POWERSHELL ?? "pwsh.exe";
+  const cdpPort = Number(process.env.KERNEL_KUAISHOU_CDP_PORT ?? 9330) || 9330;
+  const profileDir = process.env.KERNEL_KUAISHOU_PROFILE ?? "data\\browser-profiles\\kuaishou";
+  const child = spawn(powershell, [
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
+    "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
+  ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const prefix = `[快手发行 ${task.id}]`;
+  child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
+  child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
+  child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); kuaishouPublisherBusy = false; });
+  child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); kuaishouPublisherBusy = false; });
+}
+setInterval(pumpKuaishouPublisher, Math.max(3_000, tickMs));
+pumpKuaishouPublisher();
+
+// 小红书使用完全独立的浏览器 Profile、CDP 端口和串行队列，避免与快手草稿互相污染。
+let xiaohongshuPublisherBusy = false;
+function pumpXiaohongshuPublisher(): void {
+  if (xiaohongshuPublisherBusy) return;
+  const task = listPendingDistributionTasks(1, "xiaohongshu")[0];
+  if (!task) return;
+  xiaohongshuPublisherBusy = true;
+  const script = join(process.cwd(), "scripts", "run-xiaohongshu-task.ps1");
+  const powershell = process.env.KERNEL_XIAOHONGSHU_POWERSHELL ?? "pwsh.exe";
+  const cdpPort = Number(process.env.KERNEL_XIAOHONGSHU_CDP_PORT ?? 9340) || 9340;
+  const profileDir = process.env.KERNEL_XIAOHONGSHU_PROFILE ?? "data\\browser-profiles\\xiaohongshu";
+  const child = spawn(powershell, [
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
+    "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
+  ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const prefix = `[小红书发行 ${task.id}]`;
+  child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
+  child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
+  child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); xiaohongshuPublisherBusy = false; });
+  child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); xiaohongshuPublisherBusy = false; });
+}
+setInterval(pumpXiaohongshuPublisher, Math.max(3_000, tickMs));
+pumpXiaohongshuPublisher();
+
+// 抖音拥有第三套独立 Chrome Profile、CDP 端口和严格串行队列。它不与
+// 快手、小红书或即梦共享工作页，Kernel 页面切换也不会影响接管进程。
+let douyinPublisherBusy = false;
+function pumpDouyinPublisher(): void {
+  if (douyinPublisherBusy) return;
+  const task = listPendingDistributionTasks(1, "douyin")[0];
+  if (!task) return;
+  douyinPublisherBusy = true;
+  const script = join(process.cwd(), "scripts", "run-douyin-task.ps1");
+  const powershell = process.env.KERNEL_DOUYIN_POWERSHELL ?? "pwsh.exe";
+  const cdpPort = Number(process.env.KERNEL_DOUYIN_CDP_PORT ?? 9350) || 9350;
+  const profileRoot = process.env.KERNEL_DOUYIN_PROFILE_ROOT ?? process.env.KERNEL_DOUYIN_PROFILE ?? "data\\browser-profiles\\douyin";
+  const profileDir = join(profileRoot, task.dramaId);
+  const child = spawn(powershell, [
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
+    "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
+  ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const prefix = `[抖音发行 ${task.id}]`;
+  child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
+  child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
+  child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); douyinPublisherBusy = false; });
+  child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); douyinPublisherBusy = false; });
+}
+setInterval(pumpDouyinPublisher, Math.max(3_000, tickMs));
+pumpDouyinPublisher();
+
+// 哔哩哔哩使用第四套独立 Chrome Profile、CDP 端口和严格串行队列。
+// Profile 按 dramaId 分目录，避免多部剧的账号、草稿、封面和回执互相污染。
+let bilibiliPublisherBusy = false;
+function pumpBilibiliPublisher(): void {
+  if (bilibiliPublisherBusy) return;
+  const task = listPendingDistributionTasks(1, "bilibili")[0];
+  if (!task) return;
+  bilibiliPublisherBusy = true;
+  const script = join(process.cwd(), "scripts", "run-bilibili-task.ps1");
+  const powershell = process.env.KERNEL_BILIBILI_POWERSHELL ?? "pwsh.exe";
+  const cdpPort = Number(process.env.KERNEL_BILIBILI_CDP_PORT ?? 9360) || 9360;
+  const profileRoot = process.env.KERNEL_BILIBILI_PROFILE_ROOT ?? process.env.KERNEL_BILIBILI_PROFILE ?? "data\\browser-profiles\\bilibili";
+  const profileDir = join(profileRoot, task.dramaId);
+  const child = spawn(powershell, [
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script,
+    "-TaskId", task.id, "-KernelApi", `http://${hostname}:${port}`,
+    "-CdpPort", String(cdpPort), "-ProfileDir", profileDir,
+  ], { cwd: process.cwd(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  const prefix = `[哔哩哔哩发行 ${task.id}]`;
+  child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
+  child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
+  child.on("error", (error) => { console.error(`${prefix} 启动失败`, error); bilibiliPublisherBusy = false; });
+  child.on("exit", (code) => { console.log(`${prefix} 接管结束`, { code }); bilibiliPublisherBusy = false; });
+}
+setInterval(pumpBilibiliPublisher, Math.max(3_000, tickMs));
+pumpBilibiliPublisher();
+
+// 提示词写作任务完成后，即使页面已关闭也要自动执行驳回吸收审计与一次定向返工。
+let remediationReviewBusy = false;
+setInterval(async () => {
+  if (remediationReviewBusy) return;
+  remediationReviewBusy = true;
+  try {
+    const pending = listPendingRejectionRemediationReviews(2);
+    for (const item of pending) {
+      const response = await fetch(
+        `http://${hostname}:${port}/api/shots/${encodeURIComponent(item.shotId)}/write-prompt/codex/${encodeURIComponent(item.jobId)}`,
+      );
+      if (!response.ok) console.error("[驳回修复] 自动审计请求失败", item, response.status);
+    }
+  } catch (error) {
+    console.error("[驳回修复] 自动审计出错", error);
+  } finally {
+    remediationReviewBusy = false;
+  }
+}, tickMs);
 
 // 剧集流水线只负责推进持久化检查点；具体 AI / 生图 / 生视频仍进入上面的专属任务池。
 // 页面关闭不会影响它，服务重启后也会从 episode_pipelines 的检查点继续。

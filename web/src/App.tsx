@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { api, type Asset, type AssetCandidate, type AssetCategory, type AssetDesignBrief, type AssetItem, type CostCurrencyAmount, type CostGroup, type CostMetrics, type Drama, type Episode, type EpisodePipeline, type ImportPreview, type ImportResult, type JimengBrowserTask, type Job, type Profile, type AssetEvent, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type EpisodeMountPlan, type MountedEntity, type PromptPanel, type ReferenceHostConfig, type ReferencePackingResponse, type ShotAssetRef, type Rejection, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
+import { Component, createContext, startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
+import { api, type Asset, type AssetCandidate, type AssetCategory, type AssetItem, type CostCurrencyAmount, type CostGroup, type CostMetrics, type Drama, type Episode, type EpisodeSummary, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type ImportPreview, type ImportResult, type JimengBrowserTask, type Job, type Profile, type AssetEvent, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type EpisodeMountPlan, type MountedEntity, type ProductionContract, type PromptPanel, type ReferenceHostConfig, type ReferencePackingResponse, type ShotAssetRef, type Rejection, type RejectionRemediationCycle, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotNav, type ShotReference } from "./api.ts";
 import { AssemblyDetailView, AssemblyOverview } from "./AssemblyView.tsx";
+import { DistributionCenter } from "./DistributionCenter.tsx";
+import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode, type WorkflowPreferenceKey } from "../../src/shared/automation-mode.ts";
 
 // ── 极简 hash 路由 ────────────────────────────────────────────────
 type Route =
@@ -10,19 +12,29 @@ type Route =
   | { name: "shot"; id: string; reviewJobId?: string }
   | { name: "assembly" }
   | { name: "assemblyDetail"; id: string }
+  | { name: "distribution" }
   | { name: "tasks" }
   | { name: "profiles" }
   | { name: "assets" }
   | { name: "asset"; id: string; reviewJobId?: string }
-  | { name: "entity"; kind: string; code: string };
+  | { name: "entity"; kind: string; code: string; dramaId?: string };
 
 function parseHash(): Route {
   const hash = location.hash.replace(/^#\/?/, "");
   const parts = hash.split("/").filter(Boolean);
+  if (parts[0] === "drama" && parts[1] && parts[2] === "entity" && parts[3] && parts[4]) {
+    return {
+      name: "entity",
+      dramaId: parts[1],
+      kind: decodeURIComponent(parts[3]),
+      code: decodeURIComponent(parts[4]),
+    };
+  }
   if (parts[0] === "tasks") return { name: "tasks" };
   if (parts[0] === "profiles") return { name: "profiles" };
   if (parts[0] === "assembly" && parts[1]) return { name: "assemblyDetail", id: parts[1] };
   if (parts[0] === "assembly") return { name: "assembly" };
+  if (parts[0] === "distribution") return { name: "distribution" };
   if (parts[0] === "entity" && parts[1] && parts[2]) {
     return { name: "entity", kind: decodeURIComponent(parts[1]), code: decodeURIComponent(parts[2]) };
   }
@@ -47,7 +59,7 @@ function parseHash(): Route {
 function useRoute(): Route {
   const [route, setRoute] = useState<Route>(parseHash);
   useEffect(() => {
-    const onHash = () => setRoute(parseHash());
+    const onHash = () => startTransition(() => setRoute(parseHash()));
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -58,31 +70,106 @@ function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
+  const requestId = useRef(0);
+  const loadRef = useRef(load);
+  loadRef.current = load;
+
   const reload = useCallback(() => {
+    const id = ++requestId.current;
     setLoading(true);
-    load()
-      .then((value) => { setData(value); setError(""); })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setLoading(false));
+    loadRef.current()
+      .then((value) => {
+        if (id !== requestId.current) return;
+        setData(value);
+        setError("");
+      })
+      .catch((e: unknown) => {
+        if (id === requestId.current) setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (id === requestId.current) setLoading(false);
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
-  useEffect(reload, [reload]);
+
+  useEffect(() => {
+    reload();
+    return () => { requestId.current += 1; };
+  }, [reload]);
+
   return { data, error, loading, reload };
 }
+
+class AppErrorBoundary extends Component<{ children: ReactNode; resetKey: string }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error("[星火内核] 页面组件异常", error, info);
+  }
+
+  componentDidUpdate(previous: { resetKey: string }) {
+    if (previous.resetKey !== this.props.resetKey && this.state.error) {
+      this.setState({ error: null });
+    }
+  }
+
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="card" style={{ margin: "24px auto", maxWidth: 760, borderColor: "#7a3d3d" }}>
+        <h2 style={{ marginTop: 0 }}>当前页面加载失败，系统没有退出</h2>
+        <p className="hint">侧边栏和工作区仍然保留。可以先重载此页；已保存的任务和素材不会受影响。</p>
+        <pre style={{ whiteSpace: "pre-wrap", color: "#e8a0a0", fontSize: 12 }}>{this.state.error.message}</pre>
+        <div className="row" style={{ marginTop: 14 }}>
+          <button className="primary" onClick={() => this.setState({ error: null })}>重试当前页面</button>
+          <button onClick={() => location.reload()}>重新加载工作台</button>
+        </div>
+      </div>
+    );
+  }
+}
+
+type ProjectScope = {
+  dramaId: string;
+  enginePreferences: Record<string, string>;
+  setEnginePreference: (key: string, value: string) => void;
+};
+
+const ProjectScopeContext = createContext<ProjectScope>({
+  dramaId: "",
+  enginePreferences: {},
+  setEnginePreference: () => {},
+});
 
 /**
  * 各工作流分别记住最后一次手动选择的 AI 通路。
  * 空字符串代表“自动选择”，它本身也是一个应被持久化的明确选择。
  */
+function profilesForMode<T extends { adapter: string }>(profiles: T[], mode: AutomationMode, capability: "text" | "image"): T[] {
+  return profiles.filter((profile) => modeAllowsAdapter(mode, capability, profile.adapter));
+}
+
 function useEnginePreference(key: string, fallback = ""): [string, (value: string) => void] {
+  const project = useContext(ProjectScopeContext);
   const [value, setValue] = useState(() => {
-    try { return localStorage.getItem(key) ?? fallback; }
+    try { return project.dramaId ? (project.enginePreferences[key] ?? fallback) : (localStorage.getItem(key) ?? fallback); }
     catch { return fallback; }
   });
+  useEffect(() => {
+    try { setValue(project.dramaId ? (project.enginePreferences[key] ?? fallback) : (localStorage.getItem(key) ?? fallback)); }
+    catch { setValue(project.enginePreferences[key] ?? fallback); }
+  }, [project.dramaId, project.enginePreferences[key], key, fallback]);
   const update = useCallback((next: string) => {
     setValue(next);
-    try { localStorage.setItem(key, next); } catch { /* 浏览器禁用存储时仍保留本次页面状态 */ }
-  }, [key]);
+    if (project.dramaId) project.setEnginePreference(key, next);
+    else {
+      try { localStorage.setItem(key, next); } catch { /* 无项目上下文时只保留本次页面状态 */ }
+    }
+  }, [key, project.dramaId, project.setEnginePreference]);
   return [value, update];
 }
 
@@ -91,6 +178,8 @@ type EngineTaskRole =
   | "asset-mount"
   | "asset-brief"
   | "prompt-writing"
+  | "keyframe-prompt-writing"
+  | "video-prompt-writing"
   | "keyframe-image"
   | "asset-candidate-image"
   | "video-generation";
@@ -102,6 +191,8 @@ const ENGINE_TASK_ROLE_LABEL: Record<EngineTaskRole, string> = {
   "asset-mount": "资产挂载智能体",
   "asset-brief": "资产设定智能体",
   "prompt-writing": "提示词写作智能体",
+  "keyframe-prompt-writing": "关键帧提示词智能体",
+  "video-prompt-writing": "视频提示词智能体",
   "keyframe-image": "关键帧总图智能体",
   "asset-candidate-image": "资产候选生图智能体",
   "video-generation": "视频生成通道",
@@ -169,6 +260,80 @@ function ReferencePackingPreviewCard({ result, error }: {
   );
 }
 
+function RejectionRemediationNotice({
+  cycle,
+  onRetry,
+  busy,
+}: {
+  cycle: RejectionRemediationCycle;
+  onRetry?: () => void;
+  busy?: boolean;
+}) {
+  const missing = cycle.audit.missing ?? [];
+  const isError = cycle.status === "audit_failed" || cycle.status === "failed";
+  const title = cycle.status === "audit_failed"
+    ? "驳回理由未被完全吸收，已拦截"
+    : cycle.status === "failed"
+      ? "驳回修复未完成"
+      : cycle.status === "ready"
+        ? "已通过驳回吸收审计"
+        : cycle.status === "applied"
+          ? "驳回修复提示词已应用"
+          : "关键帧提示词正在自动重写";
+  const detail = cycle.status === "ready"
+    ? "请复核下方新提示词并保存，然后再生成关键帧总图。未经审计的新提示词不会自动覆盖旧版本。"
+    : cycle.status === "applied"
+      ? "下一步请重新生成并优选关键帧总图；涉及视频驳回时，还应基于新关键帧重写视频提示词。"
+      : cycle.status === "audit_failed" || cycle.status === "failed"
+        ? (cycle.audit.summary || "独立审计没有通过，请按缺失项处理后重试。")
+        : "系统已把驳回理由逐条转成强制画面修复项，并会在模型产出后做独立吸收审计；未通过会自动返工一次。";
+  return (
+    <div className={`remediation-notice${isError ? " is-error" : cycle.status === "ready" || cycle.status === "applied" ? " is-ready" : " is-running"}`}>
+      <div className="remediation-notice-head">
+        <strong>{title}</strong>
+        <span className="tag">{cycle.rejectionSnapshot.length} 条驳回理由</span>
+        <span className="hint">周期 {cycle.id}</span>
+      </div>
+      <p>{detail}</p>
+      {cycle.audit.assetCooperation && (
+        cycle.audit.assetCooperation.requested > 0
+        || cycle.audit.assetCooperation.createdItems > 0
+        || cycle.audit.assetCooperation.addedRefs > 0
+        || cycle.audit.assetCooperation.skipped.length > 0
+      ) && (
+        <div className="remediation-assets">
+          <strong>资产自动配合</strong>
+          <span>
+            发现 {cycle.audit.assetCooperation.requested} 项资产缺口，
+            新建 {cycle.audit.assetCooperation.createdItems} 条，
+            新增挂载 {cycle.audit.assetCooperation.addedRefs} 条。
+          </span>
+          {cycle.audit.assetCooperation.createdUids.length > 0 && (
+            <span>新建占位：{cycle.audit.assetCooperation.createdUids.join("、")}。仅补齐设定和引用，未自动生图；请先审批这些资产，再生成关键帧总图。</span>
+          )}
+          {cycle.audit.assetCooperation.skipped.length > 0 && (
+            <span className="is-error">未补齐：{cycle.audit.assetCooperation.skipped.map((item) => `${item.name}（${item.reason}）`).join("；")}</span>
+          )}
+        </div>
+      )}
+      {missing.length > 0 && (
+        <ul>
+          {missing.map((item) => (
+            <li key={item.rejectionId}>
+              <b>{item.rejectionId}</b>：{item.missingInstruction || item.evidence || "需要补写具体可执行的画面约束"}
+            </li>
+          ))}
+        </ul>
+      )}
+      {isError && onRetry && (
+        <button className="primary" disabled={busy} onClick={onRetry}>
+          {busy ? "重启中…" : "重新执行驳回修复"}
+        </button>
+      )}
+    </div>
+  );
+}
+
 type JobNotice = {
   noticeId: string;
   job: Job;
@@ -185,14 +350,14 @@ type SubtitleNotice = {
 };
 
 function jobResultLabel(job: Job): string {
-  if (job.reviewKind === "keyframe-prompt") return "Codex 关键帧提示词";
+  if (job.reviewKind === "keyframe-prompt") return "关键帧提示词写作（不是生图）";
   if (job.reviewKind === "video-prompt") return "Codex 视频提示词";
   if (job.reviewKind === "asset-brief") return "AI 资产设定";
   if (job.reviewKind === "episode-resplit") return "正式分镜 · 对白优先";
   if (job.reviewKind === "asset-mount") return "AI 分析并挂载资产";
   if (job.targetType === "asset-item" && job.adapter === "codex-image-agent") return "Codex 资产候选";
   if (job.targetType === "asset-item") return "资产候选";
-  if (job.adapter === "codex-image-agent") return "Codex 关键帧总图";
+  if (job.adapter === "codex-image-agent") return "Codex 关键帧总图生成";
   if (job.adapter === "codex-agent") return "Codex 智能体方案";
   if (job.capability === "video") return "视频";
   if (job.capability === "image") return "关键帧总图";
@@ -202,11 +367,17 @@ function jobResultLabel(job: Job): string {
 function jobTargetHref(job: Job): string | null {
   if (job.targetType === "shot" && job.reviewKind) return `#/shot/${job.targetId}/review/${job.id}`;
   if (job.targetType === "shot") return `#/shot/${job.targetId}`;
-  if (job.targetType === "asset-item" && job.reviewKind === "asset-brief") return `#/asset/${job.targetId}/review/${job.id}`;
+  if (job.targetType === "asset-item" && job.reviewKind === "asset-brief") return `#/asset/${job.targetId}`;
   if (job.targetType === "asset-item") return `#/asset/${job.targetId}`;
   if (job.targetType === "episode" && job.reviewKind) return `#/episode/${job.targetId}/review/${job.id}`;
   if (job.targetType === "episode") return `#/episode/${job.targetId}`;
   return null;
+}
+
+function completedJobAction(job: Job): string {
+  if (job.status === "failed") return "查看原因";
+  if (job.reviewKind === "asset-brief") return "查看已批准设定";
+  return job.reviewKind ? "去审核" : "查看结果";
 }
 
 /**
@@ -263,6 +434,12 @@ function queuePriorityCompare(
   return Date.parse(b.createdAt) - Date.parse(a.createdAt);
 }
 
+/** 悬停剧集时预热轻量导航与完整详情，点击后直接命中 api 层的 in-flight/短缓存。 */
+function prefetchEpisodeNavigation(episodeId: string) {
+  void api.episodeNav(episodeId).catch(() => {});
+  void api.episode(episodeId).catch(() => {});
+}
+
 function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const [notices, setNotices] = useState<JobNotice[]>([]);
   const [assemblyNotices, setAssemblyNotices] = useState<AssemblyNotice[]>([]);
@@ -273,6 +450,8 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const [completedAssemblyRenders, setCompletedAssemblyRenders] = useState<AssemblyRenderFeedItem[]>([]);
   const [activeSubtitleTracks, setActiveSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
   const [completedSubtitleTracks, setCompletedSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
+  const [activeDistributionTasks, setActiveDistributionTasks] = useState<DistributionTask[]>([]);
+  const [completedDistributionTasks, setCompletedDistributionTasks] = useState<DistributionTask[]>([]);
   const [activePanelOpen, setActivePanelOpen] = useState(false);
   const [taskCenterTab, setTaskCenterTab] = useState<"active" | "completed">("completed");
   const [cancellingJobIds, setCancellingJobIds] = useState<Set<string>>(() => new Set());
@@ -283,6 +462,10 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const initializedRef = useRef(false);
   const assemblyInitializedRef = useRef(false);
   const subtitleInitializedRef = useRef(false);
+  const jobFeedKeyRef = useRef("");
+  const assemblyFeedKeyRef = useRef("");
+  const subtitleFeedKeyRef = useRef("");
+  const distributionFeedKeyRef = useRef("");
 
   const dismiss = useCallback((noticeId: string) => {
     setNotices((current) => current.filter((notice) => notice.noticeId !== noticeId));
@@ -354,11 +537,12 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
 
     const poll = async () => {
       try {
-        const [activeJobResult, completedJobResult, assemblyResult, subtitleResult] = await Promise.allSettled([
-          api.jobs(undefined, 250, "active"),
-          api.jobs(undefined, 100, "completed"),
+        const [activeJobResult, completedJobResult, assemblyResult, subtitleResult, distributionResult] = await Promise.allSettled([
+          api.jobs(undefined, 100, "active"),
+          api.jobs(undefined, 25, "completed"),
           api.assemblyRenderFeed(50),
           api.assemblySubtitleFeed(50),
+          api.distributionTasks(),
         ]);
         if (stopped) return;
 
@@ -366,8 +550,11 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
           // 同时追踪剧集、分镜和资产任务，避免切页后错过 Codex 分镜拆解、资产挂载及生成任务。
           const relevantJobs = [...activeJobResult.value.jobs, ...completedJobResult.value.jobs]
             .filter((job) => job.targetType === "episode" || job.targetType === "shot" || job.targetType === "asset-item");
-          const nextStatuses = new Map(relevantJobs.map((job) => [job.id, job.status]));
-          for (const job of relevantJobs) {
+          // 先把首轮任务与自动修正子任务合成一条业务任务，再判断完成状态。
+          // 否则父任务刚结束、子任务仍在运行时，父任务会错误进入“已完成”。
+          const logicalJobs = collapseLogicalJobs(relevantJobs);
+          const nextStatuses = new Map(logicalJobs.map((job) => [job.id, job.status]));
+          for (const job of logicalJobs) {
             const previous = knownStatusRef.current.get(job.id);
             const terminal = job.status === "succeeded" || job.status === "failed" || job.status === "cancelled";
             const becameTerminal = terminal && previous !== job.status;
@@ -375,13 +562,21 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
           }
           knownStatusRef.current = nextStatuses;
           initializedRef.current = true;
-          setActiveJobs(collapseLogicalJobs(
-            relevantJobs.filter((job) => job.status === "queued" || job.status === "running"),
+          const nextActiveJobs = collapseLogicalJobs(
+            logicalJobs.filter((job) => job.status === "queued" || job.status === "running"),
             true,
-          ));
-          setCompletedJobs(collapseLogicalJobs(
-            relevantJobs.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled"),
-          ));
+          );
+          const nextCompletedJobs = collapseLogicalJobs(
+            logicalJobs.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled"),
+          );
+          const nextFeedKey = [...nextActiveJobs, ...nextCompletedJobs]
+            .map((job) => `${job.id}:${job.status}:${job.progress ?? ""}:${job.pinned ? 1 : 0}`)
+            .join("|");
+          if (nextFeedKey !== jobFeedKeyRef.current) {
+            jobFeedKeyRef.current = nextFeedKey;
+            setActiveJobs(nextActiveJobs);
+            setCompletedJobs(nextCompletedJobs);
+          }
         }
 
         if (assemblyResult.status === "fulfilled") {
@@ -399,8 +594,16 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
           }
           knownAssemblyStatusRef.current = nextStatuses;
           assemblyInitializedRef.current = true;
-          setActiveAssemblyRenders(renders.filter((render) => render.status === "queued" || render.status === "running"));
-          setCompletedAssemblyRenders(renders.filter((render) => render.status === "succeeded" || render.status === "failed"));
+          const nextActiveRenders = renders.filter((render) => render.status === "queued" || render.status === "running");
+          const nextCompletedRenders = renders.filter((render) => render.status === "succeeded" || render.status === "failed");
+          const nextAssemblyKey = [...nextActiveRenders, ...nextCompletedRenders]
+            .map((render) => `${render.id}:${render.status}:${render.progress ?? ""}`)
+            .join("|");
+          if (nextAssemblyKey !== assemblyFeedKeyRef.current) {
+            assemblyFeedKeyRef.current = nextAssemblyKey;
+            setActiveAssemblyRenders(nextActiveRenders);
+            setCompletedAssemblyRenders(nextCompletedRenders);
+          }
         }
 
         if (subtitleResult.status === "fulfilled") {
@@ -416,13 +619,39 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
           }
           knownSubtitleStatusRef.current = nextStatuses;
           subtitleInitializedRef.current = true;
-          setActiveSubtitleTracks(tracks.filter((track) => track.status === "queued" || track.status === "running"));
-          setCompletedSubtitleTracks(tracks.filter((track) => track.status === "draft" || track.status === "succeeded" || track.status === "failed"));
+          const nextActiveTracks = tracks.filter((track) => track.status === "queued" || track.status === "running");
+          const nextCompletedTracks = tracks.filter((track) => track.status === "draft" || track.status === "succeeded" || track.status === "failed");
+          const nextSubtitleKey = [...nextActiveTracks, ...nextCompletedTracks]
+            .map((track) => `${track.id}:${track.status}:${track.progress ?? ""}`)
+            .join("|");
+          if (nextSubtitleKey !== subtitleFeedKeyRef.current) {
+            subtitleFeedKeyRef.current = nextSubtitleKey;
+            setActiveSubtitleTracks(nextActiveTracks);
+            setCompletedSubtitleTracks(nextCompletedTracks);
+          }
+        }
+
+        if (distributionResult.status === "fulfilled") {
+          const tasks = distributionResult.value.tasks;
+          const activeStatuses = new Set(["queued_prepare", "preparing", "awaiting_confirmation", "queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled", "rejected", "needs_revision"]);
+          const nextActive = tasks.filter((task) => activeStatuses.has(task.status));
+          const nextCompleted = tasks.filter((task) => task.status === "published" || task.status === "failed" || task.status === "cancelled");
+          const nextKey = [...nextActive, ...nextCompleted]
+            .map((task) => `${task.id}:${task.status}:${task.updatedAt}`)
+            .join("|");
+          if (nextKey !== distributionFeedKeyRef.current) {
+            distributionFeedKeyRef.current = nextKey;
+            setActiveDistributionTasks(nextActive);
+            setCompletedDistributionTasks(nextCompleted);
+          }
         }
       } catch {
         // 后台监视不能影响主工作流；下一次轮询自动重试。
       } finally {
-        if (!stopped) timer = window.setTimeout(() => void poll(), 2000);
+        if (!stopped) {
+          const delay = document.visibilityState === "hidden" ? 15_000 : 5_000;
+          timer = window.setTimeout(() => void poll(), delay);
+        }
       }
     };
 
@@ -486,7 +715,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
     }
   }, []);
 
-  const activeCount = activeJobs.length + activeAssemblyRenders.length + activeSubtitleTracks.length;
+  const activeCount = activeJobs.length + activeAssemblyRenders.length + activeSubtitleTracks.length + activeDistributionTasks.length;
   const completedTasks = useMemo(() => [
     ...completedJobs.map((job) => ({
       id: `job:${job.id}`,
@@ -497,7 +726,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
       status: job.status as "succeeded" | "failed" | "cancelled",
       finishedAt: job.finishedAt ?? job.createdAt,
       href: jobTargetHref(job),
-      action: job.status === "failed" ? "查看原因" : job.reviewKind ? "去审核" : "查看结果",
+      action: completedJobAction(job),
       error: job.error?.message ?? null,
     })),
     ...completedAssemblyRenders.map((render) => ({
@@ -524,7 +753,19 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
       action: track.status === "failed" ? "查看原因" : track.status === "draft" ? "校对字幕" : "查看字幕版",
       error: track.error?.message ?? null,
     })),
-  ].sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt)).slice(0, 50), [completedJobs, completedAssemblyRenders, completedSubtitleTracks]);
+    ...completedDistributionTasks.map((task) => ({
+      id: `distribution:${task.id}`,
+      title: `${distributionPlatformLabel(task)}平台发行`,
+      target: `${task.dramaTitle} · ${task.episodeCode} ${task.episodeTitle}`,
+      taskNumber: task.id,
+      meta: DISTRIBUTION_STATUS_LABEL[task.status],
+      status: (task.status === "published" ? "succeeded" : task.status) as "succeeded" | "failed" | "cancelled",
+      finishedAt: task.publishedAt ?? task.updatedAt,
+      href: "#/distribution",
+      action: task.status === "failed" ? "查看原因" : "查看发行记录",
+      error: task.error?.message ?? null,
+    })),
+  ].sort((a, b) => Date.parse(b.finishedAt) - Date.parse(a.finishedAt)).slice(0, 50), [completedJobs, completedAssemblyRenders, completedDistributionTasks, completedSubtitleTracks]);
   const completedCount = completedTasks.length;
 
   useEffect(() => {
@@ -667,6 +908,28 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
                   </div>
                 </div>
               ))}
+              {taskCenterTab === "active" && activeDistributionTasks.map((task) => (
+                <div key={task.id} className="job-running-item">
+                  <div className="job-running-main">
+                    <div className="job-running-item-head">
+                      <strong>{distributionPlatformLabel(task)}平台发行</strong>
+                      <span className={`job-running-status ${distributionTaskCenterStatus(task)}`}>{DISTRIBUTION_STATUS_LABEL[task.status]}</span>
+                    </div>
+                    <div className="job-running-target">{task.dramaTitle} · {task.episodeCode} {task.episodeTitle}</div>
+                    <div className="job-running-meta">
+                      <span className="job-task-id" title={task.id}>任务编号 {task.id}</span>
+                      <span>字幕成片</span>
+                      <span>{task.platform === "bilibili"
+                        ? task.cover?.valid && task.coverLandscape?.valid ? "4:3 + 16:9 双封面已绑定" : "双封面待处理"
+                        : task.cover?.valid ? "3:4 封面已绑定" : "封面待处理"}</span>
+                      {distributionTaskProgress(task) !== null && <span>进度 {Math.round(distributionTaskProgress(task)! * 100)}%</span>}
+                    </div>
+                  </div>
+                  <div className="job-running-actions">
+                    <a className="job-running-action" href="#/distribution" onClick={() => setActivePanelOpen(false)}>{task.status === "awaiting_confirmation" ? "查看自动复核" : task.status === "platform_scheduled" ? "查看定时状态" : task.status === "platform_reviewing" ? "查看审核状态" : task.status === "rejected" || task.status === "needs_revision" ? "查看退回要求" : "查看任务"}</a>
+                  </div>
+                </div>
+              ))}
               {taskCenterTab === "completed" && completedCount === 0 && (
                 <div className="job-center-empty">还没有已完成的后台任务</div>
               )}
@@ -743,7 +1006,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
         return (
           <div key={noticeId} className={`job-toast ${failed ? "failed" : "succeeded"}`} role="status">
             <div className="job-toast-main">
-              <div className="job-toast-kicker">{failed ? "任务失败" : "任务完成，等待审核"}</div>
+              <div className="job-toast-kicker">{failed ? "任务失败" : job.reviewKind === "asset-brief" ? "任务完成，已自动批准" : "任务完成，等待审核"}</div>
               <strong>{jobResultLabel(job)}{failed ? "生成失败" : "已生成"}</strong>
               <div className="job-toast-target">{job.targetLabel ?? `任务目标 ${job.targetId}`}</div>
               <div className="job-task-id" title={job.id}>任务编号 {job.id}</div>
@@ -752,7 +1015,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
             <div className="job-toast-actions">
               {jobTargetHref(job) && (
                 <a className="job-toast-action" href={jobTargetHref(job)!} onClick={() => dismiss(noticeId)}>
-                  {failed ? "查看原因" : "去审核"}
+                  {completedJobAction(job)}
                 </a>
               )}
               <button className="job-toast-close" aria-label="关闭通知" onClick={() => dismiss(noticeId)}>×</button>
@@ -764,8 +1027,8 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   );
 }
 
-type TaskCenterCategory = "planning" | "assets" | "prompts" | "keyframes" | "video" | "assembly" | "other";
-type TaskCenterStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+type TaskCenterCategory = "planning" | "assets" | "prompts" | "keyframes" | "video" | "assembly" | "distribution" | "other";
+type TaskCenterStatus = "queued" | "running" | "paused" | "attention" | "succeeded" | "failed" | "cancelled";
 type TaskCenterEntry = {
   key: string;
   id: string;
@@ -782,8 +1045,9 @@ type TaskCenterEntry = {
   error: string | null;
   pinned: boolean;
   prioritizedAt: string | null;
-  priorityKind?: "job" | "render" | "subtitle";
+  priorityKind?: "job" | "render" | "subtitle" | "distribution";
   job?: Job;
+  distributionTask?: DistributionTask;
 };
 
 const TASK_CENTER_CATEGORIES: { id: TaskCenterCategory; label: string; short: string }[] = [
@@ -793,8 +1057,48 @@ const TASK_CENTER_CATEGORIES: { id: TaskCenterCategory; label: string; short: st
   { id: "keyframes", label: "关键帧生图", short: "生图" },
   { id: "video", label: "视频生成", short: "视频" },
   { id: "assembly", label: "总装出片", short: "总装" },
+  { id: "distribution", label: "平台发行", short: "发行" },
   { id: "other", label: "其他任务", short: "其他" },
 ];
+
+const DISTRIBUTION_STATUS_LABEL: Record<DistributionTask["status"], string> = {
+  draft: "待编排",
+  queued_prepare: "等待网页接管",
+  preparing: "上传视频与封面",
+  awaiting_confirmation: "自动复核待提交",
+  queued_publish: "等待平台发布",
+  publishing: "正在提交平台",
+  queued_reconcile: "等待核对平台",
+  reconciling: "正在核对平台",
+  platform_reviewing: "平台审核中",
+  platform_scheduled: "平台定时发布中",
+  published: "平台发布完成",
+  rejected: "平台审核退回",
+  needs_revision: "平台要求修改",
+  failed: "发布失败",
+  cancelled: "已取消",
+};
+
+function distributionPlatformLabel(task: DistributionTask) {
+  return task.platform === "xiaohongshu" ? "小红书" : task.platform === "douyin" ? "抖音" : task.platform === "bilibili" ? "哔哩哔哩" : "快手";
+}
+
+function distributionTaskCenterStatus(task: DistributionTask): TaskCenterStatus {
+  if (task.status === "queued_prepare" || task.status === "queued_publish" || task.status === "queued_reconcile") return "queued";
+  if (task.status === "preparing" || task.status === "publishing" || task.status === "reconciling") return "running";
+  if (task.status === "draft" || task.status === "awaiting_confirmation" || task.status === "platform_reviewing" || task.status === "platform_scheduled" || task.status === "rejected" || task.status === "needs_revision") return "attention";
+  if (task.status === "published") return "succeeded";
+  return task.status === "cancelled" ? "cancelled" : "failed";
+}
+
+function distributionTaskProgress(task: DistributionTask): number | null {
+  const progress: Partial<Record<DistributionTask["status"], number>> = {
+    draft: 0.05, queued_prepare: 0.12, preparing: 0.45, awaiting_confirmation: 0.75,
+    queued_publish: 0.82, publishing: 0.92, queued_reconcile: 0.84, reconciling: 0.94,
+    platform_reviewing: 0.96, platform_scheduled: 0.97, rejected: 0.96, needs_revision: 0.96, published: 1,
+  };
+  return progress[task.status] ?? null;
+}
 
 function taskCenterCategory(job: Job): TaskCenterCategory {
   if (job.reviewKind === "episode-resplit" || job.workerLane === "codex-episode-resplit") return "planning";
@@ -806,9 +1110,25 @@ function taskCenterCategory(job: Job): TaskCenterCategory {
     || job.workerLane === "codex-asset-mount"
     || job.workerLane === "codex-asset-image"
   ) return "assets";
-  if (job.reviewKind === "keyframe-prompt" || job.reviewKind === "video-prompt" || job.workerLane === "codex-prompt-writing") return "prompts";
+  if (
+    job.reviewKind === "keyframe-prompt"
+    || job.reviewKind === "video-prompt"
+    || job.workerLane === "codex-keyframe-prompt"
+    || job.workerLane === "codex-video-prompt"
+    || job.workerLane === "codex-prompt-writing"
+  ) return "prompts";
   if (job.workerLane === "codex-keyframe-image" || (job.capability === "image" && job.targetType === "shot")) return "keyframes";
   if (job.capability === "video" || job.workerLane === "browser-automation") return "video";
+  return "other";
+}
+
+function taskCenterCategoryForPipeline(stage: EpisodePipeline["stage"]): TaskCenterCategory {
+  if (stage === "resplit") return "planning";
+  if (stage === "mount-assets" || stage === "prepare-assets") return "assets";
+  if (stage === "write-keyframe-prompts" || stage === "write-video-prompts") return "prompts";
+  if (stage === "generate-keyframes") return "keyframes";
+  if (stage === "generate-videos") return "video";
+  if (["create-assembly", "technical-trim", "director-review", "assembly-qc", "render-master", "generate-subtitles", "render-subtitles", "delivery-qc"].includes(stage)) return "assembly";
   return "other";
 }
 
@@ -816,6 +1136,8 @@ function taskCenterStatusLabel(status: TaskCenterStatus): string {
   switch (status) {
     case "queued": return "排队中";
     case "running": return "执行中";
+    case "paused": return "已暂停";
+    case "attention": return "需要处理";
     case "succeeded": return "已完成";
     case "failed": return "失败";
     case "cancelled": return "已取消";
@@ -829,10 +1151,13 @@ function taskCenterTime(value: string | null): string {
   });
 }
 
-function TaskCenterView() {
+function TaskCenterView({ dramaId }: { dramaId?: string }) {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [renders, setRenders] = useState<AssemblyRenderFeedItem[]>([]);
   const [subtitleTracks, setSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
+  const [distributionTasks, setDistributionTasks] = useState<DistributionTask[]>([]);
+  const [pipelines, setPipelines] = useState<PipelineExecutionItem[]>([]);
+  const [lanes, setLanes] = useState<PipelineExecutionLane[]>([]);
   const [tab, setTab] = useState<"active" | "completed">("active");
   const [category, setCategory] = useState<"all" | TaskCenterCategory>("all");
   const [query, setQuery] = useState("");
@@ -847,35 +1172,54 @@ function TaskCenterView() {
 
   const load = useCallback(async (manual = false) => {
     if (manual) setRefreshing(true);
-    try {
-      const [activeJobResult, completedJobResult, renderResult, subtitleResult] = await Promise.all([
-        api.jobs(undefined, 500, "active"),
-        api.jobs(undefined, 500, "completed"),
-        api.assemblyRenderFeed(200),
-        api.assemblySubtitleFeed(200),
-      ]);
-      if (!mountedRef.current) return;
-      setJobs([...activeJobResult.jobs, ...completedJobResult.jobs]);
-      setRenders(renderResult.renders);
-      setSubtitleTracks(subtitleResult.tracks);
-      setSyncedAt(new Date());
-      setError("");
-    } catch (reason) {
-      if (mountedRef.current) setError(reason instanceof Error ? reason.message : String(reason));
-    } finally {
-      if (mountedRef.current) {
-        setLoading(false);
-        setRefreshing(false);
-      }
+    const [activeJobResult, completedJobResult, renderResult, subtitleResult, pipelineResult, distributionResult] = await Promise.allSettled([
+      api.jobs(undefined, 100, "active", dramaId),
+      api.jobs(undefined, 100, "completed", dramaId),
+      api.assemblyRenderFeed(100, dramaId),
+      api.assemblySubtitleFeed(100, dramaId),
+      api.pipelineFeed(dramaId),
+      api.distributionTasks(dramaId),
+    ]);
+    if (!mountedRef.current) return;
+    const failures: string[] = [];
+    setJobs((current) => {
+      const active = activeJobResult.status === "fulfilled"
+        ? activeJobResult.value.jobs
+        : current.filter((job) => job.status === "queued" || job.status === "running");
+      const completed = completedJobResult.status === "fulfilled"
+        ? completedJobResult.value.jobs
+        : current.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled");
+      return [...active, ...completed];
+    });
+    if (activeJobResult.status === "rejected") failures.push("进行中任务：" + String(activeJobResult.reason));
+    if (completedJobResult.status === "rejected") failures.push("完成记录：" + String(completedJobResult.reason));
+    if (renderResult.status === "fulfilled") setRenders(renderResult.value.renders);
+    else failures.push("总装渲染：" + String(renderResult.reason));
+    if (subtitleResult.status === "fulfilled") setSubtitleTracks(subtitleResult.value.tracks);
+    else failures.push("字幕任务：" + String(subtitleResult.reason));
+    if (pipelineResult.status === "fulfilled") {
+      setPipelines(pipelineResult.value.pipelines);
+      setLanes(pipelineResult.value.lanes);
+    } else {
+      failures.push("流水线进度：" + String(pipelineResult.reason));
     }
-  }, []);
+    if (distributionResult.status === "fulfilled") setDistributionTasks(distributionResult.value.tasks);
+    else failures.push("平台发行：" + String(distributionResult.reason));
+    setSyncedAt(new Date());
+    setError(failures.join("；"));
+    setLoading(false);
+    setRefreshing(false);
+  }, [dramaId]);
 
   useEffect(() => {
     mountedRef.current = true;
     let timer = 0;
     const poll = async () => {
       await load();
-      if (mountedRef.current) timer = window.setTimeout(() => void poll(), 3000);
+      if (mountedRef.current) {
+        const delay = document.visibilityState === "hidden" ? 15_000 : 5_000;
+        timer = window.setTimeout(() => void poll(), delay);
+      }
     };
     void poll();
     return () => {
@@ -884,9 +1228,18 @@ function TaskCenterView() {
     };
   }, [load]);
 
+  useEffect(() => {
+    const refresh = () => void load();
+    window.addEventListener("starforge:job-created", refresh);
+    return () => window.removeEventListener("starforge:job-created", refresh);
+  }, [load]);
+
   const entries = useMemo<TaskCenterEntry[]>(() => {
-    const activeJobs = collapseLogicalJobs(jobs.filter((job) => job.status === "queued" || job.status === "running"), true);
-    const completedJobs = collapseLogicalJobs(jobs.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled"));
+    // 必须先跨“进行中/已完成”两个接口合并重试链，再拆分 Tab。
+    // 若分别合并，已结束的父任务会留在完成 Tab，同时修正子任务又出现在进行中 Tab。
+    const logicalJobs = collapseLogicalJobs(jobs);
+    const activeJobs = collapseLogicalJobs(logicalJobs.filter((job) => job.status === "queued" || job.status === "running"), true);
+    const completedJobs = collapseLogicalJobs(logicalJobs.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled"));
     const normalizedJobs = [...activeJobs, ...completedJobs].map((job): TaskCenterEntry => ({
       key: `job:${job.id}`,
       id: job.id,
@@ -899,13 +1252,38 @@ function TaskCenterView() {
       finishedAt: job.finishedAt,
       meta: [job.workerLaneLabel, job.profileLabel || job.adapter, job.queuePending ? (job.queueLabel ?? "等待接管") : ""].filter(Boolean),
       href: jobTargetHref(job),
-      action: job.status === "failed" ? "查看原因" : job.status === "succeeded" && job.reviewKind ? "去审核" : job.status === "succeeded" ? "查看结果" : "查看任务",
+      action: job.status === "succeeded" || job.status === "failed" ? completedJobAction(job) : "查看任务",
       error: job.error?.message ?? null,
       pinned: job.pinned,
       prioritizedAt: job.prioritizedAt,
       priorityKind: "job",
       job,
     }));
+    const jobIds = new Set(jobs.map((job) => job.id));
+    const normalizedPipelines = pipelines
+      .filter((pipeline) => !pipeline.activeJobId || !jobIds.has(pipeline.activeJobId))
+      .map((pipeline): TaskCenterEntry => ({
+        key: `pipeline:${pipeline.id}`,
+        id: pipeline.id,
+        title: `${pipeline.episodeCode} ${pipeline.episodeTitle} · ${pipeline.stageLabel}`,
+        target: pipeline.dramaTitle || pipeline.episodeTitle,
+        category: taskCenterCategoryForPipeline(pipeline.stage),
+        status: pipeline.status,
+        progress: pipeline.progress,
+        createdAt: pipeline.updatedAt,
+        finishedAt: null,
+        meta: [
+          pipeline.laneLabel,
+          pipeline.message,
+          pipeline.retryCount > 0 ? `重试 ${pipeline.retryCount}` : "",
+          pipeline.skippedCount > 0 ? `已跳过 ${pipeline.skippedCount}` : "",
+        ].filter(Boolean),
+        href: `#/episode/${pipeline.episodeId}`,
+        action: pipeline.status === "attention" ? "去处理" : pipeline.status === "paused" ? "查看任务" : "查看剧集",
+        error: pipeline.error?.message ?? null,
+        pinned: false,
+        prioritizedAt: null,
+      }));
     const normalizedRenders = renders.map((render): TaskCenterEntry => ({
       key: `assembly:${render.id}`,
       id: render.id,
@@ -944,22 +1322,57 @@ function TaskCenterView() {
       prioritizedAt: track.prioritizedAt,
       priorityKind: "subtitle",
     }));
-    return [...normalizedJobs, ...normalizedRenders, ...normalizedSubtitles].sort((a, b) => {
-      const activeA = a.status === "queued" || a.status === "running";
-      const activeB = b.status === "queued" || b.status === "running";
-      if (activeA && activeB) return queuePriorityCompare(a, b);
-      if (activeA !== activeB) return activeA ? -1 : 1;
+    const normalizedDistribution = distributionTasks.map((task): TaskCenterEntry => ({
+      key: `distribution:${task.id}`,
+      id: task.id,
+      title: `${distributionPlatformLabel(task)}发行 · ${DISTRIBUTION_STATUS_LABEL[task.status]}`,
+      target: `${task.dramaTitle} · ${task.episodeCode} ${task.episodeTitle}`,
+      category: "distribution",
+      status: distributionTaskCenterStatus(task),
+      progress: distributionTaskProgress(task),
+      createdAt: task.createdAt,
+      finishedAt: ["published", "failed", "cancelled"].includes(task.status) ? (task.publishedAt ?? task.updatedAt) : null,
+      meta: [
+        distributionPlatformLabel(task),
+        task.media.fileName,
+        task.platform === "bilibili"
+          ? task.cover?.valid && task.coverLandscape?.valid
+            ? `双封面：${task.cover.fileName} / ${task.coverLandscape.fileName}`
+            : "双封面待处理"
+          : task.cover?.valid ? `3:4 封面：${task.cover.fileName}` : "封面待处理",
+        task.publishMode === "scheduled" ? `定时：${taskCenterTime(task.scheduledAt)}` : "立即发布",
+        DISTRIBUTION_STATUS_LABEL[task.status],
+        typeof task.browser.remoteStatus === "string" ? `平台回执：${task.browser.remoteStatus}` : "",
+      ].filter(Boolean) as string[],
+      href: "#/distribution",
+      action: task.status === "failed" ? "查看原因" : task.status === "awaiting_confirmation" ? "查看自动复核" : task.status === "platform_scheduled" ? "查看定时状态" : task.status === "platform_reviewing" ? "查看审核状态" : task.status === "rejected" || task.status === "needs_revision" ? "查看退回要求" : "查看发行任务",
+      error: task.error?.message ?? null,
+      pinned: task.pinned,
+      prioritizedAt: task.prioritizedAt,
+      priorityKind: task.status === "queued_prepare" ? "distribution" : undefined,
+      distributionTask: task,
+    }));
+    return [...normalizedJobs, ...normalizedPipelines, ...normalizedRenders, ...normalizedSubtitles, ...normalizedDistribution].sort((a, b) => {
+      const rank = (status: TaskCenterStatus) => {
+        if (status === "running" || status === "queued") return 0;
+        if (status === "attention") return 1;
+        if (status === "paused") return 2;
+        return 3;
+      };
+      const rankDelta = rank(a.status) - rank(b.status);
+      if (rankDelta !== 0) return rankDelta;
+      if (rank(a.status) === 0 && a.priorityKind && b.priorityKind) return queuePriorityCompare(a, b);
       return Date.parse(b.finishedAt ?? b.createdAt) - Date.parse(a.finishedAt ?? a.createdAt);
     });
-  }, [jobs, renders, subtitleTracks]);
+  }, [distributionTasks, jobs, pipelines, renders, subtitleTracks]);
 
-  const activeCount = entries.filter((entry) => entry.status === "queued" || entry.status === "running").length;
+  const activeCount = entries.filter((entry) => entry.status === "queued" || entry.status === "running" || entry.status === "paused" || entry.status === "attention").length;
   const completedCount = entries.length - activeCount;
-  const failedCount = entries.filter((entry) => entry.status === "failed").length;
+  const failedCount = entries.filter((entry) => entry.status === "failed" || entry.status === "attention").length;
   const succeededCount = entries.filter((entry) => entry.status === "succeeded").length;
   const tabEntries = useMemo(() => entries.filter((entry) => (
     tab === "active"
-      ? entry.status === "queued" || entry.status === "running"
+      ? entry.status === "queued" || entry.status === "running" || entry.status === "paused" || entry.status === "attention"
       : entry.status === "succeeded" || entry.status === "failed" || entry.status === "cancelled"
   )), [entries, tab]);
   const categoryCounts = useMemo(() => {
@@ -1003,7 +1416,8 @@ function TaskCenterView() {
     try {
       if (entry.priorityKind === "job") await api.prioritizeJob(entry.id, !entry.pinned);
       else if (entry.priorityKind === "render") await api.prioritizeAssemblyRender(entry.id, !entry.pinned);
-      else await api.prioritizeAssemblySubtitle(entry.id, !entry.pinned);
+      else if (entry.priorityKind === "subtitle") await api.prioritizeAssemblySubtitle(entry.id, !entry.pinned);
+      else await api.distributionTaskAction(entry.id, entry.pinned ? "unpin" : "pin");
       await load(true);
     } catch (reason) {
       window.alert(reason instanceof Error ? reason.message : String(reason));
@@ -1012,6 +1426,22 @@ function TaskCenterView() {
         const next = new Set(current);
         next.delete(entry.key);
         return next;
+      });
+    }
+  }, [load]);
+
+  const cancelDistribution = useCallback(async (task: DistributionTask) => {
+    if (task.status !== "queued_prepare") return;
+    if (!window.confirm(`取消排队发行任务 ${task.id}？\n任务尚未接管抖音/快手/小红书网页，可以安全取消。`)) return;
+    setCancellingIds((current) => new Set(current).add(task.id));
+    try {
+      await api.distributionTaskAction(task.id, "cancel");
+      await load(true);
+    } catch (reason) {
+      window.alert(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setCancellingIds((current) => {
+        const next = new Set(current); next.delete(task.id); return next;
       });
     }
   }, [load]);
@@ -1046,6 +1476,24 @@ function TaskCenterView() {
           <div className="task-center-stat"><span>任务记录</span><strong>{entries.length}</strong><small>当前载入的历史记录</small></div>
         </div>
       </section>
+
+      {lanes.length > 0 && (
+        <section className="pipeline-lane-board" aria-label="流水线通道并发状态">
+          <div className="pipeline-lane-board-head">
+            <strong>流水线通道</strong>
+            <span>不同功能独立并行，数字表示 运行中 / 并发上限</span>
+          </div>
+          <div className="pipeline-lane-grid">
+            {lanes.map((lane) => (
+              <div key={lane.id} className={`pipeline-lane-card${lane.active >= lane.limit ? " is-full" : ""}`}>
+                <span>{lane.label}</span>
+                <strong>{lane.active}<small>/{lane.limit}</small></strong>
+                {lane.waiting > 0 && <em>等待 {lane.waiting}</em>}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       <section className="task-center-console">
         <div className="task-center-main-tabs" role="tablist" aria-label="任务状态">
@@ -1123,6 +1571,11 @@ function TaskCenterView() {
                           {cancellingIds.has(entry.id) ? "取消中…" : "取消排队"}
                         </button>
                       )}
+                      {entry.distributionTask?.status === "queued_prepare" && (
+                        <button type="button" className="task-center-cancel" disabled={cancellingIds.has(entry.id)} onClick={() => void cancelDistribution(entry.distributionTask!)}>
+                          {cancellingIds.has(entry.id) ? "取消中…" : "取消排队"}
+                        </button>
+                      )}
                       {entry.href && <a href={entry.href}>{entry.action}<span aria-hidden="true">›</span></a>}
                     </div>
                   </article>
@@ -1172,13 +1625,45 @@ function StudioHero() {
 function DramaList() {
   const { data, error, reload } = useAsync(() => api.dramas(), []);
   const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [aspectRatio, setAspectRatio] = useState("3:4");
+  const [genre, setGenre] = useState("快节奏 AI 漫剧");
+  const [visualLanguage, setVisualLanguage] = useState("电影化写实动漫，主体清晰，信息密度高");
+  const [minShotSeconds, setMinShotSeconds] = useState(10);
+  const [maxShotSeconds, setMaxShotSeconds] = useState(15);
+  const [targetEpisodeSeconds, setTargetEpisodeSeconds] = useState(90);
+  const [templateDramaId, setTemplateDramaId] = useState("");
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState("");
 
   const create = async () => {
     if (!title.trim()) return;
     setBusy(true); setLocalError("");
-    try { await api.createDrama(title.trim()); setTitle(""); reload(); }
+    try {
+      const template = data?.dramas.find((item) => item.id === templateDramaId);
+      const base = template?.productionContract;
+      const contract: ProductionContract = {
+        schemaVersion: 1,
+        genre: genre.trim() || base?.genre || "快节奏 AI 漫剧",
+        visualLanguage: visualLanguage.trim() || base?.visualLanguage || "电影化写实动漫，主体清晰，信息密度高",
+        palette: base?.palette || "统一世界观色彩与材质；延续相邻镜头光线",
+        worldRules: base?.worldRules || "遵守剧本世界观、空间关系、物理因果与前后状态",
+        characterRules: base?.characterRules || "角色唯一实体；身份、性别、年龄、服装和伤势连续；禁止复制、分身、镜像同脸第二人",
+        promptRules: base?.promptRules || "一镜一个主导视觉任务；精确时间段；对白优先、旁白仅补足画面无法交代的信息",
+        forbiddenContent: base?.forbiddenContent || "不得出现与剧情无关的文字、编号、箭头、水印或品牌标识",
+        pacing: { minShotSeconds, maxShotSeconds, targetEpisodeSeconds, defaultAssemblySpeed: base?.pacing.defaultAssemblySpeed ?? 1.2 },
+        dialogue: base?.dialogue ?? { dialogueFirst: true, narrationPolicy: "尽量少用旁白，优先由角色对白推动剧情；旁白只补充画面和对白无法清晰交代的信息。" },
+        delivery: { ...(base?.delivery ?? { resolution: "720P", fps: 25, subtitles: true, aspectRatio }), aspectRatio },
+        automation: base?.automation ?? { mode: "safe-auto", maxConcurrentJobs: 3, autoSubtitles: true },
+      };
+      const created = await api.createDrama({
+        title: title.trim(), description: description.trim(), aspectRatio, productionContract: contract,
+        templateDramaId: templateDramaId || undefined, copyEnginePreferences: true,
+      });
+      setTitle(""); setDescription("");
+      location.hash = `#/drama/${created.drama.id}`;
+      reload();
+    }
     catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
@@ -1195,11 +1680,33 @@ function DramaList() {
           <span>{data?.dramas.length ?? 0} 个项目</span>
         </div>
       <div className="project-create">
-        <h3>开启一部新漫剧</h3>
-        <div className="row">
-          <input value={title} placeholder="漫剧标题" onChange={(e) => setTitle(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter") void create(); }} />
-          <button className="primary" onClick={() => void create()} disabled={busy || !title.trim()}>创建</button>
+        <div className="between">
+          <div><h3>项目初始化</h3><p className="hint">先锁定这部剧自己的生产规则；只复制模板配置，不复制资产和审核记录。</p></div>
+          <span className="tag ok">第二阶段</span>
+        </div>
+        <div className="project-wizard-grid">
+          <label><span>漫剧标题</span><input value={title} placeholder="例如：首席医官" onChange={(e) => setTitle(e.target.value)} /></label>
+          <label><span>项目模板</span><select value={templateDramaId} onChange={(e) => {
+            const value = e.target.value; setTemplateDramaId(value);
+            const source = data?.dramas.find((item) => item.id === value);
+            if (source) {
+              setAspectRatio(source.aspectRatio); setGenre(source.productionContract.genre);
+              setVisualLanguage(source.productionContract.visualLanguage);
+              setMinShotSeconds(source.productionContract.pacing.minShotSeconds);
+              setMaxShotSeconds(source.productionContract.pacing.maxShotSeconds);
+              setTargetEpisodeSeconds(source.productionContract.pacing.targetEpisodeSeconds);
+            }
+          }}><option value="">不使用模板</option>{data?.dramas.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
+          <label className="project-wizard-wide"><span>项目简介</span><input value={description} placeholder="一句话说明题材、主线与受众" onChange={(e) => setDescription(e.target.value)} /></label>
+          <label><span>画幅</span><select value={aspectRatio} onChange={(e) => setAspectRatio(e.target.value)}><option>3:4</option><option>9:16</option><option>1:1</option><option>4:3</option><option>16:9</option></select></label>
+          <label><span>类型 / 节奏</span><input value={genre} onChange={(e) => setGenre(e.target.value)} /></label>
+          <label className="project-wizard-wide"><span>视觉语言</span><input value={visualLanguage} onChange={(e) => setVisualLanguage(e.target.value)} /></label>
+          <label><span>单镜最短（秒）</span><input type="number" min={2} max={60} value={minShotSeconds} onChange={(e) => setMinShotSeconds(Number(e.target.value))} /></label>
+          <label><span>单镜最长（秒）</span><input type="number" min={2} max={90} value={maxShotSeconds} onChange={(e) => setMaxShotSeconds(Number(e.target.value))} /></label>
+          <label><span>单集目标（秒）</span><input type="number" min={15} max={1800} value={targetEpisodeSeconds} onChange={(e) => setTargetEpisodeSeconds(Number(e.target.value))} /></label>
+          <button className="primary project-wizard-submit" onClick={() => void create()} disabled={busy || !title.trim() || maxShotSeconds < minShotSeconds}>
+            {busy ? "正在初始化…" : "创建并进入项目"}
+          </button>
         </div>
         <ErrorLine text={localError} />
       </div>
@@ -1341,6 +1848,65 @@ function EpisodeImportPanel({ dramaId, onDone }: { dramaId: string; onDone: () =
 }
 
 // ── 单部漫剧：剧集 ────────────────────────────────────────────────
+function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved: () => void }) {
+  const dashboard = useAsync(() => api.dramaDashboard(drama.id), [drama.id]);
+  const [contract, setContract] = useState<ProductionContract>(drama.productionContract);
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => setContract(drama.productionContract), [drama.id, drama.productionContractHash, drama.productionContractVersion]);
+  const patchPacing = (patch: Partial<ProductionContract["pacing"]>) => setContract((value) => ({ ...value, pacing: { ...value.pacing, ...patch } }));
+  const patchDelivery = (patch: Partial<ProductionContract["delivery"]>) => setContract((value) => ({ ...value, delivery: { ...value.delivery, ...patch } }));
+  const save = async () => {
+    setBusy(true); setError("");
+    try {
+      await api.updateDrama(drama.id, { productionContract: contract, aspectRatio: contract.delivery.aspectRatio });
+      setEditing(false); onSaved(); dashboard.reload();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const d = dashboard.data?.dashboard;
+  const formatBytes = (bytes: number) => bytes < 1024 ** 2 ? `${Math.round(bytes / 1024)} KB` : bytes < 1024 ** 3 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  return (
+    <section className="project-control-center">
+      <div className="project-dashboard-head">
+        <div><span className="project-dashboard-kicker">PROJECT CONTROL CENTER</span><h2>项目生产总览</h2></div>
+        <button className="ghost" onClick={() => setEditing((value) => !value)}>{editing ? "收起生产契约" : "编辑生产契约"}</button>
+      </div>
+      <ErrorLine text={dashboard.error} />
+      <div className="project-metric-grid">
+        <div><span>剧集成片</span><strong>{d?.episodes.complete ?? 0}<small> / {d?.episodes.total ?? 0}</small></strong></div>
+        <div><span>分镜视频</span><strong>{d?.shots.videos ?? 0}<small> / {d?.shots.total ?? 0}</small></strong></div>
+        <div><span>资产批准</span><strong>{d?.assets.approved ?? 0}<small> / {d?.assets.total ?? 0}</small></strong></div>
+        <div><span>运行任务</span><strong>{d?.jobs.active ?? 0}</strong><small>{d?.jobs.failed ? ` ${d.jobs.failed} 个失败` : " 当前队列"}</small></div>
+        <div><span>自动流水线</span><strong>{d?.pipelines.running ?? 0}</strong><small>{d?.pipelines.attention ? ` ${d.pipelines.attention} 个待处理` : " 正常"}</small></div>
+        <div><span>项目媒体</span><strong>{d ? formatBytes(d.storage.bytes) : "—"}</strong><small>{d?.storage.files ?? 0} 个文件</small></div>
+      </div>
+      <div className="project-contract-summary">
+        <span>契约 v{drama.productionContractVersion}</span><b>{contract.genre}</b><span>{contract.delivery.aspectRatio} · {contract.delivery.resolution}</span>
+        <span>单镜 {contract.pacing.minShotSeconds}–{contract.pacing.maxShotSeconds}s</span><span>单集 {contract.pacing.targetEpisodeSeconds}s</span>
+        <span>总装默认 {contract.pacing.defaultAssemblySpeed}×</span><span>{contract.dialogue.dialogueFirst ? "对白优先" : "旁白可优先"}</span>
+      </div>
+      {editing && <div className="project-contract-editor">
+        <label><span>题材与节奏</span><input value={contract.genre} onChange={(e) => setContract({ ...contract, genre: e.target.value })} /></label>
+        <label><span>画幅</span><select value={contract.delivery.aspectRatio} onChange={(e) => patchDelivery({ aspectRatio: e.target.value })}><option>3:4</option><option>9:16</option><option>1:1</option><option>4:3</option><option>16:9</option></select></label>
+        <label className="project-wizard-wide"><span>视觉语言</span><input value={contract.visualLanguage} onChange={(e) => setContract({ ...contract, visualLanguage: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>世界观与连续性</span><textarea rows={2} value={contract.worldRules} onChange={(e) => setContract({ ...contract, worldRules: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>角色约束</span><textarea rows={2} value={contract.characterRules} onChange={(e) => setContract({ ...contract, characterRules: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>提示词规则</span><textarea rows={2} value={contract.promptRules} onChange={(e) => setContract({ ...contract, promptRules: e.target.value })} /></label>
+        <label><span>最短单镜（秒）</span><input type="number" value={contract.pacing.minShotSeconds} onChange={(e) => patchPacing({ minShotSeconds: Number(e.target.value) })} /></label>
+        <label><span>最长单镜（秒）</span><input type="number" value={contract.pacing.maxShotSeconds} onChange={(e) => patchPacing({ maxShotSeconds: Number(e.target.value) })} /></label>
+        <label><span>单集目标（秒）</span><input type="number" value={contract.pacing.targetEpisodeSeconds} onChange={(e) => patchPacing({ targetEpisodeSeconds: Number(e.target.value) })} /></label>
+        <label><span>总装默认倍速</span><input type="number" min={0.25} max={4} step={0.05} value={contract.pacing.defaultAssemblySpeed} onChange={(e) => patchPacing({ defaultAssemblySpeed: Number(e.target.value) })} /></label>
+        <label className="project-wizard-wide"><span>对白 / 旁白策略</span><textarea rows={2} value={contract.dialogue.narrationPolicy} onChange={(e) => setContract({ ...contract, dialogue: { ...contract.dialogue, narrationPolicy: e.target.value } })} /></label>
+        <label className="project-wizard-wide"><span>禁用内容</span><textarea rows={2} value={contract.forbiddenContent} onChange={(e) => setContract({ ...contract, forbiddenContent: e.target.value })} /></label>
+        <div className="project-contract-actions"><button className="primary" disabled={busy || contract.pacing.maxShotSeconds < contract.pacing.minShotSeconds} onClick={() => void save()}>{busy ? "保存中…" : "保存并发布新版本"}</button><span className="hint">保存后供本项目后续拆镜、提示词和自动化读取。</span></div>
+        <ErrorLine text={error} />
+      </div>}
+    </section>
+  );
+}
+
 function DramaView({ dramaId }: { dramaId: string }) {
   const { data, error, reload } = useAsync(() => api.drama(dramaId), [dramaId]);
   const [title, setTitle] = useState("");
@@ -1367,6 +1933,8 @@ function DramaView({ dramaId }: { dramaId: string }) {
       <Crumbs items={[{ label: "漫剧", href: "#/dramas" }, { label: data?.drama.title ?? "…" }]} />
       <h1>{data?.drama.title ?? "载入中"}</h1>
       <p className="sub">{data?.drama.description || "还没有简介"}</p>
+
+      {data?.drama && <ProjectControlCenter drama={data.drama} onSaved={reload} />}
 
       <div className="card">
         <div className="between" style={{ marginBottom: 8 }}>
@@ -1396,7 +1964,7 @@ function DramaView({ dramaId }: { dramaId: string }) {
           <span>
             <strong>生视频前启用人脸井字预处理</strong>
             <span className="hint" style={{ display: "block", marginTop: 2 }}>
-              只处理送入视频 API 的临时参考图：正脸加局部井字，侧脸跳过；原始资产和界面图片不变。
+              只处理走外部视频 API 的临时参考图：正脸加局部井字，侧脸跳过；即梦网页通道始终使用原图直传，不执行该预处理。
             </span>
           </span>
         </label>
@@ -1424,6 +1992,8 @@ function DramaView({ dramaId }: { dramaId: string }) {
       <div className="list">
         {data?.episodes.map((ep) => (
           <a className="item" key={ep.id} href={`#/episode/${ep.id}`}
+            onMouseEnter={() => prefetchEpisodeNavigation(ep.id)}
+            onFocus={() => prefetchEpisodeNavigation(ep.id)}
             title={ep.assemblyComplete ? "该集总装已完成" : undefined}>
             <span className="episode-complete-label">
               {ep.assemblyComplete && <span className="asset-complete-dot" aria-label="总装已完成" />}
@@ -1525,10 +2095,9 @@ const STATUS_LABEL: Record<string, string> = {
 const statusClass = (s: string) =>
   s === "approved" ? "ok" : s === "generated" ? "accent" : s === "generating" ? "warn" : s === "archived" ? "err" : "";
 
-/** 资产库首页：按种类分组列出该漫剧的资产（含全局视觉母系统） */
-function AssetLibraryView() {
+/** 资产库首页：只列出当前漫剧拥有的资产。 */
+function AssetLibraryView({ dramaId, onDramaChange }: { dramaId: string; onDramaChange: (id: string) => void }) {
   const dramas = useAsync(() => api.dramas(), []);
-  const [dramaId, setDramaId] = useState(() => localStorage.getItem("kernel.dramaId") ?? "");
   const [kind, setKind] = useState("");
   const [category, setCategory] = useState("");
   const [onlyPending, setOnlyPending] = useState(false);
@@ -1541,10 +2110,9 @@ function AssetLibraryView() {
     const stillExists = list.some((d) => d.id === dramaId);
     if (!dramaId || !stillExists) {
       const next = list[0].id;
-      setDramaId(next);
-      localStorage.setItem("kernel.dramaId", next);
+      onDramaChange(next);
     }
-  }, [dramas.data, dramaId]);
+  }, [dramas.data, dramaId, onDramaChange]);
 
   const { data, error, reload } = useAsync(
     () => (dramaId ? api.assetItems(dramaId) : Promise.resolve({ items: [] as AssetItem[] })),
@@ -1579,8 +2147,7 @@ function AssetLibraryView() {
   }, [filteredItems]);
 
   const setDrama = (id: string) => {
-    setDramaId(id);
-    localStorage.setItem("kernel.dramaId", id);
+    onDramaChange(id);
   };
 
   const allItems = data?.items ?? [];
@@ -1708,9 +2275,7 @@ function AssetLibraryView() {
  * 林见星 → 面部锚点 + 全身造型 + 后续的表演边界等等。
  * 审批时不用在几十条平铺列表里翻找。
  */
-function EntityView({ kind, code }: { kind: string; code: string }) {
-  const dramas = useAsync(() => api.dramas(), []);
-  const [dramaId] = useState(() => localStorage.getItem("kernel.dramaId") ?? "");
+function EntityView({ kind, code, dramaId }: { kind: string; code: string; dramaId: string }) {
   const { data, error } = useAsync(
     () => (dramaId ? api.assetItems(dramaId, { kind }) : Promise.resolve({ items: [] as AssetItem[] })),
     [dramaId, kind],
@@ -1768,14 +2333,17 @@ function EntityView({ kind, code }: { kind: string; code: string }) {
 /** 单个资产条目详情：依赖、候选图、批准/驳回、"需避免"清单 */
 function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?: string }) {
   const { data, error, reload } = useAsync(() => api.assetItem(itemId), [itemId]);
+  const project = useContext(ProjectScopeContext);
+  const automationMode = resolveAutomationMode(project.enginePreferences);
   const imageProfiles = useAsync(() => api.profilesByCapability("image"), []);
   const textProfiles = useAsync(() => api.profilesByCapability("text"), []);
+  const allowedImageProfiles = profilesForMode(imageProfiles.data?.profiles ?? [], automationMode, "image");
+  const allowedTextProfiles = profilesForMode(textProfiles.data?.profiles ?? [], automationMode, "text");
   const [prompt, setPrompt] = useState("");
   const [negativePrompt, setNegativePrompt] = useState("");
   const [assetCategory, setAssetCategory] = useState<AssetCategory>("character-supporting");
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.asset-candidate.image", "image-codex-local");
   const [briefProfileId, setBriefProfileId] = useEnginePreference("kernel.engine.asset-brief.text", "text-codex-local");
-  const [assetBrief, setAssetBrief] = useState<AssetDesignBrief | null>(null);
   const [briefJob, setBriefJob] = useState<string | null>(null);
   const [briefNote, setBriefNote] = useState("");
   const [busy, setBusy] = useState("");
@@ -1788,14 +2356,12 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
   const [unapproveReason, setUnapproveReason] = useState("");
   const loaded = useRef("");
   const restoredBriefJob = useRef("");
-  const briefReviewRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (data && loaded.current !== data.item.id) {
       setPrompt(data.item.prompt);
       setNegativePrompt(data.item.negativePrompt);
       setAssetCategory(data.item.category);
-      setAssetBrief(null);
       setBriefJob(null);
       setBriefNote("");
       restoredBriefJob.current = "";
@@ -1819,35 +2385,23 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
   const save = async () => {
     setBusy("save"); setLocalError(""); setNote("");
     try {
-      const patch: Record<string, unknown> = { prompt, negativePrompt, category: assetCategory };
-      if (assetBrief && item) {
-        let currentSpec: Record<string, unknown> = {};
-        try { currentSpec = JSON.parse(item.specJson || "{}") as Record<string, unknown>; } catch { currentSpec = {}; }
-        patch.specJson = JSON.stringify({
-          ...currentSpec,
-          aiDesignBrief: assetBrief,
-          aiDesignProfile: assetBrief.profileLabel ?? selectedBriefProfile?.label ?? "自动选型",
-          aiDesignUpdatedAt: new Date().toISOString(),
-        });
-      }
-      await api.updateAssetItem(itemId, patch);
-      setNote(assetBrief ? "AI 资产设定已审核并保存" : "已保存");
-      setAssetBrief(null);
+      await api.updateAssetItem(itemId, { prompt, negativePrompt, category: assetCategory });
+      setNote("已保存");
       reload();
     } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(""); }
   };
 
-  const acceptBriefResult = useCallback((result: AssetDesignBrief, message: string) => {
-    setAssetBrief(result);
+  const acceptBriefResult = useCallback((result: { prompt: string; negativePrompt: string }, message: string) => {
     setPrompt(result.prompt);
     setNegativePrompt(result.negativePrompt);
     setBriefNote(message);
-    window.requestAnimationFrame(() => briefReviewRef.current?.scrollIntoView({ behavior: "smooth", block: "center" }));
-  }, []);
+    setNote("AI 资产设定已自动批准并回写，现在可以生成资产候选。");
+    reload();
+  }, [reload]);
 
   const designBrief = async () => {
-    setBusy("brief"); setLocalError(""); setBriefNote(""); setAssetBrief(null);
+    setBusy("brief"); setLocalError(""); setBriefNote("");
     try {
       const result = await api.designAssetBrief(itemId, briefProfileId || undefined);
       if (result.mode === "background") {
@@ -1855,7 +2409,10 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
         setBriefNote(`已交给「${result.job.profileLabel}」在后台完善资产设定。`);
         window.dispatchEvent(new CustomEvent<Job>("starforge:job-created", { detail: result.job }));
       } else {
-        acceptBriefResult(result.result, `「${result.result.profileLabel ?? "AI 引擎"}」已生成资产设定，请审核后保存。`);
+        acceptBriefResult(
+          result.result,
+          `「${result.result.profileLabel ?? "AI 引擎"}」已完成资产设定，并已按默认规则审批通过。`,
+        );
       }
     } catch (e) {
       setLocalError(e instanceof Error ? e.message : String(e));
@@ -1882,7 +2439,10 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
         }
         setBriefJob(null);
         if (task.status === "succeeded" && task.result) {
-          acceptBriefResult(task.result, `「${task.result.profileLabel ?? task.job.profileLabel}」已生成资产设定，请审核后保存。`);
+          acceptBriefResult(
+            task.result,
+            `「${task.result.profileLabel ?? task.job.profileLabel}」已完成资产设定，并已自动批准回写。`,
+          );
           return;
         }
         setLocalError(task.error?.message ?? "资产设定任务没有返回可用结果");
@@ -1897,13 +2457,13 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
     return () => { active = false; window.clearInterval(timer); };
   }, [briefJob, itemId, acceptBriefResult]);
 
-  // “去审核”可能从任意页面进入。等资产基础数据完成初始化后，再直接恢复任务结果；
-  // 否则首次加载时，上面的初始化 effect 会把刚恢复的审核 state 清空。
+  // 兼容历史“去审核”深链接：读取旧任务时后端会补做自动批准，
+  // 页面只恢复已批准结果，不再进入人工审核态。
   useEffect(() => {
     if (!reviewJobId || !data?.item.id || restoredBriefJob.current === reviewJobId) return;
     restoredBriefJob.current = reviewJobId;
     let active = true;
-    setBriefNote("正在恢复待审核的资产设定任务…");
+    setBriefNote("正在恢复资产设定任务…");
     setLocalError("");
 
     api.assetBriefTask(itemId, reviewJobId)
@@ -1918,11 +2478,11 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
         if (task.status === "succeeded" && task.result) {
           acceptBriefResult(
             task.result,
-            `已恢复「${task.result.profileLabel ?? task.job.profileLabel}」完成的资产设定。请审核后点击“保存设定”。`,
+            `已恢复「${task.result.profileLabel ?? task.job.profileLabel}」完成的资产设定；该设定已自动批准回写。`,
           );
           return;
         }
-        setLocalError(task.error?.message ?? "资产设定任务没有返回可审核结果");
+        setLocalError(task.error?.message ?? "资产设定任务没有返回可用结果");
       })
       .catch((e: unknown) => {
         if (!active) return;
@@ -2021,7 +2581,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
 
   const genOk = data?.generation.ok ?? false;
   const blockedBy = data?.generation.error;
-  const hasUnsavedDesign = prompt !== item.prompt || negativePrompt !== item.negativePrompt || assetCategory !== item.category || assetBrief !== null;
+  const hasUnsavedDesign = prompt !== item.prompt || negativePrompt !== item.negativePrompt || assetCategory !== item.category;
 
   return (
     <>
@@ -2073,17 +2633,17 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
 
       {/* 生成 */}
       <div className="card">
-        <section ref={briefReviewRef} className={`asset-brief-workflow${assetBrief ? " has-result" : ""}`}>
+        <section className="asset-brief-workflow">
           <div className="asset-brief-copy">
             <span className="prompt-engine-kicker">AI ASSET DIRECTION</span>
             <strong>AI 完善资产设定</strong>
-            <span>统一读取视觉母系统、相关分镜、上游资产和历史驳回；结果先审核，再保存。</span>
+            <span>新建资产的必经步骤：统一读取视觉母系统、相关分镜、上游资产和历史驳回；完成后默认审批通过，再开放候选生成。</span>
           </div>
           <label className="asset-generation-engine asset-brief-engine">
             <span>资产设定引擎</span>
             <select value={briefProfileId} disabled={busy !== "" || briefJob !== null} onChange={(e) => setBriefProfileId(e.target.value)}>
               <option value="">自动选择资产设定引擎</option>
-              {(textProfiles.data?.profiles ?? []).map((profile) => (
+              {allowedTextProfiles.map((profile) => (
                 <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
                   {engineProfileLabel(profile, "asset-brief")}
                   {!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
@@ -2096,47 +2656,34 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
               ? "后台完善中…"
               : busy === "brief"
                 ? (briefUsesCodex ? "Codex 分析中…" : "AI 分析中…")
-                : assetBrief ? "重新生成设定" : "AI 完善设定"}
+                : "AI 完善并自动批准"}
           </button>
         </section>
         {briefNote && <div className="prompt-write-note">{briefNote}</div>}
-        {assetBrief && (
-          <div className="asset-brief-result">
-            <div className="asset-brief-result-head">
-              <strong>待审核资产设定</strong>
-              <span>{assetBrief.profileLabel ?? selectedBriefProfile?.label ?? "AI 引擎"}</span>
-            </div>
-            <div className="asset-brief-grid">
-              <div><span>稳定视觉身份</span><p>{assetBrief.visualIdentity}</p></div>
-              <div><span>美术方向</span><p>{assetBrief.artDirection}</p></div>
-              <div><span>材质与配色</span><p>{assetBrief.materialsAndPalette}</p></div>
-              <div><span>氛围边界</span><p>{assetBrief.atmosphere}</p></div>
-              <div><span>剧情使用语境</span><p>{assetBrief.usageContext}</p></div>
-              <div><span>跨镜一致性</span><p>{assetBrief.consistencyRules.join("；") || "无额外规则"}</p></div>
-            </div>
-            {assetBrief.warnings.length > 0 && (
-              <div className="asset-brief-warnings">{assetBrief.warnings.map((warning) => <span key={warning}>⚠ {warning}</span>)}</div>
-            )}
-            <p className="asset-brief-review-note">下方正向与负向提示词已填入审核区；确认无误后点击“保存设定”。</p>
-          </div>
-        )}
         <div className="asset-generation-head">
           <div>
             <span className="prompt-engine-kicker">ASSET GENERATION</span>
             <h2>资产候选生成</h2>
+            {data?.preparationWorkflow && (
+              <span className={`tag ${data.preparationWorkflow.status === "brief-approved" ? "ok" : "warn"}`}>
+                {data.preparationWorkflow.status === "brief-approved"
+                  ? "AI 资产设定已默认批准"
+                  : "等待 AI 完善资产设定"}
+              </span>
+            )}
           </div>
           <div className="asset-generation-controls">
             <button disabled={busy !== "" || briefJob !== null || !hasUnsavedDesign} onClick={() => void save()}>
-              {busy === "save" ? "保存中…" : assetBrief ? "保存设定" : "保存"}
+              {busy === "save" ? "保存中…" : "保存"}
             </button>
             <label className="asset-generation-engine">
               <span>候选图引擎</span>
               <select value={imageProfileId} disabled={busy !== "" || briefJob !== null || item.status === "generating"} onChange={(e) => setImageProfileId(e.target.value)}>
                 <option value="">自动选择资产候选生图引擎</option>
-                {!imageProfiles.data?.profiles.some((profile) => profile.id === "image-codex-local") && (
+                {automationMode === "codex" && !allowedImageProfiles.some((profile) => profile.id === "image-codex-local") && (
                   <option value="image-codex-local">Codex · 资产候选生图智能体</option>
                 )}
-                {(imageProfiles.data?.profiles ?? []).map((profile) => (
+                {allowedImageProfiles.map((profile) => (
                   <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
                     {engineProfileLabel(profile, "asset-candidate-image")}
                     {!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
@@ -2171,28 +2718,22 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
         </label>
         <label className="asset-prompt-field">
           <span>正向生图提示词</span>
-          <textarea value={prompt} onChange={(e) => {
-            setPrompt(e.target.value);
-            setAssetBrief((current) => current ? { ...current, prompt: e.target.value } : null);
-          }}
+          <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)}
             placeholder="描述这个资产的外观：年龄、发型、服装、材质、光线…" />
         </label>
         <label className="asset-prompt-field">
           <span>负向约束</span>
-          <textarea className="asset-negative-prompt" value={negativePrompt} onChange={(e) => {
-            setNegativePrompt(e.target.value);
-            setAssetBrief((current) => current ? { ...current, negativePrompt: e.target.value } : null);
-          }}
+          <textarea className="asset-negative-prompt" value={negativePrompt} onChange={(e) => setNegativePrompt(e.target.value)}
             placeholder="需要排除的风格、元素、结构错误和不希望出现的内容…" />
         </label>
         {hasUnsavedDesign && (
-          <p className="hint" style={{ color: "#e5b567", marginTop: 7 }}>请先保存当前设定，再生成候选，确保实际提交的就是你审核过的版本。</p>
+          <p className="hint" style={{ color: "#e5b567", marginTop: 7 }}>请先保存当前手动修改，再生成候选，确保提交的是最新版本。</p>
         )}
         {!genOk && blockedBy && (
           <p className="hint" style={{ color: "#e5b567", marginTop: 8 }}>⚠ 暂不能生成：{blockedBy}</p>
         )}
         <p className="hint" style={{ marginTop: 6 }}>
-          生成时会自动把<strong>已批准的上游资产</strong>当参考图传入，并带上「需避免」清单。
+          新建资产必须先完成并默认批准 AI 资产设定；生成时会自动把<strong>已批准的上游资产</strong>当参考图传入，并带上「需避免」清单。
         </p>
         {data?.isolationBlock && (
           <details style={{ marginTop: 8 }}>
@@ -2246,7 +2787,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
             const rejected = rejections.length > 0;
             return (
             <div className={`asset clickable${c.selected ? " selected" : ""}${rejected ? " rejected" : ""}`} key={c.id}>
-              <img src={`/api/assets/${c.id}/file`} alt="" title="点击查看原图"
+              <img src={`/api/assets/${c.id}/file`} alt="" title="点击查看原图" loading="lazy" decoding="async"
                 onClick={() => setViewing(c)} />
               <div className="bar">
                 <span>
@@ -2558,12 +3099,25 @@ function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialRe
   const [blocked, setBlocked] = useState<ReplaceBlocked | null>(null);
   const [codexJobId, setCodexJobId] = useState<string | null>(initialReviewJobId ?? null);
 
+  const project = useContext(ProjectScopeContext);
+  const automationMode = resolveAutomationMode(project.enginePreferences);
   const profiles = useAsync(() => api.profilesByCapability("text"), []);
-  const selectedProfile = (profiles.data?.profiles ?? []).find((profile) => profile.id === profileId);
-  const usesCodex = selectedProfile?.adapter === "codex-agent";
+  const allowedProfiles = profilesForMode(profiles.data?.profiles ?? [], automationMode, "text");
+  const modeDefaultProfileId = AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.episode-resplit.text"];
+  const effectiveProfileId = allowedProfiles.some((profile) => profile.id === profileId)
+    ? profileId
+    : modeDefaultProfileId;
+  const usesCodex = automationMode === "codex";
   const effectiveTargetSeconds = targetSeconds.trim()
     ? Number(targetSeconds)
     : 90;
+
+  useEffect(() => {
+    if (!profiles.data || profileId === effectiveProfileId) return;
+    // 模式切换后立即把旧通路替换为该模式的默认组合，避免界面短暂显示
+    // DeepSeek 但仍携带 Codex profile（或反之）。
+    setProfileId(effectiveProfileId);
+  }, [automationMode, effectiveProfileId, profileId, profiles.data, setProfileId]);
 
   const run = async () => {
     // 新生成任务一律进入已批准的正式规则；narrativeEnhancement=false 只用于忠实恢复历史审核稿。
@@ -2578,10 +3132,10 @@ function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialRe
         minSeconds: Number(minSeconds) || 10,
         maxSeconds: Number(maxSeconds) || 15,
         targetSeconds: effectiveTargetSeconds,
-        profileId: profileId || undefined,
+        profileId: effectiveProfileId,
         narrativeEnhancement: true,
       };
-      if (usesCodex) {
+      if (automationMode === "codex") {
         const queued = await api.queueCodexResplit(episodeId, body);
         setCodexJobId(queued.job.id);
         setBusy("codex");
@@ -2593,7 +3147,7 @@ function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialRe
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (!usesCodex) setBusy("");
+      if (automationMode !== "codex") setBusy("");
     }
   };
 
@@ -2724,9 +3278,8 @@ function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialRe
         </div>
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>执行引擎</div>
-          <select value={profileId} onChange={(e) => setProfileId(e.target.value)}>
-            <option value="">自动选择剧集拆镜引擎</option>
-            {(profiles.data?.profiles ?? []).map((p) => (
+          <select value={effectiveProfileId} onChange={(e) => setProfileId(e.target.value)}>
+            {allowedProfiles.map((p) => (
               <option key={p.id} value={p.id} disabled={p.health ? !p.health.ok : false}>
                 {engineProfileLabel(p, "episode-resplit")}{p.health && !p.health.ok ? "（未配置）" : ""}
               </option>
@@ -2738,6 +3291,11 @@ function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialRe
       {usesCodex && (
         <p className="hint" style={{ margin: "10px 0 0", color: "var(--accent-bright)" }}>
           将以本机 Codex 创建只读后台任务，输出先经过 EP 校验，再交由你决定是否应用。
+        </p>
+      )}
+      {!usesCodex && (
+        <p className="hint" style={{ margin: "10px 0 0", color: "#79b8ff" }}>
+          当前为 DeepSeek 模式：正式拆镜只走外部 API 与普通 JSON 校验，不会创建 Codex 任务，也不会携带 Codex 严格 Schema。
         </p>
       )}
 
@@ -2826,6 +3384,16 @@ function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialRe
                   <span className="tag accent">{s.durationSec} 秒</span>
                 </div>
                 <p className="hint" style={{ margin: "4px 0" }}>{s.logline}</p>
+                {(s.focusCharacters ?? []).length > 0 && (
+                  <div className="hint" style={{ marginTop: 4, color: "var(--accent-bright)" }}>
+                    <strong>人物认知：</strong>{s.focusCharacters.join("、")}
+                    {(s.cognitionTasks ?? []).map((task) => (
+                      <span key={`${task.characterName}-${task.type}`} style={{ marginLeft: 10 }}>
+                        {task.characterName} · {cognitionTaskLabel[task.type] ?? task.type}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <div className="hint" style={{ marginTop: 4 }}>
                   <strong>分段：</strong>
                   {s.beats.map((b, j) => (
@@ -2881,10 +3449,18 @@ const PIPELINE_STEPS: { stage: EpisodePipeline["stage"]; label: string }[] = [
 
 function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onChanged: () => void }) {
   const pipelineResult = useAsync(() => api.episodePipeline(episodeId), [episodeId]);
-  const previewResult = useAsync(() => api.episodePipelinePreview(episodeId), [episodeId]);
+  const [forceResplit, setForceResplit] = useState(false);
+  const previewResult = useAsync(
+    () => api.episodePipelinePreview(episodeId, forceResplit ? "rebuild" : "continue"),
+    [episodeId, forceResplit],
+  );
+  const project = useContext(ProjectScopeContext);
+  const automationMode = resolveAutomationMode(project.enginePreferences);
   const textProfiles = useAsync(() => api.profilesByCapability("text"), []);
   const imageProfiles = useAsync(() => api.profilesByCapability("image"), []);
   const videoProfiles = useAsync(() => api.profilesByCapability("video"), []);
+  const allowedTextProfiles = profilesForMode(textProfiles.data?.profiles ?? [], automationMode, "text");
+  const allowedImageProfiles = profilesForMode(imageProfiles.data?.profiles ?? [], automationMode, "image");
   const [textProfileId, setTextProfileId] = useEnginePreference("kernel.engine.pipeline.text", "text-codex-local");
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.pipeline.image", "image-codex-local");
   const [videoProfileId, setVideoProfileId] = useEnginePreference("kernel.engine.pipeline.video", "video-jimeng-browser");
@@ -2899,6 +3475,10 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
   const usesJimeng = selectedVideoProfile?.adapter === "jimeng-browser" || videoProfileId === "video-jimeng-browser";
 
   useEffect(() => {
+    if (pipeline) setForceResplit(pipeline.config.resplitPolicy === "rebuild");
+  }, [pipeline?.id]);
+
+  useEffect(() => {
     if (!pipeline || (pipeline.status !== "running" && pipeline.status !== "attention")) return;
     const timer = window.setInterval(() => {
       pipelineResult.reload();
@@ -2908,16 +3488,18 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
   }, [pipeline?.id, pipeline?.status, pipelineResult.reload, onChanged]);
 
   const start = async () => {
+    if (forceResplit && !window.confirm("将忽略并重建现有分镜。旧分镜会从本集制作链中移除；已有图片或视频文件会保留为脱离分镜的归档，但不再计入本集成果。是否继续？")) return;
     setBusy("start"); setError("");
     try {
       await api.startEpisodePipeline(episodeId, {
-        textProfileId: textProfileId || "text-codex-local",
-        imageProfileId: imageProfileId || "image-codex-local",
+        textProfileId: textProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.text"],
+        imageProfileId: imageProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.image"],
         videoProfileId: videoProfileId || "video-jimeng-browser",
         jimengModel: chosenJimengModel,
         minSeconds: 10,
         maxSeconds: 15,
         targetSeconds: 90,
+        resplitPolicy: forceResplit ? "rebuild" : "continue",
         finishTarget: "subtitled-final",
         assemblyMode: "safe-auto",
         autoSubtitles: true,
@@ -2934,10 +3516,48 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
     finally { setBusy(""); }
   };
 
+  const cancel = async () => {
+    if (!window.confirm("取消自动化？已完成的分镜、资产和成片都会保留，当前活动 Job 将从流水线解除；之后可以修改配置并重新启动。")) return;
+    setBusy("cancel"); setError("");
+    try { await api.cancelEpisodePipeline(episodeId); pipelineResult.reload(); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(""); }
+  };
+
   const resume = async () => {
     setBusy("resume"); setError("");
     try { await api.resumeEpisodePipeline(episodeId); pipelineResult.reload(); }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const resetAutomation = async (mode: "current-shots" | "from-script") => {
+    const fromCurrent = mode === "current-shots";
+    const warning = fromCurrent
+      ? "将保留当前分镜正文，从“AI 分析并挂载资产”重新开始。当前分镜上的旧资产引用、提示词和媒体选择会解除绑定；文件、任务记录、旧总装及发行记录仍会归档保留。是否继续？"
+      : "将从原始剧本重新拆分本集。当前分镜及其媒体会退出本集当前制作链，但文件、任务记录、旧总装及发行记录仍会归档保留。是否彻底重跑？";
+    if (!window.confirm(warning)) return;
+    setBusy(fromCurrent ? "reset-current" : "reset-script"); setError("");
+    try {
+      await api.resetEpisodePipeline(episodeId, {
+        mode,
+        reason: fromCurrent ? "用户选择以当前分镜重新开始自动化" : "用户选择从剧本彻底重跑自动化",
+        config: {
+          textProfileId: textProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.text"],
+          imageProfileId: imageProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.image"],
+          videoProfileId: videoProfileId || "video-jimeng-browser",
+          jimengModel: chosenJimengModel,
+          minSeconds: 10,
+          maxSeconds: 15,
+          targetSeconds: 90,
+          finishTarget: "subtitled-final",
+          assemblyMode: "safe-auto",
+          autoSubtitles: true,
+        },
+      });
+      pipelineResult.reload();
+      onChanged();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(""); }
   };
 
@@ -2950,7 +3570,8 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
   const visualStep = legacyCompletion ? (legacyVideosReady ? videoStep + 1 : videoStep) : currentStep;
   const statusLabel = pipeline?.status === "running" ? "自动运行中"
     : pipeline?.status === "attention" ? "需要处理"
-    : pipeline?.status === "completed" ? (pipeline.finalComplete ? "字幕成片完成" : legacyVideosReady ? "待安全总装" : "待补齐视频")
+    : pipeline?.status === "completed" ? (pipeline.partialCompletion ? "完成 · 有跳过" : pipeline.finalComplete ? "字幕成片完成" : legacyVideosReady ? "待安全总装" : "待补齐视频")
+    : pipeline?.status === "cancelled" ? "已取消"
     : pipeline ? "已暂停" : "尚未启动";
 
   return (
@@ -3013,16 +3634,26 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           </div>
           {pipeline.outputs.assemblyId && <a className="assembly-download" href={`#/assembly/${pipeline.outputs.assemblyId}`}>打开本集总装 ›</a>}
           {pipeline.error && <div className="pipeline-error"><b>{pipeline.error.code}</b>{pipeline.error.message}</div>}
+          {pipeline.skippedTasks.length > 0 && (
+            <div className="pipeline-error" style={{ borderColor: "#8a6929", color: "#e8c77b" }}>
+              <b>已自动跳过 {pipeline.skippedTasks.length} 项</b>
+              {pipeline.skippedTasks.map((task) => (
+                <span key={task.targetId + ":" + task.stage}>
+                  {task.label} · {task.stage} · 重试 {task.attempts} 次后跳过：{task.message}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
-      {!running && pipeline?.status !== "completed" && (
+      {!running && (!pipeline || pipeline.status !== "completed") && (
         <div className="pipeline-config">
           <label><span>分析与提示词</span><select value={textProfileId} onChange={(event) => setTextProfileId(event.target.value)}>
-            {(textProfiles.data?.profiles ?? []).map((profile) => <option key={profile.id} value={profile.id}>{engineProfileLabel(profile, "episode-resplit")}</option>)}
+            {allowedTextProfiles.map((profile) => <option key={profile.id} value={profile.id}>{engineProfileLabel(profile, "episode-resplit")}</option>)}
           </select></label>
           <label><span>资产与关键帧生图</span><select value={imageProfileId} onChange={(event) => setImageProfileId(event.target.value)}>
-            {(imageProfiles.data?.profiles ?? []).map((profile) => <option key={profile.id} value={profile.id}>{engineProfileLabel(profile, "keyframe-image")}</option>)}
+            {allowedImageProfiles.map((profile) => <option key={profile.id} value={profile.id}>{engineProfileLabel(profile, "keyframe-image")}</option>)}
           </select></label>
           <label><span>视频生成</span><select value={videoProfileId} onChange={(event) => setVideoProfileId(event.target.value)}>
             {(videoProfiles.data?.profiles ?? []).map((profile) => <option key={profile.id} value={profile.id}>{engineProfileLabel(profile, "video-generation")}</option>)}
@@ -3030,21 +3661,176 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           {usesJimeng && <label><span>即梦模型</span><select value={chosenJimengModel} onChange={(event) => setJimengModel(event.target.value)}>
             {JIMENG_VIDEO_MODELS.map((model) => <option key={model} value={model}>{model}</option>)}
           </select></label>}
+          <label className="pipeline-force-resplit">
+            <input type="checkbox" checked={forceResplit} onChange={(event) => setForceResplit(event.target.checked)} />
+            <span>忽略现有分镜并重新拆分</span>
+            <small>适合导入或旧版拆镜错误的情况；已有媒体会归档保留，但不再作为本集成果。</small>
+          </label>
         </div>
       )}
 
       <div className="pipeline-actions">
         {!pipeline && <button className="primary" disabled={busy !== ""} onClick={() => void start()}>{busy ? "扫描中…" : "扫描现有成果并续跑"}</button>}
         {running && <button className="ghost" disabled={busy !== ""} onClick={() => void pause()}>{busy ? "暂停中…" : "暂停流水线"}</button>}
-        {pipeline && (pipeline.status === "paused" || pipeline.status === "attention") && (
-          <button className="primary" disabled={busy !== ""} onClick={() => void resume()}>{busy ? "恢复中…" : "从检查点继续"}</button>
+        {pipeline && (pipeline.status === "running" || pipeline.status === "paused" || pipeline.status === "attention") && (
+          <button className="ghost" disabled={busy !== ""} onClick={() => void cancel()}>{busy === "cancel" ? "取消中…" : "取消自动化"}</button>
+        )}
+        {pipeline && (pipeline.status === "paused" || pipeline.status === "attention" || pipeline.status === "cancelled") && (
+          <button className="primary" disabled={busy !== ""} onClick={() => void resume()}>{busy === "resume" ? "扫描中…" : "安全扫描并从检查点继续"}</button>
         )}
         {pipeline?.status === "completed" && !pipeline.finalComplete && (
           <button className="primary" disabled={busy !== ""} onClick={() => void resume()}>{busy ? "扫描中…" : legacyVideosReady ? "扫描并继续安全总装" : "扫描缺口并继续"}</button>
         )}
-        <span className="hint">固定规则：单镜 10–15 秒 · 目标 90 秒 · 对白优先 · 安全总装 · 同时保留无字幕母版与字幕成片</span>
+        {pipeline && !running && (
+          <>
+            <button className="ghost" disabled={busy !== ""} onClick={() => void resetAutomation("current-shots")}>
+              {busy === "reset-current" ? "正在归档并重置…" : "以当前分镜重新开始"}
+            </button>
+            <button className="ghost danger" disabled={busy !== ""} onClick={() => void resetAutomation("from-script")}>
+              {busy === "reset-script" ? "正在归档并重置…" : "从剧本彻底重跑"}
+            </button>
+          </>
+        )}
+        <span className="hint">{automationMode === "deepseek" ? "DeepSeek 模式：文本/API 通道，不具备图片视觉审核的环节会明确跳过，不会回退到 Codex。" : ""}固定规则：单镜 10–15 秒 · 目标 90 秒 · 对白优先 · 安全总装 · 同时保留无字幕母版与字幕成片</span>
       </div>
+      {pipeline && !running && (
+        <div className="pipeline-resume-audit">
+          <strong>三种恢复方式</strong>
+          <span><b>安全续跑：</b>重新扫描真实成果，只回到最早缺口。</span>
+          <span><b>当前分镜重启：</b>保留分镜正文，归档并重做资产挂载之后的全部流程。</span>
+          <span><b>剧本彻底重跑：</b>当前分镜也归档，从正式拆镜开始建立全新制作链。</span>
+          {pipeline.resetHistory.count > 0 && <span>已归档 <b>{pipeline.resetHistory.count}</b> 次历史运行，可追溯但不会参与当前流程。</span>}
+        </div>
+      )}
       <ErrorLine text={error || pipelineResult.error} />
+    </section>
+  );
+}
+
+const cognitionTaskLabel: Record<string, string> = {
+  introduce: "首次建立",
+  reinforce: "强化识别",
+  differentiate: "同场区分",
+  relationship: "关系建立",
+  payoff: "特征兑现",
+};
+
+const familiarityLabel: Record<string, string> = {
+  unseen: "未见",
+  seen: "见过",
+  recognized: "已识别",
+  familiar: "熟悉",
+  established: "已建立",
+};
+
+function CharacterCognitionPanel({ episodeId, onChanged }: { episodeId: string; onChanged: () => void }) {
+  const result = useAsync(() => api.episodeCognition(episodeId), [episodeId]);
+  const [busy, setBusy] = useState("");
+  const [localError, setLocalError] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const plan = result.data?.plan;
+
+  const rebuild = async (enabled: boolean) => {
+    setBusy(enabled ? "build" : "disable");
+    setLocalError("");
+    try {
+      await api.buildEpisodeCognition(episodeId, enabled);
+      await result.reload();
+      onChanged();
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return (
+    <section className="card cognition-card">
+      <div className="between">
+        <div>
+          <div className="row" style={{ gap: 8 }}>
+            <h2 style={{ margin: 0 }}>人物认知计划</h2>
+            <span className={`tag ${plan?.enabled ? "ok" : ""}`}>{plan?.enabled ? "已启用" : "未启用"}</span>
+            {plan && <span className={`tag ${plan.qc.status === "pass" ? "ok" : plan.qc.status === "warning" ? "warn" : "err"}`}>
+              认知 QC {plan.qc.status === "pass" ? "通过" : plan.qc.status === "warning" ? "有提醒" : "有缺口"}
+            </span>}
+          </div>
+          <p className="hint" style={{ margin: "6px 0 0" }}>
+            拆镜前规划“观众这一镜要记住谁、记住什么、靠什么记住”。首版为顾问模式，不阻断现有生产。
+          </p>
+        </div>
+        <div className="row" style={{ gap: 6 }}>
+          <button className="ghost" disabled={busy !== ""} onClick={() => void rebuild(true)}>
+            {busy === "build" ? "分析中…" : plan ? "重新分析" : "生成计划"}
+          </button>
+          {plan?.enabled && <button className="ghost" disabled={busy !== ""} onClick={() => void rebuild(false)}>停用</button>}
+          {plan && <button className="ghost" onClick={() => setExpanded((value) => !value)}>{expanded ? "收起" : "展开"}</button>}
+        </div>
+      </div>
+
+      {result.loading && <p className="hint">正在读取人物档案与熟悉度台账…</p>}
+      <ErrorLine text={localError || result.error} />
+
+      {plan && (
+        <>
+          <div className="cognition-summary">
+            <span><b>{plan.qc.summary.characters}</b> 位本集人物</span>
+            <span><b>{plan.qc.summary.plannedShots}</b> 镜有认知任务</span>
+            <span><b>{plan.qc.summary.introductionTasks}</b> 次首次建立</span>
+            <span><b>{plan.qc.summary.reinforcementTasks}</b> 次强化</span>
+          </div>
+          <div className="cognition-ledger">
+            {(result.data?.familiarity ?? []).filter((item) => item.characterName !== "众人").map((item) => (
+              <span className="cognition-person" key={item.characterName}>
+                <b>{item.characterName}</b>
+                <small>{familiarityLabel[item.levelBefore] ?? item.levelBefore} → {familiarityLabel[item.levelAfter] ?? item.levelAfter}</small>
+                <i style={{ width: `${Math.max(4, item.familiarityAfter / 4 * 100)}%` }} />
+              </span>
+            ))}
+          </div>
+          {expanded && (
+            <div className="cognition-details">
+              <div className="cognition-profiles">
+                <h3>人物认知档案</h3>
+                {(result.data?.profiles ?? [])
+                  .filter((profile) => plan.characters.some((character) => character.characterName === profile.characterName))
+                  .map((profile) => (
+                    <div key={profile.characterName}>
+                      <span className="tag">{profile.roleTier === "main" ? "主要人物" : profile.roleTier === "supporting" ? "剧情配角" : profile.roleTier === "one-off" ? "一次性人物" : "群像"}</span>
+                      <b>{profile.characterName}</b>
+                      <p>{profile.identityHook}</p>
+                      <small>{profile.behaviorHook}</small>
+                    </div>
+                  ))}
+              </div>
+              {plan.qc.issues.length > 0 && (
+                <div className="cognition-qc-list">
+                  {plan.qc.issues.map((issue, index) => (
+                    <p key={`${issue.code}-${index}`} className={`hint ${issue.level === "error" ? "error-text" : ""}`}>
+                      {issue.level === "error" ? "●" : "▲"} {issue.message}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {plan.shots.filter((shot) => shot.tasks.length > 0).map((shot) => (
+                <div className="cognition-shot" key={shot.shotId}>
+                  <div className="between">
+                    <strong><span className="code">{shot.shotCode}</span>{shot.shotTitle}</strong>
+                    <span className="hint">焦点：{shot.focusCharacters.join("、")}</span>
+                  </div>
+                  {shot.tasks.map((task) => (
+                    <p key={`${task.characterName}-${task.type}`}>
+                      <span className="tag accent">{cognitionTaskLabel[task.type] ?? task.type}</span>
+                      <b>{task.characterName}</b>　{task.audienceTakeaway}
+                      <small>识别手段：{task.recognitionCue}</small>
+                    </p>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      )}
     </section>
   );
 }
@@ -3250,6 +4036,11 @@ function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; reviewJobI
                 <span className="hint" style={{ marginLeft: 8 }}>第 {i + 1} 镜</span>
               </a>
               <span className="row" style={{ gap: 8 }}>
+                {s.focusCharacters.length > 0 && (
+                  <span className="tag" title={s.cognitionTasks.map((task) => `${task.characterName}：${cognitionTaskLabel[task.type] ?? task.type}`).join("；")}>
+                    认知 · {s.focusCharacters.join("/")}
+                  </span>
+                )}
                 <span className="tag accent">{Math.round(s.durationMs / 1000)} 秒</span>
                 <button className="ghost" style={{ padding: "2px 9px", fontSize: 12 }}
                   onClick={() => toggle(s.id)}>
@@ -3279,6 +4070,7 @@ function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; reviewJobI
       </p>
       <ErrorLine text={error} />
       {data && <EpisodePipelinePanel episodeId={episodeId} onChanged={reload} />}
+      {data && <CharacterCognitionPanel episodeId={episodeId} onChanged={reload} />}
 
       {compare ? (
         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18, alignItems: "start" }}>
@@ -3319,7 +4111,10 @@ function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
   const [note, setNote] = useState("");
   const [codexJobId, setCodexJobId] = useState<string | null>(null);
   const restoredJob = useRef<string | null>(null);
+  const project = useContext(ProjectScopeContext);
+  const automationMode = resolveAutomationMode(project.enginePreferences);
   const profiles = useAsync(() => api.profilesByCapability("text"), []);
+  const allowedProfiles = profilesForMode(profiles.data?.profiles ?? [], automationMode, "text");
   const selectedProfile = (profiles.data?.profiles ?? []).find((profile) => profile.id === profileId);
   const usesCodex = selectedProfile?.adapter === "codex-agent";
 
@@ -3451,7 +4246,7 @@ function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
         <div className="hint" style={{ marginBottom: 3 }}>分析引擎</div>
         <select value={profileId} disabled={busy !== ""} onChange={(e) => setProfileId(e.target.value)}>
           <option value="">自动选择资产挂载引擎</option>
-          {(profiles.data?.profiles ?? []).map((p) => (
+          {allowedProfiles.map((p) => (
             <option key={p.id} value={p.id} disabled={p.health ? !p.health.ok : false}>
               {engineProfileLabel(p, "asset-mount")}{p.health && !p.health.ok ? "（未配置）" : ""}
             </option>
@@ -3626,7 +4421,7 @@ function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged: () =>
               }}
             >
               {r.resolvedAssetId
-                ? <img src={`/api/assets/${r.resolvedAssetId}/file`} alt="" />
+                ? <img src={`/api/assets/${r.resolvedAssetId}/file`} alt="" loading="lazy" decoding="async" />
                 : <div style={{ height: 120, background: "#1a1614", display: "flex", alignItems: "center",
                     justifyContent: "center", color: "#e5b567", fontSize: 12, padding: 8, textAlign: "center" }}>
                     ⚠ 未就绪
@@ -3716,7 +4511,7 @@ function ReferencePanel({ shotId, onChanged }: { shotId: string; onChanged: () =
     setLocalError("");
     try {
       for (const file of Array.from(files)) {
-        const asset = await api.uploadImage(file);
+        const asset = await api.uploadImage(file, shotId);
         await api.addReference(shotId, { assetId: asset.id, role });
       }
       reload();
@@ -3765,7 +4560,7 @@ function ReferencePanel({ shotId, onChanged }: { shotId: string; onChanged: () =
           {refs.map((r: ShotReference) => (
             <div className="asset" key={r.id}>
               {r.assetId
-                ? <img src={`/api/assets/${r.assetId}/file`} alt="" />
+                ? <img src={`/api/assets/${r.assetId}/file`} alt="" loading="lazy" decoding="async" />
                 : <div style={{ height: 160, background: "#0a0c10" }} />}
               <div className="bar">
                 <span className="tag accent">{roleLabel(r.role)}</span>
@@ -3791,6 +4586,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [keyframeAssetError, setKeyframeAssetError] = useState("");
   const [videoAssetError, setVideoAssetError] = useState("");
   const [videoUploadBusy, setVideoUploadBusy] = useState(false);
+  const [identityQcBusy, setIdentityQcBusy] = useState("");
+  const [keyframeQcBusy, setKeyframeQcBusy] = useState("");
   const [videoUploadNote, setVideoUploadNote] = useState("");
   const [selectUploadedVideo, setSelectUploadedVideo] = useState(true);
   const [rejectError, setRejectError] = useState("");
@@ -3799,7 +4596,14 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [videoPrompt, setVideoPrompt] = useState("");
   const [videoPromptModelDraft, setVideoPromptModelDraft] = useState("");
   const [panels, setPanels] = useState<PromptPanel[]>([]);
-  const [promptProfileId, setPromptProfileId] = useEnginePreference("kernel.engine.shot-prompt.text", "text-codex-local");
+  const [keyframePromptProfileId, setKeyframePromptProfileId] = useEnginePreference(
+    "kernel.engine.keyframe-prompt.text",
+    "text-codex-local",
+  );
+  const [videoPromptProfileId, setVideoPromptProfileId] = useEnginePreference(
+    "kernel.engine.video-prompt.text",
+    "text-codex-local",
+  );
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.keyframe.image", "image-codex-local");
   const [videoProfileId, setVideoProfileId] = useEnginePreference("kernel.engine.video.generate", "video-ark");
   const [jimengVideoModel, setJimengVideoModel] = useEnginePreference(
@@ -3807,6 +4611,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     JIMENG_VIDEO_MODELS[0],
   );
   const [codexPromptJob, setCodexPromptJob] = useState<{ id: string; target: "keyframe" | "video"; videoModel?: string } | null>(null);
+  const [remediationAssetBusy, setRemediationAssetBusy] = useState(false);
+  const [remediationAssetsPending, setRemediationAssetsPending] = useState(false);
   const [keyframeWriteNote, setKeyframeWriteNote] = useState("");
   const [videoWriteNote, setVideoWriteNote] = useState("");
   const [jimengTask, setJimengTask] = useState<JimengBrowserTask | null>(null);
@@ -3823,13 +4629,22 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [rejectBusy, setRejectBusy] = useState(false);
   const promptLoaded = useRef("");
   const restoredReviewJob = useRef("");
+  const restoredReadyRemediation = useRef("");
+  const restoredRemediationPrompt = useRef("");
   const keyframeReviewRef = useRef<HTMLDivElement>(null);
   const videoReviewRef = useRef<HTMLDivElement>(null);
+  const writePromptInFlight = useRef(false);
   const promptProfiles = useAsync(() => api.profilesByCapability("text"), []);
+  const project = useContext(ProjectScopeContext);
+  const automationMode = resolveAutomationMode(project.enginePreferences);
   const imageProfiles = useAsync(() => api.profilesByCapability("image"), []);
+  const allowedPromptProfiles = profilesForMode(promptProfiles.data?.profiles ?? [], automationMode, "text");
+  const allowedImageProfiles = profilesForMode(imageProfiles.data?.profiles ?? [], automationMode, "image");
   const videoProfiles = useAsync(() => api.profilesByCapability("video"), []);
-  const selectedPromptProfile = (promptProfiles.data?.profiles ?? []).find((profile) => profile.id === promptProfileId);
-  const promptUsesCodex = selectedPromptProfile?.adapter === "codex-agent" || promptProfileId === "text-codex-local";
+  const selectedKeyframePromptProfile = (promptProfiles.data?.profiles ?? []).find((profile) => profile.id === keyframePromptProfileId);
+  const selectedVideoPromptProfile = (promptProfiles.data?.profiles ?? []).find((profile) => profile.id === videoPromptProfileId);
+  const keyframePromptUsesCodex = selectedKeyframePromptProfile?.adapter === "codex-agent" || keyframePromptProfileId === "text-codex-local";
+  const videoPromptUsesCodex = selectedVideoPromptProfile?.adapter === "codex-agent" || videoPromptProfileId === "text-codex-local";
   const selectedImageProfile = (imageProfiles.data?.profiles ?? []).find((profile) => profile.id === imageProfileId);
   const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || imageProfileId === "image-codex-local";
   const selectedVideoProfile = (videoProfiles.data?.profiles ?? []).find((profile) => profile.id === videoProfileId);
@@ -3916,6 +4731,22 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     }
   }, [data]);
 
+  const latestReadyRemediation = (data?.remediations ?? []).find((item) => item.status === "ready" && item.jobId);
+  useEffect(() => {
+    const cycle = latestReadyRemediation;
+    if (!cycle?.jobId || restoredReadyRemediation.current === cycle.id) return;
+    restoredReadyRemediation.current = cycle.id;
+    let active = true;
+    void api.codexPromptTask(shotId, cycle.jobId).then((task) => {
+      if (!active || task.status !== "succeeded" || !task.result) return;
+      setKeyframePrompt(task.result.prompt);
+      setPanels(task.result.panels ?? []);
+      setKeyframeWriteNote("已恢复本轮通过审计的驳回修复提示词；请复核后点击“保存提示词”。");
+    }).catch(() => {
+      // 不覆盖当前人工编辑内容；用户可以重新执行驳回修复。
+    });
+    return () => { active = false; };
+  }, [shotId, latestReadyRemediation?.id, latestReadyRemediation?.status, latestReadyRemediation?.jobId]);
   // “去审核”可以从任意页面进入；用深链接里的 jobId 重新解析并恢复结果，不能依赖发起页的临时 state。
   useEffect(() => {
     if (!reviewJobId || !data?.shot.id || restoredReviewJob.current === reviewJobId) return;
@@ -3939,6 +4770,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         });
 
         if (task.status === "queued" || task.status === "running" || task.status === "retrying") {
+          setCurrentError("");
           setCodexPromptJob({ id: task.job.id, target });
           setBusyKind(target === "keyframe" ? "write-kf" : "write-video");
           setCurrentNote(task.note ?? "已恢复 Codex 审核任务，正在等待最终结果。");
@@ -3948,17 +4780,20 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
 
         setBusyKind("");
         if (task.status === "succeeded" && task.result) {
+          setCurrentError("");
           if (target === "keyframe") {
             setKeyframePrompt(task.result.prompt);
             setPanels(task.result.panels ?? []);
           } else {
             setVideoPrompt(task.result.prompt);
           }
-          setCurrentNote("已恢复 Codex 完成结果。请在下方复核，确认后点击“保存提示词”。");
+          setCurrentNote(task.note ?? "已恢复 Codex 完成结果。请在下方复核，确认后点击“保存提示词”。");
+          reload();
           focusResult();
           return;
         }
         setCurrentError(task.error?.message ?? "Codex 提示词任务没有返回可审核结果");
+        reload();
         focusResult();
       })
       .catch((e: unknown) => {
@@ -3977,6 +4812,39 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     const timer = setInterval(reload, 1500);
     return () => clearInterval(timer);
   }, [hasActive, reload]);
+
+  // “写关键帧提示词”和“生成关键帧总图”是两个独立 Job。生图开始后，
+  // 工作台不能继续显示上一个写作阶段的运行文案，也不能用写作完成冒充图片完成。
+  const latestKeyframeImageJob = data?.jobs
+    .filter((job) => job.capability === "image")
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  const latestKeyframePromptJob = data?.jobs
+    .filter((job) => job.reviewKind === "keyframe-prompt")
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  useEffect(() => {
+    if (!latestKeyframeImageJob) return;
+    if (latestKeyframePromptJob && Date.parse(latestKeyframePromptJob.createdAt) > Date.parse(latestKeyframeImageJob.createdAt)) return;
+    const engine = latestKeyframeImageJob.adapter === "codex-image-agent"
+      ? "Codex"
+      : (latestKeyframeImageJob.profileLabel || "生图引擎");
+    if (latestKeyframeImageJob.status === "queued") {
+      setKeyframeWriteNote(`关键帧提示词写作已经结束；${engine} 关键帧总图任务 ${latestKeyframeImageJob.id} 正在排队。`);
+    } else if (latestKeyframeImageJob.status === "running") {
+      setKeyframeWriteNote(`关键帧提示词写作已经结束；${engine} 正在生成关键帧总图。任务编号：${latestKeyframeImageJob.id}。`);
+    } else if (latestKeyframeImageJob.status === "succeeded") {
+      setKeyframeWriteNote(`关键帧总图已生成完成。任务编号：${latestKeyframeImageJob.id}；请在下方候选图中审核和优选。`);
+    } else if (latestKeyframeImageJob.status === "failed") {
+      setKeyframeWriteNote(`关键帧总图生成失败。任务编号：${latestKeyframeImageJob.id}；提示词写作完成不代表图片已完成。`);
+    } else if (latestKeyframeImageJob.status === "cancelled") {
+      setKeyframeWriteNote(`关键帧总图生成已取消。任务编号：${latestKeyframeImageJob.id}。`);
+    }
+  }, [
+    latestKeyframeImageJob?.id,
+    latestKeyframeImageJob?.status,
+    latestKeyframeImageJob?.progress,
+    latestKeyframePromptJob?.id,
+    latestKeyframePromptJob?.status,
+  ]);
 
   // 即梦网页任务是独立于生成 Job 的浏览器状态机。页面重开后也要从任务包恢复，
   // 这样“等待接管 / 填写中 / 已提交”不会只存在于一次性的按钮反馈里。
@@ -4029,6 +4897,14 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     try {
       const result = await api.generate(shotId, { capability, profileId, prompt: promptText, options });
       window.dispatchEvent(new CustomEvent<Job>("starforge:job-created", { detail: result.job }));
+      if (capability === "image") {
+        const engine = result.job.adapter === "codex-image-agent" ? "Codex" : (result.job.profileLabel || "生图引擎");
+        setKeyframeWriteNote(
+          `关键帧提示词写作已经结束；${engine} 正在生成关键帧总图。任务编号：${result.job.id}，最终完成状态以这条生图任务为准。`,
+        );
+      } else if (capability === "video") {
+        setVideoWriteNote(`视频提示词写作已经结束；视频生成任务 ${result.job.id} 已提交。`);
+      }
       if (result.job.adapter === "jimeng-browser") {
         setJimengTaskPending(true);
         setJimengTaskError("");
@@ -4052,19 +4928,23 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   };
 
   const writePrompt = async (target: "keyframe" | "video") => {
+    if (writePromptInFlight.current) return;
+    writePromptInFlight.current = true;
     const setCurrentError = target === "keyframe" ? setKeyframeError : setVideoError;
     const setCurrentNote = target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
+    const selectedProfileId = target === "keyframe" ? keyframePromptProfileId : videoPromptProfileId;
+    const usesCodex = target === "keyframe" ? keyframePromptUsesCodex : videoPromptUsesCodex;
     setBusyKind(target === "keyframe" ? "write-kf" : "write-video");
     setCurrentError("");
     setCurrentNote("");
     setCodexPromptJob(null);
     try {
-      if (promptUsesCodex) {
+      if (usesCodex) {
         const videoModel = target === "video" ? currentVideoModel : undefined;
         const queued = await api.queueCodexPrompt(
           shotId,
           target,
-          promptProfileId || undefined,
+          selectedProfileId || undefined,
           videoModel,
           target === "video" ? videoProfileId : undefined,
         );
@@ -4076,7 +4956,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       const res = await api.writePrompt(
         shotId,
         target,
-        promptProfileId || undefined,
+        selectedProfileId || undefined,
         videoModel,
         target === "video" ? videoProfileId : undefined,
       );
@@ -4092,13 +4972,19 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       setCurrentError(e instanceof Error ? e.message : String(e));
       setBusyKind("");
     }
-    finally { if (!promptUsesCodex) setBusyKind(""); }
+    finally {
+      writePromptInFlight.current = false;
+      if (!usesCodex) setBusyKind("");
+    }
   };
 
   useEffect(() => {
     if (!codexPromptJob) return;
     let active = true;
+    let inFlight = false;
     const poll = async () => {
+      if (inFlight) return;
+      inFlight = true;
       const target = codexPromptJob.target;
       const setCurrentError = target === "keyframe" ? setKeyframeError : setVideoError;
       const setCurrentNote = target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
@@ -4106,12 +4992,14 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         const task = await api.codexPromptTask(shotId, codexPromptJob.id);
         if (!active) return;
         if (task.status === "queued" || task.status === "running") {
+          setCurrentError("");
           setCurrentNote(task.status === "queued"
             ? "Codex 提示词任务已入队，等待本机执行。"
             : `Codex 正在读取分镜、资产引用与历史驳回要求，编写${target === "keyframe" ? "关键帧" : "视频"}提示词。`);
           return;
         }
         if (task.status === "retrying") {
+          setCurrentError("");
           setCodexPromptJob({ id: task.job.id, target, videoModel: codexPromptJob.videoModel });
           setCurrentNote(task.note ?? "Codex 正在根据校验结果修正提示词。");
           return;
@@ -4119,6 +5007,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         setBusyKind("");
         setCodexPromptJob(null);
         if (task.status === "succeeded" && task.result) {
+          setCurrentError("");
           if (target === "keyframe") {
             setKeyframePrompt(task.result.prompt);
             setPanels(task.result.panels ?? []);
@@ -4126,15 +5015,19 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
             setVideoPrompt(task.result.prompt);
             setVideoPromptModelDraft(codexPromptJob.videoModel ?? currentVideoModel);
           }
-          setCurrentNote(`Codex 已完成并通过校验。请复核后点击“保存提示词”。`);
+          setCurrentNote(task.note ?? `Codex 已完成并通过校验。请复核后点击“保存提示词”。`);
+          reload();
           return;
         }
         setCurrentError(task.error?.message ?? "Codex 提示词任务没有返回可用结果");
+        reload();
       } catch (e) {
         if (!active) return;
         setBusyKind("");
         setCodexPromptJob(null);
         setCurrentError(e instanceof Error ? e.message : String(e));
+      } finally {
+        inFlight = false;
       }
     };
     void poll();
@@ -4145,17 +5038,90 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     };
   }, [codexPromptJob, shotId]);
 
+  const ensureRemediationAssets = async (): Promise<boolean> => {
+    const refs = data?.assetRefs ?? [];
+    const packing = await api.referencePacking(
+      shotId,
+      "image",
+      imageProfileId || undefined,
+      String(selectedImageProfile?.config.model ?? ""),
+    );
+    const blocked = packing.blocked ?? [];
+    const targets = new Map<string, ShotAssetRef>();
+    for (const item of blocked) {
+      const ref = refs.find((candidate) => candidate.item?.uid === item.uid);
+      if (ref && ref.item?.status !== "approved") targets.set(ref.itemId, ref);
+    }
+    if (targets.size === 0) return true;
+    setRemediationAssetBusy(true);
+    setKeyframeError("");
+    try {
+      let generated = 0;
+      let approved = 0;
+      for (const ref of targets.values()) {
+        const detail = await api.assetItem(ref.itemId);
+        const existing = (detail.candidates ?? [])[0];
+        if (existing) {
+          await api.approveAssetItem(ref.itemId, existing.id);
+          approved += 1;
+        } else {
+          await api.generateAssetItem(ref.itemId, { profileId: imageProfileId, autoApprove: true });
+          generated += 1;
+        }
+      }
+      setRemediationAssetsPending(generated > 0);
+      setKeyframeWriteNote(
+        generated > 0
+          ? `已自动发起 ${generated} 个缺失资产生成${approved > 0 ? `，并复用 ${approved} 个现有候选` : ""}；完成后会自动批准并解锁关键帧生成。`
+          : `已自动批准 ${approved} 个现有资产候选，关键帧生成已解锁。`,
+      );
+      reload();
+      imagePacking.reload();
+      return true;
+    } catch (e) {
+      setKeyframeError(e instanceof Error ? e.message : String(e));
+      return false;
+    } finally {
+      setRemediationAssetBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!remediationAssetsPending) return;
+    if ((imagePacking.data?.blocked.length ?? 0) === 0) {
+      setRemediationAssetsPending(false);
+      setKeyframeWriteNote("缺失资产已生成并通过自动批准，关键帧生成已解锁。");
+      return;
+    }
+    const timer = window.setInterval(() => {
+      reload();
+      imagePacking.reload();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [remediationAssetsPending, imagePacking.data?.blocked.length, imagePacking.reload, reload]);
+
   const saveKeyframePrompt = async () => {
     setBusyKind("save-kf"); setKeyframeError("");
     try {
-      await api.updateShot(shotId, {
+      const unchanged = keyframePrompt === data?.shot.keyframePrompt;
+      const readyRemediation = (data?.remediations ?? [])
+        .filter((item) => item.status === "ready")
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
+      const result = await api.updateShot(shotId, {
         keyframePrompt,
         keyframePanels: panels.map((panel) => ({
           position: panel.position ?? "",
           role: panel.role ?? panel.label ?? "",
           description: panel.description,
         })),
+        ...(readyRemediation ? { remediationId: readyRemediation.id } : {}),
       });
+      setKeyframeWriteNote(result.remediation?.status === "applied"
+        ? "修复后的关键帧提示词已确认应用，关键帧生成已解锁。"
+        : unchanged
+          ? "当前关键帧提示词已经是数据库中的保存版本，无需重复修改。"
+          : "关键帧提示词已保存。");
+      await ensureRemediationAssets();
       reload();
     }
     catch (e) { setKeyframeError(e instanceof Error ? e.message : String(e)); }
@@ -4164,8 +5130,12 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const saveVideoPrompt = async () => {
     setBusyKind("save-video"); setVideoError("");
     try {
+      const unchanged = videoPrompt === data?.shot.videoPrompt && currentVideoModel === data?.shot.videoPromptModel;
       await api.updateShot(shotId, { videoPrompt, videoPromptModel: currentVideoModel });
       setVideoPromptModelDraft(currentVideoModel);
+      setVideoWriteNote(unchanged
+        ? "当前视频提示词已经是数据库中的保存版本，无需重复修改。"
+        : "视频提示词已保存。");
       reload();
     }
     catch (e) { setVideoError(e instanceof Error ? e.message : String(e)); }
@@ -4204,6 +5174,41 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     catch (e) { setCurrentError(e instanceof Error ? e.message : String(e)); }
   };
 
+  const runIdentityQc = async (asset: Asset) => {
+    setIdentityQcBusy(asset.id);
+    setVideoAssetError("");
+    setVideoUploadNote("");
+    try {
+      const { qc } = await api.runVideoIdentityQc(shotId, asset.id, true);
+      if (qc.status === "passed") {
+        setVideoUploadNote(qc.report?.summary || "人物语义身份与数量 QC 已通过。");
+      } else {
+        setVideoAssetError(qc.report?.summary || qc.error?.message || "人物身份 QC 未通过，请检查候选视频后重生成或人工处理。");
+      }
+      reload();
+    } catch (e) {
+      setVideoAssetError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setIdentityQcBusy("");
+    }
+  };
+
+  const runKeyframeQc = async (asset: Asset) => {
+    setKeyframeQcBusy(asset.id);
+    setKeyframeAssetError("");
+    try {
+      const { qc } = await api.runKeyframeImageQc(shotId, asset.id, true);
+      if (qc.status === "failed" || qc.status === "error") {
+        setKeyframeAssetError(qc.report?.summary || qc.error?.message || "关键帧自动质检未通过，请查看硬门禁问题。");
+      }
+      reload();
+    } catch (e) {
+      setKeyframeAssetError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setKeyframeQcBusy("");
+    }
+  };
+
   const uploadExternalVideo = async (file: File | null) => {
     if (!file) return;
     setVideoUploadBusy(true);
@@ -4223,11 +5228,44 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     }
   };
 
+  const retryRejectionRemediation = async () => {
+    setBusyKind("remediation-retry");
+    setKeyframeError("");
+    setKeyframeWriteNote("");
+    try {
+      const result = await api.retryRejectionRemediation(shotId, keyframePromptProfileId || undefined);
+      setCodexPromptJob({ id: result.remediation.job.id, target: "keyframe" });
+      setActiveReviewTarget("keyframe");
+      setKeyframeWriteNote("已按当前运行模式重新启动关键帧提示词驳回修复，完成后会再次执行独立审计。");
+      reload();
+    } catch (e) {
+      setKeyframeError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyKind("");
+    }
+  };
+
   const reject = async () => {
     if (!rejectingAsset || !rejectReason.trim()) return;
     setRejectBusy(true); setRejectError("");
     try {
-      await api.rejectShotAsset(shotId, rejectingAsset.id, rejectReason.trim());
+      const result = await api.rejectShotAsset(
+        shotId,
+        rejectingAsset.id,
+        rejectReason.trim(),
+        keyframePromptProfileId || undefined,
+      );
+      if (result.remediation && "job" in result.remediation) {
+        setCodexPromptJob({ id: result.remediation.job.id, target: "keyframe" });
+        setActiveReviewTarget("keyframe");
+        setKeyframeWriteNote("驳回已记录。系统已自动重启关键帧提示词生成，并会在完成后执行独立吸收审计。");
+      } else if (result.remediationSkipped) {
+        setActiveReviewTarget("keyframe");
+        setKeyframeWriteNote(result.remediationSkipped);
+      } else if (result.remediation && "error" in result.remediation) {
+        setActiveReviewTarget("keyframe");
+        setKeyframeError(`驳回已记录，但自动修复启动失败：${result.remediation.error.message}`);
+      }
       if (rejectingAsset.kind === "video") window.dispatchEvent(new Event("starforge:shot-nav-changed"));
       setRejectingAsset(null);
       setRejectReason("");
@@ -4273,6 +5311,41 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const activeShotRejections = (data?.rejections ?? []).filter((r) => !r.resolved);
   const activeKeyframeRejections = activeShotRejections.filter((r) => r.mediaKind !== "video");
   const activeVideoRejections = activeShotRejections.filter((r) => r.mediaKind === "video");
+  const latestRemediation = (data?.remediations ?? []).slice().sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null;
+  const remediationBlocksKeyframe = Boolean(activeShotRejections.length > 0 && latestRemediation && latestRemediation.status !== "applied");
+  const remediationNeedsVideoRewrite = Boolean(activeShotRejections.length > 0 && latestRemediation?.triggerMediaKind === "video");
+
+  useEffect(() => {
+    const jobId = latestRemediation?.jobId;
+    if (!jobId) return;
+    if (!["queued", "running", "audit_retry"].includes(latestRemediation.status)) return;
+    setCodexPromptJob((current) => current ?? { id: jobId, target: "keyframe" });
+    setActiveReviewTarget("keyframe");
+    setKeyframeWriteNote((current) => current || "已恢复驳回修复任务，正在等待关键帧提示词和独立审计结果。");
+  }, [latestRemediation?.id, latestRemediation?.jobId, latestRemediation?.status]);
+
+  useEffect(() => {
+    const jobId = latestRemediation?.jobId;
+    if (!jobId || latestRemediation.status !== "ready") return;
+    if (restoredRemediationPrompt.current === jobId) return;
+    restoredRemediationPrompt.current = jobId;
+    let active = true;
+    setKeyframeWriteNote("正在恢复已通过审计的关键帧提示词…");
+    api.codexPromptTask(shotId, jobId)
+      .then((task) => {
+        if (!active || task.status !== "succeeded" || !task.result) {
+          throw new Error(task.error?.message ?? "无法恢复已审计的关键帧提示词");
+        }
+        setKeyframePrompt(task.result.prompt);
+        setPanels(task.result.panels ?? []);
+        setActiveReviewTarget("keyframe");
+        setKeyframeWriteNote(task.note ?? "新提示词已通过驳回吸收审计，请复核并保存。");
+      })
+      .catch((error: unknown) => {
+        if (active) setKeyframeError(error instanceof Error ? error.message : String(error));
+      });
+    return () => { active = false; };
+  }, [shotId, latestRemediation?.id, latestRemediation?.jobId, latestRemediation?.status]);
   const cancelRejections = async (asset: Asset) => {
     const rejections = activeRejectionsByAsset.get(asset.id) ?? [];
     if (rejections.length === 0) return;
@@ -4291,8 +5364,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     awaiting_browser: {
       title: "即梦任务正在排队",
       detail: jimengQueuePosition && jimengQueueDepth
-        ? `当前位于自动化队列第 ${jimengQueuePosition} 位（共 ${jimengQueueDepth} 个待处理任务）。轮到后 Codex 会自动接管，不会重复上传或提交。`
-        : "任务正在等待 Codex 接管即梦页面。排队不会被误判为失败，也不会重复提交。",
+        ? `当前位于自动化队列第 ${jimengQueuePosition} 位（共 ${jimengQueueDepth} 个待处理任务）。轮到后本机浏览器接管线程会自动接管，不会重复上传或提交。`
+        : "任务正在等待本机浏览器接管线程打开即梦页面。排队不会被误判为失败，也不会重复提交。",
     },
     filling: {
       title: "正在填写即梦任务",
@@ -4303,8 +5376,10 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       detail: `预计消耗 ${jimengTask.estimatedCredits ?? 0} 积分，未超过单视频 ${jimengTask.confirmationPolicy?.maxCreditsPerVideo ?? 300} 积分上限，系统正在自动确认。`,
     },
     awaiting_confirmation: {
-      title: "需要确认积分消耗",
-      detail: `预计消耗 ${jimengTask.estimatedCredits ?? "较多"} 积分，超过单视频 ${jimengTask.confirmationPolicy?.maxCreditsPerVideo ?? 300} 积分上限。请打开即梦人工确认后继续生成。`,
+      title: jimengTask.confirmationDecision === "manual_required" ? "需要人工确认积分" : "即梦参数已填写",
+      detail: jimengTask.confirmationDecision === "manual_required"
+        ? `预计消耗 ${jimengTask.estimatedCredits ?? "较多"} 积分，超过单视频 ${jimengTask.confirmationPolicy?.maxCreditsPerVideo ?? 300} 积分上限。请打开即梦人工确认后继续生成。`
+        : `模型、参数、附件和提示词已经填好，接管线程正在执行积分审计；不超过 ${jimengTask.confirmationPolicy?.maxCreditsPerVideo ?? 300} 积分将自动确认。`,
     },
     submitted: {
       title: "即梦已接收任务",
@@ -4468,56 +5543,48 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
 
       <ReferencePanel shotId={shotId} onChanged={reload} />
 
-      <section className="prompt-engine-bar" aria-label="AI 提示词写作引擎">
-        <div className="prompt-engine-copy">
-          <span className="prompt-engine-kicker">AI WRITING ENGINE</span>
-          <strong>提示词写作引擎</strong>
-          <span>关键帧与视频提示词共用此选择；生成完成后先预览，再由你确认保存。</span>
-        </div>
-        <label className="prompt-engine-select">
-          <span>当前引擎</span>
-          <select
-            value={promptProfileId}
-            disabled={busyKind !== ""}
-            onChange={(e) => {
-              setPromptProfileId(e.target.value);
-              setCodexPromptJob(null);
-              setKeyframeWriteNote("");
-              setVideoWriteNote("");
-            }}
-          >
-            {!promptProfiles.data?.profiles.some((profile) => profile.id === "text-codex-local") && (
-              <option value="text-codex-local">Codex · 提示词写作智能体</option>
-            )}
-            {(promptProfiles.data?.profiles ?? []).map((profile) => (
-              <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
-                {engineProfileLabel(profile, "prompt-writing")}
-                {!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
-        <div className={`prompt-engine-mode ${promptUsesCodex ? "is-codex" : ""}`}>
-          <span className="prompt-engine-pulse" />
-          {promptUsesCodex ? "本机后台智能体 · 结构化校验" : "原有 API 通道 · 即时写入"}
-        </div>
-      </section>
-
       {/* 关键帧总图 */}
       <div ref={keyframeReviewRef} className={`card${activeReviewTarget === "keyframe" ? " prompt-review-card" : ""}`} style={{ borderColor: "#3d4453" }}>
         <div className="between" style={{ marginBottom: 8 }}>
           <h2 style={{ margin: 0 }}>关键帧总图</h2>
-          <button disabled={busyKind !== ""} onClick={() => void writePrompt("keyframe")}>
-            {busyKind === "write-kf"
-              ? (promptUsesCodex ? "Codex 写作中…" : "AI 写作中…")
-              : (promptUsesCodex ? "Codex 写关键帧提示词" : "AI 写关键帧提示词")}
-          </button>
+          <div className="prompt-card-actions">
+            <label className="prompt-card-engine-select">
+              <span>关键帧写作通路</span>
+              <select value={keyframePromptProfileId} disabled={busyKind !== ""} onChange={(e) => {
+                setKeyframePromptProfileId(e.target.value);
+                setCodexPromptJob(null);
+                setKeyframeWriteNote("");
+              }}>
+                {automationMode === "codex" && !allowedPromptProfiles.some((profile) => profile.id === "text-codex-local") && (
+                  <option value="text-codex-local">Codex · 关键帧提示词智能体</option>
+                )}
+                {allowedPromptProfiles.map((profile) => (
+                  <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
+                    {engineProfileLabel(profile, "keyframe-prompt-writing")}
+                    {!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button disabled={busyKind !== ""} onClick={() => void writePrompt("keyframe")}>
+              {busyKind === "write-kf"
+                ? (keyframePromptUsesCodex ? "Codex 写作中…" : "AI 写作中…")
+                : (keyframePromptUsesCodex ? "Codex 写关键帧提示词" : "AI 写关键帧提示词")}
+            </button>
+          </div>
         </div>
         <p className="hint" style={{ marginTop: 0 }}>
           由 AI 把整镜剧情按时间顺序拆成<strong>四段</strong>：左上 First、右上过渡1、左下过渡2、右下 Last，
           汇总成<strong>一张 2×2 四宫格总图</strong>的提示词。因为每格与成片同比例，四宫格拼合后的总图比例也与成片一致。
           生成时走<strong>参考图模式</strong>，传入的参考图就是本镜挂载的<strong>资产引用</strong>。
         </p>
+        {latestRemediation && activeShotRejections.length > 0 && (
+          <RejectionRemediationNotice
+            cycle={latestRemediation}
+            onRetry={() => void retryRejectionRemediation()}
+            busy={busyKind === "remediation-retry"}
+          />
+        )}
         <ReferencePackingPreviewCard result={imagePacking.data} error={imagePacking.error} />
         <textarea value={keyframePrompt} onChange={(e) => { setKeyframePrompt(e.target.value); setPanels([]); }}
           placeholder="点右上角「AI 写关键帧提示词」，或直接手写整张总图的画面描述…" />
@@ -4541,24 +5608,35 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           </div>
         )}
         <div className="row" style={{ marginTop: 10, flexWrap: "wrap" }}>
-          <button disabled={busyKind !== "" || keyframePrompt === data?.shot.keyframePrompt}
+          <button disabled={busyKind !== "" || !keyframePrompt.trim()}
             onClick={() => void saveKeyframePrompt()}>
-            {busyKind === "save-kf" ? "保存中…" : "保存提示词"}
+            {busyKind === "save-kf"
+              ? "保存中…"
+              : latestRemediation?.status === "ready"
+                ? "确认并应用提示词"
+                : keyframePrompt === data?.shot.keyframePrompt
+                  ? "重新保存提示词"
+                  : "保存提示词"}
           </button>
           <label className="keyframe-generation-engine">
             <span>关键帧生图引擎</span>
             <select value={imageProfileId} disabled={busyKind !== ""} onChange={(e) => setImageProfileId(e.target.value)}>
-              {!imageProfiles.data?.profiles.some((profile) => profile.id === "image-codex-local") && (
+              {automationMode === "codex" && !allowedImageProfiles.some((profile) => profile.id === "image-codex-local") && (
                 <option value="image-codex-local">Codex · 关键帧总图智能体</option>
               )}
-              {(imageProfiles.data?.profiles ?? []).map((profile) => (
+              {allowedImageProfiles.map((profile) => (
                 <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
                   {engineProfileLabel(profile, "keyframe-image")}{!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
                 </option>
               ))}
             </select>
           </label>
-          <button className="primary" disabled={busyKind !== "" || !keyframePrompt.trim() || imageReferenceBlocked}
+          {(imagePacking.data?.blocked.length ?? 0) > 0 && (
+            <button disabled={busyKind !== "" || remediationAssetBusy || remediationAssetsPending} onClick={() => void ensureRemediationAssets()}>
+              {remediationAssetBusy ? "处理中…" : remediationAssetsPending ? "资产生成中…" : "生成缺失资产并批准"}
+            </button>
+          )}
+          <button className="primary" disabled={busyKind !== "" || !keyframePrompt.trim() || imageReferenceBlocked || remediationBlocksKeyframe}
             onClick={() => void generate("image", keyframePrompt, { aspectRatio: data?.dramaAspect ?? "3:4" }, imageProfileId)}>
             {busyKind === "image"
               ? (imageUsesCodex ? "Codex 生图中…" : "生成中…")
@@ -4574,16 +5652,45 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       <div ref={videoReviewRef} className={`card${activeReviewTarget === "video" ? " prompt-review-card" : ""}`} style={{ borderColor: "#3d4453" }}>
         <div className="between" style={{ marginBottom: 8 }}>
           <h2 style={{ margin: 0 }}>生视频</h2>
-          <button disabled={busyKind !== ""} onClick={() => void writePrompt("video")}>
-            {busyKind === "write-video"
-              ? (promptUsesCodex ? "Codex 写作中…" : "AI 写作中…")
-              : (promptUsesCodex ? "Codex 写视频提示词" : "AI 写视频提示词")}
-          </button>
+          <div className="prompt-card-actions">
+            <label className="prompt-card-engine-select">
+              <span>视频提示词通路</span>
+              <select value={videoPromptProfileId} disabled={busyKind !== ""} onChange={(e) => {
+                setVideoPromptProfileId(e.target.value);
+                setCodexPromptJob(null);
+                setVideoWriteNote("");
+              }}>
+                {automationMode === "codex" && !allowedPromptProfiles.some((profile) => profile.id === "text-codex-local") && (
+                  <option value="text-codex-local">Codex · 视频提示词智能体</option>
+                )}
+                {allowedPromptProfiles.map((profile) => (
+                  <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
+                    {engineProfileLabel(profile, "video-prompt-writing")}
+                    {!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button disabled={busyKind !== ""} onClick={() => void writePrompt("video")}>
+              {busyKind === "write-video"
+                ? (videoPromptUsesCodex ? "Codex 写作中…" : "AI 写作中…")
+                : (videoPromptUsesCodex ? "Codex 写视频提示词" : "AI 写视频提示词")}
+            </button>
+          </div>
         </div>
         <p className="hint" style={{ marginTop: 0 }}>
           以<strong>动作过程与运镜</strong>为主，并且每个时间段都会标明对应关键帧总图的
           左上 First / 右上 过渡1 / 左下 过渡2 / 右下 Last 区域。与关键帧提示词是两回事，不要混用。
         </p>
+        {remediationNeedsVideoRewrite && latestRemediation && (
+          <div className={`remediation-notice${latestRemediation.status === "applied" ? " is-ready" : " is-running"}`}>
+            <div className="remediation-notice-head">
+              <strong>视频驳回优先修复关键帧</strong>
+              <span className="tag">关键帧依赖已失效</span>
+            </div>
+            <p>旧关键帧已取消优选。请先完成关键帧提示词修复、生成并优选新的关键帧总图，再重写本镜视频提示词后提交生视频。</p>
+          </div>
+        )}
         <ReferencePackingPreviewCard result={videoPacking.data} error={videoPacking.error} />
         <textarea value={videoPrompt} onChange={(e) => setVideoPrompt(e.target.value)}
           placeholder="点右上角「AI 写视频提示词」，或直接手写这一镜怎么动…" />
@@ -4599,9 +5706,13 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           </div>
         )}
         <div className="row" style={{ marginTop: 10, flexWrap: "wrap" }}>
-          <button disabled={busyKind !== "" || (videoPrompt === data?.shot.videoPrompt && videoPromptModelDraft === data?.shot.videoPromptModel)}
+          <button disabled={busyKind !== "" || !videoPrompt.trim()}
             onClick={() => void saveVideoPrompt()}>
-            {busyKind === "save-video" ? "保存中…" : "保存提示词"}
+            {busyKind === "save-video"
+              ? "保存中…"
+              : videoPrompt === data?.shot.videoPrompt && currentVideoModel === data?.shot.videoPromptModel
+                ? "重新保存提示词"
+                : "保存提示词"}
           </button>
           <button disabled={!videoPrompt.trim()} onClick={() => void copyVideoPrompt()}>
             {videoCopied ? "已复制" : "复制提示词"}
@@ -4628,7 +5739,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               </select>
             </label>
           )}
-          <button className="primary" disabled={busyKind !== "" || !videoPrompt.trim() || !preferredKeyframe || videoReferenceBlocked || (videoUsesJimeng && jimengTaskActive)}
+          <button className="primary" disabled={busyKind !== "" || !videoPrompt.trim() || !preferredKeyframe || videoReferenceBlocked || (videoUsesJimeng && jimengTaskActive) || (remediationNeedsVideoRewrite && remediationBlocksKeyframe)}
             onClick={() => void generate("video", videoPrompt, {
               aspectRatio: data?.dramaAspect ?? "3:4",
               durationSeconds: Math.round((data?.shot.durationMs ?? 5000) / 1000),
@@ -4642,7 +5753,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           </button>
           <span className="hint">
             画幅 {data?.dramaAspect ?? "3:4"} · {(data?.shot.durationMs ?? 0) / 1000} 秒 ·
-            人脸井字预处理：{data?.dramaFaceGridEnabled ? "开" : "关"}
+            人脸井字预处理：{videoUsesJimeng ? "不适用（即梦原图直传）" : data?.dramaFaceGridEnabled ? "开" : "关"}
             {videoUsesJimeng ? ` · ${selectedJimengVideoModel} · 创建网页接管任务并回传候选` : ""}
           </span>
         </div>
@@ -4657,6 +5768,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
                 <span>{jimengTask.id}</span>
                 <span>对话：{jimengTask.conversationTitle}</span>
                 <span>模型：{jimengTask.browserModel}</span>
+                {jimengTask.controller && <span>接管：{jimengTask.controller.label}</span>}
+                {jimengTask.workerSlot && <span>即梦工作位 {jimengTask.workerSlot}</span>}
                 <span>{jimengTask.referenceImages.length} 张唯一参考图</span>
                 {jimengTask.uploadPolicy?.strategy === "clipboard-paste-prune-transient-duplicate" && (
                   <span>逐图上传 · 自动清理即梦重复副本</span>
@@ -4756,7 +5869,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
             <div className="jimeng-task-copy">
               <div className="jimeng-task-kicker">JIMENG BROWSER TASK</div>
               <strong>正在创建即梦任务包</strong>
-              <p>视频 Job 已进入网页自动化队列，任务包落盘后会自动接管；这不是任务丢失。</p>
+              <p>视频 Job 已进入网页自动化队列，任务包落盘后会自动交给本机浏览器接管线程；这不是任务丢失。</p>
               <div className="jimeng-task-meta"><span>{activeJimengJob.id}</span><span>初始化中</span></div>
             </div>
             <button className="jimeng-task-open" type="button" disabled>请稍候</button>
@@ -4793,6 +5906,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               asset={a}
               rejectedReason={activeRejectionByAsset.get(a.id)?.reason}
               onPick={() => void pick(a)}
+              onKeyframeQc={() => void runKeyframeQc(a)}
+              keyframeQcBusy={keyframeQcBusy === a.id}
               onReject={() => { setRejectingAsset(a); setRejectReason(""); setRejectError(""); }}
               onUnreject={() => void cancelRejections(a)}
             />
@@ -4802,7 +5917,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
 
       <RejectionListCard
         title="关键帧必须规避"
-        description="驳回理由会强制追加到下一次「AI 写关键帧提示词」和实际生图请求中。"
+        description="驳回后会自动重启关键帧提示词生成，并自动补齐/挂载相关人物、场景和道具；每条理由必须转写进四格画面并通过独立审计。"
         rejections={activeKeyframeRejections}
         onChanged={reload}
       />
@@ -4852,6 +5967,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               asset={a}
               rejectedReason={activeRejectionByAsset.get(a.id)?.reason}
               onPick={() => void pick(a)}
+              onIdentityQc={() => void runIdentityQc(a)}
+              identityQcBusy={identityQcBusy === a.id}
               onReject={() => { setRejectingAsset(a); setRejectReason(""); setRejectError(""); }}
               onUnreject={() => void cancelRejections(a)}
             />
@@ -4861,7 +5978,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
 
       <RejectionListCard
         title="视频必须规避"
-        description="视频驳回理由会强制追加到下一次「AI 写视频提示词」和实际生视频请求中，确保返工时重点关注。"
+        description="视频驳回后会取消旧关键帧优选，自动补齐缺失资产并重启关键帧提示词生成；修复后再重写视频提示词。"
         rejections={activeVideoRejections}
         onChanged={reload}
       />
@@ -4870,7 +5987,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         <div className="err-box" style={{ background: "#1f1a13", borderColor: "#6a5528", color: "var(--text)" }}>
           <h2 style={{ marginTop: 0 }}>驳回{rejectingLabel}候选</h2>
           <p className="hint" style={{ marginTop: 0 }}>
-            必须填写驳回理由。理由会保存到本分镜，并在下一次「AI 写{rejectingLabel === "视频" ? "视频" : "关键帧"}提示词」和实际{rejectingLabel === "视频" ? "生视频" : "生图"}请求中作为硬性规避项。
+            必须填写驳回理由。系统会自动检查并补齐缺失的人物/场景/道具资产：已有资产直接挂载，库中没有则创建带设定文字的占位条目。随后重启关键帧提示词生成、执行独立吸收审计，并在失败时报警拦截。
           </p>
           <textarea value={rejectReason} onChange={(e) => setRejectReason(e.target.value)}
             rows={5} autoFocus placeholder={rejectingLabel === "视频"
@@ -4969,17 +6086,24 @@ function JobRow({ job }: { job: Job }) {
 }
 
 function AssetCard({
-  asset, onPick, rejectedReason, onReject, onUnreject,
+  asset, onPick, rejectedReason, onReject, onUnreject, onIdentityQc, identityQcAllowed = true, identityQcBusy = false,
+  onKeyframeQc, keyframeQcBusy = false,
 }: {
   asset: Asset;
   onPick: () => void;
   rejectedReason?: string;
   onReject?: () => void;
   onUnreject?: () => void;
+  onIdentityQc?: () => void;
+  identityQcAllowed?: boolean;
+  identityQcBusy?: boolean;
+  onKeyframeQc?: () => void;
+  keyframeQcBusy?: boolean;
 }) {
   const [viewing, setViewing] = useState(false);
   const url = `/api/assets/${asset.id}/file`;
   const rejected = Boolean(rejectedReason);
+  const keyframeBlocked = asset.kind === "image" && ["failed", "error"].includes(asset.keyframeQc?.status ?? "");
   return (
     <>
       <div className={`asset${asset.selected ? " selected" : ""}${asset.kind === "image" ? " clickable" : ""}`}>
@@ -4988,9 +6112,10 @@ function AssetCard({
               src={url}
               controls
               loop
+              preload="metadata"
               onLoadedMetadata={(event) => { event.currentTarget.muted = false; }}
             />
-          : <img src={url} alt="" title="点击查看全图" onClick={() => setViewing(true)} />}
+          : <img src={url} alt="" title="点击查看全图" loading="lazy" decoding="async" onClick={() => setViewing(true)} />}
         <div className="bar">
           <span>
             {asset.kind} · {asset.width}×{asset.height}
@@ -4998,11 +6123,26 @@ function AssetCard({
             {asset.kind === "video" && !asset.jobId ? " · 外部回传" : ""}
           </span>
           <span className="row" style={{ gap: 4 }}>
+            {asset.kind === "video" && asset.identityQc?.status === "passed" && (
+              <span className={`tag ${asset.identityQc.report?.overall === "inconclusive" ? "warn" : "ok"}`}>
+                {asset.identityQc.report?.overall === "inconclusive" ? "身份 QC 通过 · 有提醒" : "身份 QC 通过"}
+              </span>
+            )}
+            {asset.kind === "video" && asset.identityQc?.status === "failed" && <span className="tag err">身份 QC 未通过</span>}
+            {asset.kind === "video" && asset.identityQc?.status === "error" && <span className="tag err">身份 QC 异常</span>}
+            {asset.kind === "video" && ["pending", "running"].includes(asset.identityQc?.status ?? "") && <span className="tag warn">身份 QC 中</span>}
+            {asset.kind === "image" && asset.keyframeQc?.status === "passed" && <span className="tag ok">自动质检通过</span>}
+            {asset.kind === "image" && asset.keyframeQc?.status === "warning" && <span className="tag warn">质检通过 · 有提醒</span>}
+            {asset.kind === "image" && asset.keyframeQc?.status === "failed" && <span className="tag err">自动质检未通过</span>}
+            {asset.kind === "image" && asset.keyframeQc?.status === "error" && <span className="tag err">自动质检异常</span>}
+            {asset.kind === "image" && ["pending", "running"].includes(asset.keyframeQc?.status ?? "") && <span className="tag warn">自动质检中</span>}
             {rejected
               ? <span className="tag err">已驳回</span>
               : asset.selected
                 ? <span>已优选</span>
-                : <button className="ghost" style={{ padding: "2px 8px" }} onClick={onPick}>优选</button>}
+                : keyframeBlocked
+                  ? null
+                  : <button className="ghost" style={{ padding: "2px 8px" }} onClick={onPick}>优选</button>}
             {!rejected && onReject && (
               <button className="ghost" style={{ padding: "2px 8px" }} onClick={onReject}>驳回</button>
             )}
@@ -5012,8 +6152,33 @@ function AssetCard({
             {asset.kind === "image" && (
               <button className="ghost" style={{ padding: "2px 8px" }} onClick={() => setViewing(true)}>看全图</button>
             )}
+            {asset.kind === "image" && onKeyframeQc && (
+              <button className="ghost" style={{ padding: "2px 8px" }} disabled={keyframeQcBusy} onClick={onKeyframeQc}>
+                {keyframeQcBusy ? "检查中…" : asset.keyframeQc ? "重新质检" : "自动质检"}
+              </button>
+            )}
+            {asset.kind === "video" && onIdentityQc && identityQcAllowed && (
+              <button className="ghost" style={{ padding: "2px 8px" }} disabled={identityQcBusy} onClick={onIdentityQc}>
+                {identityQcBusy ? "检查中…" : asset.identityQc ? "重新身份 QC" : "身份 QC"}
+              </button>
+            )}
           </span>
         </div>
+        {asset.kind === "video" && asset.identityQc && (
+          <div className="hint" style={{ padding: "0 9px 9px", color: asset.identityQc.status === "passed" ? "#79d6a3" : "#e5b567", lineHeight: 1.6 }}>
+            {asset.identityQc.report?.summary || asset.identityQc.error?.message || "正在抽取真实视频帧并核对人物身份。"}
+            {asset.identityQc.report?.characters?.filter((character) => character.status !== "pass")
+              .map((character) => ` ${character.name}：${(character.issues ?? []).join("；") || character.evidence || "无法核验"}`)
+              .join("") || ""}
+          </div>
+        )}
+        {asset.kind === "image" && asset.keyframeQc && (
+          <div className="hint" style={{ padding: "0 9px 9px", color: ["passed", "warning"].includes(asset.keyframeQc.status) ? "#79d6a3" : "#e5b567", lineHeight: 1.6 }}>
+            {asset.keyframeQc.report?.summary || asset.keyframeQc.error?.message || "正在使用本次生成的真实参考图核对关键帧候选。"}
+            {asset.keyframeQc.report?.hardIssues?.length ? ` 硬门禁：${asset.keyframeQc.report.hardIssues.join("；")}` : ""}
+            {asset.keyframeQc.report?.warnings?.length ? ` 提醒：${asset.keyframeQc.report.warnings.join("；")}` : ""}
+          </div>
+        )}
         {rejectedReason && (
           <div className="hint" style={{ padding: "0 9px 9px", color: "#e5b567", lineHeight: 1.6 }}>
             驳回理由：{rejectedReason}
@@ -5573,8 +6738,8 @@ function DramaNavTree({ route }: { route: Route }) {
   const dramas = useAsync(() => api.dramas(), []);
   const [expandedDramas, setExpandedDramas] = useState<Set<string>>(new Set());
   const [expandedEpisodes, setExpandedEpisodes] = useState<Set<string>>(new Set());
-  const [episodesByDrama, setEpisodesByDrama] = useState<Record<string, Episode[]>>({});
-  const [shotsByEpisode, setShotsByEpisode] = useState<Record<string, Shot[]>>({});
+  const [episodesByDrama, setEpisodesByDrama] = useState<Record<string, EpisodeSummary[]>>({});
+  const [shotsByEpisode, setShotsByEpisode] = useState<Record<string, ShotNav[]>>({});
   const [loading, setLoading] = useState<Set<string>>(new Set());
   const [error, setError] = useState("");
   const [activePath, setActivePath] = useState<{ dramaId?: string; episodeId?: string }>({});
@@ -5606,7 +6771,7 @@ function DramaNavTree({ route }: { route: Route }) {
     if (shotsByEpisode[episodeId]) return;
     markLoading(episodeId);
     try {
-      const result = await api.episode(episodeId);
+      const result = await api.episodeNav(episodeId);
       setShotsByEpisode((prev) => ({ ...prev, [episodeId]: result.shots }));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -5625,7 +6790,7 @@ function DramaNavTree({ route }: { route: Route }) {
       const episodeIds = loadedEpisodeIdsRef.current;
       if (episodeIds.length === 0) return;
       try {
-        const results = await Promise.all(episodeIds.map((episodeId) => api.episode(episodeId)));
+        const results = await Promise.all(episodeIds.map((episodeId) => api.episodeNav(episodeId)));
         setShotsByEpisode((prev) => {
           const next = { ...prev };
           results.forEach((result, index) => {
@@ -5674,7 +6839,7 @@ function DramaNavTree({ route }: { route: Route }) {
             if (!cancelled) setEpisodesByDrama((prev) => ({ ...prev, [route.id]: result.episodes }));
           }
         } else if (route.name === "episode") {
-          const result = await api.episode(route.id);
+          const result = await api.episodeNav(route.id);
           if (cancelled) return;
           const dramaId = result.episode.dramaId;
           setActivePath({ dramaId, episodeId: route.id });
@@ -5688,7 +6853,7 @@ function DramaNavTree({ route }: { route: Route }) {
         } else if (route.name === "shot") {
           const shot = await api.shot(route.id);
           const episodeId = shot.shot.episodeId;
-          const episode = await api.episode(episodeId);
+          const episode = await api.episodeNav(episodeId);
           if (cancelled) return;
           const dramaId = episode.episode.dramaId;
           setActivePath({ dramaId, episodeId });
@@ -5757,6 +6922,8 @@ function DramaNavTree({ route }: { route: Route }) {
                       <div key={episode.id}>
                         <div className="nav-row">
                           <a href={`#/episode/${episode.id}`}
+                            onMouseEnter={() => prefetchEpisodeNavigation(episode.id)}
+                            onFocus={() => prefetchEpisodeNavigation(episode.id)}
                             title={episode.assemblyComplete ? "该集总装已完成" : undefined}
                             className={`nav-entity${episode.assemblyComplete ? " has-preferred" : ""}${activePath.episodeId === episode.id ? " active" : ""}`}>
                             <span className="nav-entity-name">
@@ -5794,19 +6961,7 @@ function DramaNavTree({ route }: { route: Route }) {
 }
 
 /** 资产库导航：二级=种类，三级=业务分类，再下钻到具体实体。 */
-function AssetNavTree({ route }: { route: Route }) {
-  const dramas = useAsync(() => api.dramas(), []);
-  const [dramaId, setDramaId] = useState(() => localStorage.getItem("kernel.dramaId") ?? "");
-
-  useEffect(() => {
-    const list = dramas.data?.dramas ?? [];
-    if (list.length === 0) return;
-    if (!dramaId || !list.some((d) => d.id === dramaId)) {
-      setDramaId(list[0].id);
-      localStorage.setItem("kernel.dramaId", list[0].id);
-    }
-  }, [dramas.data, dramaId]);
-
+function AssetNavTree({ route, dramaId }: { route: Route; dramaId: string }) {
   const { data } = useAsync(
     () => (dramaId ? api.assetItems(dramaId) : Promise.resolve({ items: [] as AssetItem[] })),
     [dramaId],
@@ -5834,7 +6989,7 @@ function AssetNavTree({ route }: { route: Route }) {
 
   useEffect(() => {
     const items = data?.items ?? [];
-    const activeItem = route.name === "entity"
+    const activeItem = route.name === "entity" && (!route.dramaId || route.dramaId === dramaId)
       ? items.find((item) => item.kind === route.kind && (item.entityCode || item.entityName) === route.code)
       : route.name === "asset"
         ? items.find((item) => item.id === route.id)
@@ -5885,11 +7040,12 @@ function AssetNavTree({ route }: { route: Route }) {
                         {categoryOpen && (
                           <div className="nav-entity-list">
                             {[...entities.entries()].sort((a, b) => (a[1][0]?.entityName ?? "").localeCompare(b[1][0]?.entityName ?? "", "zh")).map(([code, list]) => {
-                              const active = route.name === "entity" && route.code === code;
+                              const active = route.name === "entity" && route.code === code
+                                && (!route.dramaId || route.dramaId === dramaId);
                               const approved = list.filter((i) => Boolean(i.approvedAssetId)).length;
                               const hasPreferred = approved > 0;
                               return (
-                                <a key={code} href={`#/entity/${encodeURIComponent(kind)}/${encodeURIComponent(code)}`}
+                                <a key={code} href={`#/drama/${dramaId}/entity/${encodeURIComponent(kind)}/${encodeURIComponent(code)}`}
                                   title={hasPreferred ? "已有优选结果" : undefined}
                                   className={`nav-entity${hasPreferred ? " has-preferred" : ""}${active ? " active" : ""}`}>
                                   <span className="nav-entity-name">
@@ -5923,6 +7079,7 @@ function workspaceTitle(route: Route): string {
     case "shot": return "分镜工作台";
     case "assembly": return "总装工作区";
     case "assemblyDetail": return "成片精修";
+    case "distribution": return "发行中心";
     case "tasks": return "后台任务中心";
     case "assets": return "资产库";
     case "asset": return "资产审核";
@@ -5933,12 +7090,154 @@ function workspaceTitle(route: Route): string {
 
 export default function App() {
   const route = useRoute();
+  // 项目列表不能只在 App 首次挂载时读取：创建新项目后进入其路由，顶部选择器
+  // 必须同步刷新。否则旧缓存会把 activeDramaId 拉回旧项目，而深链接解析又会
+  // 拉回新项目，形成持续重绘的更新死循环。
+  const routeProjectKey = route.name === "drama"
+    ? route.id
+    : route.name === "entity"
+      ? route.dramaId ?? "entity"
+      : "shared";
+  const projects = useAsync(() => api.dramas(), [routeProjectKey]);
+  const allProfiles = useAsync(() => api.profiles(), []);
+  const [activeDramaId, setActiveDramaId] = useState(() => localStorage.getItem("kernel.dramaId") ?? "");
+  const [enginePreferences, setEnginePreferences] = useState<Record<string, string>>({});
+  const [modeSaveState, setModeSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const modeSaveRequest = useRef(0);
   const inAssets = route.name === "assets" || route.name === "asset" || route.name === "entity";
   const inStory = route.name === "dramas" || route.name === "drama" || route.name === "episode" || route.name === "shot";
   const inAssembly = route.name === "assembly" || route.name === "assemblyDetail";
+  const inDistribution = route.name === "distribution";
   const inTasks = route.name === "tasks";
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("kernel.sidebarCollapsed") === "1");
-  const lastDramaId = localStorage.getItem("kernel.dramaId") ?? "";
+  const activateDrama = useCallback((id: string) => {
+    setActiveDramaId(id);
+    try { localStorage.setItem("kernel.dramaId", id); } catch { /* 项目真相仍在服务端 */ }
+  }, []);
+
+  useEffect(() => {
+    const list = projects.data?.dramas ?? [];
+    if (list.length === 0) return;
+    const active = list.find((item) => item.id === activeDramaId);
+    if (active) {
+      setEnginePreferences(active.enginePreferences ?? {});
+      return;
+    }
+
+    // URL 已明确指定项目时，项目列表可能仍是上一请求的缓存；等待本次重新加载，
+    // 不允许旧列表覆盖路由真相。新项目创建后的闪跳正是由这里的抢写造成的。
+    const routedDramaId = route.name === "drama"
+      ? route.id
+      : route.name === "entity"
+        ? route.dramaId ?? ""
+        : "";
+    if (routedDramaId) return;
+
+    const fallback = list[0];
+    activateDrama(fallback.id);
+    setEnginePreferences(fallback.enginePreferences ?? {});
+  }, [projects.data, activeDramaId, activateDrama, route.name, route.name === "drama" ? route.id : route.name === "entity" ? route.dramaId : ""]);
+
+  // 从深链接进入剧集、分镜、资产或总装时，以服务端父链纠正当前项目，
+  // 绝不依赖上一次浏览器 localStorage 猜测归属。
+  useEffect(() => {
+    let cancelled = false;
+    const resolveRouteDrama = async () => {
+      try {
+        let id = "";
+        if (route.name === "drama") id = route.id;
+        else if (route.name === "episode") id = (await api.episodeNav(route.id)).episode.dramaId;
+        else if (route.name === "shot") {
+          const shot = await api.shot(route.id);
+          id = (await api.episodeNav(shot.shot.episodeId)).episode.dramaId;
+        } else if (route.name === "asset") id = (await api.assetItem(route.id)).item.dramaId ?? "";
+        else if (route.name === "assemblyDetail") id = (await api.assembly(route.id)).assembly.dramaId;
+        else if (route.name === "entity" && route.dramaId) id = route.dramaId;
+        if (!cancelled && id) {
+          setActiveDramaId((current) => {
+            if (current === id) return current;
+            try { localStorage.setItem("kernel.dramaId", id); } catch { /* 项目真相仍在服务端 */ }
+            return id;
+          });
+        }
+      } catch {
+        // 具体页面会显示资源不存在；这里不覆盖当前有效项目。
+      }
+    };
+    void resolveRouteDrama();
+    return () => { cancelled = true; };
+  }, [route.name, "id" in route ? route.id : route.name === "entity" ? route.dramaId ?? "" : "", activateDrama]);
+
+  const setEnginePreference = useCallback((key: string, value: string) => {
+    if (!activeDramaId) return;
+    setEnginePreferences((current) => {
+      const next = { ...current, [key]: value };
+      void api.updateDramaEnginePreferences(activeDramaId, { [key]: value }).catch(() => {
+        // 下次服务端读取会恢复权威值；不把失败写回旧的全局 localStorage。
+      });
+      return next;
+    });
+  }, [activeDramaId]);
+  const setEnginePreferencesBulk = useCallback((patch: Record<string, string>) => {
+    if (!activeDramaId) return;
+    setEnginePreferences((current) => {
+      const next = { ...current, ...patch };
+      void api.updateDramaEnginePreferences(activeDramaId, patch).catch(() => {
+        // 项目页下次加载会恢复服务端权威值。
+      });
+      return next;
+    });
+  }, [activeDramaId]);
+  const automationMode = resolveAutomationMode(enginePreferences);
+  const changeAutomationMode = async (mode: AutomationMode) => {
+    if (!activeDramaId || modeSaveState === "saving") return;
+    const requestId = ++modeSaveRequest.current;
+    const previous = enginePreferences;
+    const optimistic = {
+      ...enginePreferences,
+      ...AUTOMATION_MODE_DEFAULTS[mode],
+      automationMode: mode,
+    };
+    setEnginePreferences(optimistic);
+    setModeSaveState("saving");
+    try {
+      const result = await api.updateDramaAutomationMode(activeDramaId, mode);
+      if (requestId !== modeSaveRequest.current) return;
+      setEnginePreferences(result.drama.enginePreferences ?? optimistic);
+      setModeSaveState("saved");
+      projects.reload();
+    } catch {
+      if (requestId !== modeSaveRequest.current) return;
+      setEnginePreferences(previous);
+      setModeSaveState("error");
+    }
+  };
+
+  // 历史项目可能保存了与当前模式冲突的通道。项目加载后自动纠正，
+  // 保证“模式确认”不是只改一个大按钮，而是真正覆盖整条工作流。
+  useEffect(() => {
+    if (!activeDramaId || !allProfiles.data?.profiles) return;
+    const defaults = AUTOMATION_MODE_DEFAULTS[automationMode];
+    const patch: Record<string, string> = {};
+    const keys = Object.keys(defaults) as WorkflowPreferenceKey[];
+    for (const key of keys) {
+      const current = enginePreferences[key]?.trim() ?? "";
+      const profile = allProfiles.data.profiles.find((candidate) => candidate.id === current);
+      const capability = key.endsWith(".image") ? "image" : "text";
+      if (current !== defaults[key] && (!current || !profile || !modeAllowsAdapter(automationMode, capability, profile.adapter))) {
+        patch[key] = defaults[key];
+      }
+    }
+    if ((enginePreferences.automationMode ?? "codex") !== automationMode) patch.automationMode = automationMode;
+    if (Object.keys(patch).length > 0) setEnginePreferencesBulk(patch);
+  }, [activeDramaId, automationMode, enginePreferences, allProfiles.data, setEnginePreferencesBulk]);
+  const projectScope = useMemo<ProjectScope>(() => ({
+    dramaId: activeDramaId,
+    enginePreferences,
+    setEnginePreference,
+  }), [activeDramaId, enginePreferences, setEnginePreference]);
+  const activeDrama = (projects.data?.dramas ?? []).find((item) => item.id === activeDramaId);
+  const lastDramaId = activeDramaId;
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -5946,7 +7245,7 @@ export default function App() {
       const target = event.target as HTMLElement | null;
       if (target?.matches("input, textarea, select")) return;
       const destinations: Record<string, string> = {
-        "1": "#/dramas", "2": "#/assets", "3": "#/assembly", "4": "#/profiles", "5": "#/tasks",
+        "1": "#/dramas", "2": "#/assets", "3": "#/assembly", "4": "#/profiles", "5": "#/tasks", "6": "#/distribution",
       };
       const destination = destinations[event.key];
       if (!destination) return;
@@ -5966,6 +7265,7 @@ export default function App() {
   };
 
   return (
+    <ProjectScopeContext.Provider value={projectScope}>
     <div className={`app${sidebarCollapsed ? " sidebar-is-collapsed" : ""}`}>
       <aside className="sidebar">
         <header className="sidebar-brand-row">
@@ -5997,6 +7297,9 @@ export default function App() {
             <a href="#/tasks" className={inTasks ? "active" : ""} title="后台任务 · Alt+5">
               <span className="nav-glyph">任</span><span className="nav-copy"><strong>后台任务</strong><small>进度、记录与审核</small></span><kbd>Alt+5</kbd>
             </a>
+            <a href="#/distribution" className={inDistribution ? "active" : ""} title="发行中心 · Alt+6">
+              <span className="nav-glyph">发</span><span className="nav-copy"><strong>发行中心</strong><small>平台发布与回执</small></span><kbd>Alt+6</kbd>
+            </a>
           </nav>
         </section>
 
@@ -6007,12 +7310,13 @@ export default function App() {
           </div>
           <nav className="nav" aria-label={inAssets ? "资产分类树" : "项目结构树"}>
             {inStory && <DramaNavTree route={route} />}
-            {inAssets && <AssetNavTree route={route} />}
+            {inAssets && <AssetNavTree route={route} dramaId={activeDramaId} />}
             {!inStory && !inAssets && (
               <div className="sidebar-context-links">
                 <a href="#/dramas">查看制作项目</a>
                 <a href="#/assets">处理待审资产</a>
                 <a href="#/tasks">查看后台任务</a>
+                <a href="#/distribution">管理平台发行</a>
               </div>
             )}
           </nav>
@@ -6030,11 +7334,38 @@ export default function App() {
             <span className="workspace-kicker">制作工作台</span>
             <strong>{workspaceTitle(route)}</strong>
           </div>
-          <div className="workspace-status"><span />本机内核</div>
+          <div className="row" style={{ justifyContent: "flex-end" }}>
+            {(projects.data?.dramas.length ?? 0) > 0 && (
+              <label className="workspace-mode-switcher">
+                <span>运行模式</span>
+                <select value={automationMode} disabled={modeSaveState === "saving"}
+                  onChange={(event) => void changeAutomationMode(event.target.value as "codex" | "deepseek")}>
+                  <option value="codex">Codex 纯血</option>
+                  <option value="deepseek">DeepSeek 模式</option>
+                </select>
+                {modeSaveState === "saving" && <small>保存中…</small>}
+                {modeSaveState === "saved" && <small>已保存</small>}
+                {modeSaveState === "error" && <small className="error-text">保存失败，请重试</small>}
+              </label>
+            )}
+            {(projects.data?.dramas.length ?? 0) > 0 && (
+              <label className="workspace-project-switcher">
+                <span>当前漫剧</span>
+                <select value={activeDramaId} onChange={(event) => {
+                  activateDrama(event.target.value);
+                  location.hash = `#/drama/${event.target.value}`;
+                }}>
+                  {(projects.data?.dramas ?? []).map((drama) => <option key={drama.id} value={drama.id}>{drama.title}</option>)}
+                </select>
+              </label>
+            )}
+            <div className="workspace-status"><span />{activeDrama?.title ?? "本机内核"}</div>
+          </div>
         </header>
         <section className="page-content">
+          <AppErrorBoundary resetKey={route.name + ":" + ("id" in route ? route.id : "")}>
           {route.name === "dramas" && <DramaList />}
-          {route.name === "drama" && <DramaView dramaId={route.id} />}
+          {route.name === "drama" && <DramaView key={route.id} dramaId={route.id} />}
           {route.name === "episode" && (
             <EpisodeView key={`${route.id}:${route.reviewJobId ?? ""}`} episodeId={route.id} reviewJobId={route.reviewJobId} />
           )}
@@ -6045,17 +7376,20 @@ export default function App() {
               reviewJobId={route.reviewJobId}
             />
           )}
-          {route.name === "assembly" && <AssemblyOverview />}
-          {route.name === "assemblyDetail" && <AssemblyDetailView assemblyId={route.id} />}
+          {route.name === "assembly" && <AssemblyOverview dramaId={activeDramaId || undefined} />}
+          {route.name === "assemblyDetail" && <AssemblyDetailView assemblyId={route.id} automationMode={automationMode} defaultDirectorProfileId={AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.assembly-director.text"]} />}
+          {route.name === "distribution" && <DistributionCenter dramaId={activeDramaId || undefined} />}
           {route.name === "profiles" && <ProfilesView />}
-          {route.name === "tasks" && <TaskCenterView />}
-          {route.name === "assets" && <AssetLibraryView />}
+          {route.name === "tasks" && <TaskCenterView dramaId={activeDramaId || undefined} />}
+          {route.name === "assets" && <AssetLibraryView dramaId={activeDramaId} onDramaChange={activateDrama} />}
           {route.name === "asset" && (
             <AssetItemDetail key={`${route.id}:${route.reviewJobId ?? ""}`} itemId={route.id} reviewJobId={route.reviewJobId} />
           )}
-          {route.name === "entity" && <EntityView kind={route.kind} code={route.code} />}
+          {route.name === "entity" && <EntityView kind={route.kind} code={route.code} dramaId={activeDramaId} />}
+          </AppErrorBoundary>
         </section>
       </main>
     </div>
+    </ProjectScopeContext.Provider>
   );
 }

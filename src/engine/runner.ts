@@ -1,7 +1,8 @@
-import { ASSET_DIR, ROOT, all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
+import { ASSET_DIR, ROOT, all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { getAdapter } from "../providers/adapters/index.ts";
 import { resolveProfile, resolveSecretValue } from "../providers/registry.ts";
 import { publishReferenceImage } from "../reference-host.ts";
+import { automationModeForDramaId, profileAllowedForMode } from "../workflow/automation-mode.ts";
 import type {
   AdapterContext,
   Capability,
@@ -13,7 +14,8 @@ import type {
 import { mimeForPath, sha256Hex } from "../providers/adapters/shared.ts";
 import { getAsset, getDrama, getEpisode, getShot } from "../domain.ts";
 import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
-import { getAssetItem } from "../assets/asset-items.ts";
+import { approveAssetDesignBrief, approveAssetItem, getAssetItem } from "../assets/asset-items.ts";
+import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -29,22 +31,34 @@ export type WorkerLane =
   | "codex-keyframe-image"
   | "codex-asset-image"
   | "codex-asset-brief"
+  | "codex-keyframe-prompt"
+  | "codex-video-prompt"
   | "codex-prompt-writing"
   | "codex-episode-resplit"
   | "codex-asset-mount"
   | "codex-analysis"
   | "browser-automation"
+  | "external-text"
+  | "external-image"
+  | "external-video"
+  | "external-voice"
   | "external";
 
 export const WORKER_LANES: WorkerLane[] = [
   "codex-keyframe-image",
   "codex-asset-image",
   "codex-asset-brief",
+  "codex-keyframe-prompt",
+  "codex-video-prompt",
   "codex-prompt-writing",
   "codex-episode-resplit",
   "codex-asset-mount",
   "codex-analysis",
   "browser-automation",
+  "external-text",
+  "external-image",
+  "external-video",
+  "external-voice",
   "external",
 ];
 
@@ -52,16 +66,23 @@ export const WORKER_LANE_LABELS: Record<WorkerLane, string> = {
   "codex-keyframe-image": "关键帧生图智能体",
   "codex-asset-image": "资产候选生图智能体",
   "codex-asset-brief": "资产设定智能体",
+  "codex-keyframe-prompt": "关键帧提示词智能体",
+  "codex-video-prompt": "视频提示词智能体",
   "codex-prompt-writing": "提示词写作智能体",
   "codex-episode-resplit": "剧集拆镜智能体",
   "codex-asset-mount": "资产挂载智能体",
   "codex-analysis": "通用分析智能体",
   "browser-automation": "网页自动化队列",
-  external: "外部 API 队列",
+  "external-text": "外部文本 API 队列",
+  "external-image": "外部生图 API 队列",
+  "external-video": "外部生视频 API 队列",
+  "external-voice": "外部语音 API 队列",
+  external: "外部通用 API 队列",
 };
 
 export type JobRecord = {
   id: string;
+  drama_id: string | null;
   capability: Capability;
   profile_id: string;
   profile_snapshot_json: string;
@@ -84,6 +105,8 @@ export type JobRecord = {
 
 export type PublicJob = {
   id: string;
+  dramaId: string | null;
+  dramaTitle: string | null;
   capability: Capability;
   profileId: string;
   profileLabel: string;
@@ -112,7 +135,7 @@ export type PublicJob = {
 };
 
 export function classifyWorkerLane(
-  profile: Pick<ProviderProfile, "adapter"> | null,
+  profile: Pick<ProviderProfile, "adapter" | "capability"> | null,
   request: Pick<WorkerRequest, "options">,
 ): WorkerLane {
   const options = request.options as {
@@ -129,12 +152,21 @@ export function classifyWorkerLane(
       : "codex-keyframe-image";
   }
   if (profile?.adapter === "jimeng-browser") return "browser-automation";
-  if (profile?.adapter !== "codex-agent") return "external";
-  if (options?.taskRole === "asset-brief" || options?.assetBriefTask === true) return "codex-asset-brief";
-  if (options?.taskRole === "prompt-writing") return "codex-prompt-writing";
-  if (options?.promptTarget === "keyframe" || options?.promptTarget === "video") {
-    return "codex-prompt-writing";
+  if (profile?.adapter !== "codex-agent") {
+    if (profile?.capability === "text") return "external-text";
+    if (profile?.capability === "image") return "external-image";
+    if (profile?.capability === "video") return "external-video";
+    if (profile?.capability === "voice") return "external-voice";
+    return "external";
   }
+  if (options?.taskRole === "asset-brief" || options?.assetBriefTask === true) return "codex-asset-brief";
+  if (options?.taskRole === "keyframe-prompt-writing") return "codex-keyframe-prompt";
+  if (options?.taskRole === "video-prompt-writing") return "codex-video-prompt";
+  if (options?.taskRole === "prompt-writing" && options?.promptTarget === "keyframe") return "codex-keyframe-prompt";
+  if (options?.taskRole === "prompt-writing" && options?.promptTarget === "video") return "codex-video-prompt";
+  if (options?.taskRole === "prompt-writing") return "codex-prompt-writing";
+  if (options?.promptTarget === "keyframe") return "codex-keyframe-prompt";
+  if (options?.promptTarget === "video") return "codex-video-prompt";
   if (options?.taskRole === "episode-resplit" || options?.resplit) return "codex-episode-resplit";
   if (options?.taskRole === "asset-mount" || options?.mountingAttempt !== undefined) return "codex-asset-mount";
   return "codex-analysis";
@@ -213,6 +245,8 @@ export function publicJob(row: JobRecord): PublicJob {
     : null;
   return {
     id: row.id,
+    dramaId: row.drama_id,
+    dramaTitle: row.drama_id ? (getDrama(row.drama_id)?.title ?? null) : null,
     capability: row.capability,
     profileId: row.profile_id,
     profileLabel: profile?.label ?? row.profile_id,
@@ -260,7 +294,8 @@ function publicTargetLabel(row: JobRecord): string | null {
   if (row.target_type === "asset-item") {
     const item = getAssetItem(row.target_id);
     if (!item) return null;
-    return [item.entityName, item.title, item.uid].filter(Boolean).join(" · ");
+    const drama = item.dramaId ? getDrama(item.dramaId) : undefined;
+    return [drama?.title, item.entityName, item.title, item.uid].filter(Boolean).join(" · ");
   }
   return null;
 }
@@ -344,9 +379,20 @@ export function createJob(input: CreateJobInput): CreateJobResult {
       ...(input.retryOfJobId ? { retryOfJobId: input.retryOfJobId } : {}),
     },
   };
+  const dramaId = (() => {
+    if (input.targetType === "episode") return getEpisode(input.targetId)?.dramaId ?? null;
+    if (input.targetType === "shot") {
+      const shot = getShot(input.targetId);
+      return shot ? (getEpisode(shot.episodeId)?.dramaId ?? null) : null;
+    }
+    return getAssetItem(input.targetId)?.dramaId ?? null;
+  })();
+  if (!dramaId) {
+    return { ok: false, error: { code: "PROJECT_SCOPE_REQUIRED", message: "任务目标没有归属漫剧，已阻止创建以避免跨项目串用" } };
+  }
   let referencePacking: ReferencePackingPreview | undefined;
   if ((input.capability === "image" || input.capability === "video") && (request.referenceImages?.length ?? 0) > 0) {
-    const packed = packReferenceBundle(request, profile);
+    const packed = packReferenceBundle(request, profile, projectAssetDir(dramaId));
     referencePacking = packed.preview;
     if (!packed.ok) return { ok: false, error: packed.error };
     request = packed.request;
@@ -356,11 +402,12 @@ export function createJob(input: CreateJobInput): CreateJobResult {
   const now = nowIso();
   run(
     `INSERT INTO jobs
-       (id, capability, profile_id, profile_snapshot_json, target_type, target_id, input_json,
+       (id, drama_id, capability, profile_id, profile_snapshot_json, target_type, target_id, input_json,
         status, attempt, remote_task_id, progress, output_json, error_json, cost_micros,
         created_at, started_at, finished_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, NULL, NULL, NULL, ?, ?, NULL, NULL)`,
     id,
+    dramaId,
     input.capability,
     profile.id,
     toJson(profile),
@@ -389,7 +436,7 @@ function archiveShotImage(
   if (!shot || !episode || !drama) return { path: output.path };
 
   const destination = buildShotMediaPath({
-    assetDir: ASSET_DIR,
+    assetDir: projectAssetDir(drama.id),
     dramaId: drama.id,
     dramaTitle: drama.title,
     seasonNo: episode.seasonNo,
@@ -432,9 +479,10 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
     const isAssetItem = job.target_type === "asset-item";
     run(
       `INSERT INTO assets
-         (id, job_id, shot_id, asset_item_id, kind, mime, path, bytes, width, height, duration_ms, sha256, selected, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+         (id, drama_id, job_id, shot_id, asset_item_id, kind, mime, path, bytes, width, height, duration_ms, sha256, selected, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
       assetId,
+      job.drama_id,
       job.id,
       isAssetItem ? null : job.target_type === "shot" ? job.target_id : null,
       isAssetItem ? job.target_id : null,
@@ -449,17 +497,52 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
       now,
     );
     if (isAssetItem) {
-      run(
-        "UPDATE asset_items SET status = 'generated', updated_at = ? WHERE id = ? AND status <> 'approved'",
-        now,
-        job.target_id,
-      );
+      const request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+      const autoApprove = (request.options as { autoApprove?: unknown } | undefined)?.autoApprove === true;
+      if (autoApprove && assetId) {
+        approveAssetItem(job.target_id, assetId, { reason: "自动化流程批准", actor: "automation" });
+      } else {
+        run(
+          "UPDATE asset_items SET status = 'generated', updated_at = ? WHERE id = ? AND status <> 'approved'",
+          now,
+          job.target_id,
+        );
+      }
     }
   }
 
   const outputForHistory = storage
     ? { ...output, path: storage.path, originalPath: storage.originalPath, namingError: storage.error }
     : output;
+
+  // 日常资产设定任务在完成瞬间就默认审批落库，不依赖用户是否仍停留在资产页、
+  // 是否点开任务通知。结果接口仍会再次校验，但 approvalJobId 保证重复读取幂等。
+  if (output.kind === "text" && job.target_type === "asset-item") {
+    const request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+    const options = request.options as {
+      assetBriefTask?: unknown;
+    } | undefined;
+    if (options?.assetBriefTask === true) {
+      const snapshot = fromJson<ProviderProfile>(job.profile_snapshot_json, {
+        id: job.profile_id,
+        label: job.profile_id,
+        adapter: "codex-agent",
+        capability: "text",
+        priority: 0,
+        enabled: true,
+        config: {},
+        transfer: { dataClasses: ["prompt"], payloadShape: "json-inline" },
+        features: {},
+      });
+      const parsed = parseAssetBriefOutput(output.text ?? "", snapshot.label);
+      if (parsed.ok) {
+        approveAssetDesignBrief(job.target_id, parsed.result, {
+          approvedBy: "daily-workflow",
+          approvalJobId: job.id,
+        });
+      }
+    }
+  }
   run(
     "UPDATE jobs SET status='succeeded', output_json=?, error_json=NULL, cost_micros=?, finished_at=?, progress=1 WHERE id=?",
     toJson({ ...outputForHistory, assetId, meta: meta ?? null }),
@@ -490,6 +573,7 @@ function failJob(job: JobRecord, code: string, message: string) {
 function makeContext(
   profile: ProviderProfile,
   jobId: string,
+  dramaId: string,
   log: (m: string, e?: unknown) => void,
 ): { context: AdapterContext; dispose: () => void } {
   const controller = new AbortController();
@@ -501,7 +585,7 @@ function makeContext(
       profile,
       jobId,
       secret: resolveSecretValue(profile),
-      dataDir: ASSET_DIR,
+      dataDir: projectAssetDir(dramaId),
       fetch,
       signal: controller.signal,
       log: (message, extra) => log(`[${jobId}] ${message}`, extra),
@@ -562,7 +646,7 @@ function applyFaceGridPreprocess(
 ): { ok: true; request: WorkerRequest } | { ok: false; error: { code: string; message: string } } {
   const references = request.referenceImages ?? [];
   if (references.length === 0) return { ok: true, request };
-  const outputDir = join(ASSET_DIR, "face-grid-preprocess", job.id);
+  const outputDir = join(projectAssetDir(job.drama_id!), "face-grid-preprocess", job.id);
   mkdirSync(outputDir, { recursive: true });
   const payloadPath = join(outputDir, "request.json");
   const payload = {
@@ -737,19 +821,27 @@ export async function tick(
       return { did: true, jobId: job.id, status: "failed", detail: "组合快照损坏" };
     }
     const adapter = getAdapter(profile.adapter);
+    if (startedNow && (profile.capability === "text" || profile.capability === "image")) {
+      const mode = automationModeForDramaId(job.drama_id);
+      if (!profileAllowedForMode(mode, profile.capability, profile)) {
+        failJob(job, "AUTOMATION_MODE_CHANGED", `项目已切换到 ${mode === "codex" ? "Codex 纯血" : "DeepSeek 模式"}，该任务使用的 ${profile.label} 已不再属于当前通道组合。`);
+        return { did: true, jobId: job.id, status: "failed", detail: "运行模式已变更" };
+      }
+    }
     if (!adapter) {
       failJob(job, "ADAPTER_NOT_FOUND", `找不到适配器 ${profile.adapter}`);
       return { did: true, jobId: job.id, status: "failed", detail: "适配器缺失" };
     }
 
     let request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
-    const contextHandle = makeContext(profile, job.id, log);
+    const contextHandle = makeContext(profile, job.id, job.drama_id!, log);
     const ctx = contextHandle.context;
     disposeContext = contextHandle.dispose;
     if (startedNow) {
       if (
         profile.capability === "video"
         && request.options?.faceGridPreprocess === true
+        && profile.adapter !== "jimeng-browser"
         && profile.config.faceGridPreprocess !== false
       ) {
         const preprocessed = applyFaceGridPreprocess(job, request, log);
@@ -828,20 +920,22 @@ export async function tick(
 
 export type JobListScope = "all" | "active" | "completed";
 
-export function listJobs(limit = 50, targetId?: string, scope: JobListScope = "all"): PublicJob[] {
+export function listJobs(limit = 50, targetId?: string, scope: JobListScope = "all", dramaId?: string): PublicJob[] {
   // 任务中心需要把进行中和历史完成记录分开取数。若只按 created_at 截取一个全局窗口，
   // 大批新建的排队任务会把“刚刚完成、但创建较早”的长耗时视频挤出完成列表。
-  const rows = targetId
-    ? scope === "active"
-      ? all<JobRecord>("SELECT * FROM jobs WHERE target_id=? AND status IN ('queued','running') ORDER BY CASE WHEN status='queued' AND priority>0 THEN 0 WHEN status='running' THEN 1 ELSE 2 END, prioritized_at DESC, created_at DESC LIMIT ?", targetId, limit)
-      : scope === "completed"
-        ? all<JobRecord>("SELECT * FROM jobs WHERE target_id=? AND status IN ('succeeded','failed','cancelled') ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?", targetId, limit)
-        : all<JobRecord>("SELECT * FROM jobs WHERE target_id=? ORDER BY created_at DESC LIMIT ?", targetId, limit)
-    : scope === "active"
-      ? all<JobRecord>("SELECT * FROM jobs WHERE status IN ('queued','running') ORDER BY CASE WHEN status='queued' AND priority>0 THEN 0 WHEN status='running' THEN 1 ELSE 2 END, prioritized_at DESC, created_at DESC LIMIT ?", limit)
-      : scope === "completed"
-        ? all<JobRecord>("SELECT * FROM jobs WHERE status IN ('succeeded','failed','cancelled') ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?", limit)
-        : all<JobRecord>("SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", limit);
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (targetId) { clauses.push("target_id=?"); params.push(targetId); }
+  if (dramaId) { clauses.push("drama_id=?"); params.push(dramaId); }
+  if (scope === "active") clauses.push("status IN ('queued','running')");
+  if (scope === "completed") clauses.push("status IN ('succeeded','failed','cancelled')");
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const order = scope === "active"
+    ? "CASE WHEN status='queued' AND priority>0 THEN 0 WHEN status='running' THEN 1 ELSE 2 END, prioritized_at DESC, created_at DESC"
+    : scope === "completed"
+      ? "COALESCE(finished_at, created_at) DESC"
+      : "created_at DESC";
+  const rows = all<JobRecord>(`SELECT * FROM jobs ${where} ORDER BY ${order} LIMIT ?`, ...params, limit);
   return rows.map(publicJob);
 }
 

@@ -304,6 +304,15 @@ export function seedProfilesIfEmpty(): { seeded: boolean; count: number } {
     upsertProfile(profile);
     created += 1;
   }
+  // 即梦 Seedance 2.0 mini 的网页图片参考上限按当前平台反馈固定为 9。
+  const seededJimeng = listProfiles().find((profile) => profile.id === "video-jimeng-browser" && profile.adapter === "jimeng-browser");
+  if (seededJimeng && Number(seededJimeng.features.maxReferences ?? seededJimeng.config.maxReferences ?? 0) !== 9) {
+    upsertProfile({
+      ...seededJimeng,
+      config: { ...seededJimeng.config, maxReferences: 9 },
+      features: { ...seededJimeng.features, maxReferences: 9 },
+    });
+  }
   // 早期 Vidu 组合依赖公网图床。只迁移技术传输声明，保留用户设置的模型、优先级和 Key。
   const vidu = current.find((profile) => profile.id === "video-vidu" && profile.adapter === "vidu-video");
   if (vidu?.transfer.payloadShape === "json-url") {

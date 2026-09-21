@@ -76,10 +76,45 @@ def with_mosaic(image: Image.Image, faces: list, blocks: int) -> Image.Image:
     return result
 
 
+def with_heavy_anonymize(image: Image.Image, faces: list) -> Image.Image:
+    """第二次回退：扩大面部区域做重马赛克，再叠加加密井字。"""
+    result = image.copy()
+    width, height = result.size
+    for face in faces:
+        x, y, fw, fh = (int(v) for v in face[:4])
+        if fw < 24 or fh < 24:
+            continue
+        pad_x = max(8, round(fw * 0.22))
+        pad_y = max(8, round(fh * 0.22))
+        x0 = max(0, x - pad_x)
+        y0 = max(0, y - pad_y)
+        x1 = min(width, x + fw + pad_x)
+        y1 = min(height, y + fh + pad_y)
+        region = result.crop((x0, y0, x1, y1))
+        blocks = max(7, min(14, round(min(region.width, region.height) / 24)))
+        mosaic = region.resize((blocks, blocks), Image.Resampling.BILINEAR).resize(
+            region.size, Image.Resampling.NEAREST,
+        )
+        result.paste(mosaic, (x0, y0))
+    return with_grid(result, faces, 220, 0.10, 7)
+
+
+def with_stylized_anonymize(image: Image.Image, faces: list) -> Image.Image:
+    """第三级回退：整图强风格化，再对脸部重马赛克和加密井字。"""
+    import cv2
+    import numpy as np
+
+    bgr = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+    styled = cv2.stylization(bgr, sigma_s=70, sigma_r=0.32)
+    stylized = Image.fromarray(cv2.cvtColor(styled, cv2.COLOR_BGR2RGB))
+    return with_heavy_anonymize(stylized, faces)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--level", type=int, default=1)
     args = parser.parse_args()
     try:
         source = Image.open(args.input).convert("RGB")
@@ -88,6 +123,34 @@ def main() -> int:
             return_code = 1
             print(json.dumps({"ok": False, "error": "未检测到可用于增强遮罩的人脸"}, ensure_ascii=False))
             return return_code
+
+        if args.level >= 3:
+            enhanced = with_stylized_anonymize(source, faces)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            enhanced.save(args.output, format="PNG", optimize=True)
+            print(json.dumps({
+                "ok": True,
+                "variant": "整图强风格化+强马赛克+加密井字",
+                "remainingFaces": len(detect_faces(enhanced)),
+                "output": str(args.output),
+                "bytes": args.output.stat().st_size,
+                "level": 3,
+            }, ensure_ascii=False))
+            return 0
+
+        if args.level >= 2:
+            enhanced = with_heavy_anonymize(source, faces)
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            enhanced.save(args.output, format="PNG", optimize=True)
+            print(json.dumps({
+                "ok": True,
+                "variant": "强马赛克+加密井字",
+                "remainingFaces": len(detect_faces(enhanced)),
+                "output": str(args.output),
+                "bytes": args.output.stat().st_size,
+                "level": 2,
+            }, ensure_ascii=False))
+            return 0
 
         variants = [
             ("强井字", lambda im: with_grid(im, detect_faces(im), 220, 0.06, 5)),

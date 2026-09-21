@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type Profile } from "./api.ts";
+import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 
 function statusLabel(status: string): string {
   return {
@@ -189,7 +190,7 @@ function TimelineTrimEditor({
   );
 }
 
-export function AssemblyOverview() {
+export function AssemblyOverview({ dramaId }: { dramaId?: string }) {
   const [candidates, setCandidates] = useState<AssemblyCandidate[]>([]);
   const [assemblies, setAssemblies] = useState<AssemblySummary[]>([]);
   const [error, setError] = useState("");
@@ -197,7 +198,7 @@ export function AssemblyOverview() {
 
   const load = async () => {
     try {
-      const [candidateResult, assemblyResult] = await Promise.all([api.assemblyCandidates(), api.assemblies()]);
+      const [candidateResult, assemblyResult] = await Promise.all([api.assemblyCandidates(dramaId), api.assemblies(dramaId)]);
       setCandidates(candidateResult.candidates);
       setAssemblies(assemblyResult.assemblies);
       setError("");
@@ -206,7 +207,7 @@ export function AssemblyOverview() {
     }
   };
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load(); }, [dramaId]);
 
   const grouped = useMemo(() => {
     const map = new Map<string, AssemblyCandidate[]>();
@@ -293,7 +294,7 @@ export function AssemblyOverview() {
   );
 }
 
-export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
+export function AssemblyDetailView({ assemblyId, automationMode, defaultDirectorProfileId }: { assemblyId: string; automationMode: AutomationMode; defaultDirectorProfileId: string }) {
   const [assembly, setAssembly] = useState<AssemblyDetail | null>(null);
   const [clips, setClips] = useState<AssemblyClip[]>([]);
   const [excludedShotIds, setExcludedShotIds] = useState<string[]>([]);
@@ -307,19 +308,21 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
   const [aiBusy, setAiBusy] = useState(false);
   const [directorProfiles, setDirectorProfiles] = useState<Profile[]>([]);
   const [directorProfileId, setDirectorProfileId] = useState(() =>
-    window.localStorage.getItem("kernel.engine.assembly-director.text") || "text-codex-local"
+    window.localStorage.getItem("kernel.engine.assembly-director.text") || defaultDirectorProfileId
   );
   const [appliedAdvice, setAppliedAdvice] = useState<Set<string>>(new Set());
   const [applyingAdvice, setApplyingAdvice] = useState("");
   const [playheadMs, setPlayheadMs] = useState(0);
   const [cutSelection, setCutSelection] = useState<{ clipId: string; startMs: number | null; endMs: number | null } | null>(null);
   const [rangeCutBusy, setRangeCutBusy] = useState(false);
+  const [clipActionBusy, setClipActionBusy] = useState<"split" | "delete" | "">("");
   const [rangeCutFeedback, setRangeCutFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [subtitle, setSubtitle] = useState<AssemblySubtitleTrack | null>(null);
   const [subtitleCues, setSubtitleCues] = useState<AssemblySubtitleCue[]>([]);
   const [subtitleStyle, setSubtitleStyle] = useState<AssemblySubtitleStyle>(EMPTY_SUBTITLE_STYLE);
   const [subtitleDirty, setSubtitleDirty] = useState(false);
   const [subtitleBusy, setSubtitleBusy] = useState("");
+  const [subtitleFeedback, setSubtitleFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [subtitlePreviewEnabled, setSubtitlePreviewEnabled] = useState(true);
   const videoRef = useRef<HTMLVideoElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
@@ -361,6 +364,14 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
   useEffect(() => {
     void api.profilesByCapability("text").then((result) => setDirectorProfiles(result.profiles)).catch(() => {});
   }, []);
+  const allowedDirectorProfiles = directorProfiles.filter((profile) => modeAllowsAdapter(automationMode, "text", profile.adapter));
+  useEffect(() => {
+    if (directorProfiles.length === 0) return;
+    const current = directorProfiles.find((profile) => profile.id === directorProfileId);
+    if (!current || !modeAllowsAdapter(automationMode, "text", current.adapter)) {
+      setDirectorProfileId(defaultDirectorProfileId);
+    }
+  }, [directorProfiles, automationMode, defaultDirectorProfileId, directorProfileId]);
   useEffect(() => {
     window.localStorage.setItem("kernel.engine.assembly-director.text", directorProfileId);
   }, [directorProfileId]);
@@ -452,17 +463,6 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
     const next = [...clips];
     [next[selectedIndex], next[target]] = [next[target], next[selectedIndex]];
     setClips(next);
-    setDirty(true);
-  };
-
-  const removeClip = () => {
-    if (!selected) return;
-    const next = clips.filter((clip) => clip.id !== selected.id);
-    setClips(next);
-    if (!next.some((clip) => clip.shotId === selected.shotId)) {
-      setExcludedShotIds((current) => [...new Set([...current, selected.shotId])]);
-    }
-    setSelectedId(next[0]?.id ?? "");
     setDirty(true);
   };
 
@@ -597,7 +597,11 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
       const durationMs = type === "fade" ? Math.max(80, Math.min(1500, Number(parameters.durationMs ?? 300))) : 0;
       next[clipIndex] = { ...next[clipIndex], transitionIn: { type, durationMs } };
     } else if (advice.action === "speed") {
-      const speed = Math.max(0.25, Math.min(4, Number(parameters.rate ?? 1)));
+      const speed = Number(parameters.rate ?? 1);
+      if (!Number.isFinite(speed) || speed <= clipSpeed(clip) || speed > 1.5) {
+        setError(`AI 提速必须高于当前 ${clipSpeed(clip).toFixed(2)}×，并且不超过 1.50×。`);
+        return;
+      }
       next[clipIndex] = { ...next[clipIndex], speed };
     } else if (advice.action === "reorder" && Number.isInteger(Number(parameters.targetIndex))) {
       const target = Math.max(0, Math.min(clips.length - 1, Number(parameters.targetIndex)));
@@ -782,6 +786,84 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
     }
   };
 
+  const persistDirtyTimeline = async (reason: string) => {
+    if (!dirty) return null;
+    const saved = await api.saveAssembly(assemblyId, { clips, excludedShotIds, historyReason: reason });
+    setAssembly(saved.assembly);
+    setClips(saved.assembly.clips);
+    setExcludedShotIds(saved.assembly.excludedShotIds ?? []);
+    setDirty(false);
+    return saved.assembly;
+  };
+
+  const splitSelectedClip = async (preferredAt?: number | null) => {
+    if (!selected || clipActionBusy) return;
+    const atSourceMs = Math.round(preferredAt ?? playheadMs);
+    if (atSourceMs - selected.sourceInMs < 400 || selected.sourceOutMs - atSourceMs < 400) {
+      setError("切割点前后各至少保留 400ms。请把播放头或删除起点向片段内部移动一点。");
+      return;
+    }
+    setClipActionBusy("split"); setError(""); setNote(""); setRangeCutFeedback(null);
+    try {
+      await persistDirtyTimeline("切割片段前自动保存当前时间线");
+      const result = await api.splitAssemblyClip(assemblyId, selected.id, atSourceMs);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setDirty(false);
+      setCutSelection(null);
+      pendingSeekRef.current = result.splitSourceMs;
+      setPlayheadMs(result.splitSourceMs);
+      setSelectedId(result.rightClipId);
+      const message = `切割完成：${selected.shotCode} 已在 ${formatTimecode(result.splitSourceMs)} 分成两段，右侧片段已选中。`;
+      setRangeCutFeedback({ kind: "success", text: message });
+      setNote(message);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setError(message);
+      setRangeCutFeedback({ kind: "error", text: `未能切割：${message}` });
+    } finally {
+      setClipActionBusy("");
+    }
+  };
+
+  const deleteSelectedClip = async () => {
+    if (!selected || clipActionBusy) return;
+    const label = fragmentLabel(clips, selected);
+    const accepted = window.confirm(
+      `确认整体删除 ${selected.shotCode}${label ? ` 的“${label}”` : " 当前片段"}（${formatTimecode(selected.sourceInMs)}–${formatTimecode(selected.sourceOutMs)}）？\n\n只删除总装时间线中的这一段，不删除源视频；操作后可用“撤销上次剪辑”恢复。`,
+    );
+    if (!accepted) return;
+    setClipActionBusy("delete"); setError(""); setNote(""); setRangeCutFeedback(null);
+    try {
+      await persistDirtyTimeline("删除片段前自动保存当前时间线");
+      const result = await api.deleteAssemblyClip(assemblyId, selected.id);
+      setAssembly(result.assembly);
+      setClips(result.assembly.clips);
+      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      setDirty(false);
+      setCutSelection(null);
+      const next = result.assembly.clips.find((clip) => clip.id === result.nextSelectedClipId) ?? result.assembly.clips[0];
+      if (next) {
+        pendingSeekRef.current = next.sourceInMs;
+        setPlayheadMs(next.sourceInMs);
+        setSelectedId(next.id);
+      } else {
+        setSelectedId("");
+      }
+      const scope = result.removedLastShotFragment ? "该镜头已整体移出总装" : "同镜头的其他保留段仍在时间线中";
+      const message = `已删除所选片段，共 ${((result.removedDurationMs ?? 0) / 1000).toFixed(2)} 秒；${scope}。`;
+      setRangeCutFeedback({ kind: "success", text: message });
+      setNote(message);
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      setError(message);
+      setRangeCutFeedback({ kind: "error", text: `未能删除片段：${message}` });
+    } finally {
+      setClipActionBusy("");
+    }
+  };
+
   const runDirector = async () => {
     if (aiBusy) return;
     if (dirty) {
@@ -842,6 +924,7 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
         ? `已从分镜对白与旁白生成 ${result.track.cues.length} 条字幕底稿`
         : "字幕底稿已建立，但当前分镜没有结构化对白或旁白，可以手动添加。"
       );
+      setSubtitleFeedback({ kind: "success", text: result.track.cues.length > 0 ? `字幕底稿生成成功：${result.track.cues.length} 条。` : "字幕底稿已生成，但当前没有可用对白，请手动补充。" });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setSubtitleBusy(""); }
@@ -854,9 +937,14 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
       const result = await api.saveAssemblySubtitles(assemblyId, { cues: subtitleCues, style: subtitleStyle });
       applySubtitleTrack(result.track);
       setNote("字幕文本、时间和样式已保存，同时更新了 SRT/ASS 文件");
+      setSubtitleFeedback(result.track.stale
+        ? { kind: "warning", text: "字幕已保存，但当前剪辑版本还没有可用的无字幕母版。请先渲染本版无字幕母版，再生成字幕版成片。" }
+        : { kind: "success", text: "字幕保存成功：文本、时间、样式及 SRT/ASS 文件已更新，并已绑定当前母版。" });
       return result.track;
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      const message = e instanceof Error ? e.message : String(e);
+      setError(message);
+      setSubtitleFeedback({ kind: "error", text: `字幕保存失败：${message}` });
       return null;
     } finally { setSubtitleBusy(""); }
   };
@@ -872,6 +960,7 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
       applySubtitleTrack(result.track);
       window.dispatchEvent(new CustomEvent("starforge:assembly-subtitle-created", { detail: result.track }));
       setNote("字幕版已进入后台烧录队列，可以离开本页面继续其他工作");
+      setSubtitleFeedback({ kind: "success", text: "字幕版成片已提交成功，正在后台烧录，可离开本页继续其他工作。" });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setSubtitleBusy(""); }
@@ -1117,6 +1206,9 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
                 <button onClick={() => seekPreview(selected.sourceInMs)}>跳到入点</button>
                 <button onClick={() => updateClip({ sourceInMs: Math.min(playheadMs, selected.sourceOutMs - 400) })}>当前设为入点</button>
                 <button onClick={() => updateClip({ sourceOutMs: Math.max(playheadMs, selected.sourceInMs + 400) })}>当前设为出点</button>
+                <button className="clip-split-button" disabled={Boolean(clipActionBusy)} onClick={() => void splitSelectedClip(playheadMs)}>
+                  {clipActionBusy === "split" ? "切割中…" : "在播放头切割"}
+                </button>
               </div>
             </>
           ) : <div className="empty">选择一个片段开始调整。</div>}
@@ -1161,9 +1253,11 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
               <div className="row" style={{ marginTop: 12 }}>
                 <button onClick={() => moveClip(-1)} disabled={selectedIndex <= 0}>上移</button>
                 <button onClick={() => moveClip(1)} disabled={selectedIndex < 0 || selectedIndex >= clips.length - 1}>下移</button>
-                <button className="ghost" onClick={removeClip}>移出总装</button>
+                <button className="ghost danger-text" disabled={Boolean(clipActionBusy)} onClick={() => void deleteSelectedClip()}>
+                  {clipActionBusy === "delete" ? "删除中…" : "删除所选片段"}
+                </button>
               </div>
-              <p className="hint">移出总装只影响 EDL，不删除源视频和分镜优选状态。</p>
+              <p className="hint">删除只影响当前选中片段；同镜头的其他切割段会保留，源视频和分镜优选不受影响。</p>
             </>
           ) : <div className="empty">尚未选择片段。</div>}
         </div>
@@ -1225,6 +1319,21 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
                 <div><strong>删除时间线选区</strong><span>先移动白色播放头，再依次设置红色选区的起点和终点</span></div>
                 {selectedCut && <button className="ghost" onClick={() => setCutSelection(null)}>清除选区</button>}
               </div>
+              <div className="hint">快节奏基准为 1.20×；新进入总装的镜头会自动采用，AI 总装导演可根据拖沓和重复动作继续提速。</div>
+              <div className="segment-edit-actions">
+                <div>
+                  <strong>片段操作</strong>
+                  <span>{selectedCut?.startMs != null ? `删除起点 ${formatTimecode(selectedCut.startMs)} 可直接作为切割点` : "先设置删除起点，或使用当前播放头切割"}</span>
+                </div>
+                <button className="clip-split-button" disabled={clipActionBusy !== "" || selectedCut?.startMs == null}
+                  onClick={() => void splitSelectedClip(selectedCut?.startMs)}>
+                  {clipActionBusy === "split" ? "切割中…" : "在删除起点切割"}
+                </button>
+                <button className="clip-delete-button" disabled={clipActionBusy !== ""}
+                  onClick={() => void deleteSelectedClip()}>
+                  {clipActionBusy === "delete" ? "删除中…" : "删除所选片段"}
+                </button>
+              </div>
               <div className="range-cut-steps">
                 <button className={selectedCut?.startMs != null ? "done" : ""} onClick={setCutStartFromPlayhead}>
                   <b>1</b><span>{selectedCut?.startMs != null ? formatTimecode(selectedCut.startMs) : "设为删除起点"}</span>
@@ -1263,7 +1372,7 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
                 onChange={(event) => setDirectorProfileId(event.target.value)}
               >
                 <option value="">自动选择（按优先级）</option>
-                {directorProfiles.map((profile) => (
+                {allowedDirectorProfiles.map((profile) => (
                   <option key={profile.id} value={profile.id} disabled={!profile.enabled || profile.health?.ok === false}>
                     {profile.label}{!profile.enabled || profile.health?.ok === false ? "（不可用）" : ""}
                   </option>
@@ -1271,9 +1380,10 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
               </select>
             </label>
             {aiBusy && <span className="tag warn">正在逐镜审片并核验应用…</span>}
-            <button className="primary" disabled={aiBusy || dirty} onClick={() => void runDirector()}>
+            {automationMode === "codex" && <button className="primary" disabled={aiBusy || dirty} onClick={() => void runDirector()}>
               {aiBusy ? "全剧审片中…" : "全剧审片并安全应用"}
-            </button>
+            </button>}
+            {automationMode !== "codex" && <span className="hint">DeepSeek 模式不使用 Codex 视觉审片；可继续对话分析，或手动精修。</span>}
           </div>
         </div>
         <div className="assembly-ai-quick">
@@ -1367,7 +1477,7 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
                                 setSelectedId(target.id);
                                 if (target.id === selectedId) seekPreview(frame.sourceTimeMs);
                               }}>
-                                <img src={frame.url} alt={`${frame.label} ${formatTimecode(frame.sourceTimeMs)}`} />
+                                <img src={frame.url} alt={`${frame.label} ${formatTimecode(frame.sourceTimeMs)}`} loading="lazy" decoding="async" />
                                 <span>{frame.label}<small>{formatTimecode(frame.sourceTimeMs)}</small></span>
                               </button>
                             ))}
@@ -1425,6 +1535,12 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
             </button>}
           </div>
         </div>
+
+        {subtitleFeedback && (
+          <div className={`assembly-subtitle-feedback is-${subtitleFeedback.kind}`} role="status">
+            {subtitleFeedback.text}
+          </div>
+        )}
 
         {!assembly.renders.some((item) => item.status === "succeeded") && <div className="assembly-subtitle-empty">请先完成一次无字幕总装成片渲染。</div>}
         {subtitle?.stale && <div className="assembly-subtitle-warning">总装剪辑已在字幕生成后发生变化。请重新生成字幕底稿，避免字幕与画面错位。</div>}
@@ -1555,7 +1671,7 @@ export function AssemblyDetailView({ assemblyId }: { assemblyId: string }) {
         ))}
         {assembly.renders.find((render) => render.status === "succeeded") && (
           <video style={{ marginTop: 12, width: "100%", maxHeight: 520 }} controls
-            src={`/api/assembly-renders/${assembly.renders.find((render) => render.status === "succeeded")!.id}/file`} />
+            src={`/api/assembly-renders/${assembly.renders.find((render) => render.status === "succeeded")!.id}/file`} preload="metadata" />
         )}
       </div>
     </>

@@ -5,8 +5,7 @@ import type {
   SyncOutput,
   WorkerRequest,
 } from "../types.ts";
-import { ASSET_DIR } from "../../db.ts";
-import { assetPath, cfg, imageSize, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
+import { assetPath, cfg, downloadBytesWithRetry, imageSize, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
 
 /**
  * gpt-image-2（GPTsAPI 中转）
@@ -303,22 +302,17 @@ async function poll(
     return { ok: false, error: { code: "NO_OUTPUT_URL", message: "任务已完成但没有返回图片地址", raw: parsed } };
   }
 
-  let download: Response;
-  try {
-    download = await ctx.fetch(url, { signal: ctx.signal });
-  } catch (error) {
-    return { ok: false, error: { code: "DOWNLOAD_FAILED", message: `图片下载失败：${String(error)}`, retryable: true } };
-  }
-  if (!download.ok) {
+  const downloaded = await downloadBytesWithRetry(ctx, url, { attempts: 5, timeoutMs: 30_000 });
+  if (!downloaded.ok) {
     return {
       ok: false,
-      error: { code: "DOWNLOAD_FAILED", message: `图片下载失败 ${download.status}`, retryable: download.status >= 500 },
+      error: { code: "DOWNLOAD_FAILED", message: `图片下载失败：${downloaded.message}`, retryable: downloaded.retryable },
     };
   }
-  const bytes = new Uint8Array(await download.arrayBuffer());
-  const mime = download.headers.get("content-type") ?? "image/png";
+  const bytes = downloaded.bytes;
+  const mime = downloaded.mime || "image/png";
   const ext = mime.includes("jpeg") || mime.includes("jpg") ? ".jpg" : mime.includes("webp") ? ".webp" : ".png";
-  const filePath = saveBytes(assetPath(ASSET_DIR, ctx.profile.id, ext), bytes);
+  const filePath = saveBytes(assetPath(ctx.dataDir, ctx.profile.id, ext), bytes);
   const size = imageSize(bytes);
   ctx.log("图片已落盘", { path: filePath, bytes: bytes.byteLength, size });
   return {

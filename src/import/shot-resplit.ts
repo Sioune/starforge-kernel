@@ -1,4 +1,10 @@
 import { invokeText } from "../engine/invoke.ts";
+import {
+  shotCognitionPromptBlock,
+  type CharacterCognitionBrief,
+  type CharacterCognitionTask,
+  type CognitionTaskType,
+} from "../cognition/character-cognition.ts";
 
 /**
  * 基于 EP 方法论的分镜重拆
@@ -20,6 +26,10 @@ export type ResplitOptions = {
   profileId?: string;
   /** 正式叙事规则：对白优先补足叙事，旁白仅承担角色无法自然说出的信息。 */
   narrativeEnhancement?: boolean;
+  /** 仅在剧集显式启用人物认知计划时注入；未启用时完全沿用历史拆镜行为。 */
+  cognitionBrief?: CharacterCognitionBrief;
+  /** 项目级生产契约摘要；与人物认知计划分开，所有剧集均可继承。 */
+  productionBrief?: string;
 };
 
 export type ShotBeat = { startSec: number; endSec: number; action: string };
@@ -43,6 +53,8 @@ export type ResplitShot = {
   dialogue: ShotDialogue[];
   narration: ShotNarration[];
   lastFrame: string;
+  focusCharacters: string[];
+  cognitionTasks: CharacterCognitionTask[];
   /** 由结构化字段推导，供生成关键帧图使用（冻结首帧那个瞬间） */
   imagePrompt: string;
   /** 由结构化字段推导，供图生视频使用（完整动作弧线） */
@@ -90,7 +102,14 @@ export const RESPLIT_OUTPUT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["title", "durationSec", "logline", "firstFrame", "beats", "performance", "camera", "dialogue", "narration", "lastFrame"],
+        // Codex structured outputs use strict JSON Schema: every property of an
+        // object must also be listed in `required`.  Optional cognition data is
+        // represented by empty arrays instead of optional properties so the
+        // same schema is valid with or without an episode cognition plan.
+        required: [
+          "title", "durationSec", "logline", "firstFrame", "beats", "performance",
+          "camera", "dialogue", "narration", "lastFrame", "focusCharacters", "cognitionTasks",
+        ],
         properties: {
           title: { type: "string" },
           durationSec: { type: "integer" },
@@ -136,6 +155,24 @@ export const RESPLIT_OUTPUT_SCHEMA = {
             },
           },
           lastFrame: { type: "string" },
+          focusCharacters: { type: "array", maxItems: 2, items: { type: "string" } },
+          cognitionTasks: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["characterName", "type", "priority", "audienceTakeaway", "recognitionCue", "familiarityBefore", "familiarityAfter"],
+              properties: {
+                characterName: { type: "string" },
+                type: { type: "string", enum: ["introduce", "reinforce", "differentiate", "relationship", "payoff"] },
+                priority: { type: "string", enum: ["primary", "secondary"] },
+                audienceTakeaway: { type: "string" },
+                recognitionCue: { type: "string" },
+                familiarityBefore: { type: "number" },
+                familiarityAfter: { type: "number" },
+              },
+            },
+          },
         },
       },
     },
@@ -181,7 +218,28 @@ export function buildSystemPrompt(options: ResplitOptions): string {
 # 旁白字段
 - narration 必须输出数组；没有必要旁白时输出 []。
 - 不得把新增对白伪装成旁白，也不得发明原剧本不存在的剧情事实。`;
-  return `你是国漫3D漫剧的分镜导演，负责把一集的剧情重新拆成可执行的分镜。你遵守「EP 方法论」的硬约束，不写空话。${targetRule}${narrativeRule}
+  const cognitionRule = options.cognitionBrief ? `
+
+# 人物认知计划（试点规则）
+- 每镜最多设置 2 个 focusCharacters，其他人物只能承担背景或辅助反应，不能抢占首次亮相、核心动作或主要反应。
+- cognitionTasks 只规划观众在本镜应记住什么，以及用姓名、独立构图、标志性动作、对白或关系反应中的哪种手段完成；不得编造新剧情。
+- 新人物首次出现应使用 introduce；观众仅见过但尚未熟悉时使用 reinforce 或 differentiate；已经熟悉的人物不重复自我介绍，应使用 payoff。
+- cognitionTasks 必须与 firstFrame、beats、performance、dialogue 和 camera 的实际安排一致，不能只填表而不落实到镜头。
+- 一次性角色只需让观众理解剧情功能，不强迫记忆姓名；群像不进入 focusCharacters。`
+    : `
+
+# 人物认知字段
+- 每个分镜仍必须输出 focusCharacters 与 cognitionTasks；本集没有启用人物认知计划时，这两个字段固定输出空数组 []。`;
+  const cognitionOutputFields = options.cognitionBrief ? `,
+      "focusCharacters": ["本镜最多两名焦点人物"],
+      "cognitionTasks": [
+        { "characterName": "角色名", "type": "introduce", "priority": "primary", "audienceTakeaway": "观众本镜应记住什么", "recognitionCue": "如何通过构图/动作/对白实现", "familiarityBefore": 0, "familiarityAfter": 1.2 }
+      ]`
+    : `,
+      "focusCharacters": [],
+      "cognitionTasks": []`;
+  const productionRule = options.productionBrief ? `\n\n# 项目级生产契约\n${options.productionBrief}` : "";
+  return `你是国漫3D漫剧的分镜导演，负责把一集的剧情重新拆成可执行的分镜。你遵守「EP 方法论」的硬约束，不写空话。${targetRule}${narrativeRule}${productionRule}${cognitionRule}
 
 # 硬约束（违反即为不合格）
 1. 每个分镜时长必须在 ${minSeconds}–${maxSeconds} 秒之间（整数）。
@@ -228,7 +286,7 @@ export function buildSystemPrompt(options: ResplitOptions): string {
       "narration": [
         { "line": "仅填写无法由在场角色自然说出的画外信息", "startSec": 0, "endSec": 2, "purpose": "causality" }
       ],
-      "lastFrame": "尾帧可观察状态，供下一镜继承"
+      "lastFrame": "尾帧可观察状态，供下一镜继承"${cognitionOutputFields}
     }
   ]
 }`;
@@ -250,6 +308,17 @@ export function buildUserPrompt(source: ResplitSource, options: ResplitOptions):
   }
   parts.push("", "# 剧情梗概", source.synopsis || "（无）");
   parts.push("", "# 原始剧本", source.sourceScript || source.synopsis || "（无）");
+  if (options.productionBrief) parts.push("", "# 项目级生产契约", options.productionBrief);
+  if (options.cognitionBrief) {
+    parts.push(
+      "",
+      "# 拆镜前人物认知计划",
+      ...options.cognitionBrief.directives.map((item) =>
+        `- ${item.characterName}｜${item.roleTier}｜当前熟悉度 ${item.familiarityBefore}/4｜本集要求 ${item.requiredTask}：${item.audienceGoal}`,
+      ),
+      "请把上述要求落实到每镜的 focusCharacters 与 cognitionTasks；没有认知任务的镜头仍输出空数组。",
+    );
+  }
   parts.push(
     "",
     "# 任务",
@@ -283,7 +352,25 @@ function isTruncatedDescription(value: string): boolean {
 }
 
 function appearanceTerms(value: string): string[] {
-  return FORBIDDEN_APPEARANCE_TERMS.filter((term) => value.includes(term));
+  return FORBIDDEN_APPEARANCE_TERMS.filter((term) => {
+    let offset = value.indexOf(term);
+    while (offset >= 0) {
+      if (term === "着装") {
+        const previous = value[offset - 1] ?? "";
+        const next = value[offset + term.length] ?? "";
+        // “托着装有藻泥的容器”会跨越“着｜装”两个词边界命中“着装”。
+        // 只有前一个字明显是动作动词、后一个字继续构成“装有/装入/装满……”时，
+        // 才把它视为语法上的巧合；“人物着装有变化”等真实外观描述仍会被拦截。
+        if (/[托拿提端捧握抱拎带背推拉搬抬扛携盛放摆举抓拽拖挂]/u.test(previous)
+          && /[有入满载进上下回好完]/u.test(next)) {
+          offset = value.indexOf(term, offset + term.length);
+          continue;
+        }
+      }
+      return true;
+    }
+    return false;
+  });
 }
 
 /** 去掉结尾的句读，避免拼接时出现"。，"这种重复标点 */
@@ -302,6 +389,8 @@ export function composeImagePrompt(spec: {
   performance: string;
   camera: string;
   logline?: string;
+  focusCharacters?: string[];
+  cognitionTasks?: CharacterCognitionTask[];
 }): string {
   // 从摄影里取"景别与机位"，丢掉运镜——静帧没有运动
   const stillCamera = spec.camera.split(/[，,。]/)[0]?.trim() ?? "";
@@ -315,6 +404,7 @@ export function composeImagePrompt(spec: {
     trimEndPunct(performance),
     trimEndPunct(stillCamera),
     "国漫3D渲染，电影感光影，画面干净",
+    shotCognitionPromptBlock({ focusCharacters: spec.focusCharacters ?? [], cognitionTasks: spec.cognitionTasks ?? [] }),
   ]
     .filter((part) => part && part.length > 0)
     .join("，");
@@ -334,6 +424,8 @@ export function composeVideoPrompt(spec: {
   dialogue: ShotDialogue[];
   narration: ShotNarration[];
   durationSec: number;
+  focusCharacters?: string[];
+  cognitionTasks?: CharacterCognitionTask[];
 }): string {
   const parts: string[] = [];
   parts.push(`起始画面：${trimEndPunct(spec.firstFrame)}`);
@@ -357,6 +449,8 @@ export function composeVideoPrompt(spec: {
     parts.push(`旁白轨：${lines}`);
   }
   if (spec.lastFrame) parts.push(`结束画面：${trimEndPunct(spec.lastFrame)}`);
+  const cognitionBlock = shotCognitionPromptBlock({ focusCharacters: spec.focusCharacters ?? [], cognitionTasks: spec.cognitionTasks ?? [] });
+  if (cognitionBlock) parts.push(cognitionBlock);
   parts.push(`时长约 ${spec.durationSec} 秒，国漫3D渲染，动作连贯自然，人物形象前后一致`);
   return parts.join("。") + "。";
 }
@@ -545,6 +639,36 @@ export function validateResplitPlan(
       ["camera", "camera"],
       ["lastFrame", "lastFrame"],
     ];
+    const allowedTaskTypes = new Set<CognitionTaskType>(["introduce", "reinforce", "differentiate", "relationship", "payoff"]);
+    const focusCharacters = Array.isArray(row.focusCharacters)
+      ? row.focusCharacters.map(asString).filter(Boolean).slice(0, 2)
+      : [];
+    const cognitionTasks: CharacterCognitionTask[] = [];
+    for (const raw of Array.isArray(row.cognitionTasks) ? row.cognitionTasks : []) {
+      const task = raw as Record<string, unknown>;
+      const characterName = asString(task.characterName);
+      const rawType = asString(task.type) as CognitionTaskType;
+      const type = allowedTaskTypes.has(rawType) ? rawType : "reinforce";
+      const priority = asString(task.priority) === "secondary" ? "secondary" : "primary";
+      if (!characterName) continue;
+      cognitionTasks.push({
+        characterName,
+        type,
+        priority,
+        audienceTakeaway: asString(task.audienceTakeaway),
+        recognitionCue: asString(task.recognitionCue),
+        familiarityBefore: Math.max(0, Math.min(4, asNumber(task.familiarityBefore) || 0)),
+        familiarityAfter: Math.max(0, Math.min(4, asNumber(task.familiarityAfter) || 0)),
+      });
+    }
+    if (options.cognitionBrief) {
+      if (Array.isArray(row.focusCharacters) && row.focusCharacters.length > 2) {
+        advisories.push(`${label} 的焦点人物超过 2 个，已按前两名执行；建议拆分认知负荷。`);
+      }
+      if (focusCharacters.some((name) => !cognitionTasks.some((task) => task.characterName === name))) {
+        advisories.push(`${label} 有焦点人物但缺少对应 cognitionTasks，人物认知 QC 会提示补齐。`);
+      }
+    }
     const minDescriptionLength: Partial<Record<keyof ResplitShot, number>> = {
       title: 2,
       logline: 8,
@@ -580,6 +704,8 @@ export function validateResplitPlan(
       dialogue,
       narration,
       lastFrame: asString(row.lastFrame),
+      focusCharacters,
+      cognitionTasks,
     };
     // 生成用提示词一律由结构化字段推导，模型写的任何 prompt 都被忽略——
     // 这是为了避免"提示词与剧情脱节"（模型会把整镜压缩成尾帧那一个瞬间）。

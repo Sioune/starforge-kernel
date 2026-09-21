@@ -78,6 +78,103 @@ export type AssetItem = {
   updatedAt: string;
 };
 
+/**
+ * 新资产的统一生产门禁。这个状态写在 specJson 中，避免为柔性资产设定再增加一组
+ * 数据库列；老资产没有该字段时按兼容模式处理，不会中断正在进行的生产。
+ */
+export type AssetPreparationWorkflow = {
+  required: true;
+  status: "brief-required" | "brief-approved";
+  createdAt: string;
+  approvedAt?: string;
+  approvedBy?: string;
+  profileLabel?: string;
+  approvalJobId?: string;
+};
+
+function parseSpecRecord(specJson?: string): Record<string, unknown> {
+  try {
+    const parsed = JSON.parse(specJson || "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function assetPreparationWorkflow(item: Pick<AssetItem, "specJson">): AssetPreparationWorkflow | null {
+  const value = parseSpecRecord(item.specJson).assetPreparationWorkflow;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const workflow = value as Partial<AssetPreparationWorkflow>;
+  if (workflow.required !== true) return null;
+  return {
+    required: true,
+    status: workflow.status === "brief-approved" ? "brief-approved" : "brief-required",
+    createdAt: typeof workflow.createdAt === "string" ? workflow.createdAt : "",
+    approvedAt: typeof workflow.approvedAt === "string" ? workflow.approvedAt : undefined,
+    approvedBy: typeof workflow.approvedBy === "string" ? workflow.approvedBy : undefined,
+    profileLabel: typeof workflow.profileLabel === "string" ? workflow.profileLabel : undefined,
+    approvalJobId: typeof workflow.approvalJobId === "string" ? workflow.approvalJobId : undefined,
+  };
+}
+
+export function checkAssetBriefForGeneration(item: AssetItem):
+  | { ok: true; workflow: AssetPreparationWorkflow | null }
+  | { ok: false; workflow: AssetPreparationWorkflow; error: string } {
+  const workflow = assetPreparationWorkflow(item);
+  if (!workflow || workflow.status === "brief-approved") return { ok: true, workflow };
+  return {
+    ok: false,
+    workflow,
+    error: "这是新建资产，必须先由 AI 完善资产设定并默认审批通过，之后才能生成资产候选。",
+  };
+}
+
+/** 将同一份经过 schema 校验的 AI 设定原子地落库并批准，供日常和自动化共用。 */
+export function approveAssetDesignBrief(
+  itemId: string,
+  brief: {
+    prompt: string;
+    negativePrompt?: string;
+    profileLabel?: string;
+    [key: string]: unknown;
+  },
+  options: { approvedBy?: string; approvalJobId?: string; extraSpec?: Record<string, unknown> } = {},
+): AssetItem | undefined {
+  const item = getAssetItem(itemId);
+  if (!item || !brief.prompt?.trim()) return undefined;
+  const now = nowIso();
+  const currentSpec = parseSpecRecord(item.specJson);
+  const existingWorkflow = assetPreparationWorkflow(item);
+  // 后台任务结果接口可能被任务中心重复读取；同一个任务的批准必须幂等。
+  if (options.approvalJobId && existingWorkflow?.status === "brief-approved"
+      && existingWorkflow.approvalJobId === options.approvalJobId) {
+    return item;
+  }
+  const workflow: AssetPreparationWorkflow = {
+    required: true,
+    status: "brief-approved",
+    createdAt: existingWorkflow?.createdAt || item.createdAt || now,
+    approvedAt: now,
+    approvedBy: options.approvedBy ?? "system-default-approval",
+    profileLabel: brief.profileLabel,
+    approvalJobId: options.approvalJobId,
+  };
+  return updateAssetItem(itemId, {
+    prompt: brief.prompt.trim(),
+    negativePrompt: brief.negativePrompt?.trim() ?? "",
+    specJson: JSON.stringify({
+      ...currentSpec,
+      ...(options.extraSpec ?? {}),
+      aiDesignBrief: brief,
+      aiDesignProfile: brief.profileLabel ?? "AI 资产设定引擎",
+      aiDesignUpdatedAt: now,
+      assetPreparationWorkflow: workflow,
+    }),
+  }, { allowPreparationWorkflowTransition: true });
+}
+
 type Row = {
   id: string; drama_id: string | null; kind: string; category: string; entity_code: string; entity_name: string;
   item_type: string; variant: string; seq: number; uid: string; title: string; prompt: string;
@@ -153,8 +250,8 @@ export function listAssetItems(
   const clauses: string[] = [];
   const params: unknown[] = [];
   if (filter.dramaId) {
-    // 该漫剧的资产 + 全局资产（drama_id IS NULL，例如全剧视觉母系统）
-    clauses.push("(drama_id = ? OR drama_id IS NULL)");
+    // 创作资产严格属于当前漫剧。跨剧复用必须显式复制为新条目，不能实时联动。
+    clauses.push("drama_id = ?");
     params.push(filter.dramaId);
   }
   if (filter.kind) { clauses.push("kind = ?"); params.push(filter.kind); }
@@ -195,6 +292,17 @@ export function createAssetItem(input: {
   const uid = input.uid?.trim() || buildUid(input.kind, input.entityCode, variant, seq);
   const category = normalizeAssetCategory(input.kind, input.category);
   const now = nowIso();
+  const initialSpec = parseSpecRecord(input.specJson);
+  // 所有新建入口（手工、挂载分析、驳回补齐、自动流水线）最终都经过这里，
+  // 因而不会出现某个入口忘记添加“先设定、后生图”的门禁。
+  const specJson = JSON.stringify({
+    ...initialSpec,
+    assetPreparationWorkflow: {
+      required: true,
+      status: "brief-required",
+      createdAt: now,
+    } satisfies AssetPreparationWorkflow,
+  });
   run(
     `INSERT INTO asset_items
        (id, drama_id, kind, category, entity_code, entity_name, item_type, variant, seq, uid, title,
@@ -202,7 +310,7 @@ export function createAssetItem(input: {
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', NULL, ?, ?)`,
     id, input.dramaId ?? null, input.kind, category, input.entityCode, input.entityName, input.itemType,
     variant, seq, uid, input.title, input.prompt ?? "", input.negativePrompt ?? "",
-    input.aspectRatio ?? defaultAspect(input.itemType), input.specJson ?? "{}", now, now,
+    input.aspectRatio ?? defaultAspect(input.itemType), specJson, now, now,
   );
   const created = getAssetItem(id)!;
   // 角色身份链是平台规则：两个条目无论按什么顺序创建，配对项出现后
@@ -222,11 +330,22 @@ export function createAssetItem(input: {
 export function updateAssetItem(
   id: string,
   patch: Partial<Omit<AssetItem, "id" | "createdAt" | "updatedAt">>,
+  options: { allowPreparationWorkflowTransition?: boolean } = {},
 ): AssetItem | undefined {
   const c = getAssetItem(id);
   if (!c) return undefined;
   const nextKind = patch.kind ?? c.kind;
   const nextCategory = normalizeAssetCategory(nextKind, patch.category ?? c.category);
+  let nextSpecJson = patch.specJson ?? c.specJson;
+  // 新资产的工作流门禁不可被普通 PATCH 意外抹掉；只有正式的设定批准函数会推进状态。
+  const currentWorkflow = assetPreparationWorkflow(c);
+  if (currentWorkflow && options.allowPreparationWorkflowTransition !== true) {
+    const nextSpec = parseSpecRecord(nextSpecJson);
+    // 普通保存只能保留当前阶段，不能伪造“已审批”。正式推进只允许走
+    // approveAssetDesignBrief，这也是候选生成门禁可信的前提。
+    nextSpec.assetPreparationWorkflow = currentWorkflow;
+    nextSpecJson = JSON.stringify(nextSpec);
+  }
   run(
     `UPDATE asset_items SET
        drama_id = ?, kind = ?, category = ?, entity_code = ?, entity_name = ?, item_type = ?,
@@ -238,7 +357,7 @@ export function updateAssetItem(
     patch.itemType ?? c.itemType, patch.variant ?? c.variant, patch.seq ?? c.seq,
     patch.uid ?? c.uid, patch.title ?? c.title, patch.prompt ?? c.prompt,
     patch.negativePrompt ?? c.negativePrompt, patch.aspectRatio ?? c.aspectRatio,
-    patch.specJson ?? c.specJson, nowIso(), id,
+    nextSpecJson, nowIso(), id,
   );
   const updated = getAssetItem(id);
   if (updated?.kind === "character" && updated.itemType === "stage-outfit") {
@@ -321,6 +440,9 @@ export function addDependency(input: {
   const upstream = getAssetItem(input.dependsOnId);
   if (!upstream) {
     return { ok: false, error: { code: "UPSTREAM_NOT_FOUND", message: "上游条目不存在" } };
+  }
+  if (!item.dramaId || !upstream.dramaId || item.dramaId !== upstream.dramaId) {
+    return { ok: false, error: { code: "CROSS_DRAMA_ASSET_DEPENDENCY", message: "资产依赖必须属于同一部漫剧；需要复用时请先复制到当前项目" } };
   }
   const isOutfitFace = item.kind === "character" && item.itemType === "stage-outfit"
     && upstream.kind === "character" && upstream.itemType === "identity-face";
@@ -607,9 +729,9 @@ export function listAssetsByItem(itemId: string) {
   return all<{
     id: string; kind: string; mime: string; path: string; bytes: number;
     width: number | null; height: number | null; sha256: string;
-    selected: number; created_at: string; job_id: string | null;
+    selected: number; created_at: string; job_id: string | null; public_url: string | null; public_url_expires_at: string | null;
   }>(
-    `SELECT id, kind, mime, path, bytes, width, height, sha256, selected, created_at, job_id
+    `SELECT id, kind, mime, path, bytes, width, height, sha256, selected, created_at, job_id, public_url, public_url_expires_at
        FROM assets WHERE asset_item_id = ? ORDER BY created_at DESC`,
     itemId,
   ).map((r) => ({
@@ -624,6 +746,8 @@ export function listAssetsByItem(itemId: string) {
     selected: r.selected === 1,
     createdAt: r.created_at,
     jobId: r.job_id,
+    publicUrl: r.public_url ?? "",
+    publicUrlExpiresAt: r.public_url_expires_at,
   }));
 }
 
@@ -639,7 +763,10 @@ export function approveAssetItem(
   }
   const previous = item.approvedAssetId;
   if (previous === assetId && item.status === "approved") {
-    return { ok: true, item };
+    // 修复自动化直接写 approved_asset_id 但漏写 assets.selected 的历史状态。
+    run("UPDATE assets SET selected = 0 WHERE asset_item_id = ?", itemId);
+    run("UPDATE assets SET selected = 1 WHERE id = ?", assetId);
+    return { ok: true, item: getAssetItem(itemId)! };
   }
   // 同一时间只允许一张正式版
   run("UPDATE assets SET selected = 0 WHERE asset_item_id = ?", itemId);
@@ -664,6 +791,26 @@ export function approveAssetItem(
  * 撤下正式版，回到待审。
  * 用于"批错了/要重新审核"——正式版的撤销同样是必须留痕的动作。
  */
+/**
+ * 自动化批准曾直接写 approved_asset_id，可能漏写 assets.selected。
+ * 启动时做一次对账，确保“已批准”与“正式版选中”始终一致。
+ */
+export function repairApprovedAssetSelections(): number {
+  const rows = all<{ id: string; approved_asset_id: string }>(
+    `SELECT i.id, i.approved_asset_id
+       FROM asset_items i
+       JOIN assets a ON a.id = i.approved_asset_id
+      WHERE i.status = 'approved' AND a.selected = 0`,
+  );
+  const now = nowIso();
+  for (const row of rows) {
+    run("UPDATE assets SET selected = 0 WHERE asset_item_id = ?", row.id);
+    run("UPDATE assets SET selected = 1 WHERE id = ?", row.approved_asset_id);
+    run("UPDATE asset_items SET updated_at = ? WHERE id = ?", now, row.id);
+  }
+  return rows.length;
+}
+
 export function unapproveAssetItem(
   itemId: string,
   reason: string,
@@ -834,7 +981,7 @@ export function composeIsolationBlock(itemType: string): string {
     ISOLATION_MARKER,
     "- 画面中只出现上述描述的主体，不得添加任何未描述的人物、手部、其他物件或装饰",
     "- 不使用与主体无关的道具或布景，不编造剧情",
-    "- 不出现任何文字、标识、品牌或水印",
+    "- 不出现任何与资产设定或剧情无关的文字、标识、品牌或水印；设定明确要求展示的文字必须准确、完整、清晰",
   ];
   const specific: Record<string, string[]> = {
     "prop-master": [
