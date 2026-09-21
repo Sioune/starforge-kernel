@@ -41,6 +41,7 @@ run(process.execPath, [
   "src/import/episode-import.test.ts",
   "src/import/shot-resplit.test.ts",
   "src/episodes/episode-management.test.ts",
+  "src/assembly/subtitles.test.ts",
 ]);
 run(process.execPath, ["scripts/audit-environment-boundaries.mjs"]);
 run(process.execPath, ["scripts/audit-api-contract.mjs"]);

@@ -295,7 +295,7 @@ function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
     latestCurrentRender?.output_path && existsSync(latestCurrentRender.output_path),
   );
   const timelineStale = currentAssembly ? row.source_edl_hash !== currentEdlHash : true;
-  const sourceRenderRepairable = !timelineStale && !sourceRenderMatches && currentRenderAvailable;
+  const sourceRenderRepairable = !sourceRenderMatches && currentRenderAvailable;
   return {
     id: row.id,
     assemblyId: row.assembly_id,
@@ -475,11 +475,10 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
   if (!assembly || !row) return { ok: false as const, error: "请先生成字幕底稿" };
   if (row.status === "queued" || row.status === "running") return { ok: true as const, track: publicTrack(row, assembly) };
   const currentEdlHash = edlHash(assembly.edl_json);
-  if (row.source_edl_hash !== currentEdlHash) return { ok: false as const, error: "总装剪辑已经变化，请重新生成字幕后再烧录。" };
   const cues = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
   if (cues.length === 0) return { ok: false as const, error: "字幕轨中没有可渲染字幕" };
-  // 字幕可能在本版母版仍渲染时生成过，当时旧逻辑会错误绑定上一版母版。
-  // 若字幕时间轴确属当前 EDL，自动重绑到最新的同版母版，保留人工调好的字幕。
+  // 保留用户已经人工调好的字幕时间轴，并在烧录时绑定最新的当前版母版。
+  // EDL 哈希只负责选择正确母版，不再强制覆盖或重新生成字幕底稿。
   const boundSource = row.source_render_id
     ? resolveSourceRender(assemblyId, row.source_render_id, currentEdlHash)
     : undefined;
@@ -487,10 +486,10 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
   if (!source?.output_path || !existsSync(source.output_path)) {
     return { ok: false as const, error: "当前剪辑版本没有可用的无字幕母版，请先渲染本版总装；旧版母版不会再被用于字幕导出。" };
   }
-  if (row.source_render_id !== source.id) {
+  if (row.source_render_id !== source.id || row.source_edl_hash !== currentEdlHash) {
     run(
-      "UPDATE assembly_subtitle_tracks SET source_render_id=?, output_path=NULL, updated_at=? WHERE id=?",
-      source.id, nowIso(), row.id,
+      "UPDATE assembly_subtitle_tracks SET source_render_id=?, source_edl_hash=?, output_path=NULL, updated_at=? WHERE id=?",
+      source.id, currentEdlHash, nowIso(), row.id,
     );
   }
   run(

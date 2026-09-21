@@ -1158,7 +1158,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                 />
                 {subtitlePreviewEnabled && subtitle && (
                   <div
-                    className={`assembly-live-subtitles${subtitle.stale ? " stale" : ""}`}
+                    className="assembly-live-subtitles"
                     style={{ bottom: `${Math.max(5, Math.min(38, subtitleStyle.marginBottom / Math.max(1, assembly.canvas.height) * 100))}%` }}
                     aria-label="字幕实时预览"
                   >
@@ -1177,7 +1177,6 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                         {subtitleStyle.showSpeaker && cue.kind === "dialogue" && cue.speaker.trim() ? `${cue.speaker.trim()}：` : ""}{cue.text}
                       </div>
                     ))}
-                    {subtitle.stale && <span className="subtitle-preview-stale">时间线已变化 · 请重新生成字幕底稿</span>}
                   </div>
                 )}
               </div>
@@ -1530,7 +1529,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
               {subtitleBusy === "generate" ? "生成中…" : subtitle ? "重新生成底稿" : "生成字幕底稿"}
             </button>
             {subtitle && <button disabled={subtitleBusy !== "" || activeSubtitle || !subtitleDirty} onClick={() => void saveSubtitles()}>{subtitleBusy === "save" ? "保存中…" : "保存字幕"}</button>}
-            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || subtitleCues.every((cue) => !cue.text.trim()) || subtitle.stale} onClick={() => void renderSubtitles()}>
+            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || subtitleCues.every((cue) => !cue.text.trim())} onClick={() => void renderSubtitles()}>
               {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `烧录中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : "生成字幕版成片"}
             </button>}
           </div>
@@ -1543,8 +1542,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         )}
 
         {!assembly.renders.some((item) => item.status === "succeeded") && <div className="assembly-subtitle-empty">请先完成一次无字幕总装成片渲染。</div>}
-        {subtitle?.stale && <div className="assembly-subtitle-warning">总装剪辑已在字幕生成后发生变化。请重新生成字幕底稿，避免字幕与画面错位。</div>}
-        {subtitle?.sourceRenderRepairable && <div className="assembly-subtitle-source-note">检测到字幕仍绑定旧母版；点击“生成字幕版成片”时会保留当前字幕，并自动切换到最新的同版无字幕母版。</div>}
+        {subtitle?.sourceRenderRepairable && <div className="assembly-subtitle-source-note">点击“生成字幕版成片”会保留当前已调整的字幕，并自动烧录到最新的无字幕母版。</div>}
         {subtitle?.error && <div className="err-box">{subtitle.error.message}</div>}
         {activeSubtitle && (
           <div className="assembly-subtitle-rendering">
