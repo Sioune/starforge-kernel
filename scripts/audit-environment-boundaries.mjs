@@ -10,6 +10,13 @@ const checks = [
       /process\.env\.KERNEL_[A-Z_]+_POWERSHELL\s*\?\?\s*["']pwsh\.exe["']/,
     ],
   },
+  {
+    file: "src/runtime.ts",
+    forbidden: [
+      /KERNEL_DISTRIBUTION_AUTOMATION_ENABLED\s*!==\s*["']0["']/,
+      /KERNEL_JIMENG_AUTO_TAKEOVER\s*!==\s*["']0["']/,
+    ],
+  },
   ...["scripts/seed-assets.mjs", "scripts/tunnel.mjs"].map((file) => ({
     file,
     forbidden: [/127\.0\.0\.1:8787/],

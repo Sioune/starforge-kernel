@@ -5,11 +5,15 @@ export function isBackgroundAutomationEnabled(env: RuntimeEnvironment = process.
 }
 
 export function isDistributionAutomationEnabled(env: RuntimeEnvironment = process.env): boolean {
-  return isBackgroundAutomationEnabled(env) && env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0";
+  // External browser publishing is opt-in. An omitted variable must never make a
+  // developer process compete with production browser profiles or publish work.
+  return isBackgroundAutomationEnabled(env) && env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED === "1";
 }
 
 export function isJimengAutoTakeoverEnabled(env: RuntimeEnvironment = process.env): boolean {
-  return isBackgroundAutomationEnabled(env) && env.KERNEL_JIMENG_AUTO_TAKEOVER !== "0";
+  // Jimeng takeover controls a real browser and can submit paid generation.
+  // Require an explicit enable flag in every environment.
+  return isBackgroundAutomationEnabled(env) && env.KERNEL_JIMENG_AUTO_TAKEOVER === "1";
 }
 
 /**

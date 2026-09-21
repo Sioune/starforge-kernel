@@ -6,9 +6,18 @@ import { spawn } from "node:child_process";
 const childEnv = {
   ...process.env,
   KERNEL_JIMENG_AUTO_TAKEOVER: process.env.KERNEL_JIMENG_AUTO_TAKEOVER ?? "0",
+  KERNEL_DISTRIBUTION_AUTOMATION_ENABLED: process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED ?? "0",
   KERNEL_JIMENG_CDP_PORT: process.env.KERNEL_JIMENG_CDP_PORT ?? "9322",
   KERNEL_JIMENG_PROFILE_A: process.env.KERNEL_JIMENG_PROFILE_A ?? "chrome-profile-dev-a",
   KERNEL_JIMENG_PROFILE_B: process.env.KERNEL_JIMENG_PROFILE_B ?? "chrome-profile-dev-b",
+  KERNEL_KUAISHOU_CDP_PORT: process.env.KERNEL_KUAISHOU_CDP_PORT ?? "9331",
+  KERNEL_KUAISHOU_PROFILE: process.env.KERNEL_KUAISHOU_PROFILE ?? "data\\browser-profiles\\dev-kuaishou",
+  KERNEL_XIAOHONGSHU_CDP_PORT: process.env.KERNEL_XIAOHONGSHU_CDP_PORT ?? "9341",
+  KERNEL_XIAOHONGSHU_PROFILE: process.env.KERNEL_XIAOHONGSHU_PROFILE ?? "data\\browser-profiles\\dev-xiaohongshu",
+  KERNEL_DOUYIN_CDP_PORT: process.env.KERNEL_DOUYIN_CDP_PORT ?? "9351",
+  KERNEL_DOUYIN_PROFILE_ROOT: process.env.KERNEL_DOUYIN_PROFILE_ROOT ?? "data\\browser-profiles\\dev-douyin",
+  KERNEL_BILIBILI_CDP_PORT: process.env.KERNEL_BILIBILI_CDP_PORT ?? "9361",
+  KERNEL_BILIBILI_PROFILE_ROOT: process.env.KERNEL_BILIBILI_PROFILE_ROOT ?? "data\\browser-profiles\\dev-bilibili",
 };
 
 const children = [];

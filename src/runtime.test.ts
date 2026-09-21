@@ -9,8 +9,8 @@ import {
 
 test("runtime flags preserve defaults and respect safety gates", () => {
   assert.equal(isBackgroundAutomationEnabled({}), true);
-  assert.equal(isDistributionAutomationEnabled({}), true);
-  assert.equal(isJimengAutoTakeoverEnabled({}), true);
+  assert.equal(isDistributionAutomationEnabled({}), false);
+  assert.equal(isJimengAutoTakeoverEnabled({}), false);
 
   const auditMode = {
     KERNEL_BACKGROUND_AUTOMATION_ENABLED: "0",
