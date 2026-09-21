@@ -36,6 +36,11 @@ import {
 } from "./providers/adapters/jimeng-browser.ts";
 import { automationModeForDramaId } from "./workflow/automation-mode.ts";
 import {
+  isBackgroundAutomationEnabled,
+  isDistributionAutomationEnabled,
+  isJimengAutoTakeoverEnabled,
+} from "./runtime.ts";
+import {
   listPendingDistributionTasks,
   migrateXiaohongshuTasksToAssisted,
   queueDueDistributionReconciliations,
@@ -52,9 +57,8 @@ if (migratedXiaohongshuTasks > 0) {
 
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
-const backgroundAutomationEnabled = process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED !== "0";
-const distributionAutomationEnabled = backgroundAutomationEnabled
-  && process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0";
+const backgroundAutomationEnabled = isBackgroundAutomationEnabled();
+const distributionAutomationEnabled = isDistributionAutomationEnabled();
 const serveWeb = process.env.KERNEL_SERVE_WEB === "1" || process.env.NODE_ENV === "production";
 const webDistDir = resolve(process.env.KERNEL_WEB_DIST_DIR ?? join(ROOT, "dist", "web"));
 
@@ -217,7 +221,10 @@ const laneLimits: Record<WorkerLane, number> = {
 };
 const laneActive = new Map<WorkerLane, number>(WORKER_LANES.map((lane) => [lane, 0]));
 
-const JIMENG_AUTO_TAKEOVER = backgroundAutomationEnabled && process.env.KERNEL_JIMENG_AUTO_TAKEOVER !== "0";
+const JIMENG_AUTO_TAKEOVER = isJimengAutoTakeoverEnabled();
+if (backgroundAutomationEnabled && !JIMENG_AUTO_TAKEOVER) {
+  console.log("[内核] 即梦浏览器自动接管已关闭；即梦视频任务不会进入网页执行");
+}
 const JIMENG_AUTOMATION_PROJECT = process.env.KERNEL_JIMENG_AUTOMATION_PROJECT
   ?? join(process.env.USERPROFILE ?? "C:\\Users\\赵元章", "Documents", "codex", "2026-09-14", "jimeng-browser-automation");
 const JIMENG_CODEX_TAKEOVER_MODEL = process.env.KERNEL_JIMENG_CODEX_TAKEOVER_MODEL

@@ -46,9 +46,10 @@ Copy-Item .env.production.example C:\Starforge\shared\production.env
 ```dotenv
 KERNEL_BACKGROUND_AUTOMATION_ENABLED=0
 KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=0
+KERNEL_JIMENG_AUTO_TAKEOVER=0
 ```
 
-前者会停止生成、渲染、流水线、自动修复、即梦接管和发行队列；后者是发行队列的独立二次保险。
+全局后台开关会停止生成、渲染、流水线、自动修复、即梦接管和发行队列；发行开关是发行队列的独立二次保险；即梦接管开关单独决定网页视频任务是否允许上传和提交。
 
 生产服务默认监听 `127.0.0.1:8788`。需要局域网访问时，优先通过带访问控制的反向代理；不要直接将 API 端口暴露到公网。
 
@@ -139,7 +140,7 @@ npm run distribution:audit -- --platform all
 - 对一条小红书任务调用旧的 `queue-prepare` 或 `reconcile-manual` 操作会返回 HTTP 409；
 - `distribution:audit -- --platform all` 只审计快手、抖音和哔哩哔哩，不访问小红书。
 
-验收通过后，如仍需要其他平台自动发行，再将 `production.env` 中的全局后台开关和发行开关改成 `1`，在计划窗口重启服务。该开关不会启用小红书自动化；小红书始终保持人工辅助模式。仅修改环境文件不会改变已经运行的进程。
+验收通过后，按需要分别启用生产能力：生成/渲染使用 `KERNEL_BACKGROUND_AUTOMATION_ENABLED=1`；即梦网页视频还必须设置 `KERNEL_JIMENG_AUTO_TAKEOVER=1`；其他平台自动发行另由 `KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=1` 控制。小红书始终保持人工辅助模式。仅修改环境文件不会改变已经运行的进程。
 
 ### 当前本机 `C:\Starforge` 的建议切换顺序
 
@@ -148,7 +149,7 @@ npm run distribution:audit -- --platform all
 
 1. 将开发改动提交，记录候选提交号；不要从脏工作区直接复制。
 2. 在候选提交运行 `npm run release:verify`，并在 8787 开发 API 完成人工回归。
-3. 保持 `C:\Starforge\shared\production.env` 中两个自动化开关为 `0`。
+3. 保持 `C:\Starforge\shared\production.env` 中后台、即梦接管和发行三个自动化开关为 `0`。
 4. 备份 `C:\Starforge\shared\data\kernel.sqlite`，并确认完整性为 `ok`。
 5. 将候选提交导出/检出到 `C:\Starforge\releases\<git-sha>`，在新 release 执行 `npm ci` 与 `npm run release:verify`。
 6. 停止 `StarforgeKernelProduction`，把 `C:\Starforge\current` junction 原子切换到新 release，再启动计划任务。

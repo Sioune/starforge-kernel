@@ -21,6 +21,11 @@ import { readFile, stat, unlink } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
 import { cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
 import {
+  isBackgroundAutomationEnabled,
+  isDistributionAutomationEnabled,
+  isJimengAutoTakeoverEnabled,
+} from "./runtime.ts";
+import {
   addShotAssetRef, listShotAssetRefs, removeShotAssetRef,
 } from "./assets/shot-refs.ts";
 import {
@@ -259,10 +264,9 @@ api.get("/health", (c) => c.json({
   ok: true,
   at: new Date().toISOString(),
   runtime: {
-    backgroundAutomationEnabled: process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED !== "0",
-    distributionAutomationEnabled:
-      process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED !== "0"
-      && process.env.KERNEL_DISTRIBUTION_AUTOMATION_ENABLED !== "0",
+    backgroundAutomationEnabled: isBackgroundAutomationEnabled(),
+    distributionAutomationEnabled: isDistributionAutomationEnabled(),
+    jimengAutoTakeoverEnabled: isJimengAutoTakeoverEnabled(),
   },
 }));
 

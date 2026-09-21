@@ -32,6 +32,7 @@ const npmCli = process.env.npm_execpath
   ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
 if (!existsSync(npmCli)) throw new Error(`npm CLI not found: ${npmCli}`);
 run(process.execPath, [npmCli, "run", "typecheck"]);
+run(process.execPath, ["--test", "src/runtime.test.ts"]);
 run(process.execPath, [npmCli, "run", "build:web"]);
 
 for (const script of [

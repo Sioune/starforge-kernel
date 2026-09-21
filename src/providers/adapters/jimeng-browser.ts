@@ -6,6 +6,7 @@ import type { AdapterContext, AdapterResult, ProviderAdapter, SyncOutput, Worker
 import { ASSET_DIR } from "../../db.ts";
 import { assetPath, sha256Hex } from "./shared.ts";
 import type { AutomationMode } from "../../shared/automation-mode.ts";
+import { isJimengAutoTakeoverEnabled, localKernelApiBaseUrl } from "../../runtime.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -743,7 +744,7 @@ export function getJimengBrowserTask(id: string): JimengBrowserTask | undefined 
     const parsed = JSON.parse(readFileSync(path, "utf8")) as JimengBrowserTask;
     // 旧任务在策略上线前没有该字段；读取时补齐，保证在途任务也立即遵守 300 积分规则。
     const fallbackCallback: JimengResultCallback = {
-      url: `http://127.0.0.1:8787/api/browser-automation/jimeng/tasks/${parsed.id}/result-callback`,
+      url: `${localKernelApiBaseUrl()}/api/browser-automation/jimeng/tasks/${parsed.id}/result-callback`,
       token: "",
       pollIntervalMs: 5_000,
     };
@@ -796,7 +797,12 @@ export function getJimengBrowserTask(id: string): JimengBrowserTask | undefined 
         mode: "auto-below-limit",
         maxCreditsPerVideo: DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS,
       },
-      resultCallback: parsed.resultCallback ?? fallbackCallback,
+      resultCallback: {
+        ...(parsed.resultCallback ?? fallbackCallback),
+        // 旧任务可能在开发端创建、生产端恢复，或来自硬编码 8787 的历史版本。
+        // 令牌保持不变，只把回调 origin 纠正为当前正在运行的内核服务。
+        url: fallbackCallback.url,
+      },
       priority: Number(parsed.priority ?? 0) > 0 ? 1 : 0,
       prioritizedAt: parsed.prioritizedAt,
       automation: legacyUnclaimedQueueTimeout
@@ -1127,6 +1133,16 @@ async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<Adap
   if (!ctx.jobId) {
     return { ok: false, error: { code: "JIMENG_JOB_ID_MISSING", message: "即梦网页适配器缺少本机任务 id" } };
   }
+  if (!isJimengAutoTakeoverEnabled()) {
+    return {
+      ok: false,
+      error: {
+        code: "JIMENG_AUTO_TAKEOVER_DISABLED",
+        message: "即梦浏览器自动接管未启用；任务未上传、未提交。请启用生产接管 worker 后重试。",
+        retryable: false,
+      },
+    };
+  }
   const builtReferences = buildTaskReferences(ctx.jobId, request.referenceImages ?? []);
   // 即梦网页通道始终使用原图/轻量上传副本，不做人脸井字遮盖。
   const referenceImages = builtReferences;
@@ -1176,7 +1192,7 @@ async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<Adap
       maxCreditsPerVideo: positiveCreditLimit(ctx.profile.config.autoConfirmMaxCredits),
     },
     resultCallback: {
-      url: `http://127.0.0.1:8787/api/browser-automation/jimeng/tasks/${ctx.jobId}/result-callback`,
+      url: `${localKernelApiBaseUrl()}/api/browser-automation/jimeng/tasks/${ctx.jobId}/result-callback`,
       token: randomBytes(24).toString("base64url"),
       pollIntervalMs: 5_000,
     },

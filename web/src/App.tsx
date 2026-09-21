@@ -7375,6 +7375,14 @@ export default function App() {
             <a href="#/tasks">查看后台任务</a>
           </div>
         )}
+        {runtimeHealth.data?.runtime.backgroundAutomationEnabled === true
+          && runtimeHealth.data.runtime.jimengAutoTakeoverEnabled === false && (
+          <div className="worker-disabled-banner" role="status">
+            <strong>即梦浏览器接管已关闭</strong>
+            <span>即梦视频任务不会上传或提交；请先启用生产接管 worker。</span>
+            <a href="#/tasks">查看后台任务</a>
+          </div>
+        )}
         <section className="page-content">
           <AppErrorBoundary resetKey={route.name + ":" + ("id" in route ? route.id : "")}>
           {route.name === "dramas" && <DramaList />}
