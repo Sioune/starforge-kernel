@@ -1,5 +1,6 @@
 import { invokeText } from "../engine/invoke.ts";
 import { getDrama, getEpisode, getShot } from "../domain.ts";
+import { getProfile } from "../providers/registry.ts";
 import {
   composeAvoidBlock,
   getAssetItem,
@@ -41,6 +42,28 @@ export const ASSET_BRIEF_OUTPUT_SCHEMA = {
   },
 } as const;
 
+/**
+ * 外部文本 API 拿不到 codexOutputSchema 的强约束（DeepSeek 一类只支持
+ * response_format=json_object），模型看不到 schema 就会自造键名。所以把输出
+ * 契约直接写进用户消息——和「资产挂载」提示词同一套做法，两条通道共用。
+ */
+export const ASSET_BRIEF_OUTPUT_CONTRACT = `只输出一个 JSON 对象，顶层只能有下面这 9 个英文键，键名与类型都必须完全一致，不要输出解释、Markdown 代码围栏或任何额外字段：
+{
+  "visualIdentity": "字符串：这一资产的稳定视觉身份",
+  "artDirection": "字符串：美术方向、风格、光影与镜头气质",
+  "materialsAndPalette": "字符串：材质、配色与色调比例",
+  "atmosphere": "字符串：适用氛围，不绑定单镜事件",
+  "usageContext": "字符串：在剧情与镜头中的使用语境",
+  "consistencyRules": ["字符串：跨镜一致性规则，可多条"],
+  "prompt": "字符串：可直接生图的完整中文正向提示词（不少于 200 字）",
+  "negativePrompt": "字符串：需要排除的画面内容",
+  "warnings": ["字符串：需要人工留意的风险或缺失信息，可多条"]
+}
+硬性要求：
+- 所有说明性内容一律写进对应字符串，用「；」分隔；不要再嵌套对象或对象数组；
+- 必须使用上述英文键名，不要自造同义键（例如不要用 stableIdentity、crossShotConsistencyRules），也不要用中文键名；
+- 不要额外输出资产名、分类、画幅等字段。`;
+
 export const ASSET_BRIEF_SYSTEM_PROMPT = `你是影视美术指导与 AI 资产设定师。你的任务是把一个信息不足的资产条目，整理成可审核、可复用、可直接用于生图的结构化设定。
 
 # 原则
@@ -52,7 +75,7 @@ export const ASSET_BRIEF_SYSTEM_PROMPT = `你是影视美术指导与 AI 资产�
 6. 不修改资产名称、分类和类型。输出只用于人工审核，不直接生图或写库。
 
 # 输出
-只输出符合指定 schema 的 JSON，不要解释，不要 Markdown 代码围栏。`;
+只输出 JSON，不要解释，不要 Markdown 代码围栏；顶层字段名与类型以用户消息里的「输出格式」为准。`;
 
 function extractJson(text: string): unknown {
   const trimmed = text.trim();
@@ -64,8 +87,164 @@ function extractJson(text: string): unknown {
   return JSON.parse(candidate.slice(start, end + 1));
 }
 
-function cleanText(value: unknown): string {
-  return typeof value === "string" ? value.trim() : "";
+type JsonRecord = Record<string, unknown>;
+
+/** 说明性文本字段：被模型写成嵌套对象时需要展平并留下提示。 */
+const TEXT_FIELDS = ["visualIdentity", "artDirection", "materialsAndPalette", "atmosphere", "usageContext", "prompt"];
+
+const FIELD_ALIASES: Record<string, string[]> = {
+  visualIdentity: ["visualIdentity", "stableIdentity", "identity", "视觉身份", "稳定视觉身份", "身份锚点", "造型身份"],
+  artDirection: ["artDirection", "美术方向", "美术风格", "风格方向", "视觉风格"],
+  materialsAndPalette: ["materialsAndPalette", "materialsPalette", "materialsAndColor", "材质与配色", "材质配色", "材质与色彩", "材质色彩"],
+  atmosphere: ["atmosphere", "氛围", "气氛", "环境氛围"],
+  usageContext: ["usageContext", "使用语境", "适用语境", "使用场景", "用途语境", "使用方式"],
+  consistencyRules: ["consistencyRules", "crossShotConsistencyRules", "一致性规则", "跨镜一致性规则", "一致性约束"],
+  prompt: ["prompt", "positivePrompt", "imagePrompt", "生图提示词", "正向提示词", "生成提示词"],
+  negativePrompt: ["negativePrompt", "negative_prompt", "负向提示词", "负面提示词", "反向提示词"],
+  warnings: ["warnings", "warning", "提示", "注意事项", "警告"],
+};
+
+function keyPattern(key: string): string {
+  return key.trim().toLowerCase().replace(/[\s_\-—·:：/.()（）[\]【】]/g, "");
+}
+
+const ALIAS_INDEX = (() => {
+  const index = new Map<string, string>();
+  for (const [field, aliases] of Object.entries(FIELD_ALIASES)) {
+    for (const alias of aliases) index.set(keyPattern(alias), field);
+  }
+  return index;
+})();
+
+/** 模型偶尔会把字段写成嵌套对象/数组，这里统一展平成文本。 */
+function toText(value: unknown, depth = 0): string {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value.trim();
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    return value.map((entry) => toText(entry, depth + 1)).filter(Boolean).join("；");
+  }
+  if (typeof value === "object" && depth < 4) {
+    return Object.entries(value as JsonRecord)
+      .map(([key, entry]) => {
+        const text = toText(entry, depth + 1);
+        return text ? `${key}：${text}` : "";
+      })
+      .filter(Boolean)
+      .join("；");
+  }
+  return "";
+}
+
+function clip(text: string, limit: number): string {
+  return text.length > limit ? text.slice(0, limit) : text;
+}
+
+function cleanText(value: unknown, limit = 2000): string {
+  return clip(toText(value), limit);
+}
+
+function cleanList(value: unknown): string[] {
+  if (value === null || value === undefined) return [];
+  const out: string[] = [];
+  for (const entry of Array.isArray(value) ? value : [value]) {
+    if (entry === null || entry === undefined) continue;
+    if (Array.isArray(entry)) {
+      out.push(...cleanList(entry));
+      continue;
+    }
+    if (typeof entry === "string") {
+      for (const piece of entry.split(/\r?\n|；|;/)) {
+        const text = piece.replace(/^\s*[-*·\d.、)]+\s*/, "").trim();
+        if (text) out.push(text);
+      }
+      continue;
+    }
+    const text = clip(toText(entry), 400);
+    if (text) out.push(text);
+  }
+  return out;
+}
+
+/** 模型有时会把整份设定包在 {"asset": {...}} 之类的壳里，取出来再解析。 */
+function unwrapBrief(source: JsonRecord): { data: JsonRecord; note?: string } {
+  const looksLikeBrief = (record: JsonRecord) =>
+    Object.keys(record).some((key) => ALIAS_INDEX.has(keyPattern(key)));
+  if (looksLikeBrief(source)) return { data: source };
+  for (const [key, value] of Object.entries(source)) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+    const nested = value as JsonRecord;
+    if (looksLikeBrief(nested)) {
+      return { data: nested, note: `模型把资产设定包在「${key}」里，已自动取出。` };
+    }
+  }
+  return { data: source };
+}
+
+export function parseAssetBriefOutput(text: string, profileLabel?: string):
+  | { ok: true; result: AssetDesignBrief }
+  | { ok: false; error: { code: string; message: string } } {
+  let raw: unknown;
+  try {
+    raw = extractJson(text);
+  } catch (error) {
+    return { ok: false, error: { code: "ASSET_BRIEF_INVALID_JSON", message: `模型输出无法解析：${String(error)}` } };
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: { code: "ASSET_BRIEF_INVALID_JSON", message: "模型输出不是 JSON 对象" } };
+  }
+
+  const { data, note } = unwrapBrief(raw as JsonRecord);
+  const notes: string[] = [];
+  if (note) notes.push(note);
+
+  const renamed: string[] = [];
+  const picked: JsonRecord = {};
+  for (const field of Object.keys(FIELD_ALIASES)) {
+    for (const [key, value] of Object.entries(data)) {
+      if (ALIAS_INDEX.get(keyPattern(key)) !== field) continue;
+      if (keyPattern(key) !== keyPattern(field)) renamed.push(`${key} → ${field}`);
+      picked[field] = value;
+      break;
+    }
+  }
+  if (renamed.length > 0) {
+    notes.push(`模型输出的字段名与约定不同，已自动归一化：${[...new Set(renamed)].join("、")}`);
+  }
+  // 列表字段本来就是数组，只有说明性文本字段被写成对象才需要提示。
+  const nestedFields = TEXT_FIELDS.filter((field) => {
+    const value = picked[field];
+    return value !== null && value !== undefined && typeof value === "object" && !Array.isArray(value);
+  });
+  if (nestedFields.length > 0) {
+    notes.push(`模型把 ${nestedFields.join("、")} 写成了嵌套结构，已自动展开为文本。`);
+  }
+
+  const result: AssetDesignBrief = {
+    visualIdentity: cleanText(picked.visualIdentity),
+    artDirection: cleanText(picked.artDirection),
+    materialsAndPalette: cleanText(picked.materialsAndPalette),
+    atmosphere: cleanText(picked.atmosphere),
+    usageContext: cleanText(picked.usageContext),
+    consistencyRules: cleanList(picked.consistencyRules),
+    prompt: cleanText(picked.prompt, 8000),
+    negativePrompt: cleanText(picked.negativePrompt),
+    warnings: [...cleanList(picked.warnings), ...notes],
+    profileLabel,
+  };
+  const missing = [
+    ["稳定视觉身份", result.visualIdentity],
+    ["美术方向", result.artDirection],
+    ["材质与配色", result.materialsAndPalette],
+    ["正向生图提示词", result.prompt],
+  ].filter(([, value]) => !value).map(([label]) => label);
+  if (missing.length > 0) {
+    return { ok: false, error: { code: "ASSET_BRIEF_INCOMPLETE", message: `资产设定缺少：${missing.join("、")}` } };
+  }
+  if (result.prompt.length < 80) {
+    return { ok: false, error: { code: "ASSET_BRIEF_PROMPT_TOO_SHORT", message: "资产生图提示词过短，尚不足以稳定约束视觉结果" } };
+  }
+  return { ok: true, result };
 }
 
 /** 同一份上下文供外部 API 与 Codex 使用，通道不参与业务规则。 */
@@ -130,44 +309,21 @@ export function prepareAssetBriefRequest(itemId: string):
     "",
     "# 任务",
     "在不改变剧情事实的前提下，补齐这一资产的稳定视觉身份、美术方向、材质配色、适用氛围和跨镜一致性规则，并给出可直接生图的正向与负向提示词。",
+    "",
+    "# 输出格式（必须严格遵守）",
+    ASSET_BRIEF_OUTPUT_CONTRACT,
   ].filter(Boolean).join("\n");
   return { ok: true, request: { prompt, systemPrompt: ASSET_BRIEF_SYSTEM_PROMPT, outputSchema: ASSET_BRIEF_OUTPUT_SCHEMA } };
 }
 
-export function parseAssetBriefOutput(text: string, profileLabel?: string):
-  | { ok: true; result: AssetDesignBrief }
-  | { ok: false; error: { code: string; message: string } } {
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = extractJson(text) as Record<string, unknown>;
-  } catch (error) {
-    return { ok: false, error: { code: "ASSET_BRIEF_INVALID_JSON", message: `模型输出无法解析：${String(error)}` } };
-  }
-  const result: AssetDesignBrief = {
-    visualIdentity: cleanText(parsed.visualIdentity),
-    artDirection: cleanText(parsed.artDirection),
-    materialsAndPalette: cleanText(parsed.materialsAndPalette),
-    atmosphere: cleanText(parsed.atmosphere),
-    usageContext: cleanText(parsed.usageContext),
-    consistencyRules: Array.isArray(parsed.consistencyRules) ? parsed.consistencyRules.map(cleanText).filter(Boolean) : [],
-    prompt: cleanText(parsed.prompt),
-    negativePrompt: cleanText(parsed.negativePrompt),
-    warnings: Array.isArray(parsed.warnings) ? parsed.warnings.map(cleanText).filter(Boolean) : [],
-    profileLabel,
-  };
-  const missing = [
-    ["稳定视觉身份", result.visualIdentity],
-    ["美术方向", result.artDirection],
-    ["材质与配色", result.materialsAndPalette],
-    ["正向生图提示词", result.prompt],
-  ].filter(([, value]) => !value).map(([label]) => label);
-  if (missing.length > 0) {
-    return { ok: false, error: { code: "ASSET_BRIEF_INCOMPLETE", message: `资产设定缺少：${missing.join("、")}` } };
-  }
-  if (result.prompt.length < 80) {
-    return { ok: false, error: { code: "ASSET_BRIEF_PROMPT_TOO_SHORT", message: "资产生图提示词过短，尚不足以稳定约束视觉结果" } };
-  }
-  return { ok: true, result };
+/** 校验失败后的修正指令；后台 Codex 通道与外部 API 通道共用同一套说法。 */
+export function repairAssetBriefPrompt(issue: string): string {
+  return [
+    "# 上一次资产设定结果需要修正",
+    "请重新输出完整 JSON，不要解释、不要 Markdown 代码围栏。",
+    "必须完整提供稳定视觉身份、美术方向、材质配色、氛围、使用语境、一致性规则、正向提示词、负向提示词和 warnings。",
+    `- 校验问题：${issue}`,
+  ].join("\n");
 }
 
 export async function writeAssetBrief(itemId: string, profileId: string): Promise<
@@ -176,13 +332,30 @@ export async function writeAssetBrief(itemId: string, profileId: string): Promis
 > {
   const prepared = prepareAssetBriefRequest(itemId);
   if (!prepared.ok) return prepared;
-  const invoked = await invokeText({
-    prompt: prepared.request.prompt,
+  // 推理模型的推理 token 与正文共用 max_tokens。这里只抬高下限，绝不把供应商
+  // 已经配置好的更大预算改小——deepseek-v4-pro 这类模型很容易写满 8192 而截断。
+  const configured = Number(getProfile(profileId)?.config?.maxTokens ?? 0);
+  const maxTokens = Number.isFinite(configured) && configured > 0 ? Math.max(configured, 8192) : 8192;
+  const attempt = (prompt: string) => invokeText({
+    prompt,
     profileId,
     systemPromptOverride: prepared.request.systemPrompt,
     requestOptions: { codexOutputSchema: ASSET_BRIEF_OUTPUT_SCHEMA },
-    configOverrides: { maxTokens: 8192 },
+    configOverrides: { maxTokens },
   });
+  const invoked = await attempt(prepared.request.prompt);
   if (!invoked.ok) return invoked;
-  return parseAssetBriefOutput(invoked.text, invoked.profileLabel);
+  const parsed = parseAssetBriefOutput(invoked.text, invoked.profileLabel);
+  if (parsed.ok) return parsed;
+  // 外部 API 拿不到强 schema，模型仍可能跑偏；照后台通道的做法自动修正一次，
+  // 避免「AI 完善并自动批准」在第一轮格式不合格时直接失败。
+  const retry = await attempt([
+    prepared.request.prompt,
+    "",
+    repairAssetBriefPrompt(parsed.error.message),
+    "顶层键名与类型必须严格符合上文「输出格式」，不要再嵌套对象。",
+  ].join("\n"));
+  if (!retry.ok) return retry;
+  const reparsed = parseAssetBriefOutput(retry.text, retry.profileLabel);
+  return reparsed.ok ? reparsed : parsed;
 }

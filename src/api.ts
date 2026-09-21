@@ -31,7 +31,7 @@ import {
 } from "./assets/shot-refs.ts";
 import {
   ASSET_BRIEF_OUTPUT_SCHEMA, ASSET_BRIEF_SYSTEM_PROMPT, parseAssetBriefOutput,
-  prepareAssetBriefRequest, writeAssetBrief,
+  prepareAssetBriefRequest, repairAssetBriefPrompt, writeAssetBrief,
 } from "./assets/brief-writer.ts";
 import {
   applyEpisodeMounting, buildEpisodeMountingPrompt, MOUNTING_OUTPUT_SCHEMA, MOUNTING_SYSTEM_PROMPT,
@@ -1962,15 +1962,6 @@ type AssetBriefJobOptions = {
   assetBriefTask?: boolean;
   assetBriefAttempt?: number;
 };
-
-function repairAssetBriefPrompt(issue: string): string {
-  return [
-    "# 上一次资产设定结果需要修正",
-    "请重新输出完整 JSON，不要解释、不要 Markdown 代码围栏。",
-    "必须完整提供稳定视觉身份、美术方向、材质配色、氛围、使用语境、一致性规则、正向提示词、负向提示词和 warnings。",
-    `- 校验问题：${issue}`,
-  ].join("\n");
-}
 
 /**
  * 通用资产设定生成入口。业务结果与供应商无关：外部文本 API 即时返回，

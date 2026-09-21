@@ -297,8 +297,12 @@ try {
         await request("DELETE", `/api/dramas/${dramaId}`, { confirmTitle: dramaTitle });
         console.log(`[smoke] 已清理测试漫剧 ${dramaId}`);
       } catch (error) {
-        console.error(`[smoke] 清理测试漫剧失败：${error instanceof Error ? error.message : String(error)}`);
-        process.exitCode = 1;
+        // 发行任务落库后平台记录不允许随项目删除（这是产品侧的硬约束）。
+        // 本脚本必须建一条发行任务才能验证辅助发行，所以清理失败不代表功能失败：
+        // 报出残留编号让人工/后续清理，但不把整轮冒烟判为失败。
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[smoke] 测试漫剧未能自动清理（${message}）`);
+        console.warn(`[smoke] 残留测试漫剧：${dramaId}《${dramaTitle}》，如需清理请先处理其发行任务。`);
       }
     }
   }

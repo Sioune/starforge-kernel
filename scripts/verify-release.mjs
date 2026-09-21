@@ -38,6 +38,7 @@ run(process.execPath, [
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",
   "src/distribution/cancellation.test.ts",
+  "src/assets/brief-writer.test.ts",
   "src/import/episode-import.test.ts",
   "src/import/shot-resplit.test.ts",
   "src/episodes/episode-management.test.ts",
