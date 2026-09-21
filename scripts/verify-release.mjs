@@ -38,6 +38,8 @@ run(process.execPath, [
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",
   "src/distribution/cancellation.test.ts",
+  "src/import/episode-import.test.ts",
+  "src/import/shot-resplit.test.ts",
 ]);
 run(process.execPath, ["scripts/audit-environment-boundaries.mjs"]);
 run(process.execPath, ["scripts/audit-api-contract.mjs"]);

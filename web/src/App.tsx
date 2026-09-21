@@ -67,6 +67,23 @@ function useRoute(): Route {
   return route;
 }
 
+function sidebarRouteSelector(route: Route): string {
+  switch (route.name) {
+    case "drama": return ".sidebar-explorer .nav-group.active";
+    case "episode": return ".sidebar-explorer .nav-entity.active";
+    case "shot": return ".sidebar-explorer .nav-shot.active";
+    case "asset":
+    case "entity": return ".sidebar-explorer .nav-entity.active";
+    default: return ".sidebar-primary > a.active";
+  }
+}
+
+function sidebarRouteKey(route: Route): string {
+  if (route.name === "entity") return `${route.name}:${route.dramaId ?? ""}:${route.kind}:${route.code}`;
+  if ("id" in route) return `${route.name}:${route.id}:${"reviewJobId" in route ? route.reviewJobId ?? "" : ""}`;
+  return route.name;
+}
+
 function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
@@ -1806,6 +1823,7 @@ function EpisodeImportPanel({ dramaId, onDone }: { dramaId: string; onDone: () =
       {result && (
         <div className="err-box" style={{ background: "#12251c", borderColor: "#245c43", color: "#8ef0bf" }}>
           导入完成：新建 {result.episodesCreated} 集、{result.shotsCreated} 个分镜
+          {result.episodesRepaired.length > 0 && `；补齐源数据 ${result.episodesRepaired.length} 集（${result.episodesRepaired.map((item) => item.code).join("、")}）`}
           {result.skippedEpisodes.length > 0 && `；跳过已存在的 ${result.skippedEpisodes.length} 集`}
         </div>
       )}
@@ -1833,7 +1851,15 @@ function EpisodeImportPanel({ dramaId, onDone }: { dramaId: string; onDone: () =
                 </span>
                 <span className="meta">
                   {e.shotCount} 镜 · {Math.round(e.durationMs / 1000)} 秒
-                  {e.exists && <span className="tag warn" style={{ marginLeft: 8 }}>已存在</span>}
+                  <span className={`tag ${e.sourceStatus === "missing" ? "warn" : ""}`} style={{ marginLeft: 8 }}>
+                    {e.sourceStatus === "script" && `完整剧本 ${e.sourceLength} 字`}
+                    {e.sourceStatus === "structured-shots" && `结构化分镜 ${e.sourceLength} 字`}
+                    {e.sourceStatus === "outline" && `剧情提纲 ${e.sourceLength} 字`}
+                    {e.sourceStatus === "missing" && "未识别到本集内容"}
+                  </span>
+                  {e.willRepairSource
+                    ? <span className="tag warn" style={{ marginLeft: 8 }}>已存在 · 将只补齐空白源数据</span>
+                    : e.exists && <span className="tag warn" style={{ marginLeft: 8 }}>已存在 · 不覆盖</span>}
                 </span>
               </div>
             ))}
@@ -7042,8 +7068,9 @@ function AssetNavTree({ route, dramaId }: { route: Route; dramaId: string }) {
                         {categoryOpen && (
                           <div className="nav-entity-list">
                             {[...entities.entries()].sort((a, b) => (a[1][0]?.entityName ?? "").localeCompare(b[1][0]?.entityName ?? "", "zh")).map(([code, list]) => {
-                              const active = route.name === "entity" && route.code === code
-                                && (!route.dramaId || route.dramaId === dramaId);
+                              const active = (route.name === "entity" && route.code === code
+                                && (!route.dramaId || route.dramaId === dramaId))
+                                || (route.name === "asset" && list.some((item) => item.id === route.id));
                               const approved = list.filter((i) => Boolean(i.approvedAssetId)).length;
                               const hasPreferred = approved > 0;
                               return (
@@ -7092,6 +7119,8 @@ function workspaceTitle(route: Route): string {
 
 export default function App() {
   const route = useRoute();
+  const sidebarRef = useRef<HTMLElement>(null);
+  const routeLocatorKey = sidebarRouteKey(route);
   const runtimeHealth = useAsync(() => api.health(), []);
   const unavailableSystemTools = Object.entries(runtimeHealth.data?.systemTools ?? {})
     .filter(([, diagnostic]) => !diagnostic.available)
@@ -7270,10 +7299,52 @@ export default function App() {
     });
   };
 
+  // 深链接（尤其是“已完成任务 → 查看结果”）先切换主内容，导航树再异步加载父链。
+  // 监听树的展开/高亮变化，等目标节点真正出现后把它滚进左侧可视区。
+  useEffect(() => {
+    const sidebar = sidebarRef.current;
+    if (!sidebar) return;
+    const selector = sidebarRouteSelector(route);
+    let stopped = false;
+    let clearPulseTimer = 0;
+    let stopObserverTimer = 0;
+
+    const locate = () => {
+      if (stopped) return false;
+      const target = sidebar.querySelector<HTMLElement>(selector);
+      if (!target) return false;
+      target.scrollIntoView({
+        block: target.closest(".sidebar-explorer") ? "center" : "nearest",
+        inline: "nearest",
+        behavior: "smooth",
+      });
+      target.classList.add("sidebar-route-located");
+      clearPulseTimer = window.setTimeout(() => target.classList.remove("sidebar-route-located"), 900);
+      return true;
+    };
+
+    const observer = new MutationObserver(() => {
+      if (locate()) observer.disconnect();
+    });
+    observer.observe(sidebar, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
+    const frame = window.requestAnimationFrame(() => {
+      if (locate()) observer.disconnect();
+    });
+    stopObserverTimer = window.setTimeout(() => observer.disconnect(), 5000);
+
+    return () => {
+      stopped = true;
+      observer.disconnect();
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(clearPulseTimer);
+      window.clearTimeout(stopObserverTimer);
+    };
+  }, [routeLocatorKey]);
+
   return (
     <ProjectScopeContext.Provider value={projectScope}>
     <div className={`app${sidebarCollapsed ? " sidebar-is-collapsed" : ""}`}>
-      <aside className="sidebar">
+      <aside ref={sidebarRef} className="sidebar">
         <header className="sidebar-brand-row">
           <a className="brand" href="#/dramas" title="返回项目首页">
             <span className="brand-mark" aria-hidden="true">SF</span>

@@ -428,15 +428,17 @@ export type CostSummary = {
 };
 export type ImportPreview = {
   summary: {
-    episodes: number; shots: number; alreadyExists: string[]; warnings: string[]; totalDurationMs: number;
+    episodes: number; shots: number; alreadyExists: string[]; repairableExisting: string[]; warnings: string[]; totalDurationMs: number;
   };
   episodes: {
     code: string; title: string; ord: number; shotCount: number;
-    durationMs: number; seasonLabel: string; exists: boolean;
+    durationMs: number; seasonLabel: string; sourceStatus: "script" | "structured-shots" | "outline" | "missing";
+    sourceLength: number; exists: boolean; willRepairSource: boolean;
   }[];
 };
 export type ImportResult = {
   episodesCreated: number;
+  episodesRepaired: { code: string; fields: string[] }[];
   shotsCreated: number;
   skippedEpisodes: string[];
 };

@@ -1,8 +1,8 @@
 import { Hono, type Context } from "hono";
 import { annotateExisting, executeEpisodeImport, planEpisodeImport } from "./import/episode-import.ts";
 import {
-  buildSystemPrompt, buildUserPrompt, extractJson, RESPLIT_OUTPUT_SCHEMA,
-  resplitEpisode, summarizeNarrative, validateResplitPlan, type ResplitOptions,
+  buildSystemPrompt, buildUserPrompt, extractJson, extractSourceCharacterNames, extractSourceGenericCharacterNames, RESPLIT_OUTPUT_SCHEMA,
+  resplitEpisode, resplitSourceProblem, summarizeNarrative, validateResplitPlan, type ResplitOptions,
 } from "./import/shot-resplit.ts";
 import {
   buildEpisodeCognitionPlan, cognitionBriefForEpisode, getEpisodeCognitionPlan,
@@ -605,7 +605,10 @@ api.post("/dramas/:id/import/episodes/preview", async (c) => {
         shotCount: e.shots.length,
         durationMs: e.durationMs,
         seasonLabel: e.seasonLabel,
+        sourceStatus: e.sourceStatus,
+        sourceLength: e.sourceScript.length,
         exists: existing.has(e.code),
+        willRepairSource: annotated.summary.repairableExisting.includes(e.code),
       })),
     },
   });
@@ -933,15 +936,13 @@ api.post("/episodes/:id/resplit/preview", async (c) => {
     ? Number(body.targetSeconds)
     : project.targetSeconds;
   const cognitionBrief = cognitionBriefForEpisode(episode.id);
+  const source = resplitSourceFor(episode);
+  const sourceIssue = resplitSourceProblem(source);
+  if (sourceIssue) return fail(c as never, 409, "EPISODE_SOURCE_REQUIRED", sourceIssue);
+  const knownCharacterNames = extractSourceCharacterNames(source);
   const result = await resplitEpisode(
-    {
-      code: episode.code,
-      title: episode.title,
-      synopsis: episode.synopsis,
-      sourceScript: episode.sourceScript,
-      durationSec: Math.round(episode.durationMs / 1000),
-    },
-    { minSeconds, maxSeconds, targetSeconds, profileId: workflowProfileForMode({ mode: automationMode, key: "kernel.engine.episode-resplit.text", capability: "text", requestedProfileId: body.profileId }), narrativeEnhancement: body.narrativeEnhancement !== false, cognitionBrief, productionBrief: project.brief },
+    source,
+    { minSeconds, maxSeconds, targetSeconds, profileId: workflowProfileForMode({ mode: automationMode, key: "kernel.engine.episode-resplit.text", capability: "text", requestedProfileId: body.profileId }), narrativeEnhancement: body.narrativeEnhancement !== false, cognitionBrief, productionBrief: project.brief, knownCharacterNames, allowedGenericCharacterNames: extractSourceGenericCharacterNames(source) },
   );
   if (!result.ok) {
     return c.json({ ok: false, error: result.error }, 502);
@@ -1013,6 +1014,10 @@ api.post("/episodes/:id/resplit/codex", async (c) => {
     productionBrief: project.brief,
   };
   const source = resplitSourceFor(episode);
+  const sourceIssue = resplitSourceProblem(source);
+  if (sourceIssue) return fail(c as never, 409, "EPISODE_SOURCE_REQUIRED", sourceIssue);
+  options.knownCharacterNames = extractSourceCharacterNames(source);
+  options.allowedGenericCharacterNames = extractSourceGenericCharacterNames(source);
   const result = createJob({
     capability: "text",
     targetType: "episode",
@@ -1050,6 +1055,16 @@ api.get("/episodes/:id/resplit/codex/:jobId", (c) => {
   const job = stored.job;
   if (job.adapter !== "codex-agent") {
     return fail(c as never, 400, "JOB_NOT_CODEX_RESPLIT", "该任务不是 Codex 拆镜任务");
+  }
+  const currentSource = resplitSourceFor(episode);
+  const sourceIssue = resplitSourceProblem(currentSource);
+  if (sourceIssue) {
+    return c.json({
+      ok: true,
+      status: "failed",
+      job,
+      error: { code: "EPISODE_SOURCE_REQUIRED", message: sourceIssue },
+    });
   }
   if (job.status === "queued" || job.status === "running") {
     return c.json({ ok: true, status: job.status, job });
@@ -1129,6 +1144,9 @@ api.get("/episodes/:id/resplit/codex/:jobId", (c) => {
 api.post("/episodes/:id/resplit/apply", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const source = resplitSourceFor(episode);
+  const sourceIssue = resplitSourceProblem(source);
+  if (sourceIssue) return fail(c as never, 409, "EPISODE_SOURCE_REQUIRED", sourceIssue);
   const body = (await c.req.json().catch(() => ({}))) as {
     minSeconds?: number;
     maxSeconds?: number;
@@ -1149,18 +1167,14 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
   let shots = Array.isArray(body.plan?.shots) ? (body.plan!.shots as never[]) : null;
   if (!shots) {
     const result = await resplitEpisode(
-      {
-        code: episode.code,
-        title: episode.title,
-        synopsis: episode.synopsis,
-        sourceScript: episode.sourceScript,
-        durationSec: Math.round(episode.durationMs / 1000),
-      },
+      source,
     {
       minSeconds, maxSeconds, targetSeconds, profileId: workflowProfileForMode({ mode: automationModeForEpisodeId(episode.id), key: "kernel.engine.episode-resplit.text", capability: "text", requestedProfileId: body.profileId }),
       narrativeEnhancement: body.narrativeEnhancement !== false,
       cognitionBrief: cognitionBriefForEpisode(episode.id),
       productionBrief: project.brief,
+      knownCharacterNames: extractSourceCharacterNames(source),
+      allowedGenericCharacterNames: extractSourceGenericCharacterNames(source),
     },
     );
     if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
@@ -1188,6 +1202,8 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
       minSeconds, maxSeconds, targetSeconds,
       narrativeEnhancement: body.narrativeEnhancement !== false,
       cognitionBrief: cognitionBriefForEpisode(episode.id),
+      knownCharacterNames: extractSourceCharacterNames(source),
+      allowedGenericCharacterNames: extractSourceGenericCharacterNames(source),
     },
   );
   if (validation.problems.length > 0) {

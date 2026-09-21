@@ -94,6 +94,8 @@ npm run distribution:audit -- --platform all
 
 在漫剧页点「导入剧集」，选择剧集 JSON 即可批量建档：
 
+推荐直接复制并填写 [`docs/templates/episode-import-template.json`](docs/templates/episode-import-template.json)。导入预览会明确显示每集识别为“完整剧本 / 结构化分镜 / 剧情提纲 / 未识别到本集内容”；正文为空的剧集可以建档，但在补齐内容前禁止启动 AI 拆镜。
+
 ```json
 { "episodes": [
   { "displayCode": "E01", "episodeOrder": 1, "title": "最后一枚螺丝",
@@ -105,8 +107,8 @@ npm run distribution:audit -- --platform all
 - **只导入剧集**，或勾选**「同时按剧本创建分镜」**：`sourceScript` 里形如
   `**0–35秒｜能力出现**` 的段落会被拆成独立分镜，段落标题成为分镜名，
   正文成为提示词，时间码成为时长。
-- 先**预览**再确认：会列出将要新建的集数、分镜数、总时长，以及已存在会被跳过的集号。
-- **重复导入安全**：已存在的集号直接跳过，不会覆盖已产出的内容。
+- 先**预览**再确认：会列出将要新建的集数、分镜数、总时长、源数据识别状态，以及已存在剧集的处理方式。
+- **重复导入安全**：已存在且完整的集号直接跳过；已存在但剧本/梗概为空的剧集只补齐空白源字段，不覆盖现有分镜和素材。
 - 原始 `synopsis` 与 `sourceScript` 会一起存下来，便于后续回溯和重拆分镜。
 
 ## 核心概念：供应商组合（Provider Profile）

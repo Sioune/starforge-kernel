@@ -30,6 +30,10 @@ export type ResplitOptions = {
   cognitionBrief?: CharacterCognitionBrief;
   /** 项目级生产契约摘要；与人物认知计划分开，所有剧集均可继承。 */
   productionBrief?: string;
+  /** 从导入剧本和对白中提取的具名角色；用于阻止模型把姓名降级成“我/他/新娘”等代称。 */
+  knownCharacterNames?: string[];
+  /** 原文确实使用的未具名角色称谓；只允许这些称谓继续沿用。 */
+  allowedGenericCharacterNames?: string[];
 };
 
 export type ShotBeat = { startSec: number; endSec: number; action: string };
@@ -89,6 +93,53 @@ export type ResplitSource = {
   sourceScript: string;
   durationSec: number;
 };
+
+const GENERIC_CHARACTER_ALIASES = new Set([
+  "我", "你", "他", "她", "它", "我们", "你们", "他们", "她们",
+  "男主", "女主", "男一", "女一", "男人", "女人", "男子", "女子",
+  "新郎", "新娘", "父亲", "母亲", "家人", "侍卫", "下人", "丫鬟", "宫女", "太监",
+  "第一名家人", "最后一名家人", "未知",
+]);
+
+const NON_CHARACTER_LABELS = new Set([
+  "剧情梗概", "关键情节", "结尾钩子", "项目具名角色", "画面", "场景", "镜头", "表演", "对白", "旁白", "声音", "参考图",
+]);
+
+export function resplitSourceProblem(source: ResplitSource): string | null {
+  if (!source.sourceScript.trim() && !source.synopsis.trim()) {
+    return "本集没有原始剧本或剧情梗概，禁止启动 AI 拆镜。请先在“本集内容”中补齐并保存原文，避免系统凭空生成剧情和人物。";
+  }
+  return null;
+}
+
+export function extractSourceCharacterNames(source: ResplitSource): string[] {
+  const names = new Set<string>();
+  const text = `${source.sourceScript}\n${source.synopsis}`;
+  const roster = /【项目具名角色[^】]*】([^\n]+)/g;
+  for (const match of text.matchAll(roster)) {
+    for (const name of match[1].split(/[、,，/\s]+/)) {
+      const normalized = name.trim();
+      if (normalized && !GENERIC_CHARACTER_ALIASES.has(normalized)) names.add(normalized);
+    }
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^(?:对白[：:]\s*)?([\p{Script=Han}A-Za-z·]{2,12})[：:]/u.exec(line.trim());
+    const name = match?.[1]?.trim() ?? "";
+    if (name && !NON_CHARACTER_LABELS.has(name) && !GENERIC_CHARACTER_ALIASES.has(name)) names.add(name);
+  }
+  return [...names];
+}
+
+export function extractSourceGenericCharacterNames(source: ResplitSource): string[] {
+  const names = new Set<string>();
+  const text = `${source.sourceScript}\n${source.synopsis}`;
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^(?:对白[：:]\s*)?([\p{Script=Han}A-Za-z·]{1,12})[：:]/u.exec(line.trim());
+    const name = match?.[1]?.trim() ?? "";
+    if (GENERIC_CHARACTER_ALIASES.has(name)) names.add(name);
+  }
+  return [...names];
+}
 
 /** Codex SDK 的结构化输出约束。字段质量仍由 validateResplitPlan 二次审查。 */
 export const RESPLIT_OUTPUT_SCHEMA = {
@@ -257,6 +308,7 @@ export function buildSystemPrompt(options: ResplitOptions): string {
 7. 禁止使用"开始动作""情绪变化""完成动作""终态稳定"这类通用模板句代替具体导演描写。每一段都要写清：谁、受什么触发、朝哪里、动作如何开始/变化/结束。
 8. **所有描述必须完整，不得压缩或截断**：beats.action、firstFrame、performance、camera、lastFrame 都要写成完整句子，不得用"……""..."结尾，不得只写关键词。每个 beat 至少写清触发、动作过程、接触/方向和可见结果；单个 beat 建议不少于 20 个汉字。
 9. **禁止自行补充人物着装和外观**。所有角色的脸型、发型、服装、体型、材质与造型都已经由资产库参考图锁定。不要写"身穿""穿着""白色战甲""银色外套"等服装、颜色、材质、款式或身体比例描述；人物只写动作、位置、朝向、视线、表情、姿态、接触关系与道具状态。
+10. **具名角色姓名锁**：原文或人物表中已有姓名的角色，在 dialogue.speaker、focusCharacters、cognitionTasks 和导演描述中必须始终使用原姓名；禁止把苏昭宁一类姓名改成“我/你/他/她/新娘/新郎/男人/女人/家人”等代称。只有原文从未给出姓名的临时角色才允许使用原有角色称谓，严禁为了省事创造泛化角色名。
 
 # 取舍原则
 - 优先保证观众能看清这一镜要交代的事情，而不是把动作塞满。
@@ -308,6 +360,15 @@ export function buildUserPrompt(source: ResplitSource, options: ResplitOptions):
   }
   parts.push("", "# 剧情梗概", source.synopsis || "（无）");
   parts.push("", "# 原始剧本", source.sourceScript || source.synopsis || "（无）");
+  const knownCharacterNames = options.knownCharacterNames ?? extractSourceCharacterNames(source);
+  if (knownCharacterNames.length > 0) {
+    parts.push(
+      "",
+      "# 具名角色姓名锁（硬约束）",
+      knownCharacterNames.join("、"),
+      "上述姓名来自原始材料。凡对应这些人物，必须使用原姓名，不得改成我/你/他/她/新娘/新郎/男人/女人/家人等代称；未在本集出场的人物不要强行加入。",
+    );
+  }
   if (options.productionBrief) parts.push("", "# 项目级生产契约", options.productionBrief);
   if (options.cognitionBrief) {
     parts.push(
@@ -526,6 +587,13 @@ export function validateResplitPlan(
 ): { shots: ResplitShot[]; problems: string[]; advisories: string[] } {
   const problems: string[] = [];
   const advisories: string[] = [];
+  const knownCharacterNames = options.knownCharacterNames ?? [];
+  const allowedGenericCharacterNames = new Set(options.allowedGenericCharacterNames ?? []);
+  const rejectGenericCharacter = (label: string, field: string, name: string) => {
+    if (knownCharacterNames.length > 0 && GENERIC_CHARACTER_ALIASES.has(name) && !allowedGenericCharacterNames.has(name)) {
+      problems.push(`${label} 的 ${field} 使用了泛化角色名「${name}」；原始材料已有具名角色（${knownCharacterNames.join("、")}），必须恢复对应原姓名。`);
+    }
+  };
   const root = plan as { shots?: unknown } | null;
   if (!root || typeof root !== "object" || !Array.isArray(root.shots)) {
     return { shots: [], problems: ["输出里没有 shots 数组"], advisories: [] };
@@ -597,7 +665,9 @@ export function validateResplitPlan(
       if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > durationSec + 0.01) {
         problems.push(`${label} 的台词结束时间 ${endSec} 超出镜头时长`);
       }
-      dialogue.push({ speaker: asString(d.speaker) || "未知", line, startSec, endSec });
+      const speaker = asString(d.speaker) || "未知";
+      rejectGenericCharacter(label, "dialogue.speaker", speaker);
+      dialogue.push({ speaker, line, startSec, endSec });
     }
 
     const narration: ShotNarration[] = [];
@@ -643,6 +713,7 @@ export function validateResplitPlan(
     const focusCharacters = Array.isArray(row.focusCharacters)
       ? row.focusCharacters.map(asString).filter(Boolean).slice(0, 2)
       : [];
+    for (const name of focusCharacters) rejectGenericCharacter(label, "focusCharacters", name);
     const cognitionTasks: CharacterCognitionTask[] = [];
     for (const raw of Array.isArray(row.cognitionTasks) ? row.cognitionTasks : []) {
       const task = raw as Record<string, unknown>;
@@ -651,6 +722,7 @@ export function validateResplitPlan(
       const type = allowedTaskTypes.has(rawType) ? rawType : "reinforce";
       const priority = asString(task.priority) === "secondary" ? "secondary" : "primary";
       if (!characterName) continue;
+      rejectGenericCharacter(label, "cognitionTasks.characterName", characterName);
       cognitionTasks.push({
         characterName,
         type,
@@ -814,8 +886,17 @@ export async function resplitEpisode(
   source: ResplitSource,
   options: ResplitOptions,
 ): Promise<ResplitResult> {
-  const systemPrompt = buildSystemPrompt(options);
-  const basePrompt = buildUserPrompt(source, options);
+  const sourceProblem = resplitSourceProblem(source);
+  if (sourceProblem) {
+    return { ok: false, error: { code: "EPISODE_SOURCE_REQUIRED", message: sourceProblem } };
+  }
+  const effectiveOptions: ResplitOptions = {
+    ...options,
+    knownCharacterNames: options.knownCharacterNames ?? extractSourceCharacterNames(source),
+    allowedGenericCharacterNames: options.allowedGenericCharacterNames ?? extractSourceGenericCharacterNames(source),
+  };
+  const systemPrompt = buildSystemPrompt(effectiveOptions);
+  const basePrompt = buildUserPrompt(source, effectiveOptions);
 
   let prompt = basePrompt;
   let lastProblems: string[] = [];
@@ -843,7 +924,7 @@ export async function resplitEpisode(
       continue;
     }
 
-    const { shots, problems, advisories } = validateResplitPlan(parsed, options);
+    const { shots, problems, advisories } = validateResplitPlan(parsed, effectiveOptions);
     if (problems.length === 0 && advisories.length > 0 && attempt === 0) {
       // 合规但不理想（例如时长清一色）→ 带着具体问题再要一次，而不是直接接受
       lastProblems = advisories;

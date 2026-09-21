@@ -1154,6 +1154,12 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
 .sidebar-explorer .nav-shot:hover { color: #edf0f2; background: rgba(255, 255, 255, .045); }
 .sidebar-explorer .nav-entity.active,
 .sidebar-explorer .nav-shot.active { color: #ffc3a3; background: rgba(242, 125, 75, .1); }
+.sidebar .sidebar-route-located { animation: sidebar-route-located .9s ease-out; }
+@keyframes sidebar-route-located {
+  0% { box-shadow: 0 0 0 0 rgba(242, 125, 75, .38); }
+  42% { box-shadow: 0 0 0 3px rgba(242, 125, 75, .2); }
+  100% { box-shadow: 0 0 0 0 rgba(242, 125, 75, 0); }
+}
 .sidebar-context-links { display: grid; gap: 5px; }
 .sidebar-context-links a { padding: 8px 9px; border-radius: 8px; color: #9da7b1; }
 .sidebar-context-links a:hover { color: #f2f4f5; background: rgba(255, 255, 255, .05); }
