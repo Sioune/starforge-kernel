@@ -38,7 +38,8 @@ import {
   planEpisodeMounting, planEpisodeMountingFromOutput,
 } from "./assets/asset-mounting.ts";
 import {
-  createKeyframeRefineJob, listKeyframeRefineCandidates, planKeyframeRefine,
+  createKeyframeRefineJob, detectPanelFromReasons, listKeyframeRefineCandidates, panelLabel, planKeyframeRefine,
+  type KeyframePanelChoice,
 } from "./shots/keyframe-refine.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
@@ -3692,11 +3693,13 @@ api.get("/shots/:id/refine-keyframe", (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const planned = planKeyframeRefine({ shotId: shot.id });
+  const reasons = planned.ok ? planned.plan.history.flatMap((entry) => entry.reasons) : [];
   return c.json({
     ok: true,
     candidates: listKeyframeRefineCandidates(shot.id),
     history: planned.ok ? planned.plan.history : [],
     archivedWithoutImage: planned.ok ? planned.plan.archivedWithoutImage : [],
+    suggestedPanel: detectPanelFromReasons(reasons) ?? "whole",
     ready: planned.ok,
     error: planned.ok ? null : planned.error,
   });
@@ -3706,19 +3709,23 @@ api.post("/shots/:id/refine-keyframe", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const body = (await c.req.json().catch(() => ({}))) as {
-    assetId?: string; profileId?: string; historyLimit?: number;
+    assetId?: string; profileId?: string; historyLimit?: number; panel?: KeyframePanelChoice;
   };
   const result = createKeyframeRefineJob({
     shotId: shot.id,
     assetId: body.assetId,
     profileId: body.profileId,
     historyLimit: body.historyLimit,
+    panel: body.panel,
   });
   if (!result.ok) return fail(c as never, result.status, result.error.code, result.error.message);
   return c.json({
     ok: true,
     job: result.job,
     plan: result.plan,
+    panel: result.panel,
+    panelLabel: result.panel === "whole" ? "整图精修" : panelLabel(result.panel),
+    panelRect: result.panelRect ?? null,
     referenceCount: result.referenceCount,
     referencePacking: result.referencePacking,
   }, 202);

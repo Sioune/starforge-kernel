@@ -1005,12 +1005,16 @@ export const api = {
       candidates: { assetId: string; width?: number; height?: number; createdAt: string; selected: boolean; rejected: boolean; reason?: string }[];
       history: { assetId: string; version: number; referenceIndex: number; label: string; reasons: string[]; isBase: boolean }[];
       archivedWithoutImage: { version: number; reasons: string[] }[];
+      suggestedPanel: string;
       ready: boolean;
       error: { code: string; message: string } | null;
     }>("GET", `/api/shots/${shotId}/refine-keyframe`),
-  refineKeyframe: (shotId: string, body: { assetId?: string; profileId?: string; historyLimit?: number } = {}) =>
+  refineKeyframe: (shotId: string, body: { assetId?: string; profileId?: string; historyLimit?: number; panel?: string } = {}) =>
     call<{
       job: Job;
+      panel: string;
+      panelLabel: string;
+      panelRect?: { left: number; top: number; width: number; height: number } | null;
       referenceCount: number;
       referencePacking?: ReferencePackingPreview;
       plan: {

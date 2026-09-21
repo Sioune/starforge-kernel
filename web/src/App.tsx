@@ -4889,6 +4889,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [refineNote, setRefineNote] = useState("");
   const [refineError, setRefineError] = useState("");
   const [refineBaseId, setRefineBaseId] = useState("");
+  const [refinePanel, setRefinePanel] = useState<"auto" | "whole" | "top-left" | "top-right" | "bottom-left" | "bottom-right">("auto");
   const [videoUploadNote, setVideoUploadNote] = useState("");
   const [selectUploadedVideo, setSelectUploadedVideo] = useState(true);
   const [rejectError, setRejectError] = useState("");
@@ -5554,12 +5555,16 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       const result = await api.refineKeyframe(shotId, {
         assetId: refineBaseId || undefined,
         profileId: imageProfileId || undefined,
+        panel: refinePanel,
       });
       const base = result.plan.history.find((entry) => entry.isBase);
+      const panelText = result.panel === "whole"
+        ? "整图精修"
+        : `单格精修：${result.panelLabel ?? result.panel}（结果会原位贴回，其它三格保持原样）`;
       setRefineNote(
-        `已提交精修任务 ${result.job.id}：共 ${result.referenceCount} 张参考图，其中 ${result.plan.history.length} 版历史关键帧档案`
+        `已提交精修任务 ${result.job.id}：${panelText}；共 ${result.referenceCount} 项参考，其中 ${result.plan.history.length} 版历史关键帧档案`
         + `（${result.plan.history.map((entry) => `图${entry.referenceIndex}=${entry.label}`).join("、")}），以`
-        + `${base ? `图${base.referenceIndex}` : "最新一版"}为底图做局部修改。完成后在下方候选图审核。`,
+        + `${base ? `图${base.referenceIndex}` : "最新一版"}为底图。完成后在下方候选图审核。`,
       );
       reload();
     } catch (e) {
@@ -6229,10 +6234,21 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               <h2 style={{ margin: 0 }}>带驳回档案精修</h2>
               <p className="hint" style={{ margin: "6px 0 0", lineHeight: 1.6 }}>
                 不再整张重抽：把历史每一版被驳回的关键帧总图按「图N = 第几版 + 当时的驳回理由」组成档案一起传给生图模型，
-                以选定的一版为底图只改被点名的问题，同时避免重复历史错误。当前有 {activeKeyframeRejections.length} 条未解决驳回。
+                默认只重画被点名的那一格（裁切 → 单格重绘 → 原位贴回，其它三格保持原样），并把历史各版的驳回理由按图号一并传过去。当前有 {activeKeyframeRejections.length} 条未解决驳回。
               </p>
             </div>
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <label className="keyframe-generation-engine">
+                <span>精修范围</span>
+                <select value={refinePanel} disabled={refineBusy} onChange={(event) => setRefinePanel(event.target.value as typeof refinePanel)}>
+                  <option value="auto">自动：按驳回理由判断要改哪一格</option>
+                  <option value="top-left">只改左上 First</option>
+                  <option value="top-right">只改右上 过渡1</option>
+                  <option value="bottom-left">只改左下 过渡2</option>
+                  <option value="bottom-right">只改右下 Last</option>
+                  <option value="whole">整图重绘（不推荐）</option>
+                </select>
+              </label>
               <label className="keyframe-generation-engine">
                 <span>精修底图</span>
                 <select value={refineBaseId} disabled={refineBusy} onChange={(event) => setRefineBaseId(event.target.value)}>

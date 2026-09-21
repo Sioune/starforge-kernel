@@ -1,26 +1,74 @@
+import { spawnSync } from "node:child_process";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { composeAvoidBlock, listRejections, type Rejection } from "../assets/asset-items.ts";
-import { getAsset, getDrama, getEpisode, getShot, listAssets, type Shot } from "../domain.ts";
+import { ROOT } from "../db.ts";
+import { getAsset, getDrama, getEpisode, getShot, listAssets, type Asset, type Shot } from "../domain.ts";
 import { createJob, type PublicJob } from "../engine/runner.ts";
-import type { ReferencePackingPreview } from "./reference-packer.ts";
+import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 import { resolveAutomationMode, workflowProfileForMode } from "../workflow/automation-mode.ts";
+import type { ReferencePackingPreview } from "./reference-packer.ts";
 import { buildImageReferenceContract, planShotReferences, type GenerationReference } from "./reference-plan.ts";
 
 /**
  * 关键帧「带历史驳回档案精修」。
  *
- * 关键帧总图往往只是局部不合格，重新抽一张等于把已经对的部分也交给运气。
- * 这条通路把**历史每一版被驳回的关键帧总图**按时间顺序作为参考图传进去，并在
- * 提示词里把「图N = 第几版 = 当时被驳回的原因」一一对应，最后以最新一版为底图
- * 做局部精修：既修当前问题，又避免重复历史上已经犯过的错误。
+ * 关键帧往往只是局部不合格，重新抽一张等于把已经对的部分也交给运气。
+ * 这条通路有两档：
+ *  1. 单格精修（默认）：从驳回理由判断只坏在哪一格，把那一格裁出来单独重画，
+ *     再原位贴回底图——其余三格保持原样，不会连带被重绘；
+ *  2. 整图精修：驳回涉及多格或无法判断时，以最新一版为底图做整图局部修改。
+ * 两档都会把历史每一版被驳回的总图按「第 N 项 = 第几版 = 当时驳回理由」组成档案传进去。
  */
 const HISTORY_ROLE = "keyframe-history";
 const HISTORY_ITEM_TYPE = "keyframe-history";
-/** 默认最多附几版历史底图（含本次精修底图）；再早的版本只保留文字档案。 */
 export const DEFAULT_HISTORY_LIMIT = 3;
+
+export type KeyframePanelId = "top-left" | "top-right" | "bottom-left" | "bottom-right";
+export type KeyframePanelChoice = KeyframePanelId | "whole" | "auto";
+export type PanelRect = { left: number; top: number; width: number; height: number };
+
+export const KEYFRAME_PANELS: { id: KeyframePanelId; label: string; row: 0 | 1; col: 0 | 1; aliases: string[] }[] = [
+  { id: "top-left", label: "左上 First（起始画面）", row: 0, col: 0, aliases: ["左上", "first", "起始画面", "起幅"] },
+  { id: "top-right", label: "右上 过渡1", row: 0, col: 1, aliases: ["右上", "过渡1", "过渡状态1"] },
+  { id: "bottom-left", label: "左下 过渡2", row: 1, col: 0, aliases: ["左下", "过渡2", "过渡状态2"] },
+  { id: "bottom-right", label: "右下 Last（结束画面）", row: 1, col: 1, aliases: ["右下", "last", "结束画面", "落幅"] },
+];
+
+export function panelLabel(panel: KeyframePanelId): string {
+  return KEYFRAME_PANELS.find((entry) => entry.id === panel)?.label ?? panel;
+}
+
+/** 从驳回理由判断要精修哪一格；命中多格或没命中都返回 undefined（退回整图精修）。 */
+export function detectPanelFromReasons(reasons: string[]): KeyframePanelId | undefined {
+  const text = reasons.join("\n").toLowerCase();
+  const hits = new Set<KeyframePanelId>();
+  for (const panel of KEYFRAME_PANELS) {
+    if (panel.aliases.some((alias) => text.includes(alias))) hits.add(panel.id);
+  }
+  return hits.size === 1 ? [...hits][0] : undefined;
+}
+
+/**
+ * 目标格在原图里的裁切范围。两侧各留一点内缩边距，避免把四格之间的白色分隔线
+ * 一起重画；回贴时贴同一个范围，原分隔线保持不变。
+ */
+export function panelRect(width: number, height: number, panel: KeyframePanelId): PanelRect {
+  const meta = KEYFRAME_PANELS.find((entry) => entry.id === panel);
+  if (!meta) throw new Error(`未知分格：${panel}`);
+  const cellWidth = Math.floor(width / 2);
+  const cellHeight = Math.floor(height / 2);
+  const inset = Math.max(4, Math.round(Math.min(width, height) * 0.006));
+  return {
+    left: meta.col * cellWidth + inset,
+    top: meta.row * cellHeight + inset,
+    width: Math.max(16, cellWidth - inset * 2),
+    height: Math.max(16, cellHeight - inset * 2),
+  };
+}
 
 export type KeyframeHistoryEntry = {
   assetId: string;
-  /** 1 起的版本序号（仅统计带驳回记录的关键帧候选） */
   version: number;
   referenceIndex: number;
   label: string;
@@ -35,9 +83,7 @@ export type KeyframeHistoryEntry = {
 export type KeyframeRefinePlan = {
   history: KeyframeHistoryEntry[];
   baseAssetId: string;
-  /** 因数量上限没有附图、只保留文字档案的更早版本 */
   archivedWithoutImage: { version: number; reasons: string[] }[];
-  /** 同镜其它未解决的关键帧驳回（无法归属到某个历史版本时一并带上） */
   extraReasons: string[];
 };
 
@@ -45,6 +91,8 @@ export type KeyframeRefineResult =
   | {
       ok: true;
       job: PublicJob;
+      panel: KeyframePanelId | "whole";
+      panelRect?: PanelRect;
       plan: KeyframeRefinePlan;
       referenceCount: number;
       referencePacking?: ReferencePackingPreview;
@@ -79,7 +127,7 @@ function candidatesFor(shotId: string, rejections: Rejection[]): Candidate[] {
     }));
 }
 
-/** 本分镜所有关键帧候选（含可用于精修的底图），最新的排前面。 */
+/** 本分镜所有关键帧候选（可用于精修底图），最新的排前面。 */
 export function listKeyframeRefineCandidates(shotId: string) {
   const rejections = listRejections("shot", shotId).filter((rejection) => !rejection.resolved);
   return candidatesFor(shotId, rejections)
@@ -110,10 +158,7 @@ export function keyframeRefineReasons(shotId: string, assetId: string): string[]
   return [...new Set([...own, ...others])];
 }
 
-/**
- * 组织本次精修要附带的「历史关键帧档案」。
- * 只把带驳回记录、且有具体理由的版本视为历史版本；最新的若干版附图，更早的只留文字。
- */
+/** 组织本次精修要附带的「历史关键帧档案」。 */
 export function planKeyframeRefine(input: {
   shotId: string;
   assetId?: string;
@@ -141,28 +186,28 @@ export function planKeyframeRefine(input: {
   }
 
   const limit = Math.max(1, Math.min(6, input.historyLimit ?? DEFAULT_HISTORY_LIMIT));
-  // 以底图为锚点，把不晚于底图的带理由版本按时间排成历史线。
   const historyPool = rejectedWithReasons.filter((candidate) => Date.parse(candidate.createdAt) <= Date.parse(base.createdAt));
   const kept = historyPool.slice(-limit);
   const dropped = historyPool.slice(0, Math.max(0, historyPool.length - limit));
   if (kept.length === 0) kept.push(base);
+  if (!kept.some((candidate) => candidate.assetId === base.assetId)) kept.push(base);
 
-  const baseIndex = kept.findIndex((candidate) => candidate.assetId === base.assetId);
-  if (baseIndex < 0) kept.push(base);
-
-  const history: KeyframeHistoryEntry[] = kept.map((candidate, index) => ({
-    assetId: candidate.assetId,
-    version: rejectedWithReasons.findIndex((entry) => entry.assetId === candidate.assetId) + 1 || index + 1,
-    referenceIndex: index + 1,
-    label: `历史版本 v${rejectedWithReasons.findIndex((entry) => entry.assetId === candidate.assetId) + 1 || index + 1}`
-      + (candidate.assetId === base.assetId ? "（本次精修底图）" : "（已驳回）"),
-    createdAt: candidate.createdAt,
-    width: candidate.width,
-    height: candidate.height,
-    rejected: candidate.rejected,
-    reasons: candidate.reasons,
-    isBase: candidate.assetId === base.assetId,
-  }));
+  const versionOf = (assetId: string) => rejectedWithReasons.findIndex((entry) => entry.assetId === assetId) + 1;
+  const history: KeyframeHistoryEntry[] = kept.map((candidate, index) => {
+    const version = versionOf(candidate.assetId) || index + 1;
+    return {
+      assetId: candidate.assetId,
+      version,
+      referenceIndex: index + 1,
+      label: `历史版本 v${version}` + (candidate.assetId === base.assetId ? "（本次精修底图）" : "（已驳回）"),
+      createdAt: candidate.createdAt,
+      width: candidate.width,
+      height: candidate.height,
+      rejected: candidate.rejected,
+      reasons: candidate.reasons,
+      isBase: candidate.assetId === base.assetId,
+    };
+  });
 
   const mappedReasons = new Set(history.flatMap((entry) => entry.reasons));
   const extraReasons = rejections
@@ -175,13 +220,58 @@ export function planKeyframeRefine(input: {
     plan: {
       history,
       baseAssetId: base.assetId,
-      archivedWithoutImage: dropped.map((candidate) => ({
-        version: rejectedWithReasons.findIndex((entry) => entry.assetId === candidate.assetId) + 1,
-        reasons: candidate.reasons,
-      })),
+      archivedWithoutImage: dropped.map((candidate) => ({ version: versionOf(candidate.assetId), reasons: candidate.reasons })),
       extraReasons: [...new Set(extraReasons)],
     },
   };
+}
+
+function runPanelCompose(payload: Record<string, unknown>):
+  | { ok: true; outputPath: string; width?: number; height?: number }
+  | { ok: false; error: string } {
+  const outputPath = String(payload.outputPath);
+  const manifestPath = join(dirname(outputPath), `panel-refine-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
+  mkdirSync(dirname(manifestPath), { recursive: true });
+  writeFileSync(manifestPath, JSON.stringify(payload, null, 2), "utf8");
+  try {
+    const result = spawnSync(PYTHON_EXECUTABLE, [join(ROOT, "scripts", "panel-refine-compose.py"), manifestPath], {
+      cwd: ROOT,
+      encoding: "utf8",
+      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
+      timeout: 120_000,
+      windowsHide: true,
+    });
+    const stdout = (result.stdout || "").trim();
+    const parsed = stdout
+      ? JSON.parse(stdout.split("\n").pop()!) as { ok?: boolean; outputPath?: string; width?: number; height?: number; error?: string }
+      : {};
+    if (result.error || result.status !== 0 || !parsed.ok) {
+      const detail = parsed.error ?? (result.error ? String(result.error) : (result.stderr || stdout || "分格处理失败"));
+      return { ok: false, error: detail.slice(0, 400) };
+    }
+    return { ok: true, outputPath: parsed.outputPath ?? outputPath, width: parsed.width, height: parsed.height };
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  } finally {
+    try { rmSync(manifestPath, { force: true }); } catch { /* 残留清单不影响结果 */ }
+  }
+}
+
+/** 把底图的某一格裁出来，作为单格精修输入。 */
+export function cropRefinePanel(basePath: string, rect: PanelRect, outputPath: string) {
+  return runPanelCompose({ mode: "crop", sourcePath: basePath, outputPath, rect });
+}
+
+/** 把精修后的分格原位贴回底图，得到「只有目标格变化」的新总图。 */
+export function pasteRefinePanel(basePath: string, panelPath: string, outputPath: string, rect: PanelRect) {
+  return runPanelCompose({ mode: "paste", basePath, panelPath, outputPath, rect });
+}
+
+function historyLines(plan: KeyframeRefinePlan): string[] {
+  return plan.history.flatMap((entry) => [
+    `- 图${entry.referenceIndex}｜${entry.label}｜生成时间 ${entry.createdAt}`,
+    ...entry.reasons.map((reason) => `    驳回理由：${reason}`),
+  ]);
 }
 
 export function buildKeyframeRefinePrompt(input: {
@@ -192,10 +282,6 @@ export function buildKeyframeRefinePrompt(input: {
 }): string {
   const { plan } = input;
   const base = plan.history.find((entry) => entry.isBase) ?? plan.history[plan.history.length - 1]!;
-  const historyLines = plan.history.flatMap((entry) => [
-    `- 图${entry.referenceIndex}｜${entry.label}｜生成时间 ${entry.createdAt}`,
-    ...entry.reasons.map((reason) => `    驳回理由：${reason}`),
-  ]);
   const archivedLines = plan.archivedWithoutImage.flatMap((entry) => [
     `- 第 ${entry.version} 版（未附图）：${entry.reasons.join("；") || "无记录"}`,
   ]);
@@ -203,7 +289,7 @@ export function buildKeyframeRefinePrompt(input: {
   return [
     "【本图是「精修关键帧总图」，不是重新生成】",
     `本次提交的逻辑参考共 ${input.referenceCount} 项；其中前 ${plan.history.length} 项是这个分镜的历史关键帧版本（按时间从旧到新），每项的驳回原因与编号一一对应（若文末有系统打包附件清单，以清单里的附件编号为准）：`,
-    ...historyLines,
+    ...historyLines(plan),
     archivedLines.length > 0 ? "更早的历史版本（未附图，但同样不得重犯）：" : "",
     ...archivedLines,
     "",
@@ -235,11 +321,52 @@ export function buildKeyframeRefinePrompt(input: {
   ].filter(Boolean).join("\n");
 }
 
+/** 单格精修：只重画被点名的那一格，其余三格由系统原位贴回。 */
+export function buildPanelRefinePrompt(input: {
+  shot: Shot;
+  plan: KeyframeRefinePlan;
+  panel: KeyframePanelId;
+  referenceCount: number;
+}): string {
+  const base = input.plan.history.find((entry) => entry.isBase) ?? input.plan.history[input.plan.history.length - 1]!;
+  const reasons = [...input.plan.history.flatMap((entry) => entry.reasons), ...input.plan.extraReasons];
+  const label = panelLabel(input.panel);
+  const original = input.shot.keyframePrompt.trim();
+  return [
+    `【本次只精修一个分格：${label}】`,
+    `本次共 ${input.referenceCount} 项参考。第 1 项是底图里「${label}」这一格的裁切放大图：请以它为基础，只重画这一格的画面。`,
+    ...input.plan.history.map((entry) => `紧接着的历史档案：第 ${entry.referenceIndex + 1} 项 = ${entry.label}（整版总图，仅供避免历史错误，不要照抄整图布局）`),
+    `本次整版底图 = ${base.label}；其余三格不会被重画，系统会把这一格的结果原位贴回底图。`,
+    "",
+    `# 这一格（${label}）必须修复的问题`,
+    ...reasons.map((reason, index) => `${index + 1}. ${reason}`),
+    "",
+    "# 这一格必须保持",
+    "- 与裁切底图相同的机位、景别、构图、人物身份、服装、光线方向与画风；只改被点名的问题，其余细节保持一致",
+    "- 只输出这一格的画面：画幅比例与裁切底图一致，不要输出四宫格、拼贴、分隔线或面板标签",
+    "- 画面中不出现文字、编号、箭头、水印或品牌标识；只有剧情明确要求、且真实存在于标牌/屏幕/道具上的文字可以出现",
+    "",
+    "# 历史档案与驳回理由（逐版对照，不得重犯）",
+    ...input.plan.history.flatMap((entry) => [
+      `- ${entry.label}（生成时间 ${entry.createdAt}）`,
+      ...entry.reasons.map((reason) => `    驳回理由：${reason}`),
+    ]),
+    input.plan.archivedWithoutImage.length > 0
+      ? `- 更早版本（未附图）：${input.plan.archivedWithoutImage.map((entry) => `第${entry.version}版 ${entry.reasons.join("；")}`).join("；")}`
+      : "",
+    "",
+    `# 原关键帧设计（用于校对「${label}」这一格的剧情意图，不要据此改动其它格）`,
+    original,
+  ].filter(Boolean).join("\n");
+}
+
 export function createKeyframeRefineJob(input: {
   shotId: string;
   assetId?: string;
   profileId?: string;
   historyLimit?: number;
+  /** auto = 按驳回理由自动判断单格；whole = 整图精修；也可直接指定某一格 */
+  panel?: KeyframePanelChoice;
 }): KeyframeRefineResult {
   const shot = getShot(input.shotId);
   if (!shot) return { ok: false, status: 404, error: { code: "SHOT_NOT_FOUND", message: "分镜不存在" } };
@@ -258,7 +385,7 @@ export function createKeyframeRefineJob(input: {
     };
   }
 
-  const baseAsset = getAsset(plan.baseAssetId);
+  const baseAsset: Asset | undefined = getAsset(plan.baseAssetId);
   if (!baseAsset?.path) {
     return { ok: false, status: 409, error: { code: "KEYFRAME_BASE_FILE_MISSING", message: "精修底图的文件已丢失，无法执行。" } };
   }
@@ -269,27 +396,68 @@ export function createKeyframeRefineJob(input: {
     return {
       ok: false,
       status: 409,
-      error: {
-        code: "ASSET_REF_NOT_READY",
-        message: `本分镜引用的资产尚未就绪：${list}。请先批准对应资产，或解除该引用后再精修。`,
-      },
+      error: { code: "ASSET_REF_NOT_READY", message: `本分镜引用的资产尚未就绪：${list}。请先批准对应资产，或解除该引用后再精修。` },
     };
   }
 
-  const historyReferences: GenerationReference[] = plan.history.map((entry) => {
-    const asset = getAsset(entry.assetId);
-    return {
-      role: HISTORY_ROLE,
-      path: asset?.path,
-      title: entry.label,
-      itemType: HISTORY_ITEM_TYPE,
-      assetKind: "image",
-      logicalId: entry.assetId,
-    };
-  }).filter((reference) => Boolean(reference.path));
+  const reasonsForPanel = [...plan.history.flatMap((entry) => entry.reasons), ...plan.extraReasons];
+  const requestedPanel = input.panel ?? "auto";
+  const resolvedPanel: KeyframePanelId | "whole" = requestedPanel === "whole"
+    ? "whole"
+    : requestedPanel === "auto"
+      ? detectPanelFromReasons(reasonsForPanel) ?? "whole"
+      : requestedPanel;
+
+  // 单格精修：先把目标格裁出来当底图，其余三格完全不动。
+  let rect: PanelRect | undefined;
+  let panelCropPath: string | undefined;
+  if (resolvedPanel !== "whole") {
+    const width = Number(baseAsset.width ?? 0);
+    const height = Number(baseAsset.height ?? 0);
+    if (!width || !height) {
+      return { ok: false, status: 409, error: { code: "KEYFRAME_BASE_SIZE_UNKNOWN", message: "底图尺寸未知，无法按格精修；请改用整图精修。" } };
+    }
+    rect = panelRect(width, height, resolvedPanel);
+    const cropDir = join(dirname(baseAsset.path), "panel-refine");
+    mkdirSync(cropDir, { recursive: true });
+    panelCropPath = join(cropDir, `${plan.baseAssetId}-${resolvedPanel}-${Date.now()}.png`);
+    const cropped = cropRefinePanel(baseAsset.path, rect, panelCropPath);
+    if (!cropped.ok) {
+      return { ok: false, status: 500, error: { code: "KEYFRAME_PANEL_CROP_FAILED", message: `裁切目标分格失败：${cropped.error}` } };
+    }
+  }
+
+  const historyReferences: GenerationReference[] = plan.history
+    .map((entry) => {
+      const asset = getAsset(entry.assetId);
+      return {
+        role: HISTORY_ROLE,
+        path: asset?.path,
+        title: entry.label,
+        itemType: HISTORY_ITEM_TYPE,
+        assetKind: "image",
+        logicalId: entry.assetId,
+      } satisfies GenerationReference;
+    })
+    .filter((reference) => Boolean(reference.path));
+
+  const panelReference: GenerationReference | undefined = resolvedPanel !== "whole" && panelCropPath
+    ? {
+        role: "keyframe-panel-base",
+        path: panelCropPath,
+        title: `本格底图（${panelLabel(resolvedPanel)}）`,
+        itemType: "keyframe-panel-base",
+        assetKind: "image",
+        logicalId: `${plan.baseAssetId}:${resolvedPanel}`,
+      }
+    : undefined;
 
   const seen = new Set<string>();
-  const references = [...historyReferences, ...referencePlan.references].filter((reference) => {
+  const references = [
+    ...(panelReference ? [panelReference] : []),
+    ...historyReferences,
+    ...referencePlan.references,
+  ].filter((reference) => {
     const key = reference.path ?? reference.url ?? `${reference.role}-${reference.title ?? ""}`;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -305,7 +473,9 @@ export function createKeyframeRefineJob(input: {
     capability: "image",
     requestedProfileId: input.profileId,
   });
-  const prompt = buildKeyframeRefinePrompt({ shot, plan, aspectRatio, referenceCount: references.length })
+  const prompt = (resolvedPanel !== "whole"
+    ? buildPanelRefinePrompt({ shot, plan, panel: resolvedPanel, referenceCount: references.length })
+    : buildKeyframeRefinePrompt({ shot, plan, aspectRatio, referenceCount: references.length }))
     + buildImageReferenceContract(references)
     + composeAvoidBlock("shot", shot.id, "image").block;
   const negativePrompt = [
@@ -325,8 +495,8 @@ export function createKeyframeRefineJob(input: {
       referenceImages: references,
       options: {
         taskRole: "keyframe-image",
-        aspectRatio,
-        refineMode: "edit-from-keyframe-history",
+        aspectRatio: resolvedPanel !== "whole" && rect ? `${rect.width}:${rect.height}` : aspectRatio,
+        refineMode: resolvedPanel === "whole" ? "edit-from-keyframe-history" : "edit-single-panel-from-history",
         refineFromAssetId: plan.baseAssetId,
         refineHistory: plan.history.map((entry) => ({
           assetId: entry.assetId,
@@ -335,6 +505,19 @@ export function createKeyframeRefineJob(input: {
           reasons: entry.reasons,
         })),
         refineReasons: plan.history.flatMap((entry) => entry.reasons),
+        ...(resolvedPanel !== "whole" && rect
+          ? {
+              panelRefine: {
+                panel: resolvedPanel,
+                label: panelLabel(resolvedPanel),
+                baseAssetId: plan.baseAssetId,
+                basePath: baseAsset.path,
+                rect,
+                outputWidth: Number(baseAsset.width ?? 0),
+                outputHeight: Number(baseAsset.height ?? 0),
+              },
+            }
+          : {}),
       },
     },
   });
@@ -342,6 +525,8 @@ export function createKeyframeRefineJob(input: {
   return {
     ok: true,
     job: created.job,
+    panel: resolvedPanel,
+    panelRect: rect,
     plan,
     referenceCount: references.length,
     referencePacking: created.referencePacking,

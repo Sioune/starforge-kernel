@@ -18,8 +18,9 @@ import { approveAssetDesignBrief, approveAssetItem, getAssetItem } from "../asse
 import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { packReferenceBundle, type ReferencePackingPreview } from "../shots/reference-packer.ts";
+import { pasteRefinePanel } from "../shots/keyframe-refine.ts";
 import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
@@ -464,6 +465,34 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
   let assetId: string | null = null;
   let storage: { path: string; originalPath?: string; error?: string } | undefined;
   if (output.kind === "file" && output.path) {
+    // 单格精修：模型只重画了目标格，这里把它原位贴回底图，得到「只有该格变化」的整版总图。
+    const panelRefine = (fromJson<WorkerRequest>(job.input_json, { prompt: "" }).options?.panelRefine ?? null) as
+      | {
+          panel?: string;
+          label?: string;
+          baseAssetId?: string;
+          basePath?: string;
+          rect?: { left: number; top: number; width: number; height: number };
+          outputWidth?: number;
+          outputHeight?: number;
+        }
+      | null;
+    if (job.capability === "image" && panelRefine?.basePath && panelRefine.rect) {
+      const panelPath = output.path;
+      const compositePath = join(dirname(panelPath), `${basename(panelPath, extname(panelPath))}-composite.png`);
+      const composed = pasteRefinePanel(panelRefine.basePath, panelPath, compositePath, panelRefine.rect);
+      if (!composed.ok) {
+        failJob(job, "PANEL_REFINE_COMPOSE_FAILED", `单格精修回贴失败：${composed.error}`);
+        return;
+      }
+      output.path = compositePath;
+      output.width = panelRefine.outputWidth ?? output.width;
+      output.height = panelRefine.outputHeight ?? output.height;
+      output.raw = {
+        ...(output.raw ?? {}),
+        panelRefine: { panel: panelRefine.panel, label: panelRefine.label, panelPath },
+      };
+    }
     const bytes = (() => {
       try {
         return readFileSync(output.path);
