@@ -78,6 +78,9 @@ import {
   deleteCharacterLabel, ensureCharacterLabels, getCharacterLabel, listCharacterLabels, upsertCharacterLabel,
 } from "./assembly/character-labels.ts";
 import {
+  clearRecapSegment, listRecapSegments, queueRecapRender, RECAP_KINDS, type RecapKind,
+} from "./assembly/recap.ts";
+import {
   buildImageReferenceContract, buildVideoCharacterCountContract, buildVideoCharacterIdentityContract,
   buildVideoCharacterIdentityNegative, planShotReferences,
   VIDEO_CHARACTER_DUPLICATION_NEGATIVE,
@@ -103,7 +106,7 @@ import {
 } from "./episodes/episode-management.ts";
 import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } from "./reference-host.ts";
 import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
-import { ASSET_DIR, ensureProjectDirectories, newId, projectAssetDir } from "./db.ts";
+import { ASSET_DIR, ensureProjectDirectories, get, newId, projectAssetDir, run } from "./db.ts";
 import { summarizeCosts } from "./costs.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
@@ -1694,6 +1697,76 @@ api.delete("/assemblies/:id/character-labels/:labelId", (c) => {
   const label = getCharacterLabel(c.req.param("labelId"));
   if (!label || label.dramaId !== dramaId) return fail(c as never, 404, "CHARACTER_LABEL_NOT_FOUND", "人物标注不存在");
   deleteCharacterLabel(label.id);
+  return c.json({ ok: true });
+});
+
+/** 片头片尾（前情回顾 / 下集预告）：按总装所属剧集读写。 */
+function episodeIdForAssembly(assemblyId: string): string | null {
+  const assembly = getAssembly(assemblyId);
+  return assembly?.episodeId ?? null;
+}
+
+api.get("/assemblies/:id/recaps", (c) => {
+  const episodeId = episodeIdForAssembly(c.req.param("id"));
+  if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const options = get<{ include_recap: number; include_preview: number }>(
+    "SELECT include_recap, include_preview FROM assemblies WHERE id=?", c.req.param("id"),
+  );
+  return c.json({
+    ok: true,
+    segments: listRecapSegments(episodeId),
+    includeRecap: Boolean(options?.include_recap),
+    includePreview: Boolean(options?.include_preview),
+  });
+});
+
+api.get("/assemblies/:id/recaps/:kind/file", async (c) => {
+  const episodeId = episodeIdForAssembly(c.req.param("id"));
+  if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const kind = c.req.param("kind") as RecapKind;
+  if (!RECAP_KINDS.includes(kind)) return fail(c as never, 400, "RECAP_KIND_INVALID", "未知的片头片尾类型");
+  const row = get<{ output_path: string | null }>(
+    "SELECT output_path FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind,
+  );
+  if (!row?.output_path) return fail(c as never, 404, "RECAP_NOT_FOUND", "片头片尾还没生成");
+  const buffer = await readFile(row.output_path).catch(() => null);
+  if (!buffer) return fail(c as never, 404, "RECAP_FILE_MISSING", "片头片尾文件不存在，请重新生成");
+  return new Response(buffer, { headers: { "content-type": "video/mp4", "cache-control": "no-store" } });
+});
+
+api.post("/assemblies/:id/recaps/:kind/generate", async (c) => {
+  const episodeId = episodeIdForAssembly(c.req.param("id"));
+  if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const kind = c.req.param("kind") as RecapKind;
+  if (!RECAP_KINDS.includes(kind)) return fail(c as never, 400, "RECAP_KIND_INVALID", "未知的片头片尾类型");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const result = queueRecapRender(episodeId, kind, body as never);
+  if (!result.ok) return fail(c as never, 409, "RECAP_BLOCKED", result.error);
+  return c.json({ ok: true, segment: result.segment });
+});
+
+api.delete("/assemblies/:id/recaps/:kind", (c) => {
+  const episodeId = episodeIdForAssembly(c.req.param("id"));
+  if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const kind = c.req.param("kind") as RecapKind;
+  if (!RECAP_KINDS.includes(kind)) return fail(c as never, 400, "RECAP_KIND_INVALID", "未知的片头片尾类型");
+  clearRecapSegment(episodeId, kind);
+  return c.json({ ok: true });
+});
+
+api.patch("/assemblies/:id/recap-options", async (c) => {
+  const episodeId = episodeIdForAssembly(c.req.param("id"));
+  if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { includeRecap?: boolean; includePreview?: boolean };
+  const current = get<{ include_recap: number; include_preview: number }>(
+    "SELECT include_recap, include_preview FROM assemblies WHERE id=?", c.req.param("id"),
+  );
+  run(
+    "UPDATE assemblies SET include_recap=?, include_preview=?, updated_at=? WHERE id=?",
+    body.includeRecap === undefined ? (current?.include_recap ?? 0) : body.includeRecap ? 1 : 0,
+    body.includePreview === undefined ? (current?.include_preview ?? 0) : body.includePreview ? 1 : 0,
+    new Date().toISOString(), c.req.param("id"),
+  );
   return c.json({ ok: true });
 });
 

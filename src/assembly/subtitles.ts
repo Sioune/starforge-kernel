@@ -7,6 +7,7 @@ import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
 import type { AssemblyClip } from "./assembly.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
+import { mergeRecapSegments } from "./recap.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
@@ -704,6 +705,8 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     throw new Error(`字幕版成片时长 ${durationMs}ms 与无字幕母版 ${totalDurationMs}ms 不一致`);
   }
   if (!audio) throw new Error("字幕版成片缺少音轨");
+  // 勾选片头片尾时，把前情回顾/下集预告拼到最前与最后，交付版另存为 _交付版。
+  const finalOutputPath = await mergeRecapSegments(assembly.id, assembly.episode_id, outputPath);
   const decoded = spawnSync(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",

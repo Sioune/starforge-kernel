@@ -337,6 +337,8 @@ ensureColumn("jobs", "prioritized_at", "prioritized_at TEXT");
 ensureColumn("assembly_renders", "priority", "priority INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assembly_renders", "prioritized_at", "prioritized_at TEXT");
 ensureColumn("assembly_subtitle_tracks", "priority", "priority INTEGER NOT NULL DEFAULT 0");
+ensureColumn("assemblies", "include_recap", "include_recap INTEGER NOT NULL DEFAULT 0");
+ensureColumn("assemblies", "include_preview", "include_preview INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assembly_subtitle_tracks", "prioritized_at", "prioritized_at TEXT");
 
 // 发行平台必须明确记录实际上传的是无字幕母版还是内嵌字幕版。

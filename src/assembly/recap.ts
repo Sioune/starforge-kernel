@@ -1,0 +1,337 @@
+import { spawn } from "node:child_process";
+
+import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { all, DATA_DIR, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
+import { findKuaishouPoster } from "../distribution/posters.ts";
+
+/** 片头片尾类型：前情回顾 / 下集预告。 */
+export type RecapKind = "recap" | "preview";
+export type RecapStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
+
+export type RecapConfig = {
+  /** 每张关键帧停留时长（毫秒），也就是卡点节拍。 */
+  beatMs: number;
+  /** 片头封面停留时长（毫秒）；0 表示不插封面。 */
+  coverMs: number;
+  /** 封面淡入淡出时长（毫秒）。 */
+  fadeMs: number;
+};
+
+export const DEFAULT_RECAP_CONFIG: RecapConfig = { beatMs: 500, coverMs: 1100, fadeMs: 300 };
+export const RECAP_KINDS: readonly RecapKind[] = ["recap", "preview"];
+export const BGM_DIR = join(DATA_DIR, "assets", "bgm");
+
+type RecapRow = {
+  id: string;
+  drama_id: string;
+  episode_id: string;
+  kind: RecapKind;
+  source_episode_id: string | null;
+  status: RecapStatus;
+  progress: number | null;
+  config_json: string;
+  output_path: string | null;
+  error_json: string | null;
+  created_at: string;
+  updated_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+};
+
+export type RecapSegment = {
+  id: string;
+  dramaId: string;
+  episodeId: string;
+  kind: RecapKind;
+  sourceEpisodeId: string | null;
+  sourceEpisodeCode: string;
+  sourceEpisodeTitle: string;
+  status: RecapStatus;
+  progress: number | null;
+  config: RecapConfig;
+  frameCount: number;
+  fileName: string | null;
+  exists: boolean;
+  durationMs: number;
+  error: { code: string; message: string } | null;
+  createdAt: string;
+  updatedAt: string;
+};
+
+function normalizeConfig(value: Partial<RecapConfig> | null | undefined): RecapConfig {
+  const clamp = (input: unknown, min: number, max: number, fallback: number) => {
+    const n = Number(input);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(n)));
+  };
+  return {
+    beatMs: clamp(value?.beatMs, 200, 2000, DEFAULT_RECAP_CONFIG.beatMs),
+    coverMs: clamp(value?.coverMs, 0, 4000, DEFAULT_RECAP_CONFIG.coverMs),
+    fadeMs: clamp(value?.fadeMs, 0, 1200, DEFAULT_RECAP_CONFIG.fadeMs),
+  };
+}
+
+/** 约定式 BGM：放 data/assets/bgm/<kind>.(mp3|m4a|wav|aac) 即可自动取用。 */
+export function resolveBgmPath(kind: RecapKind): string | null {
+  if (!existsSync(BGM_DIR)) return null;
+  const files = readdirSync(BGM_DIR);
+  for (const ext of ["mp3", "m4a", "wav", "aac", "ogg"]) {
+    const hit = files.find((name) => name.toLowerCase() === `${kind}.${ext}`);
+    if (hit) return join(BGM_DIR, hit);
+  }
+  return null;
+}
+
+function episodeRow(id: string) {
+  return get<{ id: string; drama_id: string; code: string; title: string; ord: number }>(
+    "SELECT id, drama_id, code, title, ord FROM episodes WHERE id=?", id,
+  );
+}
+
+/** 上一集（前情）或下一集（预告）；不存在时返回 null。 */
+function sourceEpisodeFor(episodeId: string, kind: RecapKind) {
+  const episode = episodeRow(episodeId);
+  if (!episode) return null;
+  const offset = kind === "recap" ? -1 : 1;
+  return get<{ id: string; drama_id: string; code: string; title: string; ord: number }>(
+    "SELECT id, drama_id, code, title, ord FROM episodes WHERE drama_id=? AND ord=?",
+    episode.drama_id, episode.ord + offset,
+  ) ?? null;
+}
+
+/** 取源集每个分镜的优选关键帧总图，按分镜顺序。 */
+export function recapFrames(episodeId: string) {
+  const rows = all<{ shot_code: string; title: string; asset_id: string; path: string }>(
+    `SELECT s.code AS shot_code, s.title AS title, a.id AS asset_id, a.path AS path
+       FROM shots s
+       JOIN assets a ON a.shot_id = s.id AND a.kind='image' AND a.selected=1
+      WHERE s.episode_id=?
+      ORDER BY s.ord ASC`,
+    episodeId,
+  );
+  return rows.filter((row) => row.path && existsSync(row.path));
+}
+
+function canvasFor(episodeId: string): { width: number; height: number; fps: number } {
+  const row = get<{ canvas_width: number; canvas_height: number; fps: number }>(
+    `SELECT canvas_width, canvas_height, fps FROM assemblies WHERE episode_id=? ORDER BY updated_at DESC LIMIT 1`,
+    episodeId,
+  );
+  return {
+    width: row?.canvas_width && row.canvas_width > 0 ? row.canvas_width : 1080,
+    height: row?.canvas_height && row.canvas_height > 0 ? row.canvas_height : 1440,
+    fps: row?.fps && row.fps > 0 ? row.fps : 24,
+  };
+}
+
+export function recapPlan(episodeId: string, kind: RecapKind) {
+  const episode = episodeRow(episodeId);
+  if (!episode) return { ok: false as const, error: "剧集不存在" };
+  const source = sourceEpisodeFor(episodeId, kind);
+  if (!source) {
+    return { ok: false as const, error: kind === "recap" ? "本集是第一集，没有上一集可用于前情回顾" : "本集是最后一集，没有下一集可用于下集预告" };
+  }
+  const frames = recapFrames(source.id);
+  const cover = findKuaishouPoster(source.code, source.title);
+  return {
+    ok: true as const,
+    episode,
+    source,
+    frames,
+    cover: cover?.exists ? cover : null,
+    bgmPath: resolveBgmPath(kind),
+    canvas: canvasFor(episode.id),
+  };
+}
+
+function rowToSegment(row: RecapRow): RecapSegment {
+  const source = row.source_episode_id ? episodeRow(row.source_episode_id) : null;
+  const config = normalizeConfig(fromJson<Partial<RecapConfig>>(row.config_json, {}));
+  const frames = row.source_episode_id ? recapFrames(row.source_episode_id) : [];
+  const coverMs = config.coverMs;
+  const durationMs = coverMs + frames.length * config.beatMs;
+  return {
+    id: row.id,
+    dramaId: row.drama_id,
+    episodeId: row.episode_id,
+    kind: row.kind,
+    sourceEpisodeId: row.source_episode_id,
+    sourceEpisodeCode: source?.code ?? "",
+    sourceEpisodeTitle: source?.title ?? "",
+    status: row.status,
+    progress: row.progress,
+    config,
+    frameCount: frames.length,
+    fileName: row.output_path ? row.output_path.split(/[\\/]/u).pop() ?? null : null,
+    exists: Boolean(row.output_path && existsSync(row.output_path)),
+    durationMs,
+    error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function listRecapSegments(episodeId: string): RecapSegment[] {
+  return all<RecapRow>(
+    "SELECT * FROM assembly_recaps WHERE episode_id=? ORDER BY kind ASC", episodeId,
+  ).map(rowToSegment);
+}
+
+export function getRecapSegment(episodeId: string, kind: RecapKind): RecapSegment | null {
+  const row = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
+  return row ? rowToSegment(row) : null;
+}
+
+/** 生成或更新一段片头片尾任务（排队渲染）。 */
+export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Partial<RecapConfig>) {
+  const plan = recapPlan(episodeId, kind);
+  if (!plan.ok) return { ok: false as const, error: plan.error };
+  if (plan.frames.length === 0) {
+    return { ok: false as const, error: `《${plan.source.code} ${plan.source.title}》还没有优选的关键帧总图，无法生成` };
+  }
+  const normalized = normalizeConfig({ ...DEFAULT_RECAP_CONFIG, ...config });
+  const existing = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
+  const now = nowIso();
+  const id = existing?.id ?? newId("rcp");
+  if (existing) {
+    run(
+      `UPDATE assembly_recaps SET source_episode_id=?, status='queued', progress=0, config_json=?, error_json=NULL,
+              output_path=NULL, updated_at=?, started_at=NULL, finished_at=NULL WHERE id=?`,
+      plan.source.id, toJson(normalized), now, id,
+    );
+  } else {
+    run(
+      `INSERT INTO assembly_recaps
+         (id, drama_id, episode_id, kind, source_episode_id, status, progress, config_json, created_at, updated_at)
+       VALUES (?,?,?,?,?,'queued',0,?,?,?)`,
+      id, plan.episode.drama_id, episodeId, kind, plan.source.id, toJson(normalized), now, now,
+    );
+  }
+  return { ok: true as const, segment: getRecapSegment(episodeId, kind)! };
+}
+
+export function clearRecapSegment(episodeId: string, kind: RecapKind) {
+  run("DELETE FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
+  return { ok: true as const };
+}
+
+function runFfmpeg(args: string[]): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(FFMPEG_EXECUTABLE, args, { windowsHide: true });
+    let stderr = "";
+    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim().split("\n").slice(-6).join(" ") || `ffmpeg 退出码 ${code}`));
+    });
+  });
+}
+
+async function renderRecap(row: RecapRow): Promise<void> {
+  const plan = recapPlan(row.episode_id, row.kind);
+  if (!plan.ok) throw new Error(plan.error);
+  const config = normalizeConfig(fromJson<Partial<RecapConfig>>(row.config_json, {}));
+  const { width, height, fps } = plan.canvas;
+  const beatSec = config.beatMs / 1000;
+  const coverSec = plan.cover && config.coverMs > 0 ? config.coverMs / 1000 : 0;
+  const fadeSec = Math.min(config.fadeMs / 1000, Math.max(0, coverSec / 2));
+
+  const inputs: string[] = [];
+  const filters: string[] = [];
+  let index = 0;
+  const template = (inLabel: string, outLabel: string, extra = "") =>
+    `${inLabel}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p${extra}${outLabel}`;
+
+  if (coverSec > 0 && plan.cover) {
+    inputs.push("-loop", "1", "-t", coverSec.toFixed(3), "-i", plan.cover.path);
+    const extra = fadeSec > 0 ? `,fade=t=in:st=0:d=${fadeSec.toFixed(3)},fade=t=out:st=${(coverSec - fadeSec).toFixed(3)}:d=${fadeSec.toFixed(3)}` : "";
+    filters.push(template(`[${index}:v]`, `[v${index}]`, extra));
+    index += 1;
+  }
+  for (const frame of plan.frames) {
+    inputs.push("-loop", "1", "-t", beatSec.toFixed(3), "-i", frame.path);
+    filters.push(template(`[${index}:v]`, `[v${index}]`));
+    index += 1;
+  }
+  const totalSec = coverSec + plan.frames.length * beatSec;
+  filters.push(`${Array.from({ length: index }, (_, i) => `[v${i}]`).join("")}concat=n=${index}:v=1:a=0[vout]`);
+
+  const outputDir = join(projectAssetDir(row.drama_id), "recaps");
+  mkdirSync(outputDir, { recursive: true });
+  const stamp = nowIso().replace(/[-:TZ.]/gu, "").slice(0, 14);
+  const outputPath = join(outputDir, `${plan.source.code}_${row.kind}_${stamp}.mp4`);
+
+  const bgmPath = plan.bgmPath;
+  const args = ["-hide_banner", "-y", ...inputs];
+  if (bgmPath) args.push("-stream_loop", "-1", "-i", bgmPath);
+  args.push("-filter_complex", filters.join(";"), "-map", "[vout]");
+  if (bgmPath) {
+    args.push("-map", `${index}:a`, "-t", totalSec.toFixed(3), "-af", `afade=t=out:st=${Math.max(0, totalSec - 0.5).toFixed(3)}:d=0.5`);
+  } else {
+    args.push("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", `${index}:a`, "-t", totalSec.toFixed(3));
+  }
+  args.push(
+    "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", String(fps),
+    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputPath,
+  );
+  await runFfmpeg(args);
+  run(
+    `UPDATE assembly_recaps SET status='succeeded', progress=1, output_path=?, error_json=NULL,
+            updated_at=?, finished_at=? WHERE id=?`,
+    outputPath, nowIso(), nowIso(), row.id,
+  );
+}
+
+export async function tickRecapRender(): Promise<{ did: boolean; id?: string; status?: RecapStatus }> {
+  const active = get<RecapRow>("SELECT * FROM assembly_recaps WHERE status='running' LIMIT 1");
+  if (active) return { did: false };
+  const queued = get<RecapRow>("SELECT * FROM assembly_recaps WHERE status='queued' ORDER BY updated_at ASC LIMIT 1");
+  if (!queued) return { did: false };
+  run("UPDATE assembly_recaps SET status='running', progress=0.15, started_at=?, updated_at=? WHERE id=?", nowIso(), nowIso(), queued.id);
+  try {
+    await renderRecap(queued);
+    return { did: true, id: queued.id, status: "succeeded" };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    run(
+      "UPDATE assembly_recaps SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=?",
+      toJson({ code: "RECAP_RENDER_FAILED", message }), nowIso(), nowIso(), queued.id,
+    );
+    return { did: true, id: queued.id, status: "failed" };
+  }
+}
+
+/**
+ * 按总装勾选，把前情回顾/下集预告拼到成片最前与最后。
+ * 没有勾选或对应段落未生成时原样返回。
+ */
+export async function mergeRecapSegments(assemblyId: string, episodeId: string, mainPath: string): Promise<string> {
+  const options = get<{ include_recap: number; include_preview: number }>(
+    "SELECT include_recap, include_preview FROM assemblies WHERE id=?", assemblyId,
+  );
+  const parts: string[] = [];
+  if (options?.include_recap) {
+    const recap = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind='recap'", episodeId);
+    if (recap?.output_path && existsSync(recap.output_path)) parts.push(recap.output_path);
+  }
+  parts.push(mainPath);
+  if (options?.include_preview) {
+    const preview = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind='preview'", episodeId);
+    if (preview?.output_path && existsSync(preview.output_path)) parts.push(preview.output_path);
+  }
+  if (parts.length <= 1) return mainPath;
+  const listPath = join(mainPath.replace(/[^\\/]+$/u, ""), `concat-${newId("lst")}.txt`);
+  writeFileSync(listPath, parts.map((p) => `file '${p.replace(/'/gu, "'\\''")}'`).join("\n"), "utf8");
+  const mergedPath = mainPath.replace(/(\.[a-z0-9]+)$/iu, "_交付版$1");
+  try {
+    await runFfmpeg(["-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", mergedPath]);
+  } catch (error) {
+    try { unlinkSync(listPath); } catch {}
+    throw new Error(`片头片尾拼接失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+  try { unlinkSync(listPath); } catch {}
+  return mergedPath;
+}

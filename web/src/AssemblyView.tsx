@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile } from "./api.ts";
+import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 
 function statusLabel(status: string): string {
@@ -327,6 +327,10 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [characterLabels, setCharacterLabels] = useState<CharacterLabel[]>([]);
   const [labelBusy, setLabelBusy] = useState("");
   const [labelFeedback, setLabelFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
+  const [recapSegments, setRecapSegments] = useState<RecapSegment[]>([]);
+  const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false });
+  const [recapBusy, setRecapBusy] = useState("");
+  const [recapFeedback, setRecapFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
   const seekingRef = useRef(false);
@@ -370,6 +374,50 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     }
   };
   useEffect(() => { void loadCharacterLabels(); }, [assemblyId]);
+
+  const loadRecaps = async () => {
+    try {
+      const result = await api.recaps(assemblyId);
+      setRecapSegments(result.segments);
+      setRecapOptions({ includeRecap: result.includeRecap, includePreview: result.includePreview });
+    } catch (e) {
+      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  useEffect(() => { void loadRecaps(); }, [assemblyId]);
+  const recapRunning = recapSegments.some((item) => item.status === "queued" || item.status === "running");
+  useEffect(() => {
+    if (!recapRunning) return;
+    const timer = window.setInterval(() => { void loadRecaps(); }, 3000);
+    return () => window.clearInterval(timer);
+  }, [recapRunning, assemblyId]);
+
+  const generateRecap = async (kind: RecapKind) => {
+    setRecapBusy(kind);
+    setRecapFeedback(null);
+    try {
+      const result = await api.generateRecap(assemblyId, kind);
+      setRecapFeedback({
+        kind: "success",
+        text: `${kind === "recap" ? "前情回顾" : "下集预告"}已排队：取材 ${result.segment.sourceEpisodeCode} 的 ${result.segment.frameCount} 张关键帧，约 ${(result.segment.durationMs / 1000).toFixed(1)} 秒。`,
+      });
+      await loadRecaps();
+    } catch (e) {
+      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setRecapBusy("");
+    }
+  };
+
+  const toggleRecap = async (kind: RecapKind, checked: boolean) => {
+    const next = { ...recapOptions, ...(kind === "recap" ? { includeRecap: checked } : { includePreview: checked }) };
+    setRecapOptions(next);
+    try {
+      await api.setRecapOptions(assemblyId, { includeRecap: next.includeRecap, includePreview: next.includePreview });
+    } catch (e) {
+      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    }
+  };
 
   const patchCharacterLabel = (id: string, patch: Partial<CharacterLabel>) => {
     setCharacterLabels((current) => current.map((label) => (label.id === id ? { ...label, ...patch } : label)));
@@ -1595,6 +1643,56 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
           <button className="primary" disabled={aiBusy || !aiInput.trim()} onClick={() => void sendAi()}>
             {aiBusy ? "分析中…" : "发送给 AI"}
           </button>
+        </div>
+      </div>
+
+      <div className="card assembly-recap-card">
+        <div className="assembly-subtitle-head">
+          <div>
+            <span className="assembly-subtitle-kicker">POST PRODUCTION · RECAP & PREVIEW</span>
+            <h2>片头片尾</h2>
+            <div className="hint">用上一集／下一集的优选关键帧总图做卡点快闪，配封面过渡和约定 BGM；勾选后烧录字幕成片时会自动拼到最前与最后。</div>
+          </div>
+        </div>
+        {recapFeedback && (
+          <div className={`assembly-subtitle-feedback is-${recapFeedback.kind}`} role="status">{recapFeedback.text}</div>
+        )}
+        <div className="assembly-recap-grid">
+          {(["recap", "preview"] as const).map((kind) => {
+            const segment = recapSegments.find((item) => item.kind === kind);
+            const label = kind === "recap" ? "前情回顾" : "下集预告";
+            const include = kind === "recap" ? recapOptions.includeRecap : recapOptions.includePreview;
+            return (
+              <div key={kind} className="assembly-recap-item">
+                <div className="assembly-recap-item-head">
+                  <strong>{label}</strong>
+                  {segment && (
+                    <span className={`tag ${segment.status === "succeeded" ? "ok" : segment.status === "failed" ? "err" : "warn"}`}>
+                      {{ draft: "未生成", queued: "排队中", running: "生成中", succeeded: "已就绪", failed: "失败" }[segment.status]}
+                    </span>
+                  )}
+                </div>
+                <div className="hint">
+                  {segment
+                    ? `取材 ${segment.sourceEpisodeCode} ${segment.sourceEpisodeTitle} · ${segment.frameCount} 张关键帧 · 约 ${(segment.durationMs / 1000).toFixed(1)} 秒`
+                    : kind === "recap" ? "还没有生成（取材上一集）" : "还没有生成（取材下一集）"}
+                </div>
+                <div className="row">
+                  <button disabled={recapBusy !== "" || segment?.status === "running" || segment?.status === "queued"} onClick={() => void generateRecap(kind)}>
+                    {recapBusy === kind || segment?.status === "queued" || segment?.status === "running" ? "生成中…" : segment ? "重新生成" : "生成"}
+                  </button>
+                  {segment?.exists && (
+                    <a className="assembly-download" href={`/api/assemblies/${assemblyId}/recaps/${kind}/file`} target="_blank" rel="noreferrer">预览</a>
+                  )}
+                  <label className="assembly-recap-toggle">
+                    <input type="checkbox" checked={include} disabled={!segment?.exists} onChange={(e) => void toggleRecap(kind, e.target.checked)} />
+                    加入成片
+                  </label>
+                </div>
+                {segment?.error && <div className="err-box">{segment.error.message}</div>}
+              </div>
+            );
+          })}
         </div>
       </div>
 

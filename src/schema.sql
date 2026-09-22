@@ -577,3 +577,22 @@ CREATE TABLE IF NOT EXISTS character_labels (
   UNIQUE (drama_id, character_name)
 );
 CREATE INDEX IF NOT EXISTS idx_character_labels_drama ON character_labels(drama_id);
+
+-- 总装片头片尾：前情回顾 / 下集预告（关键帧快闪 + 卡点 BGM + 封面过渡）。
+CREATE TABLE IF NOT EXISTS assembly_recaps (
+  id                TEXT PRIMARY KEY,
+  drama_id          TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  episode_id        TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  kind              TEXT NOT NULL, -- recap | preview
+  source_episode_id TEXT REFERENCES episodes(id) ON DELETE SET NULL,
+  status            TEXT NOT NULL DEFAULT 'draft', -- draft | queued | running | succeeded | failed
+  progress          REAL,
+  config_json       TEXT NOT NULL DEFAULT '{}',
+  output_path       TEXT,
+  error_json        TEXT,
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL,
+  started_at        TEXT,
+  finished_at       TEXT,
+  UNIQUE (episode_id, kind)
+);

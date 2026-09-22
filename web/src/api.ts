@@ -755,6 +755,17 @@ export type CharacterLabel = {
   enabled: boolean; styleId: CharacterLabelStyleId; anchor: CharacterLabelAnchor;
   holdMs: number; fadeMs: number; sortOrder: number; createdAt: string; updatedAt: string;
 };
+export type RecapKind = "recap" | "preview";
+export type RecapSegment = {
+  id: string; dramaId: string; episodeId: string; kind: RecapKind;
+  sourceEpisodeId: string | null; sourceEpisodeCode: string; sourceEpisodeTitle: string;
+  status: "draft" | "queued" | "running" | "succeeded" | "failed";
+  progress: number | null;
+  config: { beatMs: number; coverMs: number; fadeMs: number };
+  frameCount: number; fileName: string | null; exists: boolean; durationMs: number;
+  error: { code: string; message: string } | null;
+  createdAt: string; updatedAt: string;
+};
 export type AssemblySubtitleCue = {
   id: string; kind: "dialogue" | "narration" | "character"; speaker: string; text: string;
   startMs: number; endMs: number; shotId: string; shotCode: string;
@@ -1175,6 +1186,11 @@ export const api = {
   renderAssembly: (id: string) => call<{ render: AssemblyRender }>("POST", `/api/assemblies/${id}/render`),
   assemblyRenders: (id: string) => call<{ renders: AssemblyRender[] }>("GET", `/api/assemblies/${id}/renders`),
   assemblySubtitles: (id: string) => call<{ track: AssemblySubtitleTrack | null }>("GET", `/api/assemblies/${id}/subtitles`),
+  recaps: (assemblyId: string) => call<{ segments: RecapSegment[]; includeRecap: boolean; includePreview: boolean }>("GET", `/api/assemblies/${assemblyId}/recaps`),
+  generateRecap: (assemblyId: string, kind: RecapKind, config?: { beatMs?: number; coverMs?: number; fadeMs?: number }) =>
+    call<{ segment: RecapSegment }>("POST", `/api/assemblies/${assemblyId}/recaps/${kind}/generate`, config ?? {}),
+  setRecapOptions: (assemblyId: string, body: { includeRecap?: boolean; includePreview?: boolean }) =>
+    call<{ ok: boolean }>("PATCH", `/api/assemblies/${assemblyId}/recap-options`, body),
   characterLabels: (assemblyId: string) => call<{ labels: CharacterLabel[] }>("GET", `/api/assemblies/${assemblyId}/character-labels`),
   ensureCharacterLabels: (assemblyId: string) =>
     call<{ created: number; labels: CharacterLabel[] }>("POST", `/api/assemblies/${assemblyId}/character-labels/ensure`),

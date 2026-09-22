@@ -19,6 +19,7 @@ import {
 } from "./engine/runner.ts";
 import { recoverInterruptedAssemblyRenders, tickAssemblyRender } from "./assembly/assembly.ts";
 import { recoverInterruptedSubtitleRenders, tickAssemblySubtitleRender } from "./assembly/subtitles.ts";
+import { tickRecapRender } from "./assembly/recap.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
 import { listPendingRejectionRemediationReviews } from "./shots/rejection-remediation.ts";
 import { getReferenceHostConfig } from "./reference-host.ts";
@@ -596,6 +597,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   assemblySubtitleBusy = true;
   try {
     const result = await tickAssemblySubtitleRender();
+    void tickRecapRender().catch(() => {});
     if (result.did) console.log("[字幕] 渲染推进", result);
   } catch (error) {
     console.error("[字幕] 渲染推进出错", error);
