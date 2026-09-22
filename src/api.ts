@@ -41,6 +41,7 @@ import {
   createKeyframeRefineJob, detectPanelFromReasons, listKeyframeRefineCandidates, panelLabel, planKeyframeRefine,
   type KeyframePanelChoice,
 } from "./shots/keyframe-refine.ts";
+import { sanitizeStyleAgainstContract } from "./shots/style-guard.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
   keyframeSubtitleInstructionIssue, stripKeyframeSubtitleInstructions, stripManagedVideoPrompt,
@@ -3699,6 +3700,9 @@ api.post("/shots/:id/generate", async (c) => {
         }
       : requestedOptions;
 
+  // 生产契约是唯一风格真值：清掉与契约冲突的风格词并重申契约视觉语言。
+  const styleSanitized = sanitizeStyleAgainstContract(withLegend, { visualLanguage: shotDrama?.productionContract.visualLanguage });
+  const finalPrompt = styleSanitized.prompt;
   const result = createJob({
     capability,
     targetType: "shot",
@@ -3709,10 +3713,10 @@ api.post("/shots/:id/generate", async (c) => {
       forbidTrainingOnInput: body.forbidTrainingOnInput,
     },
     request: {
-      prompt: withLegend,
+      prompt: finalPrompt,
+      options: { ...generationOptions, ...(styleSanitized.removed.length > 0 ? { styleSanitized: styleSanitized.removed } : {}) },
       negativePrompt,
       referenceImages: allRefs,
-      options: generationOptions,
     },
   });
   if (!result.ok) return fail(c as never, 409, result.error.code, result.error.message);

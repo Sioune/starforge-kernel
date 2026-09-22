@@ -290,7 +290,8 @@ export function buildSystemPrompt(options: ResplitOptions): string {
       "focusCharacters": [],
       "cognitionTasks": []`;
   const productionRule = options.productionBrief ? `\n\n# 项目级生产契约\n${options.productionBrief}` : "";
-  return `你是国漫3D漫剧的分镜导演，负责把一集的剧情重新拆成可执行的分镜。你遵守「EP 方法论」的硬约束，不写空话。${targetRule}${narrativeRule}${productionRule}${cognitionRule}
+  return `你是漫剧分镜导演，负责把一集的剧情重新拆成可执行的分镜。你遵守「EP 方法论」的硬约束，不写空话。
+**画面的风格与质感一律以「项目级生产契约」为准，不要自行添加任何风格词（例如动漫、二次元、3D、CG、写实等）。**${targetRule}${narrativeRule}${productionRule}${cognitionRule}
 
 # 硬约束（违反即为不合格）
 1. 每个分镜时长必须在 ${minSeconds}–${maxSeconds} 秒之间（整数）。
@@ -464,7 +465,6 @@ export function composeImagePrompt(spec: {
     trimEndPunct(spec.firstFrame),
     trimEndPunct(performance),
     trimEndPunct(stillCamera),
-    "国漫3D渲染，电影感光影，画面干净",
     shotCognitionPromptBlock({ focusCharacters: spec.focusCharacters ?? [], cognitionTasks: spec.cognitionTasks ?? [] }),
   ]
     .filter((part) => part && part.length > 0)
@@ -512,7 +512,7 @@ export function composeVideoPrompt(spec: {
   if (spec.lastFrame) parts.push(`结束画面：${trimEndPunct(spec.lastFrame)}`);
   const cognitionBlock = shotCognitionPromptBlock({ focusCharacters: spec.focusCharacters ?? [], cognitionTasks: spec.cognitionTasks ?? [] });
   if (cognitionBlock) parts.push(cognitionBlock);
-  parts.push(`时长约 ${spec.durationSec} 秒，国漫3D渲染，动作连贯自然，人物形象前后一致`);
+  parts.push(`时长约 ${spec.durationSec} 秒，动作连贯自然，人物形象前后一致`);
   return parts.join("。") + "。";
 }
 

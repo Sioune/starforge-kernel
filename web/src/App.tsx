@@ -1740,7 +1740,7 @@ function DramaList() {
   const [description, setDescription] = useState("");
   const [aspectRatio, setAspectRatio] = useState("3:4");
   const [genre, setGenre] = useState("快节奏 AI 漫剧");
-  const [visualLanguage, setVisualLanguage] = useState("电影化写实动漫，主体清晰，信息密度高");
+  const [visualLanguage, setVisualLanguage] = useState("完全真人实拍影视剧质感：真实人物与真实材质，真实摄影机语言；禁止动漫脸、建模脸、游戏 CG 脸与过度磨皮。");
   const [minShotSeconds, setMinShotSeconds] = useState(10);
   const [maxShotSeconds, setMaxShotSeconds] = useState(15);
   const [targetEpisodeSeconds, setTargetEpisodeSeconds] = useState(90);
@@ -1757,7 +1757,7 @@ function DramaList() {
       const contract: ProductionContract = {
         schemaVersion: 1,
         genre: genre.trim() || base?.genre || "快节奏 AI 漫剧",
-        visualLanguage: visualLanguage.trim() || base?.visualLanguage || "电影化写实动漫，主体清晰，信息密度高",
+        visualLanguage: visualLanguage.trim() || base?.visualLanguage || "完全真人实拍影视剧质感：真实人物与真实材质，真实摄影机语言；禁止动漫脸、建模脸、游戏 CG 脸与过度磨皮。",
         palette: base?.palette || "统一世界观色彩与材质；延续相邻镜头光线",
         worldRules: base?.worldRules || "遵守剧本世界观、空间关系、物理因果与前后状态",
         characterRules: base?.characterRules || "角色唯一实体；身份、性别、年龄、服装和伤势连续；禁止复制、分身、镜像同脸第二人",

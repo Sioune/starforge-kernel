@@ -7,6 +7,7 @@ import { resolveProfile } from "../providers/registry.ts";
 import type { ProviderProfile } from "../providers/types.ts";
 import { buildReferencePackingManifest, planReferencePacking } from "./reference-packer.ts";
 import { shotCognitionPromptBlock } from "../cognition/character-cognition.ts";
+import { sanitizeStyleAgainstContract } from "./style-guard.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -794,6 +795,14 @@ export function prepareShotPromptRequest(
 }
 
 /** 解析并校验智能体输出，返回待人工确认的提示词，不修改数据库。 */
+/** 按分镜所属剧集的生产契约清理风格词。契约没有真人实拍要求时原样返回。 */
+function sanitizeShotPromptStyle(shot: Shot, prompt: string): string {
+  const episode = getEpisode(shot.episodeId);
+  const drama = episode ? getDrama(episode.dramaId) : undefined;
+  if (!drama) return prompt;
+  return sanitizeStyleAgainstContract(prompt, { visualLanguage: drama.productionContract.visualLanguage }).prompt;
+}
+
 export function parseShotPromptOutput(
   shotId: string,
   target: PromptTarget,
@@ -834,8 +843,9 @@ export function parseShotPromptOutput(
         },
       };
     }
-    const prompt = buildCompositeKeyframePrompt(context.aspectRatio, normalized.panels)
+    const rawPrompt = buildCompositeKeyframePrompt(context.aspectRatio, normalized.panels)
       + context.cognitionBlock + context.imageReferenceContract + context.avoidBlock;
+    const prompt = sanitizeShotPromptStyle(context.shot, rawPrompt);
     return {
       ok: true,
       result: { target, prompt, panels: normalized.panels, keyframeCount: 4, profileLabel },
@@ -851,8 +861,8 @@ export function parseShotPromptOutput(
       error: { code: "VIDEO_PROMPT_INVALID", message: `视频提示词未通过台词/区域校验：${issues.join("；")}` },
     };
   }
-  const finalPrompt = stripManagedVideoPrompt(prompt) + context.cognitionBlock + context.videoCharacterCountContract + context.videoCharacterIdentityContract + context.avoidBlock;
-  return { ok: true, result: { target, prompt: finalPrompt, profileLabel } };
+  const rawFinalPrompt = stripManagedVideoPrompt(prompt) + context.cognitionBlock + context.videoCharacterCountContract + context.videoCharacterIdentityContract + context.avoidBlock;
+  return { ok: true, result: { target, prompt: sanitizeShotPromptStyle(context.shot, rawFinalPrompt), profileLabel } };
 }
 
 /**
@@ -1083,7 +1093,7 @@ export async function writeShotPrompt(
   // 第一备选方案：手动上传第三方平台时，复制的提示词必须自带语义图板作业单。
   // 附件与板内编号使用和自动 API 相同的 reference packing，不靠用户二次核对。
   // 历史视频驳回理由放在最末尾，保证手动复制和自动调用都能看到同一组硬约束。
-  const finalPrompt = stripManagedVideoPrompt(prompt) + cognitionBlock + videoCharacterCountContract + videoCharacterIdentityContract + avoidBlock;
+  const finalPrompt = sanitizeShotPromptStyle(shot, stripManagedVideoPrompt(prompt) + cognitionBlock + videoCharacterCountContract + videoCharacterIdentityContract + avoidBlock);
   updateShot(shotId, { videoPrompt: finalPrompt, videoPromptModel: options.videoModel ?? "" });
   return { ok: true, result: { target, prompt: finalPrompt, profileLabel: invoked.profileLabel } };
 }
