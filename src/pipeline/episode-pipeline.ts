@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
-import { getAsset, getDrama, getEpisode, getShot, listShots, selectedAssets } from "../domain.ts";
+import { getAsset, getDrama, getEpisode, getShot, listShots, selectedAssets, type Shot } from "../domain.ts";
 import { cancelQueuedJob } from "../engine/runner.ts";
 import { getProfile } from "../providers/registry.ts";
 import {
@@ -24,6 +24,7 @@ import {
 import { runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
 import { runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
+import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
@@ -481,6 +482,18 @@ function progressFor(stage: EpisodePipelineStage, complete: number, total: numbe
   return Math.min(nextStageBase, BASE_PROGRESS[stage] + (nextStageBase - BASE_PROGRESS[stage]) * (complete / total));
 }
 
+/**
+ * 关键帧提示词是否已经就绪。
+ *
+ * 早期版本人工改写关键帧提示词时会把 keyframe_panels_json 覆盖成空数组，
+ * 但正文里的四格结构仍然完整。这里以正文为准兜底判定，
+ * 避免流水线把这些分镜当成「缺提示词」重做、覆盖人工成果。
+ */
+function keyframePanelsReady(shot: Shot): boolean {
+  if (shot.keyframePanels.length === 4) return true;
+  return Boolean(panelsFromKeyframePrompt(shot.keyframePrompt));
+}
+
 function auditEpisodeProgress(
   episodeId: string,
   mode: PipelineResumeAudit["mode"],
@@ -489,7 +502,7 @@ function auditEpisodeProgress(
   const existingShots = listShots(episodeId);
   const shots = options.ignoreExistingShots ? [] : existingShots;
   const allItems = options.ignoreExistingShots ? [] : uniqueReferencedItems(episodeId);
-  const keyframePrompts = shots.filter((shot) => shot.keyframePrompt.trim() && shot.keyframePanels.length === 4).length;
+  const keyframePrompts = shots.filter((shot) => shot.keyframePrompt.trim() && keyframePanelsReady(shot)).length;
   const keyframes = shots.filter((shot) => Boolean(usableSelectedAsset(shot.id, "image"))).length;
   const videoPrompts = shots.filter((shot) => shot.videoPrompt.trim()).length;
   const videos = shots.filter((shot) => Boolean(usableSelectedAsset(shot.id, "video"))).length;
@@ -524,7 +537,7 @@ function auditEpisodeProgress(
       const pendingItems = uniqueReferencedItems(episodeId, pendingIds);
       const readyPendingItems = pendingItems.filter(approvedAssetItemReady).length;
       const pendingKeyframes = pending.filter((shot) => !usableSelectedAsset(shot.id, "image"));
-      const missingKeyframePrompts = pendingKeyframes.filter((shot) => !shot.keyframePrompt.trim() || shot.keyframePanels.length !== 4);
+      const missingKeyframePrompts = pendingKeyframes.filter((shot) => !shot.keyframePrompt.trim() || !keyframePanelsReady(shot));
       const missingVideoPrompts = pending.filter((shot) => !shot.videoPrompt.trim());
 
       if (unreferenced.length > 0 || danglingRefs.length > 0) {
@@ -1082,7 +1095,7 @@ async function tickPromptStage(
     return;
   }
   const shot = activeShot ?? relevantShots.find((candidate) => target === "keyframe"
-    ? !candidate.keyframePrompt.trim() || candidate.keyframePanels.length !== 4
+    ? !candidate.keyframePrompt.trim() || !keyframePanelsReady(candidate)
     : !candidate.videoPrompt.trim());
   if (!shot) {
     advance(
@@ -1793,7 +1806,7 @@ export function getEpisodePipeline(episodeId: string) {
   );
   const shots = listShots(episodeId);
   const items = uniqueReferencedItems(episodeId);
-  const keyframePrompts = shots.filter((shot) => shot.keyframePrompt.trim() && shot.keyframePanels.length === 4).length;
+  const keyframePrompts = shots.filter((shot) => shot.keyframePrompt.trim() && keyframePanelsReady(shot)).length;
   const keyframes = shots.filter((shot) => usableSelectedAsset(shot.id, "image")).length;
   const videoPrompts = shots.filter((shot) => shot.videoPrompt.trim()).length;
   const videos = shots.filter((shot) => usableSelectedAsset(shot.id, "video")).length;

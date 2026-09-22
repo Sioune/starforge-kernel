@@ -48,6 +48,7 @@ import {
   syncManualShotPrompt, VIDEO_PROMPT_OUTPUT_SCHEMA, writeShotPrompt, type PromptTarget,
 } from "./shots/prompt-writer.ts";
 import { askAssemblyAdvisor, directorEvidenceFile, listAssemblyAiMessages, runSafeAssemblyDirector } from "./assembly/advisor.ts";
+import { panelsFromKeyframePrompt } from "./shots/keyframe-panels.ts";
 import {
   applyRejectionAssetCooperation,
   applyRejectionRemediation,
@@ -1724,9 +1725,18 @@ api.patch("/shots/:id", async (c) => {
         }
       : {}),
   };
-  const patch = withSyncedSpec.videoPrompt === undefined
+  const withVideoPrompt = withSyncedSpec.videoPrompt === undefined
     ? withSyncedSpec
     : { ...withSyncedSpec, videoPrompt: stripManagedVideoPrompt(withSyncedSpec.videoPrompt) };
+  // 关键帧提示词是人工可编辑的自由文本：只要正文仍按「左上/右上/左下/右下」分段，
+  // 就以正文为准还原四格结构，避免面板结构与正文脱节后下游按「缺提示词」处理。
+  const keyframePromptDraft = (withVideoPrompt as Record<string, unknown>).keyframePrompt;
+  const derivedKeyframePanels = typeof keyframePromptDraft === "string" && keyframePromptDraft.trim()
+    ? panelsFromKeyframePrompt(keyframePromptDraft)
+    : undefined;
+  const patch = derivedKeyframePanels
+    ? { ...withVideoPrompt, keyframePanels: derivedKeyframePanels }
+    : withVideoPrompt;
   const updated = updateShot(before.id, patch as never);
   if (!updated) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const remediation = body.keyframePrompt === undefined

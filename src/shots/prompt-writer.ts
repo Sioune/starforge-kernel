@@ -8,6 +8,7 @@ import type { ProviderProfile } from "../providers/types.ts";
 import { buildReferencePackingManifest, planReferencePacking } from "./reference-packer.ts";
 import { shotCognitionPromptBlock } from "../cognition/character-cognition.ts";
 import { sanitizeStyleAgainstContract } from "./style-guard.ts";
+import { FIXED_KEYFRAME_PANELS, panelsFromKeyframePrompt } from "./keyframe-panels.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -314,13 +315,7 @@ function keyframePanelContext(shot: Shot): string {
   return lines.join("\n");
 }
 
-const FIXED_KEYFRAME_PANELS = [
-  { position: "左上", role: "First", aliases: ["First", "首帧", "起始状态", "起始画面"] },
-  { position: "右上", role: "过渡1", aliases: ["过渡1", "过渡状态1"] },
-  { position: "左下", role: "过渡2", aliases: ["过渡2", "过渡状态2"] },
-  { position: "右下", role: "Last", aliases: ["Last", "尾帧", "结束状态", "结束画面"] },
-] as const;
-
+export { panelsFromKeyframePrompt };
 function normalizeKeyframePanels(input: unknown): { ok: true; panels: ShotPanel[] } | { ok: false; message: string } {
   const raw = Array.isArray(input) ? input as PromptPanel[] : [];
   if (raw.length !== 4) {
@@ -711,13 +706,25 @@ export function prepareShotPromptRequest(
   let videoCharacterIdentityContract = "";
 
   if (target === "video") {
-    const keyframeLayout = normalizeKeyframePanels(shot.keyframePanels);
+    let keyframeLayout = normalizeKeyframePanels(shot.keyframePanels);
+    if (!keyframeLayout.ok) {
+      // 人工改写过关键帧提示词时，保存动作可能把四格结构清空；
+      // 只要正文里还保留「左上/右上/左下/右下」四段，就从正文反解并回写，别让视频提示词无路可走。
+      const derivedPanels = panelsFromKeyframePrompt(shot.keyframePrompt);
+      if (derivedPanels) {
+        updateShot(shot.id, { keyframePanels: derivedPanels });
+        Object.assign(shot, { keyframePanels: derivedPanels });
+        keyframeLayout = { ok: true, panels: derivedPanels };
+      }
+    }
     if (!keyframeLayout.ok) {
       return {
         ok: false,
         error: {
           code: "KEYFRAME_REQUIRED",
-          message: `生视频提示词必须基于规范的四格关键帧总图：${keyframeLayout.message} 请先用「AI 写关键帧提示词」重新生成并保存。`,
+          message: `生视频提示词必须基于规范的四格关键帧总图：${keyframeLayout.message} ` +
+            "若关键帧提示词是手动改写的，请确保正文保留「左上（First）/ 右上（过渡1）/ 左下（过渡2）/ 右下（Last）」四个分段标记，" +
+            "系统会据此还原四格结构；否则请先用「AI 写关键帧提示词」重新生成并保存。",
         },
       };
     }
@@ -921,13 +928,25 @@ export async function writeShotPrompt(
   let videoReferencePlan: ReturnType<typeof planShotReferences> | undefined;
   let videoReferenceManifest = "";
   if (target === "video") {
-    const keyframeLayout = normalizeKeyframePanels(shot.keyframePanels);
+    let keyframeLayout = normalizeKeyframePanels(shot.keyframePanels);
+    if (!keyframeLayout.ok) {
+      // 人工改写过关键帧提示词时，保存动作可能把四格结构清空；
+      // 只要正文里还保留「左上/右上/左下/右下」四段，就从正文反解并回写，别让视频提示词无路可走。
+      const derivedPanels = panelsFromKeyframePrompt(shot.keyframePrompt);
+      if (derivedPanels) {
+        updateShot(shot.id, { keyframePanels: derivedPanels });
+        Object.assign(shot, { keyframePanels: derivedPanels });
+        keyframeLayout = { ok: true, panels: derivedPanels };
+      }
+    }
     if (!keyframeLayout.ok) {
       return {
         ok: false,
         error: {
           code: "KEYFRAME_REQUIRED",
-          message: `生视频提示词必须基于规范的四格关键帧总图：${keyframeLayout.message} 请先用「AI 写关键帧提示词」重新生成并保存。`,
+          message: `生视频提示词必须基于规范的四格关键帧总图：${keyframeLayout.message} ` +
+            "若关键帧提示词是手动改写的，请确保正文保留「左上（First）/ 右上（过渡1）/ 左下（过渡2）/ 右下（Last）」四个分段标记，" +
+            "系统会据此还原四格结构；否则请先用「AI 写关键帧提示词」重新生成并保存。",
         },
       };
     }

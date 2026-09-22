@@ -36,6 +36,7 @@ run(process.execPath, [
   "--test",
   "src/db.test.ts",
   "src/shots/style-guard.test.ts",
+  "src/shots/keyframe-panels.test.ts",
   "src/runtime.test.ts",
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",
