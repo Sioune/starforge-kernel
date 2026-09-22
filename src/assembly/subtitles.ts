@@ -154,6 +154,36 @@ function mappedCue(
   return { id: newId("sub"), kind, speaker, text, startMs, endMs, shotId, shotCode };
 }
 
+/**
+ * 一个分镜里实际出现的角色名。
+ *
+ * 早期导入的剧集 focusCharacters 可能为空，但分镜已经挂载了角色资产、对白里也有说话人；
+ * 三路合并后再用人物标注白名单过滤，才不会漏掉“首次出场”的角色（例如 E04 的石砾）。
+ */
+function shotCharacterNames(shot: { id: string; focusCharacters?: string[]; specJson?: string }): string[] {
+  const names = new Set<string>();
+  for (const raw of shot.focusCharacters ?? []) {
+    const name = String(raw ?? "").trim();
+    if (name) names.add(name);
+  }
+  for (const row of all<{ entity_name: string | null }>(
+    `SELECT ai.entity_name FROM shot_asset_refs r JOIN asset_items ai ON ai.id=r.item_id
+      WHERE r.shot_id=? AND ai.kind='character'`,
+    shot.id,
+  )) {
+    const name = String(row.entity_name ?? "").trim();
+    if (name) names.add(name);
+  }
+  try {
+    const spec = JSON.parse(shot.specJson || "{}") as { dialogue?: { speaker?: string }[] };
+    for (const line of spec.dialogue ?? []) {
+      const name = String(line?.speaker ?? "").trim();
+      if (name) names.add(name);
+    }
+  } catch { /* 历史脏数据忽略 */ }
+  return [...names];
+}
+
 function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
   const edl = fromJson<AssemblyEdl>(row.edl_json, { version: 1, clips: [] });
   const cues: AssemblySubtitleCue[] = [];
@@ -175,8 +205,7 @@ function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
     const clipStartMs = Math.max(0, cursorMs - fadeMs);
     const shot = getShot(clip.shotId);
     if (shot) {
-      for (const rawName of shot.focusCharacters ?? []) {
-        const name = String(rawName ?? "").trim();
+      for (const name of shotCharacterNames(shot)) {
         if (!name || introduced.has(name)) continue;
         introduced.add(name);
         const label = labelByName.get(name);
