@@ -708,7 +708,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   // 勾选片头片尾时，把前情回顾/下集预告拼到最前与最后，交付版另存为 _交付版。
   const finalOutputPath = await mergeRecapSegments(assembly.id, assembly.episode_id, outputPath);
   const decoded = spawnSync(FFMPEG_EXECUTABLE, [
-    "-v", "error", "-i", outputPath,
+    "-v", "error", "-i", finalOutputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
   ], { encoding: "utf8", windowsHide: true, timeout: 240_000 });
   if (decoded.status !== 0) throw new Error(`字幕版成片完整解码校验失败：${(decoded.stderr || "ffmpeg 失败").trim()}`);
@@ -716,7 +716,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     `UPDATE assembly_subtitle_tracks
         SET status='succeeded', progress=1, srt_path=?, ass_path=?, output_path=?, error_json=NULL, updated_at=?, finished_at=?
       WHERE id=?`,
-    paths.srtPath, paths.assPath, outputPath, nowIso(), nowIso(), row.id,
+    paths.srtPath, paths.assPath, finalOutputPath, nowIso(), nowIso(), row.id,
   );
 }
 
