@@ -124,6 +124,7 @@ import {
   pauseJimengBrowserTask,
   prioritizeJimengBrowserTask,
   releaseJimengBrowserTask,
+  canManuallyResolveJimengTask,
   resetJimengBrowserTask,
   resumeJimengBrowserTask,
   updateJimengBrowserTask,
@@ -3174,8 +3175,10 @@ api.post("/browser-automation/jimeng/tasks/:id/resolve-manual", async (c) => {
       : currentPipeline;
     return c.json({ ok: true, task, job, asset, pipeline, duplicate: true });
   }
-  if (task.state !== "awaiting_manual") {
-    return fail(c as never, 409, "JIMENG_NOT_AWAITING_MANUAL", "只有“需要人工处理”的即梦任务可以这样完成");
+  // 超时失败的任务同样允许人工结案：视频作业层已经支持 running/failed/queued
+  // 收尾，这里若只认 awaiting_manual，用户就没法把即梦页面上已经出片的视频救回来。
+  if (!canManuallyResolveJimengTask(task.state)) {
+    return fail(c as never, 409, "JIMENG_NOT_AWAITING_MANUAL", "只有“需要人工处理”或已失败的即梦任务可以人工结案");
   }
 
   const job = getJob(task.jobId);

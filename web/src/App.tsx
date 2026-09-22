@@ -5786,8 +5786,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         : "生成结果已下载并回传到本镜头的视频候选中。",
     },
     failed: {
-      title: "即梦任务处理失败",
-      detail: jimengTask.error || "网页自动化未完成，可检查页面后重新提交。",
+      title: "即梦任务失败，可人工接管",
+      detail: `${jimengTask.error || "网页自动化未完成。"} 若即梦页面其实已经出片，可以下载后上传到本镜并设为优选，再点“确认已人工处理”结案，不必重新生成。`,
     },
   }[jimengTask.state] : null;
   const jimengCanPause = Boolean(jimengTask && [
@@ -5796,7 +5796,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const jimengCanCancel = Boolean(jimengTask && !["completed", "failed", "cancelled"].includes(jimengTask.state));
 
   const resolveJimengManually = async () => {
-    if (!jimengTask || jimengTask.state !== "awaiting_manual") return;
+    if (!jimengTask || !["awaiting_manual", "failed"].includes(jimengTask.state)) return;
     setJimengTaskError("");
     if (!preferredVideo) {
       setJimengTaskError("请先在下方上传正确视频并将它设为优选，再确认已处理。");
@@ -6153,7 +6153,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               </div>
             </div>
             <div className="jimeng-task-actions">
-              {jimengTask.state === "awaiting_manual" && (
+              {["awaiting_manual", "failed"].includes(jimengTask.state) && (
                 <button
                   className="jimeng-task-resolve"
                   type="button"

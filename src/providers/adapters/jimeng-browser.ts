@@ -554,6 +554,17 @@ export type JimengResetResult =
  * 这不会新建或重复提交视频 Job，也不会触碰已经提交/已扣积分的任务；它只清除
  * 浏览器页签、附件审计和填写检查点，让接管程序可以在全新页面安全地上传一次。
  */
+/**
+ * 是否允许人工用「已上传并设为优选的分镜视频」为这条即梦任务结案。
+ *
+ * awaiting_manual 是原本的人工裁决态；failed 覆盖 900 秒超时等自动化放弃的情况——
+ * 视频作业层本就允许 running/failed/queued 收尾，这里不放行会让已经出片的任务永远
+ * 卡在失败态，只能重新生成再扣一次积分。
+ */
+export function canManuallyResolveJimengTask(state: JimengBrowserTaskState): boolean {
+  return state === "awaiting_manual" || state === "failed";
+}
+
 export function resetJimengBrowserTask(id: string): JimengResetResult {
   const current = getJimengBrowserTask(id);
   if (!current) return { ok: false, reason: "not_found" };
