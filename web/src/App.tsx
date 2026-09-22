@@ -5651,6 +5651,13 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   }, [data]);
   const preferredKeyframe = data?.assets.find((a) => a.kind === "image" && a.selected);
   const preferredVideo = data?.assets.find((a) => a.kind === "video" && a.selected);
+  // 后端只接受「不早于本次即梦任务」的优选视频；提前做同样的判断，
+  // 避免用户点了必然被拒的结案按钮（历史优选视频早于本次任务时提示重传）。
+  const preferredVideoFitsJimengTask = Boolean(
+    preferredVideo
+    && jimengTask
+    && Date.parse(preferredVideo.createdAt) >= Date.parse(jimengTask.createdAt),
+  );
   const activeRejectionsByAsset = useMemo(() => {
     const map = new Map<string, Rejection[]>();
     for (const rejection of data?.rejections ?? []) {
@@ -5800,6 +5807,10 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     setJimengTaskError("");
     if (!preferredVideo) {
       setJimengTaskError("请先在下方上传正确视频并将它设为优选，再确认已处理。");
+      return;
+    }
+    if (Date.parse(preferredVideo.createdAt) < Date.parse(jimengTask.createdAt)) {
+      setJimengTaskError("当前优选视频早于本次即梦任务；请上传本次人工取回的结果并设为优选，再确认已处理。");
       return;
     }
     const accepted = window.confirm(
@@ -6157,13 +6168,15 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
                 <button
                   className="jimeng-task-resolve"
                   type="button"
-                  disabled={jimengManualResolveBusy || !preferredVideo}
-                  title={preferredVideo
-                    ? `使用当前优选视频 ${preferredVideo.id} 完成本任务`
-                    : "请先在下方上传正确视频并设为优选"}
+                  disabled={jimengManualResolveBusy || !preferredVideoFitsJimengTask}
+                  title={preferredVideoFitsJimengTask
+                    ? `使用当前优选视频 ${preferredVideo!.id} 完成本任务`
+                    : preferredVideo
+                      ? `当前优选视频 ${preferredVideo.id} 早于本次即梦任务，请上传本次结果并设为优选`
+                      : "请先在下方上传正确视频并设为优选"}
                   onClick={() => void resolveJimengManually()}
                 >
-                  {jimengManualResolveBusy ? "正在核验并继续…" : preferredVideo ? "确认已人工处理" : "等待优选视频"}
+                  {jimengManualResolveBusy ? "正在核验并继续…" : preferredVideoFitsJimengTask ? "确认已人工处理" : preferredVideo ? "优选视频过旧，请重传本次结果" : "等待优选视频"}
                 </button>
               )}
               {jimengTask.state === "paused" ? (
