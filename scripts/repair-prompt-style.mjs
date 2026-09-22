@@ -53,7 +53,7 @@ for (const [dramaId, info] of realistic) {
           original,
           { visualLanguage: info.visualLanguage },
           // 负向提示词不追加正向风格约束，清完为止。
-          { appendHardConstraint: column !== "negative_prompt" },
+          { appendHardConstraint: column !== "negative_prompt", mode: column === "negative_prompt" ? "negative" : "positive" },
         );
         if (cleaned.prompt !== original && cleaned.removed.length > 0) {
           patch[column] = cleaned.prompt;

@@ -48,3 +48,19 @@ test("契约本身是动漫风格时不做任何改动", () => {
   assert.equal(result.prompt, source);
   assert.deepEqual(result.removed, []);
 });
+
+test("契约里的禁止性表述必须原样保留（幂等）", () => {
+  const source = "起始画面：人物站在刑台前。【本片视觉语言硬约束】完全真人实拍古装电视剧质感。禁止动漫脸、建模脸、游戏CG脸、塑料皮肤及过度磨皮。";
+  const first = sanitizeStyleAgainstContract(source, { visualLanguage: REALISTIC });
+  assert.ok(first.prompt.includes("禁止动漫脸、建模脸、游戏CG脸"));
+  const second = sanitizeStyleAgainstContract(first.prompt, { visualLanguage: REALISTIC });
+  assert.equal(second.prompt, first.prompt, "重复执行不能继续改动提示词");
+  assert.deepEqual(second.removed, []);
+});
+
+test("负向提示词模式只清理风格要求、不删要避免的风格词", () => {
+  const source = "卡通脸，二次元平涂，3D塑料感，低分辨率";
+  const result = sanitizeStyleAgainstContract(source, { visualLanguage: REALISTIC }, { mode: "negative" });
+  assert.equal(result.prompt, source);
+  assert.deepEqual(result.removed, []);
+});

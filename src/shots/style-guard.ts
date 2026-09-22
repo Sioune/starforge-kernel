@@ -49,11 +49,12 @@ export type StyleSanitizeResult = {
 export function sanitizeStyleAgainstContract(
   prompt: string,
   contract?: { visualLanguage?: string },
-  options: { appendHardConstraint?: boolean } = {},
+  options: { appendHardConstraint?: boolean; mode?: "positive" | "negative" } = {},
 ): StyleSanitizeResult {
   const source = String(prompt ?? "");
   const visualLanguage = String(contract?.visualLanguage ?? "").trim();
-  if (!contractRequiresRealisticFootage(visualLanguage)) {
+  // 负向提示词天然就是"要避免的东西"清单（动漫脸、3D塑料感等），不能清理。
+  if (options.mode === "negative" || !contractRequiresRealisticFootage(visualLanguage)) {
     return { prompt: source, removed: [], reapplied: false };
   }
 
@@ -69,6 +70,11 @@ export function sanitizeStyleAgainstContract(
     }
     const hit = findStyleConflicts(body, visualLanguage);
     if (hit.length === 0) {
+      kept.push(clause);
+      continue;
+    }
+    // 「禁止动漫脸」「不得出现游戏CG质感」这类否定式表述是硬约束，必须保留。
+    if (/(禁止|不得|不要|避免|不采用|杜绝|拒绝|去除|抹除|排除|不可出现|严禁)/u.test(body)) {
       kept.push(clause);
       continue;
     }
