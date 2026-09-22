@@ -1838,3 +1838,53 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
 @media (max-width: 980px) {
   .assembly-character-label-row { grid-template-columns: 1fr 1fr; }
 }
+
+/* 人物标注 · 实时预览（不烧录即可看效果） */
+.assembly-character-label {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 13px;
+  border-radius: 10px;
+  font-size: clamp(12px, 1.5vw, 21px);
+  pointer-events: none;
+  animation: assembly-character-fade-in 400ms ease both;
+  transition: opacity 400ms ease;
+}
+.assembly-character-label.is-leaving { opacity: 0; }
+.assembly-character-label strong { font-size: 1.35em; font-weight: 700; line-height: 1.15; }
+.assembly-character-label span { font-size: 1em; line-height: 1.2; opacity: 0.94; }
+
+.anchor-top-left { left: 8%; top: 16%; }
+.anchor-top-center { left: 50%; top: 16%; transform: translateX(-50%); }
+.anchor-top-right { right: 8%; top: 16%; }
+.anchor-middle-left { left: 8%; top: 50%; transform: translateY(-50%); }
+.anchor-middle-center { left: 50%; top: 50%; transform: translate(-50%, -50%); }
+.anchor-middle-right { right: 8%; top: 50%; transform: translateY(-50%); }
+.anchor-bottom-left { left: 8%; bottom: 26%; }
+.anchor-bottom-center { left: 50%; bottom: 26%; transform: translateX(-50%); }
+.anchor-bottom-right { right: 8%; bottom: 26%; }
+
+.assembly-character-label.style-card-dark {
+  background: rgba(0, 0, 0, 0.6);
+  color: #fff;
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.45);
+}
+.assembly-character-label.style-clean-white {
+  color: #fff;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.9), 0 0 2px rgba(0, 0, 0, 0.9);
+}
+.assembly-character-label.style-gold-title { color: #f2d18c; text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85); }
+.assembly-character-label.style-gold-title span { color: #fff; }
+.assembly-character-label.style-tech-cyan {
+  background: rgba(2, 12, 18, 0.62);
+  color: #9cebff;
+  box-shadow: inset 0 0 0 1px rgba(156, 235, 255, 0.35), 0 2px 12px rgba(0, 0, 0, 0.5);
+}
+
+@keyframes assembly-character-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

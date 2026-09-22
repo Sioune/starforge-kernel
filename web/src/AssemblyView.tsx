@@ -461,7 +461,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     ? clipTimelineStartMs(clips, selectedIndex) + Math.max(0, playheadMs - selected.sourceInMs) / clipSpeed(selected)
     : 0;
   const activeSubtitleCues = subtitle && subtitlePreviewEnabled
-    ? subtitleCues.filter((cue) => cue.text.trim() && previewTimelineMs >= cue.startMs && previewTimelineMs < cue.endMs)
+    ? subtitleCues.filter((cue) => cue.kind !== "character" && cue.text.trim() && previewTimelineMs >= cue.startMs && previewTimelineMs < cue.endMs)
+    : [];
+  // 人物标注按九宫格定位与专用样式单独预览；多留一个淡出时长，让离开时也能看到渐隐。
+  const activeCharacterCues = subtitle && subtitlePreviewEnabled
+    ? subtitleCues.filter((cue) => cue.kind === "character" && cue.text.trim()
+        && previewTimelineMs >= cue.startMs - (cue.fadeMs ?? 400)
+        && previewTimelineMs < cue.endMs + (cue.fadeMs ?? 400))
     : [];
   useEffect(() => {
     setCutSelection(null);
@@ -1220,6 +1226,18 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                   }
                   }}
                 />
+                {subtitlePreviewEnabled && subtitle && activeCharacterCues.map((cue) => {
+                  const leaving = previewTimelineMs >= cue.endMs;
+                  return (
+                    <div
+                      key={cue.id}
+                      className={`assembly-character-label style-${cue.styleId ?? "card-dark"} anchor-${cue.anchor ?? "bottom-left"}${leaving ? " is-leaving" : ""}`}
+                    >
+                      <strong>{cue.speaker}</strong>
+                      <span>{cue.text}</span>
+                    </div>
+                  );
+                })}
                 {subtitlePreviewEnabled && subtitle && (
                   <div
                     className="assembly-live-subtitles"
