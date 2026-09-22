@@ -328,7 +328,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [labelBusy, setLabelBusy] = useState("");
   const [labelFeedback, setLabelFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [recapSegments, setRecapSegments] = useState<RecapSegment[]>([]);
-  const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false });
+  const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false, includeBgm: false, bgmVolumeDb: -20, bgmDucking: true });
   const [recapBusy, setRecapBusy] = useState("");
   const [recapFeedback, setRecapFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -379,7 +379,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     try {
       const result = await api.recaps(assemblyId);
       setRecapSegments(result.segments);
-      setRecapOptions({ includeRecap: result.includeRecap, includePreview: result.includePreview });
+      setRecapOptions({
+        includeRecap: result.includeRecap,
+        includePreview: result.includePreview,
+        includeBgm: result.includeBgm,
+        bgmVolumeDb: result.bgmVolumeDb,
+        bgmDucking: result.bgmDucking,
+      });
     } catch (e) {
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     }
@@ -391,6 +397,19 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     const timer = window.setInterval(() => { void loadRecaps(); }, 3000);
     return () => window.clearInterval(timer);
   }, [recapRunning, assemblyId]);
+
+  const toggleRecapOption = async (patch: Partial<typeof recapOptions>) => {
+    const next = { ...recapOptions, ...patch };
+    setRecapOptions(next);
+    try {
+      await api.setRecapOptions(assemblyId, {
+        includeRecap: next.includeRecap, includePreview: next.includePreview,
+        includeBgm: next.includeBgm, bgmVolumeDb: next.bgmVolumeDb, bgmDucking: next.bgmDucking,
+      });
+    } catch (e) {
+      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    }
+  };
 
   const generateRecap = async (kind: RecapKind) => {
     setRecapBusy(kind);
@@ -413,7 +432,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     const next = { ...recapOptions, ...(kind === "recap" ? { includeRecap: checked } : { includePreview: checked }) };
     setRecapOptions(next);
     try {
-      await api.setRecapOptions(assemblyId, { includeRecap: next.includeRecap, includePreview: next.includePreview });
+      await api.setRecapOptions(assemblyId, {
+        includeRecap: next.includeRecap,
+        includePreview: next.includePreview,
+        includeBgm: next.includeBgm,
+        bgmVolumeDb: next.bgmVolumeDb,
+        bgmDucking: next.bgmDucking,
+      });
     } catch (e) {
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     }
@@ -1693,6 +1718,22 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
               </div>
             );
           })}
+        </div>
+        <div className="assembly-recap-bgm">
+          <strong>正片 BGM</strong>
+          <label className="assembly-recap-toggle">
+            <input type="checkbox" checked={recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ includeBgm: e.target.checked })} />
+            加入成片
+          </label>
+          <label className="assembly-recap-toggle">音量
+            <input type="range" min={-40} max={0} step={1} value={recapOptions.bgmVolumeDb} disabled={!recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ bgmVolumeDb: Number(e.target.value) })} />
+            <span>{recapOptions.bgmVolumeDb} dB</span>
+          </label>
+          <label className="assembly-recap-toggle">
+            <input type="checkbox" checked={recapOptions.bgmDucking} disabled={!recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ bgmDucking: e.target.checked })} />
+            对白自动让路（ducking）
+          </label>
+          <span className="hint">单数集用 BGM1、双数集用 BGM2，自动循环到片长并淡出</span>
         </div>
       </div>
 

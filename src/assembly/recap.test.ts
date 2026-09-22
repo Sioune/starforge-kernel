@@ -8,7 +8,7 @@ const testDataDir = mkdtempSync(join(tmpdir(), "starforge-recap-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
 
 const { db } = await import("../db.ts");
-const { listRecapSegments, queueRecapRender, recapPlan } = await import("./recap.ts");
+const { listRecapSegments, queueRecapRender, recapPlan, resolveMergeInputs } = await import("./recap.ts");
 
 const now = new Date().toISOString();
 db.exec(`
@@ -34,4 +34,17 @@ test("下一集还没有优选关键帧时拒绝生成并说明原因", () => {
   assert.equal(result.ok, false);
   assert.match(result.ok ? "" : result.error, /优选的关键帧/u);
   assert.equal(listRecapSegments("ep_rc1").length, 0, "被拒绝时不应留下任务记录");
+});
+
+test("未勾选时不附加任何片头片尾或 BGM", () => {
+  const inputs = resolveMergeInputs('asm_none', 'ep_rc1', 1);
+  assert.equal(inputs.lead, null);
+  assert.equal(inputs.tail, null);
+  assert.equal(inputs.bgmPath, null);
+});
+
+test("总装不存在时也安全返回空输入，不抛异常", () => {
+  const inputs = resolveMergeInputs('asm_missing', 'ep_missing', 2);
+  assert.equal(inputs.lead, null);
+  assert.equal(inputs.tail, null);
 });

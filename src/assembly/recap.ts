@@ -308,30 +308,50 @@ export async function tickRecapRender(): Promise<{ did: boolean; id?: string; st
  * 按总装勾选，把前情回顾/下集预告拼到成片最前与最后。
  * 没有勾选或对应段落未生成时原样返回。
  */
-export async function mergeRecapSegments(assemblyId: string, episodeId: string, mainPath: string): Promise<string> {
-  const options = get<{ include_recap: number; include_preview: number }>(
-    "SELECT include_recap, include_preview FROM assemblies WHERE id=?", assemblyId,
+/** 正片 BGM：单数集用 BGM1，双数集用 BGM2。 */
+export function resolveFeatureBgm(episodeOrd: number): string | null {
+  if (!existsSync(BGM_DIR)) return null;
+  const wanted = (episodeOrd % 2 === 0 ? "bgm2" : "bgm1");
+  const files = readdirSync(BGM_DIR);
+  for (const ext of ["mp3", "m4a", "wav", "aac", "ogg"]) {
+    const hit = files.find((name) => name.toLowerCase() === `${wanted}.${ext}`);
+    if (hit) return join(BGM_DIR, hit);
+  }
+  return null;
+}
+
+export type MergeInputs = {
+  lead: { path: string; durationMs: number } | null;
+  tail: { path: string; durationMs: number } | null;
+  bgmPath: string | null;
+  bgmVolumeDb: number;
+  bgmDucking: boolean;
+  bgmFadeInSec: number;
+  bgmFadeOutSec: number;
+};
+
+/**
+ * 组装交付版需要的额外输入（片头 / 片尾 / 正片 BGM）。
+ * 只做解析，不启动 ffmpeg —— 调用方在同一次 ffmpeg 里完成拼接与混音。
+ */
+export function resolveMergeInputs(assemblyId: string, episodeId: string, episodeOrd: number): MergeInputs {
+  const options = get<{ include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
+    "SELECT include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", assemblyId,
   );
-  const parts: string[] = [];
-  if (options?.include_recap) {
-    const recap = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind='recap'", episodeId);
-    if (recap?.output_path && existsSync(recap.output_path)) parts.push(recap.output_path);
-  }
-  parts.push(mainPath);
-  if (options?.include_preview) {
-    const preview = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind='preview'", episodeId);
-    if (preview?.output_path && existsSync(preview.output_path)) parts.push(preview.output_path);
-  }
-  if (parts.length <= 1) return mainPath;
-  const listPath = join(mainPath.replace(/[^\\/]+$/u, ""), `concat-${newId("lst")}.txt`);
-  writeFileSync(listPath, parts.map((p) => `file '${p.replace(/'/gu, "'\\''")}'`).join("\n"), "utf8");
-  const mergedPath = mainPath.replace(/(\.[a-z0-9]+)$/iu, "_交付版$1");
-  try {
-    await runFfmpeg(["-hide_banner", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", mergedPath]);
-  } catch (error) {
-    try { unlinkSync(listPath); } catch {}
-    throw new Error(`片头片尾拼接失败：${error instanceof Error ? error.message : String(error)}`);
-  }
-  try { unlinkSync(listPath); } catch {}
-  return mergedPath;
+  const segment = (kind: RecapKind) => {
+    const row = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
+    if (!row?.output_path || !existsSync(row.output_path)) return null;
+    const info = rowToSegment(row);
+    return { path: row.output_path, durationMs: Math.max(800, info.durationMs) };
+  };
+  const bgmPath = options?.include_bgm ? resolveFeatureBgm(episodeOrd) : null;
+  return {
+    lead: options?.include_recap ? segment("recap") : null,
+    tail: options?.include_preview ? segment("preview") : null,
+    bgmPath,
+    bgmVolumeDb: Number.isFinite(options?.bgm_volume_db) ? Number(options!.bgm_volume_db) : -20,
+    bgmDucking: options ? Boolean(options.bgm_ducking) : true,
+    bgmFadeInSec: 0.8,
+    bgmFadeOutSec: 1.5,
+  };
 }

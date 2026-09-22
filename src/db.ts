@@ -339,6 +339,9 @@ ensureColumn("assembly_renders", "prioritized_at", "prioritized_at TEXT");
 ensureColumn("assembly_subtitle_tracks", "priority", "priority INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assemblies", "include_recap", "include_recap INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assemblies", "include_preview", "include_preview INTEGER NOT NULL DEFAULT 0");
+ensureColumn("assemblies", "include_bgm", "include_bgm INTEGER NOT NULL DEFAULT 0");
+ensureColumn("assemblies", "bgm_volume_db", "bgm_volume_db REAL NOT NULL DEFAULT -20");
+ensureColumn("assemblies", "bgm_ducking", "bgm_ducking INTEGER NOT NULL DEFAULT 1");
 ensureColumn("assembly_subtitle_tracks", "prioritized_at", "prioritized_at TEXT");
 
 // 发行平台必须明确记录实际上传的是无字幕母版还是内嵌字幕版。

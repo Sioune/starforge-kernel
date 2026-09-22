@@ -1709,14 +1709,17 @@ function episodeIdForAssembly(assemblyId: string): string | null {
 api.get("/assemblies/:id/recaps", (c) => {
   const episodeId = episodeIdForAssembly(c.req.param("id"));
   if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
-  const options = get<{ include_recap: number; include_preview: number }>(
-    "SELECT include_recap, include_preview FROM assemblies WHERE id=?", c.req.param("id"),
+  const options = get<{ include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
+    "SELECT include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", c.req.param("id"),
   );
   return c.json({
     ok: true,
     segments: listRecapSegments(episodeId),
     includeRecap: Boolean(options?.include_recap),
     includePreview: Boolean(options?.include_preview),
+    includeBgm: Boolean(options?.include_bgm),
+    bgmVolumeDb: Number(options?.bgm_volume_db ?? -20),
+    bgmDucking: options ? Boolean(options.bgm_ducking) : true,
   });
 });
 
@@ -1757,14 +1760,17 @@ api.delete("/assemblies/:id/recaps/:kind", (c) => {
 api.patch("/assemblies/:id/recap-options", async (c) => {
   const episodeId = episodeIdForAssembly(c.req.param("id"));
   if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
-  const body = (await c.req.json().catch(() => ({}))) as { includeRecap?: boolean; includePreview?: boolean };
-  const current = get<{ include_recap: number; include_preview: number }>(
-    "SELECT include_recap, include_preview FROM assemblies WHERE id=?", c.req.param("id"),
+  const body = (await c.req.json().catch(() => ({}))) as { includeRecap?: boolean; includePreview?: boolean; includeBgm?: boolean; bgmVolumeDb?: number; bgmDucking?: boolean };
+  const current = get<{ include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
+    "SELECT include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", c.req.param("id"),
   );
   run(
-    "UPDATE assemblies SET include_recap=?, include_preview=?, updated_at=? WHERE id=?",
+    "UPDATE assemblies SET include_recap=?, include_preview=?, include_bgm=?, bgm_volume_db=?, bgm_ducking=?, updated_at=? WHERE id=?",
     body.includeRecap === undefined ? (current?.include_recap ?? 0) : body.includeRecap ? 1 : 0,
     body.includePreview === undefined ? (current?.include_preview ?? 0) : body.includePreview ? 1 : 0,
+    body.includeBgm === undefined ? (current?.include_bgm ?? 0) : body.includeBgm ? 1 : 0,
+    body.bgmVolumeDb === undefined ? (current?.bgm_volume_db ?? -20) : Math.max(-40, Math.min(0, Number(body.bgmVolumeDb))),
+    body.bgmDucking === undefined ? (current?.bgm_ducking ?? 1) : body.bgmDucking ? 1 : 0,
     new Date().toISOString(), c.req.param("id"),
   );
   return c.json({ ok: true });

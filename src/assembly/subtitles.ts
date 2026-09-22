@@ -7,7 +7,7 @@ import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
 import type { AssemblyClip } from "./assembly.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
-import { mergeRecapSegments } from "./recap.ts";
+import { resolveMergeInputs } from "./recap.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
@@ -657,12 +657,55 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   const stem = basename(source.output_path, outputExt);
   const outputPath = join(dirname(source.output_path), `${stem}_字幕版_${row.id}${outputExt}`);
   const totalDurationMs = Math.max(1000, source.duration_ms ?? cues.reduce((max, cue) => Math.max(max, cue.endMs), 0));
+  // 片头 / 片尾 / 正片 BGM 与字幕在【同一次 ffmpeg】里合成：
+  // 只有一个子进程，避免多次 spawn 在 Windows 上互相干扰。
+  const fps = get<{ fps: number }>("SELECT fps FROM assemblies WHERE id=?", assembly.id)?.fps ?? 24;
+  const episodeOrd = Number(get<{ ord: number }>("SELECT ord FROM episodes WHERE id=?", assembly.episode_id)?.ord ?? 1);
+  const merge = resolveMergeInputs(assembly.id, assembly.episode_id, episodeOrd);
+  const outputDurationMs = totalDurationMs + (merge.lead?.durationMs ?? 0) + (merge.tail?.durationMs ?? 0);
+  const inputs: string[] = [];
+  const filters: string[] = [];
+  const videoSegs: string[] = [];
+  const audioSegs: string[] = [];
+  let inputIndex = 0;
+  const width = assembly.canvas_width;
+  const height = assembly.canvas_height;
+  const addSegment = (segmentPath: string, withSubtitles: boolean) => {
+    inputs.push("-i", segmentPath);
+    const i = inputIndex++;
+    const sub = withSubtitles ? `,ass=${basename(paths.assPath)}` : "";
+    filters.push(`[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p${sub}[v${i}]`);
+    filters.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+    videoSegs.push(`[v${i}]`);
+    audioSegs.push(`[a${i}]`);
+  };
+  if (merge.lead) addSegment(merge.lead.path, false);
+  addSegment(source.output_path, true);
+  if (merge.tail) addSegment(merge.tail.path, false);
+  filters.push(`${videoSegs.join("")}concat=n=${videoSegs.length}:v=1:a=0[vcat]`);
+  filters.push(`${audioSegs.join("")}concat=n=${audioSegs.length}:v=0:a=1[acat]`);
+  let audioLabel = "acat";
+  if (merge.bgmPath) {
+    inputs.push("-stream_loop", "-1", "-i", merge.bgmPath);
+    const b = inputIndex++;
+    const totalSec = outputDurationMs / 1000;
+    const fadeOutStart = Math.max(0, totalSec - merge.bgmFadeOutSec);
+    filters.push(`[${b}:a]volume=${merge.bgmVolumeDb}dB,afade=t=in:st=0:d=${merge.bgmFadeInSec},afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${merge.bgmFadeOutSec}[bgm]`);
+    filters.push("[acat]asplit=2[voice][sc]");
+    if (merge.bgmDucking) {
+      filters.push("[bgm][sc]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=300[bgmduck]");
+    } else {
+      filters.push("[bgm]anull[bgmduck]");
+    }
+    filters.push("[voice][bgmduck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]");
+    audioLabel = "aout";
+  }
   const args = [
-    "-hide_banner", "-y", "-i", source.output_path,
-    "-vf", `ass=${basename(paths.assPath)}`,
-    "-map", "0:v:0", "-map", "0:a?",
+    "-hide_banner", "-y", ...inputs,
+    "-filter_complex", filters.join(";"),
+    "-map", "[vcat]", "-map", `[${audioLabel}]`,
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
-    "-c:a", "copy", "-movflags", "+faststart",
+    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats", outputPath,
   ];
   const child = spawn(FFMPEG_EXECUTABLE, args, { cwd: dirname(paths.assPath), windowsHide: true });
@@ -674,7 +717,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
       const match = /^out_time_us=(\d+)/.exec(line.trim());
       if (!match || Date.now() - lastUpdate < 900) continue;
       lastUpdate = Date.now();
-      run("UPDATE assembly_subtitle_tracks SET progress=?, updated_at=? WHERE id=?", Math.min(0.99, Number(match[1]) / 1000 / totalDurationMs), nowIso(), row.id);
+      run("UPDATE assembly_subtitle_tracks SET progress=?, updated_at=? WHERE id=?", Math.min(0.99, Number(match[1]) / 1000 / outputDurationMs), nowIso(), row.id);
     }
   });
   child.stderr.setEncoding("utf8");
@@ -701,14 +744,12 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   if (video.width !== assembly.canvas_width || video.height !== assembly.canvas_height) {
     throw new Error(`字幕版成片画幅 ${video.width}×${video.height} 与总装 ${assembly.canvas_width}×${assembly.canvas_height} 不一致`);
   }
-  if (Math.abs(durationMs - totalDurationMs) > 1_500) {
-    throw new Error(`字幕版成片时长 ${durationMs}ms 与无字幕母版 ${totalDurationMs}ms 不一致`);
+  if (Math.abs(durationMs - outputDurationMs) > 1_500) {
+    throw new Error(`成片时长 ${durationMs}ms 与预期 ${outputDurationMs}ms（母版 + 片头片尾）不一致`);
   }
   if (!audio) throw new Error("字幕版成片缺少音轨");
-  // 勾选片头片尾时，把前情回顾/下集预告拼到最前与最后，交付版另存为 _交付版。
-  const finalOutputPath = await mergeRecapSegments(assembly.id, assembly.episode_id, outputPath);
   const decoded = spawnSync(FFMPEG_EXECUTABLE, [
-    "-v", "error", "-i", finalOutputPath,
+    "-v", "error", "-i", outputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
   ], { encoding: "utf8", windowsHide: true, timeout: 240_000 });
   if (decoded.status !== 0) throw new Error(`字幕版成片完整解码校验失败：${(decoded.stderr || "ffmpeg 失败").trim()}`);
@@ -716,7 +757,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     `UPDATE assembly_subtitle_tracks
         SET status='succeeded', progress=1, srt_path=?, ass_path=?, output_path=?, error_json=NULL, updated_at=?, finished_at=?
       WHERE id=?`,
-    paths.srtPath, paths.assPath, finalOutputPath, nowIso(), nowIso(), row.id,
+    paths.srtPath, paths.assPath, outputPath, nowIso(), nowIso(), row.id,
   );
 }
 
