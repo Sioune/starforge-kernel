@@ -662,14 +662,16 @@ async function reconcile(page, task, afterSubmit = false) {
   const needle = String(task.description || "").trim();
   // 刚提交后作品管理列表通常还会经历服务端入库与审核状态刷新。持续做只读
   // 核对，绝不因暂时未出现而重新点击发布。
-  const deadline = Date.now() + (afterSubmit ? 120_000 : 45_000);
+  const deadline = Date.now() + (afterSubmit ? 600_000 : 120_000);
   const startedAt = Date.now();
-  const refreshSchedule = afterSubmit ? [15_000, 45_000, 90_000] : [15_000, 35_000];
+  const refreshSchedule = afterSubmit ? [15_000, 45_000, 90_000, 180_000, 300_000, 420_000, 540_000] : [15_000, 35_000, 75_000];
   let refreshIndex = 0;
   let body = "";
   let index = -1;
   while (Date.now() < deadline) {
-    await page.waitForTimeout(1800);
+    // 前两分钟高频轮询快速命中；之后作品入库本来就慢，改用十秒级轮询，
+    // 避免长时间只读核对把工作页刷得太频繁。
+    await page.waitForTimeout(Date.now() - startedAt < 120_000 ? 1800 : 10_000);
     body = await guardRisk(page);
     index = body.indexOf(needle);
     if (index >= 0) break;
@@ -681,7 +683,7 @@ async function reconcile(page, task, afterSubmit = false) {
       refreshIndex += 1;
     }
   }
-  if (index < 0) throw new Error(`抖音作品管理页在只读核对时未找到“${needle}”；已保留提交标记，系统不会再次点击发布，请核对当前账号和平台状态`);
+  if (index < 0) throw new Error(`抖音作品管理页在只读核对时未找到“${needle}”；已保留提交标记，系统不会再次点击发布。作品可能仍在服务端入库：回到发行中心点“已在平台处理，核对状态”可再次只读核对，不需要重新发布`);
   const snippet = body.slice(Math.max(0, index - 120), index + 700);
   const postLink = await page.getByText(needle, { exact: false }).first().locator("xpath=ancestor::a[1]").getAttribute("href").catch(() => null);
   const platformPostUrl = postLink ? new URL(postLink, page.url()).href : page.url();

@@ -43,6 +43,7 @@ run(process.execPath, [
   "src/distribution/resubmit.test.ts",
   "src/distribution/cancellation.test.ts",
   "src/providers/adapters/jimeng-browser.test.ts",
+  "src/distribution/douyin-reconcile-window.test.ts",
   "src/assets/brief-writer.test.ts",
   "src/import/episode-import.test.ts",
   "src/import/shot-resplit.test.ts",
