@@ -3277,7 +3277,9 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     paused: ["paused"],
     cancelled: ["cancelled"],
     completed: ["completed"],
-    failed: ["failed"],
+    // 失败的即梦任务允许人工结案：人工把页面里已经出片的原文件回传并设为优选后，
+    // 需要把任务正常收尾（而不是永远停在 failed，让任务中心无从处理）。
+    failed: ["failed", "awaiting_manual"],
   };
   if (body.state && !transitions[current.state].includes(body.state)) {
     return fail(c as never, 409, "JIMENG_STATE_REGRESSION", `即梦任务不能从 ${current.state} 回退到 ${body.state}`);
