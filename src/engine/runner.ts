@@ -16,6 +16,7 @@ import { getAsset, getDrama, getEpisode, getShot } from "../domain.ts";
 import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
 import { approveAssetDesignBrief, approveAssetItem, getAssetItem } from "../assets/asset-items.ts";
 import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
+import { applyShotPromptResult } from "../shots/prompt-writer.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
@@ -238,7 +239,7 @@ export function publicJob(row: JobRecord): PublicJob {
       ? "episode-resplit"
     : row.target_type === "episode" && (requestOptions?.taskRole === "asset-mount" || requestOptions?.mountingAttempt !== undefined)
       ? "asset-mount"
-    : row.target_type === "shot" && profile?.adapter === "codex-agent"
+    : row.target_type === "shot" && (profile?.adapter === "codex-agent" || promptTarget !== undefined)
     ? promptTarget === "keyframe"
       ? "keyframe-prompt"
       : promptTarget === "video"
@@ -571,6 +572,36 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
           approvalJobId: job.id,
         });
       }
+    }
+  }
+  // 单镜提示词写作（外部 API 通路）在完成瞬间写回分镜：用户切走页面、任务中心重开都不会丢成果。
+  if (output.kind === "text" && job.target_type === "shot") {
+    const request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+    const options = request.options as {
+      autoApplyPrompt?: unknown;
+      promptTarget?: unknown;
+      videoReferenceManifest?: unknown;
+      videoPromptModel?: unknown;
+    } | undefined;
+    const promptTarget = options?.promptTarget === "video" ? "video" : options?.promptTarget === "keyframe" ? "keyframe" : null;
+    if (options?.autoApplyPrompt === true && promptTarget) {
+      const snapshot = fromJson<ProviderProfile>(job.profile_snapshot_json, {
+        id: job.profile_id,
+        label: job.profile_id,
+        adapter: "codex-agent",
+        capability: "text",
+        priority: 0,
+        enabled: true,
+        config: {},
+        transfer: { dataClasses: ["prompt"], payloadShape: "json-inline" },
+        features: {},
+      });
+      // 校验不通过时保持任务成功但结果不落库：结果接口会给出具体问题并自动修正一次。
+      applyShotPromptResult(job.target_id, promptTarget, output.text ?? "", {
+        profileLabel: snapshot.label,
+        videoReferenceManifest: typeof options.videoReferenceManifest === "string" ? options.videoReferenceManifest : undefined,
+        videoPromptModel: typeof options.videoPromptModel === "string" ? options.videoPromptModel : undefined,
+      });
     }
   }
   run(

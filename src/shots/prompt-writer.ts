@@ -597,7 +597,11 @@ function extractJson(text: string): unknown {
 function plainVideoPrompt(text: string): string {
   const trimmed = text.trim();
   const fence = /```(?:text|markdown)?\s*([\s\S]*?)```/i.exec(trimmed);
-  return (fence ? fence[1] : trimmed).trim();
+  const candidate = (fence ? fence[1] : trimmed).trim();
+  // 模型偶尔会吐出结构坏掉的 JSON（例如把分段文字写成了键名）：这种内容绝不能被当成
+  // “纯文本提示词”保存，否则整段 {"prompt": ...} 会被原样写进分镜提示词里。
+  if (/^[{[]/.test(candidate)) return "";
+  return candidate;
 }
 
 export type PreparedShotPromptRequest = {
@@ -849,6 +853,40 @@ export function parseShotPromptOutput(
   }
   const finalPrompt = stripManagedVideoPrompt(prompt) + context.cognitionBlock + context.videoCharacterCountContract + context.videoCharacterIdentityContract + context.avoidBlock;
   return { ok: true, result: { target, prompt: finalPrompt, profileLabel } };
+}
+
+/**
+ * 外部文本通路写提示词完成后把结果写回分镜。
+ * 与人工保存共用 parseShotPromptOutput 的校验，只有通过校验的结果才会落库；
+ * 用户中途切走页面也不会丢成果（任务列表里也能看到它）。
+ */
+export function applyShotPromptResult(
+  shotId: string,
+  target: PromptTarget,
+  text: string,
+  options: { profileLabel?: string; videoReferenceManifest?: string; videoPromptModel?: string } = {},
+): PromptWriterResult {
+  const parsed = parseShotPromptOutput(
+    shotId,
+    target,
+    text,
+    options.profileLabel,
+    options.videoReferenceManifest,
+    options.videoPromptModel,
+  );
+  if (!parsed.ok) return parsed;
+  if (target === "keyframe") {
+    const normalized = normalizeKeyframePanels(parsed.result.panels);
+    if (!normalized.ok) return { ok: false, error: { code: "KEYFRAME_PANELS_INVALID", message: normalized.message } };
+    updateShot(shotId, { keyframePrompt: parsed.result.prompt, keyframePanels: normalized.panels });
+  } else {
+    // 只有显式带上了视频模型才覆盖这个字段，避免把用户之前记录的模型清空。
+    updateShot(shotId, {
+      videoPrompt: parsed.result.prompt,
+      ...(options.videoPromptModel ? { videoPromptModel: options.videoPromptModel } : {}),
+    });
+  }
+  return parsed;
 }
 
 export async function writeShotPrompt(

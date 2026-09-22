@@ -948,7 +948,9 @@ export const api = {
       "POST", `/api/episodes/${episodeId}/mount-assets/apply`, { plan },
     ),
   writePrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
-    call<WrittenPrompt>("POST", `/api/shots/${shotId}/write-prompt`, { target, profileId, videoModel, videoProfileId }),
+    call<({ mode: "immediate" } & WrittenPrompt) | { mode: "background"; job: Job }>(
+      "POST", `/api/shots/${shotId}/write-prompt`, { target, profileId, videoModel, videoProfileId },
+    ),
   queueCodexPrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
     call<{ job: Job }>("POST", `/api/shots/${shotId}/write-prompt/codex`, { target, profileId, videoModel, videoProfileId }),
   codexPromptTask: (shotId: string, jobId: string) =>

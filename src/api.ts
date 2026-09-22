@@ -2481,13 +2481,57 @@ api.post("/shots/:id/write-prompt", async (c) => {
   };
   const target = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
-  const result = await writeShotPrompt(shot.id, target, {
-    profileId: workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: target === "keyframe" ? "kernel.engine.keyframe-prompt.text" : "kernel.engine.video-prompt.text", capability: "text", requestedProfileId: body.profileId }),
+  const profileId = workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: target === "keyframe" ? "kernel.engine.keyframe-prompt.text" : "kernel.engine.video-prompt.text", capability: "text", requestedProfileId: body.profileId });
+  const profile = getProfile(profileId);
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "供应商组合不存在");
+  if (profile.adapter === "codex-agent") {
+    // 本机 Codex 仍走同步等待；真正的后台通道是 /write-prompt/codex。
+    const result = await writeShotPrompt(shot.id, target, {
+      profileId,
+      videoModel: target === "video" ? body.videoModel : undefined,
+      videoProfileId: target === "video" ? body.videoProfileId : undefined,
+    });
+    if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
+    return c.json({ ok: true, mode: "immediate", ...result.result });
+  }
+
+  // 外部文本通路：入队成正式 Job，任务列表可见、切页不丢成果，
+  // 完成后由 runner 调用 applyShotPromptResult 写回分镜（与人工保存同一套校验）。
+  const prepared = prepareShotPromptRequest(shot.id, target, {
     videoModel: target === "video" ? body.videoModel : undefined,
     videoProfileId: target === "video" ? body.videoProfileId : undefined,
   });
-  if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
-  return c.json({ ok: true, ...result.result });
+  if (!prepared.ok) return c.json({ ok: false, error: prepared.error }, 400);
+  const request = prepared.request;
+  const promptRevision = sha256Hex(JSON.stringify({
+    target,
+    prompt: request.prompt,
+    systemPrompt: request.systemPrompt,
+    videoModel: request.videoModel,
+    videoProfileId: body.videoProfileId ?? "",
+  })).slice(0, 16);
+  const queued = createJob({
+    capability: "text",
+    targetType: "shot",
+    targetId: shot.id,
+    profileId,
+    activeTaskKey: `prompt-writing:${shot.id}:${target}:${profileId}:${promptRevision}`,
+    request: {
+      prompt: request.prompt,
+      options: {
+        taskRole: target === "keyframe" ? "keyframe-prompt-writing" : "video-prompt-writing",
+        codexSystemPrompt: request.systemPrompt,
+        codexOutputSchema: target === "keyframe" ? KEYFRAME_PROMPT_OUTPUT_SCHEMA : VIDEO_PROMPT_OUTPUT_SCHEMA,
+        promptTarget: target,
+        promptRevision,
+        autoApplyPrompt: true,
+        videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
+        videoPromptModel: target === "video" ? request.videoModel : undefined,
+      },
+    },
+  });
+  if (!queued.ok) return c.json({ ok: false, error: queued.error }, 400);
+  return c.json({ ok: true, mode: "background", job: queued.job }, 202);
 });
 
 type CodexPromptJobOptions = {
@@ -2585,7 +2629,8 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
     return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这个分镜的 Codex 提示词任务");
   }
   const job = stored.job;
-  if (job.adapter !== "codex-agent" && !(stored.request.options as CodexPromptJobOptions | undefined)?.remediationCycleId) {
+  const promptJobOptions = stored.request.options as CodexPromptJobOptions | undefined;
+  if (job.adapter !== "codex-agent" && !promptJobOptions?.remediationCycleId && !promptJobOptions?.promptTarget) {
     return fail(c as never, 400, "JOB_NOT_CODEX_PROMPT", "该任务不是 Codex 提示词任务");
   }
   const requestOptions = (stored.request.options ?? {}) as CodexPromptJobOptions;

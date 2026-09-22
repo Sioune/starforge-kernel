@@ -5030,6 +5030,25 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       setJimengQueueDepth(null);
       setActiveReviewTarget(null);
       promptLoaded.current = data.shot.id;
+
+      // 切走页面再回来时，提示词任务可能仍在跑或已经完成。这里主动恢复：
+      // 运行中 → 继续跟踪；已完成但没落库 → 把结果恢复到编辑框并提示复核。
+      const promptJobs = (data.jobs ?? []).filter((job) =>
+        job.reviewKind === "keyframe-prompt" || job.reviewKind === "video-prompt");
+      const runningPromptJob = promptJobs.find((job) => job.status === "queued" || job.status === "running");
+      const completedPromptJob = promptJobs.find((job) => job.status === "succeeded");
+      const restoredJob = runningPromptJob ?? completedPromptJob;
+      if (restoredJob) {
+        const jobTarget = restoredJob.reviewKind === "video-prompt" ? "video" : "keyframe";
+        const setCurrentNote = jobTarget === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
+        setCodexPromptJob({ id: restoredJob.id, target: jobTarget, videoModel: undefined });
+        if (runningPromptJob) {
+          setBusyKind(jobTarget === "keyframe" ? "write-kf" : "write-video");
+          setCurrentNote(`检测到未完成的${jobTarget === "keyframe" ? "关键帧" : "视频"}提示词任务 ${restoredJob.id}，已自动恢复跟踪。`);
+        } else {
+          setCurrentNote(`已恢复上一次${jobTarget === "keyframe" ? "关键帧" : "视频"}提示词任务 ${restoredJob.id} 的结果。`);
+        }
+      }
     }
   }, [data]);
 
@@ -5236,6 +5255,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     const setCurrentNote = target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
     const selectedProfileId = target === "keyframe" ? keyframePromptProfileId : videoPromptProfileId;
     const usesCodex = target === "keyframe" ? keyframePromptUsesCodex : videoPromptUsesCodex;
+    let backgroundJobStarted = false;
     setBusyKind(target === "keyframe" ? "write-kf" : "write-video");
     setCurrentError("");
     setCurrentNote("");
@@ -5262,6 +5282,14 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         videoModel,
         target === "video" ? videoProfileId : undefined,
       );
+      if (res.mode === "background") {
+        // 外部文本通路已经入队成正式任务：交给轮询跟踪，切页也不会丢。
+        backgroundJobStarted = true;
+        setCodexPromptJob({ id: res.job.id, target, videoModel });
+        setCurrentNote(`已交给「${res.job.profileLabel}」编写${target === "keyframe" ? "关键帧" : "视频"}提示词，任务编号 ${res.job.id}；可以切走，完成后会自动写回本分镜。`);
+        reload();
+        return;
+      }
       if (target === "keyframe") {
         setKeyframePrompt(res.prompt);
         setPanels(res.panels ?? []);
@@ -5276,7 +5304,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     }
     finally {
       writePromptInFlight.current = false;
-      if (!usesCodex) setBusyKind("");
+      if (!usesCodex && !backgroundJobStarted) setBusyKind("");
     }
   };
 
@@ -5317,7 +5345,10 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
             setVideoPrompt(task.result.prompt);
             setVideoPromptModelDraft(codexPromptJob.videoModel ?? currentVideoModel);
           }
-          setCurrentNote(task.note ?? `Codex 已完成并通过校验。请复核后点击“保存提示词”。`);
+          const externalPromptJob = task.job?.adapter !== "codex-agent";
+          setCurrentNote(task.note ?? (externalPromptJob
+            ? `「${task.job?.profileLabel ?? "外部模型"}」已完成并通过校验，结果已自动写回本分镜。`
+            : "Codex 已完成并通过校验。请复核后点击“保存提示词”。"));
           reload();
           return;
         }
