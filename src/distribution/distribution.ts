@@ -615,6 +615,25 @@ export function repairPendingDistributionMetadata() {
   return repaired;
 }
 
+/** 抖音定时发布默认档：次日 20:00（本地时区，满足平台「至少提前 2 小时」要求）。 */
+export function nextEveningSchedule(from = new Date()): string {
+  const target = new Date(from.getTime());
+  target.setDate(target.getDate() + 1);
+  target.setHours(20, 0, 0, 0);
+  return target.toISOString();
+}
+
+/**
+ * 新建任务的默认发布模式。
+ *
+ * 抖音的实际工作流是定时发布，且平台要求至少提前 2 小时；默认走定时能避免
+ * 「立即发布」被顺手提交（历史上 E19 就是默认立即发布被当天发了出去）。
+ * 其它平台维持原有默认值，需要定时的仍可在编辑区改。
+ */
+export function defaultPublishModeForPlatform(platform: DistributionPlatform): "immediate" | "scheduled" {
+  return platform === "douyin" ? "scheduled" : "immediate";
+}
+
 export function createDistributionTask(input: { dramaId: string; platform: DistributionPlatform; renderId: string }) {
   const render = get<{ drama_id: string; drama_title: string; status: string; output_path: string | null; subtitle_track_id: string | null; subtitle_output_path: string | null; season_no: number | null; episode_code: string; episode_title: string }>(
     `SELECT d.id AS drama_id, d.title AS drama_title, r.status, r.output_path, st.id AS subtitle_track_id, st.output_path AS subtitle_output_path,
@@ -659,6 +678,10 @@ export function createDistributionTask(input: { dramaId: string; platform: Distr
   const hashtags = input.platform === "bilibili" ? sanitizeBilibiliHashtags(configuredHashtags) : configuredHashtags;
   const now = nowIso();
   const id = newId("dst");
+  // 抖音的实际工作流是定时发布，且平台要求至少提前 2 小时；新建任务默认给次日 20:00，
+  // 避免「立即发布」被顺手提交（历史上 E19 就是这样被当天发了出去）。其它平台维持原行为。
+  const defaultPublishMode = defaultPublishModeForPlatform(input.platform);
+  const defaultScheduledAt = defaultPublishMode === "scheduled" ? nextEveningSchedule() : null;
   const seasonCode = `S${String(Math.max(1, Number(render.season_no ?? 1))).padStart(2, "0")}`;
   const episodeLine = `${seasonCode} ${render.episode_code.trim()} ${render.episode_title.trim()}`;
   // 各发行平台保持同一套任务元数据：标题为剧名，描述为当前集信息。
@@ -669,10 +692,10 @@ export function createDistributionTask(input: { dramaId: string; platform: Distr
   const description = episodeLine;
   run(
     `INSERT INTO distribution_tasks
-      (id,drama_id,platform,render_id,subtitle_track_id,media_kind,status,title,description,hashtags_json,cover_path,cover_landscape_path,platform_options_json,publish_mode,visibility,author_declaration,collection_name,interaction_json,browser_json,created_at,updated_at)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      (id,drama_id,platform,render_id,subtitle_track_id,media_kind,status,title,description,hashtags_json,cover_path,cover_landscape_path,platform_options_json,publish_mode,scheduled_at,visibility,author_declaration,collection_name,interaction_json,browser_json,created_at,updated_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     id, input.dramaId, input.platform, input.renderId, render.subtitle_track_id, "subtitle-burned", "draft", title, description, toJson(hashtags), cover.path, coverLandscape?.path ?? null,
-    toJson(input.platform === "bilibili" ? normalizeBilibiliPlatformOptions(config.platformOptions) : (config.platformOptions ?? {})), "immediate",
+    toJson(input.platform === "bilibili" ? normalizeBilibiliPlatformOptions(config.platformOptions) : (config.platformOptions ?? {})), defaultPublishMode, defaultScheduledAt,
     String(config.visibility || "public"), String(config.authorDeclaration || "ai-generated"),
     String(config.collectionName || ""), toJson(config.interaction ?? DEFAULT_INTERACTION),
     toJson({ checkpoint: "draft_created", publishUrl: config.publishUrl }), now, now,
@@ -845,8 +868,8 @@ export function transitionDistributionTask(id: string, action: DistributionTaskA
   }
   if (action === "reset-remote-deleted") {
     if (current.platform !== "douyin") return { ok: false as const, error: "目前只有抖音通道支持平台删除后的原任务重发" };
-    if (!(["failed", "platform_scheduled"] as DistributionTaskStatus[]).includes(current.status)) {
-      return { ok: false as const, error: "只有核对失败或平台待发布的抖音任务可以声明平台内容已删除并重发" };
+    if (!(["failed", "platform_scheduled", "published"] as DistributionTaskStatus[]).includes(current.status)) {
+      return { ok: false as const, error: "只有已发布、核对失败或平台待发布的抖音任务可以声明平台内容已删除并重置重发" };
     }
     const cover = distributionPoster(current.coverPath);
     if (!current.media.exists) return { ok: false as const, error: "字幕成片文件已经不存在，不能重新发布" };
@@ -866,7 +889,7 @@ export function transitionDistributionTask(id: string, action: DistributionTaskA
       receiptScreenshotPath: current.browser.receiptScreenshotPath ?? null,
     };
     const browser = {
-      checkpoint: "queue-prepare",
+      checkpoint: "reset-remote-deleted",
       checkpointAt: now,
       publishUrl: current.browser.publishUrl ?? PLATFORM_DEFAULTS.douyin.config.publishUrl,
       forceFreshUpload: true,
@@ -876,12 +899,13 @@ export function transitionDistributionTask(id: string, action: DistributionTaskA
     };
     // 复用原 task id，但撤销旧的“已经点击发布”锁。旧回执写进 history，既允许
     // 平台已删除后的真实重发，也不会伪造第二条 Starforge 发行任务。
+    // 回到 draft 而不是直接排队重发：重新提交前必须先让用户确认发布时间与参数。
     run(
       `UPDATE distribution_tasks
-          SET status='queued_prepare',browser_json=?,platform_post_id=NULL,platform_post_url=NULL,
-              error_json=NULL,prepared_at=NULL,published_at=NULL,priority=100,prioritized_at=?,updated_at=?
+          SET status='draft',browser_json=?,platform_post_id=NULL,platform_post_url=NULL,
+              error_json=NULL,prepared_at=NULL,published_at=NULL,priority=0,prioritized_at=NULL,updated_at=?
         WHERE id=?`,
-      toJson(browser), now, now, id,
+      toJson(browser), now, id,
     );
     return { ok: true as const, task: getDistributionTask(id)! };
   }

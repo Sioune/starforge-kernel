@@ -40,6 +40,7 @@ run(process.execPath, [
   "src/runtime.test.ts",
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",
+  "src/distribution/resubmit.test.ts",
   "src/distribution/cancellation.test.ts",
   "src/assets/brief-writer.test.ts",
   "src/import/episode-import.test.ts",

@@ -482,16 +482,22 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
               </> : <div className="distribution-safety-note"><strong>发布保护</strong><span>所有字段与封面审计通过后将自动提交；若已经在平台人工处理，请走平台核对，系统不会再次提交。</span></div>}
               <div className="distribution-editor-actions">
                 {['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status) && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`save:${selected.id}`, () => api.updateDistributionTask(selected.id, draft))}>{busy === `save:${selected.id}` ? "保存中…" : selected.platform === "xiaohongshu" ? "保存参考材料" : "保存参数"}</button>}
-                {['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status) && <button className="primary" disabled={Boolean(busy) || !selected.media.exists || (selected.platform === "bilibili" && draft.platformOptions.coverIndependent === false)} onClick={() => void run(`prepare:${selected.id}`, async () => {
-                  await api.updateDistributionTask(selected.id, draft); await api.distributionTaskAction(selected.id, selected.platform === "xiaohongshu" ? "prepare-assisted" : "queue-prepare");
-                })}>{prepareButtonText(platform, selected.status, busy === `prepare:${selected.id}`)}</button>}
+                {['draft','failed','awaiting_confirmation','awaiting_manual_publish','rejected','needs_revision'].includes(selected.status) && <button className="primary" disabled={Boolean(busy) || !selected.media.exists || (selected.platform === "bilibili" && draft.platformOptions.coverIndependent === false)} onClick={() => {
+                  const submitPlan = selected.platform === "xiaohongshu"
+                    ? "保存小红书参考材料"
+                    : `以【${draft.publishMode === "scheduled" ? `定时发布 ${draft.scheduledAt ? localDateTime(draft.scheduledAt) : "未设置时间"}` : "立即发布"}】提交到${platformCopy.label}`;
+                  if (!window.confirm(`${submitPlan}。确认继续？`)) return;
+                  void run(`prepare:${selected.id}`, async () => {
+                    await api.updateDistributionTask(selected.id, draft); await api.distributionTaskAction(selected.id, selected.platform === "xiaohongshu" ? "prepare-assisted" : "queue-prepare");
+                  });
+                }}>{prepareButtonText(platform, selected.status, busy === `prepare:${selected.id}`)}</button>}
                 {selected.platform !== "xiaohongshu" && ['awaiting_confirmation','failed','platform_reviewing','platform_scheduled','rejected','needs_revision'].includes(selected.status) && <button className="secondary" disabled={Boolean(busy)} onClick={() => void run(`reconcile:${selected.id}`, () => api.distributionTaskAction(selected.id, "reconcile-manual"))}>
                   {busy === `reconcile:${selected.id}` ? "提交核对中…" : ['platform_reviewing','platform_scheduled'].includes(selected.status) ? "立即核对平台状态" : "已在平台处理，核对状态"}
                 </button>}
-                {selected.platform === 'douyin' && ['failed','platform_scheduled'].includes(selected.status) && Boolean(selected.browser.submitClickedAt) && <button className="secondary danger-text" disabled={Boolean(busy)} onClick={() => {
-                  if (!window.confirm('仅当你已在抖音平台删除原作品时使用。系统会保留原任务编号和历史回执，重新上传字幕成片与本集正式封面，并再次执行发布。确认继续？')) return;
+                {selected.platform === 'douyin' && (selected.status === 'published' || (['failed','platform_scheduled'].includes(selected.status) && Boolean(selected.browser.submitClickedAt))) && <button className="secondary danger-text" disabled={Boolean(busy)} onClick={() => {
+                  if (!window.confirm('仅当你已在抖音平台删除原作品时使用。任务会回到「草稿」并保留原任务编号与历史回执；请先确认发布时间，再点「准备并发布」，系统会重新上传字幕成片与本集正式封面。确认继续？')) return;
                   void run(`remote-deleted:${selected.id}`, () => api.distributionTaskAction(selected.id, "reset-remote-deleted", { reason: '用户在发行中心确认抖音平台原作品已删除' }));
-                }}>{busy === `remote-deleted:${selected.id}` ? "重置中…" : "平台作品已删除，原任务重发"}</button>}
+                }}>{busy === `remote-deleted:${selected.id}` ? "重置中…" : "平台作品已删除，重置为草稿重发"}</button>}
                 {canCancelTask(selected.status) && <button className="ghost danger-text" disabled={Boolean(busy)} onClick={() => {
                   if (!window.confirm(cancelTaskWarning(selected))) return;
                   void run(`cancel:${selected.id}`, () => api.distributionTaskAction(selected.id, "cancel", { reason: "用户在发行中心取消任务" }));
