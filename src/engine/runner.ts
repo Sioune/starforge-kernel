@@ -1046,7 +1046,11 @@ export function completeJimengJobWithExistingAsset(
   if (before.status === "succeeded" && existingOutput?.assetId === asset.id) {
     return { ok: true, job: publicBefore };
   }
-  if (before.status !== "running") return { ok: false, reason: "not_running", job: publicBefore };
+  // 失败/排队中的任务也允许人工结案：人工已经把可用视频回传并设为优选时，
+  // 应当能把这条即梦任务正常收尾，而不是永远停在 failed。
+  if (!["running", "failed", "queued"].includes(before.status)) {
+    return { ok: false, reason: "not_running", job: publicBefore };
+  }
 
   const finishedAt = nowIso();
   const output = {
@@ -1065,7 +1069,7 @@ export function completeJimengJobWithExistingAsset(
     },
   };
   const changed = run(
-    "UPDATE jobs SET status='succeeded', output_json=?, error_json=NULL, finished_at=?, progress=1 WHERE id=? AND status='running'",
+    "UPDATE jobs SET status='succeeded', output_json=?, error_json=NULL, finished_at=?, progress=1 WHERE id=? AND status IN ('running','failed','queued')",
     toJson(output),
     finishedAt,
     before.id,
