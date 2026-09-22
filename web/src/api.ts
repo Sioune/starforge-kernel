@@ -745,9 +745,20 @@ export type DistributionTask = {
   createdAt: string; updatedAt: string; preparedAt: string | null; publishedAt: string | null;
   pinned: boolean; prioritizedAt: string | null;
 };
+export type CharacterLabelAnchor =
+  | "top-left" | "top-center" | "top-right"
+  | "middle-left" | "middle-center" | "middle-right"
+  | "bottom-left" | "bottom-center" | "bottom-right";
+export type CharacterLabelStyleId = "card-dark" | "clean-white" | "gold-title" | "tech-cyan";
+export type CharacterLabel = {
+  id: string; dramaId: string; characterName: string; subtitle: string;
+  enabled: boolean; styleId: CharacterLabelStyleId; anchor: CharacterLabelAnchor;
+  holdMs: number; fadeMs: number; sortOrder: number; createdAt: string; updatedAt: string;
+};
 export type AssemblySubtitleCue = {
-  id: string; kind: "dialogue" | "narration"; speaker: string; text: string;
+  id: string; kind: "dialogue" | "narration" | "character"; speaker: string; text: string;
   startMs: number; endMs: number; shotId: string; shotCode: string;
+  anchor?: CharacterLabelAnchor; styleId?: CharacterLabelStyleId; fadeMs?: number;
 };
 export type AssemblySubtitleStyle = {
   fontName: string; fontSize: number; primaryColor: string; narrationColor: string;
@@ -1164,6 +1175,15 @@ export const api = {
   renderAssembly: (id: string) => call<{ render: AssemblyRender }>("POST", `/api/assemblies/${id}/render`),
   assemblyRenders: (id: string) => call<{ renders: AssemblyRender[] }>("GET", `/api/assemblies/${id}/renders`),
   assemblySubtitles: (id: string) => call<{ track: AssemblySubtitleTrack | null }>("GET", `/api/assemblies/${id}/subtitles`),
+  characterLabels: (assemblyId: string) => call<{ labels: CharacterLabel[] }>("GET", `/api/assemblies/${assemblyId}/character-labels`),
+  ensureCharacterLabels: (assemblyId: string) =>
+    call<{ created: number; labels: CharacterLabel[] }>("POST", `/api/assemblies/${assemblyId}/character-labels/ensure`),
+  saveCharacterLabel: (assemblyId: string, label: Partial<CharacterLabel> & { id?: string }) =>
+    call<{ label: CharacterLabel }>("POST", `/api/assemblies/${assemblyId}/character-labels`, label),
+  deleteCharacterLabel: (assemblyId: string, labelId: string) =>
+    call<{ ok: boolean }>("DELETE", `/api/assemblies/${assemblyId}/character-labels/${labelId}`),
+  syncCharacterLabelCues: (assemblyId: string) =>
+    call<{ added: number; track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${assemblyId}/subtitles/sync-character-labels`),
   assemblySubtitleFeed: (limit = 50, dramaId?: string) => call<{ tracks: AssemblySubtitleFeedItem[] }>("GET", `/api/assembly-subtitles?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`),
   generateAssemblySubtitles: (id: string, renderId?: string) =>
     call<{ track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${id}/subtitles/generate`, { renderId }),

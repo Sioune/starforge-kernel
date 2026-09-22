@@ -558,3 +558,22 @@ CREATE TABLE IF NOT EXISTS prompt_remediation_cycles (
 
 CREATE INDEX IF NOT EXISTS idx_prompt_remediation_shot
   ON prompt_remediation_cycles (shot_id, target, created_at DESC);
+
+-- 总装阶段的人物标注（新人物首次出场时的“姓名 + 职务/简介”名片）。
+-- 按项目维护；字幕轨生成时并入 cues，渲染时以独立 ASS 样式烧进成片。
+CREATE TABLE IF NOT EXISTS character_labels (
+  id              TEXT PRIMARY KEY,
+  drama_id        TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  character_name  TEXT NOT NULL,
+  subtitle        TEXT NOT NULL DEFAULT '',
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  style_id        TEXT NOT NULL DEFAULT 'card-dark',
+  anchor          TEXT NOT NULL DEFAULT 'bottom-left',
+  hold_ms         INTEGER NOT NULL DEFAULT 3600,
+  fade_ms         INTEGER NOT NULL DEFAULT 400,
+  sort_order      INTEGER NOT NULL DEFAULT 0,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  UNIQUE (drama_id, character_name)
+);
+CREATE INDEX IF NOT EXISTS idx_character_labels_drama ON character_labels(drama_id);

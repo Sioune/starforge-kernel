@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type Profile } from "./api.ts";
+import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 
 function statusLabel(status: string): string {
@@ -324,6 +324,9 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [subtitleBusy, setSubtitleBusy] = useState("");
   const [subtitleFeedback, setSubtitleFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [subtitlePreviewEnabled, setSubtitlePreviewEnabled] = useState(true);
+  const [characterLabels, setCharacterLabels] = useState<CharacterLabel[]>([]);
+  const [labelBusy, setLabelBusy] = useState("");
+  const [labelFeedback, setLabelFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
   const seekingRef = useRef(false);
@@ -358,6 +361,67 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     }
   };
   useEffect(() => { void loadSubtitles(); }, [assemblyId]);
+  const loadCharacterLabels = async () => {
+    try {
+      const result = await api.characterLabels(assemblyId);
+      setCharacterLabels(result.labels);
+    } catch (e) {
+      setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    }
+  };
+  useEffect(() => { void loadCharacterLabels(); }, [assemblyId]);
+
+  const patchCharacterLabel = (id: string, patch: Partial<CharacterLabel>) => {
+    setCharacterLabels((current) => current.map((label) => (label.id === id ? { ...label, ...patch } : label)));
+  };
+
+  const saveCharacterLabels = async () => {
+    setLabelBusy("save");
+    setLabelFeedback(null);
+    try {
+      for (const label of characterLabels) {
+        await api.saveCharacterLabel(assemblyId, label);
+      }
+      await loadCharacterLabels();
+      setLabelFeedback({ kind: "success", text: "人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。" });
+    } catch (e) {
+      setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setLabelBusy("");
+    }
+  };
+
+  const ensureCharacterLabels = async () => {
+    setLabelBusy("ensure");
+    setLabelFeedback(null);
+    try {
+      const result = await api.ensureCharacterLabels(assemblyId);
+      setCharacterLabels(result.labels);
+      setLabelFeedback({
+        kind: result.created > 0 ? "success" : "warning",
+        text: result.created > 0 ? `已按角色圣经补齐 ${result.created} 位主要人物。` : "没有需要补齐的人物（项目里可能已经全部存在或角色名不匹配）。",
+      });
+    } catch (e) {
+      setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setLabelBusy("");
+    }
+  };
+
+  const applyCharacterLabels = async () => {
+    setLabelBusy("apply");
+    setLabelFeedback(null);
+    try {
+      const result = await api.syncCharacterLabelCues(assemblyId);
+      setSubtitle(result.track);
+      setSubtitleCues(result.track.cues);
+      setLabelFeedback({ kind: "success", text: `已把 ${result.added} 条人物标注写入字幕轨，重新生成字幕版成片即可看到。` });
+    } catch (e) {
+      setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setLabelBusy("");
+    }
+  };
   useEffect(() => {
     void api.assemblyAiMessages(assemblyId).then((result) => setAiMessages(result.messages)).catch(() => {});
   }, [assemblyId]);
@@ -1553,6 +1617,61 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
         {subtitle && (
           <>
+            <div className="assembly-character-labels">
+              <div className="assembly-character-labels-head">
+                <div>
+                  <strong>人物标注</strong>
+                  <small>新人物首次出场时贴一张「姓名 + 职务」名片；与对白字幕同轨烧录，带淡入淡出。</small>
+                </div>
+                <div className="row">
+                  <button disabled={labelBusy !== ""} onClick={() => void ensureCharacterLabels()}>
+                    {labelBusy === "ensure" ? "补齐中…" : "从角色圣经补齐"}
+                  </button>
+                  <button disabled={labelBusy !== ""} onClick={() => void saveCharacterLabels()}>
+                    {labelBusy === "save" ? "保存中…" : "保存标注"}
+                  </button>
+                  <button className="primary" disabled={labelBusy !== ""} onClick={() => void applyCharacterLabels()}>
+                    {labelBusy === "apply" ? "应用中…" : "应用到字幕"}
+                  </button>
+                </div>
+              </div>
+              {labelFeedback && (
+                <div className={`assembly-subtitle-feedback is-${labelFeedback.kind}`} role="status">{labelFeedback.text}</div>
+              )}
+              {characterLabels.length === 0 && (
+                <div className="assembly-subtitle-empty">还没有人物标注。点「从角色圣经补齐」按项目里的角色自动生成，再逐条调整。</div>
+              )}
+              {characterLabels.length > 0 && (
+                <div className="assembly-character-label-list">
+                  {characterLabels.map((label) => (
+                    <div key={label.id} className="assembly-character-label-row">
+                      <label className="assembly-character-label-toggle">
+                        <input type="checkbox" checked={label.enabled} onChange={(e) => patchCharacterLabel(label.id, { enabled: e.target.checked })} />
+                        <strong>{label.characterName}</strong>
+                      </label>
+                      <input value={label.subtitle} placeholder="职务或一句话简介" onChange={(e) => patchCharacterLabel(label.id, { subtitle: e.target.value })} />
+                      <select value={label.styleId} onChange={(e) => patchCharacterLabel(label.id, { styleId: e.target.value as CharacterLabel["styleId"] })}>
+                        <option value="card-dark">深色胶囊</option>
+                        <option value="clean-white">简约白字</option>
+                        <option value="gold-title">金边标题</option>
+                        <option value="tech-cyan">科技青</option>
+                      </select>
+                      <select value={label.anchor} onChange={(e) => patchCharacterLabel(label.id, { anchor: e.target.value as CharacterLabel["anchor"] })}>
+                        <option value="bottom-left">左下</option>
+                        <option value="bottom-center">中下</option>
+                        <option value="bottom-right">右下</option>
+                        <option value="middle-left">左中</option>
+                        <option value="middle-right">右中</option>
+                        <option value="top-left">左上</option>
+                        <option value="top-center">中上</option>
+                        <option value="top-right">右上</option>
+                      </select>
+                      <input type="number" min={800} max={12000} step={200} value={label.holdMs} title="停留时长（毫秒）" onChange={(e) => patchCharacterLabel(label.id, { holdMs: Number(e.target.value) })} />
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
             <div className="assembly-subtitle-toolbar">
               <div className="assembly-subtitle-metrics">
                 <span><strong>{subtitleCues.length}</strong> 条字幕</span>

@@ -72,8 +72,11 @@ import {
 } from "./assembly/assembly.ts";
 import {
   assemblySubtitleDownloadName, assemblySubtitleFile, generateAssemblySubtitles, getAssemblySubtitleTrack,
-  listAssemblySubtitleFeed, prioritizeQueuedAssemblySubtitle, queueAssemblySubtitleRender, saveAssemblySubtitles, type AssemblySubtitleCue, type AssemblySubtitleStyle,
+  listAssemblySubtitleFeed, prioritizeQueuedAssemblySubtitle, queueAssemblySubtitleRender, saveAssemblySubtitles, syncCharacterLabelCues, type AssemblySubtitleCue, type AssemblySubtitleStyle,
 } from "./assembly/subtitles.ts";
+import {
+  deleteCharacterLabel, ensureCharacterLabels, getCharacterLabel, listCharacterLabels, upsertCharacterLabel,
+} from "./assembly/character-labels.ts";
 import {
   buildImageReferenceContract, buildVideoCharacterCountContract, buildVideoCharacterIdentityContract,
   buildVideoCharacterIdentityNegative, planShotReferences,
@@ -1602,6 +1605,39 @@ api.post("/distribution/tasks/:id/actions/:action", async (c) => {
   return c.json({ ok: true, task: result.task });
 });
 
+// ── 人物标注（总装阶段“新人物首次出场”名片）─────────────────
+api.get("/dramas/:id/character-labels", (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  return c.json({ ok: true, labels: listCharacterLabels(drama.id) });
+});
+
+api.post("/dramas/:id/character-labels/ensure", (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  const result = ensureCharacterLabels(drama.id);
+  if (!result.ok) return fail(c as never, 404, "DRAMA_NOT_FOUND", result.error);
+  return c.json({ ok: true, created: result.created, labels: result.labels });
+});
+
+api.post("/dramas/:id/character-labels", async (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const result = upsertCharacterLabel(drama.id, body as never);
+  if (!result.ok) return fail(c as never, 400, "CHARACTER_LABEL_INVALID", result.error);
+  return c.json({ ok: true, label: result.label }, 201);
+});
+
+api.delete("/dramas/:id/character-labels/:labelId", (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  const label = getCharacterLabel(c.req.param("labelId"));
+  if (!label || label.dramaId !== drama.id) return fail(c as never, 404, "CHARACTER_LABEL_NOT_FOUND", "人物标注不存在");
+  deleteCharacterLabel(label.id);
+  return c.json({ ok: true });
+});
+
 api.get("/assemblies/:id/subtitles", (c) => {
   const assembly = getAssembly(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
@@ -1619,6 +1655,54 @@ api.post("/assembly-subtitles/:id/priority", async (c) => {
   if (!result.ok && result.reason === "not_found") return fail(c as never, 404, "SUBTITLE_NOT_FOUND", "字幕任务不存在");
   if (!result.ok) return fail(c as never, 409, "SUBTITLE_ALREADY_STARTED", "只有排队中的字幕渲染可以调整优先级");
   return c.json({ ok: true, track: result.track });
+});
+
+/** 总装页面直接用 assemblyId 访问人物标注，避免前端再取一次 dramaId。 */
+function dramaIdForAssembly(assemblyId: string): string | null {
+  const assembly = getAssembly(assemblyId);
+  if (!assembly) return null;
+  const episode = getEpisode(assembly.episodeId);
+  return episode?.dramaId ?? null;
+}
+
+api.get("/assemblies/:id/character-labels", (c) => {
+  const dramaId = dramaIdForAssembly(c.req.param("id"));
+  if (!dramaId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json({ ok: true, labels: listCharacterLabels(dramaId) });
+});
+
+api.post("/assemblies/:id/character-labels/ensure", (c) => {
+  const dramaId = dramaIdForAssembly(c.req.param("id"));
+  if (!dramaId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const result = ensureCharacterLabels(dramaId);
+  if (!result.ok) return fail(c as never, 404, "DRAMA_NOT_FOUND", result.error);
+  return c.json({ ok: true, created: result.created, labels: result.labels });
+});
+
+api.post("/assemblies/:id/character-labels", async (c) => {
+  const dramaId = dramaIdForAssembly(c.req.param("id"));
+  if (!dramaId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+  const result = upsertCharacterLabel(dramaId, body as never);
+  if (!result.ok) return fail(c as never, 400, "CHARACTER_LABEL_INVALID", result.error);
+  return c.json({ ok: true, label: result.label });
+});
+
+api.delete("/assemblies/:id/character-labels/:labelId", (c) => {
+  const dramaId = dramaIdForAssembly(c.req.param("id"));
+  if (!dramaId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const label = getCharacterLabel(c.req.param("labelId"));
+  if (!label || label.dramaId !== dramaId) return fail(c as never, 404, "CHARACTER_LABEL_NOT_FOUND", "人物标注不存在");
+  deleteCharacterLabel(label.id);
+  return c.json({ ok: true });
+});
+
+api.post("/assemblies/:id/subtitles/sync-character-labels", (c) => {
+  const assembly = getAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const result = syncCharacterLabelCues(assembly.id);
+  if (!result.ok) return fail(c as never, 409, "SUBTITLE_SYNC_BLOCKED", result.error);
+  return c.json({ ok: true, added: result.added, track: result.track });
 });
 
 api.post("/assemblies/:id/subtitles/generate", async (c) => {

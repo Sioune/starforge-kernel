@@ -7,9 +7,10 @@ import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
 import type { AssemblyClip } from "./assembly.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
+import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
-export type AssemblySubtitleCueKind = "dialogue" | "narration";
+export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
 
 export type AssemblySubtitleCue = {
   id: string;
@@ -20,6 +21,12 @@ export type AssemblySubtitleCue = {
   endMs: number;
   shotId: string;
   shotCode: string;
+  /** character 专用：九宫格锚点（方案 A）。 */
+  anchor?: CharacterLabelAnchor;
+  /** character 专用：样式 id。 */
+  styleId?: CharacterLabelStyleId;
+  /** character 专用：淡入/淡出时长（毫秒）。 */
+  fadeMs?: number;
 };
 
 export type AssemblySubtitleStyle = {
@@ -151,6 +158,14 @@ function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
   const cues: AssemblySubtitleCue[] = [];
   let cursorMs = 0;
   let previousDurationMs = 0;
+  // 人物标注：按 EDL 播放顺序判断“本集首次出场”，只有配置过标注的角色才会上名片。
+  const episode = getEpisode(row.episode_id);
+  const labelByName = new Map(
+    (episode ? listCharacterLabels(episode.dramaId) : [])
+      .filter((label) => label.enabled && label.subtitle.trim())
+      .map((label) => [label.characterName, label] as const),
+  );
+  const introduced = new Set<string>();
 
   edl.clips.forEach((clip, index) => {
     const durationMs = clipDurationMs(clip);
@@ -158,6 +173,31 @@ function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
     const fadeMs = Math.min(requestedFade, previousDurationMs / 2, durationMs / 2);
     const clipStartMs = Math.max(0, cursorMs - fadeMs);
     const shot = getShot(clip.shotId);
+    if (shot) {
+      for (const rawName of shot.focusCharacters ?? []) {
+        const name = String(rawName ?? "").trim();
+        if (!name || introduced.has(name)) continue;
+        introduced.add(name);
+        const label = labelByName.get(name);
+        if (!label) continue;
+        const startMs = clipStartMs + 220;
+        const endMs = Math.min(startMs + label.holdMs, clipStartMs + durationMs - 120);
+        if (endMs - startMs < 800) continue;
+        cues.push({
+          id: newId("sub"),
+          kind: "character",
+          speaker: label.characterName,
+          text: label.subtitle,
+          startMs,
+          endMs,
+          shotId: shot.id,
+          shotCode: shot.code,
+          anchor: label.anchor,
+          styleId: label.styleId,
+          fadeMs: label.fadeMs,
+        });
+      }
+    }
     if (shot && clip.audioEnabled !== false) {
       const spec = fromJson<Partial<ResplitShot>>(shot.specJson, {});
       for (const dialogue of spec.dialogue ?? []) {
@@ -180,13 +220,24 @@ function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
   return input
     .map((cue) => ({
       id: String(cue.id || newId("sub")),
-      kind: cue.kind === "narration" ? "narration" as const : "dialogue" as const,
+      kind: cue.kind === "narration"
+        ? "narration" as const
+        : cue.kind === "character"
+          ? "character" as const
+          : "dialogue" as const,
       speaker: String(cue.speaker ?? "").trim().slice(0, 80),
       text: String(cue.text ?? "").replace(/\s+/g, " ").trim().slice(0, 500),
       startMs: Math.max(0, Math.round(Number(cue.startMs))),
       endMs: Math.max(0, Math.round(Number(cue.endMs))),
       shotId: String(cue.shotId ?? ""),
       shotCode: String(cue.shotCode ?? "").trim().slice(0, 40),
+      ...(cue.kind === "character"
+        ? {
+            anchor: cue.anchor,
+            styleId: cue.styleId,
+            fadeMs: Math.max(0, Math.min(2000, Math.round(Number(cue.fadeMs ?? 400)))),
+          }
+        : {}),
     }))
     .filter((cue) => cue.text && Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) && cue.endMs >= cue.startMs + 300)
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
@@ -238,6 +289,69 @@ function assEscape(text: string): string {
   return text.replace(/[{}]/g, "").replace(/\n/g, "\\N");
 }
 
+/** 人物标注的可选样式；每种对应一条独立 ASS Style（底框或描边两条路线）。 */
+const CHARACTER_LABEL_ASS_STYLES: Record<CharacterLabelStyleId, {
+  fontSize: number; nameSize: number; subSize: number;
+  primary: string; outline: string; back: string;
+  borderStyle: number; outlineWidth: number; shadow: number;
+}> = {
+  "card-dark": { fontSize: 44, nameSize: 46, subSize: 32, primary: "#FFFFFF", outline: "#000000", back: "&H66000000", borderStyle: 3, outlineWidth: 6, shadow: 0 },
+  "clean-white": { fontSize: 44, nameSize: 46, subSize: 32, primary: "#FFFFFF", outline: "#0A0A0A", back: "&H80000000", borderStyle: 1, outlineWidth: 3, shadow: 1 },
+  "gold-title": { fontSize: 44, nameSize: 50, subSize: 30, primary: "#F2D18C", outline: "#3B2A12", back: "&H80000000", borderStyle: 1, outlineWidth: 3, shadow: 1 },
+  "tech-cyan": { fontSize: 44, nameSize: 46, subSize: 30, primary: "#9CEBFF", outline: "#06242E", back: "&H70000000", borderStyle: 3, outlineWidth: 6, shadow: 0 },
+};
+
+const CHARACTER_ANCHOR_ALIGN: Record<CharacterLabelAnchor, number> = {
+  "top-left": 7, "top-center": 8, "top-right": 9,
+  "middle-left": 4, "middle-center": 5, "middle-right": 6,
+  "bottom-left": 1, "bottom-center": 2, "bottom-right": 3,
+};
+
+function characterStyleName(styleId: CharacterLabelStyleId): string {
+  return `Character-${styleId}`;
+}
+
+function characterStyleLine(styleId: CharacterLabelStyleId, style: AssemblySubtitleStyle): string {
+  const preset = CHARACTER_LABEL_ASS_STYLES[styleId];
+  return [
+    "Style: " + characterStyleName(styleId),
+    style.fontName,
+    preset.fontSize,
+    assColor(preset.primary),
+    assColor(preset.primary),
+    assColor(preset.outline),
+    preset.back,
+    "-1,0,0,0,100,100,0,0",
+    String(preset.borderStyle),
+    String(preset.outlineWidth),
+    String(preset.shadow),
+    "2,48,48,64,1",
+  ].join(",");
+}
+
+function sanitizeAssText(text: string): string {
+  return String(text ?? "").replace(/[{}]/g, "").replace(/\r?\n/g, " ").trim();
+}
+
+function characterAnchorPoint(anchor: CharacterLabelAnchor, width: number, height: number): { x: number; y: number } {
+  const columnRatio = anchor.endsWith("left") ? 0.08 : anchor.endsWith("right") ? 0.92 : 0.5;
+  const rowRatio = anchor.startsWith("top") ? 0.16 : anchor.startsWith("middle") ? 0.5 : 0.74;
+  return { x: Math.round(width * columnRatio), y: Math.round(height * rowRatio) };
+}
+
+function characterDialogue(cue: AssemblySubtitleCue, width: number, height: number): string {
+  const styleId = cue.styleId ?? "card-dark";
+  const preset = CHARACTER_LABEL_ASS_STYLES[styleId] ?? CHARACTER_LABEL_ASS_STYLES["card-dark"];
+  const anchor = cue.anchor ?? "bottom-left";
+  const { x, y } = characterAnchorPoint(anchor, width, height);
+  const fade = Math.max(0, Math.min(2000, Math.round(Number(cue.fadeMs ?? 400))));
+  const override = `{\\an${CHARACTER_ANCHOR_ALIGN[anchor]}\\pos(${x},${y})\\fad(${fade},${fade})}`;
+  const name = sanitizeAssText(cue.speaker);
+  const subtitle = sanitizeAssText(cue.text);
+  const text = `{\\fs${preset.nameSize}}${name}\\N{\\fs${preset.subSize}}${subtitle}`;
+  return `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${characterStyleName(styleId)},,0,0,0,,${override}${text}`;
+}
+
 function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle): string {
   const prefix = style.showSpeaker && cue.kind === "dialogue" && cue.speaker ? `${cue.speaker}：` : "";
   return wrapSubtitle(`${prefix}${cue.text}`, style.maxCharsPerLine);
@@ -250,7 +364,7 @@ function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySu
   mkdirSync(directory, { recursive: true });
   const srtPath = join(directory, "subtitles.srt");
   const assPath = join(directory, "subtitles.ass");
-  const srt = cues.map((cue, index) => [
+  const srt = cues.filter((cue) => cue.kind !== "character").map((cue, index) => [
     String(index + 1),
     `${srtTime(cue.startMs)} --> ${srtTime(cue.endMs)}`,
     subtitleText(cue, style),
@@ -267,10 +381,13 @@ function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySu
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
     `Style: Dialogue,${style.fontName},${style.fontSize},${assColor(style.primaryColor)},${assColor(style.primaryColor)},${assColor(style.outlineColor)},&H70000000,-1,0,0,0,100,100,0,0,1,${style.outlineWidth},1,2,48,48,${style.marginBottom},1`,
     `Style: Narration,${style.fontName},${style.fontSize},${assColor(style.narrationColor)},${assColor(style.narrationColor)},${assColor(style.outlineColor)},&H70000000,-1,0,0,0,100,100,0,0,1,${style.outlineWidth},1,2,48,48,${style.marginBottom},1`,
+    ...CHARACTER_LABEL_STYLE_IDS.map((styleId) => characterStyleLine(styleId, style)),
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ...cues.map((cue) => `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style))}`),
+    ...cues.map((cue) => cue.kind === "character"
+      ? characterDialogue(cue, assembly.canvas_width, assembly.canvas_height)
+      : `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style))}`),
     "",
   ].join("\r\n");
   writeFileSync(srtPath, `\uFEFF${srt}`, "utf8");
@@ -435,6 +552,28 @@ export function generateAssemblySubtitles(assemblyId: string, renderId?: string)
   const paths = writeSidecars(row, assembly, cues, style);
   run("UPDATE assembly_subtitle_tracks SET srt_path=?, ass_path=? WHERE id=?", paths.srtPath, paths.assPath, id);
   return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
+}
+
+/**
+ * 只按当前人物标注配置刷新 character cue，保留人工调整过的对白/旁白。
+ * 标注配置改动后走这里，避免“改一个标注就把整条字幕轨重算”。
+ */
+export function syncCharacterLabelCues(assemblyId: string) {
+  const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", assemblyId);
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
+  if (!assembly || !row) return { ok: false as const, error: "请先生成字幕底稿" };
+  if (row.status === "queued" || row.status === "running") return { ok: false as const, error: "字幕版正在渲染，暂时不能修改" };
+  const existing = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
+  const rebuilt = buildStructuredCues(assembly).filter((cue) => cue.kind === "character");
+  const cues = [...existing.filter((cue) => cue.kind !== "character"), ...rebuilt]
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const style = normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height);
+  const paths = writeSidecars(row, assembly, cues, style);
+  run(
+    `UPDATE assembly_subtitle_tracks SET cues_json=?, srt_path=?, ass_path=?, output_path=NULL, status='draft', error_json=NULL, updated_at=? WHERE id=?`,
+    toJson(cues), paths.srtPath, paths.assPath, nowIso(), row.id,
+  );
+  return { ok: true as const, added: rebuilt.length, track: getAssemblySubtitleTrack(assemblyId)! };
 }
 
 export function saveAssemblySubtitles(
