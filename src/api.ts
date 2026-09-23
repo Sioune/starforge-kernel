@@ -147,7 +147,7 @@ import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHea
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline,
-  previewEpisodePipelineResume, resetEpisodePipeline, resumeEpisodePipeline, startEpisodePipeline,
+  previewEpisodePipelineResume, resetEpisodePipeline, resumeEpisodePipeline, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
 } from "./pipeline/episode-pipeline.ts";
 import { getProjectDashboard } from "./projects/project-dashboard.ts";
@@ -746,6 +746,22 @@ api.post("/episodes/:id/pipeline/start", async (c) => {
   }
 });
 
+api.post("/episodes/:id/pipeline/start-assembly", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as Partial<EpisodePipelineConfig>;
+  try {
+    return c.json({ ok: true, pipeline: startAssemblyAutomation(episode.id, body) }, 202);
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    const conflict = coded.code === "PIPELINE_ALREADY_RUNNING"
+      || coded.code === "PIPELINE_ACTIVE_JOB_RUNNING"
+      || coded.code === "ASSEMBLY_DELIVERY_ACTIVE"
+      || coded.code === "ASSEMBLY_VIDEOS_MISSING";
+    return fail(c as never, conflict ? 409 : 400, coded.code ?? "ASSEMBLY_AUTOMATION_START_FAILED", coded.message || String(error));
+  }
+});
+
 api.post("/episodes/:id/pipeline/pause", (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
@@ -771,7 +787,8 @@ api.post("/episodes/:id/pipeline/resume", (c) => {
     return c.json({ ok: true, pipeline }, 202);
   } catch (error) {
     const coded = error as Error & { code?: string };
-    return fail(c as never, coded.code === "PIPELINE_MODE_CHANGED" ? 409 : 400, coded.code ?? "PIPELINE_RESUME_FAILED", coded.message || String(error));
+    const conflict = coded.code === "PIPELINE_MODE_CHANGED" || coded.code === "PIPELINE_KEYFRAME_APPROVAL_REQUIRED";
+    return fail(c as never, conflict ? 409 : 400, coded.code ?? "PIPELINE_RESUME_FAILED", coded.message || String(error));
   }
 });
 

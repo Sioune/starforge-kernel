@@ -32,6 +32,21 @@ import {
   getAssemblySubtitleTrack,
   queueAssemblySubtitleRender,
 } from "../assembly/subtitles.ts";
+import { ensureCharacterLabels } from "../assembly/character-labels.ts";
+import {
+  getRecapSegment,
+  queueRecapRender,
+  recapPlan,
+  resolveFeatureBgm,
+  type RecapKind,
+} from "../assembly/recap.ts";
+import {
+  normalizePipelineExecutionMode,
+  keyframePolicyWithoutVisualReview,
+  shouldStopAtKeyframeGate,
+  type PipelineExecutionMode,
+  type PipelineRunScope,
+} from "../shared/pipeline-mode.ts";
 
 export type EpisodePipelineStatus = "running" | "paused" | "attention" | "completed" | "cancelled";
 export type EpisodePipelineResetMode = "current-shots" | "from-script";
@@ -41,12 +56,14 @@ export type EpisodePipelineStage =
   | "prepare-assets"
   | "write-keyframe-prompts"
   | "generate-keyframes"
+  | "keyframe-review"
   | "write-video-prompts"
   | "generate-videos"
   | "create-assembly"
   | "technical-trim"
   | "director-review"
   | "assembly-qc"
+  | "assembly-package"
   | "render-master"
   | "generate-subtitles"
   | "render-subtitles"
@@ -58,6 +75,10 @@ export type EpisodePipelineConfig = {
   automationMode?: AutomationMode;
   /** continue=继承现有分镜；rebuild=明确忽略并重新拆分。 */
   resplitPolicy?: "continue" | "rebuild";
+  /** 一站到底，或在全镜关键帧出齐后暂停等待人工确认。 */
+  executionMode?: PipelineExecutionMode;
+  /** production=完整制作；assembly=只重跑可重复总装链。 */
+  runScope?: PipelineRunScope;
   textProfileId: string;
   imageProfileId: string;
   videoProfileId: string;
@@ -76,6 +97,11 @@ export type EpisodePipelineConfig = {
   autoReviewEnabled?: boolean;
   /** 自动审核组合；留空时文本审核跟随 textProfileId，图片审核需要 Codex 本机组合。 */
   reviewProfileId?: string;
+  /** 独立总装和一站到底总装都会执行的交付包装能力。 */
+  includeRecap?: boolean;
+  includePreview?: boolean;
+  includeBgm?: boolean;
+  includeCharacterLabels?: boolean;
 };
 
 type AssetPhase = "brief" | "image" | "done";
@@ -114,7 +140,16 @@ type PipelineState = {
     subtitleReady: boolean;
     subtitleStale: boolean;
   };
-  completionTarget?: "videos" | "subtitled-final";
+  completionTarget?: "keyframes" | "videos" | "subtitled-final";
+  /** DeepSeek 无视觉审核时保留候选，等关键帧闸门人工选择。 */
+  keyframeCandidates?: Record<string, string>;
+  packaging?: {
+    preparedAt: string;
+    segmentIds: Partial<Record<RecapKind, string>>;
+    skipped: string[];
+    characterLabelsCreated: number;
+    bgmIncluded: boolean;
+  };
   resumeAudit?: PipelineResumeAudit;
   retryAttempts?: Record<string, { attempts: number; stage: string; action: string; targetId: string; code: string; message: string; updatedAt: string }>;
   stageRetryAttempts?: Record<string, number>;
@@ -146,12 +181,14 @@ const STAGE_LABELS: Record<EpisodePipelineStage, string> = {
   "prepare-assets": "补齐并批准资产",
   "write-keyframe-prompts": "编写关键帧提示词",
   "generate-keyframes": "生成并优选关键帧",
+  "keyframe-review": "关键帧质量闸门",
   "write-video-prompts": "编写视频提示词",
   "generate-videos": "生成并优选视频",
   "create-assembly": "建立并同步总装",
   "technical-trim": "安全技术修剪",
   "director-review": "AI 总装导演审片",
   "assembly-qc": "总装质量检查",
+  "assembly-package": "生成回顾、预告与包装",
   "render-master": "渲染无字幕母版",
   "generate-subtitles": "生成字幕底稿",
   "render-subtitles": "渲染字幕成片",
@@ -165,12 +202,14 @@ const BASE_PROGRESS: Record<EpisodePipelineStage, number> = {
   "prepare-assets": 0.18,
   "write-keyframe-prompts": 0.36,
   "generate-keyframes": 0.52,
+  "keyframe-review": 0.62,
   "write-video-prompts": 0.68,
   "generate-videos": 0.82,
   "create-assembly": 0.88,
   "technical-trim": 0.90,
   "director-review": 0.92,
   "assembly-qc": 0.94,
+  "assembly-package": 0.95,
   "render-master": 0.955,
   "generate-subtitles": 0.975,
   "render-subtitles": 0.985,
@@ -181,6 +220,8 @@ const BASE_PROGRESS: Record<EpisodePipelineStage, number> = {
 const DEFAULT_CONFIG: EpisodePipelineConfig = {
   automationMode: "codex",
   resplitPolicy: "continue",
+  executionMode: "end-to-end",
+  runScope: "production",
   textProfileId: "text-codex-local",
   imageProfileId: "image-codex-local",
   videoProfileId: "video-jimeng-browser",
@@ -195,6 +236,10 @@ const DEFAULT_CONFIG: EpisodePipelineConfig = {
   autoSubtitles: true,
   videoIdentityQcEnabled: false,
   autoReviewEnabled: true,
+  includeRecap: true,
+  includePreview: true,
+  includeBgm: true,
+  includeCharacterLabels: true,
 };
 
 function assertPipelineTextRoute(config: EpisodePipelineConfig): AutomationMode {
@@ -221,6 +266,8 @@ function runningRow(): PipelineRow | undefined {
 
 function pipelineConfig(row: PipelineRow): EpisodePipelineConfig {
   const config = { ...DEFAULT_CONFIG, ...fromJson<Partial<EpisodePipelineConfig>>(row.config_json, {}) };
+  config.executionMode = normalizePipelineExecutionMode(config.executionMode);
+  config.runScope = config.runScope === "assembly" ? "assembly" : "production";
   config.automationMode = config.automationMode ?? resolveAutomationMode({ "kernel.engine.pipeline.text": config.textProfileId });
   const modeDefaults = AUTOMATION_MODE_DEFAULTS[config.automationMode];
   const textProfile = getProfile(config.textProfileId);
@@ -442,6 +489,12 @@ function usableSelectedAsset(shotId: string, kind: "image" | "video") {
   return asset && asset.path && existsSync(asset.path) ? asset : undefined;
 }
 
+function usableKeyframeCandidate(state: PipelineState, shotId: string) {
+  const assetId = state.keyframeCandidates?.[shotId];
+  const asset = assetId ? getAsset(assetId) : undefined;
+  return asset?.kind === "image" && !asset.selected && asset.shotId === shotId && asset.path && existsSync(asset.path) ? asset : undefined;
+}
+
 function approvedAssetItemReady(item: NonNullable<ReturnType<typeof getAssetItem>>): boolean {
   if (item.status !== "approved" || !item.approvedAssetId) return false;
   const approved = listAssetsByItem(item.id).find((asset) => asset.id === item.approvedAssetId);
@@ -475,7 +528,7 @@ function progressFor(stage: EpisodePipelineStage, complete: number, total: numbe
   if (total <= 0) return BASE_PROGRESS[stage];
   const nextStageBase = stage === "prepare-assets" ? BASE_PROGRESS["write-keyframe-prompts"]
     : stage === "write-keyframe-prompts" ? BASE_PROGRESS["generate-keyframes"]
-    : stage === "generate-keyframes" ? BASE_PROGRESS["write-video-prompts"]
+    : stage === "generate-keyframes" ? BASE_PROGRESS["keyframe-review"]
     : stage === "write-video-prompts" ? BASE_PROGRESS["generate-videos"]
     : stage === "generate-videos" ? BASE_PROGRESS["create-assembly"]
     : BASE_PROGRESS[stage];
@@ -1180,7 +1233,7 @@ async function tickGenerationStage(
   const state = pipelineState(row);
   const skipped = skippedTargetIds(state);
   const relevantShots = capability === "image"
-    ? shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image"))
+    ? shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image") && !usableKeyframeCandidate(state, shot.id))
     : shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video"));
   const complete = shots.length - relevantShots.length;
   updatePipeline(row, { progress: progressFor(row.stage, complete, shots.length) });
@@ -1198,7 +1251,22 @@ async function tickGenerationStage(
   const shot = activeShot ?? relevantShots[0];
   if (!shot) {
     if (capability === "image") {
-      advance(row, "write-video-prompts", "全镜关键帧已生成并优选；开始编写视频提示词");
+      if (shouldStopAtKeyframeGate(config.executionMode ?? "end-to-end", config.runScope ?? "production")) {
+        const selected = shots.filter((candidate) => usableSelectedAsset(candidate.id, "image")).length;
+        const candidates = shots.filter((candidate) => usableKeyframeCandidate(state, candidate.id)).length;
+        updatePipeline(row, {
+          status: "paused",
+          stage: "keyframe-review",
+          state: { ...clearActiveState(row, state), completionTarget: "keyframes" },
+          activeJobId: null,
+          progress: BASE_PROGRESS["keyframe-review"],
+          message: `阶段一完成：${shots.length} 个分镜的关键帧总图均已产出（已优选 ${selected}，待人工确认 ${candidates}）。请检查跨集人物、场景和道具连续性，确认每镜优选关键帧后再继续后半程。`,
+          error: null,
+          finishedAt: nowIso(),
+        });
+      } else {
+        advance(row, "write-video-prompts", "全镜关键帧已生成并优选；开始编写视频提示词");
+      }
     } else {
       advance(row, "create-assembly", `本集 ${shots.length} 个分镜均已有优选视频；开始安全自动总装`);
     }
@@ -1309,10 +1377,24 @@ async function tickGenerationStage(
     if (config.autoReviewEnabled !== false) {
       const reviewProfileId = reviewProfileFor(config, true);
       if (!reviewProfileId) {
-        throw new PipelineApiError(
-          "KEYFRAME_IMAGE_QC_ERROR",
-          `${shot.code} 当前运行模式没有图片视觉审核通道，关键帧候选已保留，但不会在未经审核时自动优选。`,
-        );
+        if (keyframePolicyWithoutVisualReview(config.executionMode ?? "end-to-end", config.runScope ?? "production") === "manual-gate") {
+          updatePipeline(row, {
+            activeJobId: null,
+            state: {
+              ...clearActiveState(row, pipelineState(row)),
+              keyframeCandidates: { ...(pipelineState(row).keyframeCandidates ?? {}), [shot.id]: candidate.id },
+            },
+            message: `${shot.code} 关键帧候选已生成；当前模式没有图片视觉审核通道，已留到关键帧质量闸门人工确认。`,
+          });
+          return;
+        }
+        await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
+        updatePipeline(row, {
+          activeJobId: null,
+          state: clearActiveState(row, pipelineState(row)),
+          message: `${shot.code} 当前模式没有图片视觉审核通道；按“一站到底”策略已明确跳过视觉 QC 并自动优选。`,
+        });
+        return;
       }
       const qc = await runKeyframeImageQc(shot.id, candidate.id, { profileId: reviewProfileId });
       if (qc.status === "error") {
@@ -1342,9 +1424,11 @@ async function tickGenerationStage(
     }
   }
   await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
+  const nextCandidates = { ...(pipelineState(row).keyframeCandidates ?? {}) };
+  delete nextCandidates[shot.id];
   updatePipeline(row, {
     activeJobId: null,
-    state: clearActiveState(row, pipelineState(row)),
+    state: { ...clearActiveState(row, pipelineState(row)), keyframeCandidates: nextCandidates },
     message: `${shot.code} ${capability === "image" ? "关键帧总图已通过自动审核并优选" : "视频已自动优选"}`,
   });
 }
@@ -1430,10 +1514,96 @@ async function tickAssemblyQc(row: PipelineRow): Promise<void> {
   const warnings = report.issues.filter((issue) => issue.level === "warning").length;
   advance(
     row,
-    "render-master",
-    `总装 QC 通过${warnings ? `（${warnings} 项警告已记录）` : ""}；准备渲染无字幕母版`,
+    "assembly-package",
+    `总装 QC 通过${warnings ? `（${warnings} 项警告已记录）` : ""}；开始生成前情回顾、下集预告、BGM 与人物首次出场包装`,
     state,
   );
+}
+
+async function tickAssemblyPackage(row: PipelineRow): Promise<void> {
+  let state = pipelineState(row);
+  const config = pipelineConfig(row);
+  if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
+  const episode = getEpisode(row.episode_id);
+  if (!episode) throw new PipelineApiError("EPISODE_NOT_FOUND", "总装对应的剧集不存在");
+
+  if (!state.packaging) {
+    const skipped: string[] = [];
+    const segmentIds: Partial<Record<RecapKind, string>> = {};
+    let characterLabelsCreated = 0;
+    if (config.includeCharacterLabels !== false) {
+      const labels = ensureCharacterLabels(episode.dramaId);
+      if (labels.ok) characterLabelsCreated = labels.created;
+      else skipped.push(`人物首次出场标记：${labels.error}`);
+    }
+
+    for (const kind of ["recap", "preview"] as const) {
+      const enabled = kind === "recap" ? config.includeRecap !== false : config.includePreview !== false;
+      if (!enabled) continue;
+      const plan = recapPlan(episode.id, kind);
+      if (!plan.ok) {
+        skipped.push(`${kind === "recap" ? "前情回顾" : "下集预告"}：${plan.error}`);
+        continue;
+      }
+      const queued = queueRecapRender(episode.id, kind);
+      if (queued.ok) segmentIds[kind] = queued.segment.id;
+      else skipped.push(`${kind === "recap" ? "前情回顾" : "下集预告"}：${queued.error}`);
+    }
+
+    const bgmIncluded = config.includeBgm !== false && Boolean(resolveFeatureBgm(episode.ord));
+    if (config.includeBgm !== false && !bgmIncluded) skipped.push("正片 BGM：未找到约定的 bgm1 / bgm2 音频文件");
+    run(
+      `UPDATE assemblies SET include_recap=?, include_preview=?, include_bgm=?, bgm_ducking=1, updated_at=? WHERE id=?`,
+      segmentIds.recap ? 1 : 0,
+      segmentIds.preview ? 1 : 0,
+      bgmIncluded ? 1 : 0,
+      nowIso(),
+      state.assemblyId,
+    );
+    state = {
+      ...state,
+      packaging: { preparedAt: nowIso(), segmentIds, skipped, characterLabelsCreated, bgmIncluded },
+    };
+    updatePipeline(row, {
+      state,
+      message: Object.keys(segmentIds).length > 0
+        ? `总装包装已排队：${segmentIds.recap ? "前情回顾 " : ""}${segmentIds.preview ? "下集预告 " : ""}${bgmIncluded ? "BGM " : ""}人物首次出场标记`
+        : `没有需要等待的回顾/预告片段；${bgmIncluded ? "BGM 与" : ""}人物首次出场标记已准备`,
+    });
+    return;
+  }
+
+  let packaging = state.packaging;
+  if (!packaging) throw new PipelineApiError("ASSEMBLY_PACKAGE_STATE_MISSING", "总装包装状态没有正确保存");
+  const pending: string[] = [];
+  const failed: string[] = [];
+  for (const [kind, id] of Object.entries(packaging.segmentIds) as [RecapKind, string][]) {
+    const segment = getRecapSegment(episode.id, kind);
+    if (!segment || segment.id !== id) failed.push(`${kind === "recap" ? "前情回顾" : "下集预告"}任务丢失`);
+    else if (segment.status === "queued" || segment.status === "running") pending.push(kind === "recap" ? "前情回顾" : "下集预告");
+    else if (segment.status !== "succeeded" || !segment.exists) failed.push(`${kind === "recap" ? "前情回顾" : "下集预告"}生成失败：${segment.error?.message ?? "文件未落盘"}`);
+  }
+  if (pending.length > 0) {
+    updatePipeline(row, { message: `正在生成总装包装：${pending.join("、")}` });
+    return;
+  }
+  if (failed.length > 0) {
+    run(
+      `UPDATE assemblies SET include_recap=?, include_preview=?, updated_at=? WHERE id=?`,
+      failed.some((item) => item.startsWith("前情回顾")) ? 0 : packaging.segmentIds.recap ? 1 : 0,
+      failed.some((item) => item.startsWith("下集预告")) ? 0 : packaging.segmentIds.preview ? 1 : 0,
+      nowIso(), state.assemblyId,
+    );
+    packaging = { ...packaging, skipped: [...packaging.skipped, ...failed] };
+    state = { ...state, packaging };
+  }
+  const included = [
+    packaging.segmentIds.recap && !failed.some((item) => item.startsWith("前情回顾")) ? "前情回顾" : "",
+    packaging.segmentIds.preview && !failed.some((item) => item.startsWith("下集预告")) ? "下集预告" : "",
+    packaging.bgmIncluded ? "BGM 自动压低" : "",
+    "人物首次出场标记",
+  ].filter(Boolean).join("、");
+  advance(row, "render-master", `总装包装准备完成（${included}）；开始渲染最新无字幕母版`, state);
 }
 
 async function tickRenderMaster(row: PipelineRow): Promise<void> {
@@ -1574,6 +1744,8 @@ export function startEpisodePipeline(
     finishTarget: "subtitled-final",
     assemblyMode: "safe-auto",
     autoSubtitles: true,
+    executionMode: normalizePipelineExecutionMode(input.executionMode),
+    runScope: "production",
   };
   const automationMode = resolveAutomationMode(getDrama(episode.dramaId)?.enginePreferences);
   const modeDefaults = AUTOMATION_MODE_DEFAULTS[automationMode];
@@ -1611,6 +1783,90 @@ export function startEpisodePipeline(
         (id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,error_json,created_at,updated_at,started_at,finished_at)
        VALUES (?,?,?,'running',?,?,?,NULL,?,?,NULL,?,?,?,NULL)`,
       newId("pipe"), episodeId, runId, scanned.stage, toJson(config), toJson(scanned.state), scanned.progress, scanned.message, now, now, now,
+    );
+  }
+  return getEpisodePipeline(episodeId);
+}
+
+/**
+ * 可重复总装入口：不碰拆镜、资产、关键帧和视频生成，只从当前优选视频重建交付链。
+ * 每次启动都会重新同步 EDL，并重新生成可用的回顾/预告、人物标记、BGM 混音和字幕成片。
+ */
+export function startAssemblyAutomation(
+  episodeId: string,
+  input: Partial<EpisodePipelineConfig> = {},
+): ReturnType<typeof getEpisodePipeline> {
+  const episode = getEpisode(episodeId);
+  if (!episode) throw new PipelineApiError("EPISODE_NOT_FOUND", "剧集不存在");
+  const shots = listShots(episodeId);
+  if (shots.length === 0) throw new PipelineApiError("ASSEMBLY_SHOTS_MISSING", "本集还没有分镜，不能启动总装自动化");
+  const missingVideos = shots.filter((shot) => !usableSelectedAsset(shot.id, "video"));
+  if (missingVideos.length > 0) {
+    throw new PipelineApiError(
+      "ASSEMBLY_VIDEOS_MISSING",
+      `还有 ${missingVideos.length} 个分镜没有优选视频（${missingVideos.slice(0, 6).map((shot) => shot.code).join("、")}），请补齐后再启动总装自动化。`,
+    );
+  }
+  const current = rowForEpisode(episodeId);
+  if (current?.status === "running") throw new PipelineApiError("PIPELINE_ALREADY_RUNNING", "当前仍有自动化在运行，请先暂停或等待完成");
+  if (current?.active_job_id) {
+    const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", current.active_job_id);
+    if (active?.status === "running") throw new PipelineApiError("PIPELINE_ACTIVE_JOB_RUNNING", "当前后台任务仍在执行，不能切换到总装；请等待任务结束");
+    if (active?.status === "queued") cancelQueuedJob(current.active_job_id);
+  }
+  const activeDelivery = get<{ kind: string }>(
+    `SELECT kind FROM (
+       SELECT '母版渲染' AS kind FROM assembly_renders r JOIN assemblies a ON a.id=r.assembly_id
+        WHERE a.episode_id=? AND r.status IN ('queued','running')
+       UNION ALL
+       SELECT '字幕渲染' AS kind FROM assembly_subtitle_tracks s JOIN assemblies a ON a.id=s.assembly_id
+        WHERE a.episode_id=? AND s.status IN ('queued','running')
+       UNION ALL
+       SELECT '回顾/预告渲染' AS kind FROM assembly_recaps WHERE episode_id=? AND status IN ('queued','running')
+     ) LIMIT 1`,
+    episodeId, episodeId, episodeId,
+  );
+  if (activeDelivery) {
+    throw new PipelineApiError("ASSEMBLY_DELIVERY_ACTIVE", `${activeDelivery.kind}仍在执行，完成后才能按最新内容重新总装`);
+  }
+  if (current) archivePipelineBeforeReset(current, "assembly-rerun", "用户启动可重复总装自动化");
+
+  const automationMode = resolveAutomationMode(getDrama(episode.dramaId)?.enginePreferences);
+  const modeDefaults = AUTOMATION_MODE_DEFAULTS[automationMode];
+  const base = current ? pipelineConfig(current) : DEFAULT_CONFIG;
+  const config: EpisodePipelineConfig = {
+    ...base,
+    ...input,
+    automationMode,
+    textProfileId: modeDefaults["kernel.engine.pipeline.text"],
+    imageProfileId: modeDefaults["kernel.engine.pipeline.image"],
+    reviewProfileId: automationMode === "codex" ? "text-codex-local" : "text-deepseek",
+    runScope: "assembly",
+    executionMode: normalizePipelineExecutionMode(input.executionMode ?? base.executionMode),
+    finishTarget: "subtitled-final",
+    assemblyMode: "safe-auto",
+    autoSubtitles: true,
+    videoIdentityQcEnabled: automationMode === "codex" ? base.videoIdentityQcEnabled : false,
+  };
+  const now = nowIso();
+  const runId = newId("prun");
+  const state: PipelineState = { completionTarget: "videos" };
+  if (current) {
+    run(
+      `UPDATE episode_pipelines
+          SET run_id=?, status='running', stage='create-assembly', config_json=?, state_json=?, active_job_id=NULL,
+              progress=?, message=?, error_json=NULL, updated_at=?, started_at=?, finished_at=NULL
+        WHERE id=?`,
+      runId, toJson(config), toJson(state), BASE_PROGRESS["create-assembly"],
+      `已锁定 ${shots.length} 个最新优选视频；开始可重复总装`, now, now, current.id,
+    );
+  } else {
+    run(
+      `INSERT INTO episode_pipelines
+        (id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,error_json,created_at,updated_at,started_at,finished_at)
+       VALUES (?,?,?,'running','create-assembly',?,?,NULL,?,?,NULL,?,?,?,NULL)`,
+      newId("pipe"), episodeId, runId, toJson(config), toJson(state), BASE_PROGRESS["create-assembly"],
+      `已锁定 ${shots.length} 个最新优选视频；开始可重复总装`, now, now, now,
     );
   }
   return getEpisodePipeline(episodeId);
@@ -1661,7 +1917,7 @@ function archiveAssemblyBeforePipelineReset(episodeId: string, reason: string): 
   return assembly.id;
 }
 
-function archivePipelineBeforeReset(row: PipelineRow, mode: EpisodePipelineResetMode, reason: string): void {
+function archivePipelineBeforeReset(row: PipelineRow, mode: EpisodePipelineResetMode | "assembly-rerun", reason: string): void {
   const assemblyId = archiveAssemblyBeforePipelineReset(row.episode_id, `自动化重置（${mode}）：${reason}`);
   run(
     `INSERT INTO episode_pipeline_archives
@@ -1747,6 +2003,19 @@ export function resumeEpisodePipeline(episodeId: string): ReturnType<typeof getE
   const row = rowForEpisode(episodeId);
   if (!row) return null;
   const storedConfig = pipelineConfig(row);
+  if (row.stage === "keyframe-review" && storedConfig.executionMode === "keyframe-gated") {
+    const shots = listShots(episodeId);
+    const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "image"));
+    if (missing.length > 0) {
+      throw new PipelineApiError(
+        "PIPELINE_KEYFRAME_APPROVAL_REQUIRED",
+        `关键帧质量闸门尚未通过：还有 ${missing.length} 个分镜没有人工优选关键帧（${missing.slice(0, 8).map((shot) => shot.code).join("、")}）。`,
+      );
+    }
+  }
+  if (storedConfig.runScope === "assembly") {
+    return startAssemblyAutomation(episodeId, storedConfig);
+  }
   const projectMode = resolveAutomationMode(getDrama(getEpisode(episodeId)?.dramaId ?? "")?.enginePreferences);
   let activeJobId = row.active_job_id;
   let reconciledMessage = "";
@@ -1837,6 +2106,7 @@ export function getEpisodePipeline(episodeId: string) {
     activeJobId: row.active_job_id,
     skippedTasks: Object.values(state.skippedTasks ?? {}).sort((a, b) => a.skippedAt.localeCompare(b.skippedAt)),
     partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0),
+    keyframePhaseComplete: state.completionTarget === "keyframes" || row.stage === "keyframe-review",
     finalComplete: state.completionTarget === "subtitled-final",
     resumeAudit: state.resumeAudit ?? null,
     outputs: {
@@ -1853,6 +2123,7 @@ export function getEpisodePipeline(episodeId: string) {
       assetsTotal: items.length,
       keyframePrompts,
       keyframes,
+      keyframeCandidates: shots.filter((shot) => Boolean(usableKeyframeCandidate(state, shot.id))).length,
       videoPrompts,
       videos,
     },
@@ -2008,6 +2279,7 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     else if (row.stage === "technical-trim") await tickTechnicalTrim(row);
     else if (row.stage === "director-review") await tickDirectorReview(row);
     else if (row.stage === "assembly-qc") await tickAssemblyQc(row);
+    else if (row.stage === "assembly-package") await tickAssemblyPackage(row);
     else if (row.stage === "render-master") await tickRenderMaster(row);
     else if (row.stage === "generate-subtitles") await tickGenerateSubtitles(row);
     else if (row.stage === "render-subtitles") await tickRenderSubtitles(row);

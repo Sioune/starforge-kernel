@@ -4,6 +4,7 @@ import { AssemblyDetailView, AssemblyOverview } from "./AssemblyView.tsx";
 import { DistributionCenter } from "./DistributionCenter.tsx";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode, type WorkflowPreferenceKey } from "../../src/shared/automation-mode.ts";
+import { PIPELINE_EXECUTION_MODE_LABELS, type PipelineExecutionMode } from "../../src/shared/pipeline-mode.ts";
 
 // ── 极简 hash 路由 ────────────────────────────────────────────────
 type Route =
@@ -3732,12 +3733,14 @@ const PIPELINE_STEPS: { stage: EpisodePipeline["stage"]; label: string }[] = [
   { stage: "prepare-assets", label: "资产" },
   { stage: "write-keyframe-prompts", label: "帧提示词" },
   { stage: "generate-keyframes", label: "关键帧" },
+  { stage: "keyframe-review", label: "帧确认" },
   { stage: "write-video-prompts", label: "视频提示词" },
   { stage: "generate-videos", label: "视频" },
   { stage: "create-assembly", label: "建总装" },
   { stage: "technical-trim", label: "技术修剪" },
   { stage: "director-review", label: "导演审片" },
   { stage: "assembly-qc", label: "总装 QC" },
+  { stage: "assembly-package", label: "回顾/预告" },
   { stage: "render-master", label: "母版" },
   { stage: "generate-subtitles", label: "字幕稿" },
   { stage: "render-subtitles", label: "字幕成片" },
@@ -3762,6 +3765,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.pipeline.image", "image-codex-local");
   const [videoProfileId, setVideoProfileId] = useEnginePreference("kernel.engine.pipeline.video", "video-jimeng-browser");
   const [jimengModel, setJimengModel] = useEnginePreference("kernel.engine.pipeline.jimeng-model", JIMENG_VIDEO_MODELS[0]);
+  const [executionMode, setExecutionMode] = useEnginePreference("kernel.engine.pipeline.execution-mode", "keyframe-gated");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const pipeline = pipelineResult.data?.pipeline ?? null;
@@ -3770,6 +3774,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
   const chosenJimengModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengModel) ?? JIMENG_VIDEO_MODELS[0];
   const selectedVideoProfile = (videoProfiles.data?.profiles ?? []).find((profile) => profile.id === videoProfileId);
   const usesJimeng = selectedVideoProfile?.adapter === "jimeng-browser" || videoProfileId === "video-jimeng-browser";
+  const chosenExecutionMode: PipelineExecutionMode = executionMode === "end-to-end" ? "end-to-end" : "keyframe-gated";
 
   useEffect(() => {
     if (pipeline) setForceResplit(pipeline.config.resplitPolicy === "rebuild");
@@ -3797,11 +3802,28 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
         maxSeconds: 15,
         targetSeconds: 90,
         resplitPolicy: forceResplit ? "rebuild" : "continue",
+        executionMode: chosenExecutionMode,
         finishTarget: "subtitled-final",
         assemblyMode: "safe-auto",
         autoSubtitles: true,
       });
       pipelineResult.reload();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const startAssembly = async () => {
+    if (!window.confirm("将按当前最新优选视频重新同步总装，并重新执行技术修剪、导演审片、前情回顾、下集预告、BGM、人物首次出场标记、母版和字幕成片。旧成片与历史 EDL 会保留。是否继续？")) return;
+    setBusy("assembly"); setError("");
+    try {
+      await api.startAssemblyAutomation(episodeId, {
+        includeRecap: true,
+        includePreview: true,
+        includeBgm: true,
+        includeCharacterLabels: true,
+      });
+      pipelineResult.reload();
+      onChanged();
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(""); }
   };
@@ -3847,6 +3869,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           minSeconds: 10,
           maxSeconds: 15,
           targetSeconds: 90,
+          executionMode: chosenExecutionMode,
           finishTarget: "subtitled-final",
           assemblyMode: "safe-auto",
           autoSubtitles: true,
@@ -3864,9 +3887,12 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
   const videoStep = PIPELINE_STEPS.findIndex((step) => step.stage === "generate-videos");
   const legacyCompletion = pipeline?.status === "completed" && !pipeline.finalComplete;
   const legacyVideosReady = Boolean(pipeline && pipeline.counts.shots > 0 && pipeline.counts.videos >= pipeline.counts.shots);
+  const assemblyCounts = pipeline?.counts ?? preview?.audit.counts;
+  const assemblyReady = Boolean(assemblyCounts && assemblyCounts.shots > 0 && assemblyCounts.videos >= assemblyCounts.shots);
   const visualStep = legacyCompletion ? (legacyVideosReady ? videoStep + 1 : videoStep) : currentStep;
   const statusLabel = pipeline?.status === "running" ? "自动运行中"
     : pipeline?.status === "attention" ? "需要处理"
+    : pipeline?.stage === "keyframe-review" ? "关键帧待确认"
     : pipeline?.status === "completed" ? (pipeline.partialCompletion ? "完成 · 有跳过" : pipeline.finalComplete ? "字幕成片完成" : legacyVideosReady ? "待安全总装" : "待补齐视频")
     : pipeline?.status === "cancelled" ? "已取消"
     : pipeline ? "已暂停" : "尚未启动";
@@ -3875,9 +3901,9 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
     <section className={`episode-pipeline-card${pipeline ? ` is-${pipeline.status}` : ""}`}>
       <div className="episode-pipeline-head">
         <div>
-          <span className="prompt-engine-kicker">EPISODE AUTOPILOT · SAFE FINISH</span>
+          <span className="prompt-engine-kicker">EPISODE AUTOPILOT · QUALITY GATES</span>
           <h2>剧集级持久化流水线</h2>
-          <p>先识别并锁定已有成果，再从最早的真实缺口续跑到字幕成片；不会为了启动自动化而重做整集。</p>
+          <p>可选择一站到底，也可在关键帧总图出齐后停下人工核对跨集人物、场景和道具，再继续视频生产；总装可随时按最新分镜反复重跑。</p>
         </div>
         <span className={`pipeline-status ${pipeline?.status ?? "idle"}`}><i />{statusLabel}</span>
       </div>
@@ -3924,6 +3950,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
             <span>资产 <b>{pipeline.counts.assetsReady}/{pipeline.counts.assetsTotal}</b></span>
             <span>关键帧提示词 <b>{pipeline.counts.keyframePrompts}/{pipeline.counts.shots}</b></span>
             <span>关键帧 <b>{pipeline.counts.keyframes}/{pipeline.counts.shots}</b></span>
+            {pipeline.counts.keyframeCandidates > 0 && <span>待确认候选 <b>{pipeline.counts.keyframeCandidates}</b></span>}
             <span>视频提示词 <b>{pipeline.counts.videoPrompts}/{pipeline.counts.shots}</b></span>
             <span>视频 <b>{pipeline.counts.videos}/{pipeline.counts.shots}</b></span>
             <span>无字幕母版 <b>{pipeline.outputs.masterRenderId ? "已建档" : "待生成"}</b></span>
@@ -3946,6 +3973,10 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
 
       {!running && (!pipeline || pipeline.status !== "completed") && (
         <div className="pipeline-config">
+          <label><span>自动化方式</span><select value={chosenExecutionMode} onChange={(event) => setExecutionMode(event.target.value)}>
+            <option value="keyframe-gated">{PIPELINE_EXECUTION_MODE_LABELS["keyframe-gated"]}（推荐高品质）</option>
+            <option value="end-to-end">{PIPELINE_EXECUTION_MODE_LABELS["end-to-end"]}（快速生产）</option>
+          </select><small>{chosenExecutionMode === "keyframe-gated" ? "从零自动做到全镜关键帧后暂停；人工优选确认后再继续视频与交付。" : "沿用原有十五阶段，自动推进到字幕成片。"}</small></label>
           <label><span>分析与提示词</span><select value={textProfileId} onChange={(event) => setTextProfileId(event.target.value)}>
             {allowedTextProfiles.map((profile) => <option key={profile.id} value={profile.id}>{engineProfileLabel(profile, "episode-resplit")}</option>)}
           </select></label>
@@ -3973,7 +4004,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           <button className="ghost" disabled={busy !== ""} onClick={() => void cancel()}>{busy === "cancel" ? "取消中…" : "取消自动化"}</button>
         )}
         {pipeline && (pipeline.status === "paused" || pipeline.status === "attention" || pipeline.status === "cancelled") && (
-          <button className="primary" disabled={busy !== ""} onClick={() => void resume()}>{busy === "resume" ? "扫描中…" : "安全扫描并从检查点继续"}</button>
+          <button className="primary" disabled={busy !== ""} onClick={() => void resume()}>{busy === "resume" ? "扫描中…" : pipeline.stage === "keyframe-review" ? "关键帧已确认，继续后半程" : "安全扫描并从检查点继续"}</button>
         )}
         {pipeline?.status === "completed" && !pipeline.finalComplete && (
           <button className="primary" disabled={busy !== ""} onClick={() => void resume()}>{busy ? "扫描中…" : legacyVideosReady ? "扫描并继续安全总装" : "扫描缺口并继续"}</button>
@@ -3988,7 +4019,10 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
             </button>
           </>
         )}
-        <span className="hint">{automationMode === "deepseek" ? "DeepSeek 模式：文本/API 通道，不具备图片视觉审核的环节会明确跳过，不会回退到 Codex。" : ""}固定规则：单镜 10–15 秒 · 目标 90 秒 · 对白优先 · 安全总装 · 同时保留无字幕母版与字幕成片</span>
+        {!running && assemblyReady && (
+          <button className="primary" disabled={busy !== ""} onClick={() => void startAssembly()}>{busy === "assembly" ? "正在启动总装…" : pipeline?.finalComplete ? "按最新内容重新自动总装" : "启动独立总装自动化"}</button>
+        )}
+        <span className="hint">{automationMode === "deepseek" ? "DeepSeek 模式：文本/API 通道，不具备图片视觉审核的环节会留到质量闸门人工确认，不会回退到 Codex。" : ""}总装固定包含：最新优选视频同步 · 回顾/预告 · BGM 自动压低 · 首次人物标记 · 母版与字幕成片</span>
       </div>
       {pipeline && !running && (
         <div className="pipeline-resume-audit">

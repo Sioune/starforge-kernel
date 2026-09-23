@@ -106,18 +106,21 @@ export type EpisodePipeline = {
   runId: string;
   episodeId: string;
   status: "running" | "paused" | "attention" | "completed" | "cancelled";
-  stage: "resplit" | "mount-assets" | "prepare-assets" | "write-keyframe-prompts" | "generate-keyframes" | "write-video-prompts" | "generate-videos"
-    | "create-assembly" | "technical-trim" | "director-review" | "assembly-qc" | "render-master" | "generate-subtitles" | "render-subtitles" | "delivery-qc" | "completed";
+  stage: "resplit" | "mount-assets" | "prepare-assets" | "write-keyframe-prompts" | "generate-keyframes" | "keyframe-review" | "write-video-prompts" | "generate-videos"
+    | "create-assembly" | "technical-trim" | "director-review" | "assembly-qc" | "assembly-package" | "render-master" | "generate-subtitles" | "render-subtitles" | "delivery-qc" | "completed";
   stageLabel: string;
   config: {
     textProfileId: string; imageProfileId: string; videoProfileId: string;
     jimengModel: "Seedance 2.0 mini" | "Seedance 2.5";
     minSeconds: number; maxSeconds: number; targetSeconds: number;
     resplitPolicy?: "continue" | "rebuild";
+    executionMode?: "end-to-end" | "keyframe-gated";
+    runScope?: "production" | "assembly";
     finishTarget: "subtitled-final"; assemblyMode: "safe-auto"; autoSubtitles: true;
     videoIdentityQcEnabled?: boolean;
     autoReviewEnabled?: boolean;
     reviewProfileId?: string;
+    includeRecap?: boolean; includePreview?: boolean; includeBgm?: boolean; includeCharacterLabels?: boolean;
   };
   progress: number;
   message: string;
@@ -134,6 +137,7 @@ export type EpisodePipeline = {
     skippedAt: string;
   }>;
   partialCompletion: boolean;
+  keyframePhaseComplete: boolean;
   finalComplete: boolean;
   resumeAudit: {
     scannedAt: string;
@@ -153,7 +157,7 @@ export type EpisodePipeline = {
   };
   counts: {
     shots: number; assetsReady: number; assetsTotal: number;
-    keyframePrompts: number; keyframes: number; videoPrompts: number; videos: number;
+    keyframePrompts: number; keyframes: number; keyframeCandidates: number; videoPrompts: number; videos: number;
   };
   createdAt: string; updatedAt: string; startedAt: string | null; finishedAt: string | null;
   resetHistory: { count: number; lastResetAt: string | null };
@@ -928,11 +932,15 @@ export const api = {
     jimengModel: "Seedance 2.0 mini" | "Seedance 2.5";
     minSeconds?: number; maxSeconds?: number; targetSeconds?: number;
     resplitPolicy?: "continue" | "rebuild";
+    executionMode?: "end-to-end" | "keyframe-gated";
     finishTarget?: "subtitled-final"; assemblyMode?: "safe-auto"; autoSubtitles?: true;
     videoIdentityQcEnabled?: boolean;
     autoReviewEnabled?: boolean;
     reviewProfileId?: string;
   }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/start`, body),
+  startAssemblyAutomation: (id: string, body: {
+    includeRecap?: boolean; includePreview?: boolean; includeBgm?: boolean; includeCharacterLabels?: boolean;
+  } = {}) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/start-assembly`, body),
   pauseEpisodePipeline: (id: string) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/pause`),
   cancelEpisodePipeline: (id: string) =>
