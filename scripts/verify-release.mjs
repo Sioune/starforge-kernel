@@ -35,6 +35,7 @@ run(process.execPath, [npmCli, "run", "typecheck"]);
 run(process.execPath, [
   "--test",
   "src/db.test.ts",
+  "src/shared/automation-mode.test.ts",
   "src/shots/style-guard.test.ts",
   "src/shots/keyframe-panels.test.ts",
   "src/runtime.test.ts",

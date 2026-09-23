@@ -1,13 +1,30 @@
 import assert from "node:assert/strict";
-import test from "node:test";
-import {
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import type {
+  ResplitSource,
+} from "./shot-resplit.ts";
+
+// shot-resplit 会经由文本引擎加载 SQLite。测试必须在动态导入前隔离数据目录，
+// 否则并行发布验证可能打开开发库，并在 journal_mode 初始化时互相锁住。
+const testDataDir = mkdtempSync(join(tmpdir(), "starforge-shot-resplit-"));
+process.env.KERNEL_DATA_DIR = testDataDir;
+
+const {
   buildUserPrompt,
   extractSourceCharacterNames,
   extractSourceGenericCharacterNames,
   resplitSourceProblem,
   validateResplitPlan,
-  type ResplitSource,
-} from "./shot-resplit.ts";
+} = await import("./shot-resplit.ts");
+const { db } = await import("../db.ts");
+
+after(() => {
+  db.close();
+  rmSync(testDataDir, { recursive: true, force: true });
+});
 
 const source: ResplitSource = {
   code: "E01",
