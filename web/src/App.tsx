@@ -3845,7 +3845,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
 
   const resume = async () => {
     setBusy("resume"); setError("");
-    try { await api.resumeEpisodePipeline(episodeId); pipelineResult.reload(); }
+    try { await api.resumeEpisodePipeline(episodeId, chosenExecutionMode); pipelineResult.reload(); }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(""); }
   };
@@ -3932,6 +3932,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
 
       {pipeline && (
         <div className="pipeline-live">
+          <div className="hint">当前流水线方式：{PIPELINE_EXECUTION_MODE_LABELS[pipeline.config.executionMode ?? "end-to-end"]}</div>
           <div className="pipeline-progress"><span style={{ width: `${Math.round(pipeline.progress * 100)}%` }} /></div>
           <div className="between">
             <strong>{pipeline.stageLabel}</strong>

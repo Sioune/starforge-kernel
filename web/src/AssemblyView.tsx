@@ -416,9 +416,12 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     setRecapFeedback(null);
     try {
       const result = await api.generateRecap(assemblyId, kind);
+      const coverNote = result.segment.cover
+        ? `封面：${result.segment.cover.source === "poster" ? "正式发行封面" : "首镜优选关键帧"}（${result.segment.cover.fileName}）。`
+        : "当前没有可用封面，仅生成关键帧快闪。";
       setRecapFeedback({
         kind: "success",
-        text: `${kind === "recap" ? "前情回顾" : "下集预告"}已排队：取材 ${result.segment.sourceEpisodeCode} 的 ${result.segment.frameCount} 张关键帧，约 ${(result.segment.durationMs / 1000).toFixed(1)} 秒。`,
+        text: `${kind === "recap" ? "前情回顾" : "下集预告"}已排队：取材 ${result.segment.sourceEpisodeCode} 的 ${result.segment.frameCount} 张关键帧，约 ${(result.segment.durationMs / 1000).toFixed(1)} 秒。${coverNote}`,
       });
       await loadRecaps();
     } catch (e) {
@@ -1699,7 +1702,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                 </div>
                 <div className="hint">
                   {segment
-                    ? `取材 ${segment.sourceEpisodeCode} ${segment.sourceEpisodeTitle} · ${segment.frameCount} 张关键帧 · 约 ${(segment.durationMs / 1000).toFixed(1)} 秒`
+                    ? `取材 ${segment.sourceEpisodeCode} ${segment.sourceEpisodeTitle} · ${segment.cover ? `${segment.cover.source === "poster" ? "正式发行封面" : "首镜优选关键帧封面"}：${segment.cover.fileName} · ` : "当前无可用封面 · "}${segment.frameCount} 张关键帧 · 约 ${(segment.durationMs / 1000).toFixed(1)} 秒`
                     : kind === "recap" ? "还没有生成（取材上一集）" : "还没有生成（取材下一集）"}
                 </div>
                 <div className="row">

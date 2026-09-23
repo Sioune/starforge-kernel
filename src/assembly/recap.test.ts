@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-recap-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
+process.env.KERNEL_DISTRIBUTION_POSTERS_DIR = join(testDataDir, "assets", "posters");
 
 const { db } = await import("../db.ts");
 const { listRecapSegments, queueRecapRender, recapPlan, resolveMergeInputs } = await import("./recap.ts");
@@ -34,6 +35,29 @@ test("下一集还没有优选关键帧时拒绝生成并说明原因", () => {
   assert.equal(result.ok, false);
   assert.match(result.ok ? "" : result.error, /优选的关键帧/u);
   assert.equal(listRecapSegments("ep_rc1").length, 0, "被拒绝时不应留下任务记录");
+});
+
+test("重新生成会读取源集当前优选首镜作为封面兜底，并保留已有节拍配置", () => {
+  const coverPath = join(testDataDir, "E02-current-keyframe.png");
+  writeFileSync(coverPath, "image");
+  db.exec(`
+    INSERT INTO shots (id,episode_id,code,title,ord,created_at,updated_at)
+      VALUES ('sh_rc2','ep_rc2','SH001','首镜',1,'${now}','${now}');
+    INSERT INTO assets (id,shot_id,kind,mime,path,bytes,sha256,selected,created_at,public_url)
+      VALUES ('ast_rc2','sh_rc2','image','image/png','${coverPath.replaceAll("'", "''")}',5,'sha',1,'${now}','');
+  `);
+  const first = queueRecapRender("ep_rc1", "preview", { beatMs: 720, coverMs: 1500 });
+  assert.equal(first.ok, true);
+  if (!first.ok) return;
+  assert.equal(first.segment.cover?.source, "keyframe");
+  assert.equal(first.segment.cover?.fileName, "E02-current-keyframe.png");
+  assert.equal(first.segment.durationMs, 2220);
+
+  const regenerated = queueRecapRender("ep_rc1", "preview");
+  assert.equal(regenerated.ok, true);
+  if (!regenerated.ok) return;
+  assert.equal(regenerated.segment.config.beatMs, 720, "重新生成不能重置既有节拍");
+  assert.equal(regenerated.segment.config.coverMs, 1500, "重新生成不能重置既有封面时长");
 });
 
 test("未勾选时不附加任何片头片尾或 BGM", () => {

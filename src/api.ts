@@ -778,11 +778,15 @@ api.post("/episodes/:id/pipeline/cancel", (c) => {
   return c.json({ ok: true, pipeline });
 });
 
-api.post("/episodes/:id/pipeline/resume", (c) => {
+api.post("/episodes/:id/pipeline/resume", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { executionMode?: unknown };
+  if (body.executionMode !== undefined && body.executionMode !== "keyframe-gated" && body.executionMode !== "end-to-end") {
+    return fail(c as never, 400, "PIPELINE_EXECUTION_MODE_INVALID", "未知的自动化方式");
+  }
   try {
-    const pipeline = resumeEpisodePipeline(episode.id);
+    const pipeline = resumeEpisodePipeline(episode.id, { executionMode: body.executionMode as "keyframe-gated" | "end-to-end" | undefined });
     if (!pipeline) return fail(c as never, 404, "PIPELINE_NOT_FOUND", "这集还没有流水线记录");
     return c.json({ ok: true, pipeline }, 202);
   } catch (error) {

@@ -51,6 +51,8 @@ export type RecapSegment = {
   status: RecapStatus;
   progress: number | null;
   config: RecapConfig;
+  /** 当前源集可用的封面；空值表示还没有可用封面。 */
+  cover: { fileName: string; source: "poster" | "keyframe" } | null;
   frameCount: number;
   fileName: string | null;
   exists: boolean;
@@ -114,6 +116,34 @@ export function recapFrames(episodeId: string) {
   return rows.filter((row) => row.path && existsSync(row.path));
 }
 
+type RecapCover = {
+  path: string;
+  fileName: string;
+  /** 正式发行封面优先；没有时用源集首镜的当前优选关键帧兜底。 */
+  source: "poster" | "keyframe";
+};
+
+/**
+ * 片头片尾的封面必须随源集的当前产物重新解析，不能沿用上一次总装的快照。
+ *
+ * 正式 3:4 发行封面是首选。制作阶段常常只有已归档的优选关键帧，尚未导出
+ * 发行封面；此时首镜优选关键帧就是可追溯、可复现的剧集封面兜底，避免“重新
+ * 生成”仍然做出无封面的片段。
+ */
+function recapCover(source: { id: string; code: string; title: string }, frames = recapFrames(source.id)): RecapCover | null {
+  const poster = findKuaishouPoster(source.code, source.title);
+  if (poster?.exists) {
+    return { path: poster.path, fileName: poster.fileName, source: "poster" };
+  }
+  const keyframe = frames[0];
+  if (!keyframe?.path) return null;
+  return {
+    path: keyframe.path,
+    fileName: keyframe.path.split(/[\\/]/u).pop() ?? "首镜优选关键帧",
+    source: "keyframe",
+  };
+}
+
 function canvasFor(episodeId: string): { width: number; height: number; fps: number } {
   const row = get<{ canvas_width: number; canvas_height: number; fps: number }>(
     `SELECT canvas_width, canvas_height, fps FROM assemblies WHERE episode_id=? ORDER BY updated_at DESC LIMIT 1`,
@@ -134,13 +164,13 @@ export function recapPlan(episodeId: string, kind: RecapKind) {
     return { ok: false as const, error: kind === "recap" ? "本集是第一集，没有上一集可用于前情回顾" : "本集是最后一集，没有下一集可用于下集预告" };
   }
   const frames = recapFrames(source.id);
-  const cover = findKuaishouPoster(source.code, source.title);
+  const cover = recapCover(source, frames);
   return {
     ok: true as const,
     episode,
     source,
     frames,
-    cover: cover?.exists ? cover : null,
+    cover,
     bgmPath: resolveBgmPath(kind),
     canvas: canvasFor(episode.id),
   };
@@ -150,7 +180,8 @@ function rowToSegment(row: RecapRow): RecapSegment {
   const source = row.source_episode_id ? episodeRow(row.source_episode_id) : null;
   const config = normalizeConfig(fromJson<Partial<RecapConfig>>(row.config_json, {}));
   const frames = row.source_episode_id ? recapFrames(row.source_episode_id) : [];
-  const coverMs = config.coverMs;
+  const cover = source ? recapCover(source, frames) : null;
+  const coverMs = cover ? config.coverMs : 0;
   const durationMs = coverMs + frames.length * config.beatMs;
   return {
     id: row.id,
@@ -163,6 +194,7 @@ function rowToSegment(row: RecapRow): RecapSegment {
     status: row.status,
     progress: row.progress,
     config,
+    cover: cover ? { fileName: cover.fileName, source: cover.source } : null,
     frameCount: frames.length,
     fileName: row.output_path ? row.output_path.split(/[\\/]/u).pop() ?? null : null,
     exists: Boolean(row.output_path && existsSync(row.output_path)),
@@ -191,8 +223,10 @@ export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Pa
   if (plan.frames.length === 0) {
     return { ok: false as const, error: `《${plan.source.code} ${plan.source.title}》还没有优选的关键帧总图，无法生成` };
   }
-  const normalized = normalizeConfig({ ...DEFAULT_RECAP_CONFIG, ...config });
   const existing = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
+  // 点击“重新生成”必须保留这段片头片尾已调过的节拍配置，只刷新上游封面/关键帧。
+  const priorConfig = existing ? normalizeConfig(fromJson<Partial<RecapConfig>>(existing.config_json, {})) : DEFAULT_RECAP_CONFIG;
+  const normalized = normalizeConfig({ ...priorConfig, ...config });
   const now = nowIso();
   const id = existing?.id ?? newId("rcp");
   if (existing) {

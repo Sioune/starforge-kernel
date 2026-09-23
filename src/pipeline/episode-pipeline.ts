@@ -11,7 +11,7 @@ import {
   listAssetItems,
   listAssetsByItem,
 } from "../assets/asset-items.ts";
-import { listShotAssetRefs } from "../assets/shot-refs.ts";
+import { addShotAssetRef, listShotAssetRefs } from "../assets/shot-refs.ts";
 import {
   autoTrimAssembly,
   createAssemblyFromEpisode,
@@ -868,7 +868,7 @@ function reviewedPrompt(base: string, review: AutoReviewResult, label = "自动�
   return `${clean}\n【系统自动审核修正·开始】\n【${label}（必须落实）】\n${details}\n【系统自动审核修正·结束】`;
 }
 
-function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof getShot>>): string | null {
+export function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof getShot>>): string | null {
   const episode = getEpisode(shot.episodeId);
   if (!episode) return "分镜所属剧集不存在";
   const refs = listShotAssetRefs(shot.id);
@@ -880,16 +880,55 @@ function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof getShot>
     .filter((ref) => ref.item?.kind === "character" && ref.ready)
     .map((ref) => getAssetItem(ref.itemId))
     .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
-  const source = [shot.prompt, shot.keyframePrompt, ...shot.focusCharacters, ...shot.keyframePanels.map((panel) => panel.description)].join("\n");
+  const promptWithoutReview = shot.keyframePrompt.replace(/\n?【系统自动审核修正·开始】[\s\S]*?【系统自动审核修正·结束】/gu, "");
+  const source = [shot.prompt, promptWithoutReview, ...shot.focusCharacters, ...shot.keyframePanels.map((panel) => panel.description)].join("\n");
+  const characterItems = listAssetItems({ dramaId: episode.dramaId, kind: "character" });
   const knownNames = [...new Set(
-    listAssetItems({ dramaId: episode.dramaId, kind: "character" })
+    characterItems
       .map((item) => item.entityName.trim())
       .filter((name) => name.length >= 2 && source.includes(name)),
   )];
-  // 组合人物资产允许一个条目覆盖多人；只要其实体名、标题或正式设定明确包含该角色名，
-  // 就视为已覆盖，避免“六人组合”之类资产被错误要求拆成六张参考图。
-  const missing = knownNames.filter((name) => !mountedCharacterItems.some((item) =>
-    [item.entityName, item.title, item.prompt, item.specJson].some((value) => String(value ?? "").includes(name)),
+  const readyApproved = (item: (typeof characterItems)[number]) => {
+    if (item.status !== "approved" || !item.approvedAssetId) return false;
+    const asset = listAssetsByItem(item.id).find((candidate) => candidate.id === item.approvedAssetId);
+    return Boolean(asset?.path && existsSync(asset.path));
+  };
+  // 挂载分析可能漏掉背景或配角。只补同剧、同角色、同版本且正式图片确实在盘的
+  // 面部/全身配对资产；没有合格配对时仍由下方质量闸门阻断生图。
+  for (const name of knownNames) {
+    const directMounted = mountedCharacterItems.filter((item) => item.entityName === name);
+    const coveredByComposite = mountedCharacterItems.some((item) => item.entityName !== name &&
+      [item.entityName, item.title].some((value) => String(value ?? "").includes(name)));
+    if (coveredByComposite && directMounted.length === 0) continue;
+    const variants = [...new Set(characterItems.filter((item) => item.entityName === name).map((item) => item.variant))]
+      .sort((a, b) => (directMounted.some((item) => item.variant === a) ? -1 : 0)
+        - (directMounted.some((item) => item.variant === b) ? -1 : 0)
+        || (a === "A" ? -1 : 0) - (b === "A" ? -1 : 0)
+        || a.localeCompare(b));
+    const pair = variants.map((variant) => {
+      const candidates = characterItems.filter((item) => item.entityName === name && item.variant === variant && readyApproved(item));
+      return [candidates.find((item) => item.itemType === "identity-face"), candidates.find((item) => item.itemType === "stage-outfit")];
+    }).find((items) => items.every(Boolean));
+    if (!pair) continue;
+    for (const item of pair) {
+      if (!item || refs.some((ref) => ref.itemId === item.id)) continue;
+      const attached = addShotAssetRef({ shotId: shot.id, itemId: item.id });
+      if (!attached.ok && attached.error.code !== "REF_EXISTS") return `人物「${name}」自动补挂失败：${attached.error.message}`;
+    }
+  }
+  const currentRefs = listShotAssetRefs(shot.id);
+  const newlyUnready = currentRefs.filter((ref) => !ref.ready || (ref.resolvedPath && !existsSync(ref.resolvedPath)));
+  if (newlyUnready.length > 0) {
+    return `已挂载资产尚未就绪：${newlyUnready.map((ref) => ref.item?.title ?? ref.itemId).join("、")}`;
+  }
+  const currentCharacters = currentRefs
+    .filter((ref) => ref.item?.kind === "character" && ref.ready)
+    .map((ref) => getAssetItem(ref.itemId))
+    .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
+  // 只认资产实体名或标题中的明确角色身份。提示词和 spec 可能提及其他人物的关系，
+  // 不能把“林见星资产说明里提到螺丝”误判成螺丝本人已经挂载。
+  const missing = knownNames.filter((name) => !currentCharacters.some((item) =>
+    [item.entityName, item.title].some((value) => String(value ?? "").includes(name)),
   ));
   return missing.length > 0 ? `提示词明确出现人物「${missing.join("、")}」，但本镜没有挂载并就绪的人物资产` : null;
 }
@@ -1999,11 +2038,17 @@ export function resetEpisodePipeline(
   });
 }
 
-export function resumeEpisodePipeline(episodeId: string): ReturnType<typeof getEpisodePipeline> {
+export function resumeEpisodePipeline(
+  episodeId: string,
+  options: { executionMode?: PipelineExecutionMode } = {},
+): ReturnType<typeof getEpisodePipeline> {
   const row = rowForEpisode(episodeId);
   if (!row) return null;
   const storedConfig = pipelineConfig(row);
-  if (row.stage === "keyframe-review" && storedConfig.executionMode === "keyframe-gated") {
+  const requestedMode = options.executionMode === undefined
+    ? storedConfig.executionMode
+    : normalizePipelineExecutionMode(options.executionMode);
+  if (row.stage === "keyframe-review" && requestedMode === "keyframe-gated") {
     const shots = listShots(episodeId);
     const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "image"));
     if (missing.length > 0) {
@@ -2014,28 +2059,32 @@ export function resumeEpisodePipeline(episodeId: string): ReturnType<typeof getE
     }
   }
   if (storedConfig.runScope === "assembly") {
-    return startAssemblyAutomation(episodeId, storedConfig);
+    return startAssemblyAutomation(episodeId, { ...storedConfig, executionMode: requestedMode });
   }
   const projectMode = resolveAutomationMode(getDrama(getEpisode(episodeId)?.dramaId ?? "")?.enginePreferences);
   let activeJobId = row.active_job_id;
   let reconciledMessage = "";
+  let nextConfig: EpisodePipelineConfig = { ...storedConfig, executionMode: requestedMode };
+  if (requestedMode !== storedConfig.executionMode) {
+    reconciledMessage = `自动化方式已切换为${requestedMode === "keyframe-gated" ? "关键帧分段" : "一站到底"}；从检查点继续。`;
+  }
   if (storedConfig.automationMode !== projectMode) {
     const defaults = AUTOMATION_MODE_DEFAULTS[projectMode];
-    const nextConfig: EpisodePipelineConfig = {
-      ...storedConfig,
+    nextConfig = {
+      ...nextConfig,
       automationMode: projectMode,
       textProfileId: defaults["kernel.engine.pipeline.text"],
       imageProfileId: defaults["kernel.engine.pipeline.image"],
       reviewProfileId: projectMode === "codex" ? "text-codex-local" : "text-deepseek",
       videoIdentityQcEnabled: projectMode === "codex" ? storedConfig.videoIdentityQcEnabled : false,
     };
-    run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=?", toJson(nextConfig), nowIso(), row.id);
     if (activeJobId) {
       cancelQueuedJob(activeJobId);
       activeJobId = null;
     }
     reconciledMessage = `运行模式已切换为 ${projectMode === "codex" ? "Codex 纯血" : "DeepSeek 模式"}，后续通道已按当前模式重建；从检查点继续。`;
   }
+  run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=?", toJson(nextConfig), nowIso(), row.id);
   const state = pipelineState(row);
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。

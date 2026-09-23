@@ -766,6 +766,7 @@ export type RecapSegment = {
   status: "draft" | "queued" | "running" | "succeeded" | "failed";
   progress: number | null;
   config: { beatMs: number; coverMs: number; fadeMs: number };
+  cover: { fileName: string; source: "poster" | "keyframe" } | null;
   frameCount: number; fileName: string | null; exists: boolean; durationMs: number;
   error: { code: string; message: string } | null;
   createdAt: string; updatedAt: string;
@@ -945,8 +946,8 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/pause`),
   cancelEpisodePipeline: (id: string) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/cancel`),
-  resumeEpisodePipeline: (id: string) =>
-    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`),
+  resumeEpisodePipeline: (id: string, executionMode?: "keyframe-gated" | "end-to-end") =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, executionMode ? { executionMode } : {}),
   resetEpisodePipeline: (id: string, body: {
     mode: "current-shots" | "from-script";
     reason?: string;
