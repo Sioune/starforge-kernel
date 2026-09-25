@@ -111,7 +111,7 @@ export type EpisodePipeline = {
   stageLabel: string;
   config: {
     textProfileId: string; imageProfileId: string; videoProfileId: string;
-    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5";
+    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)";
     minSeconds: number; maxSeconds: number; targetSeconds: number;
     resplitPolicy?: "continue" | "rebuild";
     executionMode?: "end-to-end" | "keyframe-gated";
@@ -281,7 +281,7 @@ export type Asset = {
 export type KeyframeImageQc = {
   assetId: string;
   shotId: string;
-  status: "pending" | "running" | "passed" | "warning" | "failed" | "error";
+  status: "pending" | "running" | "passed" | "warning" | "failed" | "error" | "stale";
   report: null | {
     version: string;
     overall: "pass" | "warning" | "fail";
@@ -292,6 +292,8 @@ export type KeyframeImageQc = {
     feedback: string;
     checkedAt: string;
     referenceManifest: string;
+    continuitySignature?: string;
+    previousShot?: string | null;
   };
   error: { code: string; message: string } | null;
   references: Array<{ index: number; title: string; role: string; path: string }>;
@@ -649,6 +651,16 @@ export type ShotReference = {
   assetId: string | null; path: string | null; mime: string;
   publicUrl: string; createdAt: string;
 };
+export type SceneRelation = {
+  mode: "continuous" | "same-location" | "new-scene" | "review";
+  source: "inferred" | "manual";
+  previousShotId: string | null;
+  previousShotCode: string | null;
+  evidence: string[];
+  previousAssetId: string | null;
+  ready: boolean;
+  reason: string;
+};
 export type AssemblyTransition = { type: "hard-cut" | "fade"; durationMs: number };
 export type AssemblyClip = {
   id: string; shotId: string; assetId: string; sourceInMs: number; sourceOutMs: number;
@@ -930,7 +942,7 @@ export const api = {
     }>("GET", `/api/episodes/${id}/pipeline/preview?resplitPolicy=${resplitPolicy}`),
   startEpisodePipeline: (id: string, body: {
     textProfileId: string; imageProfileId: string; videoProfileId: string;
-    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5";
+    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)";
     minSeconds?: number; maxSeconds?: number; targetSeconds?: number;
     resplitPolicy?: "continue" | "rebuild";
     executionMode?: "end-to-end" | "keyframe-gated";
@@ -948,10 +960,12 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/cancel`),
   resumeEpisodePipeline: (id: string, executionMode?: "keyframe-gated" | "end-to-end") =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, executionMode ? { executionMode } : {}),
+  retrySkippedKeyframe: (episodeId: string, shotId: string) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${episodeId}/pipeline/skipped-keyframes/${shotId}/retry`),
   resetEpisodePipeline: (id: string, body: {
     mode: "current-shots" | "from-script";
     reason?: string;
-    config?: Partial<EpisodePipeline["config"]> & { videoProfileId?: string; jimengModel?: "Seedance 2.0 mini" | "Seedance 2.5" };
+    config?: Partial<EpisodePipeline["config"]> & { videoProfileId?: string; jimengModel?: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)" };
   }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/reset`, body),
   updateEpisode: (id: string, patch: { title?: string; code?: string; ord?: number; synopsis?: string; sourceScript?: string }) =>
     call<{ episode: Episode }>("PATCH", `/api/episodes/${id}`, patch),
@@ -1029,6 +1043,13 @@ export const api = {
     call<{ qc: VideoIdentityQc }>("POST", `/api/shots/${shotId}/assets/${assetId}/identity-qc`, { force }),
   runKeyframeImageQc: (shotId: string, assetId: string, force = false) =>
     call<{ qc: KeyframeImageQc }>("POST", `/api/shots/${shotId}/assets/${assetId}/keyframe-qc`, { force }),
+  shotContinuity: (shotId: string) =>
+    call<{ continuity: { previousShot: string | null; previousAssetId: string | null; adjacent: boolean; sharedEntities: string[];
+      comparisons: { shot: string; assetId: string; entities: string[]; adjacent: boolean }[]; locks: string[];
+      sceneRelation: SceneRelation } }>(
+      "GET", `/api/shots/${shotId}/continuity`),
+  setShotSceneContinuity: (shotId: string, mode: SceneRelation["mode"] | "auto", note = "") =>
+    call<{ relation: SceneRelation }>("PATCH", `/api/shots/${shotId}/scene-continuity`, { mode, note }),
   rejectShotAsset: (shotId: string, assetId: string, reason: string, profileId?: string) =>
     call<{ rejection: Rejection; remediation: RejectionRemediationResult | null; remediationSkipped?: string | null }>(
       "POST", `/api/shots/${shotId}/assets/${assetId}/reject`, { reason, profileId },
@@ -1147,6 +1168,8 @@ export const api = {
     call<{ item: AssetItem }>("POST", "/api/asset-items", body),
   updateAssetItem: (id: string, body: Record<string, unknown>) =>
     call<{ item: AssetItem }>("PATCH", `/api/asset-items/${id}`, body),
+  updateAssetContinuity: (id: string, body: { aliases: string[]; locks: string[]; distinctFrom: string[] }) =>
+    call<{ item: AssetItem; continuity: { aliases: string[]; locks: string[]; distinctFrom: string[] } }>("PATCH", `/api/asset-items/${id}/continuity`, body),
   deleteAssetItem: (id: string) => call<{ ok: boolean }>("DELETE", `/api/asset-items/${id}`),
   addDependency: (id: string, body: { dependsOnId: string; role?: string }) =>
     call<{ dependency: AssetDependency }>("POST", `/api/asset-items/${id}/dependencies`, body),

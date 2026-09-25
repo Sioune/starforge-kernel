@@ -18,6 +18,7 @@ import {
   setRejectionResolved, unapproveAssetItem, updateAssetItem,
 } from "./assets/asset-items.ts";
 import { readFile, stat, unlink } from "node:fs/promises";
+import { assetContinuityLines, normalizeEntityName, readAssetContinuity, writeAssetContinuity } from "./assets/continuity-contract.ts";
 import { spawnSync } from "node:child_process";
 import { FFPROBE_EXECUTABLE, inspectSystemTools } from "./system-tools.ts";
 import { cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
@@ -29,6 +30,7 @@ import {
 import {
   addShotAssetRef, listShotAssetRefs, removeShotAssetRef,
 } from "./assets/shot-refs.ts";
+import { hasVisibleCharacterMention } from "./assets/character-mentions.ts";
 import {
   ASSET_BRIEF_OUTPUT_SCHEMA, ASSET_BRIEF_SYSTEM_PROMPT, parseAssetBriefOutput,
   prepareAssetBriefRequest, repairAssetBriefPrompt, writeAssetBrief,
@@ -86,7 +88,8 @@ import {
   VIDEO_CHARACTER_DUPLICATION_NEGATIVE,
 } from "./shots/reference-plan.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
-import { getKeyframeImageQc, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
+import { getKeyframeImageQc, keyframeContinuityPreview, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
+import { lastPanelReference, sceneRelation, setSceneRelation, type SceneRelationMode } from "./shots/scene-continuity.ts";
 import {
   automationModeForAssetItemId, automationModeForDramaId, automationModeForEpisodeId, automationModeForShotId,
   normalizeAutomationPreferences, patchAutomationPreferences, resolveAutomationMode, switchAutomationPreferences,
@@ -106,7 +109,7 @@ import {
 } from "./episodes/episode-management.ts";
 import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } from "./reference-host.ts";
 import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
-import { ASSET_DIR, ensureProjectDirectories, get, newId, projectAssetDir, run } from "./db.ts";
+import { ASSET_DIR, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run } from "./db.ts";
 import { summarizeCosts } from "./costs.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
@@ -124,6 +127,7 @@ import {
   isJimengLeaseActive,
   isJimengTaskQueuePending,
   JIMENG_BROWSER_MODELS,
+  jimengVisibleModelKey,
   listJimengBrowserTasks,
   compareJimengAutomationQueue,
   normalizeJimengBrowserModel,
@@ -147,7 +151,7 @@ import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHea
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline,
-  previewEpisodePipelineResume, resetEpisodePipeline, resumeEpisodePipeline, startAssemblyAutomation, startEpisodePipeline,
+  previewEpisodePipelineResume, resetEpisodePipeline, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
 } from "./pipeline/episode-pipeline.ts";
 import { getProjectDashboard } from "./projects/project-dashboard.ts";
@@ -793,6 +797,16 @@ api.post("/episodes/:id/pipeline/resume", async (c) => {
     const coded = error as Error & { code?: string };
     const conflict = coded.code === "PIPELINE_MODE_CHANGED" || coded.code === "PIPELINE_KEYFRAME_APPROVAL_REQUIRED";
     return fail(c as never, conflict ? 409 : 400, coded.code ?? "PIPELINE_RESUME_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/pipeline/skipped-keyframes/:shotId/retry", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  try { return c.json({ ok: true, pipeline: retrySkippedKeyframe(episode.id, c.req.param("shotId")) }); }
+  catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 409, coded.code ?? "KEYFRAME_RETRY_FAILED", coded.message || String(error));
   }
 });
 
@@ -1941,6 +1955,22 @@ api.delete("/shots/:id", (c) => {
 });
 
 // ── 产物 ──────────────────────────────────────────────────────────
+api.get("/shots/:id/continuity", (c) => {
+  const preview = keyframeContinuityPreview(c.req.param("id"));
+  if (!preview) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  return c.json({ ok: true, continuity: { ...preview, sceneRelation: sceneRelation(c.req.param("id")) } });
+});
+
+api.patch("/shots/:id/scene-continuity", async (c) => {
+  if (!getShot(c.req.param("id"))) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const body = await c.req.json().catch(() => ({})) as { mode?: SceneRelationMode | "auto"; note?: string };
+  if (!body.mode || !["auto", "continuous", "same-location", "new-scene", "review"].includes(body.mode)) {
+    return fail(c as never, 400, "SCENE_RELATION_INVALID", "请选择自动判断、无缝承接、同场景非连续、新场景或待复核");
+  }
+  try { return c.json({ ok: true, relation: setSceneRelation(c.req.param("id"), body.mode, body.note) }); }
+  catch (error) { return fail(c as never, 409, "SCENE_RELATION_BLOCKED", error instanceof Error ? error.message : String(error)); }
+});
+
 api.get("/shots/:id/assets", (c) => c.json({
   ok: true,
   assets: listAssets(c.req.param("id")).map((asset) => ({
@@ -1988,6 +2018,9 @@ api.post("/shots/:id/assets/:assetId/select", (c) => {
   }
   if (keyframeQc?.status === "error") {
     return fail(c as never, 409, "KEYFRAME_QC_ERROR", "这张关键帧候选的自动质检异常，请重新质检或人工处理后再优选。");
+  }
+  if (keyframeQc?.status === "stale") {
+    return fail(c as never, 409, "KEYFRAME_QC_STALE", "上一镜关键帧或资产固定属性已变化，请重新质检跨镜连续性后再优选。");
   }
   const ok = selectAsset(shotId, assetId);
   if (!ok) return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在或不属于该分镜");
@@ -2120,6 +2153,45 @@ api.patch("/asset-items/:id", async (c) => {
   const item = updateAssetItem(c.req.param("id"), body);
   if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
   return c.json({ ok: true, item });
+});
+
+api.patch("/asset-items/:id/continuity", async (c) => {
+  const item = getAssetItem(c.req.param("id"));
+  if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { aliases?: unknown; locks?: unknown; distinctFrom?: unknown };
+  if (!Array.isArray(body.aliases) || !Array.isArray(body.locks)
+      || (body.distinctFrom !== undefined && !Array.isArray(body.distinctFrom))
+      || [...body.aliases, ...body.locks, ...(Array.isArray(body.distinctFrom) ? body.distinctFrom : [])]
+        .some((value) => typeof value !== "string")) {
+    return fail(c as never, 400, "INVALID_CONTINUITY", "别名、明确不同实体和固定属性必须是文字列表");
+  }
+  if (body.aliases.length > 30 || body.locks.length > 30 || (Array.isArray(body.distinctFrom) && body.distinctFrom.length > 30)
+      || body.aliases.some((value) => (value as string).length > 40)
+      || (Array.isArray(body.distinctFrom) && body.distinctFrom.some((value) => (value as string).length > 40))
+      || body.locks.some((value) => (value as string).length > 240)) {
+    return fail(c as never, 400, "INVALID_CONTINUITY", "别名或固定属性条数/长度超出限制");
+  }
+  const aliases = [...new Set(body.aliases.map((value) => (value as string).trim()).filter(Boolean))];
+  const otherEntities = listAssetItems({ dramaId: item.dramaId ?? undefined, kind: item.kind })
+    .filter((candidate) => candidate.dramaId === item.dramaId && candidate.entityName !== item.entityName);
+  const collision = aliases.find((alias) => otherEntities.some((candidate) =>
+    [candidate.entityName, ...readAssetContinuity(candidate.specJson).aliases]
+      .some((name) => normalizeEntityName(name) === normalizeEntityName(alias))));
+  if (collision) return fail(c as never, 409, "ALIAS_COLLISION", `别名「${collision}」已属于同剧中的另一个${item.kind === "character" ? "人物" : "资产"}，不能同时绑定`);
+  const distinctFrom = (Array.isArray(body.distinctFrom) ? body.distinctFrom : readAssetContinuity(item.specJson).distinctFrom)
+    .map((value) => (value as string).trim()).filter(Boolean);
+  if (distinctFrom.some((name) => normalizeEntityName(name) === normalizeEntityName(item.entityName))) {
+    return fail(c as never, 400, "INVALID_CONTINUITY", "不能把资产声明为与自身不同");
+  }
+  const unknownDistinct = distinctFrom.find((name) => !otherEntities.some((candidate) =>
+    normalizeEntityName(candidate.entityName) === normalizeEntityName(name)));
+  if (unknownDistinct) return fail(c as never, 409, "DISTINCT_ENTITY_NOT_FOUND", `「${unknownDistinct}」不是同剧同类的现有资产主名，请先确认资产名称`);
+  if (distinctFrom.some((name) => aliases.some((alias) => normalizeEntityName(alias) === normalizeEntityName(name)))) {
+    return fail(c as never, 400, "INVALID_CONTINUITY", "同一称呼不能既是别名又是明确不同的实体");
+  }
+  const continuity = { aliases, distinctFrom, locks: body.locks.map((value) => (value as string).trim()).filter(Boolean) };
+  const updated = updateAssetItem(item.id, { specJson: writeAssetContinuity(item.specJson, continuity) });
+  return c.json({ ok: true, item: updated, continuity });
 });
 
 api.delete("/asset-items/:id", (c) => {
@@ -3495,19 +3567,13 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
       `任务指定模型为“${current.browserModel}”，禁止切换为“${body.selectedModel.trim()}”`,
     );
   }
-  const visibleModelKey = (value: unknown) => String(value ?? "")
-    .trim()
-    .toLowerCase()
-    .replace(/^即梦\s*/u, "")
-    .replace(/^seedance\s*/u, "")
-    .replace(/\s+/g, "");
   const modelAuditValid = (audit: JimengModelAudit | undefined) => {
     if (!audit) return false;
-    const expectedKey = visibleModelKey(current.browserModel);
+    const expectedKey = jimengVisibleModelKey(current.browserModel);
     const verifiedAt = Date.parse(String(audit.verifiedAt ?? ""));
     return String(audit.requestedModel ?? "").trim() === current.browserModel
-      && visibleModelKey(audit.optionText) === expectedKey
-      && visibleModelKey(audit.selectorText) === expectedKey
+      && jimengVisibleModelKey(audit.optionText) === expectedKey
+      && jimengVisibleModelKey(audit.selectorText) === expectedKey
       && !/fast/i.test(String(audit.optionText ?? ""))
       && !/fast/i.test(String(audit.selectorText ?? ""))
       && Number.isFinite(verifiedAt)
@@ -3763,7 +3829,42 @@ api.post("/shots/:id/generate", async (c) => {
       200,
     );
   }
-  const allRefs = referencePlan.references;
+  const relation = capability === "image" ? sceneRelation(shot.id) : null;
+  if (relation?.mode === "review") {
+    return fail(c as never, 409, "SCENE_RELATION_REVIEW_REQUIRED",
+      `${relation.previousShotCode ?? "上一镜"} → ${shot.code} 的场景承接关系未能可靠判定。请在分镜工作台人工选择无缝承接、同场景非连续或新场景，再生成关键帧。`);
+  }
+  if (relation?.mode === "continuous" && !relation.ready) {
+    return fail(c as never, 409, "KEYFRAME_CONTINUITY_WAITING", `${relation.previousShotCode ?? "上一镜"} → ${shot.code} 无缝承接：${relation.reason}。请先优选并质检上一镜，或人工调整镜头关系。`);
+  }
+  if (relation?.mode === "continuous" && relation.previousShotId) {
+    const previousCast = new Set(listShotAssetRefs(relation.previousShotId)
+      .filter((ref) => ref.item?.kind === "character").map((ref) => ref.item!.entityName));
+    const currentSpec = fromJson<Record<string, unknown>>(shot.specJson, {});
+    const visibleText = [currentSpec.firstFrame, currentSpec.lastFrame, currentSpec.beats, shot.keyframePanels.map((panel) => panel.description)]
+      .map((value) => typeof value === "string" ? value : JSON.stringify(value ?? "")).join(" ");
+    const newCast = [...new Set(referencePlan.references.filter((ref) => ref.assetKind === "character")
+      .map((ref) => ref.entityName).filter((name): name is string => Boolean(name && !previousCast.has(name))))];
+    const unexplained = newCast.filter((name) => {
+      return !hasVisibleCharacterMention(name, visibleText);
+    });
+    if (unexplained.length > 0) return fail(c as never, 409, "KEYFRAME_UNDECLARED_NEW_CAST",
+      `${relation.previousShotCode} → ${shot.code} 无缝承接镜头新增了未在画面动作中明确出场的人物参考：${unexplained.join("、")}。请移除多挂引用，或在分镜 First/动作中明确其入场；系统不会把无关人脸混入固定群像。`);
+  }
+  let allRefs = referencePlan.references;
+  if (relation?.mode === "continuous" && relation.previousAssetId) {
+    const previousAsset = getAsset(relation.previousAssetId);
+    if (!previousAsset) return fail(c as never, 409, "KEYFRAME_CONTINUITY_WAITING", "上一镜优选图不存在");
+    try {
+      allRefs = [{
+        role: "scene-handoff", itemType: "scene-handoff", path: lastPanelReference(previousAsset),
+        title: `${relation.previousShotCode} Last → ${shot.code} First（同一场景状态、人物位置和身份）`,
+        logicalId: `scene-handoff:${previousAsset.id}:${previousAsset.sha256}`,
+      }, ...referencePlan.references];
+    } catch (error) {
+      return fail(c as never, 409, "KEYFRAME_HANDOFF_UNAVAILABLE", error instanceof Error ? error.message : String(error));
+    }
+  }
 
   // 画面比例取自所属漫剧（一部剧统一一个比例），而不是写死在分镜上
   const shotEpisode = getEpisode(shot.episodeId);
@@ -3804,6 +3905,13 @@ api.post("/shots/:id/generate", async (c) => {
       },
       409,
     );
+  }
+  if (capability === "video" && preferredKeyframe) {
+    const qc = getKeyframeImageQc(preferredKeyframe.id);
+    if (qc && ["stale", "failed", "error"].includes(qc.status)) {
+      return fail(c as never, 409, "KEYFRAME_CONTINUITY_BLOCKED",
+        `优选关键帧的跨镜质检${qc.status === "stale" ? "已过期" : "未通过"}：${qc.error?.message ?? qc.report?.summary ?? "请重新质检"}`);
+    }
   }
   if (preferredKeyframe && !matchesAspect(preferredKeyframe.width, preferredKeyframe.height, dramaAspect)) {
     return c.json(
@@ -3851,12 +3959,21 @@ api.post("/shots/:id/generate", async (c) => {
     : capability === "video"
       ? composeAvoidBlock("shot", shot.id, "video").block
       : "";
+  const continuityLocks = capability === "image" || capability === "video"
+    ? assetContinuityLines(listShotAssetRefs(shot.id)
+      .map((ref) => getAssetItem(ref.itemId))
+      .filter((item): item is NonNullable<typeof item> => Boolean(item)))
+    : [];
+  const continuityBlock = continuityLocks.length > 0
+    ? `\n【跨镜头资产固定属性（不得随构图或镜头变化）】\n${continuityLocks.map((line) => `- ${line}`).join("\n")}\n只有剧情明确交代变化时才允许改变，并须在画面里表现变化原因。`
+    : "";
   const withLegend =
     capability === "image"
       ? basePrompt + buildKeyframeLayoutNote(dramaAspect) +
-        buildImageReferenceContract(allRefs) + avoidBlock
+        buildImageReferenceContract(allRefs) + continuityBlock +
+        (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。可改变机位和景别，不得复制上一镜画面或跳过动作。` : "") + avoidBlock
       : capability === "video"
-        ? promptWithoutManualManifest + videoCharacterCountContract + videoCharacterIdentityContract + avoidBlock
+        ? promptWithoutManualManifest + videoCharacterCountContract + videoCharacterIdentityContract + continuityBlock + avoidBlock
         : basePrompt;
 
   const sourceNegativePrompt = body.negativePrompt ?? shot.negativePrompt;

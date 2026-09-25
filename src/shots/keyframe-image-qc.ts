@@ -1,14 +1,19 @@
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { ASSET_DIR, fromJson, get, nowIso, run, toJson } from "../db.ts";
-import { getAsset, getShot } from "../domain.ts";
+import { getAsset, getEpisode, getShot, type Asset, type Shot } from "../domain.ts";
+import { getAssetItem } from "../assets/asset-items.ts";
+import { listShotAssetRefs } from "../assets/shot-refs.ts";
+import { assetContinuityLines } from "../assets/continuity-contract.ts";
 import { invokeText } from "../engine/invoke.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
+import { classifySceneRelation } from "./scene-continuity.ts";
 
 export type KeyframeImageQcReport = {
-  version: "keyframe-image-qc-v2";
+  version: "keyframe-image-qc-v2" | "keyframe-image-qc-v3";
   overall: "pass" | "warning" | "fail";
   score: number;
   summary: string;
@@ -17,12 +22,14 @@ export type KeyframeImageQcReport = {
   feedback: string;
   checkedAt: string;
   referenceManifest: string;
+  continuitySignature?: string;
+  previousShot?: string | null;
 };
 
 export type KeyframeImageQc = {
   assetId: string;
   shotId: string;
-  status: "pending" | "running" | "passed" | "warning" | "failed" | "error";
+  status: "pending" | "running" | "passed" | "warning" | "failed" | "error" | "stale";
   report: KeyframeImageQcReport | null;
   error: { code: string; message: string } | null;
   references: Array<{ index: number; title: string; role: string; path: string }>;
@@ -55,13 +62,108 @@ const OUTPUT_SCHEMA = {
   },
 } as const;
 
+function previousShotContext(shot: Shot) {
+  const episode = getEpisode(shot.episodeId);
+  const adjacentShot = episode ? get<{ id: string }>(
+    `SELECT s.id,s.code,e.code AS episode_code,s.title,s.prompt,s.keyframe_prompt FROM shots s JOIN episodes e ON e.id=s.episode_id
+     WHERE e.drama_id=? AND (e.ord < ? OR (e.ord=? AND s.ord < ?))
+     ORDER BY e.ord DESC,s.ord DESC LIMIT 1`,
+    episode.dramaId, episode.ord, episode.ord, shot.ord,
+  ) : undefined;
+  const adjacentFull = adjacentShot ? getShot(adjacentShot.id) : undefined;
+  const sceneOverride = fromJson<{ sceneContinuity?: { mode?: string; previousShotId?: string } }>(shot.specJson, {}).sceneContinuity;
+  const adjacentContinuous = Boolean(adjacentFull && (sceneOverride?.previousShotId === adjacentFull.id
+    ? sceneOverride.mode === "continuous" : classifySceneRelation(adjacentFull, shot).mode === "continuous"));
+  type PriorRow = {
+    id: string; code: string; episode_code: string; title: string; prompt: string; keyframe_prompt: string;
+    asset_id: string; asset_path: string; asset_sha256: string; episode_ord: number; shot_ord: number;
+  };
+  const currentEntities = [...new Map(listShotAssetRefs(shot.id).filter((ref) => ref.item)
+    .map((ref) => [`${ref.item!.kind}:${ref.item!.entityName}`, ref.item!] as const)).values()];
+  const byAsset = new Map<string, { row: PriorRow; entities: string[] }>();
+  for (const item of currentEntities) {
+    if (!episode) break;
+    const row = get<PriorRow>(
+    `SELECT s.id,s.code,e.code AS episode_code,s.title,s.prompt,s.keyframe_prompt,
+       a.id AS asset_id,a.path AS asset_path,a.sha256 AS asset_sha256,e.ord AS episode_ord,s.ord AS shot_ord
+     FROM shots s JOIN episodes e ON e.id=s.episode_id
+     JOIN assets a ON a.shot_id=s.id AND a.kind='image' AND a.selected=1
+     WHERE e.drama_id=? AND (e.ord < ? OR (e.ord=? AND s.ord < ?))
+       AND EXISTS (
+         SELECT 1 FROM shot_asset_refs earlier JOIN asset_items earlier_item ON earlier_item.id=earlier.item_id
+         WHERE earlier.shot_id=s.id AND earlier_item.kind=? AND earlier_item.entity_name=?
+       )
+     ORDER BY e.ord DESC,s.ord DESC LIMIT 1`,
+      episode.dramaId, episode.ord, episode.ord, shot.ord, item.kind, item.entityName,
+    );
+    if (!row?.asset_path || !existsSync(row.asset_path)) continue;
+    const existing = byAsset.get(row.asset_id);
+    if (existing) existing.entities.push(item.entityName);
+    else byAsset.set(row.asset_id, { row, entities: [item.entityName] });
+  }
+  const anchors = [...byAsset.values()]
+    .sort((a, b) => b.row.episode_ord - a.row.episode_ord || b.row.shot_ord - a.row.shot_ord)
+    .map(({ row, entities }) => ({
+      shot: row, asset: { id: row.asset_id, path: row.asset_path, sha256: row.asset_sha256 },
+      entities, adjacent: adjacentContinuous && row.id === adjacentShot?.id,
+    }));
+  const primary = anchors[0];
+  return { previous: primary?.shot, prior: primary?.asset, shared: primary?.entities ?? [], adjacent: primary?.adjacent ?? false, anchors };
+}
+
+export function keyframeContinuityPreview(shotId: string) {
+  const shot = getShot(shotId);
+  if (!shot) return null;
+  const context = previousShotContext(shot);
+  const items = listShotAssetRefs(shot.id).map((ref) => getAssetItem(ref.itemId))
+    .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
+  const locks = assetContinuityLines(items);
+  return {
+    previousShot: context.previous && context.shared.length > 0
+      ? `${context.previous.episode_code} ${context.previous.code}《${context.previous.title}》` : null,
+    previousAssetId: context.prior?.id ?? null,
+    adjacent: context.adjacent,
+    sharedEntities: context.shared,
+    comparisons: context.anchors.map((anchor) => ({
+      shot: `${anchor.shot.episode_code} ${anchor.shot.code}《${anchor.shot.title}》`,
+      assetId: anchor.asset.id, entities: anchor.entities, adjacent: anchor.adjacent,
+    })),
+    locks,
+  };
+}
+
+function continuityContext(shot: Shot, asset: Asset) {
+  const { previous, prior, shared, adjacent, anchors } = previousShotContext(shot);
+  const items = listShotAssetRefs(shot.id).map((ref) => getAssetItem(ref.itemId))
+    .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
+  const locks = assetContinuityLines(items);
+  const signature = createHash("sha256").update(JSON.stringify({
+    version: 3, asset: [asset.id, asset.sha256], previous: anchors.map((anchor) => [
+      anchor.asset.id, anchor.asset.sha256, anchor.shot.id, anchor.shot.prompt,
+      anchor.shot.keyframe_prompt, anchor.entities, anchor.adjacent,
+    ]),
+    shotContract: [shot.prompt, shot.keyframePrompt, shot.keyframePanels],
+    sceneContinuity: fromJson<Record<string, unknown>>(shot.specJson, {}).sceneContinuity,
+    previousShot: previous && shared.length > 0 ? [previous.id, previous.prompt, previous.keyframe_prompt] : null,
+    shared, locks, adjacent,
+    references: listShotAssetRefs(shot.id).map((ref) => [ref.itemId, ref.resolvedAssetId]),
+  })).digest("hex");
+  return { previous, prior, shared, adjacent, anchors, locks, signature };
+}
+
 function publicQc(row: QcRow): KeyframeImageQc {
+  const report = fromJson<KeyframeImageQcReport | null>(row.report_json, null);
+  const shot = getShot(row.shot_id);
+  const asset = getAsset(row.asset_id);
+  const stale = report?.version === "keyframe-image-qc-v3" && shot && asset && ["passed", "warning", "failed"].includes(row.status)
+    && report.continuitySignature !== continuityContext(shot, asset).signature;
   return {
     assetId: row.asset_id,
     shotId: row.shot_id,
-    status: row.status,
-    report: fromJson<KeyframeImageQcReport | null>(row.report_json, null),
-    error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+    status: stale ? "stale" : row.status,
+    report,
+    error: stale ? { code: "KEYFRAME_QC_STALE", message: "同实体前序镜头或固定属性已变化，请重新质检跨镜连续性。" }
+      : fromJson<{ code: string; message: string } | null>(row.error_json, null),
     references: fromJson<KeyframeImageQc["references"]>(row.references_json, []),
     profileId: row.profile_id,
     createdAt: row.created_at,
@@ -73,6 +175,12 @@ function publicQc(row: QcRow): KeyframeImageQc {
 export function getKeyframeImageQc(assetId: string): KeyframeImageQc | null {
   const row = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
   return row ? publicQc(row) : null;
+}
+
+export function keyframeContinuitySignature(shotId: string, assetId: string): string | null {
+  const shot = getShot(shotId);
+  const asset = getAsset(assetId);
+  return shot && asset?.shotId === shot.id ? continuityContext(shot, asset).signature : null;
 }
 
 function extractJson(text: string): Record<string, unknown> {
@@ -128,7 +236,7 @@ function generationEvidence(assetId: string): {
 export async function runKeyframeImageQc(
   shotId: string,
   assetId: string,
-  options: { profileId?: string; force?: boolean } = {},
+  options: { profileId?: string; force?: boolean; timeoutMs?: number } = {},
 ): Promise<KeyframeImageQc> {
   const shot = getShot(shotId);
   const asset = getAsset(assetId);
@@ -137,6 +245,7 @@ export async function runKeyframeImageQc(
   if (existing && !options.force && ["passed", "warning", "failed"].includes(existing.status)) return existing;
   const profileId = options.profileId ?? "text-codex-local";
   const evidence = generationEvidence(asset.id);
+  const continuity = continuityContext(shot, asset);
   const startedAt = nowIso();
   run(
     `INSERT INTO keyframe_image_qc (asset_id,shot_id,status,report_json,error_json,references_json,profile_id,created_at,updated_at,finished_at)
@@ -156,14 +265,21 @@ export async function runKeyframeImageQc(
   mkdirSync(directory, { recursive: true });
   const referenceSheet = join(directory, "generation-references.jpg");
   const hasSheet = buildReferenceSheet(evidence.references.map((ref) => ref.path), referenceSheet);
-  const images = [asset.path, ...(hasSheet ? [referenceSheet] : [])];
+  const images = [asset.path, ...(hasSheet ? [referenceSheet] : []), ...continuity.anchors.map((anchor) => anchor.asset.path)];
+  const firstAnchorImageNumber = hasSheet ? 3 : 2;
   const prompt = [
     `审核分镜 ${shot.code}《${shot.title}》的关键帧总图。图1是候选图；${hasSheet ? "图2是本次生成实际传入的全部物理参考图联系表。" : "本次没有可读取的参考图联系表。"}`,
     "唯一合法版式：一张完整的 3:4 或项目指定比例画布，内部为固定 2×2 四宫格；左上 First、右上过渡1、左下过渡2、右下 Last。四格之间的细白线或细中性色分隔线是合法结构，不得把它误判为拼贴框或分屏。",
-    "硬门禁仅包括：不是单张2×2四宫格；出现剧情无关文字/字幕/面板标签/水印；核心人物数量或身份明显错误、同一人物分身；关键剧情状态明显缺失；与实际参考图中的核心资产发生明确冲突。",
-    "以下只记 warning，不得判 fail：轻微构图、景别、视线、手势、机位、动作力度或尾帧衔接仍可优化，但四个剧情状态已经成立。不要凭不可见细节猜测资产不一致。",
+    "硬门禁仅包括：不是单张2×2四宫格；出现剧情无关文字/字幕/面板标签/水印；核心人物数量或身份明显错误、同一人物分身；关键剧情状态明显缺失；与实际参考图中的核心资产发生明确冲突；与紧邻上一镜公共实体的服装、配饰、道具尺寸或状态发生清晰且无剧情依据的跳变；与同实体上次出现镜头的稳定身份、道具形制、材质或相对尺寸发生明确冲突。",
+    "以下只记 warning，不得判 fail：轻微构图、景别、视线、手势、机位、动作力度或非实体连续性的尾帧衔接仍可优化，但四个剧情状态已经成立。不要凭不可见细节猜测资产不一致。",
     "资产判断必须以附带的本次实际参考图及其清单为准。清单已经声明提供的资产，不得再声称‘未提供参考图’；只有候选画面明确违背参考图时才可判硬失败。",
     "关键帧是状态图，不要求四格形成逐帧动画；要求剧情推进可读、身份和场景连续。",
+    continuity.anchors.length
+      ? continuity.anchors.map((anchor, index) => anchor.adjacent
+        ? `图${firstAnchorImageNumber + index}是紧邻上一镜 ${anchor.shot.episode_code} ${anchor.shot.code}《${anchor.shot.title}》的已优选关键帧；与图1对照的公共实体为：${anchor.entities.join("、")}。比较上一镜右下 Last 与本镜左上 First。若服装、配饰、道具尺寸或状态明显跳变，且剧情没有明确换装/变形/时间跳跃，列为 hardIssues；证据不足只列 warning。对照镜头正文：${anchor.shot.prompt}；关键帧提示词：${anchor.shot.keyframe_prompt}`
+        : `图${firstAnchorImageNumber + index}是实体上次出现镜头 ${anchor.shot.episode_code} ${anchor.shot.code}《${anchor.shot.title}》的已优选关键帧；公共实体为：${anchor.entities.join("、")}。比较稳定身份特征、道具形制/材质/相对尺寸；明确冲突列 hardIssues。因存在时间间隔，服装或临时剧情状态变化不得仅凭两图差异判为硬错误；证据不足列 warning。对照镜头正文：${anchor.shot.prompt}；关键帧提示词：${anchor.shot.keyframe_prompt}`).join("\n")
+      : "没有可比较的同实体前序正式关键帧；不得凭空推断跨镜画面一致性已通过。",
+    continuity.locks.length ? `本镜资产不可漂移属性：\n${continuity.locks.map((line) => `- ${line}`).join("\n")}。若图中有可见且明确的违背，列为 hardIssues；不能判断尺寸时列 warning。` : "",
     `分镜正文：${shot.prompt}`,
     `关键帧提示词：${shot.keyframePrompt}`,
     `四格规划：${JSON.stringify(shot.keyframePanels)}`,
@@ -176,7 +292,7 @@ export async function runKeyframeImageQc(
     localImagePaths: images,
     systemPromptOverride: "你是漫剧关键帧的生产门禁审核员。严格区分阻断性硬错误与可优化提醒，不把主观摄影偏好当作生成失败。",
     requestOptions: { codexOutputSchema: OUTPUT_SCHEMA, taskRole: "keyframe-image-qc" },
-    timeoutMs: 10 * 60 * 1000,
+    ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
   });
   if (!invoked.ok) return fail(invoked.error.code, invoked.error.message);
   try {
@@ -194,9 +310,11 @@ export async function runKeyframeImageQc(
       ...parsed,
       overall,
       score: Math.max(0, Math.min(100, rawScore > 0 && rawScore <= 1 ? rawScore * 100 : rawScore)),
-      version: "keyframe-image-qc-v2",
+      version: "keyframe-image-qc-v3",
       checkedAt: nowIso(),
       referenceManifest: evidence.manifest,
+      continuitySignature: continuity.signature,
+      previousShot: continuity.prior ? `${continuity.previous!.episode_code} ${continuity.previous!.code}` : null,
     };
     const status: KeyframeImageQc["status"] = overall === "fail" ? "failed" : overall === "warning" ? "warning" : "passed";
     run("UPDATE keyframe_image_qc SET status=?, report_json=?, error_json=NULL, updated_at=?, finished_at=? WHERE asset_id=?", status, toJson(report), report.checkedAt, report.checkedAt, asset.id);

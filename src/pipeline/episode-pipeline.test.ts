@@ -10,7 +10,8 @@ process.env.KERNEL_DATA_DIR = testDataDir;
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset } = await import("../domain.ts");
 const { db, run, toJson } = await import("../db.ts");
 const { listShotAssetRefs } = await import("../assets/shot-refs.ts");
-const { getEpisodePipeline, keyframeAssetCoverageIssue, resumeEpisodePipeline, startAssemblyAutomation, startEpisodePipeline } = await import("./episode-pipeline.ts");
+const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
+const { getEpisodePipeline, keyframeAssetCoverageIssue, keyframeQcTimeoutForRetry, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline } = await import("./episode-pipeline.ts");
 
 after(() => {
   db.close();
@@ -26,6 +27,26 @@ function fixture(title: string) {
   const shot = createShot({ episodeId: episode.id, code: "SH001", title: "进入房间", durationMs: 10_000 });
   return { drama, episode, shot };
 }
+
+test("关键帧质检首次遵循组合超时，技术超时后只对同一候选递增等待预算", () => {
+  assert.equal(keyframeQcTimeoutForRetry(1_200_000, 0), undefined);
+  assert.equal(keyframeQcTimeoutForRetry(1_200_000, 1), 1_800_000);
+  assert.equal(keyframeQcTimeoutForRetry(1_200_000, 2), 2_400_000);
+  assert.equal(keyframeQcTimeoutForRetry(1_200_000, 3), 2_400_000);
+});
+
+test("历史跳过的关键帧须逐镜显式解除，保留其它检查点", () => {
+  const { episode, shot } = fixture("旧跳过恢复测试");
+  startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=? WHERE episode_id=?",
+    toJson({ skippedTasks: { [shot.id]: { targetId: shot.id, label: shot.code, stage: "generate-keyframes",
+      action: "keyframe-image", code: "KEYFRAME_IMAGE_REVIEW_FAILED", message: "身份错误", attempts: 4,
+      skippedAt: new Date().toISOString() } }, assemblyId: "keep-me" }), episode.id);
+  const retried = retrySkippedKeyframe(episode.id, shot.id);
+  assert.equal(retried?.status, "paused");
+  assert.equal(retried?.skippedTasks.length, 0);
+  assert.equal(retried?.outputs.assemblyId, "keep-me");
+});
 
 test("高品质流水线保存关键帧分段策略", () => {
   const { episode } = fixture("分段模式测试");
@@ -71,6 +92,31 @@ test("关键帧生成前补挂同剧已批准的人物面部和全身资产，�
   assert.equal(listShotAssetRefs(shot.id).length, 4);
   assert.equal(keyframeAssetCoverageIssue(getShot(shot.id)!), null);
   assert.equal(listShotAssetRefs(shot.id).length, 4);
+});
+
+test("居民公投界面不是居民本人出场，派生提示词也不能凭空补挂人物", () => {
+  const { drama, shot } = fixture("界面词不补挂人物测试");
+  assert.equal(hasVisibleCharacterMention("居民", "启动居民公投，打开全城居民投票入口"), false);
+  assert.equal(hasVisibleCharacterMention("居民", "一名居民站在终端前投票"), true);
+  for (const [index, itemType] of ["identity-face", "stage-outfit"].entries()) {
+    const itemId = `ait_interface_resident_${index}`;
+    const assetId = `ast_interface_resident_${index}`;
+    const path = join(testDataDir, `${assetId}.png`);
+    writeFileSync(path, "image");
+    run(`INSERT INTO asset_items (id,drama_id,kind,entity_code,entity_name,item_type,uid,title,status,approved_asset_id,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, itemId, drama.id, "character", "NH2KG1", "居民", itemType,
+      `P-NH2KG1-A-0${index}`, `居民${itemType}`, "approved", assetId, new Date().toISOString(), new Date().toISOString());
+    run(`INSERT INTO assets (id,drama_id,asset_item_id,kind,mime,path,bytes,sha256,selected,created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?)`, assetId, drama.id, itemId, "image", "image/png", path, 5, assetId, 1, new Date().toISOString());
+  }
+  run("UPDATE shots SET prompt=?,keyframe_prompt=? WHERE id=?",
+    "林见星在会议室启动居民公投，公共界面出现全城居民投票入口。",
+    "众人目光转向屏幕，居民公投状态已开放。", shot.id);
+  assert.equal(keyframeAssetCoverageIssue(getShot(shot.id)!), null);
+  assert.equal(listShotAssetRefs(shot.id).length, 0);
+  run("UPDATE shots SET prompt=? WHERE id=?", "一名居民站在终端前投票。", shot.id);
+  assert.equal(keyframeAssetCoverageIssue(getShot(shot.id)!), null);
+  assert.equal(listShotAssetRefs(shot.id).length, 2);
 });
 
 test("关键帧质量闸门要求每镜人工优选后才能继续", () => {

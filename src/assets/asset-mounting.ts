@@ -5,6 +5,7 @@ import {
 } from "./asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs } from "./shot-refs.ts";
 import { getEpisode, listShots, type Shot } from "../domain.ts";
+import { readAssetContinuity, resolveRegisteredEntityName, unresolvedPossibleRoleAlias } from "./continuity-contract.ts";
 
 /**
  * 从分镜内容推导需要哪些资产，并挂载到分镜上。
@@ -148,7 +149,10 @@ export function buildEpisodeMountingPrompt(
 ): string {
   const byKind: Record<string, string[]> = { character: [], location: [], prop: [] };
   for (const item of library) {
-    if (byKind[item.kind]) byKind[item.kind].push(item.entityName);
+    if (byKind[item.kind]) {
+      const contract = readAssetContinuity(item.specJson);
+      byKind[item.kind].push(`${item.entityName}${contract.aliases.length ? `（别名：${contract.aliases.join("、")}）` : ""}${contract.distinctFrom.length ? `（不同于：${contract.distinctFrom.join("、")}）` : ""}`);
+    }
   }
   const knownLines = Object.entries(byKind)
     .filter(([, names]) => names.length > 0)
@@ -166,6 +170,8 @@ export function buildEpisodeMountingPrompt(
     "规则（宁缺毋滥，错了比漏了更麻烦）：",
     "- 只列画面里**明确出现**的实体；仅被台词提及、或只是'可能在附近'的不要列",
     "- **名称必须与「已知资产清单」完全一致**才算命中已有资产。",
+    "  括号内的别名也指向括号前的同一个实体；同一人物的不同称呼必须统一输出主名。",
+    "  病人/患者等泛称若没有明确身份依据，不得擅自合并，也不要各自新建后当成两个人；请在结果中保留事实，待人工确认身份。",
     "  不确定是不是同一个东西时（例如剧本写「公共屏」而清单里是「唐小满的碎屏」），",
     "  **不要强行套用已有名称**——在 newEntities 里作为新实体列出，或直接不列",
     "- 场景只在剧本明确交代所在空间时列出，不要靠联想补充",
@@ -312,6 +318,39 @@ export function planEpisodeMountingFromOutput(
   const invalid = validateMountingOutput(parsed, shots.length);
   if (invalid) return { ok: false, error: { code: "INVALID_OUTPUT", message: invalid } };
 
+  const canonicalName = (kind: string, name: string) =>
+    resolveRegisteredEntityName(library, kind, name) ?? name.trim();
+  for (const row of parsed.shots ?? []) {
+    row.characters = (row.characters ?? []).map((name) => canonicalName("character", String(name)));
+    row.locations = (row.locations ?? []).map((name) => canonicalName("location", String(name)));
+    row.props = (row.props ?? []).map((name) => canonicalName("prop", String(name)));
+  }
+  for (const row of parsed.newEntities ?? []) {
+    row.name = canonicalName(String(row.kind ?? ""), String(row.name ?? ""));
+  }
+  const characterNames = [...new Set((parsed.shots ?? []).flatMap((row) => row.characters ?? [])
+    .map((name) => name.trim()).filter(Boolean))];
+  for (const name of characterNames) {
+    const possibleExisting = library.find((item) => item.kind === "character"
+      && unresolvedPossibleRoleAlias(library, name, item.entityName));
+    if (possibleExisting) {
+      return { ok: false, error: {
+        code: "ALIAS_REVIEW_REQUIRED",
+        message: `分镜称呼「${name}」可能就是现有角色「${possibleExisting.entityName}」，但尚无正式别名绑定。请先在角色资产中登记别名，或把分镜改为明确身份，再重新分析；不会自动建立重复人物资产。`,
+      } };
+    }
+  }
+  for (let i = 0; i < characterNames.length; i += 1) {
+    for (let j = i + 1; j < characterNames.length; j += 1) {
+      if (unresolvedPossibleRoleAlias(library, characterNames[i]!, characterNames[j]!)) {
+        return { ok: false, error: {
+          code: "ALIAS_REVIEW_REQUIRED",
+          message: `人物称呼「${characterNames[i]}」与「${characterNames[j]}」可能指同一人。请先在资产库明确主资产并登记别名，再重新分析；系统不会据此自动创建两个身份。`,
+        } };
+      }
+    }
+  }
+
   // 名称 → 条目（同种类内按名称匹配，先精确后去空格）
   const norm = (s: string) => s.replace(/\s+/g, "").trim();
   const byEntityType = new Map<string, AssetItem>();
@@ -388,14 +427,14 @@ export function planEpisodeMountingFromOutput(
 
   // 即使模型只提到某个角色一次，也要确保 identity-face 与 stage-outfit
   // 两个条目都存在；已有其中一个时，自动把缺失的另一个加入新建计划。
-  const characterNames = new Set<string>();
+  const plannedCharacterNames = new Set<string>();
   for (const row of parsed.shots ?? []) {
     for (const rawName of row.characters ?? []) {
       const name = String(rawName).trim();
-      if (name) characterNames.add(name);
+      if (name) plannedCharacterNames.add(name);
     }
   }
-  for (const name of characterNames) {
+  for (const name of plannedCharacterNames) {
     const base = `character:${norm(name)}`;
     const existingSibling = byEntityType.get(`${base}:identity-face`) ?? byEntityType.get(`${base}:stage-outfit`);
     for (const itemType of ["identity-face", "stage-outfit"] as AssetItemType[]) {
@@ -550,6 +589,26 @@ export function applyEpisodeMounting(plan: EpisodeMountPlan): {
 } {
   const episode = getEpisode(plan.episodeId);
   if (!episode) throw new Error("剧集不存在");
+  const currentLibrary = listAssetItems({ dramaId: episode.dramaId });
+  const names = [...new Set(plan.shots.flatMap((shot) => shot.entities
+    .filter((entity) => entity.kind === "character")
+    .map((entity) => resolveRegisteredEntityName(currentLibrary, "character", entity.name) ?? entity.name)))];
+  for (let i = 0; i < names.length; i += 1) {
+    for (let j = i + 1; j < names.length; j += 1) {
+      if (unresolvedPossibleRoleAlias(currentLibrary, names[i]!, names[j]!)) {
+        throw new Error(`人物「${names[i]}」和「${names[j]}」可能为同一人；请先登记别名并重跑资产分析。`);
+      }
+    }
+  }
+  for (const name of names) {
+    const possibleExisting = currentLibrary.find((item) => item.kind === "character"
+      && unresolvedPossibleRoleAlias(currentLibrary, name, item.entityName));
+    if (possibleExisting) throw new Error(`「${name}」可能是现有角色「${possibleExisting.entityName}」。请先绑定别名并重新分析。`);
+  }
+  for (const entity of plan.shots.flatMap((shot) => shot.entities).filter((entry) => entry.needsCreate)) {
+    const registered = resolveRegisteredEntityName(currentLibrary, entity.kind, entity.name);
+    if (registered) throw new Error(`「${entity.name}」已登记为资产「${registered}」，请重跑资产分析以复用正式身份。`);
+  }
 
   const norm = (s: string) => s.replace(/\s+/g, "").trim();
   const metaByKey = new Map<string, NewEntityPlan>(

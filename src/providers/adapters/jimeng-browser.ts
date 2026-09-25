@@ -84,15 +84,30 @@ export type JimengAutomationProgress = {
 };
 
 export const DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS = 300;
-export const JIMENG_BROWSER_MODELS = ["Seedance 2.0 mini", "Seedance 2.5"] as const;
+export const JIMENG_BROWSER_MODELS = ["Seedance 2.0 mini", "Seedance 2.5", "Seedance 2.5 (样片模式)"] as const;
 export type JimengBrowserModel = typeof JIMENG_BROWSER_MODELS[number];
 export const JIMENG_UPLOAD_CONTROL_SELECTOR = '[data-content-generator-references="true"] [id*="-reference-upload-"]';
 export const JIMENG_UPLOAD_BRIDGE_MARKER_SELECTOR = 'html[data-starforge-jimeng-upload-bridge="input-file-v1"]';
 
-/** 兼容旧任务里带“即梦”前缀的显示名，但落盘只保存网页可核对的规范值。 */
+/** 网页可能显示“即梦”前缀、全角括号及“by Seed”署名；模式名称本身必须完整匹配。 */
+export function jimengVisibleModelKey(value: unknown): string {
+  return String(value ?? "").trim().toLowerCase()
+    .replace(/^选择模型\s*[:：]\s*/u, "")
+    .replace(/^即梦\s*/u, "")
+    .replace(/^seedance\s*/u, "")
+    .replace(/\s+by\s+seed\s*$/u, "")
+    .replace(/[（]/gu, "(").replace(/[）]/gu, ")")
+    .replace(/\s+/gu, "");
+}
+
+/** 兼容旧任务显示名；样片模式不能被误认成普通 2.5，反之亦然。 */
 export function normalizeJimengBrowserModel(value: unknown): JimengBrowserModel | undefined {
-  const normalized = String(value ?? "").trim().replace(/^即梦\s*/u, "");
-  return JIMENG_BROWSER_MODELS.find((model) => model === normalized);
+  const key = jimengVisibleModelKey(value);
+  return JIMENG_BROWSER_MODELS.find((model) => jimengVisibleModelKey(model) === key);
+}
+
+export function jimengResolutionForModel(model: JimengBrowserModel): "480P" | "720P" {
+  return model === "Seedance 2.5 (样片模式)" ? "480P" : "720P";
 }
 
 export type JimengConfirmationPolicy = {
@@ -928,6 +943,19 @@ function expectedResolutionShortEdge(value: unknown): number | undefined {
   return match ? Number(match[1]) : undefined;
 }
 
+export function expectedJimengVideoPixels(options: Record<string, unknown>): number {
+  const shortEdge = expectedResolutionShortEdge(options.resolution ?? "720P");
+  if (!shortEdge) return 0;
+  // 样片版只交付 480P：按所选画幅计算，不能沿用高清版 16:9 原片的像素门槛。
+  if (shortEdge === 480) {
+    const ratio = String(options.aspectRatio ?? "3:4").match(/^(\d+):(\d+)$/);
+    const sides = ratio ? [Number(ratio[1]), Number(ratio[2])] : [3, 4];
+    const longToShort = Math.max(...sides) / Math.max(1, Math.min(...sides));
+    return shortEdge * shortEdge * longToShort;
+  }
+  return 1280 * 720 * (shortEdge / 720) ** 2;
+}
+
 export type JimengVideoValidation = {
   ok: boolean;
   width?: number;
@@ -956,7 +984,7 @@ export function validateJimengVideoFile(
   }
   // 即梦“720P”原文件按总像素量交付；播放器预览流虽然短边可能同为 720，
   // 但像素量明显偏低（例如 3:4 的 720×960），不能作为交付原片。
-  const requiredPixelCount = requiredShortEdge ? (1280 * 720 * (requiredShortEdge / 720) ** 2) : 0;
+  const requiredPixelCount = expectedJimengVideoPixels(options);
   const actualPixelCount = probed.width * probed.height;
   if (requiredPixelCount && actualPixelCount < requiredPixelCount * 0.9) {
     return {
@@ -1197,7 +1225,7 @@ async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<Adap
       ...(request.options ?? {}),
       browserModel: requestedModel,
       generationMode: "视频生成",
-      resolution: "720P",
+      resolution: jimengResolutionForModel(requestedModel),
     },
     confirmationPolicy: {
       mode: "auto-below-limit",

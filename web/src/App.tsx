@@ -203,7 +203,7 @@ type EngineTaskRole =
   | "asset-candidate-image"
   | "video-generation";
 
-const JIMENG_VIDEO_MODELS = ["Seedance 2.0 mini", "Seedance 2.5"] as const;
+const JIMENG_VIDEO_MODELS = ["Seedance 2.0 mini", "Seedance 2.5", "Seedance 2.5 (样片模式)"] as const;
 
 const ENGINE_TASK_ROLE_LABEL: Record<EngineTaskRole, string> = {
   "episode-resplit": "剧集拆镜智能体",
@@ -2640,6 +2640,9 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
   const [prompt, setPrompt] = useState("");
   const [negativePrompt, setNegativePrompt] = useState("");
   const [assetCategory, setAssetCategory] = useState<AssetCategory>("character-supporting");
+  const [aliasesText, setAliasesText] = useState("");
+  const [distinctText, setDistinctText] = useState("");
+  const [locksText, setLocksText] = useState("");
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.asset-candidate.image", "image-codex-local");
   const [briefProfileId, setBriefProfileId] = useEnginePreference("kernel.engine.asset-brief.text", "text-codex-local");
   const [briefJob, setBriefJob] = useState<string | null>(null);
@@ -2660,6 +2663,16 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
       setPrompt(data.item.prompt);
       setNegativePrompt(data.item.negativePrompt);
       setAssetCategory(data.item.category);
+      try {
+        const continuity = (JSON.parse(data.item.specJson || "{}") as { continuity?: { aliases?: string[]; distinctFrom?: string[]; locks?: string[] } }).continuity;
+        setAliasesText(Array.isArray(continuity?.aliases) ? continuity.aliases.join("\n") : "");
+        setDistinctText(Array.isArray(continuity?.distinctFrom) ? continuity.distinctFrom.join("\n") : "");
+        setLocksText(Array.isArray(continuity?.locks) ? continuity.locks.join("\n") : "");
+      } catch {
+        setAliasesText("");
+        setDistinctText("");
+        setLocksText("");
+      }
       setBriefJob(null);
       setBriefNote("");
       restoredBriefJob.current = "";
@@ -2685,6 +2698,20 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
     try {
       await api.updateAssetItem(itemId, { prompt, negativePrompt, category: assetCategory });
       setNote("已保存");
+      reload();
+    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const saveContinuity = async () => {
+    setBusy("continuity"); setLocalError(""); setNote("");
+    try {
+      await api.updateAssetContinuity(itemId, {
+        aliases: aliasesText.split(/\r?\n|[、，,]/u).map((value) => value.trim()).filter(Boolean),
+        distinctFrom: distinctText.split(/\r?\n|[、，,]/u).map((value) => value.trim()).filter(Boolean),
+        locks: locksText.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
+      });
+      setNote("实体别名与跨镜固定属性已保存，后续挂载和生成将使用这些约束。");
       reload();
     } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(""); }
@@ -2880,6 +2907,18 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
   const genOk = data?.generation.ok ?? false;
   const blockedBy = data?.generation.error;
   const hasUnsavedDesign = prompt !== item.prompt || negativePrompt !== item.negativePrompt || assetCategory !== item.category;
+  let savedContinuity = { aliases: [] as string[], distinctFrom: [] as string[], locks: [] as string[] };
+  try {
+    const parsed = JSON.parse(item.specJson || "{}") as { continuity?: { aliases?: string[]; distinctFrom?: string[]; locks?: string[] } };
+    savedContinuity = {
+      aliases: Array.isArray(parsed.continuity?.aliases) ? parsed.continuity.aliases : [],
+      distinctFrom: Array.isArray(parsed.continuity?.distinctFrom) ? parsed.continuity.distinctFrom : [],
+      locks: Array.isArray(parsed.continuity?.locks) ? parsed.continuity.locks : [],
+    };
+  } catch { /* historical malformed notes */ }
+  const hasUnsavedContinuity = aliasesText.trim() !== savedContinuity.aliases.join("\n")
+    || distinctText.trim() !== savedContinuity.distinctFrom.join("\n")
+    || locksText.trim() !== savedContinuity.locks.join("\n");
 
   return (
     <>
@@ -2927,6 +2966,21 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
             </span>
           </div>
         ))}
+      </div>
+
+      {/* 连续性契约 */}
+      <div className="card">
+        <div className="between"><h2 style={{ margin: 0 }}>跨镜头身份与固定属性</h2>
+          <button disabled={busy !== "" || !hasUnsavedContinuity} onClick={() => void saveContinuity()}>{busy === "continuity" ? "保存中…" : "保存连续性契约"}</button>
+        </div>
+        <p className="hint">别名只用于指认同一个实体，不会自动合并已有资产；疑似同义称呼若确实是不同人物，可在下方明确区分。固定属性会进入关键帧和视频生成约束及质检。</p>
+        <label className="asset-prompt-field"><span>同一实体的其他称呼（每行一个，如“患者”）</span>
+          <textarea value={aliasesText} onChange={(e) => setAliasesText(e.target.value)} placeholder="患者" /></label>
+        <label className="asset-prompt-field"><span>明确不是同一实体（每行填另一资产的主名）</span>
+          <textarea value={distinctText} onChange={(e) => setDistinctText(e.target.value)} placeholder="灰肺病人" /></label>
+        <label className="asset-prompt-field"><span>不可随镜头漂移的属性（每行一条）</span>
+          <textarea value={locksText} onChange={(e) => setLocksText(e.target.value)}
+            placeholder="剑全长约 90 厘米，剑身与剑柄比例 4:1；相对人物身高保持一致" /></label>
       </div>
 
       {/* 生成 */}
@@ -2989,7 +3043,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
                 ))}
               </select>
             </label>
-            <button className="primary" disabled={busy !== "" || briefJob !== null || !genOk || item.status === "generating" || hasUnsavedDesign} onClick={() => void generate()}>
+            <button className="primary" disabled={busy !== "" || briefJob !== null || !genOk || item.status === "generating" || hasUnsavedDesign || hasUnsavedContinuity} onClick={() => void generate()}>
               {item.status === "generating"
                 ? (imageUsesCodex ? "Codex 任务执行中…" : "候选生成中…")
                 : busy === "gen"
@@ -3027,6 +3081,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
         {hasUnsavedDesign && (
           <p className="hint" style={{ color: "#e5b567", marginTop: 7 }}>请先保存当前手动修改，再生成候选，确保提交的是最新版本。</p>
         )}
+        {hasUnsavedContinuity && <p className="hint" style={{ color: "#e5b567", marginTop: 7 }}>请先保存上方的实体别名与固定属性，再生成候选。</p>}
         {!genOk && blockedBy && (
           <p className="hint" style={{ color: "#e5b567", marginTop: 8 }}>⚠ 暂不能生成：{blockedBy}</p>
         )}
@@ -3965,6 +4020,14 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
               {pipeline.skippedTasks.map((task) => (
                 <span key={task.targetId + ":" + task.stage}>
                   {task.label} · {task.stage} · 重试 {task.attempts} 次后跳过：{task.message}
+                  {task.stage === "generate-keyframes" && <button className="ghost" style={{ marginLeft: 8 }}
+                    disabled={busy !== "" || running}
+                    onClick={() => {
+                      setBusy(`retry-${task.targetId}`); setError("");
+                      void api.retrySkippedKeyframe(episodeId, task.targetId).then(() => pipelineResult.reload())
+                        .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                        .finally(() => setBusy(""));
+                    }}>解除跳过，待续跑</button>}
                 </span>
               ))}
             </div>
@@ -3989,7 +4052,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           </select></label>
           {usesJimeng && <label><span>即梦模型</span><select value={chosenJimengModel} onChange={(event) => setJimengModel(event.target.value)}>
             {JIMENG_VIDEO_MODELS.map((model) => <option key={model} value={model}>{model}</option>)}
-          </select></label>}
+          </select>{chosenJimengModel === "Seedance 2.5 (样片模式)" && <small>先生成 480P 样片；满意后需在即梦另行出高清版，本流水线不会自动升级画质。</small>}</label>}
           <label className="pipeline-force-resplit">
             <input type="checkbox" checked={forceResplit} onChange={(event) => setForceResplit(event.target.checked)} />
             <span>忽略现有分镜并重新拆分</span>
@@ -4909,6 +4972,9 @@ function ReferencePanel({ shotId, onChanged }: { shotId: string; onChanged: () =
 // ── 分镜工作台 ────────────────────────────────────────────────────
 function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: string }) {
   const { data, error, reload } = useAsync(() => api.shot(shotId), [shotId]);
+  const continuity = useAsync(() => api.shotContinuity(shotId), [shotId]);
+  const [sceneBusy, setSceneBusy] = useState(false);
+  const [sceneError, setSceneError] = useState("");
   const [prompt, setPrompt] = useState("");
   const [saving, setSaving] = useState(false);
   const [busyKind, setBusyKind] = useState("");
@@ -5538,6 +5604,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       await api.selectAsset(shotId, asset.id);
       if (isVideo) window.dispatchEvent(new Event("starforge:shot-nav-changed"));
       reload();
+      continuity.reload();
     }
     catch (e) { setCurrentError(e instanceof Error ? e.message : String(e)); }
   };
@@ -6143,6 +6210,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               >
                 {JIMENG_VIDEO_MODELS.map((model) => <option key={model} value={model}>{model}</option>)}
               </select>
+              {selectedJimengVideoModel === "Seedance 2.5 (样片模式)" && <small>本次只生成 480P 样片；满意后请在即梦另行出高清版。</small>}
             </label>
           )}
           <button className="primary" disabled={busyKind !== "" || !videoPrompt.trim() || !preferredKeyframe || videoReferenceBlocked || (videoUsesJimeng && jimengTaskActive) || (remediationNeedsVideoRewrite && remediationBlocksKeyframe)}
@@ -6305,6 +6373,48 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       </div>
 
       <h2>关键帧图</h2>
+      {continuity.data?.continuity.sceneRelation && (
+        <div className="card" style={{ marginBottom: 12 }}>
+          <div className="between"><h2 style={{ margin: 0 }}>跨镜头连续性对照</h2>
+            <button className="ghost" onClick={continuity.reload}>刷新对照</button></div>
+          <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
+            <span className="hint">{continuity.data.continuity.sceneRelation.previousShotCode ?? "本剧首镜"} → 本镜：</span>
+            <select key={`${shotId}:${continuity.data.continuity.sceneRelation.source}:${continuity.data.continuity.sceneRelation.mode}`}
+              defaultValue={continuity.data.continuity.sceneRelation.source === "inferred" ? "auto" : continuity.data.continuity.sceneRelation.mode}
+              disabled={sceneBusy || !continuity.data.continuity.sceneRelation.previousShotId}
+              onChange={(event) => {
+                const mode = event.target.value as "auto" | "continuous" | "same-location" | "new-scene" | "review";
+                setSceneBusy(true); setSceneError("");
+                void api.setShotSceneContinuity(shotId, mode).then(() => continuity.reload())
+                  .catch((err) => setSceneError(err instanceof Error ? err.message : String(err)))
+                  .finally(() => setSceneBusy(false));
+              }}>
+              <option value="auto">自动判断：{continuity.data.continuity.sceneRelation.mode === "continuous" ? "无缝承接" : continuity.data.continuity.sceneRelation.mode === "same-location" ? "同场景非连续" : continuity.data.continuity.sceneRelation.mode === "new-scene" ? "新场景" : "待复核"}</option>
+              <option value="continuous">人工确认：无缝承接</option>
+              <option value="same-location">人工确认：同场景非连续</option>
+              <option value="new-scene">人工确认：新场景</option>
+              <option value="review">标记待复核</option>
+            </select>
+            <span className="hint">{continuity.data.continuity.sceneRelation.reason}</span>
+          </div>
+          <div className="hint" style={{ marginTop: 6 }}>判断依据：{continuity.data.continuity.sceneRelation.evidence.join("；")}</div>
+          <div className="hint">仅“无缝承接”会把上一镜已优选、质检通过的 Last 裁切图作为本镜生图的第一张参考；未就绪时阻止生成，不会静默省略。</div>
+          <ErrorLine text={sceneError} />
+          {(continuity.data?.continuity.comparisons.length ?? 0) > 0 && (
+            <>
+              <p className="hint">分别对照本镜各个人物、道具或场景上次入镜的已优选关键帧。紧邻镜头核对衣着与状态；隔镜或跨集镜头重点核对稳定身份及道具形制、材质、相对尺寸。</p>
+              <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}>
+                {continuity.data?.continuity.comparisons.map((comparison) => <div key={comparison.assetId} style={{ flex: "1 1 240px", maxWidth: 360 }}>
+                  <span className="hint">{comparison.shot} · {comparison.entities.join("、")}{comparison.adjacent ? "（紧邻）" : "（上次入镜）"}</span>
+                  <img style={{ display: "block", width: "100%", marginTop: 6 }} src={`/api/assets/${comparison.assetId}/file`} alt={`${comparison.shot}关键帧总图`} />
+                </div>)}
+                {preferredKeyframe && <div style={{ flex: "1 1 240px", maxWidth: 360 }}><span className="hint">本镜已优选</span><img style={{ display: "block", width: "100%", marginTop: 6 }} src={`/api/assets/${preferredKeyframe.id}/file`} alt="本镜关键帧总图" /></div>}
+              </div>
+            </>
+          )}
+          {continuity.data?.continuity.locks.length ? <div className="hint" style={{ marginTop: 10 }}>固定属性：{continuity.data.continuity.locks.join("；")}</div> : null}
+        </div>
+      )}
       <ErrorLine text={keyframeAssetError} />
       {grouped.image.length > 0 && activeKeyframeRejections.length > 0 && (
         <div className="card" style={{ marginBottom: 12, borderColor: "#5b4a2a" }}>
@@ -6557,7 +6667,7 @@ function AssetCard({
   const [viewing, setViewing] = useState(false);
   const url = `/api/assets/${asset.id}/file`;
   const rejected = Boolean(rejectedReason);
-  const keyframeBlocked = asset.kind === "image" && ["failed", "error"].includes(asset.keyframeQc?.status ?? "");
+  const keyframeBlocked = asset.kind === "image" && ["failed", "error", "stale"].includes(asset.keyframeQc?.status ?? "");
   return (
     <>
       <div className={`asset${asset.selected ? " selected" : ""}${asset.kind === "image" ? " clickable" : ""}`}>
@@ -6589,6 +6699,7 @@ function AssetCard({
             {asset.kind === "image" && asset.keyframeQc?.status === "warning" && <span className="tag warn">质检通过 · 有提醒</span>}
             {asset.kind === "image" && asset.keyframeQc?.status === "failed" && <span className="tag err">自动质检未通过</span>}
             {asset.kind === "image" && asset.keyframeQc?.status === "error" && <span className="tag err">自动质检异常</span>}
+            {asset.kind === "image" && asset.keyframeQc?.status === "stale" && <span className="tag warn">跨镜质检待更新</span>}
             {asset.kind === "image" && ["pending", "running"].includes(asset.keyframeQc?.status ?? "") && <span className="tag warn">自动质检中</span>}
             {rejected
               ? <span className="tag err">已驳回</span>

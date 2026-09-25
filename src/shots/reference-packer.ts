@@ -256,11 +256,13 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
   const warnings: string[] = [];
 
   const keyframes = indexed.filter(({ ref }) =>
-    ref.role === "keyframe" || ref.itemType === "keyframe-board" || ref.itemType === "keyframe-history"
+    ref.role === "keyframe" || ref.role === "scene-handoff" || ref.itemType === "keyframe-board" || ref.itemType === "keyframe-history"
   );
   for (const { ref, index } of keyframes) {
     used.add(ref);
-    const label = ref.itemType === "keyframe-history"
+    const label = ref.role === "scene-handoff"
+      ? (ref.title || "上一镜 Last 无缝承接参考")
+      : ref.itemType === "keyframe-history"
       ? (ref.title || "历史版本关键帧总图（精修档案）")
       : "本镜关键帧总图";
     plannedSlots.push(standalone(`keyframe-${index + 1}`, label, ref, index));

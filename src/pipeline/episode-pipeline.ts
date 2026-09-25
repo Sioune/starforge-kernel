@@ -12,6 +12,7 @@ import {
   listAssetsByItem,
 } from "../assets/asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs } from "../assets/shot-refs.ts";
+import { hasVisibleCharacterMention } from "../assets/character-mentions.ts";
 import {
   autoTrimAssembly,
   createAssemblyFromEpisode,
@@ -23,7 +24,8 @@ import {
 } from "../assembly/assembly.ts";
 import { runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
-import { runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
+import { getKeyframeImageQc, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
+import { sceneRelation } from "../shots/scene-continuity.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
@@ -82,7 +84,7 @@ export type EpisodePipelineConfig = {
   textProfileId: string;
   imageProfileId: string;
   videoProfileId: string;
-  jimengModel: "Seedance 2.0 mini" | "Seedance 2.5";
+  jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)";
   minSeconds: number;
   maxSeconds: number;
   targetSeconds: number;
@@ -143,6 +145,9 @@ type PipelineState = {
   completionTarget?: "keyframes" | "videos" | "subtitled-final";
   /** DeepSeek 无视觉审核时保留候选，等关键帧闸门人工选择。 */
   keyframeCandidates?: Record<string, string>;
+  /** QC 技术故障只重试同一张已落盘候选，不重新付费生图。 */
+  keyframeQcRetryAt?: string;
+  keyframeHardFailure?: { shotId: string; category: string; consecutive: number; remediationSignature?: string };
   packaging?: {
     preparedAt: string;
     segmentIds: Partial<Record<RecapKind, string>>;
@@ -424,15 +429,44 @@ function clearActiveState(row: PipelineRow, state: PipelineState): PipelineState
   delete next.activeAction;
   delete next.activeTargetId;
   delete next.pendingVideoIdentityQcAssetId;
+  delete next.keyframeQcRetryAt;
   return next;
 }
 
 const MAX_TARGET_RETRIES = 3;
+export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
+  if (timeoutRetries <= 0) return undefined;
+  const base = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 20 * 60_000;
+  return Math.min(base * 2, base + timeoutRetries * 10 * 60_000);
+}
 const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "KEYFRAME_ASSET_COVERAGE_BLOCKED",
-  "KEYFRAME_IMAGE_QC_ERROR",
-  "KEYFRAME_IMAGE_QC_INVALID",
+  "KEYFRAME_CONTINUITY_WAITING",
+  "KEYFRAME_REPEAT_HARD_GATE",
+  "KEYFRAME_PREVIOUSLY_SKIPPED",
+  "SCENE_RELATION_REVIEW_REQUIRED",
+  "KEYFRAME_UNDECLARED_NEW_CAST",
+  "KEYFRAME_REMEDIATION_REQUIRED",
+  "KEYFRAME_HANDOFF_STALE",
 ]);
+
+function keyframeInputSignature(shot: Shot): string {
+  const relation = sceneRelation(shot.id);
+  return createHash("sha256").update(JSON.stringify({
+    prompt: shot.prompt, keyframePrompt: shot.keyframePrompt, panels: shot.keyframePanels, spec: shot.specJson,
+    references: listShotAssetRefs(shot.id).map((ref) => [ref.itemId, ref.resolvedAssetId]),
+    relation: relation && [relation.mode, relation.previousShotId, relation.previousAssetId],
+  })).digest("hex");
+}
+
+function keyframeFailureCategory(issues: string[]): string {
+  const text = issues.join("；");
+  if (/身份|人物|角色|脸|发型|性别|持有人|分身/.test(text)) return "人物身份";
+  if (/道具|尺寸|形制|密钥|材质/.test(text)) return "道具连续性";
+  if (/场景|空间|地点|布景/.test(text)) return "场景连续性";
+  if (/版式|四宫格|分格/.test(text)) return "画面版式";
+  return "剧情状态";
+}
 
 function skippedTargetIds(state: PipelineState): Set<string> {
   return new Set(Object.keys(state.skippedTasks ?? {}));
@@ -880,13 +914,16 @@ export function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof g
     .filter((ref) => ref.item?.kind === "character" && ref.ready)
     .map((ref) => getAssetItem(ref.itemId))
     .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
-  const promptWithoutReview = shot.keyframePrompt.replace(/\n?【系统自动审核修正·开始】[\s\S]*?【系统自动审核修正·结束】/gu, "");
-  const source = [shot.prompt, promptWithoutReview, ...shot.focusCharacters, ...shot.keyframePanels.map((panel) => panel.description)].join("\n");
+  const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+  // 只从原始分镜叙事判断出场。关键帧提示词及自动审核可能引用界面名称或泛称，
+  // 不能让这些派生文本反向创造新人物并污染本镜参考图。
+  const source = [shot.prompt, spec.firstFrame, spec.lastFrame, spec.beats, ...shot.focusCharacters]
+    .map((value) => typeof value === "string" ? value : JSON.stringify(value ?? "")).join("\n");
   const characterItems = listAssetItems({ dramaId: episode.dramaId, kind: "character" });
   const knownNames = [...new Set(
     characterItems
       .map((item) => item.entityName.trim())
-      .filter((name) => name.length >= 2 && source.includes(name)),
+      .filter((name) => name.length >= 2 && hasVisibleCharacterMention(name, source)),
   )];
   const readyApproved = (item: (typeof characterItems)[number]) => {
     if (item.status !== "approved" || !item.approvedAssetId) return false;
@@ -1270,6 +1307,12 @@ async function tickGenerationStage(
 ): Promise<void> {
   const shots = listShots(row.episode_id);
   const state = pipelineState(row);
+  if (capability === "image" && state.keyframeQcRetryAt && Date.now() < Date.parse(state.keyframeQcRetryAt)) return;
+  const oldSkippedKeyframe = capability === "image"
+    ? Object.values(state.skippedTasks ?? {}).find((task) => task.stage === "generate-keyframes" && shots.some((shot) => shot.id === task.targetId && !usableSelectedAsset(shot.id, "image")))
+    : undefined;
+  if (oldSkippedKeyframe) throw new PipelineApiError("KEYFRAME_PREVIOUSLY_SKIPPED",
+    `${oldSkippedKeyframe.label} 曾因「${oldSkippedKeyframe.code}」被跳过，但没有通过质检的优选关键帧。现在禁止将其计为阶段完成；请在任务清单中解除跳过，或人工优选合格关键帧后续跑。`);
   const skipped = skippedTargetIds(state);
   const relevantShots = capability === "image"
     ? shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image") && !usableKeyframeCandidate(state, shot.id))
@@ -1311,6 +1354,14 @@ async function tickGenerationStage(
     }
     return;
   }
+  if (capability === "image" && !row.active_job_id && state.keyframeHardFailure?.shotId === shot.id
+    && state.keyframeHardFailure.consecutive >= 2) {
+    if (state.keyframeHardFailure.remediationSignature === keyframeInputSignature(shot)) {
+      throw new PipelineApiError("KEYFRAME_REMEDIATION_REQUIRED",
+        `${shot.code} 同类硬错误已连续出现 ${state.keyframeHardFailure.consecutive} 次；人物资产、分镜规划、提示词或上一镜优选图尚未改变，拒绝再次付费生图。请先修正输入再续跑。`);
+    }
+    updatePipeline(row, { state: { ...state, keyframeHardFailure: undefined }, message: `${shot.code} 输入已调整，允许重新生成并重新质检` });
+  }
   if (capability === "video" && state.pendingVideoIdentityQcAssetId) {
     const assetId = state.pendingVideoIdentityQcAssetId;
     if (config.videoIdentityQcEnabled !== true) {
@@ -1347,6 +1398,24 @@ async function tickGenerationStage(
           "KEYFRAME_ASSET_COVERAGE_BLOCKED",
           `${shot.code} 生成前资产覆盖检查未通过：${coverageIssue}。请先补齐挂载资产，再从检查点继续。`,
         );
+      }
+    }
+    if (capability === "video" && config.autoReviewEnabled !== false) {
+      const keyframe = selectedAssets(shot.id, "image");
+      const reviewProfileId = reviewProfileFor(config, true);
+      if (keyframe && reviewProfileId) {
+        const currentQc = getKeyframeImageQc(keyframe.id);
+        if (!currentQc || currentQc.status === "stale" || currentQc.report?.version !== "keyframe-image-qc-v3") {
+          updatePipeline(row, { message: `生视频前重新核对 ${shot.code} 与上一镜的关键帧连续性` });
+          const qc = await runKeyframeImageQc(shot.id, keyframe.id, { profileId: reviewProfileId, force: true });
+          if (qc.status === "failed" || qc.status === "error") {
+            throw new PipelineApiError("KEYFRAME_CONTINUITY_BLOCKED",
+              `${shot.code} 生视频前关键帧连续性未通过：${qc.report?.summary ?? qc.error?.message ?? "请人工检查并重新质检"}`);
+          }
+        } else if (currentQc.status === "failed" || currentQc.status === "error") {
+          throw new PipelineApiError("KEYFRAME_CONTINUITY_BLOCKED",
+            `${shot.code} 已优选关键帧的质检未通过：${currentQc.report?.summary ?? currentQc.error?.message ?? "请重新质检"}`);
+        }
       }
     }
     const options = capability === "video" && config.videoProfileId === "video-jimeng-browser"
@@ -1413,6 +1482,18 @@ async function tickGenerationStage(
     if (!candidate?.path || !existsSync(candidate.path)) {
       throw new PipelineApiError("KEYFRAME_OUTPUT_FILE_MISSING", `${shot.code} 关键帧总图没有成功落盘`);
     }
+    const relation = sceneRelation(shot.id);
+    if (relation?.mode === "continuous") {
+      const previous = relation.previousAssetId ? getAsset(relation.previousAssetId) : undefined;
+      const request = fromJson<{ referenceImages?: Array<{ role?: string; logicalId?: string }> }>(
+        get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", job.id)?.input_json ?? "{}", {},
+      );
+      const expected = previous ? `scene-handoff:${previous.id}:${previous.sha256}` : "";
+      if (!relation.ready || !request.referenceImages?.some((ref) => ref.role === "scene-handoff" && ref.logicalId === expected)) {
+        throw new PipelineApiError("KEYFRAME_HANDOFF_STALE",
+          `${shot.code} 候选图生成时未使用当前 ${relation.previousShotCode} Last 参考，或上一镜优选图已变化；候选已保留但不能自动优选。请从检查点重新生成。`);
+      }
+    }
     if (config.autoReviewEnabled !== false) {
       const reviewProfileId = reviewProfileFor(config, true);
       if (!reviewProfileId) {
@@ -1435,7 +1516,11 @@ async function tickGenerationStage(
         });
         return;
       }
-      const qc = await runKeyframeImageQc(shot.id, candidate.id, { profileId: reviewProfileId });
+      const priorQcRetry = pipelineState(row).retryAttempts?.[retryKeyFor(row.stage, "keyframe-image", shot.id)];
+      const timeoutRetries = priorQcRetry?.code === "KEYFRAME_IMAGE_QC_ERROR" ? priorQcRetry.attempts : 0;
+      const configuredTimeout = Number(getProfile(reviewProfileId)?.config.timeoutMs) || 20 * 60_000;
+      const timeoutMs = keyframeQcTimeoutForRetry(configuredTimeout, timeoutRetries);
+      const qc = await runKeyframeImageQc(shot.id, candidate.id, { profileId: reviewProfileId, timeoutMs });
       if (qc.status === "error") {
         throw new PipelineApiError(
           qc.error?.code === "KEYFRAME_IMAGE_QC_INVALID" ? "KEYFRAME_IMAGE_QC_INVALID" : "KEYFRAME_IMAGE_QC_ERROR",
@@ -1444,6 +1529,14 @@ async function tickGenerationStage(
       }
       if (qc.status === "failed") {
         const hardIssues = qc.report?.hardIssues ?? [];
+        const category = keyframeFailureCategory(hardIssues);
+        const previousFailure = pipelineState(row).keyframeHardFailure;
+        const consecutive = previousFailure?.shotId === shot.id && previousFailure.category === category
+          ? previousFailure.consecutive + 1 : 1;
+        updatePipeline(row, { state: {
+          ...pipelineState(row),
+          keyframeHardFailure: { shotId: shot.id, category, consecutive },
+        } });
         const reason = [qc.report?.feedback, ...hardIssues].filter(Boolean).join("；") || "关键帧总图硬门禁未通过";
         const review: AutoReviewResult = {
           status: "fail",
@@ -1455,7 +1548,13 @@ async function tickGenerationStage(
           keyframePrompt: reviewedPrompt(shot.keyframePrompt, review),
           specJson: shotSpecWithReview(shot.specJson, "keyframe-image", review),
         });
-        throw new PipelineApiError("KEYFRAME_IMAGE_REVIEW_FAILED", `${shot.code} 关键帧总图硬门禁未通过：${reason}`);
+        const latestShot = getShot(shot.id);
+        if (latestShot) updatePipeline(row, { state: {
+          ...pipelineState(row),
+          keyframeHardFailure: { shotId: shot.id, category, consecutive, remediationSignature: keyframeInputSignature(latestShot) },
+        } });
+        throw new PipelineApiError(consecutive >= 2 ? "KEYFRAME_REPEAT_HARD_GATE" : "KEYFRAME_IMAGE_REVIEW_FAILED",
+          `${shot.code} 关键帧总图${category}硬门禁连续 ${consecutive} 次未通过；${consecutive >= 2 ? "已停止继续付费生图，请先修正输入再续跑" : "将按审核意见重新尝试一次"}：${reason}`);
       }
       if (qc.status === "warning") {
         updatePipeline(row, { message: `${shot.code} 关键帧硬门禁通过，存在非阻断构图提醒，正在自动优选` });
@@ -1465,9 +1564,11 @@ async function tickGenerationStage(
   await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
   const nextCandidates = { ...(pipelineState(row).keyframeCandidates ?? {}) };
   delete nextCandidates[shot.id];
+  const nextState = { ...clearActiveState(row, pipelineState(row)), keyframeCandidates: nextCandidates };
+  if (nextState.keyframeHardFailure?.shotId === shot.id) delete nextState.keyframeHardFailure;
   updatePipeline(row, {
     activeJobId: null,
-    state: { ...clearActiveState(row, pipelineState(row)), keyframeCandidates: nextCandidates },
+    state: nextState,
     message: `${shot.code} ${capability === "image" ? "关键帧总图已通过自动审核并优选" : "视频已自动优选"}`,
   });
 }
@@ -1797,8 +1898,8 @@ export function startEpisodePipeline(
     // 宁可跳过需要看图的身份 QC，也不能暗中回退到 Codex。
     config.videoIdentityQcEnabled = false;
   }
-  if (config.jimengModel !== "Seedance 2.0 mini" && config.jimengModel !== "Seedance 2.5") {
-    throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "即梦模型只能选择 Seedance 2.0 mini 或 Seedance 2.5");
+  if (config.jimengModel !== "Seedance 2.0 mini" && config.jimengModel !== "Seedance 2.5" && config.jimengModel !== "Seedance 2.5 (样片模式)") {
+    throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "即梦模型只能选择 Seedance 2.0 mini、Seedance 2.5 或 Seedance 2.5 (样片模式)");
   }
   const now = nowIso();
   const runId = newId("prun");
@@ -2085,13 +2186,21 @@ export function resumeEpisodePipeline(
     reconciledMessage = `运行模式已切换为 ${projectMode === "codex" ? "Codex 纯血" : "DeepSeek 模式"}，后续通道已按当前模式重建；从检查点继续。`;
   }
   run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=?", toJson(nextConfig), nowIso(), row.id);
-  const state = pipelineState(row);
+  let state = pipelineState(row);
+  const attentionError = row.error_json ? fromJson<{ code?: string }>(row.error_json, {}) : {};
+  if (row.status === "attention" && activeJobId && ["KEYFRAME_IMAGE_QC_ERROR", "KEYFRAME_IMAGE_QC_INVALID"].includes(attentionError.code ?? "")) {
+    const retryAttempts = { ...(state.retryAttempts ?? {}) };
+    if (state.activeTargetId) delete retryAttempts[retryKeyFor(row.stage, state.activeAction ?? row.stage, state.activeTargetId)];
+    state = { ...state, retryAttempts };
+    delete state.keyframeQcRetryAt;
+  }
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。
   const scanned = auditEpisodeProgress(episodeId, "continue");
   if (activeJobId) {
     const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", activeJobId);
-    if (!active || active.status === "failed" || active.status === "cancelled" || active.status === "succeeded") activeJobId = null;
+    if (!active || active.status === "failed" || active.status === "cancelled"
+      || (active.status === "succeeded" && !(row.stage === "generate-keyframes" && state.activeAction === "keyframe-image"))) activeJobId = null;
     else if (scanned.stage !== row.stage) {
       if (active.status === "queued") {
         cancelQueuedJob(activeJobId);
@@ -2111,6 +2220,30 @@ export function resumeEpisodePipeline(
     message: reconciledMessage || (keepActive ? `从检查点继续：${STAGE_LABELS[row.stage]}` : scanned.message),
     error: null,
     finishedAt: null,
+  });
+  return getEpisodePipeline(episodeId);
+}
+
+/** 旧版“重试后跳过”不能算作关键帧阶段完成；由用户逐镜显式解除。 */
+export function retrySkippedKeyframe(episodeId: string, shotId: string): ReturnType<typeof getEpisodePipeline> {
+  const row = rowForEpisode(episodeId);
+  if (!row) throw new PipelineApiError("PIPELINE_NOT_FOUND", "这集还没有流水线记录");
+  if (row.status === "running") throw new PipelineApiError("PIPELINE_ALREADY_RUNNING", "请先暂停流水线再解除跳过");
+  const shot = getShot(shotId);
+  if (!shot || shot.episodeId !== episodeId) throw new PipelineApiError("SHOT_NOT_FOUND", "分镜不属于本集");
+  const state = pipelineState(row);
+  const skipped = state.skippedTasks?.[shotId];
+  if (!skipped || skipped.stage !== "generate-keyframes") throw new PipelineApiError("KEYFRAME_NOT_SKIPPED", "该镜没有待解除的关键帧跳过记录");
+  const skippedTasks = { ...(state.skippedTasks ?? {}) };
+  delete skippedTasks[shotId];
+  const retryAttempts = { ...(state.retryAttempts ?? {}) };
+  for (const key of Object.keys(retryAttempts)) if (key.startsWith(`generate-keyframes:`) && key.endsWith(`:${shotId}`)) delete retryAttempts[key];
+  updatePipeline(row, {
+    status: "paused",
+    state: { ...state, skippedTasks, retryAttempts,
+      keyframeHardFailure: state.keyframeHardFailure?.shotId === shotId ? undefined : state.keyframeHardFailure },
+    message: `${shot.code} 已解除旧版自动跳过；请先核对上一镜 Last 与人物资产，再从检查点继续。`,
+    error: null,
   });
   return getEpisodePipeline(episodeId);
 }
@@ -2346,9 +2479,31 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     const previousAttempts = key ? state.retryAttempts?.[key]?.attempts ?? 0 : 0;
     const nextAttempts = previousAttempts + 1;
 
+    if (code === "KEYFRAME_IMAGE_QC_ERROR" || code === "KEYFRAME_IMAGE_QC_INVALID") {
+      const qcAttempts = state.retryAttempts?.[key]?.code === code ? nextAttempts : 1;
+      const nextState: PipelineState = {
+        ...state,
+        keyframeQcRetryAt: new Date(Date.now() + Math.min(120_000, qcAttempts * 20_000)).toISOString(),
+        retryAttempts: { ...(state.retryAttempts ?? {}), [key]: {
+          attempts: qcAttempts, stage: latest.stage, action, targetId: targetId ?? "", code, message, updatedAt: nowIso(),
+        } },
+      };
+      updatePipeline(latest, {
+        status: qcAttempts >= MAX_TARGET_RETRIES ? "attention" : "running",
+        state: nextState,
+        message: qcAttempts >= MAX_TARGET_RETRIES
+          ? `${label} 图片已保留；质检连续 ${qcAttempts} 次技术异常。修复质检通道后从检查点继续，只重审原图，不会重新生图：${message}`
+          : `${label} 图片已保留；质检技术异常，稍后第 ${qcAttempts + 1} 次只重审原图：${message}`,
+        error: qcAttempts >= MAX_TARGET_RETRIES ? { code, message } : null,
+      });
+      return { did: true, pipelineId: latest.id, detail: `qc retry ${qcAttempts}: ${code}` };
+    }
+
     if (NON_RETRYABLE_TARGET_ERRORS.has(code)) {
       updatePipeline(latest, {
         status: "attention",
+        ...(["KEYFRAME_REPEAT_HARD_GATE", "KEYFRAME_HANDOFF_STALE"].includes(code)
+          ? { activeJobId: null, state: clearActiveState(latest, state) } : {}),
         message: `已停在「${STAGE_LABELS[latest.stage]}」：${message}`,
         error: { code, message },
       });

@@ -1,0 +1,140 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { ASSET_DIR, fromJson, get, toJson } from "../db.ts";
+import { getEpisode, getShot, selectedAssets, updateShot, type Asset, type Shot } from "../domain.ts";
+import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
+import { getKeyframeImageQc } from "./keyframe-image-qc.ts";
+
+export type SceneRelationMode = "continuous" | "same-location" | "new-scene" | "review";
+export type SceneRelation = {
+  mode: SceneRelationMode;
+  source: "inferred" | "manual";
+  previousShotId: string | null;
+  previousShotCode: string | null;
+  evidence: string[];
+  previousAssetId: string | null;
+  ready: boolean;
+  reason: string;
+};
+
+const LOCATION = /会议室|码头|走廊|舱室|大厅|投票区|控制室|居住区|甲板|街道|广场|病房|舰桥|仓库|庭院|卧室|教室|办公室/u;
+const BREAK = /(?:数[日天月年]后|多[日天月年]后|[几数]小时后|片刻后|稍后|过了一会|翌日|次日|第二天|闪回|回忆|梦境|转场|切到|另一处|与此同时|多年以前|时间跳跃|换装后|再次回到)/u;
+const CONTINUATION = /(?:仍|继续|保持|刚刚|刚才|紧接|随即|尚未|依旧|已经|已从|还在)/u;
+
+function sharedStateAnchors(prior: string, next: string): string[] {
+  const spans = prior.match(/[\p{Script=Han}]{4,}/gu) ?? [];
+  const matches = new Set<string>();
+  for (const span of spans) {
+    for (let length = Math.min(14, span.length); length >= 4; length--) {
+      for (let start = 0; start + length <= span.length; start++) {
+        const candidate = span.slice(start, start + length);
+        if (next.includes(candidate)) matches.add(candidate);
+      }
+    }
+  }
+  return [...matches].filter((candidate) => ![...matches].some((other) => other !== candidate && other.includes(candidate)))
+    .filter((candidate) => !LOCATION.test(candidate))
+    .sort((a, b) => b.length - a.length).slice(0, 6);
+}
+
+function frames(shot: Shot): { first: string; last: string } {
+  const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+  return { first: String(spec.firstFrame ?? ""), last: String(spec.lastFrame ?? "") };
+}
+
+export function classifySceneRelation(previous: Shot, current: Shot): Pick<SceneRelation, "mode" | "evidence"> {
+  const prior = frames(previous).last;
+  const next = frames(current).first;
+  const evidence: string[] = [];
+  if (!prior || !next) return { mode: "review", evidence: ["缺少上一镜 Last 或本镜 First 的结构化描述"] };
+  const shared = sharedStateAnchors(prior, next);
+  const exactHandoff = prior.replace(/[\s，。；、]/gu, "") === next.replace(/[\s，。；、]/gu, "");
+  // Last/First 往往省略已经建立的地点名称；只能在各自镜头内部回看另一端，不能跨镜臆测。
+  const a = (prior.match(LOCATION) ?? frames(previous).first.match(LOCATION))?.[0];
+  const b = (next.match(LOCATION) ?? frames(current).last.match(LOCATION))?.[0];
+  if (BREAK.test(next)) return a && b && a === b
+    ? { mode: "same-location", evidence: [`仍在「${a}」，但本镜 First 含明确时间跳跃或转场信号`] }
+    : { mode: "new-scene", evidence: ["本镜 First 含明确时间跳跃或转场信号"] };
+  if (a && b && a !== b) return { mode: "new-scene", evidence: [`场景由「${a}」变为「${b}」`] };
+  if (!a || !b) {
+    if (CONTINUATION.test(next) && (exactHandoff || shared.length >= 3)) return {
+      mode: "continuous",
+      evidence: ["两镜未写明可核对的地点，但首尾状态有强承接证据", ...shared.map((term) => `共同画面锚点：${term}`)],
+    };
+    return { mode: "review", evidence: ["无法从两端画面可靠确认同一场景"] };
+  }
+  evidence.push(`上一镜 Last 与本镜 First 均位于「${a}」`);
+  if (shared.length) evidence.push(`延续画面状态：${shared.join("、")}`);
+  if (exactHandoff) evidence.push("上一镜 Last 与本镜 First 画面描述一致");
+  if (CONTINUATION.test(next)) evidence.push("本镜 First 含延续状态词");
+  if ((shared.length >= 2 || exactHandoff) && CONTINUATION.test(next)) return { mode: "continuous", evidence };
+  return { mode: "same-location", evidence: [...evidence, "仅同地点，未证实时间与动作无缝承接"] };
+}
+
+function predecessor(shot: Shot): Shot | undefined {
+  const episode = getEpisode(shot.episodeId);
+  if (!episode) return undefined;
+  const row = get<{ id: string }>(
+    `SELECT s.id FROM shots s JOIN episodes e ON e.id=s.episode_id
+     WHERE e.drama_id=? AND (e.ord<? OR (e.ord=? AND s.ord<?))
+     ORDER BY e.ord DESC,s.ord DESC LIMIT 1`,
+    episode.dramaId, episode.ord, episode.ord, shot.ord,
+  );
+  return row ? getShot(row.id) : undefined;
+}
+
+export function sceneRelation(shotId: string): SceneRelation | null {
+  const shot = getShot(shotId);
+  if (!shot) return null;
+  const previous = predecessor(shot);
+  if (!previous) return {
+    mode: "new-scene", source: "inferred", previousShotId: null, previousShotCode: null,
+    evidence: ["本剧首镜"], previousAssetId: null, ready: true, reason: "无上一镜可承接",
+  };
+  const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+  const override = spec.sceneContinuity as { mode?: SceneRelationMode; previousShotId?: string; note?: string } | undefined;
+  const inferred = classifySceneRelation(previous, shot);
+  const validOverride = override?.previousShotId === previous.id && ["continuous", "same-location", "new-scene", "review"].includes(override.mode ?? "");
+  const mode = validOverride ? override!.mode! : inferred.mode;
+  const asset = mode === "continuous" ? selectedAssets(previous.id, "image") : undefined;
+  const qc = asset ? getKeyframeImageQc(asset.id) : null;
+  const ready = mode !== "continuous" || Boolean(asset?.path && existsSync(asset.path) && qc?.report?.version === "keyframe-image-qc-v3"
+    && ["passed", "warning"].includes(qc.status));
+  const reason = mode !== "continuous" ? "不要求上一镜 Last 生图参考"
+    : !asset ? "上一镜尚未优选关键帧" : !asset.path || !existsSync(asset.path) ? "上一镜优选图文件缺失"
+      : !qc || !["passed", "warning"].includes(qc.status) ? "上一镜优选图尚未通过有效质检" : "上一镜 Last 已可作为生图参考";
+  return {
+    mode, source: validOverride ? "manual" : "inferred", previousShotId: previous.id, previousShotCode: previous.code,
+    evidence: validOverride ? [override!.note?.trim() || "人工指定", ...inferred.evidence] : inferred.evidence,
+    previousAssetId: asset?.id ?? null, ready, reason,
+  };
+}
+
+export function setSceneRelation(shotId: string, mode: SceneRelationMode | "auto", note = ""): SceneRelation | null {
+  const shot = getShot(shotId);
+  if (!shot) return null;
+  const previous = predecessor(shot);
+  const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+  if (mode === "auto") delete spec.sceneContinuity;
+  else {
+    if (!previous) throw new Error("本剧首镜没有可承接的上一镜");
+    spec.sceneContinuity = { mode, previousShotId: previous.id, note: note.trim() };
+  }
+  updateShot(shot.id, { specJson: toJson(spec) });
+  return sceneRelation(shotId);
+}
+
+export function lastPanelReference(asset: Asset): string {
+  if (!asset.path || !existsSync(asset.path)) throw new Error("上一镜优选关键帧文件不存在");
+  const directory = join(ASSET_DIR, "scene-handoff");
+  mkdirSync(directory, { recursive: true });
+  const output = join(directory, `${asset.sha256 || asset.id}-last.jpg`);
+  if (existsSync(output)) return output;
+  const result = spawnSync(FFMPEG_EXECUTABLE, [
+    "-hide_banner", "-loglevel", "error", "-i", asset.path,
+    "-vf", "crop=iw/2:ih/2:iw/2:ih/2", "-frames:v", "1", "-q:v", "2", "-y", output,
+  ], { encoding: "utf8", windowsHide: true, timeout: 90_000 });
+  if (result.status !== 0 || !existsSync(output)) throw new Error(`无法提取上一镜 Last：${result.stderr || "FFmpeg 失败"}`);
+  return output;
+}
