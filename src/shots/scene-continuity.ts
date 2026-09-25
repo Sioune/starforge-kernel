@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { ASSET_DIR, fromJson, get, toJson } from "../db.ts";
-import { getEpisode, getShot, selectedAssets, updateShot, type Asset, type Shot } from "../domain.ts";
+import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Asset, type Shot } from "../domain.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { getKeyframeImageQc } from "./keyframe-image-qc.ts";
 
@@ -18,15 +18,15 @@ export type SceneRelation = {
   reason: string;
 };
 
-const LOCATION = /会议室|码头|走廊|舱室|大厅|投票区|控制室|居住区|甲板|街道|广场|病房|舰桥|仓库|庭院|卧室|教室|办公室/u;
+const LOCATION = /会议室|码头|走廊|驾驶舱|驾驶位|塔吊|操作台|舱室|大厅|投票区|控制室|居住区|甲板|街道|广场|病房|舰桥|仓库|庭院|卧室|教室|办公室/u;
 const BREAK = /(?:数[日天月年]后|多[日天月年]后|[几数]小时后|片刻后|稍后|过了一会|翌日|次日|第二天|闪回|回忆|梦境|转场|切到|另一处|与此同时|多年以前|时间跳跃|换装后|再次回到)/u;
 const CONTINUATION = /(?:仍|继续|保持|刚刚|刚才|紧接|随即|尚未|依旧|已经|已从|还在)/u;
 
 function sharedStateAnchors(prior: string, next: string): string[] {
-  const spans = prior.match(/[\p{Script=Han}]{4,}/gu) ?? [];
+  const spans = prior.match(/[\p{Script=Han}]{3,}/gu) ?? [];
   const matches = new Set<string>();
   for (const span of spans) {
-    for (let length = Math.min(14, span.length); length >= 4; length--) {
+    for (let length = Math.min(14, span.length); length >= 3; length--) {
       for (let start = 0; start + length <= span.length; start++) {
         const candidate = span.slice(start, start + length);
         if (next.includes(candidate)) matches.add(candidate);
@@ -35,6 +35,7 @@ function sharedStateAnchors(prior: string, next: string): string[] {
   }
   return [...matches].filter((candidate) => ![...matches].some((other) => other !== candidate && other.includes(candidate)))
     .filter((candidate) => !LOCATION.test(candidate))
+    .filter((candidate) => !/画面|镜头|背景|远处|近处/u.test(candidate))
     .sort((a, b) => b.length - a.length).slice(0, 6);
 }
 
@@ -49,6 +50,9 @@ export function classifySceneRelation(previous: Shot, current: Shot): Pick<Scene
   const evidence: string[] = [];
   if (!prior || !next) return { mode: "review", evidence: ["缺少上一镜 Last 或本镜 First 的结构化描述"] };
   const shared = sharedStateAnchors(prior, next);
+  const longShared = shared.filter((term) => term.length >= 4);
+  // 短词仅能证明相同实体/状态可比，不能凭三字人名和常见道具认定 Last→First 无缝。
+  const sameState = shared.length >= 3;
   const exactHandoff = prior.replace(/[\s，。；、]/gu, "") === next.replace(/[\s，。；、]/gu, "");
   // Last/First 往往省略已经建立的地点名称；只能在各自镜头内部回看另一端，不能跨镜臆测。
   const a = (prior.match(LOCATION) ?? frames(previous).first.match(LOCATION))?.[0];
@@ -58,18 +62,27 @@ export function classifySceneRelation(previous: Shot, current: Shot): Pick<Scene
     : { mode: "new-scene", evidence: ["本镜 First 含明确时间跳跃或转场信号"] };
   if (a && b && a !== b) return { mode: "new-scene", evidence: [`场景由「${a}」变为「${b}」`] };
   if (!a || !b) {
-    if (CONTINUATION.test(next) && (exactHandoff || shared.length >= 3)) return {
+    if (CONTINUATION.test(next) && (exactHandoff || longShared.length >= 3)) return {
       mode: "continuous",
       evidence: ["两镜未写明可核对的地点，但首尾状态有强承接证据", ...shared.map((term) => `共同画面锚点：${term}`)],
     };
+    if (sameState) return { mode: "same-location", evidence: ["两镜共享多项人物/画面状态锚点，但未证实首尾画面无缝衔接", ...shared.map((term) => `共同画面锚点：${term}`)] };
     return { mode: "review", evidence: ["无法从两端画面可靠确认同一场景"] };
   }
   evidence.push(`上一镜 Last 与本镜 First 均位于「${a}」`);
   if (shared.length) evidence.push(`延续画面状态：${shared.join("、")}`);
   if (exactHandoff) evidence.push("上一镜 Last 与本镜 First 画面描述一致");
   if (CONTINUATION.test(next)) evidence.push("本镜 First 含延续状态词");
-  if ((shared.length >= 2 || exactHandoff) && CONTINUATION.test(next)) return { mode: "continuous", evidence };
+  if ((longShared.length >= 2 || exactHandoff) && CONTINUATION.test(next)) return { mode: "continuous", evidence };
   return { mode: "same-location", evidence: [...evidence, "仅同地点，未证实时间与动作无缝承接"] };
+}
+
+/** 同地点且多项状态相接时，QC 仍应核对紧邻镜头的服装和道具状态，但不强制 Last→First 构图相同。 */
+export function carriesAdjacentState(previous: Shot, current: Shot): boolean {
+  const relation = classifySceneRelation(previous, current);
+  if (relation.mode === "continuous") return true;
+  if (relation.mode !== "same-location" || BREAK.test(frames(current).first)) return false;
+  return sharedStateAnchors(frames(previous).last, frames(current).first).length >= 3;
 }
 
 function predecessor(shot: Shot): Shot | undefined {
@@ -101,13 +114,33 @@ export function sceneRelation(shotId: string): SceneRelation | null {
   const qc = asset ? getKeyframeImageQc(asset.id) : null;
   const ready = mode !== "continuous" || Boolean(asset?.path && existsSync(asset.path) && qc?.report?.version === "keyframe-image-qc-v3"
     && ["passed", "warning"].includes(qc.status));
-  const reason = mode !== "continuous" ? "不要求上一镜 Last 生图参考"
+  const reason = mode === "review"
+    ? validOverride
+      ? "人工标记待复核；确认镜头关系前暂停生成"
+      : "自动判断证据不足：按独立镜头生成，不注入上一镜 Last；公共人物和道具仍交由可用质检或人工质量闸门对照"
+    : mode !== "continuous" ? "不要求上一镜 Last 生图参考"
     : !asset ? "上一镜尚未优选关键帧" : !asset.path || !existsSync(asset.path) ? "上一镜优选图文件缺失"
       : !qc || !["passed", "warning"].includes(qc.status) ? "上一镜优选图尚未通过有效质检" : "上一镜 Last 已可作为生图参考";
   return {
     mode, source: validOverride ? "manual" : "inferred", previousShotId: previous.id, previousShotCode: previous.code,
     evidence: validOverride ? [override!.note?.trim() || "人工指定", ...inferred.evidence] : inferred.evidence,
     previousAssetId: asset?.id ?? null, ready, reason,
+  };
+}
+
+/** 整集只读预检；自动不确定与人工明确要求暂停必须分开统计。 */
+export function episodeSceneContinuityPlan(episodeId: string) {
+  const entries = listShots(episodeId).map((shot) => ({
+    shotId: shot.id, shotCode: shot.code, ...sceneRelation(shot.id)!,
+  }));
+  return {
+    total: entries.length,
+    continuous: entries.filter((entry) => entry.mode === "continuous").length,
+    sameLocation: entries.filter((entry) => entry.mode === "same-location").length,
+    newScene: entries.filter((entry) => entry.mode === "new-scene").length,
+    autoReview: entries.filter((entry) => entry.mode === "review" && entry.source === "inferred").length,
+    manualReview: entries.filter((entry) => entry.mode === "review" && entry.source === "manual").length,
+    entries,
   };
 }
 

@@ -3994,6 +3994,12 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
             <span className="mono">{Math.round(pipeline.progress * 100)}%</span>
           </div>
           <p>{pipeline.message}</p>
+          {pipeline.sceneContinuity && <div className="pipeline-resume-audit">
+            <strong>整集场景承接预检 · 随分镜首尾描述实时更新</strong>
+            <span>无缝承接 {pipeline.sceneContinuity.continuous} · 同地点非无缝 {pipeline.sceneContinuity.sameLocation} · 新场景 {pipeline.sceneContinuity.newScene} · 证据不足 {pipeline.sceneContinuity.autoReview}</span>
+            {pipeline.sceneContinuity.autoReview > 0 && <span>证据不足的镜头按独立镜头生成，不误用上一镜 Last；公共实体交由可用质检或人工质量闸门对照，不会逐镜暂停。</span>}
+            {pipeline.sceneContinuity.manualReview > 0 && <span>人工明确标记待复核：{pipeline.sceneContinuity.entries.filter((entry) => entry.mode === "review" && entry.source === "manual").map((entry) => entry.shotCode).join("、")}。生图前将一次性列出，等待确认。</span>}
+          </div>}
           {pipeline.resumeAudit && (
             <div className="pipeline-resume-audit">
               <strong>续跑扫描 · 已保护现有成果</strong>
@@ -6398,7 +6404,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
             <span className="hint">{continuity.data.continuity.sceneRelation.reason}</span>
           </div>
           <div className="hint" style={{ marginTop: 6 }}>判断依据：{continuity.data.continuity.sceneRelation.evidence.join("；")}</div>
-          <div className="hint">仅“无缝承接”会把上一镜已优选、质检通过的 Last 裁切图作为本镜生图的第一张参考；未就绪时阻止生成，不会静默省略。</div>
+          <div className="hint">仅“无缝承接”会把上一镜已优选、质检通过的 Last 裁切图作为本镜生图的第一张参考；未就绪时阻止生成。自动判断证据不足时按独立镜头生成，由可用质检或人工质量闸门对照公共实体，不逐镜卡住；人工标记“待复核”仍会暂停。</div>
           <ErrorLine text={sceneError} />
           {(continuity.data?.continuity.comparisons.length ?? 0) > 0 && (
             <>

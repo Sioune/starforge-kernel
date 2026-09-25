@@ -11,7 +11,7 @@ const { db, get, run, toJson } = await import("../db.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
-const { classifySceneRelation, sceneRelation, setSceneRelation } = await import("./scene-continuity.ts");
+const { carriesAdjacentState, classifySceneRelation, episodeSceneContinuityPlan, sceneRelation, setSceneRelation } = await import("./scene-continuity.ts");
 const { keyframeContinuitySignature } = await import("./keyframe-image-qc.ts");
 const { api } = await import("../api.ts");
 
@@ -91,6 +91,7 @@ test("明确转场优先于共同人物；同地点缺状态承接只算同场�
   }) });
   assert.equal(classifySceneRelation(previous, sameLocation).mode, "same-location");
   assert.equal(classifySceneRelation(sameLocation, timeJump).mode, "same-location");
+  assert.equal(carriesAdjacentState(sameLocation, timeJump), false);
   const relocated = createShot({ episodeId: episode.id, code: "SH004", title: "离开会议室", specJson: JSON.stringify({
     firstFrame: "走廊内，林见星继续前行。", lastFrame: "走廊内，林见星停下。",
   }) });
@@ -125,4 +126,74 @@ test("跨集相邻镜头也沿用稳定镜头 ID 判定承接", () => {
   }) });
   assert.equal(sceneRelation(current.id)?.previousShotId, previous.id);
   assert.equal(sceneRelation(current.id)?.mode, "continuous");
+});
+
+test("E32 型跨集转场自动判新场景；证据不足不逐镜卡住，人工明确待复核仍阻断", async () => {
+  const drama = createDrama({ title: "E32 自动承接预检" });
+  const e31 = createEpisode({ dramaId: drama.id, code: "E31", title: "迟到七分钟的警报" });
+  const e32 = createEpisode({ dramaId: drama.id, code: "E32", title: "他为什么要飞进风暴" });
+  const tower = createShot({ episodeId: e31.id, code: "SH006", title: "塔吊顶端", specJson: JSON.stringify({
+    firstFrame: "远景中塔吊顶端矗立在画面右上方，祁野站在废飞船旁。",
+    lastFrame: "废飞船启动面板指示灯全部亮起，祁野站在飞船旁；林见星和石砾站在塔吊下方空地。",
+  }) });
+  const cockpit = createShot({ episodeId: e32.id, code: "SH001", title: "冲向黑墙", specJson: JSON.stringify({
+    firstFrame: "祁野坐在废船驾驶位上，双手压在操纵杆上，机头正对远处的酸尘黑墙。",
+    lastFrame: "废船机头对准酸尘黑墙，祁野保持推杆姿势。",
+  }) });
+  const operator = createShot({ episodeId: e32.id, code: "SH002", title: "航线异样", specJson: JSON.stringify({
+    firstFrame: "林见星站在操作台前，双手撑在台面边缘，视线落在屏幕上的航线轨迹。",
+    lastFrame: "林见星直立在操作台前，手按在屏幕上，祁野的废船标记已逼近转运艇。",
+  }) });
+  const operatorContinuation = createShot({ episodeId: e32.id, code: "SH003", title: "导航被关", specJson: JSON.stringify({
+    firstFrame: "林见星的手指停在屏幕上一行红色告警上，告警指向转运艇的自动导航状态。",
+    lastFrame: "林见星双手悬在公共电源网接入界面上方，屏幕告警仍亮着。",
+  }) });
+  const uncertain = createShot({ episodeId: e32.id, code: "SH004", title: "零能见度贴近", keyframePrompt: "祁野驾驶废船逼近风暴中的转运艇，画面按四格推进。", specJson: JSON.stringify({
+    firstFrame: "祁野的废船驾驶舱内，舷窗外只剩翻滚的酸尘，祁野双手紧握操纵杆。",
+    lastFrame: "废船机翼托在转运艇船腹下方，两船并排穿过酸尘。",
+  }) });
+  createShot({ episodeId: e32.id, code: "SH005", title: "脉冲导航", specJson: JSON.stringify({
+    firstFrame: "林见星站在操作台前，公共电源网接入界面已经打开，屏幕上两艘船的标记并排。",
+    lastFrame: "林见星手停在发送键上，屏幕上两船标记已经对齐窄门入口。",
+  }) });
+  createShot({ episodeId: e32.id, code: "SH006", title: "穿越窄门", specJson: JSON.stringify({
+    firstFrame: "避难城窄门在酸尘中露出轮廓，两船并排朝门内推进；林见星站在操作台前，屏幕上的两船标记正对门线。",
+    lastFrame: "转运艇已进门内，祁野的废船半边露在门外，祁野在驾驶舱内转头看向门缝。",
+  }) });
+  createShot({ episodeId: e32.id, code: "SH007", title: "撕掉半边", specJson: JSON.stringify({
+    firstFrame: "窄门门框已经收拢到只剩一道缝；林见星站在操作台前，手按在通讯键上。",
+    lastFrame: "窄门几乎闭合，废船残存的半边卡在门缝内。",
+  }) });
+  assert.equal(classifySceneRelation(tower, cockpit).mode, "new-scene");
+  assert.equal(classifySceneRelation(cockpit, operator).mode, "new-scene");
+  assert.equal(classifySceneRelation(operator, operatorContinuation).mode, "same-location");
+  assert.equal(carriesAdjacentState(operator, operatorContinuation), true);
+  assert.equal(sceneRelation(uncertain.id)?.mode, "review");
+  assert.equal(sceneRelation(uncertain.id)?.source, "inferred");
+  const plan = episodeSceneContinuityPlan(e32.id);
+  assert.equal(plan.total, 7);
+  assert.equal(plan.newScene, 4);
+  assert.equal(plan.sameLocation, 2);
+  assert.equal(plan.autoReview, 1);
+  assert.equal(plan.manualReview, 0);
+  assert.equal(plan.continuous, 0);
+  upsertProfile({ id: "image-codex-local", label: "测试生图", capability: "image", adapter: "codex-image-agent",
+    transfer: { dataClasses: ["prompt", "referenceImage"], payloadShape: "multipart" },
+    features: { supportsMultiReference: true, maxReferences: 5, aspectRatios: ["3:4"] } });
+  const request = () => api.request(new Request(`http://localhost/shots/${uncertain.id}/generate`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ capability: "image", profileId: "image-codex-local" }),
+  }));
+  const queued = await request();
+  assert.equal(queued.status, 202, await queued.clone().text());
+  const jobId = (await queued.json() as { job: { id: string } }).job.id;
+  const job = get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", jobId);
+  const input = JSON.parse(job!.input_json) as { referenceImages: { role: string }[]; prompt: string };
+  assert.equal(input.referenceImages.some((ref) => ref.role === "scene-handoff"), false);
+  assert.match(input.prompt, /场景承接未证实/);
+  setSceneRelation(uncertain.id, "review");
+  assert.equal(episodeSceneContinuityPlan(e32.id).manualReview, 1);
+  const blocked = await request();
+  assert.equal(blocked.status, 409);
+  assert.equal((await blocked.json() as { error: { code: string } }).error.code, "SCENE_RELATION_REVIEW_REQUIRED");
 });

@@ -3830,7 +3830,7 @@ api.post("/shots/:id/generate", async (c) => {
     );
   }
   const relation = capability === "image" ? sceneRelation(shot.id) : null;
-  if (relation?.mode === "review") {
+  if (relation?.mode === "review" && relation.source === "manual") {
     return fail(c as never, 409, "SCENE_RELATION_REVIEW_REQUIRED",
       `${relation.previousShotCode ?? "上一镜"} → ${shot.code} 的场景承接关系未能可靠判定。请在分镜工作台人工选择无缝承接、同场景非连续或新场景，再生成关键帧。`);
   }
@@ -3971,7 +3971,8 @@ api.post("/shots/:id/generate", async (c) => {
     capability === "image"
       ? basePrompt + buildKeyframeLayoutNote(dramaAspect) +
         buildImageReferenceContract(allRefs) + continuityBlock +
-        (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。可改变机位和景别，不得复制上一镜画面或跳过动作。` : "") + avoidBlock
+        (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。可改变机位和景别，不得复制上一镜画面或跳过动作。` : "") +
+        (relation?.mode === "review" && relation.source === "inferred" ? `\n【场景承接未证实】${relation.previousShotCode} 与本镜是否同场景尚无可靠证据。本镜按独立镜头设计，不复制上一镜的构图、站位或临时服装状态；同一人物及道具的稳定身份、形制与固定属性仍必须一致。` : "") + avoidBlock
       : capability === "video"
         ? promptWithoutManualManifest + videoCharacterCountContract + videoCharacterIdentityContract + continuityBlock + avoidBlock
         : basePrompt;

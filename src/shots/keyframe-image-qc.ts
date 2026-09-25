@@ -10,7 +10,7 @@ import { assetContinuityLines } from "../assets/continuity-contract.ts";
 import { invokeText } from "../engine/invoke.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
-import { classifySceneRelation } from "./scene-continuity.ts";
+import { carriesAdjacentState } from "./scene-continuity.ts";
 
 export type KeyframeImageQcReport = {
   version: "keyframe-image-qc-v2" | "keyframe-image-qc-v3";
@@ -72,8 +72,9 @@ function previousShotContext(shot: Shot) {
   ) : undefined;
   const adjacentFull = adjacentShot ? getShot(adjacentShot.id) : undefined;
   const sceneOverride = fromJson<{ sceneContinuity?: { mode?: string; previousShotId?: string } }>(shot.specJson, {}).sceneContinuity;
-  const adjacentContinuous = Boolean(adjacentFull && (sceneOverride?.previousShotId === adjacentFull.id
-    ? sceneOverride.mode === "continuous" : classifySceneRelation(adjacentFull, shot).mode === "continuous"));
+  const adjacentComparable = Boolean(adjacentFull && (sceneOverride?.previousShotId === adjacentFull.id
+    ? sceneOverride.mode === "continuous" || (sceneOverride.mode === "same-location" && carriesAdjacentState(adjacentFull, shot))
+    : carriesAdjacentState(adjacentFull, shot)));
   type PriorRow = {
     id: string; code: string; episode_code: string; title: string; prompt: string; keyframe_prompt: string;
     asset_id: string; asset_path: string; asset_sha256: string; episode_ord: number; shot_ord: number;
@@ -105,7 +106,7 @@ function previousShotContext(shot: Shot) {
     .sort((a, b) => b.row.episode_ord - a.row.episode_ord || b.row.shot_ord - a.row.shot_ord)
     .map(({ row, entities }) => ({
       shot: row, asset: { id: row.asset_id, path: row.asset_path, sha256: row.asset_sha256 },
-      entities, adjacent: adjacentContinuous && row.id === adjacentShot?.id,
+      entities, adjacent: adjacentComparable && row.id === adjacentShot?.id,
     }));
   const primary = anchors[0];
   return { previous: primary?.shot, prior: primary?.asset, shared: primary?.entities ?? [], adjacent: primary?.adjacent ?? false, anchors };

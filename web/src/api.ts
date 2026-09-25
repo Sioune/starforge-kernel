@@ -137,6 +137,11 @@ export type EpisodePipeline = {
     skippedAt: string;
   }>;
   partialCompletion: boolean;
+  sceneContinuity: {
+    total: number; continuous: number; sameLocation: number; newScene: number;
+    autoReview: number; manualReview: number;
+    entries: Array<SceneRelation & { shotId: string; shotCode: string }>;
+  };
   keyframePhaseComplete: boolean;
   finalComplete: boolean;
   resumeAudit: {

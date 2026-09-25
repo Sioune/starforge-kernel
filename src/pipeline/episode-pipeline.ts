@@ -25,7 +25,7 @@ import {
 import { runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
 import { getKeyframeImageQc, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
-import { sceneRelation } from "../shots/scene-continuity.ts";
+import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
@@ -1317,6 +1317,12 @@ async function tickGenerationStage(
   const relevantShots = capability === "image"
     ? shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image") && !usableKeyframeCandidate(state, shot.id))
     : shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video"));
+  if (capability === "image" && !row.active_job_id) {
+    const manualReviews = episodeSceneContinuityPlan(row.episode_id).entries
+      .filter((entry) => entry.mode === "review" && entry.source === "manual" && relevantShots.some((shot) => shot.id === entry.shotId));
+    if (manualReviews.length) throw new PipelineApiError("SCENE_RELATION_REVIEW_REQUIRED",
+      `整集场景承接预检发现 ${manualReviews.length} 处人工标记的待复核镜头（${manualReviews.map((entry) => entry.shotCode).join("、")}）。请确认后从检查点继续；自动判断证据不足的镜头不会逐镜卡住。`);
+  }
   const complete = shots.length - relevantShots.length;
   updatePipeline(row, { progress: progressFor(row.stage, complete, shots.length) });
   const activeShot = (row.active_job_id || state.pendingVideoIdentityQcAssetId) && state.activeTargetId
@@ -2288,6 +2294,7 @@ export function getEpisodePipeline(episodeId: string) {
     activeJobId: row.active_job_id,
     skippedTasks: Object.values(state.skippedTasks ?? {}).sort((a, b) => a.skippedAt.localeCompare(b.skippedAt)),
     partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0),
+    sceneContinuity: episodeSceneContinuityPlan(episodeId),
     keyframePhaseComplete: state.completionTarget === "keyframes" || row.stage === "keyframe-review",
     finalComplete: state.completionTarget === "subtitled-final",
     resumeAudit: state.resumeAudit ?? null,
