@@ -97,6 +97,7 @@ import {
 } from "./workflow/automation-mode.ts";
 import type { AutomationMode } from "./shared/automation-mode.ts";
 import { planReferencePacking } from "./shots/reference-packer.ts";
+import { inspectKeyframeReadiness } from "./shots/keyframe-readiness.ts";
 import {
   addShotReference, createDrama, createEpisode, createShot, createShotAsset, createUploadedAsset,
   deleteShot, getAsset, getDrama,
@@ -3760,6 +3761,7 @@ api.get("/shots/:id/reference-packing", (c) => {
   });
   if (!selection.ok) return fail(c as never, 409, selection.error.code, selection.error.message);
   const referencePlan = planShotReferences(shot.id, capability);
+  const readiness = capability === "image" ? inspectKeyframeReadiness(shot, referencePlan.references) : null;
   const requestedModel = c.req.query("model")?.trim();
   const preview = planReferencePacking({
     prompt: "",
@@ -3767,6 +3769,7 @@ api.get("/shots/:id/reference-packing", (c) => {
     options: {
       ...(requestedModel ? { model: requestedModel } : {}),
       ...(capability === "image" ? { taskRole: "keyframe-image" } : {}),
+      ...(readiness ? { keyframePriorityUids: readiness.priorityUids } : {}),
     },
   }, selection.profile);
   const { plannedSlots: _plannedSlots, ...publicPreview } = preview;
@@ -3776,7 +3779,7 @@ api.get("/shots/:id/reference-packing", (c) => {
       `已有优选关键帧，视频阶段仅省略 ${referencePlan.omittedCharacterReferences.length} 项辅助人物参考；主要角色和剧情配角参考仍会传入。`,
     ];
   }
-  return c.json({ ok: true, preview: publicPreview, blocked: referencePlan.blocked });
+  return c.json({ ok: true, preview: publicPreview, blocked: referencePlan.blocked, readiness });
 });
 
 /** 从分镜发起一次生成：文本 / 生图 / 生视频 */
@@ -3828,6 +3831,11 @@ api.post("/shots/:id/generate", async (c) => {
       },
       200,
     );
+  }
+  const readiness = capability === "image" ? inspectKeyframeReadiness(shot, referencePlan.references) : null;
+  if (readiness?.level === "review" && body.options?.enforceKeyframeReadiness === true) {
+    return fail(c as never, 409, "KEYFRAME_COMPOSITION_REVIEW_REQUIRED",
+      `${shot.code} 生图前发现构图或逐格状态可见性冲突：${readiness.issues.join("；")}。已阻止付费生成；请修改分镜机位与四格规划，必要时拆镜。`);
   }
   const relation = capability === "image" ? sceneRelation(shot.id) : null;
   if (relation?.mode === "review" && relation.source === "manual") {
@@ -3971,6 +3979,7 @@ api.post("/shots/:id/generate", async (c) => {
     capability === "image"
       ? basePrompt + buildKeyframeLayoutNote(dramaAspect) +
         buildImageReferenceContract(allRefs) + continuityBlock +
+        (readiness?.visualContract ? `\n${readiness.visualContract}` : "") +
         (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。可改变机位和景别，不得复制上一镜画面或跳过动作。` : "") +
         (relation?.mode === "review" && relation.source === "inferred" ? `\n【场景承接未证实】${relation.previousShotCode} 与本镜是否同场景尚无可靠证据。本镜按独立镜头设计，不复制上一镜的构图、站位或临时服装状态；同一人物及道具的稳定身份、形制与固定属性仍必须一致。` : "") + avoidBlock
       : capability === "video"
@@ -3995,7 +4004,8 @@ api.post("/shots/:id/generate", async (c) => {
   // 生视频时长同样以分镜规划为准，避免调用方漏传后落到供应商默认值。
   const requestedOptions = body.options ?? {};
   const generationOptions = capability === "image"
-    ? { ...requestedOptions, taskRole: "keyframe-image", aspectRatio: dramaAspect }
+    ? { ...requestedOptions, taskRole: "keyframe-image", aspectRatio: dramaAspect,
+        keyframePriorityUids: readiness?.priorityUids ?? [] }
     : capability === "video"
       ? {
           ...requestedOptions,

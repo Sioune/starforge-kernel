@@ -379,6 +379,22 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     return slot.references.map((ref, index) => standalone(`${slot.key}-${index + 1}`, slot.label, ref, references.indexOf(ref)));
   });
   let compacted = expandUncomposable(plannedSlots);
+  // 物理位未用满时，也把本镜核心道具从缩小的道具板中提升为原图独占位。
+  if (keyframePackingPolicy && compacted.length < maxReferences && Array.isArray(request.options?.keyframePriorityUids)) {
+    const priorityUids = request.options.keyframePriorityUids.filter((uid): uid is string => typeof uid === "string");
+    for (const uid of priorityUids) {
+      if (compacted.length >= maxReferences) break;
+      const index = compacted.findIndex((slot) => slot.kind === "board" && slot.role !== "character-board"
+        && slot.references.length > 1 && slot.references.some((ref) => ref.uid === uid));
+      if (index < 0) continue;
+      const slot = compacted[index]!;
+      const focused = slot.references.find((ref) => ref.uid === uid)!;
+      const remaining = slot.references.filter((ref) => ref !== focused);
+      compacted.splice(index, 1,
+        standalone(`key-prop-focus-${uid}`, "本镜关键道具", focused, references.indexOf(focused)),
+        board(slot.key, slot.label, slot.role, remaining, references, slot.boardKind));
+    }
+  }
 
   // 数量受限时先牺牲辅助人物参考；主要角色和剧情配角参考不得被静默丢弃。
   if (!keyframePackingPolicy && compacted.length > maxReferences) {
@@ -401,10 +417,19 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
       const primaryLocationSlot = availableOtherSlots >= 2
         ? otherSlots.find((slot) => slot.key === "primary-location")
         : undefined;
-      const mergeSlots = otherSlots.filter((slot) => slot !== primaryLocationSlot);
-      const mergedRefs = mergeSlots.flatMap((slot) => slot.references);
+      const remainingRefs = otherSlots.filter((slot) => slot !== primaryLocationSlot).flatMap((slot) => slot.references);
+      const requestedPriority = Array.isArray(request.options?.keyframePriorityUids)
+        ? request.options.keyframePriorityUids.filter((uid): uid is string => typeof uid === "string") : [];
+      // 为剩余资产至少留一个拼版位；关键道具在空余物理位中以原图独占，避免关键关系被缩成小格。
+      const prioritySlots = Math.max(0, availableOtherSlots - (primaryLocationSlot ? 1 : 0) - 1);
+      const prioritized = requestedPriority.map((uid) => remainingRefs.find((ref) => ref.uid === uid))
+        .filter((ref): ref is ReferenceImage => Boolean(ref))
+        .filter((ref, index, list) => list.indexOf(ref) === index)
+        .slice(0, prioritySlots);
+      const mergedRefs = remainingRefs.filter((ref) => !prioritized.includes(ref));
       const next = [...protectedSlots];
       if (primaryLocationSlot) next.push(primaryLocationSlot);
+      prioritized.forEach((ref, index) => next.push(standalone(`key-prop-focus-${index + 1}`, "本镜关键道具", ref, references.indexOf(ref))));
       if (mergedRefs.length > 0) {
         next.push(board(
           "keyframe-supplement",
@@ -418,7 +443,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
       compacted = expandUncomposable(next);
       warnings.push(
         `关键帧已保留 ${characterSlots.filter((slot) => slot.key.startsWith("character-c")).length} 张主角独立身份板，` +
-        `其余人物进入配角群像板，并将剩余场景、道具及风格压缩到可用参考位；没有丢失逻辑资产。`,
+        `本镜重点道具独立占 ${prioritized.length} 位，其余场景、道具及风格压缩到可用参考位；没有丢失逻辑资产。`,
       );
     }
   }

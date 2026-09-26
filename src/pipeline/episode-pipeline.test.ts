@@ -11,7 +11,7 @@ const { createDrama, createEpisode, createShot, createShotAsset, getShot, select
 const { db, run, toJson } = await import("../db.ts");
 const { listShotAssetRefs } = await import("../assets/shot-refs.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
-const { getEpisodePipeline, keyframeAssetCoverageIssue, keyframeQcTimeoutForRetry, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, keyframeAssetCoverageIssue, keyframeInputSignature, keyframeQcTimeoutForRetry, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 after(() => {
   db.close();
@@ -33,6 +33,82 @@ test("关键帧质检首次遵循组合超时，技术超时后只对同一候�
   assert.equal(keyframeQcTimeoutForRetry(1_200_000, 1), 1_800_000);
   assert.equal(keyframeQcTimeoutForRetry(1_200_000, 2), 2_400_000);
   assert.equal(keyframeQcTimeoutForRetry(1_200_000, 3), 2_400_000);
+});
+
+test("自动附加质检意见不算改变生图策略，修改四格机位才算", () => {
+  const { shot } = fixture("空间关系重试签名测试");
+  run("UPDATE shots SET prompt=?,keyframe_prompt=?,spec_json=? WHERE id=?",
+    "废船机翼托住转运艇船腹", "左上驾驶舱；右下驾驶舱透窗看接触", "{}", shot.id);
+  const before = keyframeInputSignature(getShot(shot.id)!);
+  run("UPDATE shots SET keyframe_prompt=?,spec_json=? WHERE id=?",
+    "左上驾驶舱；右下驾驶舱透窗看接触\n【系统自动审核修正·开始】\n请画清接触\n【系统自动审核修正·结束】",
+    '{"autoReview":{"keyframe-image":{"status":"fail"}}}', shot.id);
+  assert.equal(keyframeInputSignature(getShot(shot.id)!), before);
+  run("UPDATE shots SET keyframe_prompt=? WHERE id=?", "左上驾驶舱；右下舱外侧视，翼根和船腹接触点同框", shot.id);
+  assert.notEqual(keyframeInputSignature(getShot(shot.id)!), before);
+});
+
+test("E55 旧硬门禁续跑时隔离未改输入，且不能误报关键帧阶段完成", async () => {
+  const { episode, shot } = fixture("E55 状态演化隔离测试");
+  run("UPDATE shots SET prompt=?,keyframe_prompt=? WHERE id=?", "通风口逐格闭合", "右下终端独占画面，通风口保持闭合", shot.id);
+  startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
+  const signature = keyframeInputSignature(getShot(shot.id)!);
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=?,error_json=? WHERE episode_id=?",
+    toJson({ keyframeHardFailure: { shotId: shot.id, category: "状态演化", consecutive: 2, remediationSignature: signature } }),
+    toJson({ code: "KEYFRAME_REPEAT_HARD_GATE", message: "通风口未闭合" }), episode.id);
+  const resumed = resumeEpisodePipeline(episode.id);
+  assert.equal(resumed?.keyframeBlocks.length, 1);
+  assert.equal(resumed?.keyframeBlocks[0]?.shotCode, "SH001");
+  assert.equal(resumed?.keyframePhaseComplete, false);
+
+  // 直接回到生图阶段模拟其它依赖项已经备齐；被隔离镜头不得触发付费接口。
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
+  run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes' WHERE episode_id=?", episode.id);
+  await tickEpisodePipelines("http://127.0.0.1:1");
+  const blocked = getEpisodePipeline(episode.id)!;
+  assert.equal(blocked.status, "attention");
+  assert.equal(blocked.stage, "generate-keyframes");
+  assert.equal(blocked.error?.code, "KEYFRAME_REPAIR_REQUIRED");
+  assert.equal(blocked.counts.keyframes, 0);
+
+  run("UPDATE shots SET keyframe_prompt=? WHERE id=?", "右下通风口闭合且与终端同框清晰可见", shot.id);
+  const changed = getEpisodePipeline(episode.id)!;
+  assert.equal(changed.keyframeBlocks.length, 0);
+});
+
+test("隔离镜头不挡住其它独立镜头的生成调度", async () => {
+  const { episode, shot: blockedShot } = fixture("逐镜隔离继续调度测试");
+  const independent = createShot({ episodeId: episode.id, code: "SH002", title: "独立空景", prompt: "空景，灯光变化。",
+    durationMs: 8_000, keyframePanels: [
+      { position: "左上", role: "First", description: "空景。" },
+      { position: "右上", role: "过渡1", description: "灯光变化。" },
+      { position: "左下", role: "过渡2", description: "空景。" },
+      { position: "右下", role: "Last", description: "空景结束。" },
+    ] });
+  startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
+  run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes',state_json=? WHERE episode_id=?",
+    toJson({ keyframeBlocks: { [blockedShot.id]: { shotId: blockedShot.id, shotCode: blockedShot.code,
+      category: "状态演化", reason: "固定机位尚未调整", inputSignature: keyframeInputSignature(getShot(blockedShot.id)!),
+      blockedAt: "2026-01-01T00:00:00.000Z" } } }), episode.id);
+  const originalFetch = globalThis.fetch;
+  const requested: string[] = [];
+  globalThis.fetch = async (input) => {
+    requested.push(String(input));
+    return new Response(JSON.stringify({ job: { id: "job_mock_independent" } }),
+      { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await tickEpisodePipelines("http://127.0.0.1:1");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(requested.length, 1);
+  assert.match(requested[0]!, new RegExp(independent.id));
+  assert.doesNotMatch(requested[0]!, new RegExp(blockedShot.id));
+  assert.equal(getEpisodePipeline(episode.id)?.status, "running");
+  assert.equal(getEpisodePipeline(episode.id)?.keyframeBlocks.length, 1);
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });
 
 test("历史跳过的关键帧须逐镜显式解除，保留其它检查点", () => {

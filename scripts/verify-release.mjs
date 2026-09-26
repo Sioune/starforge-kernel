@@ -39,6 +39,7 @@ run(process.execPath, [
   "src/shared/pipeline-mode.test.ts",
   "src/shots/style-guard.test.ts",
   "src/shots/scene-continuity.test.ts",
+  "src/shots/keyframe-readiness.test.ts",
   "src/shots/keyframe-panels.test.ts",
   "src/runtime.test.ts",
   "src/system-tools.test.ts",

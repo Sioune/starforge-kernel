@@ -136,11 +136,18 @@ export type EpisodePipeline = {
     attempts: number;
     skippedAt: string;
   }>;
+  keyframeBlocks: Array<{ shotId: string; shotCode: string; category: string; reason: string;
+    inputSignature: string; blockedAt: string; candidateAssetId?: string }>;
   partialCompletion: boolean;
   sceneContinuity: {
     total: number; continuous: number; sameLocation: number; newScene: number;
     autoReview: number; manualReview: number;
     entries: Array<SceneRelation & { shotId: string; shotCode: string }>;
+  };
+  keyframeReadiness: {
+    review: number; watch: number;
+    entries: Array<{ shotId: string; shotCode: string; level: "watch" | "review";
+      issues: string[]; priorityUids: string[]; visualContract: string }>;
   };
   keyframePhaseComplete: boolean;
   finalComplete: boolean;
@@ -832,6 +839,8 @@ export type ReferencePackingPreview = {
 export type ReferencePackingResponse = {
   preview: ReferencePackingPreview;
   blocked: { uid: string; title: string; reason: string }[];
+  readiness?: { level: "normal" | "watch" | "review"; issues: string[]; priorityUids: string[];
+    visualContract: string } | null;
 };
 
 export type AssemblyCandidate = {

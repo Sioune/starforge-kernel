@@ -253,7 +253,7 @@ function ReferencePackingPreviewCard({ result, error }: {
 }) {
   if (error) return <div className="reference-packing-preview is-error">参考图编排暂不可用：{error}</div>;
   if (!result) return <div className="reference-packing-preview is-loading">正在计算参考图编排…</div>;
-  const { preview, blocked } = result;
+  const { preview, blocked, readiness } = result;
   const overBudget = preview.physicalCount > preview.maxReferences;
   return (
     <div className={`reference-packing-preview${overBudget || blocked.length > 0 ? " is-error" : ""}`}>
@@ -274,6 +274,9 @@ function ReferencePackingPreviewCard({ result, error }: {
         </div>
       ) : <div className="hint">当前没有可用参考资产，将按纯提示词生成。</div>}
       {blocked.length > 0 && <div className="reference-packing-warning">未就绪：{blocked.map((item) => item.uid || item.title).join("、")}</div>}
+      {readiness && readiness.level !== "normal" && <div className="reference-packing-warning">
+        {readiness.level === "review" ? "高品质分段自动化生图前需调整构图：" : "空间关系提醒："}{readiness.issues.join("；")}
+      </div>}
       {preview.warnings.map((warning) => <div key={warning} className="reference-packing-warning">{warning}</div>)}
     </div>
   );
@@ -4000,6 +4003,13 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
             {pipeline.sceneContinuity.autoReview > 0 && <span>证据不足的镜头按独立镜头生成，不误用上一镜 Last；公共实体交由可用质检或人工质量闸门对照，不会逐镜暂停。</span>}
             {pipeline.sceneContinuity.manualReview > 0 && <span>人工明确标记待复核：{pipeline.sceneContinuity.entries.filter((entry) => entry.mode === "review" && entry.source === "manual").map((entry) => entry.shotCode).join("、")}。生图前将一次性列出，等待确认。</span>}
           </div>}
+          {pipeline.keyframeReadiness && (pipeline.keyframeReadiness.review > 0 || pipeline.keyframeReadiness.watch > 0) && <div className="pipeline-resume-audit">
+            <strong>整集关键帧可实现性预检 · 高品质分段模式付费前拦截</strong>
+            <span>需调整构图 {pipeline.keyframeReadiness.review} 镜 · 状态/空间关系重点核查 {pipeline.keyframeReadiness.watch} 镜</span>
+            {pipeline.keyframeReadiness.entries.map((entry) => <span key={entry.shotId}>
+              <b>{entry.shotCode} {entry.level === "review" ? "需先调整" : "重点核查"}：</b>{entry.issues.join("；")}
+            </span>)}
+          </div>}
           {pipeline.resumeAudit && (
             <div className="pipeline-resume-audit">
               <strong>续跑扫描 · 已保护现有成果</strong>
@@ -4020,6 +4030,13 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           </div>
           {pipeline.outputs.assemblyId && <a className="assembly-download" href={`#/assembly/${pipeline.outputs.assemblyId}`}>打开本集总装 ›</a>}
           {pipeline.error && <div className="pipeline-error"><b>{pipeline.error.code}</b>{pipeline.error.message}</div>}
+          {pipeline.keyframeBlocks?.length > 0 && <div className="pipeline-error" style={{ borderColor: "#8a6929", color: "#e8c77b" }}>
+            <b>待修复关键帧 {pipeline.keyframeBlocks.length} 镜 · 未算完成、不会进入生视频</b>
+            {pipeline.keyframeBlocks.map((block) => <span key={block.shotId}>
+              <a href={`#/shot/${block.shotId}`}>{block.shotCode}</a> · {block.category}：{block.reason}
+              <small>请修改分镜机位、逐格状态或资产参考；仅追加同一质检意见不会重复付费生图。修改后从检查点继续。</small>
+            </span>)}
+          </div>}
           {pipeline.skippedTasks.length > 0 && (
             <div className="pipeline-error" style={{ borderColor: "#8a6929", color: "#e8c77b" }}>
               <b>已自动跳过 {pipeline.skippedTasks.length} 项</b>

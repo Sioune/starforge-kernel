@@ -26,6 +26,8 @@ import { runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
 import { getKeyframeImageQc, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
+import { inspectKeyframeReadiness } from "../shots/keyframe-readiness.ts";
+import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
@@ -148,6 +150,9 @@ type PipelineState = {
   /** QC 技术故障只重试同一张已落盘候选，不重新付费生图。 */
   keyframeQcRetryAt?: string;
   keyframeHardFailure?: { shotId: string; category: string; consecutive: number; remediationSignature?: string };
+  /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
+  keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
+    inputSignature: string; blockedAt: string; candidateAssetId?: string }>;
   packaging?: {
     preparedAt: string;
     segmentIds: Partial<Record<RecapKind, string>>;
@@ -447,13 +452,19 @@ const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "SCENE_RELATION_REVIEW_REQUIRED",
   "KEYFRAME_UNDECLARED_NEW_CAST",
   "KEYFRAME_REMEDIATION_REQUIRED",
+  "KEYFRAME_COMPOSITION_REVIEW_REQUIRED",
+  "KEYFRAME_STRATEGY_CHANGE_REQUIRED",
   "KEYFRAME_HANDOFF_STALE",
 ]);
 
-function keyframeInputSignature(shot: Shot): string {
+export function keyframeInputSignature(shot: Shot): string {
   const relation = sceneRelation(shot.id);
+  const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+  delete spec.autoReview;
   return createHash("sha256").update(JSON.stringify({
-    prompt: shot.prompt, keyframePrompt: shot.keyframePrompt, panels: shot.keyframePanels, spec: shot.specJson,
+    prompt: shot.prompt,
+    keyframePrompt: shot.keyframePrompt.replace(/\n?【系统自动审核修正·开始】[\s\S]*?【系统自动审核修正·结束】\n?/gu, "").trim(),
+    panels: shot.keyframePanels, spec,
     references: listShotAssetRefs(shot.id).map((ref) => [ref.itemId, ref.resolvedAssetId]),
     relation: relation && [relation.mode, relation.previousShotId, relation.previousAssetId],
   })).digest("hex");
@@ -461,11 +472,37 @@ function keyframeInputSignature(shot: Shot): string {
 
 function keyframeFailureCategory(issues: string[]): string {
   const text = issues.join("；");
+  if (/接触|承托|托住|托在|船腹|连接关系|归属关系|两船并排/.test(text)) return "空间关系";
+  if (/通风口|风口|叶片|闭合|张开|开启|关闭|逐格状态|状态持续|遮蔽风道/.test(text)) return "状态演化";
   if (/身份|人物|角色|脸|发型|性别|持有人|分身/.test(text)) return "人物身份";
   if (/道具|尺寸|形制|密钥|材质/.test(text)) return "道具连续性";
   if (/场景|空间|地点|布景/.test(text)) return "场景连续性";
   if (/版式|四宫格|分格/.test(text)) return "画面版式";
   return "剧情状态";
+}
+
+function currentKeyframeBlocks(state: PipelineState, shots: Shot[]): NonNullable<PipelineState["keyframeBlocks"]> {
+  const blocks = { ...(state.keyframeBlocks ?? {}) };
+  const legacy = state.keyframeHardFailure;
+  const legacyShot = legacy && shots.find((shot) => shot.id === legacy.shotId);
+  if (legacyShot && !usableSelectedAsset(legacyShot.id, "image")
+    && legacy.remediationSignature === keyframeInputSignature(legacyShot)
+    && (legacy.consecutive >= 2 || ["空间关系", "状态演化"].includes(legacy.category))) {
+    blocks[legacyShot.id] ??= { ...keyframeBlock(legacyShot, legacy.category,
+      `此前${legacy.category}硬门禁连续 ${legacy.consecutive} 次未通过；输入未实质变化，禁止重复付费生图。`), blockedAt: "legacy" };
+  }
+  for (const shot of shots) {
+    if (blocks[shot.id] && (usableSelectedAsset(shot.id, "image")
+      || blocks[shot.id]!.inputSignature !== keyframeInputSignature(shot))) {
+      delete blocks[shot.id];
+    }
+  }
+  return blocks;
+}
+
+function keyframeBlock(shot: Shot, category: string, reason: string, candidateAssetId?: string) {
+  return { shotId: shot.id, shotCode: shot.code, category, reason,
+    inputSignature: keyframeInputSignature(shot), blockedAt: nowIso(), candidateAssetId };
 }
 
 function skippedTargetIds(state: PipelineState): Set<string> {
@@ -1308,22 +1345,59 @@ async function tickGenerationStage(
   const shots = listShots(row.episode_id);
   const state = pipelineState(row);
   if (capability === "image" && state.keyframeQcRetryAt && Date.now() < Date.parse(state.keyframeQcRetryAt)) return;
+  const keyframeBlocks = capability === "image" ? currentKeyframeBlocks(state, shots) : {};
+  if (capability === "image" && JSON.stringify(keyframeBlocks) !== JSON.stringify(state.keyframeBlocks ?? {})) {
+    updatePipeline(row, { state: { ...state, keyframeBlocks }, message: "检测到分镜输入或优选关键帧已变化，已重新评估待修复镜头" });
+    return;
+  }
   const oldSkippedKeyframe = capability === "image"
     ? Object.values(state.skippedTasks ?? {}).find((task) => task.stage === "generate-keyframes" && shots.some((shot) => shot.id === task.targetId && !usableSelectedAsset(shot.id, "image")))
     : undefined;
   if (oldSkippedKeyframe) throw new PipelineApiError("KEYFRAME_PREVIOUSLY_SKIPPED",
     `${oldSkippedKeyframe.label} 曾因「${oldSkippedKeyframe.code}」被跳过，但没有通过质检的优选关键帧。现在禁止将其计为阶段完成；请在任务清单中解除跳过，或人工优选合格关键帧后续跑。`);
   const skipped = skippedTargetIds(state);
+  const blockedDependency = (shot: Shot) => {
+    const relation = sceneRelation(shot.id);
+    return relation?.mode === "continuous" && Boolean(relation.previousShotId && keyframeBlocks[relation.previousShotId]);
+  };
   const relevantShots = capability === "image"
-    ? shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image") && !usableKeyframeCandidate(state, shot.id))
+    ? shots.filter((shot) => !skipped.has(shot.id) && !keyframeBlocks[shot.id] && !blockedDependency(shot)
+      && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image") && !usableKeyframeCandidate(state, shot.id))
     : shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video"));
   if (capability === "image" && !row.active_job_id) {
     const manualReviews = episodeSceneContinuityPlan(row.episode_id).entries
       .filter((entry) => entry.mode === "review" && entry.source === "manual" && relevantShots.some((shot) => shot.id === entry.shotId));
+    if (config.executionMode === "keyframe-gated" && manualReviews.length) {
+      const nextBlocks = { ...keyframeBlocks };
+      for (const entry of manualReviews) {
+        const candidate = relevantShots.find((shot) => shot.id === entry.shotId);
+        if (candidate) nextBlocks[candidate.id] = keyframeBlock(candidate, "场景承接",
+          "此镜已被人工标记为场景承接待复核；确认无缝承接、同场景非连续或新场景后再生成。");
+      }
+      updatePipeline(row, { state: { ...state, keyframeBlocks: nextBlocks },
+        message: `${manualReviews.length} 镜场景承接待复核（${manualReviews.map((entry) => entry.shotCode).join("、")}）已隔离；其余独立镜头继续。` });
+      return;
+    }
     if (manualReviews.length) throw new PipelineApiError("SCENE_RELATION_REVIEW_REQUIRED",
-      `整集场景承接预检发现 ${manualReviews.length} 处人工标记的待复核镜头（${manualReviews.map((entry) => entry.shotCode).join("、")}）。请确认后从检查点继续；自动判断证据不足的镜头不会逐镜卡住。`);
+      `整集场景承接预检发现 ${manualReviews.length} 处人工标记的待复核镜头（${manualReviews.map((entry) => entry.shotCode).join("、")}）。请确认后从检查点继续。`);
+    const compositionReviews = relevantShots.map((candidate) => ({ shot: candidate,
+      readiness: inspectKeyframeReadiness(candidate, planShotReferences(candidate.id, "image").references) }))
+      .filter((entry) => entry.readiness.level === "review");
+    if (config.executionMode === "keyframe-gated" && compositionReviews.length) {
+      const nextBlocks = { ...keyframeBlocks };
+      for (const entry of compositionReviews) nextBlocks[entry.shot.id] = keyframeBlock(entry.shot,
+        entry.readiness.stateTransition ? "状态构图" : "空间构图", entry.readiness.issues.join("；"));
+      updatePipeline(row, {
+        state: { ...state, keyframeBlocks: nextBlocks },
+        message: `付费前发现 ${compositionReviews.length} 镜构图冲突（${compositionReviews.map((entry) => entry.shot.code).join("、")}），已逐镜隔离；其余独立镜头继续，不会把隔离镜头计为完成。`,
+      });
+      return;
+    }
   }
-  const complete = shots.length - relevantShots.length;
+  const complete = capability === "image"
+    ? shots.filter((candidate) => usableSelectedAsset(candidate.id, "video") || usableSelectedAsset(candidate.id, "image")
+      || usableKeyframeCandidate(state, candidate.id)).length
+    : shots.length - relevantShots.length;
   updatePipeline(row, { progress: progressFor(row.stage, complete, shots.length) });
   const activeShot = (row.active_job_id || state.pendingVideoIdentityQcAssetId) && state.activeTargetId
     ? getShot(state.activeTargetId)
@@ -1339,6 +1413,16 @@ async function tickGenerationStage(
   const shot = activeShot ?? relevantShots[0];
   if (!shot) {
     if (capability === "image") {
+      const blocked = Object.values(keyframeBlocks);
+      const waiting = shots.filter((candidate) => blockedDependency(candidate) && !usableSelectedAsset(candidate.id, "image"));
+      if (blocked.length || waiting.length) {
+        updatePipeline(row, {
+          status: "attention", activeJobId: null, state: clearActiveState(row, state),
+          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。其余独立镜头已处理；修改分镜机位/状态参考后从检查点继续。`,
+          error: { code: "KEYFRAME_REPAIR_REQUIRED", message: "仍有未通过的关键帧镜头；关键帧阶段不得判为完成，也不会进入生视频。" },
+        });
+        return;
+      }
       if (shouldStopAtKeyframeGate(config.executionMode ?? "end-to-end", config.runScope ?? "production")) {
         const selected = shots.filter((candidate) => usableSelectedAsset(candidate.id, "image")).length;
         const candidates = shots.filter((candidate) => usableKeyframeCandidate(state, candidate.id)).length;
@@ -1361,10 +1445,11 @@ async function tickGenerationStage(
     return;
   }
   if (capability === "image" && !row.active_job_id && state.keyframeHardFailure?.shotId === shot.id
-    && state.keyframeHardFailure.consecutive >= 2) {
+    && (state.keyframeHardFailure.consecutive >= 2 || ["空间关系", "状态演化"].includes(state.keyframeHardFailure.category))) {
     if (state.keyframeHardFailure.remediationSignature === keyframeInputSignature(shot)) {
-      throw new PipelineApiError("KEYFRAME_REMEDIATION_REQUIRED",
-        `${shot.code} 同类硬错误已连续出现 ${state.keyframeHardFailure.consecutive} 次；人物资产、分镜规划、提示词或上一镜优选图尚未改变，拒绝再次付费生图。请先修正输入再续跑。`);
+       throw new PipelineApiError(["空间关系", "状态演化"].includes(state.keyframeHardFailure.category)
+        ? "KEYFRAME_STRATEGY_CHANGE_REQUIRED" : "KEYFRAME_REMEDIATION_REQUIRED",
+        `${shot.code} ${state.keyframeHardFailure.category}硬错误已出现 ${state.keyframeHardFailure.consecutive} 次；分镜机位、关系参考或正式资产尚未实质改变，拒绝再次付费生图。仅追加自动质检文字不算策略改变。`);
     }
     updatePipeline(row, { state: { ...state, keyframeHardFailure: undefined }, message: `${shot.code} 输入已调整，允许重新生成并重新质检` });
   }
@@ -1400,10 +1485,14 @@ async function tickGenerationStage(
     if (capability === "image") {
       const coverageIssue = keyframeAssetCoverageIssue(shot);
       if (coverageIssue) {
-        throw new PipelineApiError(
-          "KEYFRAME_ASSET_COVERAGE_BLOCKED",
-          `${shot.code} 生成前资产覆盖检查未通过：${coverageIssue}。请先补齐挂载资产，再从检查点继续。`,
-        );
+        if (config.executionMode === "keyframe-gated") {
+          updatePipeline(row, { state: { ...state, keyframeBlocks: {
+            ...keyframeBlocks, [shot.id]: keyframeBlock(shot, "资产覆盖", coverageIssue),
+          } }, message: `${shot.code} 资产覆盖未通过，已隔离此镜；其他独立镜头继续。` });
+          return;
+        }
+        throw new PipelineApiError("KEYFRAME_ASSET_COVERAGE_BLOCKED",
+          `${shot.code} 生成前资产覆盖检查未通过：${coverageIssue}。请先补齐挂载资产，再从检查点继续。`);
       }
     }
     if (capability === "video" && config.autoReviewEnabled !== false) {
@@ -1426,7 +1515,7 @@ async function tickGenerationStage(
     }
     const options = capability === "video" && config.videoProfileId === "video-jimeng-browser"
       ? { browserModel: config.jimengModel }
-      : {};
+      : capability === "image" ? { enforceKeyframeReadiness: config.executionMode === "keyframe-gated" } : {};
     updatePipeline(row, {
       state: { ...state, activeAction: capability === "image" ? "keyframe-image" : "video", activeTargetId: shot.id },
       message: capability === "image" ? `正在生成 ${shot.code} 关键帧总图` : `正在生成 ${shot.code} 视频（${config.jimengModel}）`,
@@ -1559,8 +1648,11 @@ async function tickGenerationStage(
           ...pipelineState(row),
           keyframeHardFailure: { shotId: shot.id, category, consecutive, remediationSignature: keyframeInputSignature(latestShot) },
         } });
-        throw new PipelineApiError(consecutive >= 2 ? "KEYFRAME_REPEAT_HARD_GATE" : "KEYFRAME_IMAGE_REVIEW_FAILED",
-          `${shot.code} 关键帧总图${category}硬门禁连续 ${consecutive} 次未通过；${consecutive >= 2 ? "已停止继续付费生图，请先修正输入再续跑" : "将按审核意见重新尝试一次"}：${reason}`);
+        const needsStrategyChange = category === "空间关系" || category === "状态演化";
+        throw new PipelineApiError(needsStrategyChange ? "KEYFRAME_STRATEGY_CHANGE_REQUIRED"
+          : consecutive >= 2 ? "KEYFRAME_REPEAT_HARD_GATE" : "KEYFRAME_IMAGE_REVIEW_FAILED",
+          `${shot.code} 关键帧总图${category}硬门禁连续 ${consecutive} 次未通过；${needsStrategyChange || consecutive >= 2
+            ? "已停止继续付费生图，请修改机位规划或关系参考后续跑" : "将按审核意见重新尝试一次"}：${reason}`);
       }
       if (qc.status === "warning") {
         updatePipeline(row, { message: `${shot.code} 关键帧硬门禁通过，存在非阻断构图提醒，正在自动优选` });
@@ -2203,6 +2295,12 @@ export function resumeEpisodePipeline(
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。
   const scanned = auditEpisodeProgress(episodeId, "continue");
+  const currentShots = listShots(episodeId);
+  const preservedBlocks = currentKeyframeBlocks(state, currentShots);
+  const resumedState: PipelineState = { ...scanned.state,
+    keyframeBlocks: preservedBlocks, keyframeCandidates: state.keyframeCandidates,
+    keyframeHardFailure: state.keyframeHardFailure,
+  };
   if (activeJobId) {
     const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", activeJobId);
     if (!active || active.status === "failed" || active.status === "cancelled"
@@ -2220,7 +2318,7 @@ export function resumeEpisodePipeline(
   updatePipeline(row, {
     status: "running",
     stage: keepActive ? row.stage : scanned.stage,
-    state: keepActive ? state : scanned.state,
+    state: keepActive ? { ...state, keyframeBlocks: preservedBlocks } : resumedState,
     activeJobId: keepActive ? activeJobId : null,
     progress: keepActive ? row.progress : scanned.progress,
     message: reconciledMessage || (keepActive ? `从检查点继续：${STAGE_LABELS[row.stage]}` : scanned.message),
@@ -2268,7 +2366,10 @@ export function getEpisodePipeline(episodeId: string) {
   const videoPrompts = shots.filter((shot) => shot.videoPrompt.trim()).length;
   const videos = shots.filter((shot) => usableSelectedAsset(shot.id, "video")).length;
   const assetsReady = items.filter(approvedAssetItemReady).length;
+  const readinessEntries = shots.map((shot) => ({ shotId: shot.id, shotCode: shot.code,
+    ...inspectKeyframeReadiness(shot, planShotReferences(shot.id, "image").references) }));
   const state = pipelineState(row);
+  const keyframeBlocks = Object.values(currentKeyframeBlocks(state, shots)).sort((a, b) => a.shotCode.localeCompare(b.shotCode));
   const legacyVideoCompletion = row.stage === "completed" && state.completionTarget !== "subtitled-final";
   const allVideosReady = shots.length > 0 && videos >= shots.length;
   const reportedProgress = legacyVideoCompletion
@@ -2293,8 +2394,14 @@ export function getEpisodePipeline(episodeId: string) {
     error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
     activeJobId: row.active_job_id,
     skippedTasks: Object.values(state.skippedTasks ?? {}).sort((a, b) => a.skippedAt.localeCompare(b.skippedAt)),
-    partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0),
+    keyframeBlocks,
+    partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0 || keyframeBlocks.length > 0),
     sceneContinuity: episodeSceneContinuityPlan(episodeId),
+    keyframeReadiness: {
+      review: readinessEntries.filter((entry) => entry.level === "review").length,
+      watch: readinessEntries.filter((entry) => entry.level === "watch").length,
+      entries: readinessEntries.filter((entry) => entry.level !== "normal"),
+    },
     keyframePhaseComplete: state.completionTarget === "keyframes" || row.stage === "keyframe-review",
     finalComplete: state.completionTarget === "subtitled-final",
     resumeAudit: state.resumeAudit ?? null,
@@ -2507,6 +2614,20 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     }
 
     if (NON_RETRYABLE_TARGET_ERRORS.has(code)) {
+      const config = pipelineConfig(latest);
+      const blockedShot = targetId ? getShot(targetId) : undefined;
+      if (latest.stage === "generate-keyframes" && config.executionMode === "keyframe-gated"
+        && blockedShot && !usableSelectedAsset(blockedShot.id, "image")) {
+        const nextBlocks = { ...currentKeyframeBlocks(state, listShots(latest.episode_id)),
+          [blockedShot.id]: keyframeBlock(blockedShot, state.keyframeHardFailure?.category ?? code, message) };
+        updatePipeline(latest, {
+          status: "running", activeJobId: null,
+          state: { ...clearActiveState(latest, state), keyframeBlocks: nextBlocks },
+          message: `${blockedShot.code} 已隔离待修复；候选图保留但未优选，其余独立镜头继续。${message}`,
+          error: null,
+        });
+        return { did: true, pipelineId: latest.id, detail: `keyframe quarantined: ${code}` };
+      }
       updatePipeline(latest, {
         status: "attention",
         ...(["KEYFRAME_REPEAT_HARD_GATE", "KEYFRAME_HANDOFF_STALE"].includes(code)
