@@ -55,6 +55,7 @@ run(process.execPath, [
   "src/pipeline/episode-pipeline.test.ts",
   "src/episodes/episode-management.test.ts",
   "src/assembly/subtitles.test.ts",
+  "src/assembly/advisor.test.ts",
   "src/assembly/character-labels.test.ts",
   "src/assembly/recap.test.ts",
 ]);

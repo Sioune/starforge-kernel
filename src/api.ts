@@ -152,7 +152,7 @@ import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHea
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline,
-  previewEpisodePipelineResume, resetEpisodePipeline, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
 } from "./pipeline/episode-pipeline.ts";
 import { getProjectDashboard } from "./projects/project-dashboard.ts";
@@ -796,8 +796,25 @@ api.post("/episodes/:id/pipeline/resume", async (c) => {
     return c.json({ ok: true, pipeline }, 202);
   } catch (error) {
     const coded = error as Error & { code?: string };
-    const conflict = coded.code === "PIPELINE_MODE_CHANGED" || coded.code === "PIPELINE_KEYFRAME_APPROVAL_REQUIRED";
+    const conflict = coded.code === "PIPELINE_MODE_CHANGED" || coded.code === "PIPELINE_KEYFRAME_APPROVAL_REQUIRED"
+      || coded.code === "DIRECTOR_ADVICE_PENDING";
     return fail(c as never, conflict ? 409 : 400, coded.code ?? "PIPELINE_RESUME_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/pipeline/director-advice/:adviceId/resolve", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { choice?: unknown; note?: unknown };
+  if (body.choice !== "keep") {
+    return fail(c as never, 400, "DIRECTOR_DECISION_INVALID", "请明确选择保留；已修改总装的建议应从检查点继续并重新审片");
+  }
+  try {
+    return c.json({ ok: true, pipeline: resolveDirectorAdvice(episode.id, c.req.param("adviceId"),
+      body.choice, String(body.note ?? "")) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 409, coded.code ?? "DIRECTOR_DECISION_FAILED", coded.message || String(error));
   }
 });
 

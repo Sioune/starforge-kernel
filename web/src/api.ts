@@ -138,6 +138,12 @@ export type EpisodePipeline = {
   }>;
   keyframeBlocks: Array<{ shotId: string; shotCode: string; category: string; reason: string;
     inputSignature: string; blockedAt: string; candidateAssetId?: string }>;
+  directorReview: null | { assemblyId: string; runKey: string; edlHash: string;
+    pending: Array<{ id: string; action: string; shotCode: string; instruction: string; reason: string }>;
+    decisions: Record<string, { choice: "keep"; note: string; decidedAt: string }> };
+  directorWarnings: Array<{ shotCode: string; action: string; instruction: string; reason: string;
+    status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved";
+    originalAssetId?: string; newAssetId?: string }>;
   partialCompletion: boolean;
   sceneContinuity: {
     total: number; continuous: number; sameLocation: number; newScene: number;
@@ -974,6 +980,8 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/cancel`),
   resumeEpisodePipeline: (id: string, executionMode?: "keyframe-gated" | "end-to-end") =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, executionMode ? { executionMode } : {}),
+  resolveDirectorAdvice: (episodeId: string, adviceId: string, choice: "keep", note: string) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${episodeId}/pipeline/director-advice/${adviceId}/resolve`, { choice, note }),
   retrySkippedKeyframe: (episodeId: string, shotId: string) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${episodeId}/pipeline/skipped-keyframes/${shotId}/retry`),
   resetEpisodePipeline: (id: string, body: {

@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
-import { getAsset, getDrama, getEpisode, getShot, listShots, selectedAssets, type Shot } from "../domain.ts";
+import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { cancelQueuedJob } from "../engine/runner.ts";
+import { createJob, getJobExecution } from "../engine/runner.ts";
 import { getProfile } from "../providers/registry.ts";
 import {
   approveAssetDesignBrief,
@@ -21,6 +22,7 @@ import {
   queueAssemblyRender,
   resyncAssembly,
   runQc,
+  saveAssembly,
 } from "../assembly/assembly.ts";
 import { runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
@@ -29,6 +31,7 @@ import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-contin
 import { inspectKeyframeReadiness } from "../shots/keyframe-readiness.ts";
 import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
+import { KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
@@ -136,6 +139,20 @@ type PipelineState = {
   directorRunKey?: string;
   directorApplied?: number;
   directorSkipped?: number;
+  directorWarnings?: Array<{ shotCode: string; action: string; instruction: string; reason: string;
+    status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved";
+    originalAssetId?: string; newAssetId?: string }>;
+  directorRegeneration?: {
+    tasks: Array<{ shotId: string; shotCode: string; instructions: string[]; originalAssetId: string }>;
+    index: number;
+  };
+  directorReview?: {
+    assemblyId: string;
+    runKey: string;
+    edlHash: string;
+    pending: Array<{ id: string; action: string; shotCode: string; instruction: string; reason: string }>;
+    decisions: Record<string, { choice: "keep"; note: string; decidedAt: string }>;
+  };
   masterRenderId?: string;
   subtitleTrackId?: string;
   deliveryQc?: {
@@ -150,6 +167,8 @@ type PipelineState = {
   /** QC 技术故障只重试同一张已落盘候选，不重新付费生图。 */
   keyframeQcRetryAt?: string;
   keyframeHardFailure?: { shotId: string; category: string; consecutive: number; remediationSignature?: string };
+  keyframeRemediationAttempts?: Record<string, { inputSignature: string; attempts: number; lastError?: string }>;
+  keyframeRemediationJob?: { shotId: string; inputSignature: string; jobId: string };
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
   keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
     inputSignature: string; blockedAt: string; candidateAssetId?: string }>;
@@ -503,6 +522,109 @@ function currentKeyframeBlocks(state: PipelineState, shots: Shot[]): NonNullable
 function keyframeBlock(shot: Shot, category: string, reason: string, candidateAssetId?: string) {
   return { shotId: shot.id, shotCode: shot.code, category, reason,
     inputSignature: keyframeInputSignature(shot), blockedAt: nowIso(), candidateAssetId };
+}
+
+function keyframeRemediationEvidence(shotId: string, fallback: string): string {
+  const latest = get<{ report_json: string }>(
+    `SELECT q.report_json FROM keyframe_image_qc q JOIN assets a ON a.id=q.asset_id
+      WHERE q.shot_id=? AND q.status='failed' ORDER BY q.updated_at DESC LIMIT 1`, shotId);
+  const report = fromJson<{ feedback?: string; hardIssues?: string[]; summary?: string }>(latest?.report_json ?? "{}", {});
+  return [fallback, report.feedback, ...(report.hardIssues ?? []), report.summary].filter(Boolean).join("；");
+}
+
+/** 付费生图被硬门禁挡住时，先限次重写四格机位/状态，而不是原样续跑或只追加审核文字。 */
+function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipelineConfig,
+  blocks: NonNullable<PipelineState["keyframeBlocks"]>): boolean {
+  const state = pipelineState(row);
+  const active = state.keyframeRemediationJob;
+  const attempts = { ...(state.keyframeRemediationAttempts ?? {}) };
+  if (active) {
+    const execution = getJobExecution(active.jobId);
+    const shot = getShot(active.shotId);
+    if (execution && (execution.job.status === "queued" || execution.job.status === "running")) {
+      updatePipeline(row, { message: `${shot?.code ?? "分镜"} 正在自动重规划四格关键帧；尚未再次付费生图` });
+      return true;
+    }
+    let failure = "";
+    if (!execution || !shot) failure = "修复任务或分镜不存在";
+    else if (execution.job.status !== "succeeded") failure = execution.job.error?.message ?? "修复任务未成功";
+    else {
+      const output = execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "";
+      const parsed = parseShotPromptOutput(shot.id, "keyframe", output, execution.job.profileLabel);
+      if (!parsed.ok) failure = parsed.error.message;
+      else {
+        const panels = parsed.result.panels ?? [];
+        const changedPanels = JSON.stringify(panels.map((panel) => panel.description.trim()))
+          !== JSON.stringify(shot.keyframePanels.map((panel) => panel.description.trim()));
+        if (!changedPanels || panels.length !== 4) failure = "新方案未实质改变四格画面规划，拒绝重复付费生图";
+        else if (keyframeInputSignature(shot) !== active.inputSignature) failure = "修复任务执行期间分镜输入已改变；旧结果不再适用";
+        else {
+          const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+          delete spec.autoReview;
+          const saved = updateShot(shot.id, { keyframePrompt: parsed.result.prompt,
+            keyframePanels: panels.map((panel, index) => ({
+              position: panel.position ?? ["左上", "右上", "左下", "右下"][index]!,
+              role: panel.role ?? ["First", "过渡1", "过渡2", "Last"][index]!,
+              description: panel.description,
+            })), specJson: toJson(spec) });
+          if (!saved || keyframeInputSignature(saved) === active.inputSignature) failure = "新方案未改变生成输入";
+          else {
+            const nextBlocks = { ...blocks };
+            delete nextBlocks[shot.id];
+            updatePipeline(row, { activeJobId: null, state: {
+              ...state, keyframeBlocks: nextBlocks, keyframeRemediationAttempts: attempts,
+              keyframeRemediationJob: undefined,
+              keyframeHardFailure: state.keyframeHardFailure?.shotId === shot.id ? undefined : state.keyframeHardFailure,
+            }, message: `${shot.code} 已自动重规划四格机位与剧情状态；输入实质改变，开始重新预检，合格后才允许生图` });
+            return true;
+          }
+        }
+      }
+    }
+    attempts[active.shotId] = { ...attempts[active.shotId]!, lastError: failure };
+    const failedBlock = blocks[active.shotId];
+    const nextBlocks = failedBlock ? { ...blocks, [active.shotId]: { ...failedBlock,
+      reason: `${failedBlock.reason}；自动重规划未通过：${failure}` } } : blocks;
+    updatePipeline(row, { activeJobId: null, state: { ...state, keyframeBlocks: nextBlocks, keyframeRemediationAttempts: attempts,
+      keyframeRemediationJob: undefined }, message: `${shot?.code ?? "分镜"} 自动重规划未通过：${failure}；保留原输入与关键帧阻断` });
+    return true;
+  }
+
+  const target = Object.values(blocks).find((block) =>
+    !["资产覆盖", "场景承接"].includes(block.category)
+    && (attempts[block.shotId]?.attempts ?? 0) < 1);
+  if (!target) return false;
+  const shot = getShot(target.shotId);
+  if (!shot) return false;
+  const prepared = prepareShotPromptRequest(shot.id, "keyframe");
+  const recordFailure = (reason: string) => {
+    attempts[shot.id] = { inputSignature: target.inputSignature, attempts: 1, lastError: reason };
+    updatePipeline(row, { state: { ...state, keyframeBlocks: { ...blocks, [shot.id]: { ...target,
+      reason: `${target.reason}；自动重规划无法启动：${reason}` } }, keyframeRemediationAttempts: attempts },
+      message: `${shot.code} 自动重规划无法启动：${reason}；保留质量闸门` });
+  };
+  if (!prepared.ok) { recordFailure(prepared.error.message); return true; }
+  const request = [prepared.request.prompt,
+    "# 关键帧硬门禁自动修复（必须真正改变四格内容、机位或状态安排）",
+    `${target.shotCode} 上一版已被否决：${keyframeRemediationEvidence(shot.id, target.reason)}`,
+    "请重新规划四格的可见主体、机位和逐格状态，使原先冲突的剧情目标都能看见。",
+    "不要只在原提示词末尾追加警告，也不要复述审核意见；输出完整、可直接生成的四格 JSON。",
+    "保持人物/道具正式资产身份与尺寸、原始剧情和 2×2 版式。若两项视觉目标争夺同一格，应重新分配四格机位与主体。",
+  ].join("\n\n");
+  const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
+    profileId: config.textProfileId,
+    idempotencyKey: `keyframe-strategy:${row.run_id}:${shot.id}:${target.inputSignature}`,
+    request: { prompt: request, options: { taskRole: "keyframe-prompt-writing",
+      codexSystemPrompt: prepared.request.systemPrompt,
+      codexOutputSchema: KEYFRAME_PROMPT_OUTPUT_SCHEMA,
+      promptTarget: "keyframe", autoApplyPrompt: false } },
+  });
+  if (!created.ok) { recordFailure(created.error.message); return true; }
+  attempts[shot.id] = { inputSignature: target.inputSignature, attempts: 1 };
+  updatePipeline(row, { activeJobId: created.job.id, state: { ...state, keyframeRemediationAttempts: attempts,
+    keyframeRemediationJob: { shotId: shot.id, inputSignature: target.inputSignature, jobId: created.job.id } },
+  message: `${shot.code} 关键帧硬门禁已触发自动机位/状态重规划；先执行文本任务，不会原样重复付费生图` });
+  return true;
 }
 
 function skippedTargetIds(state: PipelineState): Set<string> {
@@ -1350,6 +1472,10 @@ async function tickGenerationStage(
     updatePipeline(row, { state: { ...state, keyframeBlocks }, message: "检测到分镜输入或优选关键帧已变化，已重新评估待修复镜头" });
     return;
   }
+  if (capability === "image" && state.keyframeRemediationJob) {
+    tickKeyframeStrategyRemediation(row, config, keyframeBlocks);
+    return;
+  }
   const oldSkippedKeyframe = capability === "image"
     ? Object.values(state.skippedTasks ?? {}).find((task) => task.stage === "generate-keyframes" && shots.some((shot) => shot.id === task.targetId && !usableSelectedAsset(shot.id, "image")))
     : undefined;
@@ -1416,6 +1542,7 @@ async function tickGenerationStage(
       const blocked = Object.values(keyframeBlocks);
       const waiting = shots.filter((candidate) => blockedDependency(candidate) && !usableSelectedAsset(candidate.id, "image"));
       if (blocked.length || waiting.length) {
+        if (blocked.length && tickKeyframeStrategyRemediation(row, config, keyframeBlocks)) return;
         updatePipeline(row, {
           status: "attention", activeJobId: null, state: clearActiveState(row, state),
           message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。其余独立镜头已处理；修改分镜机位/状态参考后从检查点继续。`,
@@ -1710,32 +1837,138 @@ async function tickTechnicalTrim(row: PipelineRow): Promise<void> {
   );
 }
 
-async function tickDirectorReview(row: PipelineRow): Promise<void> {
+async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
+  const state = pipelineState(row);
+  const plan = state.directorRegeneration!;
+  const task = plan.tasks[plan.index];
+  if (!task) {
+    const failed = (state.directorWarnings ?? []).filter((item) => item.status === "failed" || item.status === "unresolved").length;
+    advance(row, "assembly-qc", `导演建议已自动处理；${failed} 项未能自动落地，已列入人工验收提醒，继续总装 QC`,
+      { ...state, directorRegeneration: undefined });
+    return;
+  }
+  const mark = (status: "regenerated" | "failed", reason: string, newAssetId?: string) => {
+    const warnings = (pipelineState(row).directorWarnings ?? []).map((item) => item.shotCode === task.shotCode
+      && item.status === "regenerating" ? { ...item, status, reason: `${item.reason}；${reason}`, newAssetId } : item);
+    updatePipeline(row, { activeJobId: null, state: { ...pipelineState(row), directorWarnings: warnings,
+      directorRegeneration: { ...plan, index: plan.index + 1 } },
+    message: `${task.shotCode} ${status === "regenerated" ? "已自动重生成并替换总装片段" : "自动重生成未成功，保留原优选视频"}；${reason}` });
+  };
+  if (!row.active_job_id) {
+    const shot = getShot(task.shotId);
+    if (!shot || !state.assemblyId || !selectedAssets(task.shotId, "image")) {
+      mark("failed", "分镜或优选关键帧不存在，无法发起视频重生成");
+      return;
+    }
+    const prompt = `${shot.videoPrompt}\n\n【AI 总装导演返工指令｜本次生成必须解决】\n${task.instructions.map((item, index) => `${index + 1}. ${item}`).join("\n")}\n保持原分镜剧情、角色与道具设定，并在新视频中实际修正上述问题。`;
+    try {
+      const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/shots/${shot.id}/generate`, {
+        capability: "video", profileId: config.videoProfileId, prompt,
+        options: config.videoProfileId === "video-jimeng-browser" ? { browserModel: config.jimengModel } : {},
+      });
+      updatePipeline(row, { activeJobId: activeJobIdFrom(queued), message: `${task.shotCode} 正在按总装导演建议重生成视频（每镜最多一次）` });
+    } catch (error) {
+      mark("failed", error instanceof Error ? error.message : String(error));
+    }
+    return;
+  }
+  try {
+    const { job } = await apiCall<{ job: PipelineJob }>(baseUrl, "GET", `/api/jobs/${row.active_job_id}`);
+    if (job.status === "queued" || job.status === "running") {
+      updatePipeline(row, { message: `${task.shotCode} 导演返工视频生成中` });
+      return;
+    }
+    ensureSucceededJob(job);
+    const asset = job.output?.assetId ? getAsset(job.output.assetId) : undefined;
+    if (!asset?.path || !existsSync(asset.path)) throw new Error("重生成任务缺少有效视频文件");
+    if (config.videoIdentityQcEnabled === true) {
+      const qc = await runVideoIdentityQc(task.shotId, asset.id, { profileId: config.textProfileId });
+      if (qc.status !== "passed") throw new Error(`新视频身份 QC 未通过：${qc.report?.summary ?? qc.error?.message ?? qc.status}`);
+    }
+    const assembly = state.assemblyId ? getAssembly(state.assemblyId) : undefined;
+    if (!assembly) throw new Error("总装不存在，未替换原优选片");
+    if (selectedAssets(task.shotId, "video")?.id === asset.id
+      && assembly.clips.filter((clip) => clip.shotId === task.shotId).every((clip) => clip.assetId === asset.id)) {
+      mark("regenerated", "已恢复重启前完成的总装替换，请对照原片验收", asset.id);
+      return;
+    }
+    const clips = assembly.clips.map((clip) => {
+      if (clip.shotId !== task.shotId) return clip;
+      const sourceOutMs = Math.max(400, Math.min(asset.durationMs ?? clip.sourceOutMs, clip.sourceOutMs));
+      const sourceInMs = Math.min(clip.sourceInMs, sourceOutMs - 400);
+      return { ...clip, assetId: asset.id, sourceInMs, sourceOutMs };
+    });
+    run("BEGIN IMMEDIATE");
+    try {
+      if (!selectAsset(task.shotId, asset.id)) throw new Error("新视频无法设为优选");
+      const saved = saveAssembly(assembly.id, { clips, historyReason: `AI 总装导演自动重生成 ${task.shotCode}` });
+      if (!saved.ok) throw new Error(saved.error);
+      run("COMMIT");
+    } catch (error) {
+      run("ROLLBACK");
+      throw error;
+    }
+    mark("regenerated", "新视频已写入总装，请对照原片验收", asset.id);
+  } catch (error) {
+    mark("failed", error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
   let state = pipelineState(row);
   if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
+  if (state.directorRegeneration) return tickDirectorRegeneration(baseUrl, row, config);
   if (pipelineConfig(row).automationMode === "deepseek") {
     advance(row, "assembly-qc", "DeepSeek 模式不启用需要视觉证据的 Codex 总装导演；已跳过 AI 审片并继续总装 QC。", state);
     return;
   }
-  if (!state.directorRunKey || !state.directorRunKey.includes(":safe-director-v2:")) {
+  if (!state.directorRunKey || !state.directorRunKey.includes(":auto-director-v3:")) {
     // started_at 每次“重新启动整条流水线”都会更新；同一运行中断恢复时保持不变，
     // 因而既不会重复应用同一轮剪辑，也不会错误复用上一次生产运行的导演结果。
-    state = { ...state, directorRunKey: `${row.id}:safe-director-v2:${row.started_at ?? row.created_at}` };
+    const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", state.assemblyId)?.edl_json;
+    if (!edlJson) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装 EDL 不存在，无法建立导演审片任务");
+    const edlHash = createHash("sha256").update(edlJson).digest("hex").slice(0, 12);
+    state = { ...state, directorRunKey: `${row.id}:auto-director-v3:${row.started_at ?? row.created_at}:${edlHash}` };
     updatePipeline(row, { state, message: "已建立幂等导演审片任务，等待 Codex 安全分析" });
     return;
   }
   updatePipeline(row, { message: "AI 总装导演正在逐镜检查连贯性、节奏拖沓、精神重复与语音保护" });
-  const result = await runSafeAssemblyDirector(state.assemblyId, state.directorRunKey);
+  const result = await runSafeAssemblyDirector(state.assemblyId, state.directorRunKey, { allowRisky: true });
   if (!result.ok) throw new PipelineApiError("ASSEMBLY_DIRECTOR_FAILED", result.error);
   const nextState: PipelineState = {
     ...state,
     directorApplied: result.summary.applied.length,
     directorSkipped: result.summary.skipped.length,
   };
+  const assembly = getAssembly(state.assemblyId);
+  if (!assembly) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "导演建议落档后找不到总装 EDL");
+  const tasks = new Map<string, { shotId: string; shotCode: string; instructions: string[]; originalAssetId: string }>();
+  const warnings: NonNullable<PipelineState["directorWarnings"]> = (result.summary.reviewWarnings ?? []).map((item) => ({
+    ...item, status: "applied-risk" as const,
+  }));
+  for (const item of result.summary.skipped) {
+    const clip = assembly.clips.find((candidate) => candidate.shotCode === item.shotCode);
+    const original = clip ? selectedAssets(clip.shotId, "video") : undefined;
+    if (!clip || !original) {
+      warnings.push({ ...item, status: "unresolved" });
+      continue;
+    }
+    const task = tasks.get(clip.shotId) ?? { shotId: clip.shotId, shotCode: item.shotCode,
+      instructions: [], originalAssetId: original.id };
+    task.instructions.push(item.instruction);
+    tasks.set(clip.shotId, task);
+    warnings.push({ ...item, status: "regenerating", originalAssetId: original.id });
+  }
+  nextState.directorWarnings = warnings;
+  if (tasks.size > 0) {
+    updatePipeline(row, { state: { ...nextState, directorRegeneration: { tasks: [...tasks.values()], index: 0 } },
+      message: `AI 导演已应用 ${result.summary.applied.length} 项；${tasks.size} 镜无法直接剪辑，正在限次自动重生成，风险留待人工验收。` });
+    return;
+  }
   advance(
     row,
     "assembly-qc",
-    `AI 导演检查完成：安全执行 ${result.summary.applied.length} 项，保护性跳过 ${result.summary.skipped.length} 项；开始总装 QC`,
+    `AI 导演检查完成：已应用 ${result.summary.applied.length} 项，另有 ${warnings.length} 项风险/未落地提醒；继续总装 QC`,
     nextState,
   );
 }
@@ -2257,7 +2490,9 @@ export function resumeEpisodePipeline(
       );
     }
   }
-  if (storedConfig.runScope === "assembly") {
+  if (storedConfig.runScope === "assembly"
+    && !(["attention", "paused"].includes(row.status) && row.stage === "director-review"
+      && (pipelineState(row).directorReview || pipelineState(row).directorRegeneration))) {
     return startAssemblyAutomation(episodeId, { ...storedConfig, executionMode: requestedMode });
   }
   const projectMode = resolveAutomationMode(getDrama(getEpisode(episodeId)?.dramaId ?? "")?.enginePreferences);
@@ -2292,6 +2527,34 @@ export function resumeEpisodePipeline(
     state = { ...state, retryAttempts };
     delete state.keyframeQcRetryAt;
   }
+  if (["attention", "paused"].includes(row.status) && row.stage === "director-review" && state.directorRegeneration) {
+    updatePipeline(row, { status: "running", stage: "director-review", state, activeJobId,
+      message: "已从检查点继续 AI 总装导演自动返工；不会重复提交已排队的生视频任务。", error: null, finishedAt: null });
+    return getEpisodePipeline(episodeId);
+  }
+  if (["attention", "paused"].includes(row.status) && row.stage === "director-review" && state.directorReview) {
+    const review = state.directorReview;
+    const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", review.assemblyId)?.edl_json;
+    if (!edlJson) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装 EDL 不存在，无法继续导演审片");
+    const changed = createHash("sha256").update(edlJson).digest("hex") !== review.edlHash;
+    if (changed) {
+      const scanned = auditEpisodeProgress(episodeId, "continue");
+      const stage = BASE_PROGRESS[scanned.stage] < BASE_PROGRESS["director-review"] ? scanned.stage : "director-review";
+      updatePipeline(row, { status: "running", stage,
+        state: { ...state, directorRunKey: undefined, directorReview: undefined, resumeAudit: scanned.audit },
+        activeJobId: null, progress: BASE_PROGRESS[stage],
+        message: "总装 EDL 已修改；旧导演建议不再有效，正在基于新剪辑重新审片。", error: null, finishedAt: null });
+      return getEpisodePipeline(episodeId);
+    }
+    const unresolved = review.pending.filter((item) => !review.decisions[item.id]);
+    if (unresolved.length > 0) throw new PipelineApiError("DIRECTOR_ADVICE_PENDING",
+      `还有 ${unresolved.length} 项导演建议未处理（${unresolved.map((item) => item.shotCode).join("、")}）。请逐项处理或明确保留；也可修改总装 EDL 后重新审片。`);
+    updatePipeline(row, { status: "running", stage: "assembly-qc", state,
+      activeJobId: null, progress: BASE_PROGRESS["assembly-qc"],
+      message: `导演建议已逐项确认：自动应用 ${state.directorApplied ?? 0} 项，明确保留 ${review.pending.length} 项；继续总装 QC。`,
+      error: null, finishedAt: null });
+    return getEpisodePipeline(episodeId);
+  }
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。
   const scanned = auditEpisodeProgress(episodeId, "continue");
@@ -2300,6 +2563,8 @@ export function resumeEpisodePipeline(
   const resumedState: PipelineState = { ...scanned.state,
     keyframeBlocks: preservedBlocks, keyframeCandidates: state.keyframeCandidates,
     keyframeHardFailure: state.keyframeHardFailure,
+    keyframeRemediationAttempts: state.keyframeRemediationAttempts,
+    keyframeRemediationJob: state.keyframeRemediationJob,
   };
   if (activeJobId) {
     const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", activeJobId);
@@ -2352,6 +2617,29 @@ export function retrySkippedKeyframe(episodeId: string, shotId: string): ReturnT
   return getEpisodePipeline(episodeId);
 }
 
+export function resolveDirectorAdvice(episodeId: string, adviceId: string,
+  choice: "keep", note: string): ReturnType<typeof getEpisodePipeline> {
+  const row = rowForEpisode(episodeId);
+  if (!row || row.stage !== "director-review" || !["attention", "paused"].includes(row.status)) {
+    throw new PipelineApiError("DIRECTOR_REVIEW_NOT_PENDING", "当前没有等待确认的总装导演建议");
+  }
+  const state = pipelineState(row);
+  const review = state.directorReview;
+  if (!review || !review.pending.some((item) => item.id === adviceId)) {
+    throw new PipelineApiError("DIRECTOR_ADVICE_NOT_FOUND", "导演建议不存在或已过期");
+  }
+  const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", review.assemblyId)?.edl_json;
+  if (!edlJson || createHash("sha256").update(edlJson).digest("hex") !== review.edlHash) {
+    throw new PipelineApiError("DIRECTOR_REVIEW_STALE", "总装已修改，请续跑以重新审片，旧建议不能直接确认");
+  }
+  const cleanNote = note.trim();
+  if (cleanNote.length < 4) throw new PipelineApiError("DIRECTOR_DECISION_NOTE_REQUIRED", "请至少写 4 个字说明如何处理或为何保留");
+  const decisions = { ...review.decisions, [adviceId]: { choice, note: cleanNote, decidedAt: nowIso() } };
+  updatePipeline(row, { state: { ...state, directorReview: { ...review, decisions } },
+    message: `导演建议已确认 ${Object.keys(decisions).length}/${review.pending.length} 项；全部处理后可从检查点继续。` });
+  return getEpisodePipeline(episodeId);
+}
+
 export function getEpisodePipeline(episodeId: string) {
   const row = rowForEpisode(episodeId);
   if (!row) return null;
@@ -2395,6 +2683,8 @@ export function getEpisodePipeline(episodeId: string) {
     activeJobId: row.active_job_id,
     skippedTasks: Object.values(state.skippedTasks ?? {}).sort((a, b) => a.skippedAt.localeCompare(b.skippedAt)),
     keyframeBlocks,
+    directorReview: state.directorReview ?? null,
+    directorWarnings: state.directorWarnings ?? [],
     partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0 || keyframeBlocks.length > 0),
     sceneContinuity: episodeSceneContinuityPlan(episodeId),
     keyframeReadiness: {
@@ -2573,7 +2863,7 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     else if (row.stage === "generate-videos") await tickGenerationStage(baseUrl, row, config, "video");
     else if (row.stage === "create-assembly") await tickCreateAssembly(row);
     else if (row.stage === "technical-trim") await tickTechnicalTrim(row);
-    else if (row.stage === "director-review") await tickDirectorReview(row);
+    else if (row.stage === "director-review") await tickDirectorReview(baseUrl, row, config);
     else if (row.stage === "assembly-qc") await tickAssemblyQc(row);
     else if (row.stage === "assembly-package") await tickAssemblyPackage(row);
     else if (row.stage === "render-master") await tickRenderMaster(row);

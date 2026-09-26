@@ -407,7 +407,7 @@ export function directorEvidenceFile(assemblyId: string, analysisId: string, fil
 export async function askAssemblyAdvisor(
   assemblyId: string,
   message: string,
-  options: { localImagePaths?: string[]; visualEvidenceNote?: string; profileId?: string } = {},
+  options: { localImagePaths?: string[]; visualEvidenceNote?: string; profileId?: string; autoApplyRisky?: boolean } = {},
 ): Promise<{ ok: true; answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] } | { ok: false; error: string }> {
   const clean = message.trim();
   if (!clean) return { ok: false, error: "请输入要分析的剪辑问题" };
@@ -450,11 +450,11 @@ export async function askAssemblyAdvisor(
 你的目标：
 - 找出镜头衔接、节奏拖沓、精神重复、重复动作、台词、转场、时长和音画问题。
 - 优先建议修剪、调整入点/出点、换硬切/短溶解、重排顺序。
-- 当前总装以 1.2 倍为快节奏基准；每个片段的 speed 已明确提供。只有在 1.2 倍后仍存在可验证的拖沓、重复动作或无效停顿时，才能建议进一步提速，禁止把片段降回低于当前 speed。
-- 进一步提速仅适用于不含对白或旁白的片段，建议范围为大于当前 speed、最高 1.5 倍，并在 parameters.confidence 提供不低于 0.90 的判断置信度。
+- 当前总装以 1.2 倍为快节奏基准；每个片段的 speed 已明确提供。${options.autoApplyRisky ? "可按导演判断提速或减速，但必须明确调整理由，含语音时标出验收重点" : "只有在 1.2 倍后仍存在可验证的拖沓、重复动作或无效停顿时，才能建议进一步提速，禁止把片段降回低于当前 speed"}。
+- ${options.autoApplyRisky ? "自动化模式允许对含对白/旁白的片段调整速度，但必须明确 rate 与 confidence，并在 reason 写明语音和节奏验收风险。" : "进一步提速仅适用于不含对白或旁白的片段，建议范围为大于当前 speed、最高 1.5 倍，并在 parameters.confidence 提供不低于 0.90 的判断置信度。"}
 - 只有剪辑无法解决人物/动作/剧情缺口时，才建议回分镜重生成。
 - 不要为了掩盖问题给每个切点加转场；硬切仍是默认。
-- 删除任何台词/旁白、剧情信息或超过 1.5 秒内容时，必须标注为需人工确认；删除 0.5–1.5 秒的纯停顿/重复动作，只有视觉证据充分且 parameters.confidence≥0.88 时才可建议安全自动执行。
+- ${options.autoApplyRisky ? "自动化模式允许提出高风险剪辑，但必须给出可定位的时间码/片段及具体 reason，写明对白、剧情信息和因果风险，供成片人工验收；不能凭空猜测时间码。无法靠剪辑解决时改用 regenerate。" : "删除任何台词/旁白、剧情信息或超过 1.5 秒内容时，必须标注为需人工确认；删除 0.5–1.5 秒的纯停顿/重复动作，只有视觉证据充分且 parameters.confidence≥0.88 时才可建议安全自动执行。"}
 - 即使没有发现问题，也必须在 reviewCoverage 中明确报告两个维度均已检查，而不能只说“整体没问题”。
 
 严格输出 JSON：
@@ -493,11 +493,11 @@ export async function askAssemblyAdvisor(
 }
 
 动作参数约定：
-- trim: {"sourceInMs": 数字, "sourceOutMs": 数字}
+- trim: {"sourceInMs": 数字, "sourceOutMs": 数字, "confidence": 0到1}；${options.autoApplyRisky ? "允许删除较长区间或对白，但必须在 reason 解释内容取舍并提示验收" : "只能删除没有对白/旁白且总量不超过 1500ms 的内容"}
 - remove-range: 用户要求按画面描述切掉片段中间一段、且保留前后内容时使用。只给 {"visualQuery": "要切除的连续画面描述"}，禁止猜时间码；系统会再读取源视频做粗到细视觉定位。
 - transition: {"type": "hard-cut"|"fade", "durationMs": 数字}
-- reorder: {"beforeClipId": "目标前一个 clipId"} 或 {"targetIndex": 数字}
-- speed: {"rate": 大于片段当前 speed 且不超过 1.5 的数字, "confidence": 0到1}
+- reorder: {"beforeClipId": "要插入到其前面的 clipId"} 或 {"targetIndex": 从0开始的最终片段索引}，并提供 "confidence" 和 "causalityPreserved"；${options.autoApplyRisky ? "跨镜/含对白重排须在 reason 解释因果与语音风险" : "置信度至少0.95 且只可交换相邻无对白/旁白片段"}
+- speed: {"rate": 0.25到4之间且与当前 speed 不同的数字, "confidence": 0到1}；${options.autoApplyRisky ? "含对白或超过1.5倍时须在 reason 标明验收风险" : "只能提速到不超过1.5倍，且不得覆盖对白/旁白"}
 - regenerate: {"reason": "需要重生成的具体问题"}
 - manual: {"note": "需要人工判断的内容"}`;
 
@@ -611,6 +611,7 @@ export type SafeDirectorRunSummary = {
   reviewCoverage?: AssemblyAdvisorAnswer["reviewCoverage"];
   applied: { action: AssemblyAdvice["action"]; shotCode: string; instruction: string }[];
   skipped: { action: AssemblyAdvice["action"]; shotCode: string; instruction: string; reason: string }[];
+  reviewWarnings?: { action: AssemblyAdvice["action"]; shotCode: string; instruction: string; reason: string }[];
 };
 
 function markLatestAdviceApplication(
@@ -618,23 +619,28 @@ function markLatestAdviceApplication(
   answer: AssemblyAdvisorAnswer,
   summary: SafeDirectorRunSummary,
   completedAt: string,
+  allowRisky = false,
 ): void {
   const row = get<MessageRow>(
     "SELECT * FROM assembly_ai_messages WHERE assembly_id=? AND role='assistant' ORDER BY created_at DESC LIMIT 1",
     assemblyId,
   );
   if (!row) return;
+  const assembly = getAssembly(assemblyId);
   const applied = new Set(summary.applied.map((item) => `${item.action}\n${item.shotCode}\n${item.instruction}`));
   const skipped = new Map(summary.skipped.map((item) => [`${item.action}\n${item.shotCode}\n${item.instruction}`, item.reason]));
   const suggestions = answer.suggestions.map((advice) => {
-    const key = `${advice.action}\n${advice.shotCode ?? "未知分镜"}\n${advice.instruction}`;
-    const status = applied.has(key) ? "applied" : skipped.has(key) ? "skipped" : "not-evaluated";
+    const shotCode = advice.shotCode ?? assembly?.clips.find((clip) => clip.id === advice.clipId || clip.shotId === advice.shotId)?.shotCode ?? "未知分镜";
+    const key = `${advice.action}\n${shotCode}\n${advice.instruction}`;
+    const status = applied.has(key) ? "applied" : skipped.has(key) ? (allowRisky ? "regeneration-requested" : "pending") : "not-evaluated";
     return {
       ...advice,
       parameters: {
         ...(advice.parameters ?? {}),
         applicationStatus: status,
-        applicationReason: skipped.get(key) ?? (status === "applied" ? "已写入总装 EDL，并保留可撤销历史版本" : "未进入安全自动执行范围"),
+        applicationReason: skipped.get(key) ?? (status === "applied" ? "已写入总装 EDL，并保留可撤销历史版本" : "尚未评估"),
+        ...(allowRisky && (summary.reviewWarnings ?? []).some((item) => `${item.action}\n${item.shotCode}\n${item.instruction}` === key)
+          ? { reviewWarning: summary.reviewWarnings!.find((item) => `${item.action}\n${item.shotCode}\n${item.instruction}` === key)?.reason } : {}),
       },
     };
   });
@@ -662,6 +668,19 @@ function safeClipCopy(clips: NonNullable<ReturnType<typeof getAssembly>>["clips"
     audioEnabled: clip.audioEnabled,
     speed: clip.speed,
   }));
+}
+
+/** beforeClipId 表示最终应排在目标之前，移动时需扣除原位置删除造成的索引位移。 */
+export function directorReorderTargetIndex(clipIds: string[], currentIndex: number,
+  parameters: Record<string, unknown>): number {
+  const beforeId = typeof parameters.beforeClipId === "string" ? parameters.beforeClipId : "";
+  if (beforeId) {
+    const beforeIndex = clipIds.indexOf(beforeId);
+    return beforeIndex < 0 ? -1 : beforeIndex > currentIndex ? beforeIndex - 1 : beforeIndex;
+  }
+  if (parameters.targetIndex === undefined || parameters.targetIndex === null || parameters.targetIndex === "") return -1;
+  const targetIndex = Number(parameters.targetIndex);
+  return Number.isInteger(targetIndex) ? targetIndex : -1;
 }
 
 function buildSafeDirectorOverview(
@@ -693,13 +712,13 @@ function buildSafeDirectorOverview(
 }
 
 /**
- * “安全自动模式”只落地可逆、证据充分且不会切断语音的导演建议。
+ * 自动审片先执行可验证的 EDL 改动；其余建议保留为待处理决策，不能当作已完成。
  * runKey 写入项目数据库，并与 EDL 保存放在同一事务中，重启后不会重复剪同一轮。
  */
 export async function runSafeAssemblyDirector(
   assemblyId: string,
   runKey: string,
-  options: { profileId?: string } = {},
+  options: { profileId?: string; allowRisky?: boolean } = {},
 ): Promise<{ ok: true; assembly: NonNullable<ReturnType<typeof getAssembly>>; summary: SafeDirectorRunSummary } | { ok: false; error: string }> {
   const existing = get<{ status: string; result_json: string }>(
     "SELECT status, result_json FROM assembly_automation_runs WHERE run_key=? AND assembly_id=?",
@@ -741,16 +760,23 @@ export async function runSafeAssemblyDirector(
     return { ok: false, error };
   }
   const reviewed = await askAssemblyAdvisor(assemblyId, [
-    "请执行一次全剧集安全自动总装审片。",
+    "请执行一次全剧集自动总装审片。优先给出可直接执行的结构化 EDL 调整；仅在确实缺少证据或涉及剧情取舍时使用 manual。",
     "必须完成并结构化报告两个审查项：①逐一检查所有分镜及相邻切点是否连贯；②找出镜内节奏拖沓以及跨镜精神重复。两项缺一不可。",
-    "只提出不改变剧情顺序、不会丢失对白或旁白、且可从现有 EDL 安全执行的建议。",
+    "对能通过剪辑解决的问题，给出具体片段、时间码/目标位置、置信度和因果依据；不得把可执行的修剪或变速笼统写成 manual。",
+    options.allowRisky
+      ? "自动化导演模式会执行可定位的高风险 EDL 修改，并标记供人工验收；无法靠现有片段剪辑解决的建议请写成 regenerate，系统会限次尝试重新生成视频。只在镜头目标无法确定时使用 manual。"
+      : "涉及删改对白、剧情缺口、人物是否该出场、画幅重构或重生成时，明确写成 manual/regenerate；这类建议需要人工处理。",
+    options.allowRisky
+      ? "重排可跨片段且可涉及对白，但必须给出最终 targetIndex 或 beforeClipId、confidence、causalityPreserved 和具体风险；无法确认顺序时建议 regenerate。"
+      : "重排只允许相邻且无对白/旁白的两个片段，必须提供 targetIndex 或 beforeClipId、confidence≥0.95 及 causalityPreserved=true；不能证明顺序合理就保留原顺序。",
     "硬切为默认；溶解只用于明确的时空转换，时长 80–400ms。",
-    "所有 trim/remove-range 建议必须在 parameters 中提供 0–1 的 confidence；没有把握就用 manual。",
+    "所有 trim/remove-range 建议必须在 parameters 中提供 0–1 的 confidence；时间码无法定位时用 regenerate，不要编造数值。",
     "不要为了强行达到目标时长而加速、重复或删除剧情。",
   ].join("\n"), {
     localImagePaths: [overview.sheetPath],
     visualEvidenceNote: overview.evidenceNote,
     profileId: options.profileId,
+    autoApplyRisky: options.allowRisky,
   });
   if (!reviewed.ok) {
     run(
@@ -781,7 +807,11 @@ export async function runSafeAssemblyDirector(
   const next = safeClipCopy(assembly.clips);
   const applied: SafeDirectorRunSummary["applied"] = [];
   const skipped: SafeDirectorRunSummary["skipped"] = [];
+  const reviewWarnings: NonNullable<SafeDirectorRunSummary["reviewWarnings"]> = [];
   const skip = (advice: AssemblyAdvice, shotCode: string, reason: string) => skipped.push({
+    action: advice.action, shotCode, instruction: advice.instruction, reason,
+  });
+  const warn = (advice: AssemblyAdvice, shotCode: string, reason: string) => reviewWarnings.push({
     action: advice.action, shotCode, instruction: advice.instruction, reason,
   });
 
@@ -821,10 +851,13 @@ export async function runSafeAssemblyDirector(
         ...speechOverlaps(shot, original.sourceInMs, sourceInMs),
         ...speechOverlaps(shot, sourceOutMs, original.sourceOutMs),
       ] : [];
-      if (!Number.isFinite(sourceInMs) || !Number.isFinite(sourceOutMs) || confidence < 0.88 || removedMs > 1500 || conflicts.length > 0) {
+      if (!Number.isFinite(sourceInMs) || !Number.isFinite(sourceOutMs) || removedMs < 0
+        || (!options.allowRisky && (confidence < 0.88 || removedMs > 1500 || conflicts.length > 0))) {
         skip(advice, shotCode, "修剪置信度不足、删除超过 1500ms，或覆盖了对白/旁白");
         continue;
       }
+      if (options.allowRisky && (confidence < 0.88 || removedMs > 1500 || conflicts.length > 0))
+        warn(advice, shotCode, `已自动修剪；置信度 ${Math.round(confidence * 100)}%，删除 ${removedMs}ms，覆盖对白/旁白 ${conflicts.length} 段，请人工对照原片验收`);
       clip.sourceInMs = sourceInMs;
       clip.sourceOutMs = sourceOutMs;
       applied.push({ action: advice.action, shotCode, instruction: advice.instruction });
@@ -837,11 +870,40 @@ export async function runSafeAssemblyDirector(
       const currentRate = Number(original.speed ?? 1);
       const shot = getShot(original.shotId);
       const conflicts = shot ? speechOverlaps(shot, original.sourceInMs, original.sourceOutMs) : [];
-      if (!Number.isFinite(rate) || rate <= currentRate || rate > 1.5 || confidence < 0.9 || conflicts.length > 0) {
+      if (!Number.isFinite(rate) || rate < 0.25 || rate > 4 || rate === currentRate
+        || (!options.allowRisky && (rate <= currentRate || rate > 1.5 || confidence < 0.9 || conflicts.length > 0))) {
         skip(advice, shotCode, "进一步提速只允许用于无对白/旁白、速度高于当前值且不超过 1.5 倍、置信度不低于 90% 的拖沓片段");
         continue;
       }
+      if (options.allowRisky && (rate <= currentRate || rate > 1.5 || confidence < 0.9 || conflicts.length > 0))
+        warn(advice, shotCode, `已自动调整为 ${rate} 倍速；原速 ${currentRate}，涉及对白/旁白 ${conflicts.length} 段，请核对语音与节奏`);
       clip.speed = rate;
+      applied.push({ action: advice.action, shotCode, instruction: advice.instruction });
+      continue;
+    }
+
+    if (advice.action === "reorder") {
+      const confidence = Number(parameters.confidence ?? 0);
+      const targetIndex = directorReorderTargetIndex(next.map((candidate) => candidate.id), index, parameters);
+      const involved = next.slice(Math.min(index, targetIndex), Math.max(index, targetIndex) + 1);
+      const speechFree = involved.every((candidate) => {
+        const shot = getShot(candidate.shotId);
+        return shot && speechOverlaps(shot, candidate.sourceInMs, candidate.sourceOutMs).length === 0;
+      });
+      if (targetIndex < 0 || targetIndex >= next.length || targetIndex === index
+        || (!options.allowRisky && (Math.abs(targetIndex - index) !== 1
+          || confidence < 0.95 || parameters.causalityPreserved !== true || !speechFree))) {
+        skip(advice, shotCode, "重排须给出相邻目标、至少 95% 置信度、明确因果不变，且涉及片段均无对白/旁白；否则需人工复核");
+        continue;
+      }
+      if (options.allowRisky && (Math.abs(targetIndex - index) !== 1 || confidence < 0.95
+        || parameters.causalityPreserved !== true || !speechFree))
+        warn(advice, shotCode, `已自动从位置 ${index + 1} 重排到 ${targetIndex + 1}；请核对剧情因果、对白和镜头衔接`);
+      const [moved] = next.splice(index, 1);
+      next.splice(targetIndex, 0, moved!);
+      // 进入转场属于片段前的切点；涉及范围全部归零，避免旧溶解误接新邻镜。
+      for (let position = Math.min(index, targetIndex); position <= Math.min(next.length - 1, Math.max(index, targetIndex) + 1); position++)
+        next[position]!.transitionIn = { type: "hard-cut", durationMs: 0 };
       applied.push({ action: advice.action, shotCode, instruction: advice.instruction });
       continue;
     }
@@ -858,10 +920,14 @@ export async function runSafeAssemblyDirector(
         && endSourceMs - startSourceMs <= 500
         && startSourceMs - clip.sourceInMs >= 400
         && clip.sourceOutMs - endSourceMs >= 400;
-      if (!safe) {
+      const validRange = parameters.visualStatus === "located" && Number.isFinite(startSourceMs)
+        && Number.isFinite(endSourceMs) && endSourceMs > startSourceMs
+        && startSourceMs - clip.sourceInMs >= 400 && clip.sourceOutMs - endSourceMs >= 400;
+      if (!safe && !(options.allowRisky && validRange)) {
         skip(advice, shotCode, "中段切除未达到 88% 置信度、超过 500ms、覆盖语音或前后余量不足");
         continue;
       }
+      if (!safe) warn(advice, shotCode, `已自动切除 ${startSourceMs}–${endSourceMs}ms；置信度 ${Math.round(confidence * 100)}%，语音冲突 ${conflicts.length} 段，请核对前后音画`);
       const left: AssemblyClip = { ...clip, sourceOutMs: startSourceMs, transitionIn: { ...clip.transitionIn } };
       const right: AssemblyClip = {
         ...clip,
@@ -874,7 +940,13 @@ export async function runSafeAssemblyDirector(
       continue;
     }
 
-    skip(advice, shotCode, "安全自动模式不执行重排、变速、重生成或需要人工判断的建议");
+    if (advice.action === "regenerate") {
+      skip(advice, shotCode, "需要回分镜补生成或替换素材；不会未经确认发起付费重生成，完成后须重新同步总装并审片");
+    } else if (advice.action === "manual") {
+      skip(advice, shotCode, String(parameters.note ?? advice.reason ?? "需要人工判断剧情或画面取舍"));
+    } else {
+      skip(advice, shotCode, "建议类别无法自动映射到总装 EDL，请人工处理");
+    }
   }
 
   const summary: SafeDirectorRunSummary = {
@@ -884,6 +956,7 @@ export async function runSafeAssemblyDirector(
     reviewCoverage: reviewed.answer.reviewCoverage,
     applied,
     skipped,
+    reviewWarnings,
   };
   run("BEGIN IMMEDIATE");
   try {
@@ -898,7 +971,7 @@ export async function runSafeAssemblyDirector(
         WHERE run_key=?`,
       toJson(summary), completedAt, completedAt, runKey,
     );
-    markLatestAdviceApplication(assemblyId, reviewed.answer, summary, completedAt);
+    markLatestAdviceApplication(assemblyId, reviewed.answer, summary, completedAt, options.allowRisky);
     run("COMMIT");
   } catch (error) {
     run("ROLLBACK");

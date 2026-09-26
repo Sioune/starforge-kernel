@@ -3826,6 +3826,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
   const [executionMode, setExecutionMode] = useEnginePreference("kernel.engine.pipeline.execution-mode", "keyframe-gated");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
+  const [directorNotes, setDirectorNotes] = useState<Record<string, string>>({});
   const pipeline = pipelineResult.data?.pipeline ?? null;
   const preview = previewResult.data?.preview ?? null;
   const running = pipeline?.status === "running";
@@ -4030,6 +4031,46 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           </div>
           {pipeline.outputs.assemblyId && <a className="assembly-download" href={`#/assembly/${pipeline.outputs.assemblyId}`}>打开本集总装 ›</a>}
           {pipeline.error && <div className="pipeline-error"><b>{pipeline.error.code}</b>{pipeline.error.message}</div>}
+          {pipeline.directorWarnings?.length > 0 && <div className="pipeline-resume-audit">
+            <strong>AI 总装导演 · 自动执行与人工验收提醒 {pipeline.directorWarnings.length} 项</strong>
+            <span>自动化不会因此暂停。请在成片验收时对照原视频，特别核对对白、节奏、剧情因果和重生成镜头；未成功的项目明确保留原片，不会伪称已执行。</span>
+            {pipeline.directorWarnings.map((item, index) => <div key={`${item.shotCode}-${item.action}-${index}`} className="pipeline-resume-audit">
+              <b>{item.shotCode} · {item.instruction}</b>
+              <span>{item.status === "applied-risk" ? "已自动修改 · 待人工验收" : item.status === "regenerating" ? "正在自动重生成" : item.status === "regenerated" ? "已重生成并替换 · 待人工验收" : item.status === "failed" ? "自动执行失败 · 保留原片" : "无法定位执行目标"}：{item.reason}</span>
+              {item.originalAssetId && <details><summary>对比原片{item.newAssetId ? "与新片" : ""}</summary>
+                <div className="row">
+                  <div><span>原优选视频</span><video controls preload="none" style={{ maxWidth: 280, display: "block" }} src={`/api/assets/${item.originalAssetId}/file`} /></div>
+                  {item.newAssetId && <div><span>导演返工新视频</span><video controls preload="none" style={{ maxWidth: 280, display: "block" }} src={`/api/assets/${item.newAssetId}/file`} /></div>}
+                </div>
+              </details>}
+            </div>)}
+          </div>}
+          {pipeline.directorReview && pipeline.directorReview.pending.length > 0 && <div className="pipeline-resume-audit">
+            <strong>AI 总装导演 · 待处理 {pipeline.directorReview.pending.filter((item) => !pipeline.directorReview?.decisions[item.id]).length} 项</strong>
+            <span>可执行的剪辑已写入总装；以下建议未被默默跳过。请打开<a href={`#/assembly/${pipeline.directorReview.assemblyId}`}>总装工作台</a>处理，修改剪辑后续跑会重新审片；若决定保留现状，请逐项记录理由。</span>
+            {pipeline.directorReview.pending.map((item) => {
+              const decision = pipeline.directorReview?.decisions[item.id];
+              const noteKey = `${pipeline.directorReview?.runKey}:${item.id}`;
+              return <div key={item.id} className="pipeline-resume-audit">
+                <b>{item.shotCode} · {item.action}：{item.instruction}</b>
+                <span>{item.reason}</span>
+                {decision ? <span>已确认保留 · {decision.note}</span>
+                  : <div className="row">
+                    <input value={directorNotes[noteKey] ?? ""} placeholder="说明为何保留现状（至少 4 字）"
+                      onChange={(event) => setDirectorNotes((current) => ({ ...current, [noteKey]: event.target.value }))} />
+                    <button className="ghost"
+                      disabled={busy !== "" || (directorNotes[noteKey] ?? "").trim().length < 4}
+                      onClick={() => {
+                        setBusy(`director-${item.id}`); setError("");
+                        void api.resolveDirectorAdvice(episodeId, item.id, "keep", directorNotes[noteKey] ?? "")
+                          .then(() => pipelineResult.reload())
+                          .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                          .finally(() => setBusy(""));
+                      }}>决定保留</button>
+                  </div>}
+              </div>;
+            })}
+          </div>}
           {pipeline.keyframeBlocks?.length > 0 && <div className="pipeline-error" style={{ borderColor: "#8a6929", color: "#e8c77b" }}>
             <b>待修复关键帧 {pipeline.keyframeBlocks.length} 镜 · 未算完成、不会进入生视频</b>
             {pipeline.keyframeBlocks.map((block) => <span key={block.shotId}>

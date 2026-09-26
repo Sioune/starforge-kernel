@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,11 +8,13 @@ import { after, test } from "node:test";
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-pipeline-mode-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
 
-const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset } = await import("../domain.ts");
-const { db, run, toJson } = await import("../db.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, selectedAssets, updateDrama } = await import("../domain.ts");
+const { db, get, run, toJson } = await import("../db.ts");
+const { upsertProfile } = await import("../providers/registry.ts");
+const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import("../assembly/assembly.ts");
 const { listShotAssetRefs } = await import("../assets/shot-refs.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
-const { getEpisodePipeline, keyframeAssetCoverageIssue, keyframeInputSignature, keyframeQcTimeoutForRetry, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, keyframeAssetCoverageIssue, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 after(() => {
   db.close();
@@ -48,8 +51,10 @@ test("自动附加质检意见不算改变生图策略，修改四格机位才�
   assert.notEqual(keyframeInputSignature(getShot(shot.id)!), before);
 });
 
-test("E55 旧硬门禁续跑时隔离未改输入，且不能误报关键帧阶段完成", async () => {
-  const { episode, shot } = fixture("E55 状态演化隔离测试");
+test("E55 旧硬门禁续跑先自动重规划四格，而非原样重复付费生图", async () => {
+  const { drama, episode, shot } = fixture("E55 状态演化隔离测试");
+  updateDrama(drama.id, { enginePreferences: { automationMode: "codex", "kernel.engine.pipeline.text": "text-codex-local" } });
+  upsertProfile({ id: "text-codex-local", label: "测试 Codex 文本", capability: "text", adapter: "codex-agent", config: {} });
   run("UPDATE shots SET prompt=?,keyframe_prompt=? WHERE id=?", "通风口逐格闭合", "右下终端独占画面，通风口保持闭合", shot.id);
   startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
   const signature = keyframeInputSignature(getShot(shot.id)!);
@@ -66,14 +71,28 @@ test("E55 旧硬门禁续跑时隔离未改输入，且不能误报关键帧阶�
   run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes' WHERE episode_id=?", episode.id);
   await tickEpisodePipelines("http://127.0.0.1:1");
   const blocked = getEpisodePipeline(episode.id)!;
-  assert.equal(blocked.status, "attention");
+  assert.equal(blocked.status, "running");
   assert.equal(blocked.stage, "generate-keyframes");
-  assert.equal(blocked.error?.code, "KEYFRAME_REPAIR_REQUIRED");
+  assert.ok(blocked.activeJobId, blocked.message);
+  assert.equal(get<{ capability: string }>("SELECT capability FROM jobs WHERE id=?", blocked.activeJobId)?.capability, "text");
   assert.equal(blocked.counts.keyframes, 0);
-
-  run("UPDATE shots SET keyframe_prompt=? WHERE id=?", "右下通风口闭合且与终端同框清晰可见", shot.id);
+  const panels = [
+    { position: "左上", role: "First", description: "客舱广角，通风口叶片全部闭合，风道被完全遮住。" },
+    { position: "右上", role: "过渡1", description: "同一组通风口仍闭合，人物回头确认终端的状态灯。" },
+    { position: "左下", role: "过渡2", description: "风口叶片沿同一固定轴线打开，露出清晰风道缝隙。" },
+    { position: "右下", role: "Last", description: "终端与重新开启的通风口同框，人物确认安全状态。" },
+  ];
+  run("UPDATE jobs SET status='succeeded',output_json=?,finished_at=? WHERE id=?",
+    toJson({ kind: "text", text: JSON.stringify({ panels, prompt: "四格重新规划" }) }), new Date().toISOString(), blocked.activeJobId);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  await tickEpisodePipelines("http://127.0.0.1:1");
+  await new Promise((resolve) => setTimeout(resolve, 20));
   const changed = getEpisodePipeline(episode.id)!;
-  assert.equal(changed.keyframeBlocks.length, 0);
+  assert.equal(changed.keyframeBlocks.length, 0, changed.message);
+  assert.equal(changed.activeJobId, null);
+  assert.equal(getShot(shot.id)?.keyframePanels.length, 4);
+  assert.equal(changed.counts.keyframes, 0, "文本重规划不应伪称已经生图");
+  pauseEpisodePipeline(episode.id);
 });
 
 test("隔离镜头不挡住其它独立镜头的生成调度", async () => {
@@ -232,4 +251,144 @@ test("独立总装按最新优选视频反复启动，并锁定为 assembly scop
   assert.equal(pipeline?.config.includeBgm, true);
   assert.equal(pipeline?.config.includeCharacterLabels, true);
   assert.throws(() => startAssemblyAutomation(episode.id), /仍有自动化在运行/);
+});
+
+test("导演未执行建议必须逐项决定，否则不能进入总装 QC；决定后安全续跑", () => {
+  const { drama, episode, shot } = fixture("总装导演待处理闸门测试");
+  const path = join(testDataDir, "director-gate.mp4");
+  writeFileSync(path, "video");
+  const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path, bytes: 5, durationMs: 10_000, sha256: "director-gate" });
+  selectAsset(shot.id, asset.id);
+  startAssemblyAutomation(episode.id);
+  const created = createAssemblyFromEpisode(episode.id);
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", created.assembly.id)!.edl_json;
+  const directorReview = { assemblyId: created.assembly.id, runKey: "director-test-run", edlHash: createHash("sha256").update(edlJson).digest("hex"),
+    pending: [{ id: "0", action: "manual", shotCode: shot.code, instruction: "核对对白是否保留", reason: "语义不可自动决定" }], decisions: {} };
+  run("UPDATE episode_pipelines SET status='attention',stage='director-review',state_json=? WHERE episode_id=?",
+    toJson({ assemblyId: created.assembly.id, directorRunKey: "director-test-run", directorReview, directorApplied: 1, directorSkipped: 1 }), episode.id);
+  assert.throws(() => resumeEpisodePipeline(episode.id), /还有 1 项导演建议未处理/);
+  assert.throws(() => resolveDirectorAdvice(episode.id, "0", "keep", ""), /至少写 4 个字/);
+  const decided = resolveDirectorAdvice(episode.id, "0", "keep", "对白承载关键信息，保留原片");
+  assert.equal(decided?.directorReview?.decisions["0"]?.choice, "keep");
+  const resumed = resumeEpisodePipeline(episode.id);
+  assert.equal(resumed?.stage, "assembly-qc");
+  assert.equal(resumed?.status, "running");
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
+});
+
+test("人工修改总装后旧导演决策失效并重新审片", () => {
+  const { drama, episode, shot } = fixture("总装导演修改重审测试");
+  const path = join(testDataDir, "director-recheck.mp4");
+  writeFileSync(path, "video");
+  const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path, bytes: 5, durationMs: 10_000, sha256: "director-recheck" });
+  selectAsset(shot.id, asset.id);
+  startAssemblyAutomation(episode.id);
+  const created = createAssemblyFromEpisode(episode.id);
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", created.assembly.id)!.edl_json;
+  run("UPDATE episode_pipelines SET status='attention',stage='director-review',state_json=? WHERE episode_id=?",
+    toJson({ assemblyId: created.assembly.id, directorRunKey: "old-director-run:safe-director-v2:old", directorReview: {
+      assemblyId: created.assembly.id, runKey: "old-director-run", edlHash: createHash("sha256").update(edlJson).digest("hex"),
+      pending: [{ id: "0", action: "manual", shotCode: shot.code, instruction: "调整节奏", reason: "人工判断" }], decisions: {},
+    } }), episode.id);
+  const clips = created.assembly.clips.map((clip) => ({ id: clip.id, shotId: clip.shotId, assetId: clip.assetId,
+    sourceInMs: clip.sourceInMs, sourceOutMs: clip.sourceOutMs, transitionIn: clip.transitionIn,
+    audioEnabled: clip.audioEnabled, speed: clip.speed + 0.05 }));
+  assert.equal(saveAssembly(created.assembly.id, { clips }).ok, true);
+  const resumed = resumeEpisodePipeline(episode.id);
+  assert.equal(resumed?.stage, "director-review");
+  assert.equal(resumed?.directorReview, null);
+  assert.equal(resumed?.status, "running");
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
+});
+
+test("自动导演返工缺关键帧时保留原视频并继续总装，明确列出失败提醒", async () => {
+  const { drama, episode, shot } = fixture("总装导演自动返工失败回退测试");
+  const path = join(testDataDir, "director-regeneration-original.mp4");
+  writeFileSync(path, "video");
+  const original = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path, bytes: 5, durationMs: 10_000, sha256: "director-regeneration-original" });
+  selectAsset(shot.id, original.id);
+  startAssemblyAutomation(episode.id);
+  const created = createAssemblyFromEpisode(episode.id);
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  run("UPDATE episode_pipelines SET status='running',stage='director-review',state_json=? WHERE episode_id=?",
+    toJson({ assemblyId: created.assembly.id, directorRegeneration: { index: 0, tasks: [{ shotId: shot.id,
+      shotCode: shot.code, instructions: ["修正人物出场"], originalAssetId: original.id }] },
+    directorWarnings: [{ shotCode: shot.code, action: "manual", instruction: "修正人物出场", reason: "导演建议",
+      status: "regenerating" }] }), episode.id);
+  await tickEpisodePipelines("http://127.0.0.1:0");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  let pipeline = getEpisodePipeline(episode.id);
+  assert.equal(pipeline?.status, "running");
+  assert.equal(pipeline?.directorWarnings[0]?.status, "failed");
+  assert.equal(selectedAssets(shot.id, "video")?.id, original.id);
+  await tickEpisodePipelines("http://127.0.0.1:0");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  pipeline = getEpisodePipeline(episode.id);
+  assert.equal(pipeline?.stage, "assembly-qc");
+  assert.equal(pipeline?.directorWarnings[0]?.status, "failed");
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
+});
+
+test("自动导演返工成功后优选新视频并写入总装，保留原片对比记录", async () => {
+  const { drama, episode, shot } = fixture("总装导演自动返工成功测试");
+  const originalPath = join(testDataDir, "director-regeneration-before.mp4");
+  const replacementPath = join(testDataDir, "director-regeneration-after.mp4");
+  const keyframePath = join(testDataDir, "director-regeneration-keyframe.png");
+  for (const path of [originalPath, replacementPath, keyframePath]) writeFileSync(path, "asset");
+  const original = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path: originalPath, bytes: 5, durationMs: 10_000, sha256: "director-regeneration-before" });
+  const replacement = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path: replacementPath, bytes: 5, durationMs: 9_000, sha256: "director-regeneration-after" });
+  const keyframe = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", mime: "image/png",
+    path: keyframePath, bytes: 5, sha256: "director-regeneration-keyframe" });
+  selectAsset(shot.id, original.id);
+  selectAsset(shot.id, keyframe.id);
+  startAssemblyAutomation(episode.id);
+  const created = createAssemblyFromEpisode(episode.id);
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`, "job_director_mock", drama.id, "video", "video-jimeng-browser", "{}", "shot", shot.id,
+  "{}", "succeeded", new Date().toISOString());
+  run("UPDATE episode_pipelines SET status='running',stage='director-review',state_json=? WHERE episode_id=?",
+    toJson({ assemblyId: created.assembly.id, directorRegeneration: { index: 0, tasks: [{ shotId: shot.id,
+      shotCode: shot.code, instructions: ["修正镜头人物"], originalAssetId: original.id }] },
+    directorWarnings: [{ shotCode: shot.code, action: "regenerate", instruction: "修正镜头人物", reason: "导演建议",
+      status: "regenerating", originalAssetId: original.id }] }), episode.id);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init) => new Response(JSON.stringify(init?.method === "POST"
+    ? { ok: true, job: { id: "job_director_mock" } }
+    : { ok: true, job: { id: "job_director_mock", status: "succeeded", output: { assetId: replacement.id } } }),
+  { status: 200, headers: { "content-type": "application/json" } });
+  try {
+    await tickEpisodePipelines("http://127.0.0.1:0");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(getEpisodePipeline(episode.id)?.activeJobId, "job_director_mock");
+    pauseEpisodePipeline(episode.id);
+    const resumed = resumeEpisodePipeline(episode.id);
+    assert.equal(resumed?.stage, "director-review");
+    assert.equal(resumed?.activeJobId, "job_director_mock");
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await tickEpisodePipelines("http://127.0.0.1:0");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const pipeline = getEpisodePipeline(episode.id);
+  assert.equal(pipeline?.stage, "assembly-qc");
+  assert.equal(pipeline?.directorWarnings[0]?.status, "regenerated", JSON.stringify(pipeline?.directorWarnings));
+  assert.equal(pipeline?.directorWarnings[0]?.originalAssetId, original.id);
+  assert.equal(pipeline?.directorWarnings[0]?.newAssetId, replacement.id);
+  assert.equal(selectedAssets(shot.id, "video")?.id, replacement.id);
+  assert.equal(getAssembly(created.assembly.id)?.clips[0]?.assetId, replacement.id);
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });

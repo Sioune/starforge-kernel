@@ -1024,7 +1024,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
       setExcludedShotIds(result.assembly.excludedShotIds ?? []);
       setAiMessages(result.messages);
       setDirty(false);
-      setNote(`全剧审片完成：已安全应用 ${result.summary.applied.length} 项，保护性跳过 ${result.summary.skipped.length} 项。`);
+      setNote(`全剧审片完成：已应用 ${result.summary.applied.length} 项，另有 ${result.summary.skipped.length} 项待人工处理或确认保留。`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1577,7 +1577,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                 <div className="assembly-application-summary">
                   <strong>执行结果</strong>
                   <span>已安全应用 {message.payload.application.appliedCount} 项</span>
-                  <span>保护性跳过 {message.payload.application.skippedCount} 项</span>
+                  <span>{message.payload.suggestions.some((item) => item.parameters?.applicationStatus === "regeneration-requested") ? "自动返工建议" : "待处理决策"} {message.payload.application.skippedCount} 项</span>
                   <small>所有改动均已保存，可通过“撤销上次剪辑”恢复。</small>
                 </div>
               )}
@@ -1604,9 +1604,10 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                       <span className="tag accent">{actionLabel}</span>
                     </div>
                     <div className="hint">{advice.reason}</div>
-                    {applicationStatus === "skipped" && (
-                      <div className="assembly-advice-skipped"><strong>未自动应用</strong><span>{String(parameters.applicationReason ?? "未达到安全自动执行条件")}</span></div>
+                    {(applicationStatus === "skipped" || applicationStatus === "pending" || applicationStatus === "regeneration-requested") && (
+                      <div className="assembly-advice-skipped"><strong>{applicationStatus === "pending" ? "待处理 · 自动交付已暂停" : applicationStatus === "regeneration-requested" ? "已发起自动重生成 · 请核对最终结果" : "未自动应用"}</strong><span>{String(parameters.applicationReason ?? "未达到自动执行条件")}</span></div>
                     )}
+                    {Boolean(parameters.reviewWarning) && <div className="assembly-speech-warning"><strong>自动应用 · 人工验收重点</strong>：{String(parameters.reviewWarning)}</div>}
                     {advice.action === "remove-range" && parameters.visualStatus === "located" && (
                       <div className="assembly-visual-result">
                         <div className="assembly-visual-metrics">
