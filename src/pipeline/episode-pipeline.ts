@@ -5,6 +5,7 @@ import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, select
 import { cancelQueuedJob } from "../engine/runner.ts";
 import { createJob, getJobExecution } from "../engine/runner.ts";
 import { getProfile } from "../providers/registry.ts";
+import { getJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
 import {
   approveAssetDesignBrief,
   assetPreparationWorkflow,
@@ -476,6 +477,7 @@ const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "KEYFRAME_COMPOSITION_REVIEW_REQUIRED",
   "KEYFRAME_STRATEGY_CHANGE_REQUIRED",
   "KEYFRAME_HANDOFF_STALE",
+  "JIMENG_SUBMITTED_RESULT_UNRESOLVED",
 ]);
 
 /** 一站到底也必须把可通过重规划修复的视觉硬门禁交给自动修复，而不是直接停在 attention。 */
@@ -705,11 +707,30 @@ type PipelineJob = {
   error?: { code?: string; message?: string } | null;
 };
 
+/** A remote submission is a paid side effect. A local timeout does not prove that Jimeng failed. */
+export function submittedJimengJobWithoutVideo(shotId: string): string | undefined {
+  if (usableSelectedAsset(shotId, "video")) return undefined;
+  const jobs = all<{ id: string }>(
+    "SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC",
+    shotId,
+  );
+  return jobs.find(({ id }) => Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
+}
+
+function unresolvedJimengSubmissionError(shot: Shot, jobId: string): PipelineApiError {
+  return new PipelineApiError("JIMENG_SUBMITTED_RESULT_UNRESOLVED",
+    `${shot.code} 即梦任务 ${jobId} 已在网页提交，但尚无优选视频。请先只读核对该任务的网页结果；如已出片，回收原文件并优选后续跑。提交后回收超时不能自动重新付费提交。`);
+}
+
 function ensureSucceededJob(job: PipelineJob): void {
   if (job.status === "cancelled") {
     throw new PipelineApiError("PIPELINE_JOB_CANCELLED", "流水线等待的后台任务已被取消，流水线已暂停等待处理");
   }
   if (job.status === "failed") {
+    if (getJimengBrowserTask(job.id)?.submittedAt) {
+      throw new PipelineApiError("JIMENG_SUBMITTED_RESULT_UNRESOLVED",
+        `即梦任务 ${job.id} 已提交，回收失败不代表生成失败。请只读核对网页结果并回收原文件；禁止自动重投。${job.error?.message ? `详情：${job.error.message}` : ""}`);
+    }
     throw new PipelineApiError(job.error?.code ?? "PIPELINE_JOB_FAILED", job.error?.message ?? "后台任务失败");
   }
 }
@@ -1652,6 +1673,10 @@ async function tickGenerationStage(
     return;
   }
   if (!row.active_job_id) {
+    if (capability === "video") {
+      const submittedJobId = submittedJimengJobWithoutVideo(shot.id);
+      if (submittedJobId) throw unresolvedJimengSubmissionError(shot, submittedJobId);
+    }
     if (capability === "image") {
       const coverageIssue = keyframeAssetCoverageIssue(shot);
       if (coverageIssue) {
@@ -2612,6 +2637,16 @@ export function resumeEpisodePipeline(
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。
   const scanned = auditEpisodeProgress(episodeId, "continue");
+  if (scanned.stage === "generate-videos" && nextConfig.videoProfileId === "video-jimeng-browser") {
+    const unresolvedShot = listShots(episodeId).find((shot) => {
+      if (usableSelectedAsset(shot.id, "video")) return false;
+      const active = activeJobId ? get<{ target_id: string; status: string }>(
+        "SELECT target_id,status FROM jobs WHERE id=?", activeJobId) : undefined;
+      return !(active?.target_id === shot.id && ["queued", "running", "succeeded"].includes(active.status))
+        && Boolean(submittedJimengJobWithoutVideo(shot.id));
+    });
+    if (unresolvedShot) throw unresolvedJimengSubmissionError(unresolvedShot, submittedJimengJobWithoutVideo(unresolvedShot.id)!);
+  }
   const currentShots = listShots(episodeId);
   const preservedBlocks = currentKeyframeBlocks(state, currentShots);
   const resumedState: PipelineState = { ...scanned.state,
@@ -2623,7 +2658,8 @@ export function resumeEpisodePipeline(
   if (activeJobId) {
     const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", activeJobId);
     if (!active || active.status === "failed" || active.status === "cancelled"
-      || (active.status === "succeeded" && !(row.stage === "generate-keyframes" && state.activeAction === "keyframe-image"))) activeJobId = null;
+      || (active.status === "succeeded" && !(row.stage === "generate-keyframes" && state.activeAction === "keyframe-image")
+        && !(row.stage === "generate-videos" && state.activeAction === "video"))) activeJobId = null;
     else if (scanned.stage !== row.stage) {
       if (active.status === "queued") {
         cancelQueuedJob(activeJobId);

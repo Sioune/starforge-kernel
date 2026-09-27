@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -15,7 +15,7 @@ const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import(".
 const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import("../assets/shot-refs.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
-const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, submittedJimengJobWithoutVideo, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 after(() => {
   db.close();
@@ -31,6 +31,49 @@ function fixture(title: string) {
   const shot = createShot({ episodeId: episode.id, code: "SH001", title: "进入房间", durationMs: 10_000 });
   return { drama, episode, shot };
 }
+
+test("即梦已提交后本地回收失败不得自动创建第二个付费视频任务", async () => {
+  const { drama, episode, shot } = fixture("即梦提交后回收超时保护");
+  startEpisodePipeline(episode.id, { resplitPolicy: "continue", videoProfileId: "video-jimeng-browser" });
+  const jobId = "job_submitted_timeout_test";
+  const taskDir = join(testDataDir, "assets", "jimeng-browser", "tasks");
+  mkdirSync(taskDir, { recursive: true });
+  writeFileSync(join(taskDir, `${jobId}.json`), JSON.stringify({
+    id: jobId, jobId, state: "failed", browserModel: "Seedance 2.5", options: {},
+    createdAt: new Date().toISOString(), submittedAt: new Date().toISOString(),
+    referenceImages: [], error: "网页回收超时",
+  }));
+  run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,error_json,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`, jobId, drama.id, "video", "video-jimeng-browser", "{}", "shot", shot.id,
+    "{}", "failed", toJson({ code: "JIMENG_BROWSER_FAILED", message: "回收超时" }), new Date().toISOString());
+  assert.equal(submittedJimengJobWithoutVideo(shot.id), jobId);
+  run("UPDATE episode_pipelines SET status='running',stage='generate-videos',active_job_id=?,state_json=? WHERE episode_id=?",
+    jobId, toJson({ activeAction: "video", activeTargetId: shot.id }), episode.id);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, job: { id: jobId, status: "failed",
+    error: { code: "JIMENG_BROWSER_FAILED", message: "回收超时" } } }),
+  { status: 200, headers: { "content-type": "application/json" } });
+  try {
+    await tickEpisodePipelines("http://127.0.0.1:1");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  const stopped = getEpisodePipeline(episode.id)!;
+  assert.equal(stopped.status, "attention");
+  assert.equal(stopped.error?.code, "JIMENG_SUBMITTED_RESULT_UNRESOLVED");
+  run("UPDATE episode_pipelines SET status='running',active_job_id=NULL,state_json=? WHERE episode_id=?", toJson({}), episode.id);
+  await tickEpisodePipelines("http://127.0.0.1:1");
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(getEpisodePipeline(episode.id)?.status, "attention");
+  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='video'", shot.id)?.count, 1);
+  const localVideo = join(testDataDir, "recovered.mp4");
+  writeFileSync(localVideo, "video");
+  const recovered = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path: localVideo, bytes: 5, durationMs: 10_000, sha256: "recovered-submitted-video" });
+  selectAsset(shot.id, recovered.id);
+  assert.equal(submittedJimengJobWithoutVideo(shot.id), undefined);
+});
 
 test("关键帧质检首次遵循组合超时，技术超时后只对同一候选递增等待预算", () => {
   assert.equal(keyframeQcTimeoutForRetry(1_200_000, 0), undefined);
