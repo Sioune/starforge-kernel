@@ -14,7 +14,7 @@ const { upsertProfile } = await import("../providers/registry.ts");
 const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import("../assembly/assembly.ts");
 const { listShotAssetRefs } = await import("../assets/shot-refs.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
-const { getEpisodePipeline, keyframeAssetCoverageIssue, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 after(() => {
   db.close();
@@ -36,6 +36,13 @@ test("关键帧质检首次遵循组合超时，技术超时后只对同一候�
   assert.equal(keyframeQcTimeoutForRetry(1_200_000, 1), 1_800_000);
   assert.equal(keyframeQcTimeoutForRetry(1_200_000, 2), 2_400_000);
   assert.equal(keyframeQcTimeoutForRetry(1_200_000, 3), 2_400_000);
+});
+
+test("一站到底只把可重规划的关键帧硬门禁送入自动修复，不掩盖资产或人工决策缺口", () => {
+  for (const code of ["KEYFRAME_REPEAT_HARD_GATE", "KEYFRAME_STRATEGY_CHANGE_REQUIRED", "KEYFRAME_REMEDIATION_REQUIRED"])
+    assert.equal(isAutoRepairableKeyframeFailure(code), true, code);
+  for (const code of ["KEYFRAME_ASSET_COVERAGE_BLOCKED", "SCENE_RELATION_REVIEW_REQUIRED", "KEYFRAME_IMAGE_QC_ERROR"])
+    assert.equal(isAutoRepairableKeyframeFailure(code), false, code);
 });
 
 test("自动附加质检意见不算改变生图策略，修改四格机位才算", () => {
@@ -93,6 +100,43 @@ test("E55 旧硬门禁续跑先自动重规划四格，而非原样重复付费�
   assert.equal(getShot(shot.id)?.keyframePanels.length, 4);
   assert.equal(changed.counts.keyframes, 0, "文本重规划不应伪称已经生图");
   pauseEpisodePipeline(episode.id);
+});
+
+test("E01 一站到底旧硬门禁续跑两次文本重规划后才暂停，且不会复用失败任务或付费生图", async () => {
+  const { drama, episode, shot } = fixture("E01 一站到底自动返工上限测试");
+  updateDrama(drama.id, { enginePreferences: { automationMode: "codex", "kernel.engine.pipeline.text": "text-codex-local" } });
+  upsertProfile({ id: "text-codex-local", label: "测试 Codex 文本", capability: "text", adapter: "codex-agent", config: {} });
+  run("UPDATE shots SET prompt=?,keyframe_prompt=? WHERE id=?", "沿用上镜金属空杯后完成反杀", "四格表现交接与反杀", shot.id);
+  startEpisodePipeline(episode.id, { executionMode: "end-to-end" });
+  const signature = keyframeInputSignature(getShot(shot.id)!);
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=?,error_json=? WHERE episode_id=?",
+    toJson({ keyframeHardFailure: { shotId: shot.id, category: "道具连续性", consecutive: 2, remediationSignature: signature } }),
+    toJson({ code: "KEYFRAME_REPEAT_HARD_GATE", message: "杯子形制跳变" }), episode.id);
+  const resumed = resumeEpisodePipeline(episode.id);
+  assert.equal(resumed?.status, "running");
+  assert.equal(resumed?.keyframeBlocks[0]?.shotCode, "SH001");
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
+  // 其余资产/提示词在真实 E01 已就绪；测试只聚焦既有硬门禁后的返工调度。
+  run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes' WHERE episode_id=?", episode.id);
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await tickEpisodePipelines("http://127.0.0.1:1");
+    const planning = getEpisodePipeline(episode.id)!;
+    assert.equal(planning.status, "running");
+    assert.ok(planning.activeJobId, planning.message);
+    assert.equal(get<{ capability: string }>("SELECT capability FROM jobs WHERE id=?", planning.activeJobId)?.capability, "text");
+    run("UPDATE jobs SET status='failed',error_json=?,finished_at=? WHERE id=?",
+      toJson({ code: "MOCK_TEXT_FAILURE", message: "规划服务暂不可用" }), new Date().toISOString(), planning.activeJobId);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await tickEpisodePipelines("http://127.0.0.1:1");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  await tickEpisodePipelines("http://127.0.0.1:1");
+  const stopped = getEpisodePipeline(episode.id)!;
+  assert.equal(stopped.status, "attention");
+  assert.match(stopped.message, /2 次自动重规划上限/);
+  assert.equal(stopped.counts.keyframes, 0);
+  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='text'", shot.id)?.count, 2);
+  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='image'", shot.id)?.count, 0);
 });
 
 test("隔离镜头不挡住其它独立镜头的生成调度", async () => {

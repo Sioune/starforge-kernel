@@ -458,6 +458,8 @@ function clearActiveState(row: PipelineRow, state: PipelineState): PipelineState
 }
 
 const MAX_TARGET_RETRIES = 3;
+/** 同一轮流水线最多两次重新规划；每次必须真正改写四格输入才可再次付费生图。 */
+const MAX_KEYFRAME_AUTO_REPLANS = 2;
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
   if (timeoutRetries <= 0) return undefined;
   const base = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 20 * 60_000;
@@ -475,6 +477,13 @@ const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "KEYFRAME_STRATEGY_CHANGE_REQUIRED",
   "KEYFRAME_HANDOFF_STALE",
 ]);
+
+/** 一站到底也必须把可通过重规划修复的视觉硬门禁交给自动修复，而不是直接停在 attention。 */
+export function isAutoRepairableKeyframeFailure(code: string): boolean {
+  return code === "KEYFRAME_REPEAT_HARD_GATE"
+    || code === "KEYFRAME_STRATEGY_CHANGE_REQUIRED"
+    || code === "KEYFRAME_REMEDIATION_REQUIRED";
+}
 
 export function keyframeInputSignature(shot: Shot): string {
   const relation = sceneRelation(shot.id);
@@ -592,13 +601,14 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
 
   const target = Object.values(blocks).find((block) =>
     !["资产覆盖", "场景承接"].includes(block.category)
-    && (attempts[block.shotId]?.attempts ?? 0) < 1);
+    && (attempts[block.shotId]?.attempts ?? 0) < MAX_KEYFRAME_AUTO_REPLANS);
   if (!target) return false;
   const shot = getShot(target.shotId);
   if (!shot) return false;
   const prepared = prepareShotPromptRequest(shot.id, "keyframe");
+  const attemptNumber = (attempts[shot.id]?.attempts ?? 0) + 1;
   const recordFailure = (reason: string) => {
-    attempts[shot.id] = { inputSignature: target.inputSignature, attempts: 1, lastError: reason };
+    attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber, lastError: reason };
     updatePipeline(row, { state: { ...state, keyframeBlocks: { ...blocks, [shot.id]: { ...target,
       reason: `${target.reason}；自动重规划无法启动：${reason}` } }, keyframeRemediationAttempts: attempts },
       message: `${shot.code} 自动重规划无法启动：${reason}；保留质量闸门` });
@@ -608,22 +618,24 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
     "# 关键帧硬门禁自动修复（必须真正改变四格内容、机位或状态安排）",
     `${target.shotCode} 上一版已被否决：${keyframeRemediationEvidence(shot.id, target.reason)}`,
     "请重新规划四格的可见主体、机位和逐格状态，使原先冲突的剧情目标都能看见。",
+    "画布必须是上下两行、左右两列的等分 2×2 四宫格，不得画成竖排四条、横排四条或独立图片；提示词逐一明确左上、右上、左下、右下。",
+    "上一镜 Last 中直接交接的人物、道具形制和材质必须在本镜 First 原样延续；最后一格优先清楚表现剧情结果，次要口型和表情不得遮挡核心动作。",
     "不要只在原提示词末尾追加警告，也不要复述审核意见；输出完整、可直接生成的四格 JSON。",
     "保持人物/道具正式资产身份与尺寸、原始剧情和 2×2 版式。若两项视觉目标争夺同一格，应重新分配四格机位与主体。",
   ].join("\n\n");
   const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
     profileId: config.textProfileId,
-    idempotencyKey: `keyframe-strategy:${row.run_id}:${shot.id}:${target.inputSignature}`,
+    idempotencyKey: `keyframe-strategy:${row.run_id}:${shot.id}:${target.inputSignature}:${attemptNumber}`,
     request: { prompt: request, options: { taskRole: "keyframe-prompt-writing",
       codexSystemPrompt: prepared.request.systemPrompt,
       codexOutputSchema: KEYFRAME_PROMPT_OUTPUT_SCHEMA,
       promptTarget: "keyframe", autoApplyPrompt: false } },
   });
   if (!created.ok) { recordFailure(created.error.message); return true; }
-  attempts[shot.id] = { inputSignature: target.inputSignature, attempts: 1 };
+  attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber };
   updatePipeline(row, { activeJobId: created.job.id, state: { ...state, keyframeRemediationAttempts: attempts,
     keyframeRemediationJob: { shotId: shot.id, inputSignature: target.inputSignature, jobId: created.job.id } },
-  message: `${shot.code} 关键帧硬门禁已触发自动机位/状态重规划；先执行文本任务，不会原样重复付费生图` });
+  message: `${shot.code} 关键帧硬门禁已触发第 ${attemptNumber}/${MAX_KEYFRAME_AUTO_REPLANS} 次自动机位/状态重规划；先执行文本任务，不会原样重复付费生图` });
   return true;
 }
 
@@ -1543,9 +1555,11 @@ async function tickGenerationStage(
       const waiting = shots.filter((candidate) => blockedDependency(candidate) && !usableSelectedAsset(candidate.id, "image"));
       if (blocked.length || waiting.length) {
         if (blocked.length && tickKeyframeStrategyRemediation(row, config, keyframeBlocks)) return;
+        const exhausted = blocked.filter((entry) =>
+          (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) >= MAX_KEYFRAME_AUTO_REPLANS);
         updatePipeline(row, {
           status: "attention", activeJobId: null, state: clearActiveState(row, state),
-          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。其余独立镜头已处理；修改分镜机位/状态参考后从检查点继续。`,
+          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => entry.shotCode).join("、")} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
           error: { code: "KEYFRAME_REPAIR_REQUIRED", message: "仍有未通过的关键帧镜头；关键帧阶段不得判为完成，也不会进入生视频。" },
         });
         return;
@@ -2906,14 +2920,15 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     if (NON_RETRYABLE_TARGET_ERRORS.has(code)) {
       const config = pipelineConfig(latest);
       const blockedShot = targetId ? getShot(targetId) : undefined;
-      if (latest.stage === "generate-keyframes" && config.executionMode === "keyframe-gated"
+      if (latest.stage === "generate-keyframes"
+        && (config.executionMode === "keyframe-gated" || isAutoRepairableKeyframeFailure(code))
         && blockedShot && !usableSelectedAsset(blockedShot.id, "image")) {
         const nextBlocks = { ...currentKeyframeBlocks(state, listShots(latest.episode_id)),
           [blockedShot.id]: keyframeBlock(blockedShot, state.keyframeHardFailure?.category ?? code, message) };
         updatePipeline(latest, {
           status: "running", activeJobId: null,
           state: { ...clearActiveState(latest, state), keyframeBlocks: nextBlocks },
-          message: `${blockedShot.code} 已隔离待修复；候选图保留但未优选，其余独立镜头继续。${message}`,
+          message: `${blockedShot.code} 已隔离待修复；候选图保留但未优选，其余独立镜头继续，之后限次自动重规划。${message}`,
           error: null,
         });
         return { did: true, pipelineId: latest.id, detail: `keyframe quarantined: ${code}` };
