@@ -1496,7 +1496,9 @@ async function tickGenerationStage(
   const skipped = skippedTargetIds(state);
   const blockedDependency = (shot: Shot) => {
     const relation = sceneRelation(shot.id);
-    return relation?.mode === "continuous" && Boolean(relation.previousShotId && keyframeBlocks[relation.previousShotId]);
+    // 不只检查前镜是否直接被隔离：SH005 被挡住时，SH006 等它、SH007 又等 SH006。
+    // 沿整条承接链逐镜确认前镜已有可用 Last，避免隔两镜抢跑并误报人工接管。
+    return relation?.mode === "continuous" && !relation.ready;
   };
   const relevantShots = capability === "image"
     ? shots.filter((shot) => !skipped.has(shot.id) && !keyframeBlocks[shot.id] && !blockedDependency(shot)

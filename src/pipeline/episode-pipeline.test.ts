@@ -14,6 +14,7 @@ const { upsertProfile } = await import("../providers/registry.ts");
 const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import("../assembly/assembly.ts");
 const { listShotAssetRefs } = await import("../assets/shot-refs.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
+const { setSceneRelation } = await import("../shots/scene-continuity.ts");
 const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 after(() => {
@@ -137,6 +138,30 @@ test("E01 一站到底旧硬门禁续跑两次文本重规划后才暂停，且�
   assert.equal(stopped.counts.keyframes, 0);
   assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='text'", shot.id)?.count, 2);
   assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='image'", shot.id)?.count, 0);
+});
+
+test("三镜无缝承接链等待最前镜修复，末镜不能越过中间镜抢跑", async () => {
+  const { drama, episode, shot: first } = fixture("E01 无缝承接链测试");
+  updateDrama(drama.id, { enginePreferences: { automationMode: "codex", "kernel.engine.pipeline.text": "text-codex-local" } });
+  upsertProfile({ id: "text-codex-local", label: "测试 Codex 文本", capability: "text", adapter: "codex-agent", config: {} });
+  const second = createShot({ episodeId: episode.id, code: "SH002", title: "承接一", durationMs: 10_000 });
+  const third = createShot({ episodeId: episode.id, code: "SH003", title: "承接二", durationMs: 10_000 });
+  setSceneRelation(second.id, "continuous", "承接前镜结尾");
+  setSceneRelation(third.id, "continuous", "承接前镜结尾");
+  startEpisodePipeline(episode.id, { executionMode: "end-to-end" });
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
+  run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes',state_json=? WHERE episode_id=?",
+    toJson({ keyframeBlocks: { [first.id]: { shotId: first.id, shotCode: first.code,
+      category: "道具连续性", reason: "首镜待重规划", inputSignature: keyframeInputSignature(getShot(first.id)!),
+      blockedAt: new Date().toISOString() } } }), episode.id);
+  await tickEpisodePipelines("http://127.0.0.1:1");
+  const pipeline = getEpisodePipeline(episode.id)!;
+  assert.equal(pipeline.status, "running", pipeline.message);
+  assert.ok(pipeline.activeJobId, pipeline.message);
+  assert.equal(get<{ capability: string; target_id: string }>("SELECT capability,target_id FROM jobs WHERE id=?", pipeline.activeJobId)?.capability, "text");
+  assert.equal(get<{ target_id: string }>("SELECT target_id FROM jobs WHERE id=?", pipeline.activeJobId)?.target_id, first.id);
+  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id IN (?,?) AND capability='image'", second.id, third.id)?.count, 0);
+  pauseEpisodePipeline(episode.id);
 });
 
 test("隔离镜头不挡住其它独立镜头的生成调度", async () => {
