@@ -107,7 +107,9 @@ test("E55 旧硬门禁续跑先自动重规划四格，而非原样重复付费�
   startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
   const signature = keyframeInputSignature(getShot(shot.id)!);
   run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=?,error_json=? WHERE episode_id=?",
-    toJson({ keyframeHardFailure: { shotId: shot.id, category: "状态演化", consecutive: 2, remediationSignature: signature } }),
+    toJson({ keyframeHardFailure: { shotId: shot.id, category: "状态演化", consecutive: 2, remediationSignature: signature },
+      retryAttempts: { [`generate-keyframes:keyframe-image:${shot.id}`]: { attempts: 3, stage: "generate-keyframes",
+        action: "keyframe-image", targetId: shot.id, code: "KEYFRAME_IMAGE_REVIEW_FAILED", message: "旧方案重试", updatedAt: new Date().toISOString() } } }),
     toJson({ code: "KEYFRAME_REPEAT_HARD_GATE", message: "通风口未闭合" }), episode.id);
   const resumed = resumeEpisodePipeline(episode.id);
   assert.equal(resumed?.keyframeBlocks.length, 1);
@@ -140,7 +142,15 @@ test("E55 旧硬门禁续跑先自动重规划四格，而非原样重复付费�
   assert.equal(changed.activeJobId, null);
   assert.equal(getShot(shot.id)?.keyframePanels.length, 4);
   assert.equal(changed.counts.keyframes, 0, "文本重规划不应伪称已经生图");
+  const savedState = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", episode.id)!.state_json);
+  assert.equal(savedState.retryAttempts?.[`generate-keyframes:keyframe-image:${shot.id}`], undefined,
+    "新方案必须清除旧图的重试预算，否则首次失败就会被误跳过");
   pauseEpisodePipeline(episode.id);
+});
+
+test("人物名只作玉佩归属时不补挂人物；本人另行出场时仍识别", () => {
+  assert.equal(hasVisibleCharacterMention("苏靖", "苏昭宁左掌握着苏靖玉佩，独自夺剑。"), false);
+  assert.equal(hasVisibleCharacterMention("苏靖", "苏昭宁左掌握着苏靖玉佩，苏靖从门外进来。"), true);
 });
 
 test("E01 一站到底旧硬门禁续跑两次文本重规划后才暂停，且不会复用失败任务或付费生图", async () => {

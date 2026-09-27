@@ -602,8 +602,11 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
           else {
             const nextBlocks = { ...blocks };
             delete nextBlocks[shot.id];
+            const retryAttempts = { ...(state.retryAttempts ?? {}) };
+            delete retryAttempts[retryKeyFor("generate-keyframes", "keyframe-image", shot.id)];
             updatePipeline(row, { activeJobId: null, state: {
               ...state, keyframeBlocks: nextBlocks, keyframeRemediationAttempts: attempts,
+              retryAttempts,
               keyframeRemediationJob: undefined,
               keyframeHardFailure: state.keyframeHardFailure?.shotId === shot.id ? undefined : state.keyframeHardFailure,
             }, message: `${shot.code} 已自动重规划四格机位与剧情状态；输入实质改变，开始重新预检，合格后才允许生图` });
@@ -1616,7 +1619,9 @@ async function tickGenerationStage(
         ? "KEYFRAME_STRATEGY_CHANGE_REQUIRED" : "KEYFRAME_REMEDIATION_REQUIRED",
         `${shot.code} ${state.keyframeHardFailure.category}硬错误已出现 ${state.keyframeHardFailure.consecutive} 次；分镜机位、关系参考或正式资产尚未实质改变，拒绝再次付费生图。仅追加自动质检文字不算策略改变。`);
     }
-    updatePipeline(row, { state: { ...state, keyframeHardFailure: undefined }, message: `${shot.code} 输入已调整，允许重新生成并重新质检` });
+    const retryAttempts = { ...(state.retryAttempts ?? {}) };
+    delete retryAttempts[retryKeyFor("generate-keyframes", "keyframe-image", shot.id)];
+    updatePipeline(row, { state: { ...state, retryAttempts, keyframeHardFailure: undefined }, message: `${shot.code} 输入已调整，允许重新生成并重新质检` });
   }
   if (capability === "video" && state.pendingVideoIdentityQcAssetId) {
     const assetId = state.pendingVideoIdentityQcAssetId;
