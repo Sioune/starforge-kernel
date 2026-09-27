@@ -325,7 +325,7 @@ function updatePipeline(row: PipelineRow, patch: {
     `UPDATE episode_pipelines
         SET status=?, stage=?, state_json=?, active_job_id=?, progress=?, message=?, error_json=?,
             updated_at=?, finished_at=?
-      WHERE id=? AND run_id=?`,
+      WHERE id=? AND run_id=? AND status=?`,
     patch.status ?? row.status,
     patch.stage ?? row.stage,
     toJson(patch.state ?? pipelineState(row)),
@@ -335,7 +335,7 @@ function updatePipeline(row: PipelineRow, patch: {
     patch.error === undefined ? row.error_json : patch.error ? toJson(patch.error) : null,
     nowIso(),
     patch.finishedAt === undefined ? row.finished_at : patch.finishedAt,
-    row.id, row.run_id,
+    row.id, row.run_id, row.status,
   );
 }
 
@@ -2929,6 +2929,8 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     const code = error instanceof PipelineApiError ? error.code : "PIPELINE_ERROR";
     const message = error instanceof Error ? error.message : String(error);
     const latest = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.id) ?? row;
+    // 用户在异步生图/质检期间点了暂停或取消时，旧 tick 不得把流水线重新置为运行。
+    if (latest.status !== "running") return { did: false, pipelineId: latest.id, detail: `ignored after ${latest.status}` };
     const state = pipelineState(latest);
     const targetId = state.activeTargetId;
     const action = state.activeAction ?? latest.stage;

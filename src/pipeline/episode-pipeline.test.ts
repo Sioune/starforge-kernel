@@ -249,6 +249,35 @@ test("隔离镜头不挡住其它独立镜头的生成调度", async () => {
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });
 
+test("异步任务发起期间暂停流水线，旧 tick 不得将状态写回运行中", async () => {
+  const { episode, shot } = fixture("并发暂停状态守卫测试");
+  run("UPDATE shots SET prompt=?,keyframe_prompt=? WHERE id=?", "空景中的一盏灯点亮。", "空景四格：灯从暗到亮。", shot.id);
+  startEpisodePipeline(episode.id, { executionMode: "end-to-end" });
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
+  run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes' WHERE episode_id=?", episode.id);
+  const originalFetch = globalThis.fetch;
+  let signalRequested!: () => void;
+  let releaseFetch!: () => void;
+  const requested = new Promise<void>((resolve) => { signalRequested = resolve; });
+  globalThis.fetch = async () => {
+    signalRequested();
+    await new Promise<void>((resolve) => { releaseFetch = resolve; });
+    return new Response(JSON.stringify({ job: { id: "job_mock_after_pause" } }),
+      { status: 202, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await tickEpisodePipelines("http://127.0.0.1:1");
+    await Promise.race([requested, new Promise<never>((_, reject) => setTimeout(() => reject(new Error("未发起生图请求")), 1000))]);
+    assert.equal(pauseEpisodePipeline(episode.id)?.status, "paused");
+    releaseFetch();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(getEpisodePipeline(episode.id)?.status, "paused");
+  } finally {
+    releaseFetch?.();
+    globalThis.fetch = originalFetch;
+  }
+});
+
 test("历史跳过的关键帧须逐镜显式解除，保留其它检查点", () => {
   const { episode, shot } = fixture("旧跳过恢复测试");
   startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
