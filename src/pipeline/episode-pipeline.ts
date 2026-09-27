@@ -498,6 +498,20 @@ export function keyframeInputSignature(shot: Shot): string {
   })).digest("hex");
 }
 
+/** 旧版任务无签名时仍可用物理参考图清单核对资产条目，禁止引用已换却优选旧候选。 */
+export function keyframeGenerationInputStale(input: {
+  options?: { keyframeSourceSignature?: string; referencePacking?: {
+    slots?: Array<{ members?: Array<{ logicalId?: string }> }> } };
+}, currentSignature: string, currentRefItemIds: string[]): boolean {
+  const saved = input.options?.keyframeSourceSignature;
+  if (typeof saved === "string" && saved) return saved !== currentSignature;
+  const recorded = new Set(input.options?.referencePacking?.slots?.flatMap((slot) => slot.members ?? [])
+    .map((member) => member.logicalId ?? "").filter((id) => id.startsWith("ait_")) ?? []);
+  if (recorded.size === 0) return false;
+  const current = new Set(currentRefItemIds);
+  return recorded.size !== current.size || [...recorded].some((id) => !current.has(id));
+}
+
 function keyframeFailureCategory(issues: string[]): string {
   const text = issues.join("；");
   if (/接触|承托|托住|托在|船腹|连接关系|归属关系|两船并排/.test(text)) return "空间关系";
@@ -1690,6 +1704,18 @@ async function tickGenerationStage(
   }
   const assetId = job.output?.assetId;
   if (!assetId) throw new PipelineApiError("GENERATION_OUTPUT_MISSING", `${shot.code} 生成完成但没有产物编号`);
+  if (capability === "image") {
+    const input = fromJson<Parameters<typeof keyframeGenerationInputStale>[0]>(
+      get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id)?.input_json ?? "{}", {});
+    if (keyframeGenerationInputStale(input, keyframeInputSignature(shot),
+      listShotAssetRefs(shot.id).map((ref) => ref.itemId))) {
+      const nextState = clearActiveState(row, pipelineState(row));
+      delete nextState.keyframeHardFailure;
+      updatePipeline(row, { activeJobId: null, state: nextState,
+        message: `${shot.code} 生图期间分镜输入或正式资产引用已变化；旧候选已保留但不再质检或优选，改按当前输入重新生成。` });
+      return;
+    }
+  }
   if (capability === "video" && config.videoIdentityQcEnabled === true) {
     const previousQc = getVideoIdentityQc(assetId);
     updatePipeline(row, {

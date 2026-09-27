@@ -1,6 +1,6 @@
 import { all, get, newId, nowIso, run } from "../db.ts";
 import { getAssetItem, listAssetItems, listAssetsByItem, type AssetCategory, type AssetItem, type AssetItemType, type AssetStatus } from "./asset-items.ts";
-import { getEpisode, getShot } from "../domain.ts";
+import { getEpisode, getShot, updateShot } from "../domain.ts";
 import { isPublicUrlFresh } from "../reference-host.ts";
 
 /**
@@ -33,6 +33,29 @@ export type ShotAssetRef = {
   /** 未就绪时说明原因，界面直接显示 */
   blockedReason?: string;
 };
+
+/** 资产引用一旦改动，旧图片 QC 的系统补丁可能与新正式资产相反，生成前必须撤掉。 */
+function clearStaleImageReview(shotId: string): void {
+  const shot = getShot(shotId);
+  if (!shot) return;
+  const prompt = shot.keyframePrompt.replace(/\n?【系统自动审核修正·开始】[\s\S]*?【系统自动审核修正·结束】\n?/gu, "\n").trim();
+  let spec: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(shot.specJson || "{}");
+    spec = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch { spec = {}; }
+  const reviews = spec.autoReview && typeof spec.autoReview === "object" && !Array.isArray(spec.autoReview)
+    ? { ...spec.autoReview as Record<string, unknown> } : {};
+  const hadImageReview = Object.hasOwn(reviews, "keyframe-image");
+  if (hadImageReview) {
+    delete reviews["keyframe-image"];
+    if (Object.keys(reviews).length) spec.autoReview = reviews;
+    else delete spec.autoReview;
+  }
+  if (prompt !== shot.keyframePrompt || hadImageReview) updateShot(shotId, {
+    keyframePrompt: prompt, specJson: JSON.stringify(spec),
+  });
+}
 
 type Row = {
   id: string; shot_id: string; item_id: string; role: string; created_at: string;
@@ -226,6 +249,7 @@ export function addShotAssetRef(input: {
     "INSERT INTO shot_asset_refs (id, shot_id, item_id, role, created_at) VALUES (?, ?, ?, ?, ?)",
     id, input.shotId, input.itemId, role, nowIso(),
   );
+  clearStaleImageReview(input.shotId);
   return { ok: true, ref: toRef(get<Row>("SELECT * FROM shot_asset_refs WHERE id = ?", id)!) };
 }
 
@@ -235,6 +259,7 @@ export function removeShotAssetRef(shotId: string, refId: string): boolean {
   );
   if (!row) return false;
   run("DELETE FROM shot_asset_refs WHERE id = ?", refId);
+  clearStaleImageReview(shotId);
   return true;
 }
 

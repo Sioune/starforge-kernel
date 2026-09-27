@@ -12,10 +12,10 @@ const { createDrama, createEpisode, createShot, createShotAsset, getShot, select
 const { db, get, run, toJson } = await import("../db.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import("../assembly/assembly.ts");
-const { listShotAssetRefs } = await import("../assets/shot-refs.ts");
+const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import("../assets/shot-refs.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
-const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 after(() => {
   db.close();
@@ -44,6 +44,36 @@ test("一站到底只把可重规划的关键帧硬门禁送入自动修复，�
     assert.equal(isAutoRepairableKeyframeFailure(code), true, code);
   for (const code of ["KEYFRAME_ASSET_COVERAGE_BLOCKED", "SCENE_RELATION_REVIEW_REQUIRED", "KEYFRAME_IMAGE_QC_ERROR"])
     assert.equal(isAutoRepairableKeyframeFailure(code), false, code);
+});
+
+test("生图期间资产改挂后旧候选失效；新任务签名也覆盖提示词和上一镜变化", () => {
+  const legacy = { options: { referencePacking: { slots: [
+    { members: [{ logicalId: "ait_person" }, { logicalId: "ait_porcelain" }] },
+  ] } } };
+  assert.equal(keyframeGenerationInputStale(legacy, "current", ["ait_person", "ait_metal"]), true);
+  assert.equal(keyframeGenerationInputStale(legacy, "current", ["ait_person", "ait_porcelain"]), false);
+  assert.equal(keyframeGenerationInputStale({ options: { keyframeSourceSignature: "before" } }, "after", []), true);
+  assert.equal(keyframeGenerationInputStale({ options: { keyframeSourceSignature: "after" } }, "after", []), false);
+});
+
+test("改挂正式资产时清除旧 QC 的系统修正文字，不再把矛盾造型注入下一次生图", () => {
+  const { drama, shot } = fixture("资产改挂清理旧质检指令测试");
+  const itemId = "ait_review_clear_test";
+  run(`INSERT INTO asset_items (id,drama_id,kind,entity_code,entity_name,item_type,uid,title,status,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`, itemId, drama.id, "prop", "CUP", "酒杯", "prop-master", "S-PROP-CUP-A-00", "酒杯锚点",
+    "approved", new Date().toISOString(), new Date().toISOString());
+  const corrected = "左上金属杯；右上金属杯；左下金属杯；右下金属杯。\n【系统自动审核修正·开始】\n改成瓷杯\n【系统自动审核修正·结束】";
+  run("UPDATE shots SET keyframe_prompt=?,spec_json=? WHERE id=?", corrected,
+    toJson({ autoReview: { "keyframe-image": { status: "fail" }, keyframe: { status: "pass" } } }), shot.id);
+  const added = addShotAssetRef({ shotId: shot.id, itemId });
+  assert.equal(added.ok, true);
+  if (!added.ok) return;
+  assert.doesNotMatch(getShot(shot.id)!.keyframePrompt, /改成瓷杯/);
+  assert.equal(JSON.parse(getShot(shot.id)!.specJson).autoReview.keyframe.status, "pass");
+  assert.equal(JSON.parse(getShot(shot.id)!.specJson).autoReview["keyframe-image"], undefined);
+  run("UPDATE shots SET keyframe_prompt=? WHERE id=?", corrected, shot.id);
+  assert.equal(removeShotAssetRef(shot.id, added.ref.id), true);
+  assert.doesNotMatch(getShot(shot.id)!.keyframePrompt, /改成瓷杯/);
 });
 
 test("自动附加质检意见不算改变生图策略，修改四格机位才算", () => {

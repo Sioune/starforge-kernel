@@ -152,7 +152,7 @@ import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHea
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline,
-  previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
 } from "./pipeline/episode-pipeline.ts";
 import { getProjectDashboard } from "./projects/project-dashboard.ts";
@@ -4022,7 +4022,8 @@ api.post("/shots/:id/generate", async (c) => {
   const requestedOptions = body.options ?? {};
   const generationOptions = capability === "image"
     ? { ...requestedOptions, taskRole: "keyframe-image", aspectRatio: dramaAspect,
-        keyframePriorityUids: readiness?.priorityUids ?? [] }
+        keyframePriorityUids: readiness?.priorityUids ?? [],
+        keyframeSourceSignature: keyframeInputSignature(shot) }
     : capability === "video"
       ? {
           ...requestedOptions,
