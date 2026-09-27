@@ -194,3 +194,28 @@ test("新建缺口资产按设定、生图、质检、审批顺序推进", async
     globalThis.fetch = originalFetch;
   }
 });
+
+test("旧周期之后已有优选成片时，禁止覆盖当前镜头并将旧结果作废", async () => {
+  const drama = createDrama({ title: "旧周期作废保护" });
+  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "成片集", sourceScript: "玉佩入镜。" });
+  const shot = createShot({ episodeId: episode.id, code: "SH005", title: "玉佩", durationMs: 5000 });
+  const cycleId = "rem_superseded";
+  const createdAt = "2026-01-01T00:00:00.000Z";
+  const selectedAt = "2026-01-02T00:00:00.000Z";
+  run(`INSERT INTO prompt_remediation_cycles
+    (id,shot_id,trigger_media_kind,target,status,rejection_ids_json,rejection_snapshot_json,profile_id,audit_json,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?)`, cycleId, shot.id, "image", "keyframe", "ready", toJson([]), toJson([]),
+    "text-local", toJson({ covered: true, summary: "旧提示词已审计", checks: [], missing: [], checkedAt: nowIso() }),
+    createdAt, createdAt);
+  run(`INSERT INTO assets (id,drama_id,shot_id,kind,mime,path,bytes,sha256,selected,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`, "ast_later_video", drama.id, shot.id, "video", "video/mp4", "later.mp4", 1,
+    "later", 1, selectedAt);
+  const before = get<{ keyframe_prompt: string }>("SELECT keyframe_prompt FROM shots WHERE id=?", shot.id)?.keyframe_prompt;
+  const response = await api.request(`/shots/${shot.id}`, { method: "PATCH",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ remediationId: cycleId, keyframePrompt: "过期的旧提示词" }) });
+  assert.equal(response.status, 409);
+  assert.equal(get<{ keyframe_prompt: string }>("SELECT keyframe_prompt FROM shots WHERE id=?", shot.id)?.keyframe_prompt, before);
+  assert.equal(await tickRejectionAssetRecoveries("http://127.0.0.1:1"), true);
+  assert.equal(getRejectionRemediationCycle(cycleId)?.status, "audit_failed");
+});

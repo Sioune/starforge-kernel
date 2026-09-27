@@ -5,9 +5,11 @@ import { getJobExecution } from "../engine/runner.ts";
 import { auditAssetImage, getEpisodePipeline } from "../pipeline/episode-pipeline.ts";
 import {
   createRejectionAuditRetryJob,
+  invalidateSupersededReadyRemediation,
   listLegacyRejectionAssetRecoveries,
   listPendingRejectionAssetRecoveries,
   remediationAssetReady,
+  rejectionRemediationSuperseded,
   resumeLegacyRejectionAssetRecovery,
   updateRejectionAssetRecovery,
   type PromptRemediationCycle,
@@ -38,6 +40,7 @@ function stop(cycle: PromptRemediationCycle, reason: string): void {
 export async function tickRejectionAssetRecoveries(baseUrl: string): Promise<boolean> {
   const cycle = listPendingRejectionAssetRecoveries(1)[0];
   if (!cycle) {
+    if (invalidateSupersededReadyRemediation()) return true;
     for (const legacy of listLegacyRejectionAssetRecoveries(20)) {
       if (!legacy.jobId || !legacy.audit.assetCooperation?.mounted.every(({ itemId }) => remediationAssetReady(itemId))) continue;
       const execution = getJobExecution(legacy.jobId);
@@ -47,6 +50,10 @@ export async function tickRejectionAssetRecoveries(baseUrl: string): Promise<boo
       if (resumeLegacyRejectionAssetRecovery(legacy.id, previousAttempt + 1)) return true;
     }
     return false;
+  }
+  if (rejectionRemediationSuperseded(cycle)) {
+    stop(cycle, "本镜已有更新的优选关键帧或视频，旧修复周期不再适用");
+    return true;
   }
   const shot = getShot(cycle.shotId);
   const pipeline = shot ? getEpisodePipeline(shot.episodeId) : null;

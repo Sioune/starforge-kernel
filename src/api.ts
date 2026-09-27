@@ -61,6 +61,7 @@ import {
   markRejectionRemediationApplied,
   parseRejectionAssetGaps,
   recordRejectionAudit,
+  rejectionRemediationSuperseded,
   repairOptionalAssetGapAudit,
   setRejectionRemediationStatus,
   startKeyframeRejectionRemediation,
@@ -1927,6 +1928,12 @@ api.patch("/shots/:id", async (c) => {
     videoPromptModel?: string;
     remediationId?: string;
   } & Record<string, unknown>;
+  if (body.remediationId && body.keyframePrompt !== undefined) {
+    const cycle = getRejectionRemediationCycle(body.remediationId);
+    if (!cycle || cycle.shotId !== before.id || cycle.status !== "ready" || rejectionRemediationSuperseded(cycle)) {
+      return fail(c as never, 409, "REMEDIATION_APPLY_BLOCKED", "驳回修复周期未就绪，或已有更新的优选产物；未改写当前镜头。");
+    }
+  }
   const synced = body.prompt !== undefined
     ? syncManualShotPrompt(
         String(body.prompt ?? ""),
@@ -3148,6 +3155,14 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
         remediation,
         audit,
       });
+    }
+    if (rejectionRemediationSuperseded(remediation)) {
+      remediation = recordRejectionAudit(remediation.id, {
+        ...audit, covered: false,
+        summary: "本轮修复期间已有更新的优选关键帧或视频；审计通过的旧提示词不再自动应用，避免覆盖后续成果。",
+      }, { status: "audit_failed", jobId: job.id }) ?? remediation;
+      return c.json({ ok: true, status: "failed", target, job, remediation,
+        error: { code: "REMEDIATION_SUPERSEDED", message: remediation.audit.summary } });
     }
     remediation = recordRejectionAudit(remediation.id, audit, { status: "ready", jobId: job.id }) ?? remediation;
     return c.json({

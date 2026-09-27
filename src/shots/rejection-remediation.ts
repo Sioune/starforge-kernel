@@ -218,6 +218,26 @@ export function listPendingRejectionAssetRecoveries(limit = 4): PromptRemediatio
   ).map(rowToCycle);
 }
 
+export function rejectionRemediationSuperseded(cycle: PromptRemediationCycle): boolean {
+  return Boolean(get<{ id: string }>(
+    `SELECT id FROM assets WHERE shot_id=? AND kind IN ('image','video') AND selected=1 AND created_at>? LIMIT 1`,
+    cycle.shotId, cycle.createdAt,
+  ));
+}
+
+export function invalidateSupersededReadyRemediation(): PromptRemediationCycle | undefined {
+  const candidates = all<PromptRemediationRow>(
+    "SELECT * FROM prompt_remediation_cycles WHERE status='ready' ORDER BY updated_at ASC LIMIT 20",
+  ).map(rowToCycle);
+  const cycle = candidates.find(rejectionRemediationSuperseded);
+  if (!cycle) return undefined;
+  return setCycle(cycle.id, {
+    status: "audit_failed",
+    audit: { ...cycle.audit, covered: false,
+      summary: "本轮驳回修复开始后，该镜已有更新的优选关键帧或视频；旧提示词已失效，系统不会覆盖后续成果。若新产物仍需修复，请基于当前版本重新发起驳回修复。" },
+  });
+}
+
 /** 只恢复每镜最新、且唯一阻断项是已经挂载的资产缺口的旧版失败周期。 */
 export function listLegacyRejectionAssetRecoveries(limit = 4): PromptRemediationCycle[] {
   return all<PromptRemediationRow>(
@@ -235,7 +255,8 @@ export function listLegacyRejectionAssetRecoveries(limit = 4): PromptRemediation
     && (cycle.audit.missing ?? []).length > 0
     && (cycle.audit.missing ?? []).every((item) => item.rejectionId === "ASSET-COVERAGE")
     && Boolean(cycle.audit.assetCooperation?.mounted.length)
-    && cycle.audit.assetCooperation?.skipped.length === 0,
+    && cycle.audit.assetCooperation?.skipped.length === 0
+    && !rejectionRemediationSuperseded(cycle),
   );
 }
 
@@ -919,7 +940,7 @@ export function applyRejectionRemediation(
 ): PromptRemediationCycle | undefined {
   if (!prompt.trim()) return undefined;
   const cycle = listRejectionRemediationCycles(shotId).find((item) => item.id === cycleId);
-  if (!cycle || cycle.shotId !== shotId || cycle.status !== "ready") return undefined;
+  if (!cycle || cycle.shotId !== shotId || cycle.status !== "ready" || rejectionRemediationSuperseded(cycle)) return undefined;
   if (!cycle.jobId) return undefined;
   const execution = getJobExecution(cycle.jobId);
   if (!execution || execution.job.status !== "succeeded") return undefined;
@@ -927,7 +948,7 @@ export function applyRejectionRemediation(
 }
 
 export function markRejectionRemediationApplied(shotId: string, prompt: string): PromptRemediationCycle | undefined {
-  const cycle = listRejectionRemediationCycles(shotId).find((item) => item.status === "ready");
+  const cycle = listRejectionRemediationCycles(shotId).find((item) => item.status === "ready" && !rejectionRemediationSuperseded(item));
   if (!cycle) return undefined;
   const expectedHash = cycle.audit.promptSha256;
   const exactAuditMatch = Boolean(expectedHash && expectedHash === hashPrompt(prompt));
