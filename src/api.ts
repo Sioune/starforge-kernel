@@ -116,6 +116,7 @@ import { summarizeCosts } from "./costs.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import { buildShotMediaPath } from "./assets/shot-media-naming.ts";
+import { getManualVideoEdit, listManualVideoEdits, ManualVideoEditError, queueManualVideoEdit } from "./shots/manual-video-edit.ts";
 import { adapterConfigFields, getAdapter, listAdapters, validateProfile } from "./providers/adapters/index.ts";
 import {
   collectJimengBrowserResult,
@@ -1901,6 +1902,9 @@ api.get("/shots/:id", (c) => {
   for (const cycle of listRejectionRemediationCycles(shot.id)) repairOptionalAssetGapAudit(cycle.id);
   const shotEpisode = getEpisode(shot.episodeId);
   const shotDrama = shotEpisode ? getDrama(shotEpisode.dramaId) : undefined;
+  const manualEditByAsset = new Map(listManualVideoEdits(shot.id, 100)
+    .filter((edit) => edit.status === "succeeded")
+    .map((edit) => [edit.outputAssetId, edit.id]));
   return c.json({
     ok: true,
     shot,
@@ -1909,6 +1913,7 @@ api.get("/shots/:id", (c) => {
     dramaFaceGridEnabled: Boolean(shotDrama?.faceGridEnabled),
     assets: listAssets(shot.id).map((asset) => ({
       ...asset,
+      manualEditId: manualEditByAsset.get(asset.id) ?? null,
       identityQc: asset.kind === "video" ? getVideoIdentityQc(asset.id) : null,
       keyframeQc: asset.kind === "image" ? getKeyframeImageQc(asset.id) : null,
     })),
@@ -2612,6 +2617,30 @@ api.post("/shots/:id/video-uploads", async (c) => {
   }
   if (shouldSelect) selectAsset(shot.id, asset.id);
   return c.json({ ok: true, asset: getAsset(asset.id), duplicate: false }, 201);
+});
+
+// 分镜级人工精剪：仅保存用户指定的源视频与起止点，本机合成后仍是普通候选；不自动优选。
+api.get("/shots/:id/manual-video-edits", (c) => {
+  const shot = getShot(c.req.param("id"));
+  if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  return c.json({ ok: true, edits: listManualVideoEdits(shot.id) });
+});
+
+api.post("/shots/:id/manual-video-edits", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { segments?: unknown };
+  try {
+    const edit = queueManualVideoEdit(c.req.param("id"), body.segments);
+    return c.json({ ok: true, edit }, 202);
+  } catch (error) {
+    if (error instanceof ManualVideoEditError) return fail(c as never, error.httpStatus, error.code, error.message);
+    throw error;
+  }
+});
+
+api.get("/shots/:id/manual-video-edits/:editId", (c) => {
+  const edit = getManualVideoEdit(c.req.param("editId"));
+  if (!edit || edit.shotId !== c.req.param("id")) return fail(c as never, 404, "EDIT_NOT_FOUND", "找不到本镜精剪任务");
+  return c.json({ ok: true, edit });
 });
 
 // ── 分镜参考图 ────────────────────────────────────────────────────

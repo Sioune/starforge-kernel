@@ -1,6 +1,7 @@
 import { Component, createContext, startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { api, type Asset, type AssetCandidate, type AssetCategory, type AssetItem, type CostCurrencyAmount, type CostGroup, type CostMetrics, type Drama, type Episode, type EpisodeSummary, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type ImportPreview, type ImportResult, type JimengBrowserTask, type Job, type Profile, type AssetEvent, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type EpisodeMountPlan, type MountedEntity, type ProductionContract, type PromptPanel, type ReferenceHostConfig, type ReferencePackingResponse, type ShotAssetRef, type Rejection, type RejectionRemediationCycle, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotNav, type ShotReference } from "./api.ts";
 import { AssemblyDetailView, AssemblyOverview } from "./AssemblyView.tsx";
+import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { DistributionCenter } from "./DistributionCenter.tsx";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode, type WorkflowPreferenceKey } from "../../src/shared/automation-mode.ts";
@@ -6597,6 +6598,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       </section>
       {videoUploadNote && <div className="ok-box external-video-upload__note">{videoUploadNote}</div>}
       <ErrorLine text={videoAssetError} />
+      <ShotVideoClipEditor shotId={shotId} assets={grouped.video} onCreated={reload} />
       {grouped.video.length === 0 ? <div className="empty">还没有视频。</div> : (
         <div className="assets">
           {grouped.video.map((a) => (
@@ -6758,7 +6760,7 @@ function AssetCard({
           <span>
             {asset.kind} · {asset.width}×{asset.height}
             {asset.kind === "video" && asset.durationMs ? ` · ${(asset.durationMs / 1000).toFixed(1)} 秒` : ""}
-            {asset.kind === "video" && !asset.jobId ? " · 外部回传" : ""}
+            {asset.kind === "video" && asset.manualEditId ? " · 人工精剪" : asset.kind === "video" && !asset.jobId ? " · 外部回传" : ""}
           </span>
           <span className="row" style={{ gap: 4 }}>
             {asset.kind === "video" && asset.identityQc?.status === "passed" && (

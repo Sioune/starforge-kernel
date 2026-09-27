@@ -559,6 +559,23 @@ CREATE TABLE IF NOT EXISTS prompt_remediation_cycles (
 CREATE INDEX IF NOT EXISTS idx_prompt_remediation_shot
   ON prompt_remediation_cycles (shot_id, target, created_at DESC);
 
+-- 分镜级人工片段精剪：清单与输出均可追溯；不会自动优选或提交第三方任务。
+CREATE TABLE IF NOT EXISTS shot_video_edits (
+  id              TEXT PRIMARY KEY,
+  shot_id         TEXT REFERENCES shots(id) ON DELETE SET NULL,
+  status          TEXT NOT NULL DEFAULT 'queued', -- queued | running | succeeded | failed
+  segments_json   TEXT NOT NULL DEFAULT '[]',
+  output_asset_id TEXT NOT NULL,
+  progress_text   TEXT NOT NULL DEFAULT '',
+  error_text      TEXT NOT NULL DEFAULT '',
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL,
+  started_at      TEXT,
+  finished_at     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_shot_video_edits_shot
+  ON shot_video_edits (shot_id, created_at DESC);
+
 -- 总装阶段的人物标注（新人物首次出场时的“姓名 + 职务/简介”名片）。
 -- 按项目维护；字幕轨生成时并入 cues，渲染时以独立 ASS 样式烧进成片。
 CREATE TABLE IF NOT EXISTS character_labels (

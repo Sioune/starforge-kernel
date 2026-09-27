@@ -293,8 +293,15 @@ export type Asset = {
   id: string; jobId: string | null; kind: string; mime: string; path: string;
   bytes: number; width: number | null; height: number | null; durationMs: number | null;
   selected: boolean; createdAt: string;
+  manualEditId?: string | null;
   identityQc?: VideoIdentityQc | null;
   keyframeQc?: KeyframeImageQc | null;
+};
+export type ManualVideoSegment = { assetId: string; startMs: number; endMs: number };
+export type ManualVideoEdit = {
+  id: string; shotId: string | null; status: "queued" | "running" | "succeeded" | "failed";
+  segments: ManualVideoSegment[]; outputAssetId: string; progressText: string; errorText: string;
+  createdAt: string; updatedAt: string; startedAt: string | null; finishedAt: string | null;
 };
 export type KeyframeImageQc = {
   assetId: string;
@@ -1137,6 +1144,12 @@ export const api = {
     getCache.clear();
     return { asset: parsed.asset!, duplicate: Boolean(parsed.duplicate) };
   },
+  manualVideoEdits: (shotId: string) =>
+    call<{ edits: ManualVideoEdit[] }>("GET", `/api/shots/${shotId}/manual-video-edits`),
+  manualVideoEdit: (shotId: string, editId: string) =>
+    call<{ edit: ManualVideoEdit }>("GET", `/api/shots/${shotId}/manual-video-edits/${editId}`),
+  createManualVideoEdit: (shotId: string, segments: ManualVideoSegment[]) =>
+    call<{ edit: ManualVideoEdit }>("POST", `/api/shots/${shotId}/manual-video-edits`, { segments }),
   references: (shotId: string) =>
     call<{ references: ShotReference[] }>("GET", `/api/shots/${shotId}/references`, undefined, { cacheMs: 3_000 }),
   addReference: (shotId: string, body: { assetId: string; role: string; label?: string }) =>

@@ -23,6 +23,7 @@ import { tickRecapRender } from "./assembly/recap.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
 import { listPendingRejectionRemediationReviews } from "./shots/rejection-remediation.ts";
 import { tickRejectionAssetRecoveries } from "./shots/rejection-asset-recovery.ts";
+import { recoverInterruptedManualVideoEdits, tickManualVideoEdits } from "./shots/manual-video-edit.ts";
 import { getReferenceHostConfig } from "./reference-host.ts";
 import { repairCharacterAssetRefPairs, repairShotAssetRefRoles } from "./assets/shot-refs.ts";
 import { repairApprovedAssetSelections, repairStageOutfitFaceDependencies } from "./assets/asset-items.ts";
@@ -404,6 +405,22 @@ if (recoveredJobs > 0) {
       : `[内核] 后台 worker 已关闭：已将 ${recoveredJobs} 个中断任务恢复为排队，等待 worker 开启`,
   );
 }
+const recoveredManualEdits = recoverInterruptedManualVideoEdits();
+if (recoveredManualEdits > 0) console.log(`[人工精剪] 已恢复 ${recoveredManualEdits} 个中断的本地合成任务`);
+
+// 人工提交的本地 FFmpeg 合成与 AI 自动流水线无关；关闭后台自动化时仍可手工精剪。
+let manualVideoEditBusy = false;
+setInterval(async () => {
+  if (manualVideoEditBusy) return;
+  manualVideoEditBusy = true;
+  try {
+    await tickManualVideoEdits();
+  } catch (error) {
+    console.error("[人工精剪] 任务调度失败", error);
+  } finally {
+    manualVideoEditBusy = false;
+  }
+}, tickMs);
 
 if (backgroundAutomationEnabled) {
   const repairedAssetSelections = repairApprovedAssetSelections();
