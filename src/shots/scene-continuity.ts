@@ -61,6 +61,14 @@ export function classifySceneRelation(previous: Shot, current: Shot): Pick<Scene
     ? { mode: "same-location", evidence: [`仍在「${a}」，但本镜 First 含明确时间跳跃或转场信号`] }
     : { mode: "new-scene", evidence: ["本镜 First 含明确时间跳跃或转场信号"] };
   if (a && b && a !== b) return { mode: "new-scene", evidence: [`场景由「${a}」变为「${b}」`] };
+  // 同场景的动作推进也可能相隔数拍：上一镜闭眼、本镜已睁眼，不是同一瞬间的 Last→First。
+  // 即使人物和道具锚点大量重合，也不能强制把上一格裁图当作下一格的画面模板。
+  const eyeStateAdvanced = /(?:双眼|眼睛).{0,6}闭合|闭眼/u.test(prior)
+    && /睁(?:开)?(?:双)?眼|双眼.{0,6}睁/u.test(next);
+  if (eyeStateAdvanced && (shared.length >= 2 || Boolean(a && b && a === b))) return {
+    mode: "same-location",
+    evidence: ["上一镜闭眼到本镜睁眼已有可见动作时间差，不作同一瞬间画面复刻", ...shared.map((term) => `共同画面锚点：${term}`)],
+  };
   if (!a || !b) {
     if (CONTINUATION.test(next) && (exactHandoff || longShared.length >= 3)) return {
       mode: "continuous",

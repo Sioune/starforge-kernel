@@ -98,6 +98,21 @@ test("明确转场优先于共同人物；同地点缺状态承接只算同场�
   assert.equal(classifySceneRelation(timeJump, relocated).mode, "new-scene");
 });
 
+test("E01 泼酒后闭眼到夺剑前睁眼属于同场景隔数拍，不能强制复刻上一镜 Last", () => {
+  const drama = createDrama({ title: "E01 动作时间差判定" });
+  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "测试" });
+  const previous = createShot({ episodeId: episode.id, code: "SH004", title: "泼酒", specJson: JSON.stringify({
+    firstFrame: "东宫婚房中苏昭宁坐在桌旁。",
+    lastFrame: "苏昭宁在桌子左侧半站起，右臂向前伸直握着空杯；萧承煜坐在右侧，酒刚落到脸上，双眼本能闭合，边缘侍卫摸向佩剑。",
+  }) });
+  const current = createShot({ episodeId: episode.id, code: "SH005", title: "夺剑", specJson: JSON.stringify({
+    firstFrame: "苏昭宁在桌子左侧半站起，右臂仍向前伸直握空杯；萧承煜坐在右侧，脸上残留酒液并刚睁开眼，边缘侍卫拔剑。",
+    lastFrame: "萧承煜遇刺后抬眼看向苏昭宁。",
+  }) });
+  assert.equal(classifySceneRelation(previous, current).mode, "same-location");
+  assert.equal(sceneRelation(current.id)?.previousAssetId, null);
+});
+
 test("人工覆核可覆盖自动判断，恢复自动后保留原镜头内容", async () => {
   const drama = createDrama({ title: "人工覆核测试" });
   const episode = createEpisode({ dramaId: drama.id, title: "测试" });
