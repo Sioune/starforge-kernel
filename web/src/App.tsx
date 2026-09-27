@@ -1,5 +1,5 @@
 import { Component, createContext, startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
-import { api, type Asset, type AssetCandidate, type AssetCategory, type AssetItem, type CostCurrencyAmount, type CostGroup, type CostMetrics, type Drama, type Episode, type EpisodeSummary, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type ImportPreview, type ImportResult, type JimengBrowserTask, type Job, type Profile, type AssetEvent, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type EpisodeMountPlan, type MountedEntity, type ProductionContract, type PromptPanel, type ReferenceHostConfig, type ReferencePackingResponse, type ShotAssetRef, type Rejection, type RejectionRemediationCycle, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotNav, type ShotReference } from "./api.ts";
+import { api, type Asset, type AssetCandidate, type AssetCategory, type AssetItem, type CostCurrencyAmount, type CostGroup, type CostMetrics, type Drama, type Episode, type EpisodeSummary, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type ImportPreview, type ImportResult, type JimengBrowserTask, type Job, type Profile, type AssetEvent, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type EpisodeMountPlan, type MountedEntity, type ProductionContract, type PromptPanel, type PropRemovalPlan, type ReferenceHostConfig, type ReferencePackingResponse, type ShotAssetRef, type Rejection, type RejectionRemediationCycle, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotNav, type ShotReference } from "./api.ts";
 import { AssemblyDetailView, AssemblyOverview } from "./AssemblyView.tsx";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { DistributionCenter } from "./DistributionCenter.tsx";
@@ -4083,6 +4083,13 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
               <small>请修改分镜机位、逐格状态或资产参考；仅追加同一质检意见不会重复付费生图。修改后从检查点继续。</small>
             </span>)}
           </div>}
+          {pipeline.propContinuityBlocks?.length > 0 && <div className="pipeline-error" style={{ borderColor: "#8a6929", color: "#e8c77b" }}>
+            <b>道具剧情连续性待确认 {pipeline.propContinuityBlocks.length} 镜 · 这些镜头不会付费提交</b>
+            {pipeline.propContinuityBlocks.map((block) => <span key={block.shotId}>
+              <a href={`#/shot/${block.shotId}`}>{block.shotCode}</a> · {block.propNames.join("、")}：{block.reason}
+              <small>在分镜工作台预览跨镜删改，或核对优选画面并回溯建立出场过程；无依赖镜头继续处理。</small>
+            </span>)}
+          </div>}
           {pipeline.skippedTasks.length > 0 && (
             <div className="pipeline-error" style={{ borderColor: "#8a6929", color: "#e8c77b" }}>
               <b>已自动跳过 {pipeline.skippedTasks.length} 项</b>
@@ -5039,6 +5046,140 @@ function ReferencePanel({ shotId, onChanged }: { shotId: string; onChanged: () =
 }
 
 // ── 分镜工作台 ────────────────────────────────────────────────────
+function PropContinuityCard({ shotId, version, selectedImageAssetId, onChanged }: {
+  shotId: string; version: string; selectedImageAssetId?: string; onChanged: () => void;
+}) {
+  const { data, error, reload } = useAsync(() => api.propContinuity(shotId), [shotId, version]);
+  const [plan, setPlan] = useState<PropRemovalPlan | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [localError, setLocalError] = useState("");
+  const [evidenceNote, setEvidenceNote] = useState("");
+  const [evidenceState, setEvidenceState] = useState<"worn" | "held">("worn");
+  const [evidencePanel, setEvidencePanel] = useState<"first" | "transition-1" | "transition-2">("first");
+  const [evidenceHolder, setEvidenceHolder] = useState("");
+  const [ledgerProp, setLedgerProp] = useState("");
+  const [ledgerState, setLedgerState] = useState<"worn" | "held" | "visible" | "on-ground" | "absent">("visible");
+  const [ledgerPanel, setLedgerPanel] = useState<"first" | "transition-1" | "transition-2" | "last">("first");
+  const [ledgerHolder, setLedgerHolder] = useState("");
+  const [ledgerNote, setLedgerNote] = useState("");
+  const findings = data?.findings ?? [];
+  const ledger = data?.ledger ?? [];
+  const inspectRemoval = async (name: string) => {
+    setLocalError(""); setPlan(null);
+    try { setPlan((await api.propRemovalPreview(shotId, name)).plan); }
+    catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+  };
+  const applyRemoval = async () => {
+    if (!plan) return;
+    setBusy(true); setLocalError("");
+    try {
+      await api.applyPropRemoval(shotId, plan.propName, plan.fingerprint);
+      setPlan(null); setEvidenceNote(""); onChanged(); reload();
+    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const verify = async (finding: (typeof findings)[number]) => {
+    const usePrevious = finding.kind === "ground-without-handoff" || !finding.currentPreferredAssetId;
+    const targetId = usePrevious ? finding.previousShotId : finding.shotId;
+    const assetId = usePrevious ? finding.previousPreferredAssetId : finding.currentPreferredAssetId;
+    if (!targetId || !assetId) { setLocalError("请先为对应镜头优选并查看关键帧总图，再记录可见状态。"); return; }
+    setBusy(true); setLocalError("");
+    try {
+      await api.verifyPropState(targetId, { propName: finding.propName,
+        state: finding.kind === "ground-without-handoff" ? "on-ground" : evidenceState,
+        holder: finding.kind === "ground-without-handoff" ? undefined : evidenceHolder,
+        panel: usePrevious ? "last" : evidencePanel, assetId, note: evidenceNote });
+      setEvidenceNote(""); onChanged(); reload();
+    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const verifyCurrent = async () => {
+    if (!selectedImageAssetId) return;
+    setBusy(true); setLocalError("");
+    try {
+      await api.verifyPropState(shotId, { propName: ledgerProp || ledger[0]?.propName || "",
+        state: ledgerState, holder: ledgerHolder, panel: ledgerPanel,
+        assetId: selectedImageAssetId, note: ledgerNote });
+      setLedgerNote(""); onChanged(); reload();
+    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  if (!findings.length && !ledger.length && !error) return null;
+  return <div className="card" style={{ borderColor: "#8a6929" }}>
+    <h2>道具剧情连续性 · 付费前闸门</h2>
+    <p className="hint">原剧本出现过道具，不等于已在优选画面中建立。请先处理剧情与跨镜状态，再补资产或提交生成。</p>
+    <ErrorLine text={error} /><ErrorLine text={localError} />
+    {ledger.length > 0 && <details>
+      <summary>逐镜道具台账 · 剧本/确认分镜/优选画面分开记录</summary>
+      {ledger.map((prop) => <div key={prop.propName} style={{ padding: "8px 0" }}>
+        <strong>{prop.propName}</strong><span className="hint"> · 原剧本{prop.sourceScriptMentioned ? "提及" : "未提及"}</span>
+        {prop.entries.map((entry) => <p className="hint" key={entry.shotId}>
+          <a href={`#/shot/${entry.shotId}`}>{entry.shotCode}</a>：确认分镜{entry.confirmedShotMentioned ? "有" : "无"}；
+          关键帧提示词{entry.keyframePromptMentioned ? "有" : "无"}；视频提示词{entry.videoPromptMentioned ? "有" : "无"}；
+          {entry.states.length ? entry.states.map((state) => `${state.active ? "已核对" : "旧优选已失效"} ${state.panel} ${state.state}${state.holder ? `（${state.holder}）` : ""}：${state.note}`).join("；")
+            : "无优选画面状态记录"}
+        </p>)}
+      </div>)}
+      {selectedImageAssetId && <div className="row" style={{ flexWrap: "wrap" }}>
+        <select value={ledgerProp || ledger[0]!.propName} onChange={(e) => setLedgerProp(e.target.value)}>
+          {ledger.map((prop) => <option key={prop.propName} value={prop.propName}>{prop.propName}</option>)}
+        </select>
+        <select value={ledgerState} onChange={(e) => setLedgerState(e.target.value as typeof ledgerState)}>
+          <option value="visible">可见</option><option value="worn">佩戴</option><option value="held">持有</option>
+          <option value="on-ground">已落地</option><option value="absent">离开画面</option>
+        </select>
+        <select value={ledgerPanel} onChange={(e) => setLedgerPanel(e.target.value as typeof ledgerPanel)}>
+          <option value="first">首格</option><option value="transition-1">右上过渡格</option>
+          <option value="transition-2">左下过渡格</option><option value="last">尾格</option>
+        </select>
+        {(ledgerState === "worn" || ledgerState === "held") && <input value={ledgerHolder}
+          onChange={(e) => setLedgerHolder(e.target.value)} placeholder="佩戴/持有人物" />}
+        <input value={ledgerNote} onChange={(e) => setLedgerNote(e.target.value)} placeholder="填写所见画面证据" />
+        <button disabled={busy || !ledgerNote.trim() || ((ledgerState === "worn" || ledgerState === "held") && !ledgerHolder.trim())}
+          onClick={() => void verifyCurrent()}>登记本镜优选图状态</button>
+      </div>}
+    </details>}
+    {findings.map((finding) => <div key={finding.id} style={{ borderTop: "1px solid var(--line)", padding: "12px 0" }}>
+      <strong>{finding.shotCode} · {finding.propName}</strong>
+      <p className="hint">{finding.reason}</p>
+      <p className="hint">系统建议：{finding.recommendation === "remove"
+        ? "本镜确认分镜未建立这段道具因果，默认删去突兀动作；须预览并由你确认后才改稿。"
+        : "本镜确认分镜涉及该道具，请决定是保留关键剧情并回溯前镜建立，还是删去这段动作。"}</p>
+      <p className="hint">原剧本：{finding.sourceScriptMentioned ? "提及" : "未提及"}；本镜确认分镜：{finding.confirmedShotMentioned ? "提及" : "未提及"}；上一镜优选图：{finding.previousPreferredAssetId ? "存在，仍须核对可见状态" : "缺失"}。</p>
+      {finding.previousShotId && <a href={`#/shot/${finding.previousShotId}`}>打开 {finding.previousShotCode} 回溯建立出场过程</a>}
+      <div className="row" style={{ marginTop: 8, flexWrap: "wrap" }}>
+        <button disabled={busy} onClick={() => void inspectRemoval(finding.propName)}>预览删去无来由道具的逐镜差异</button>
+        {(finding.currentPreferredAssetId || finding.previousPreferredAssetId) && <>
+          {finding.kind === "ground-without-handoff" ? <span className="hint">核对上一镜优选图尾格：已落地</span>
+            : <>
+              <select value={evidenceState} onChange={(e) => setEvidenceState(e.target.value as typeof evidenceState)}>
+                <option value="worn">佩戴</option><option value="held">持有</option>
+              </select>
+              {finding.currentPreferredAssetId ? <select value={evidencePanel} onChange={(e) => setEvidencePanel(e.target.value as typeof evidencePanel)}>
+                <option value="first">首格</option><option value="transition-1">右上过渡格</option><option value="transition-2">左下过渡格</option>
+              </select> : <span className="hint">上一镜尾格</span>}
+              <input value={evidenceHolder} onChange={(e) => setEvidenceHolder(e.target.value)} placeholder="佩戴或持有人物" />
+            </>}
+          <input value={evidenceNote} onChange={(e) => setEvidenceNote(e.target.value)} placeholder="填写优选图格位及可见证据" />
+          <button disabled={busy || !evidenceNote.trim() || (finding.kind === "fall-without-origin" && !evidenceHolder.trim())}
+            onClick={() => void verify(finding)}>记录人工画面核对</button>
+        </>}
+      </div>
+    </div>)}
+    {plan && <div style={{ borderTop: "1px solid var(--line)", paddingTop: 12 }}>
+      <strong>拟修改 {plan.changes.length} 处 · {plan.propName}</strong>
+      <p className="hint">原候选不会删除；涉及的优选图/视频将撤销优选，需重新生成或核验。时空切换后的同名道具保持不变。</p>
+      {plan.removedMounts.length > 0 && <p className="hint">将解除误挂资产：{plan.removedMounts.map((mount) => mount.shotCode).join("、")} 的「{plan.propName}」；后续时空仍使用该道具的镜头不会解除挂载。</p>}
+      {plan.changes.map((change, index) => <details key={`${change.shotId}:${change.field}:${index}`}>
+        <summary>{change.shotCode} · {change.field}</summary>
+        <p className="hint">修改前</p><pre style={{ whiteSpace: "pre-wrap" }}>{change.before}</pre>
+        <p className="hint">修改后</p><pre style={{ whiteSpace: "pre-wrap" }}>{change.after}</pre>
+      </details>)}
+      <button className="primary" disabled={busy || !plan.changes.length} onClick={() => void applyRemoval()}>确认应用逐镜删改</button>
+    </div>}
+  </div>;
+}
+
 function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: string }) {
   const { data, error, reload } = useAsync(() => api.shot(shotId), [shotId]);
   const continuity = useAsync(() => api.shotContinuity(shotId), [shotId]);
@@ -6086,6 +6227,11 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           placeholder="描述画面、主体、光线与镜头运动。这一条会被送去生成关键帧。" />
         <p className="hint">提示词会随任务快照一起存档；换供应商不会改变历史记录里当时发出去的内容。</p>
       </div>
+
+      <PropContinuityCard shotId={shotId}
+        version={`${data?.shot.prompt ?? ""}|${data?.shot.keyframePrompt ?? ""}|${data?.shot.videoPrompt ?? ""}|${(data?.assets ?? []).filter((asset) => asset.selected).map((asset) => asset.id).join(",")}`}
+        selectedImageAssetId={(data?.assets ?? []).find((asset) => asset.kind === "image" && asset.selected)?.id}
+        onChanged={reload} />
 
       <AssetRefPanel shotId={shotId} onChanged={reload} />
 

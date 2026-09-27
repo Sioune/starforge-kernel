@@ -3,10 +3,10 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { resolve, join, sep } from "node:path";
 import { ASSET_DIR, all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
-import { getShot, type Shot } from "../domain.ts";
+import { getDrama, getShot, type Shot } from "../domain.ts";
 import { invokeText } from "../engine/invoke.ts";
 import { getProfile } from "../providers/registry.ts";
-import { automationModeForDramaId } from "../workflow/automation-mode.ts";
+import { assertWorkflowProfileAllowed, automationModeForDramaId, profileAllowedForMode, workflowProfileForMode } from "../workflow/automation-mode.ts";
 import { getAssembly, saveAssembly, type AssemblyClip } from "./assembly.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 
@@ -414,6 +414,17 @@ export async function askAssemblyAdvisor(
   const assembly = getAssembly(assemblyId);
   if (!assembly) return { ok: false, error: "总装不存在" };
 
+  // 所有调用入口都受项目通道契约约束，不能因漏传组合而落入全局优先级。
+  const mode = automationModeForDramaId(assembly.dramaId);
+  const requested = options.profileId ? getProfile(options.profileId) : undefined;
+  const profileId = workflowProfileForMode({
+    mode, key: "kernel.engine.assembly-director.text", capability: "text",
+    requestedProfileId: requested?.enabled && profileAllowedForMode(mode, "text", requested)
+      ? requested.id : getDrama(assembly.dramaId)?.enginePreferences["kernel.engine.assembly-director.text"],
+  });
+  const route = assertWorkflowProfileAllowed({ mode, capability: "text", profileId, channelLabel: "AI 总装导演" });
+  if (!route.ok) return { ok: false, error: route.error.message };
+
   const now = nowIso();
   run(
     "INSERT INTO assembly_ai_messages (id, assembly_id, role, content, payload_json, created_at) VALUES (?, ?, 'user', ?, '{}', ?)",
@@ -562,10 +573,9 @@ export async function askAssemblyAdvisor(
   } else {
     const invoked = await invokeText({
       prompt: userPrompt,
-      profileId: options.profileId,
+      profileId,
       localImagePaths: options.localImagePaths,
       systemPromptOverride: systemPrompt,
-      configOverrides: { maxTokens: 8192 },
     });
     if (!invoked.ok) {
       const fallback = `AI 暂时无法分析：${invoked.error.message}`;

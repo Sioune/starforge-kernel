@@ -582,6 +582,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
       promptTarget?: unknown;
       videoReferenceManifest?: unknown;
       videoPromptModel?: unknown;
+      keyframeQcFeedbackBlock?: unknown;
     } | undefined;
     const promptTarget = options?.promptTarget === "video" ? "video" : options?.promptTarget === "keyframe" ? "keyframe" : null;
     if (options?.autoApplyPrompt === true && promptTarget) {
@@ -601,6 +602,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
         profileLabel: snapshot.label,
         videoReferenceManifest: typeof options.videoReferenceManifest === "string" ? options.videoReferenceManifest : undefined,
         videoPromptModel: typeof options.videoPromptModel === "string" ? options.videoPromptModel : undefined,
+        keyframeQcFeedbackBlock: typeof options.keyframeQcFeedbackBlock === "string" ? options.keyframeQcFeedbackBlock : undefined,
       });
     }
   }

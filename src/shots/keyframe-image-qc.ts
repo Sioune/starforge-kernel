@@ -178,6 +178,18 @@ export function getKeyframeImageQc(assetId: string): KeyframeImageQc | null {
   return row ? publicQc(row) : null;
 }
 
+/** 最近一次已完成的画面自检；通过的新候选会覆盖旧候选的问题，失效报告不用于返工。 */
+export function latestKeyframeImageQcForPrompt(shotId: string): KeyframeImageQc | null {
+  const row = get<QcRow>(
+    `SELECT q.* FROM keyframe_image_qc q
+     JOIN assets a ON a.id=q.asset_id AND a.shot_id=q.shot_id AND a.kind='image'
+     WHERE q.shot_id=? AND q.status IN ('passed','warning','failed') AND q.finished_at IS NOT NULL
+     ORDER BY q.finished_at DESC, q.updated_at DESC, q.asset_id DESC LIMIT 1`,
+    shotId,
+  );
+  return row ? publicQc(row) : null;
+}
+
 export function keyframeContinuitySignature(shotId: string, assetId: string): string | null {
   const shot = getShot(shotId);
   const asset = getAsset(assetId);

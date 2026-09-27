@@ -13,6 +13,7 @@ const { db, get, run, toJson } = await import("../db.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import("../assembly/assembly.ts");
 const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import("../assets/shot-refs.ts");
+const { createAssetItem } = await import("../assets/asset-items.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
 const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, submittedJimengJobWithoutVideo, tickEpisodePipelines } = await import("./episode-pipeline.ts");
@@ -289,6 +290,41 @@ test("隔离镜头不挡住其它独立镜头的生成调度", async () => {
   assert.doesNotMatch(requested[0]!, new RegExp(blockedShot.id));
   assert.equal(getEpisodePipeline(episode.id)?.status, "running");
   assert.equal(getEpisodePipeline(episode.id)?.keyframeBlocks.length, 1);
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
+});
+
+test("道具无来由坠落只隔离冲突镜头，独立镜头仍可排队生成", async () => {
+  const { drama, episode, shot: blockedShot } = fixture("道具连续性逐镜隔离测试");
+  createAssetItem({ dramaId: drama.id, kind: "prop", entityCode: "CROWN", entityName: "凤冠",
+    itemType: "prop-master", title: "凤冠" });
+  run("UPDATE shots SET video_prompt=? WHERE id=?", "凤冠从苏昭宁头上坠落。", blockedShot.id);
+  const independent = createShot({ episodeId: episode.id, code: "SH002", title: "独立空景", prompt: "空景，灯光变化。",
+    durationMs: 8_000, keyframePanels: [
+      { position: "左上", role: "First", description: "空景。" },
+      { position: "右上", role: "过渡1", description: "灯光变化。" },
+      { position: "左下", role: "过渡2", description: "空景。" },
+      { position: "右下", role: "Last", description: "空景结束。" },
+    ] });
+  startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
+  run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes' WHERE episode_id=?", episode.id);
+  const originalFetch = globalThis.fetch;
+  const requested: string[] = [];
+  globalThis.fetch = async (input) => {
+    requested.push(String(input));
+    return new Response(JSON.stringify({ job: { id: "job_mock_prop_independent" } }),
+      { status: 200, headers: { "content-type": "application/json" } });
+  };
+  try {
+    await tickEpisodePipelines("http://127.0.0.1:1"); // 先记录可见隔离项
+    await tickEpisodePipelines("http://127.0.0.1:1"); // 再调度独立镜头
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+  assert.equal(requested.length, 1);
+  assert.match(requested[0]!, new RegExp(independent.id));
+  assert.doesNotMatch(requested[0]!, new RegExp(blockedShot.id));
+  assert.equal(getEpisodePipeline(episode.id)?.propContinuityBlocks.length, 1);
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });
 

@@ -30,6 +30,7 @@ import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-
 import { getKeyframeImageQc, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
 import { inspectKeyframeReadiness } from "../shots/keyframe-readiness.ts";
+import { inspectPropContinuity, propAssetStoryIssue } from "../shots/prop-continuity.ts";
 import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
@@ -173,6 +174,7 @@ type PipelineState = {
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
   keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
     inputSignature: string; blockedAt: string; candidateAssetId?: string }>;
+  propContinuityBlocks?: Record<string, { shotId: string; shotCode: string; reason: string; propNames: string[] }>;
   packaging?: {
     preparedAt: string;
     segmentIds: Partial<Record<RecapKind, string>>;
@@ -1301,8 +1303,10 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
   }
   const state = pipelineState(row);
   const skipped = skippedTargetIds(state);
+  const unresolvedProps = new Set(pendingShots.flatMap((shot) => inspectPropContinuity(shot.id).map((finding) => finding.propName)));
   const items = uniqueReferencedItems(row.episode_id, new Set(pendingShots.map((shot) => shot.id)))
-    .filter((item) => !skipped.has(item.id));
+    .filter((item) => !skipped.has(item.id) && !(item.kind === "prop" &&
+      (unresolvedProps.has(item.entityName) || propAssetStoryIssue(item.id))));
   const ready = items.filter(approvedAssetItemReady).length;
   const activeTarget = row.active_job_id && state.activeTargetId ? getAssetItem(state.activeTargetId) : undefined;
   const target = activeTarget ?? items.find((item) => !approvedAssetItemReady(item));
@@ -1526,6 +1530,20 @@ async function tickGenerationStage(
   const state = pipelineState(row);
   if (capability === "image" && state.keyframeQcRetryAt && Date.now() < Date.parse(state.keyframeQcRetryAt)) return;
   const keyframeBlocks = capability === "image" ? currentKeyframeBlocks(state, shots) : {};
+  const propContinuityBlocks = Object.fromEntries(shots.flatMap((shot) => {
+    if (usableSelectedAsset(shot.id, "video") || (capability === "image" && usableSelectedAsset(shot.id, "image"))) return [];
+    const findings = inspectPropContinuity(shot.id);
+    return findings.length ? [[shot.id, { shotId: shot.id, shotCode: shot.code,
+      reason: findings.map((finding) => finding.reason).join("；"),
+      propNames: [...new Set(findings.map((finding) => finding.propName))] }]] : [];
+  })) as NonNullable<PipelineState["propContinuityBlocks"]>;
+  if (JSON.stringify(propContinuityBlocks) !== JSON.stringify(state.propContinuityBlocks ?? {})) {
+    updatePipeline(row, { state: { ...state, propContinuityBlocks },
+      message: Object.keys(propContinuityBlocks).length
+        ? "已先于资产补齐隔离道具剧情连续性冲突；其他无依赖镜头继续"
+        : "道具剧情连续性已重新核验，先前隔离已解除" });
+    return;
+  }
   if (capability === "image" && JSON.stringify(keyframeBlocks) !== JSON.stringify(state.keyframeBlocks ?? {})) {
     updatePipeline(row, { state: { ...state, keyframeBlocks }, message: "检测到分镜输入或优选关键帧已变化，已重新评估待修复镜头" });
     return;
@@ -1547,9 +1565,9 @@ async function tickGenerationStage(
     return relation?.mode === "continuous" && !relation.ready;
   };
   const relevantShots = capability === "image"
-    ? shots.filter((shot) => !skipped.has(shot.id) && !keyframeBlocks[shot.id] && !blockedDependency(shot)
+    ? shots.filter((shot) => !skipped.has(shot.id) && (!propContinuityBlocks[shot.id] || (row.active_job_id && state.activeTargetId === shot.id)) && !keyframeBlocks[shot.id] && !blockedDependency(shot)
       && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image") && !usableKeyframeCandidate(state, shot.id))
-    : shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video"));
+    : shots.filter((shot) => !skipped.has(shot.id) && (!propContinuityBlocks[shot.id] || (row.active_job_id && state.activeTargetId === shot.id)) && !usableSelectedAsset(shot.id, "video"));
   if (capability === "image" && !row.active_job_id) {
     const manualReviews = episodeSceneContinuityPlan(row.episode_id).entries
       .filter((entry) => entry.mode === "review" && entry.source === "manual" && relevantShots.some((shot) => shot.id === entry.shotId));
@@ -1598,6 +1616,13 @@ async function tickGenerationStage(
   }
   const shot = activeShot ?? relevantShots[0];
   if (!shot) {
+    const propBlocked = Object.values(propContinuityBlocks);
+    if (propBlocked.length) {
+      updatePipeline(row, { status: "attention", activeJobId: null, state: clearActiveState(row, state),
+        message: `${propBlocked.map((entry) => entry.shotCode).join("、")} 道具剧情连续性待确认；其他独立镜头已处理。请查看逐镜删改差异或回溯建立优选画面证据后从检查点续跑。`,
+        error: { code: "PROP_STORY_CONTINUITY_BLOCKED", message: propBlocked.map((entry) => `${entry.shotCode}：${entry.reason}`).join("；") } });
+      return;
+    }
     if (capability === "image") {
       const blocked = Object.values(keyframeBlocks);
       const waiting = shots.filter((candidate) => blockedDependency(candidate) && !usableSelectedAsset(candidate.id, "image"));
@@ -2012,7 +2037,12 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
     return;
   }
   updatePipeline(row, { message: "AI 总装导演正在逐镜检查连贯性、节奏拖沓、精神重复与语音保护" });
-  const result = await runSafeAssemblyDirector(state.assemblyId, state.directorRunKey, { allowRisky: true });
+  assertPipelineTextRoute(config);
+  const directorAssembly = getAssembly(state.assemblyId);
+  if (!directorAssembly) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装不存在，无法选择导演组合");
+  const profileId = getDrama(directorAssembly.dramaId)?.enginePreferences["kernel.engine.assembly-director.text"]
+    ?? config.textProfileId;
+  const result = await runSafeAssemblyDirector(state.assemblyId, state.directorRunKey, { profileId, allowRisky: true });
   if (!result.ok) throw new PipelineApiError("ASSEMBLY_DIRECTOR_FAILED", result.error);
   const nextState: PipelineState = {
     ...state,
@@ -2773,9 +2803,10 @@ export function getEpisodePipeline(episodeId: string) {
     activeJobId: row.active_job_id,
     skippedTasks: Object.values(state.skippedTasks ?? {}).sort((a, b) => a.skippedAt.localeCompare(b.skippedAt)),
     keyframeBlocks,
+    propContinuityBlocks: Object.values(state.propContinuityBlocks ?? {}).sort((a, b) => a.shotCode.localeCompare(b.shotCode)),
     directorReview: state.directorReview ?? null,
     directorWarnings: state.directorWarnings ?? [],
-    partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0 || keyframeBlocks.length > 0),
+    partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0 || keyframeBlocks.length > 0 || Object.keys(state.propContinuityBlocks ?? {}).length > 0),
     sceneContinuity: episodeSceneContinuityPlan(episodeId),
     keyframeReadiness: {
       review: readinessEntries.filter((entry) => entry.level === "review").length,

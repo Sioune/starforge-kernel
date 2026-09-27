@@ -15,6 +15,7 @@ import { cfg, cfgNumber, fetchOpenAiModelList, joinUrl } from "./shared.ts";
 async function run(ctx: AdapterContext, request: WorkerRequest): Promise<AdapterResult<SyncOutput>> {
   const baseUrl = cfg(ctx.profile, "baseUrl", "https://api.deepseek.com/v1");
   const model = cfg(ctx.profile, "model", "deepseek-chat");
+  const maxTokens = cfgNumber(ctx.profile, "maxTokens", 4096);
   const path = cfg(ctx.profile, "chatPath", "/chat/completions");
   const systemPrompt = String(request.options?.codexSystemPrompt ?? cfg(ctx.profile, "systemPrompt", ""));
 
@@ -34,7 +35,7 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
         model,
         messages,
         temperature: cfgNumber(ctx.profile, "temperature", 0.7),
-        max_tokens: cfgNumber(ctx.profile, "maxTokens", 4096),
+        max_tokens: maxTokens,
         stream: false,
         ...((cfg(ctx.profile, "responseFormat", "") === "json_object" || Boolean(request.options?.codexOutputSchema))
           ? { response_format: { type: "json_object" } }
@@ -91,24 +92,20 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
 
   const choice = parsed.choices?.[0];
   const content = choice?.message?.content;
-  if (typeof content !== "string" || !content.trim()) {
-    // 推理模型（如 deepseek-flash / deepseek-v4-pro）把推理 token 也算进 max_tokens。
-    // 推理写太长时 finish_reason 会是 length 且正文为空——这种报错必须说清楚，
-    // 否则只会看到"返回空内容"，完全不知道是预算不够。
-    const reasoning = choice?.message?.reasoning_content ?? "";
+  // 即便已有部分正文，length 也不是完整结果，不能把截断的建议交给自动化执行。
+  if (choice?.finish_reason === "length") {
     const reasoningTokens = parsed.usage?.completion_tokens_details?.reasoning_tokens;
-    if (choice?.finish_reason === "length") {
-      return {
-        ok: false,
-        error: {
-          code: "OUTPUT_BUDGET_EXHAUSTED",
-          message:
-            `输出达到 maxTokens 上限，模型回答被截断。` +
-            `本次 completion 共 ${parsed.usage?.completion_tokens ?? "?"} token，推理 token ${reasoningTokens ?? "?"}。` +
-            `请把 maxTokens 调大（V4 Pro 复杂拆镜建议 32768 以上）。`,
-        },
-      };
-    }
+    return {
+      ok: false,
+      error: {
+        code: "OUTPUT_BUDGET_EXHAUSTED",
+        message: `组合「${ctx.profile.label}」调用模型 ${model} 时达到 maxTokens=${maxTokens} 上限，回答被截断。`
+          + `本次 completion 共 ${parsed.usage?.completion_tokens ?? "?"} token，推理 token ${reasoningTokens ?? "?"}。`
+          + "请在该供应商组合中增加 maxTokens；推理与正文共用输出预算。本次结果未按完整回答采纳。",
+      },
+    };
+  }
+  if (typeof content !== "string" || !content.trim()) {
     return { ok: false, error: { code: "EMPTY_COMPLETION", message: "供应商返回了空内容" } };
   }
 

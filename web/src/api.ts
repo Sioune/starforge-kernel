@@ -138,6 +138,7 @@ export type EpisodePipeline = {
   }>;
   keyframeBlocks: Array<{ shotId: string; shotCode: string; category: string; reason: string;
     inputSignature: string; blockedAt: string; candidateAssetId?: string }>;
+  propContinuityBlocks: Array<{ shotId: string; shotCode: string; reason: string; propNames: string[] }>;
   directorReview: null | { assemblyId: string; runKey: string; edlHash: string;
     pending: Array<{ id: string; action: string; shotCode: string; instruction: string; reason: string }>;
     decisions: Record<string, { choice: "keep"; note: string; decidedAt: string }> };
@@ -224,6 +225,27 @@ export type Shot = {
   cognitionTasks: CharacterCognitionTask[];
   /** 剧集接口附加：该分镜是否已有优选视频，用于左侧导航状态点。 */
   hasPreferredVideo?: boolean;
+};
+export type PropContinuityFinding = {
+  id: string; shotId: string; shotCode: string; propName: string;
+  kind: "fall-without-origin" | "ground-without-handoff";
+  reason: string; sourceScriptMentioned: boolean; confirmedShotMentioned: boolean;
+  previousShotId: string | null; previousShotCode: string | null;
+  previousPreferredAssetId: string | null; currentPreferredAssetId: string | null;
+  dependentShotIds: string[]; recommendation: "remove" | "establish-or-remove";
+};
+export type PropRemovalPlan = {
+  fingerprint: string; propName: string;
+  changes: Array<{ shotId: string; shotCode: string; field: string; before: string; after: string }>;
+  invalidatedAssets: string[]; removedMounts: Array<{ shotId: string; shotCode: string; refId: string }>;
+};
+export type PropContinuityLedger = {
+  propName: string; sourceScriptMentioned: boolean;
+  entries: Array<{ shotId: string; shotCode: string; confirmedShotMentioned: boolean;
+    keyframePromptMentioned: boolean; videoPromptMentioned: boolean; preferredAssetId: string | null;
+    states: Array<{ propName: string; state: "worn" | "held" | "visible" | "on-ground" | "absent";
+      holder: string; panel: "first" | "transition-1" | "transition-2" | "last";
+      note: string; checkedAt: string; active: boolean }> }>;
 };
 export type CharacterCognitionTask = {
   characterName: string;
@@ -1012,6 +1034,12 @@ export const api = {
     assetRefs: ShotAssetRef[]; rejections: Rejection[]; remediations: RejectionRemediationCycle[]; jobs: Job[];
     dramaAspect: string; dramaTitle: string; dramaFaceGridEnabled: boolean;
   }>("GET", `/api/shots/${id}`, undefined, { cacheMs: 3_000 }),
+  propContinuity: (shotId: string) => call<{ findings: PropContinuityFinding[]; ledger: PropContinuityLedger[] }>("GET", `/api/shots/${shotId}/prop-continuity`),
+  propRemovalPreview: (shotId: string, propName: string) => call<{ plan: PropRemovalPlan }>("GET", `/api/shots/${shotId}/prop-continuity/removal?propName=${encodeURIComponent(propName)}`),
+  applyPropRemoval: (shotId: string, propName: string, fingerprint: string) => call<{ plan: PropRemovalPlan }>("POST", `/api/shots/${shotId}/prop-continuity/removal`, { propName, fingerprint }),
+  verifyPropState: (shotId: string, input: { propName: string; state: "worn" | "held" | "visible" | "on-ground" | "absent";
+    holder?: string; assetId: string; panel: "first" | "transition-1" | "transition-2" | "last"; note: string }) =>
+    call<{ evidence: unknown }>("POST", `/api/shots/${shotId}/prop-continuity/verify`, input),
   mountPreview: (episodeId: string, body: { profileId?: string } = {}) =>
     call<{ plan: EpisodeMountPlan }>("POST", `/api/episodes/${episodeId}/mount-assets/preview`, body),
   queueCodexMount: (episodeId: string, body: { profileId?: string }) =>

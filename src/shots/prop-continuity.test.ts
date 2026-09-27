@@ -1,0 +1,106 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+
+const testDataDir = mkdtempSync(join(tmpdir(), "starforge-prop-continuity-"));
+process.env.KERNEL_DATA_DIR = testDataDir;
+const { db } = await import("../db.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, selectedAssets } = await import("../domain.ts");
+const { createAssetItem } = await import("../assets/asset-items.ts");
+const { addShotAssetRef, listShotAssetRefs } = await import("../assets/shot-refs.ts");
+const { inspectPropContinuity, planPropRemoval, applyPropRemoval, propContinuityLedger, recordPreferredPropState } = await import("./prop-continuity.ts");
+const { api } = await import("../api.ts");
+
+after(() => { db.close(); rmSync(testDataDir, { recursive: true, force: true }); });
+
+const drama = createDrama({ title: "凤阙连续性测试" });
+const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "重生", sourceScript: "凤冠坠地。随后重生闺房，镜中有新的凤冠。" });
+const crown = createAssetItem({ dramaId: drama.id, kind: "prop", entityCode: "CROWN", entityName: "凤冠", itemType: "prop-master", title: "凤冠" });
+const previous = createShot({ episodeId: episode.id, code: "SH005", title: "夺剑",
+  keyframePanels: [{ position: "左上", role: "First", description: "苏昭宁持剑。" }, { position: "右上", role: "过渡1", description: "苏昭宁夺剑。" },
+    { position: "左下", role: "过渡2", description: "苏昭宁转身。" }, { position: "右下", role: "Last", description: "苏昭宁持剑面对萧承煜。" }] });
+const source = createShot({ episodeId: episode.id, code: "SH006", title: "临终",
+  prompt: "苏昭宁失去支撑，萧承煜接住她。",
+  videoPrompt: "【9-13秒｜关键帧区域：右下 Last】苏昭宁脱离剑柄，凤冠随失衡坠落在二人身侧，身体向后倾倒。\n【系统自动审核修正·开始】\n保留佩剑参考，S-PROP-CROWN 锁定凤冠形制。\n【系统自动审核修正·结束】",
+  specJson: JSON.stringify({ videoPrompt: "动作过程：9-13秒 苏昭宁脱离剑柄，凤冠坠地，身体倒下。" }),
+  keyframePanels: [{ position: "左上", role: "First", description: "苏昭宁持剑。" }, { position: "右上", role: "过渡1", description: "苏昭宁追问。" },
+    { position: "左下", role: "过渡2", description: "侍卫冲来。" }, { position: "右下", role: "Last", description: "萧承煜接住苏昭宁。" }] });
+const next = createShot({ episodeId: episode.id, code: "SH007", title: "三日前醒",
+  prompt: "起始画面：凤冠落在二人身侧，苏昭宁失焦。动作过程：黑场后苏昭宁在闺房重生，铜镜中有完整凤冠。",
+  keyframePrompt: "左上（First）：凤冠落在二人身侧，苏昭宁失焦。\n右上（过渡1）：黑场。\n左下（过渡2）：闺房铜镜中有完整凤冠。\n右下（Last）：苏昭宁看着铜镜中的凤冠。",
+  keyframePanels: [{ position: "左上", role: "First", description: "凤冠落在二人身侧，苏昭宁失焦。" }, { position: "右上", role: "过渡1", description: "黑场。" },
+    { position: "左下", role: "过渡2", description: "闺房铜镜中有完整凤冠。" }, { position: "右下", role: "Last", description: "苏昭宁看着铜镜中的凤冠。" }],
+  videoPrompt: "【0-2秒｜关键帧区域：左上 First】凤冠落在二人身侧，苏昭宁失焦。【2-5秒｜关键帧区域：右上 过渡1】黑场。【5-10秒｜关键帧区域：左下 过渡2】闺房铜镜中有完整凤冠。",
+  specJson: JSON.stringify({ firstFrame: "凤冠落在二人身侧，苏昭宁失焦。",
+    videoPrompt: "起始画面：凤冠落在二人身侧，苏昭宁失焦。动作过程：黑场后闺房中有完整凤冠。" }),
+});
+assert.equal(addShotAssetRef({ shotId: source.id, itemId: crown.id }).ok, true);
+for (const shot of [previous, source, next]) {
+  const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", mime: "image/png",
+    path: join(testDataDir, `${shot.code}.png`), bytes: 1, sha256: shot.code });
+  selectAsset(shot.id, asset.id);
+}
+
+test("剧本虽有凤冠，但无优选画面佩戴证据时拦截 SH006 坠地及 SH007 前时空首格", async () => {
+  const first = inspectPropContinuity(source.id);
+  const second = inspectPropContinuity(next.id);
+  assert.equal(first[0]?.kind, "fall-without-origin");
+  assert.equal(first[0]?.sourceScriptMentioned, true);
+  assert.equal(first[0]?.recommendation, "remove"); // 剧本提及不等于主线必留。
+  assert.deepEqual(first[0]?.dependentShotIds, [next.id]);
+  assert.equal(second[0]?.kind, "ground-without-handoff");
+  assert.equal(second[0]?.recommendation, "remove");
+  assert.equal(second.length, 1); // 重生后的闺房凤冠不应算同一时空里的突兀坠地。
+  const response = await api.request(new Request(`http://localhost/shots/${source.id}/generate`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ capability: "video" }),
+  }));
+  assert.equal(response.status, 409);
+  assert.equal((await response.json() as { error: { code: string } }).error.code, "PROP_STORY_CONTINUITY_BLOCKED");
+  const itemResponse = await api.request(new Request(`http://localhost/asset-items/${crown.id}/generate`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  }));
+  assert.equal(itemResponse.status, 409);
+  assert.equal((await itemResponse.json() as { error: { code: string } }).error.code, "PROP_STORY_INTRODUCTION_UNCONFIRMED");
+});
+
+test("仅可见而非佩戴/持有，不足以放行坠地", () => {
+  const assetId = selectedAssets(previous.id, "image")!.id;
+  assert.equal(propContinuityLedger(previous.id)[0]?.propName, "凤冠"); // 下一镜提及，可在上一镜预先登记。
+  assert.equal(recordPreferredPropState(previous.id, { propName: "凤冠", state: "visible", panel: "last",
+    assetId, note: "尾格角落能看到凤冠，未被人物佩戴或持有" }).ok, true);
+  assert.equal(inspectPropContinuity(source.id)[0]?.kind, "fall-without-origin");
+});
+
+test("删稿预览跨镜保留重生后凤冠；应用后撤销旧优选，未删除候选文件", () => {
+  const plan = planPropRemoval(source.id, "凤冠");
+  assert.ok(plan);
+  assert.ok(plan.changes.some((change) => change.shotId === source.id && change.field === "videoPrompt"));
+  assert.ok(plan.changes.some((change) => change.shotId === next.id && change.field === "keyframePanels[0]"));
+  assert.ok(plan.changes.some((change) => change.shotId === next.id && change.field === "prompt"));
+  const rewrittenVideo = plan.changes.find((change) => change.shotId === source.id && change.field === "videoPrompt")!.after;
+  assert.match(rewrittenVideo, /保留佩剑参考/u);
+  assert.doesNotMatch(rewrittenVideo, /锁定凤冠形制/u);
+  assert.equal(plan.removedMounts.length, 1);
+  assert.match(plan.changes.find((change) => change.shotId === next.id && change.field === "videoPrompt")!.after, /闺房铜镜中有完整凤冠/u);
+  assert.doesNotMatch(plan.changes.find((change) => change.shotId === next.id && change.field === "keyframePrompt")!.after.split("右上（")[0]!, /凤冠/u);
+  assert.equal(applyPropRemoval(source.id, "凤冠", "old-fingerprint").ok, false);
+  const applied = applyPropRemoval(source.id, "凤冠", plan.fingerprint);
+  assert.equal(applied.ok, true);
+  assert.doesNotMatch(getShot(source.id)!.videoPrompt, /凤冠/u);
+  assert.doesNotMatch(getShot(next.id)!.keyframePanels[0]!.description, /凤冠/u);
+  assert.match(getShot(next.id)!.keyframePanels[2]!.description, /凤冠/u);
+  assert.equal(selectedAssets(next.id, "image"), undefined);
+  assert.equal(listShotAssetRefs(source.id).some((ref) => ref.itemId === crown.id), false);
+  assert.equal(inspectPropContinuity(source.id).length, 0);
+});
+
+test("人工核对只允许绑定当前优选图并要求说明格位", () => {
+  const assetId = selectedAssets(previous.id, "image")!.id;
+  assert.equal(recordPreferredPropState(previous.id, { propName: "凤冠", state: "worn", panel: "last", holder: "苏昭宁", assetId: "wrong", note: "右下佩戴" }).ok, false);
+  assert.equal(recordPreferredPropState(previous.id, { propName: "凤冠", state: "worn", panel: "last", holder: "苏昭宁", assetId, note: "" }).ok, false);
+  assert.equal(recordPreferredPropState(previous.id, { propName: "凤冠", state: "worn", panel: "last", assetId, note: "右下明确佩戴在苏昭宁头上" }).ok, false);
+  assert.equal(recordPreferredPropState(previous.id, { propName: "凤冠", state: "worn", panel: "last", holder: "苏昭宁", assetId, note: "右下明确佩戴在苏昭宁头上" }).ok, true);
+  assert.equal(propContinuityLedger(previous.id)[0]?.entries.find((entry) => entry.shotId === previous.id)?.states[0]?.active, true);
+});

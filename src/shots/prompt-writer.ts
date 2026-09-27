@@ -9,6 +9,7 @@ import { buildReferencePackingManifest, planReferencePacking } from "./reference
 import { shotCognitionPromptBlock } from "../cognition/character-cognition.ts";
 import { sanitizeStyleAgainstContract } from "./style-guard.ts";
 import { FIXED_KEYFRAME_PANELS, panelsFromKeyframePrompt } from "./keyframe-panels.ts";
+import { latestKeyframeImageQcForPrompt } from "./keyframe-image-qc.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -609,12 +610,33 @@ export type PreparedShotPromptRequest = {
   videoModel: string;
   imageReferenceContract: string;
   avoidBlock: string;
+  keyframeQcFeedbackBlock: string;
   videoCharacterCountContract: string;
   videoCharacterIdentityContract: string;
   cognitionBlock: string;
   videoReferencePlan?: ReturnType<typeof planShotReferences>;
   videoReferenceManifest: string;
 };
+
+/** 把最近一次有效画面自检转成返工输入；报告只描述旧图缺陷，不代表新图已通过。 */
+export function keyframeQcFeedbackBlock(shotId: string): string {
+  const qc = latestKeyframeImageQcForPrompt(shotId);
+  if (!qc || qc.status === "passed" || qc.status === "stale" || !qc.report) return "";
+  const report = qc.report;
+  const issues = [
+    ...report.hardIssues.map((issue) => `- 必须修正：${issue.trim()}`),
+    ...report.warnings.map((warning) => `- 注意核对：${warning.trim()}`),
+  ].filter((line) => !line.endsWith("："));
+  if (!issues.length && !report.feedback.trim()) return "";
+  return [
+    "\n【关键帧自检返工注意事项（系统记录）】",
+    `来源：上一候选图 ${qc.assetId} 的画面自检；以下是旧图问题，不表示新图已修复。`,
+    ...issues,
+    report.feedback.trim() ? `- 自检修正建议：${report.feedback.trim()}` : "",
+    "请对照分镜原始剧情、已挂载资产和前后镜连续性，先判断问题是否源于错误提示词；无剧情依据的突兀人物或道具应从四格描述中删除，不要为迎合旧提示词新造资产。其余问题逐格改成可见的动作、构图、状态或身份约束；不能只在末尾复述问题。新图生成后仍需重新自检。",
+    "【关键帧自检返工注意事项结束】",
+  ].filter(Boolean).join("\n");
+}
 
 const MANUAL_VIDEO_PROFILE: ProviderProfile = {
   id: "manual-video-reference-pack",
@@ -697,6 +719,7 @@ export function prepareShotPromptRequest(
   const assets = assetContext(shotId);
   const cognitionBlock = shotCognitionPromptBlock(shot);
   const avoidBlock = composeAvoidBlock("shot", shotId, target === "keyframe" ? "image" : "video").block;
+  const qcFeedbackBlock = target === "keyframe" ? keyframeQcFeedbackBlock(shotId) : "";
   const imageReferenceContract = target === "keyframe"
     ? buildImageReferenceContract(planShotReferences(shotId, "image").references)
     : "";
@@ -775,6 +798,7 @@ export function prepareShotPromptRequest(
     videoCharacterIdentityContract,
     target === "video" ? videoReferenceManifest : "",
     avoidBlock,
+    qcFeedbackBlock,
     "",
     target === "keyframe"
       ? "# 任务\n把这一镜按时间顺序拆成四个连续状态，逐格写清画面，再汇总成一张 2×2 四宫格关键帧总图的生成提示词。"
@@ -792,6 +816,7 @@ export function prepareShotPromptRequest(
       videoModel: options.videoModel ?? "",
       imageReferenceContract,
       avoidBlock,
+      keyframeQcFeedbackBlock: qcFeedbackBlock,
       videoCharacterCountContract,
       videoCharacterIdentityContract,
       cognitionBlock,
@@ -817,6 +842,7 @@ export function parseShotPromptOutput(
   profileLabel?: string,
   videoReferenceManifestOverride?: string,
   videoModelOverride?: string,
+  keyframeQcFeedbackOverride?: string,
 ): PromptWriterResult {
   const prepared = prepareShotPromptRequest(shotId, target, { videoModel: videoModelOverride });
   if (!prepared.ok) return prepared;
@@ -851,8 +877,19 @@ export function parseShotPromptOutput(
       };
     }
     const rawPrompt = buildCompositeKeyframePrompt(context.aspectRatio, normalized.panels)
-      + context.cognitionBlock + context.imageReferenceContract + context.avoidBlock;
+      + context.cognitionBlock + context.imageReferenceContract + context.avoidBlock
+      + (keyframeQcFeedbackOverride ?? context.keyframeQcFeedbackBlock);
     const prompt = sanitizeShotPromptStyle(context.shot, rawPrompt);
+    // 外部后台通路会先自动写回，之后页面仍会轮询同一任务。自身写回会使旧 QC 签名失效，
+    // 因此允许“当前已保存的正是本任务结果”；其它已变更的自检一律拦截旧任务。
+    if (keyframeQcFeedbackOverride !== undefined
+      && keyframeQcFeedbackOverride !== context.keyframeQcFeedbackBlock
+      && context.shot.keyframePrompt !== prompt) {
+      return { ok: false, error: {
+        code: "KEYFRAME_QC_CHANGED",
+        message: "写作期间关键帧自检结果或分镜依据发生变化；旧任务未吸收最新问题，请重新发起提示词写作。",
+      } };
+    }
     return {
       ok: true,
       result: { target, prompt, panels: normalized.panels, keyframeCount: 4, profileLabel },
@@ -881,7 +918,7 @@ export function applyShotPromptResult(
   shotId: string,
   target: PromptTarget,
   text: string,
-  options: { profileLabel?: string; videoReferenceManifest?: string; videoPromptModel?: string } = {},
+  options: { profileLabel?: string; videoReferenceManifest?: string; videoPromptModel?: string; keyframeQcFeedbackBlock?: string } = {},
 ): PromptWriterResult {
   const parsed = parseShotPromptOutput(
     shotId,
@@ -890,6 +927,7 @@ export function applyShotPromptResult(
     options.profileLabel,
     options.videoReferenceManifest,
     options.videoPromptModel,
+    options.keyframeQcFeedbackBlock,
   );
   if (!parsed.ok) return parsed;
   if (target === "keyframe") {
@@ -922,6 +960,7 @@ export async function writeShotPrompt(
   const cognitionBlock = shotCognitionPromptBlock(shot);
   // 关键帧和视频的驳回理由严格隔离：视频不要被图片构图问题污染，反之亦然。
   const avoidBlock = composeAvoidBlock("shot", shotId, target === "keyframe" ? "image" : "video").block;
+  const qcFeedbackBlock = target === "keyframe" ? keyframeQcFeedbackBlock(shotId) : "";
   const imageReferenceContract = target === "keyframe"
     ? buildImageReferenceContract(planShotReferences(shotId, "image").references)
     : "";
@@ -1008,6 +1047,7 @@ export async function writeShotPrompt(
     videoCharacterIdentityContract,
     target === "video" ? videoReferenceManifest : "",
     avoidBlock,
+    qcFeedbackBlock,
     "",
     target === "keyframe"
       ? "# 任务\n把这一镜按时间顺序拆成四个连续状态，逐格写清画面，再汇总成一张 2×2 四宫格关键帧总图的生成提示词。"
@@ -1024,6 +1064,12 @@ export async function writeShotPrompt(
     },
   });
   if (!invoked.ok) return { ok: false, error: invoked.error };
+  if (target === "keyframe" && qcFeedbackBlock !== keyframeQcFeedbackBlock(shotId)) {
+    return { ok: false, error: {
+      code: "KEYFRAME_QC_CHANGED",
+      message: "写作期间关键帧自检结果或分镜依据发生变化；旧任务未吸收最新问题，请重新发起提示词写作。",
+    } };
+  }
 
   let parsed: { prompt?: string; panels?: PromptPanel[]; keyframeCount?: number };
   try {
@@ -1054,7 +1100,7 @@ export async function writeShotPrompt(
         },
       };
     }
-    const prompt = buildCompositeKeyframePrompt(aspectRatio, normalized.panels) + cognitionBlock + imageReferenceContract + avoidBlock;
+    const prompt = buildCompositeKeyframePrompt(aspectRatio, normalized.panels) + cognitionBlock + imageReferenceContract + avoidBlock + qcFeedbackBlock;
     updateShot(shotId, { keyframePrompt: prompt, keyframePanels: normalized.panels });
     return {
       ok: true,

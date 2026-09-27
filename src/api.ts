@@ -90,6 +90,7 @@ import {
 } from "./shots/reference-plan.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
 import { getKeyframeImageQc, keyframeContinuityPreview, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
+import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetStoryIssue, propContinuityLedger, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
 import { lastPanelReference, sceneRelation, setSceneRelation, type SceneRelationMode } from "./shots/scene-continuity.ts";
 import {
   automationModeForAssetItemId, automationModeForDramaId, automationModeForEpisodeId, automationModeForShotId,
@@ -1991,6 +1992,41 @@ api.get("/shots/:id/continuity", (c) => {
   return c.json({ ok: true, continuity: { ...preview, sceneRelation: sceneRelation(c.req.param("id")) } });
 });
 
+api.get("/shots/:id/prop-continuity", (c) => {
+  if (!getShot(c.req.param("id"))) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  return c.json({ ok: true, findings: inspectPropContinuity(c.req.param("id")), ledger: propContinuityLedger(c.req.param("id")) });
+});
+
+api.get("/shots/:id/prop-continuity/removal", (c) => {
+  const plan = planPropRemoval(c.req.param("id"), c.req.query("propName") ?? "");
+  if (!plan) return fail(c as never, 409, "PROP_REMOVAL_UNAVAILABLE", "没有可预览的道具删改方案");
+  return c.json({ ok: true, plan });
+});
+
+api.post("/shots/:id/prop-continuity/removal", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { propName?: string; fingerprint?: string };
+  const result = applyPropRemoval(c.req.param("id"), body.propName ?? "", body.fingerprint ?? "");
+  if (!result.ok) return fail(c as never, 409, "PROP_REMOVAL_BLOCKED", result.error);
+  return c.json(result);
+});
+
+api.post("/shots/:id/prop-continuity/verify", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as {
+    propName?: string; state?: PropState; holder?: string; assetId?: string; panel?: PropPanel; note?: string;
+  };
+  if (!body.propName || !body.assetId || !body.state || !body.panel
+    || !["worn", "held", "visible", "on-ground", "absent"].includes(body.state)
+    || !["first", "transition-1", "transition-2", "last"].includes(body.panel)) {
+    return fail(c as never, 400, "PROP_STATE_INVALID", "请选择道具、优选关键帧图、格位和可见状态");
+  }
+  const result = recordPreferredPropState(c.req.param("id"), {
+    propName: body.propName, state: body.state, holder: body.holder, assetId: body.assetId, panel: body.panel,
+    note: body.note ?? "",
+  });
+  if (!result.ok) return fail(c as never, 409, "PROP_STATE_EVIDENCE_INVALID", result.error);
+  return c.json(result);
+});
+
 api.patch("/shots/:id/scene-continuity", async (c) => {
   if (!getShot(c.req.param("id"))) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const body = await c.req.json().catch(() => ({})) as { mode?: SceneRelationMode | "auto"; note?: string };
@@ -2374,6 +2410,15 @@ api.post("/asset-items/:id/generate", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     profileId?: string; options?: Record<string, unknown>; autoApprove?: boolean; recoveryCycleId?: string;
   };
+
+  if (item.kind === "prop") {
+    const preflight = propAssetStoryIssue(item.id);
+    if (preflight) return fail(c as never, 409, "PROP_STORY_INTRODUCTION_UNCONFIRMED", preflight.reason);
+    const blockedShots = referencingShots(item.id).filter((ref) =>
+      inspectPropContinuity(ref.shotId).some((finding) => finding.propName === item.entityName));
+    if (blockedShots.length) return fail(c as never, 409, "PROP_STORY_CONTINUITY_BLOCKED",
+      `「${item.entityName}」在 ${blockedShots.map((ref) => ref.code).join("、")} 的剧情出场或落地状态尚未确认；请先在分镜工作台选择删去或回溯建立，再付费生成资产。`);
+  }
 
   // 新资产 fail-closed：任何界面、脚本或自动化都不能绕过 AI 设定与默认审批。
   const briefGate = checkAssetBriefForGeneration(item);
@@ -2851,6 +2896,7 @@ api.post("/shots/:id/write-prompt", async (c) => {
         autoApplyPrompt: true,
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
+        keyframeQcFeedbackBlock: target === "keyframe" ? request.keyframeQcFeedbackBlock : undefined,
       },
     },
   });
@@ -2866,6 +2912,7 @@ type CodexPromptJobOptions = {
   promptAttempt?: number;
   videoReferenceManifest?: string;
   videoPromptModel?: string;
+  keyframeQcFeedbackBlock?: string;
   remediationCycleId?: string;
   remediationAttempt?: number;
 };
@@ -2937,6 +2984,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
         promptAttempt: 0,
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
+        keyframeQcFeedbackBlock: target === "keyframe" ? request.keyframeQcFeedbackBlock : undefined,
       },
     },
   });
@@ -3018,9 +3066,10 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
     job.profileLabel,
     requestOptions.videoReferenceManifest,
     requestOptions.videoPromptModel,
+    requestOptions.keyframeQcFeedbackBlock,
   );
   if (!parsed.ok) {
-    if ((requestOptions.promptAttempt ?? 0) < 1) {
+    if (parsed.error.code !== "KEYFRAME_QC_CHANGED" && (requestOptions.promptAttempt ?? 0) < 1) {
       const retry = createJob({
         capability: "text",
         targetType: "shot",
@@ -3894,6 +3943,12 @@ api.post("/shots/:id/generate", async (c) => {
   const capability = body.capability ?? "image";
   if (!CAPABILITIES.includes(capability)) {
     return fail(c as never, 400, "INVALID_CAPABILITY", `能力域只能是 ${CAPABILITIES.join(" / ")}`);
+  }
+  if (capability === "image" || capability === "video") {
+    const propFindings = inspectPropContinuity(shot.id,
+      capability === "image" ? { imagePrompt: body.prompt } : { videoPrompt: body.prompt });
+    if (propFindings.length) return fail(c as never, 409, "PROP_STORY_CONTINUITY_BLOCKED",
+      `${shot.code} 道具剧情连续性未确认：${propFindings.map((finding) => finding.reason).join("；")}。请先在分镜工作台查看跨镜修改差异，选择删去无来由状态或回溯建立道具出场；不会因资产已入库而放行付费生成。`);
   }
   let requestedProfile = body.profileId ? getProfile(body.profileId) : undefined;
   if (capability === "video" && requestedProfile?.adapter === "jimeng-browser") {
