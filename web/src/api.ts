@@ -535,7 +535,7 @@ export type WrittenPrompt = {
   profileLabel?: string;
 };
 export type CodexPromptTask = {
-  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  status: "queued" | "running" | "retrying" | "assets_pending" | "succeeded" | "failed";
   target?: "keyframe" | "video";
   job: Job;
   result?: WrittenPrompt;
@@ -590,7 +590,7 @@ export type RejectionRemediationCycle = {
   triggerAssetId: string | null;
   triggerMediaKind: "image" | "video" | "other";
   target: "keyframe";
-  status: "queued" | "running" | "audit_retry" | "ready" | "applied" | "audit_failed" | "failed";
+  status: "queued" | "running" | "audit_retry" | "assets_pending" | "ready" | "applied" | "audit_failed" | "failed";
   rejectionIds: string[];
   rejectionSnapshot: { id: string; reason: string; mediaKind: "image" | "video" | "other" }[];
   jobId: string | null;
@@ -611,6 +611,7 @@ export type RejectionRemediationCycle = {
       skipped: { name: string; reason: string }[];
       complete: boolean;
     };
+    assetRecovery?: { itemId?: string; phase?: "brief" | "image"; jobId?: string; wave: number };
   };
   createdAt: string;
   updatedAt: string;

@@ -1253,7 +1253,7 @@ async function auditShotPrompt(
   });
 }
 
-async function auditAssetImage(config: EpisodePipelineConfig, item: NonNullable<ReturnType<typeof getAssetItem>>, assetPath: string): Promise<AutoReviewResult> {
+export async function auditAssetImage(config: EpisodePipelineConfig, item: NonNullable<ReturnType<typeof getAssetItem>>, assetPath: string): Promise<AutoReviewResult> {
   if (config.autoReviewEnabled === false) {
     return { status: "skipped", score: 0, issues: [], feedback: "", skippedReason: "自动审核已关闭" };
   }

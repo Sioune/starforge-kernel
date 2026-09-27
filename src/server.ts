@@ -22,6 +22,7 @@ import { recoverInterruptedSubtitleRenders, tickAssemblySubtitleRender } from ".
 import { tickRecapRender } from "./assembly/recap.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
 import { listPendingRejectionRemediationReviews } from "./shots/rejection-remediation.ts";
+import { tickRejectionAssetRecoveries } from "./shots/rejection-asset-recovery.ts";
 import { getReferenceHostConfig } from "./reference-host.ts";
 import { repairCharacterAssetRefPairs, repairShotAssetRefRoles } from "./assets/shot-refs.ts";
 import { repairApprovedAssetSelections, repairStageOutfitFaceDependencies } from "./assets/asset-items.ts";
@@ -571,6 +572,20 @@ if (backgroundAutomationEnabled) setInterval(async () => {
     console.error("[驳回修复] 自动审计出错", error);
   } finally {
     remediationReviewBusy = false;
+  }
+}, tickMs);
+
+// 驳回审计在后期发现新资产时，独立补齐并质检；不依赖页面打开或主流水线当前阶段。
+let remediationAssetsBusy = false;
+if (backgroundAutomationEnabled) setInterval(async () => {
+  if (remediationAssetsBusy) return;
+  remediationAssetsBusy = true;
+  try {
+    await tickRejectionAssetRecoveries(internalApiBaseUrl);
+  } catch (error) {
+    console.error("[驳回修复] 资产缺口恢复出错，下轮继续", error);
+  } finally {
+    remediationAssetsBusy = false;
   }
 }, tickMs);
 

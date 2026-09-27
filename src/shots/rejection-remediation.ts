@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
 import {
   createAssetItem,
+  getAssetItem,
   listAssetItems,
+  listAssetsByItem,
   listRejections,
   normalizeAssetCategory,
   stripAvoidBlock,
@@ -64,12 +67,14 @@ export type RejectionAudit = {
   promptSha256?: string;
   checkedAt: string;
   assetCooperation?: RejectionAssetCooperation;
+  assetRecovery?: { itemId?: string; phase?: "brief" | "image"; jobId?: string; wave: number };
 };
 
 export type PromptRemediationStatus =
   | "queued"
   | "running"
   | "audit_retry"
+  | "assets_pending"
   | "ready"
   | "applied"
   | "audit_failed"
@@ -204,6 +209,65 @@ export function listPendingRejectionRemediationReviews(limit = 4): { cycleId: st
       LIMIT ?`,
     Math.max(1, Math.min(20, Math.floor(limit))),
   ).map((row) => ({ cycleId: row.cycle_id, shotId: row.shot_id, jobId: row.job_id }));
+}
+
+export function listPendingRejectionAssetRecoveries(limit = 4): PromptRemediationCycle[] {
+  return all<PromptRemediationRow>(
+    `SELECT * FROM prompt_remediation_cycles WHERE status='assets_pending' ORDER BY updated_at ASC LIMIT ?`,
+    Math.max(1, Math.min(20, Math.floor(limit))),
+  ).map(rowToCycle);
+}
+
+/** 只恢复每镜最新、且唯一阻断项是已经挂载的资产缺口的旧版失败周期。 */
+export function listLegacyRejectionAssetRecoveries(limit = 4): PromptRemediationCycle[] {
+  return all<PromptRemediationRow>(
+    `SELECT c.* FROM prompt_remediation_cycles c
+      WHERE c.status='audit_failed'
+        AND NOT EXISTS (
+          SELECT 1 FROM prompt_remediation_cycles newer
+           WHERE newer.shot_id=c.shot_id AND newer.target=c.target
+             AND (newer.created_at>c.created_at OR (newer.created_at=c.created_at AND newer.id>c.id))
+        )
+      ORDER BY c.updated_at ASC LIMIT ?`,
+    Math.max(1, Math.min(20, Math.floor(limit))),
+  ).map(rowToCycle).filter((cycle) =>
+    !cycle.audit.assetRecovery
+    && (cycle.audit.missing ?? []).length > 0
+    && (cycle.audit.missing ?? []).every((item) => item.rejectionId === "ASSET-COVERAGE")
+    && Boolean(cycle.audit.assetCooperation?.mounted.length)
+    && cycle.audit.assetCooperation?.skipped.length === 0,
+  );
+}
+
+export function resumeLegacyRejectionAssetRecovery(cycleId: string, wave: number): PromptRemediationCycle | undefined {
+  const cycle = listLegacyRejectionAssetRecoveries(20).find((item) => item.id === cycleId);
+  if (!cycle || wave < 1 || wave > 3) return undefined;
+  return setCycle(cycle.id, {
+    status: "assets_pending",
+    audit: { ...cycle.audit, assetRecovery: { wave }, summary: "缺口资产已就绪，自动恢复提示词重写与独立审计。" },
+  });
+}
+
+export function remediationAssetReady(itemId: string): boolean {
+  const item = getAssetItem(itemId);
+  if (!item || item.status !== "approved" || !item.approvedAssetId) return false;
+  return listAssetsByItem(itemId).some((asset) => asset.id === item.approvedAssetId && Boolean(asset.path) && existsSync(asset.path));
+}
+
+export function updateRejectionAssetRecovery(
+  cycleId: string,
+  patch: { status?: PromptRemediationStatus; recovery?: RejectionAudit["assetRecovery"]; summary?: string },
+): PromptRemediationCycle | undefined {
+  const cycle = getRejectionRemediationCycle(cycleId);
+  if (!cycle || cycle.status !== "assets_pending") return undefined;
+  return setCycle(cycleId, {
+    status: patch.status,
+    audit: {
+      ...cycle.audit,
+      ...(patch.summary ? { summary: patch.summary } : {}),
+      assetRecovery: patch.recovery ?? cycle.audit.assetRecovery,
+    },
+  });
 }
 
 export function getRejectionRemediationCycle(id: string): PromptRemediationCycle | undefined {
@@ -521,7 +585,7 @@ export function applyRejectionAssetCooperation(shotId: string, gaps: RejectionAs
         title: `${name}${suffix}`,
         prompt: itemType === "identity-face" ? `面部身份锚点：${visual}` : `全身造型：${visual}`,
         aspectRatio: GAP_ASPECT[itemType],
-        specJson: JSON.stringify({ 来源: "驳回修复自动补齐", 原因: reason, 说明: "仅创建占位与提示词，未触发生图，提交生成前需人工审核并批准。" }),
+        specJson: JSON.stringify({ 来源: "驳回修复自动补齐", 原因: reason, 说明: "自动生成设定与候选图，并经现有资产质检流程审批后使用。" }),
       });
       createdItems += 1;
       createdUids.push(item.uid);
@@ -557,7 +621,7 @@ export function applyRejectionAssetCooperation(shotId: string, gaps: RejectionAs
           title: gap.kind === "location" ? `${gap.name}空间身份锚点` : `${gap.name}形制锚点`,
           prompt: gap.visual,
           aspectRatio: GAP_ASPECT[itemType],
-          specJson: JSON.stringify({ 来源: "驳回修复自动补齐", 原因: gap.reason ?? "", 说明: "仅创建占位与提示词，未触发生图，提交生成前需人工审核并批准。" }),
+          specJson: JSON.stringify({ 来源: "驳回修复自动补齐", 原因: gap.reason ?? "", 说明: "自动生成设定与候选图，并经现有资产质检流程审批后使用。" }),
         });
         createdItems += 1;
         createdUids.push(item.uid);

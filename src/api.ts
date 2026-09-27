@@ -2261,7 +2261,7 @@ type AssetBriefJobOptions = {
 api.post("/asset-items/:id/design-brief", async (c) => {
   const item = getAssetItem(c.req.param("id"));
   if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
-  const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
+  const body = (await c.req.json().catch(() => ({}))) as { profileId?: string; recoveryCycleId?: string };
   const modeProfileId = workflowProfileForMode({ mode: automationModeForAssetItemId(item.id), key: "kernel.engine.asset-brief.text", capability: "text", requestedProfileId: body.profileId });
   const selection = resolveProfile({ capability: "text", profileId: modeProfileId });
   if (!selection.ok) return c.json({ ok: false, error: selection.error }, 400);
@@ -2284,6 +2284,7 @@ api.post("/asset-items/:id/design-brief", async (c) => {
     targetId: item.id,
     profileId: profile.id,
     activeTaskKey: `asset-brief:${item.id}:${profile.id}`,
+    idempotencyKey: body.recoveryCycleId ? `remediation-asset-brief:${body.recoveryCycleId}:${item.id}` : undefined,
     request: {
       prompt: prepared.request.prompt,
       options: {
@@ -2359,7 +2360,7 @@ api.post("/asset-items/:id/generate", async (c) => {
   const item = getAssetItem(c.req.param("id"));
   if (!item) return fail(c as never, 404, "ITEM_NOT_FOUND", "资产条目不存在");
   const body = (await c.req.json().catch(() => ({}))) as {
-    profileId?: string; options?: Record<string, unknown>; autoApprove?: boolean;
+    profileId?: string; options?: Record<string, unknown>; autoApprove?: boolean; recoveryCycleId?: string;
   };
 
   // 新资产 fail-closed：任何界面、脚本或自动化都不能绕过 AI 设定与默认审批。
@@ -2385,6 +2386,7 @@ api.post("/asset-items/:id/generate", async (c) => {
     targetType: "asset-item",
     targetId: item.id,
     profileId: workflowProfileForMode({ mode: automationModeForAssetItemId(item.id), key: "kernel.engine.asset-candidate.image", capability: "image", requestedProfileId: body.profileId }),
+    idempotencyKey: body.recoveryCycleId ? `remediation-asset-image:${body.recoveryCycleId}:${item.id}` : undefined,
     request: {
       prompt: composed.prompt,
       negativePrompt: item.negativePrompt,
@@ -2926,6 +2928,16 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
   }
   const remediationCycleId = requestOptions.remediationCycleId?.trim();
   let remediation = remediationCycleId ? getRejectionRemediationCycle(remediationCycleId) : undefined;
+  // 资产恢复或独立审计已换成新提示词任务时，旧页面轮询不能再次审计旧结果。
+  if (remediation?.jobId && remediation.jobId !== job.id) {
+    const current = getJobExecution(remediation.jobId);
+    if (current) {
+      return c.json({
+        ok: true, status: "retrying", target, job: current.job, remediation,
+        note: "已基于补齐的资产启动新一轮提示词重写与独立审计。",
+      });
+    }
+  }
   if (remediation && (remediation.status === "queued" || remediation.status === "audit_retry")) {
     remediation = setRejectionRemediationStatus(remediation.id, "running") ?? remediation;
   }
@@ -3041,6 +3053,12 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
         audit: remediation.audit,
       });
     }
+    if (remediation.status === "assets_pending") {
+      return c.json({
+        ok: true, status: "assets_pending", target, job, remediation,
+        note: "正在自动补齐并质检审计发现的资产；就绪后会重新编写提示词并复审。",
+      });
+    }
     const audited = await auditKeyframeRemediation(
       remediation.id,
       parsed.result.prompt,
@@ -3080,6 +3098,23 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
     const audit = audited.audit;
     if (!audit.covered) {
       const attempt = requestOptions.remediationAttempt ?? 0;
+      const assetGap = audit.missing.some((item) => item.rejectionId === "ASSET-COVERAGE");
+      const mounted = audit.assetCooperation?.mounted ?? [];
+      if (assetGap && mounted.length > 0 && attempt < 3) {
+        remediation = recordRejectionAudit(remediation.id, {
+          ...audit,
+          assetRecovery: { wave: attempt + 1 },
+        }, { status: "assets_pending", jobId: job.id }) ?? remediation;
+        return c.json({
+          ok: true,
+          status: "assets_pending",
+          target,
+          job,
+          remediation,
+          audit: remediation.audit,
+          note: "独立审计发现资产缺口；正在补齐并审核资产，完成后会重写提示词并重新审计。",
+        });
+      }
       if (attempt < 1 && audit.missing.length > 0) {
         const retry = createRejectionAuditRetryJob({
           cycleId: remediation.id,

@@ -41,6 +41,7 @@ run(process.execPath, [
   "src/shots/scene-continuity.test.ts",
   "src/shots/keyframe-readiness.test.ts",
   "src/shots/keyframe-panels.test.ts",
+  "src/shots/rejection-asset-recovery.test.ts",
   "src/runtime.test.ts",
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",

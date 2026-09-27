@@ -301,13 +301,17 @@ function RejectionRemediationNotice({
         ? "已通过驳回吸收审计"
         : cycle.status === "applied"
           ? "驳回修复提示词已应用"
-          : "关键帧提示词正在自动重写";
+          : cycle.status === "assets_pending"
+            ? "正在自动补齐审计发现的资产"
+            : "关键帧提示词正在自动重写";
   const detail = cycle.status === "ready"
     ? "请复核下方新提示词并保存，然后再生成关键帧总图。未经审计的新提示词不会自动覆盖旧版本。"
     : cycle.status === "applied"
       ? "下一步请重新生成并优选关键帧总图；涉及视频驳回时，还应基于新关键帧重写视频提示词。"
       : cycle.status === "audit_failed" || cycle.status === "failed"
         ? (cycle.audit.summary || "独立审计没有通过，请按缺失项处理后重试。")
+        : cycle.status === "assets_pending"
+          ? "系统正在生成并质检缺口资产；全部就绪后会自动重写提示词、重新审计。质量不合格会停下并说明原因。"
         : "系统已把驳回理由逐条转成强制画面修复项，并会在模型产出后做独立吸收审计；未通过会自动返工一次。";
   return (
     <div className={`remediation-notice${isError ? " is-error" : cycle.status === "ready" || cycle.status === "applied" ? " is-ready" : " is-running"}`}>
@@ -331,7 +335,7 @@ function RejectionRemediationNotice({
             新增挂载 {cycle.audit.assetCooperation.addedRefs} 条。
           </span>
           {cycle.audit.assetCooperation.createdUids.length > 0 && (
-            <span>新建占位：{cycle.audit.assetCooperation.createdUids.join("、")}。仅补齐设定和引用，未自动生图；请先审批这些资产，再生成关键帧总图。</span>
+            <span>新建资产：{cycle.audit.assetCooperation.createdUids.join("、")}。{cycle.status === "assets_pending" ? "正在自动完善设定、生图并质检。" : "请核对生成与审核状态。"}</span>
           )}
           {cycle.audit.assetCooperation.skipped.length > 0 && (
             <span className="is-error">未补齐：{cycle.audit.assetCooperation.skipped.map((item) => `${item.name}（${item.reason}）`).join("；")}</span>
@@ -5499,6 +5503,12 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           setCurrentNote(task.note ?? "Codex 正在根据校验结果修正提示词。");
           return;
         }
+        if (task.status === "assets_pending") {
+          setCurrentError("");
+          setCurrentNote(task.note ?? "正在补齐并审核缺失资产，完成后自动复审提示词。");
+          reload();
+          return;
+        }
         setBusyKind("");
         setCodexPromptJob(null);
         if (task.status === "succeeded" && task.result) {
@@ -5851,7 +5861,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   useEffect(() => {
     const jobId = latestRemediation?.jobId;
     if (!jobId) return;
-    if (!["queued", "running", "audit_retry"].includes(latestRemediation.status)) return;
+    if (!["queued", "running", "audit_retry", "assets_pending"].includes(latestRemediation.status)) return;
     setCodexPromptJob((current) => current ?? { id: jobId, target: "keyframe" });
     setActiveReviewTarget("keyframe");
     setKeyframeWriteNote((current) => current || "已恢复驳回修复任务，正在等待关键帧提示词和独立审计结果。");

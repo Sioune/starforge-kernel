@@ -159,7 +159,7 @@ export function getEpisodeManagementImpact(episodeId: string): EpisodeManagement
     ? Number(get<{ total: number }>(
       `SELECT COUNT(*) AS total FROM prompt_remediation_cycles
         WHERE shot_id IN (${placeholders(targets.shotIds.length)})
-          AND status IN ('queued','running','audit_retry')`,
+          AND status IN ('queued','running','audit_retry','assets_pending')`,
       ...targets.shotIds,
     )?.total ?? 0)
     : 0;
@@ -248,7 +248,7 @@ export function getDramaManagementImpact(dramaId: string): DramaManagementImpact
   const activeRemediations = count(
     `SELECT COUNT(*) AS total FROM prompt_remediation_cycles c
       JOIN shots s ON s.id=c.shot_id JOIN episodes e ON e.id=s.episode_id
-     WHERE e.drama_id=? AND c.status IN ('queued','running','audit_retry')`,
+     WHERE e.drama_id=? AND c.status IN ('queued','running','audit_retry','assets_pending')`,
     dramaId,
   );
   const activeTasks = activeJobs + activePipelines + activeRenders + activeSubtitles
