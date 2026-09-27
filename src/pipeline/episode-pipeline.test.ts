@@ -15,7 +15,7 @@ const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import(".
 const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import("../assets/shot-refs.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
-const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 after(() => {
   db.close();
@@ -44,6 +44,16 @@ test("一站到底只把可重规划的关键帧硬门禁送入自动修复，�
     assert.equal(isAutoRepairableKeyframeFailure(code), true, code);
   for (const code of ["KEYFRAME_ASSET_COVERAGE_BLOCKED", "SCENE_RELATION_REVIEW_REQUIRED", "KEYFRAME_IMAGE_QC_ERROR"])
     assert.equal(isAutoRepairableKeyframeFailure(code), false, code);
+});
+
+test("同镜同方案硬质检改换分类仍累计；改动生成输入后才重置", () => {
+  const earlier = { shotId: "sht_e01_sh005", category: "剧情状态", consecutive: 1,
+    remediationSignature: "metal-cup-and-sword-plan" };
+  assert.equal(keyframeConsecutiveHardFailures(earlier, earlier.shotId, "metal-cup-and-sword-plan"), 2);
+  assert.equal(keyframeConsecutiveHardFailures({ ...earlier, category: "道具连续性", consecutive: 2 },
+    earlier.shotId, "metal-cup-and-sword-plan"), 3);
+  assert.equal(keyframeConsecutiveHardFailures(earlier, earlier.shotId, "replanned-sword-action"), 1);
+  assert.equal(keyframeConsecutiveHardFailures(earlier, "sht_other", "metal-cup-and-sword-plan"), 1);
 });
 
 test("生图期间资产改挂后旧候选失效；新任务签名也覆盖提示词和上一镜变化", () => {

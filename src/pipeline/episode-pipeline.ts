@@ -498,6 +498,14 @@ export function keyframeInputSignature(shot: Shot): string {
   })).digest("hex");
 }
 
+/** 同一生成输入的硬失败累计不因质检问题分类变化而归零；真正改动方案后才重新计数。 */
+export function keyframeConsecutiveHardFailures(
+  previous: PipelineState["keyframeHardFailure"], shotId: string, inputSignature: string,
+): number {
+  return previous?.shotId === shotId && previous.remediationSignature === inputSignature
+    ? previous.consecutive + 1 : 1;
+}
+
 /** 旧版任务无签名时仍可用物理参考图清单核对资产条目，禁止引用已换却优选旧候选。 */
 export function keyframeGenerationInputStale(input: {
   options?: { keyframeSourceSignature?: string; referencePacking?: {
@@ -1795,8 +1803,7 @@ async function tickGenerationStage(
         const hardIssues = qc.report?.hardIssues ?? [];
         const category = keyframeFailureCategory(hardIssues);
         const previousFailure = pipelineState(row).keyframeHardFailure;
-        const consecutive = previousFailure?.shotId === shot.id && previousFailure.category === category
-          ? previousFailure.consecutive + 1 : 1;
+        const consecutive = keyframeConsecutiveHardFailures(previousFailure, shot.id, keyframeInputSignature(shot));
         updatePipeline(row, { state: {
           ...pipelineState(row),
           keyframeHardFailure: { shotId: shot.id, category, consecutive },
