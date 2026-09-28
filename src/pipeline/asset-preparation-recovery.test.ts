@@ -71,13 +71,16 @@ test("实际就绪状态优先于历史 done；候选批准后回原检查点", 
 
 test("旧 attention 必须按剧集显式续跑后重新审计缺口；上线不能擅自启动其他剧集", async () => {
   const f = fixture();
-  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',error_json=? WHERE episode_id=?",
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=?,error_json=? WHERE episode_id=?",
+    toJson({ propContinuityBlocks: { [f.shot.id]: { shotId: f.shot.id, shotCode: f.shot.code,
+      reason: "视线落在缓冲带上误判", propNames: ["缓冲带"] } } }),
     toJson({ code: "KEYFRAME_ASSET_COVERAGE_BLOCKED", message: "缓冲带未就绪" }), f.episode.id);
   await step();
   assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
   resumeEpisodePipeline(f.episode.id);
   assert.equal(getEpisodePipeline(f.episode.id)?.stage, "prepare-assets");
   assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
+  assert.equal(getEpisodePipeline(f.episode.id)?.propContinuityBlocks.length, 0);
   pauseEpisodePipeline(f.episode.id);
 });
 

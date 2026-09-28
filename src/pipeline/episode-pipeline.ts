@@ -2988,6 +2988,9 @@ export function resumeEpisodePipeline(
   }
   run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=?", toJson(nextConfig), nowIso(), row.id);
   let state = pipelineState(row);
+  // 续跑时立即清掉已失效的剧情隔离标记，不等数分钟的资产准备结束后再刷新界面。
+  state = { ...state, propContinuityBlocks: Object.fromEntries(Object.entries(state.propContinuityBlocks ?? {})
+    .filter(([shotId]) => inspectPropContinuity(shotId).length > 0)) };
   const attentionError = row.error_json ? fromJson<{ code?: string }>(row.error_json, {}) : {};
   if (row.status === "attention" && activeJobId && ["KEYFRAME_IMAGE_QC_ERROR", "KEYFRAME_IMAGE_QC_INVALID"].includes(attentionError.code ?? "")) {
     const retryAttempts = { ...(state.retryAttempts ?? {}) };
