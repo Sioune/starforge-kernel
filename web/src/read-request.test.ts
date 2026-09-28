@@ -2,6 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { api, withPageReads } from "./api.ts";
 
+test("续跑请求携带当前通道及样片模型，不只传执行方式", async () => {
+  const original = globalThis.fetch;
+  const config = { executionMode: "end-to-end" as const, textProfileId: "text-codex-local",
+    imageProfileId: "image-codex-local", videoProfileId: "video-jimeng-browser", jimengModel: "Seedance 2.5 (样片模式)" as const };
+  globalThis.fetch = async (input, init) => {
+    assert.equal(String(input), "/api/episodes/eps_resume/pipeline/resume");
+    assert.equal(init?.method, "POST");
+    assert.deepEqual(JSON.parse(String(init?.body)), config);
+    return Response.json({ ok: true, pipeline: { config } });
+  };
+  try { assert.deepEqual((await api.resumeEpisodePipeline("eps_resume", config)).pipeline.config, config); }
+  finally { globalThis.fetch = original; }
+});
+
 test("同一路由 GET 合并，页面拥有的请求离页可取消且不影响全局读取",async()=>{
   const original=globalThis.fetch;
   const requests:Array<{signal:AbortSignal|undefined;resolve:(r:Response)=>void}>=[];

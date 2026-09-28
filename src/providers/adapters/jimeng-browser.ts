@@ -335,7 +335,7 @@ export function prioritizeJimengBrowserTask(id: string, pinned: boolean): Priori
   };
 }
 
-export function cancelQueuedJimengBrowserTask(id: string): PrioritizeJimengTaskResult {
+export function cancelQueuedJimengBrowserTask(id: string, reason = "用户在网页接管前取消了排队任务。"): PrioritizeJimengTaskResult {
   const current = getJimengBrowserTask(id);
   if (!current) return { ok: false, reason: "not_found" };
   if (!isJimengTaskQueuePending(current)) return { ok: false, reason: "already_started", task: current };
@@ -347,9 +347,9 @@ export function cancelQueuedJimengBrowserTask(id: string): PrioritizeJimengTaskR
       state: "cancelled",
       priority: 0,
       prioritizedAt: undefined,
-      error: "用户在网页接管前取消了排队任务。",
+      error: reason,
       cancelledAt: now,
-      cancelReason: "用户在网页接管前取消了排队任务。",
+      cancelReason: reason,
       updatedAt: now,
     }),
   };

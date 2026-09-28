@@ -624,7 +624,16 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
 
   const resume = async () => {
     setBusy("resume"); setError("");
-    try { await api.resumeEpisodePipeline(episodeId, chosenExecutionMode); pipelineResult.reload(); }
+    try {
+      await api.resumeEpisodePipeline(episodeId, {
+        executionMode: chosenExecutionMode,
+        textProfileId: textProfileId || "text-codex-local",
+        imageProfileId: imageProfileId || "image-codex-local",
+        videoProfileId: videoProfileId || "video-jimeng-browser",
+        jimengModel: chosenJimengModel,
+      });
+      pipelineResult.reload();
+    }
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(""); }
   };
@@ -885,7 +894,8 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
       {pipeline && !running && (
         <div className="pipeline-resume-audit">
           <strong>三种恢复方式</strong>
-          <span><b>安全续跑：</b>重新扫描真实成果，只回到最早缺口。</span>
+          <span><b>安全续跑：</b>使用上方当前选择的通道和模型，重新扫描真实成果，只回到最早缺口。</span>
+          <span>已接管或已提交的任务继续回收原结果，不因切换配置重新付费；尚未接管的旧视频任务按新配置重新排队。</span>
           <span><b>当前分镜重启：</b>保留分镜正文，归档并重做资产挂载之后的全部流程。</span>
           <span><b>剧本彻底重跑：</b>当前分镜也归档，从正式拆镜开始建立全新制作链。</span>
           {pipeline.resetHistory.count > 0 && <span>已归档 <b>{pipeline.resetHistory.count}</b> 次历史运行，可追溯但不会参与当前流程。</span>}

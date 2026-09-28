@@ -1,9 +1,10 @@
 import { statSync } from "node:fs";
-import { get, nowIso, run } from "../db.ts";
+import { all, fromJson, get, nowIso, run, toJson } from "../db.ts";
 import { getAsset, getEpisode, type Shot } from "../domain.ts";
 import { listRejections } from "../assets/asset-items.ts";
-import { getJob, type JobRecord } from "../engine/runner.ts";
-import { getJimengBrowserTask, updateJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
+import { cancelQueuedJob, cancelReservedJimengJob, getJob, type JobRecord } from "../engine/runner.ts";
+import { getProfile } from "../providers/registry.ts";
+import { cancelQueuedJimengBrowserTask, getJimengBrowserTask, isJimengTaskQueuePending, updateJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
 
 export type VideoRecoveryCheckpoint = {
   jobId: string;
@@ -33,7 +34,9 @@ export function videoCandidateIssue(shot: Shot, assetId: string, jobId?: string)
 /** Reconnect even after losing active_job_id. Never choose arbitrary uploaded candidates. */
 export function existingVideoJob(shotId: string): string | undefined {
   const latest = get<JobRecord>(
-    "SELECT * FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+    `SELECT * FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video'
+      AND NOT (status='cancelled' AND COALESCE(json_extract(error_json,'$.code'),'')='PIPELINE_CONFIG_SUPERSEDED')
+      ORDER BY created_at DESC, rowid DESC LIMIT 1`,
     shotId,
   );
   if (!latest) return undefined;
@@ -42,6 +45,34 @@ export function existingVideoJob(shotId: string): string | undefined {
   if (["queued", "running", "succeeded"].includes(latest.status)
     || getJimengBrowserTask(latest.id)?.submittedAt) return latest.id;
   return undefined;
+}
+
+/** Retire only local/unclaimed jobs. Paid submissions, uploaded references and takeover leases remain frozen. */
+export function supersedeQueuedVideoJobs(episodeId: string, profileId: string, model: string): string[] {
+  const superseded: string[] = [];
+  const browser = getProfile(profileId)?.adapter === "jimeng-browser";
+  const jobs = all<JobRecord>(`SELECT j.* FROM jobs j JOIN shots s ON s.id=j.target_id
+    WHERE j.target_type='shot' AND s.episode_id=? AND j.capability='video' AND j.status IN ('queued','running')`, episodeId);
+  for (const job of jobs) {
+    const task = getJimengBrowserTask(job.id);
+    const snapshot = fromJson<{ adapter?: string; config?: { model?: string } }>(job.profile_snapshot_json, {});
+    if (task) {
+      if (snapshot.adapter !== "jimeng-browser" || task.submittedAt || task.automation.uploadedReferenceCount > 0
+        || !isJimengTaskQueuePending(task) || (job.remote_task_id && job.remote_task_id !== task.id)) continue;
+    } else if (job.status !== "queued" || job.remote_task_id) continue;
+    const input = fromJson<{ options?: { browserModel?: string } }>(job.input_json, {});
+    if (job.profile_id === profileId && (!browser || (task?.browserModel ?? input.options?.browserModel ?? snapshot.config?.model) === model)) continue;
+    const reason = `续跑通道已切换为 ${profileId} / ${model}；旧任务尚未接管，已安全撤销，不代表人工取消`;
+    if (task && !cancelQueuedJimengBrowserTask(job.id, reason).ok) continue;
+    const cancelled = job.status === "queued" ? cancelQueuedJob(job.id) : cancelReservedJimengJob(job.id);
+    if (!cancelled.ok) continue;
+    run("UPDATE jobs SET error_json=? WHERE id=? AND status='cancelled'", toJson({
+      code: "PIPELINE_CONFIG_SUPERSEDED",
+      message: reason,
+    }), job.id);
+    superseded.push(job.id);
+  }
+  return superseded;
 }
 
 /** Only restore polling/collection of the ORIGINAL paid submission; never call submit/createJob. */

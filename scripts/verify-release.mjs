@@ -67,6 +67,7 @@ run(process.execPath, [
   "src/import/episode-import.test.ts",
   "src/import/shot-resplit.test.ts",
   "src/pipeline/episode-pipeline.test.ts",
+  "src/pipeline/pipeline-resume-config.test.ts",
   "src/pipeline/video-prompt-recovery.test.ts",
   "src/pipeline/asset-preparation-recovery.test.ts",
   "src/pipeline/video-result-recovery.test.ts",

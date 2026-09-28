@@ -168,6 +168,7 @@ import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline,
   keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
+  type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
 import { getProjectDashboard } from "./projects/project-dashboard.ts";
 import {
@@ -760,18 +761,25 @@ api.post("/episodes/:id/pipeline/cancel", (c) => {
 api.post("/episodes/:id/pipeline/resume", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
-  const body = (await c.req.json().catch(() => ({}))) as { executionMode?: unknown };
+  const body = (await c.req.json().catch(() => ({}))) as EpisodePipelineResumeOptions;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return fail(c as never, 400, "PIPELINE_RESUME_CONFIG_INVALID", "续跑配置必须是对象");
+  }
   if (body.executionMode !== undefined && body.executionMode !== "keyframe-gated" && body.executionMode !== "end-to-end") {
     return fail(c as never, 400, "PIPELINE_EXECUTION_MODE_INVALID", "未知的自动化方式");
   }
   try {
-    const pipeline = resumeEpisodePipeline(episode.id, { executionMode: body.executionMode as "keyframe-gated" | "end-to-end" | undefined });
+    const pipeline = resumeEpisodePipeline(episode.id, {
+      executionMode: body.executionMode, textProfileId: body.textProfileId, imageProfileId: body.imageProfileId,
+      videoProfileId: body.videoProfileId, jimengModel: body.jimengModel,
+    });
     if (!pipeline) return fail(c as never, 404, "PIPELINE_NOT_FOUND", "这集还没有流水线记录");
     return c.json({ ok: true, pipeline }, 202);
   } catch (error) {
     const coded = error as Error & { code?: string };
     const conflict = coded.code === "PIPELINE_MODE_CHANGED" || coded.code === "PIPELINE_KEYFRAME_APPROVAL_REQUIRED"
-      || coded.code === "DIRECTOR_ADVICE_PENDING";
+      || coded.code === "DIRECTOR_ADVICE_PENDING" || coded.code === "PIPELINE_CHECKPOINT_BUSY"
+      || coded.code === "PIPELINE_UPSTREAM_CHANGED_WITH_ACTIVE_JOB";
     return fail(c as never, conflict ? 409 : 400, coded.code ?? "PIPELINE_RESUME_FAILED", coded.message || String(error));
   }
 });

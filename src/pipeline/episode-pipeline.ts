@@ -5,8 +5,8 @@ import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, select
 import { cancelQueuedJob } from "../engine/runner.ts";
 import { createJob, getJobExecution } from "../engine/runner.ts";
 import { getProfile } from "../providers/registry.ts";
-import { getJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
-import { existingVideoJob, reconcileVideoResult, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
+import { getJimengBrowserTask, normalizeJimengBrowserModel } from "../providers/adapters/jimeng-browser.ts";
+import { existingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
 import {
   approveAssetDesignBrief,
   assetBriefFeedbackIssue,
@@ -123,6 +123,9 @@ export type EpisodePipelineConfig = {
   includeBgm?: boolean;
   includeCharacterLabels?: boolean;
 };
+
+export type EpisodePipelineResumeOptions = Partial<Pick<EpisodePipelineConfig,
+  "executionMode" | "textProfileId" | "imageProfileId" | "videoProfileId" | "jimengModel">>;
 
 type AssetPhase = "brief" | "image" | "done";
 type PipelineResumeAudit = {
@@ -328,6 +331,44 @@ function pipelineConfig(row: PipelineRow): EpisodePipelineConfig {
   if (!imageProfile || !modeAllowsAdapter(config.automationMode, "image", imageProfile.adapter)) config.imageProfileId = modeDefaults["kernel.engine.pipeline.image"];
   if (config.automationMode === "deepseek" || config.executionMode === "end-to-end") config.videoIdentityQcEnabled = false;
   return config;
+}
+
+/** Latest UI selection wins; internal/legacy callers inherit the latest saved project routes. */
+function resumeConfig(episodeId: string, stored: EpisodePipelineConfig, options: EpisodePipelineResumeOptions): EpisodePipelineConfig {
+  const preferences = getDrama(getEpisode(episodeId)?.dramaId ?? "")?.enginePreferences ?? {};
+  const mode = resolveAutomationMode(preferences);
+  const defaults = AUTOMATION_MODE_DEFAULTS[mode];
+  const modeChanged = mode !== stored.automationMode;
+  const next: EpisodePipelineConfig = {
+    ...stored,
+    automationMode: mode,
+    executionMode: options.executionMode ?? (preferences["kernel.engine.pipeline.execution-mode"] as PipelineExecutionMode | undefined) ?? stored.executionMode,
+    textProfileId: options.textProfileId ?? preferences["kernel.engine.pipeline.text"]
+      ?? (modeChanged ? defaults["kernel.engine.pipeline.text"] : stored.textProfileId),
+    imageProfileId: options.imageProfileId ?? preferences["kernel.engine.pipeline.image"]
+      ?? (modeChanged ? defaults["kernel.engine.pipeline.image"] : stored.imageProfileId),
+    videoProfileId: options.videoProfileId ?? preferences["kernel.engine.pipeline.video"]
+      ?? preferences["kernel.engine.video.generate"] ?? stored.videoProfileId,
+  };
+  if (next.executionMode !== "keyframe-gated" && next.executionMode !== "end-to-end")
+    throw new PipelineApiError("PIPELINE_EXECUTION_MODE_INVALID", "未知的自动化方式");
+  const model = normalizeJimengBrowserModel(options.jimengModel ?? preferences["kernel.engine.pipeline.jimeng-model"]
+    ?? preferences["kernel.engine.video.jimeng-model"] ?? stored.jimengModel);
+  if (!model) throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "即梦模型只能选择 Seedance 2.0 mini、Seedance 2.5 或 Seedance 2.5 (样片模式)");
+  next.jimengModel = model;
+  for (const capability of ["text", "image", "video"] as const) {
+    const id = next[`${capability}ProfileId`];
+    const profile = typeof id === "string" ? getProfile(id) : undefined;
+    if (!profile || !profile.enabled || profile.capability !== capability)
+      throw new PipelineApiError("PIPELINE_PROFILE_INVALID", `当前 ${capability} 通道 ${String(id)} 不存在、已停用或能力不匹配，请重新选择`);
+    if (!modeAllowsAdapter(mode, capability, profile.adapter))
+      throw new PipelineApiError("PIPELINE_MODE_ROUTE_MISMATCH", `当前运行模式不允许 ${capability} 通道 ${id}，请按当前模式重新选择`);
+  }
+  const review = getProfile(next.reviewProfileId ?? next.textProfileId);
+  if (modeChanged || next.textProfileId !== stored.textProfileId || !review
+    || !modeAllowsAdapter(mode, "text", review.adapter)) next.reviewProfileId = next.textProfileId;
+  if (mode === "deepseek" || next.executionMode === "end-to-end") next.videoIdentityQcEnabled = false;
+  return next;
 }
 
 function pipelineState(row: PipelineRow): PipelineState {
@@ -2144,7 +2185,7 @@ async function tickGenerationStage(
         }
       }
     }
-    const options = capability === "video" && config.videoProfileId === "video-jimeng-browser"
+    const options = capability === "video" && getProfile(config.videoProfileId)?.adapter === "jimeng-browser"
       ? { browserModel: config.jimengModel }
       : capability === "image" ? { enforceKeyframeReadiness: config.executionMode === "keyframe-gated" } : {};
     updatePipeline(row, {
@@ -2383,7 +2424,7 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
     try {
       const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/shots/${shot.id}/generate`, {
         capability: "video", profileId: config.videoProfileId, prompt,
-        options: config.videoProfileId === "video-jimeng-browser" ? { browserModel: config.jimengModel } : {},
+        options: getProfile(config.videoProfileId)?.adapter === "jimeng-browser" ? { browserModel: config.jimengModel } : {},
       });
       updatePipeline(row, { activeJobId: activeJobIdFrom(queued), message: `${task.shotCode} 正在按总装导演建议重生成视频（每镜最多一次）` });
     } catch (error) {
@@ -2795,6 +2836,14 @@ export function startAssemblyAutomation(
 ): ReturnType<typeof getEpisodePipeline> {
   const episode = getEpisode(episodeId);
   if (!episode) throw new PipelineApiError("EPISODE_NOT_FOUND", "剧集不存在");
+  const mode = resolveAutomationMode(getDrama(episode.dramaId)?.enginePreferences);
+  for (const capability of ["text", "image"] as const) {
+    const id = input[`${capability}ProfileId`];
+    if (id === undefined) continue;
+    const profile = getProfile(id);
+    if (!profile || !profile.enabled || profile.capability !== capability || !modeAllowsAdapter(mode, capability, profile.adapter))
+      throw new PipelineApiError("PIPELINE_MODE_ROUTE_MISMATCH", `总装通道 ${id} 不符合当前运行模式`);
+  }
   const shots = listShots(episodeId);
   if (shots.length === 0) throw new PipelineApiError("ASSEMBLY_SHOTS_MISSING", "本集还没有分镜，不能启动总装自动化");
   const missingVideos = shots.filter((shot) => !usableSelectedAsset(shot.id, "video"));
@@ -2835,9 +2884,9 @@ export function startAssemblyAutomation(
     ...base,
     ...input,
     automationMode,
-    textProfileId: modeDefaults["kernel.engine.pipeline.text"],
-    imageProfileId: modeDefaults["kernel.engine.pipeline.image"],
-    reviewProfileId: automationMode === "codex" ? "text-codex-local" : "text-deepseek",
+    textProfileId: input.textProfileId ?? modeDefaults["kernel.engine.pipeline.text"],
+    imageProfileId: input.imageProfileId ?? modeDefaults["kernel.engine.pipeline.image"],
+    reviewProfileId: input.reviewProfileId ?? input.textProfileId ?? (automationMode === "codex" ? "text-codex-local" : "text-deepseek"),
     runScope: "assembly",
     executionMode: normalizePipelineExecutionMode(input.executionMode ?? base.executionMode),
     finishTarget: "subtitled-final",
@@ -2998,14 +3047,15 @@ export function resetEpisodePipeline(
 
 export function resumeEpisodePipeline(
   episodeId: string,
-  options: { executionMode?: PipelineExecutionMode } = {},
+  options: EpisodePipelineResumeOptions = {},
 ): ReturnType<typeof getEpisodePipeline> {
   const row = rowForEpisode(episodeId);
   if (!row) return null;
+  if (pipelineLaneById.has(row.id)) throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY",
+    "当前检查点正在完成后台更新，请稍后再点继续；不会提交重复任务。");
   const storedConfig = pipelineConfig(row);
-  const requestedMode = options.executionMode === undefined
-    ? storedConfig.executionMode
-    : normalizePipelineExecutionMode(options.executionMode);
+  const nextConfig = resumeConfig(episodeId, storedConfig, options);
+  const requestedMode = nextConfig.executionMode;
   if (row.stage === "keyframe-review" && requestedMode === "keyframe-gated") {
     const shots = listShots(episodeId);
     const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "image"));
@@ -3019,32 +3069,31 @@ export function resumeEpisodePipeline(
   if (storedConfig.runScope === "assembly"
     && !(["attention", "paused"].includes(row.status) && row.stage === "director-review"
       && (pipelineState(row).directorReview || pipelineState(row).directorRegeneration))) {
-    return startAssemblyAutomation(episodeId, { ...storedConfig, executionMode: requestedMode });
+    return startAssemblyAutomation(episodeId, nextConfig);
   }
-  const projectMode = resolveAutomationMode(getDrama(getEpisode(episodeId)?.dramaId ?? "")?.enginePreferences);
   let activeJobId = row.active_job_id;
   let reconciledMessage = "";
-  let nextConfig: EpisodePipelineConfig = { ...storedConfig, executionMode: requestedMode };
   if (requestedMode !== storedConfig.executionMode) {
     reconciledMessage = `自动化方式已切换为${requestedMode === "keyframe-gated" ? "关键帧分段" : "一站到底"}；从检查点继续。`;
   }
-  if (storedConfig.automationMode !== projectMode) {
-    const defaults = AUTOMATION_MODE_DEFAULTS[projectMode];
-    nextConfig = {
-      ...nextConfig,
-      automationMode: projectMode,
-      textProfileId: defaults["kernel.engine.pipeline.text"],
-      imageProfileId: defaults["kernel.engine.pipeline.image"],
-      reviewProfileId: projectMode === "codex" ? "text-codex-local" : "text-deepseek",
-      videoIdentityQcEnabled: projectMode === "codex" ? storedConfig.videoIdentityQcEnabled : false,
-    };
+  const routesChanged = (["automationMode", "textProfileId", "imageProfileId", "videoProfileId", "jimengModel"] as const)
+    .some((key) => storedConfig[key] !== nextConfig[key]);
+  // Compare each queued job's real snapshot too: an earlier interrupted resume may already
+  // have saved the new pipeline config while leaving an old unclaimed job in the queue.
+  const superseded = supersedeQueuedVideoJobs(episodeId, nextConfig.videoProfileId, nextConfig.jimengModel);
+  if (activeJobId && superseded.includes(activeJobId)) activeJobId = null;
+  if (routesChanged || superseded.length) {
+    // Never detach an in-flight provider task when switching modes. Its immutable snapshot
+    // remains the authority for collection; only not-yet-dispatched tasks can be replaced.
     if (activeJobId) {
-      cancelQueuedJob(activeJobId);
-      activeJobId = null;
+      const active = get<{ capability: "text" | "image" | "video"; profile_id: string }>("SELECT capability,profile_id FROM jobs WHERE id=?", activeJobId);
+      if (active && active.capability !== "video" && active.profile_id !== nextConfig[`${active.capability}ProfileId`]
+        && cancelQueuedJob(activeJobId).ok) activeJobId = null;
     }
-    reconciledMessage = `运行模式已切换为 ${projectMode === "codex" ? "Codex 纯血" : "DeepSeek 模式"}，后续通道已按当前模式重建；从检查点继续。`;
+    reconciledMessage = `续跑通道已同步当前选择：${getProfile(nextConfig.videoProfileId)?.label ?? nextConfig.videoProfileId} / ${nextConfig.jimengModel}；已有成果及已开始的任务保留，后续新任务使用最新配置。`;
   }
-  run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=?", toJson(nextConfig), nowIso(), row.id);
+  run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=? AND run_id=? AND status=?",
+    toJson(nextConfig), nowIso(), row.id, row.run_id, row.status);
   let state = pipelineState(row);
   // 续跑时立即清掉已失效的剧情隔离标记，不等数分钟的资产准备结束后再刷新界面。
   state = { ...state, propContinuityBlocks: Object.fromEntries(Object.entries(state.propContinuityBlocks ?? {})
@@ -3114,12 +3163,12 @@ export function resumeEpisodePipeline(
     videoRecovery: state.videoRecovery,
   };
   if (activeJobId) {
-    const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", activeJobId);
+    const active = get<{ status: string; remote_task_id: string | null }>("SELECT status,remote_task_id FROM jobs WHERE id=?", activeJobId);
     if (!active || active.status === "failed" || active.status === "cancelled"
       || (active.status === "succeeded" && !(row.stage === "generate-keyframes" && state.activeAction === "keyframe-image")
         && !(row.stage === "generate-videos" && state.activeAction === "video"))) activeJobId = null;
     else if (scanned.stage !== row.stage) {
-      if (active.status === "queued") {
+      if (active.status === "queued" && !active.remote_task_id && !getJimengBrowserTask(activeJobId)) {
         cancelQueuedJob(activeJobId);
         activeJobId = null;
       } else {

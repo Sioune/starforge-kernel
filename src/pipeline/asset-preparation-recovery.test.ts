@@ -11,6 +11,7 @@ const { createDrama, createEpisode, createShot, createShotAsset } = await import
 const { createAssetItem, approveAssetItem, addRejection, unapproveAssetItem, getAssetItem, approveAssetDesignBrief } = await import("../assets/asset-items.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
+(await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { startEpisodePipeline, pauseEpisodePipeline, resumeEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, repairableMountedAssets } = await import("./episode-pipeline.ts");
 
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });

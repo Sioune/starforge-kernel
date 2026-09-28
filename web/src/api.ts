@@ -1044,8 +1044,9 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/pause`),
   cancelEpisodePipeline: (id: string) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/cancel`),
-  resumeEpisodePipeline: (id: string, executionMode?: "keyframe-gated" | "end-to-end") =>
-    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, executionMode ? { executionMode } : {}),
+  resumeEpisodePipeline: (id: string, config: Partial<Pick<EpisodePipeline["config"],
+    "executionMode" | "textProfileId" | "imageProfileId" | "videoProfileId" | "jimengModel">> = {}) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, config),
   resolveDirectorAdvice: (episodeId: string, adviceId: string, choice: "keep", note: string) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${episodeId}/pipeline/director-advice/${adviceId}/resolve`, { choice, note }),
   retrySkippedKeyframe: (episodeId: string, shotId: string) =>

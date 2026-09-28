@@ -11,6 +11,7 @@ const { createDrama, createEpisode, createShot, createShotAsset, getShot, getAss
 const { addRejection, setRejectionResolved, createAssetItem } = await import("../assets/asset-items.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
+(await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { getAdapter } = await import("../providers/adapters/index.ts");
 const { getJimengBrowserTask } = await import("../providers/adapters/jimeng-browser.ts");
 const { getKeyframeImageQc, keyframeContinuitySignature, keyframeQcAccepted, listKeyframeManualReviews,

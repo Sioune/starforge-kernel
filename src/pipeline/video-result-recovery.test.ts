@@ -8,6 +8,7 @@ import { spawnSync } from "node:child_process";
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-video-recovery-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
 const { db, get, run, toJson } = await import("../db.ts");
+(await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { createDrama, createEpisode, createShot, createShotAsset, selectAsset, selectedAssets } = await import("../domain.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { getEpisodePipeline, startEpisodePipeline, tickEpisodePipelines, pauseEpisodePipeline, resumeEpisodePipeline } = await import("./episode-pipeline.ts");

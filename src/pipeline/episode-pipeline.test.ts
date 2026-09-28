@@ -10,6 +10,7 @@ process.env.KERNEL_DATA_DIR = testDataDir;
 
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, selectedAssets, updateDrama } = await import("../domain.ts");
 const { db, get, run, toJson } = await import("../db.ts");
+(await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { upsertProfile } = await import("../providers/registry.ts");
 const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import("../assembly/assembly.ts");
 const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import("../assets/shot-refs.ts");

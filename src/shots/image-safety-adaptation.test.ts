@@ -11,6 +11,7 @@ const { db, get, run, toJson } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, updateShot } = await import("../domain.ts");
 const { addRejection, setRejectionResolved } = await import("../assets/asset-items.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
+(await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATEGORY,
   parseSafetyAdaptation, safetyAdaptationPatch, safetyPresentationGuard } = await import("./image-safety-adaptation.ts");
 const { buildCompositeKeyframePrompt, parseShotPromptOutput, prepareShotPromptRequest } = await import("./prompt-writer.ts");
