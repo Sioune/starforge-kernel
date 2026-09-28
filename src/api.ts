@@ -46,6 +46,7 @@ import {
 import { sanitizeStyleAgainstContract } from "./shots/style-guard.ts";
 import { compactVideoSafety, recordVideoRepairScope, validVideoRepairScope, videoPromptReadiness, videoPromptStamp, videoSourceSignature, type VideoRepairScope } from "./shots/video-prompt-contract.ts";
 import { videoPromptAuditTask } from "./shots/video-prompt-audit.ts";
+import { isExternalUploadedVideo, removeExternalUploadedVideo, VideoUploadRemovalError } from "./shots/video-upload-management.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
   keyframeSubtitleInstructionIssue, stripKeyframeSubtitleInstructions, stripManagedVideoPrompt,
@@ -1917,6 +1918,7 @@ api.get("/shots/:id", (c) => {
     assets: listAssets(shot.id).map((asset) => ({
       ...asset,
       manualEditId: manualEditByAsset.get(asset.id) ?? null,
+      externalUpload: isExternalUploadedVideo(asset),
       identityQc: asset.kind === "video" ? getVideoIdentityQc(asset.id) : null,
       keyframeQc: asset.kind === "image" ? getKeyframeImageQc(asset.id) : null,
     })),
@@ -2062,6 +2064,7 @@ api.get("/shots/:id/assets", (c) => c.json({
   ok: true,
   assets: listAssets(c.req.param("id")).map((asset) => ({
     ...asset,
+    externalUpload: isExternalUploadedVideo(asset),
     identityQc: asset.kind === "video" ? getVideoIdentityQc(asset.id) : null,
     keyframeQc: asset.kind === "image" ? getKeyframeImageQc(asset.id) : null,
   })),
@@ -2688,6 +2691,17 @@ api.post("/shots/:id/video-uploads", async (c) => {
   }
   if (shouldSelect) selectAsset(shot.id, asset.id);
   return c.json({ ok: true, asset: getAsset(asset.id), duplicate: false }, 201);
+});
+
+// 外部回传删除只移除候选，归档文件保留，避免破坏历史总装与精剪。
+api.delete("/shots/:id/video-uploads/:assetId", (c) => {
+  try {
+    const removed = removeExternalUploadedVideo(c.req.param("id"), c.req.param("assetId"));
+    return c.json({ ok: true, removed });
+  } catch (error) {
+    if (error instanceof VideoUploadRemovalError) return fail(c as never, error.httpStatus, error.code, error.message);
+    throw error;
+  }
 });
 
 // 分镜级人工精剪：仅保存用户指定的源视频与起止点，本机合成后仍是普通候选；不自动优选。

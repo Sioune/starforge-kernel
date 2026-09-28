@@ -316,6 +316,7 @@ export type Asset = {
   bytes: number; width: number | null; height: number | null; durationMs: number | null;
   selected: boolean; createdAt: string;
   manualEditId?: string | null;
+  externalUpload?: boolean;
   identityQc?: VideoIdentityQc | null;
   keyframeQc?: KeyframeImageQc | null;
 };
@@ -1178,6 +1179,9 @@ export const api = {
     getCache.clear();
     return { asset: parsed.asset!, duplicate: Boolean(parsed.duplicate) };
   },
+  deleteShotVideoUpload: (shotId: string, assetId: string) =>
+    call<{ removed: { assetId: string; wasSelected: boolean; duplicate: boolean; filePreserved: boolean;
+      assemblyAffected: boolean; pipelinePaused: boolean } }>("DELETE", `/api/shots/${shotId}/video-uploads/${assetId}`),
   manualVideoEdits: (shotId: string) =>
     call<{ edits: ManualVideoEdit[] }>("GET", `/api/shots/${shotId}/manual-video-edits`),
   manualVideoEdit: (shotId: string, editId: string) =>

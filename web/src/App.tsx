@@ -5181,6 +5181,7 @@ function PropContinuityCard({ shotId, version, selectedImageAssetId, onChanged }
 }
 
 function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: string }) {
+  const { requestConfirmation, confirmationDialog } = useManagementConfirmation();
   const { data, error, reload } = useAsync(() => api.shot(shotId), [shotId]);
   const continuity = useAsync(() => api.shotContinuity(shotId), [shotId]);
   const [sceneBusy, setSceneBusy] = useState(false);
@@ -5195,6 +5196,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [keyframeAssetError, setKeyframeAssetError] = useState("");
   const [videoAssetError, setVideoAssetError] = useState("");
   const [videoUploadBusy, setVideoUploadBusy] = useState(false);
+  const [deletingVideoId, setDeletingVideoId] = useState("");
   const [identityQcBusy, setIdentityQcBusy] = useState("");
   const [keyframeQcBusy, setKeyframeQcBusy] = useState("");
   const [refineBusy, setRefineBusy] = useState(false);
@@ -5889,6 +5891,34 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       setVideoAssetError(e instanceof Error ? e.message : String(e));
     } finally {
       setVideoUploadBusy(false);
+    }
+  };
+
+  const deleteExternalVideo = async (asset: Asset) => {
+    if (!asset.externalUpload || deletingVideoId) return;
+    const confirmed = await requestConfirmation({
+      title: "删除外部回传视频",
+      message: `从本分镜删除这个外部上传的视频？\n${asset.selected ? "该视频是当前优选：删除后清除优选，不自动替选；运行中的本集自动化会暂停，避免自动补片花费。\n" : ""}视频将从候选及精剪选材中移除。系统保留归档文件供恢复，不删除您原始上传的文件。已有总装及成片不自动修改，如已使用此视频，请重新优选并同步总装。`,
+      confirmLabel: "确认删除视频", danger: true,
+    });
+    if (!confirmed) return;
+    setDeletingVideoId(asset.id);
+    setVideoAssetError("");
+    setVideoUploadNote("");
+    try {
+      const { removed } = await api.deleteShotVideoUpload(shotId, asset.id);
+      setVideoUploadNote("已从本分镜删除外部回传视频，归档文件保留。"
+        + (removed.wasSelected ? "已清除优选，请重新选择。" : "")
+        + (removed.pipelinePaused ? "本集自动化已暂停，重新优选后可从检查点继续。" : "")
+        + (removed.assemblyAffected ? "已有总装引用未改动，请重新优选并同步总装后再渲染。" : ""));
+      if (rejectingAsset?.id === asset.id) setRejectingAsset(null);
+      window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+      reload();
+      continuity.reload();
+    } catch (cause) {
+      setVideoAssetError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setDeletingVideoId("");
     }
   };
 
@@ -6787,6 +6817,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               onPick={() => void pick(a)}
               onIdentityQc={() => void runIdentityQc(a)}
               identityQcBusy={identityQcBusy === a.id}
+              onDelete={a.externalUpload ? () => void deleteExternalVideo(a) : undefined}
+              deleteBusy={Boolean(deletingVideoId)}
               onReject={() => { setRejectingAsset(a); setVideoRepairScope("motion"); setRejectReason(""); setRejectError(""); }}
               onUnreject={() => void cancelRejections(a)}
             />
@@ -6801,6 +6833,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         onChanged={reload}
       />
 
+      {confirmationDialog}
       {rejectingAsset && (
         <div className="err-box" style={{ background: "#1f1a13", borderColor: "#6a5528", color: "var(--text)" }}>
           <h2 style={{ marginTop: 0 }}>驳回{rejectingLabel}候选</h2>
@@ -6915,7 +6948,7 @@ function JobRow({ job }: { job: Job }) {
 
 function AssetCard({
   asset, onPick, rejectedReason, onReject, onUnreject, onIdentityQc, identityQcAllowed = true, identityQcBusy = false,
-  onKeyframeQc, keyframeQcBusy = false,
+  onKeyframeQc, keyframeQcBusy = false, onDelete, deleteBusy = false,
 }: {
   asset: Asset;
   onPick: () => void;
@@ -6927,6 +6960,8 @@ function AssetCard({
   identityQcBusy?: boolean;
   onKeyframeQc?: () => void;
   keyframeQcBusy?: boolean;
+  onDelete?: () => void;
+  deleteBusy?: boolean;
 }) {
   const [viewing, setViewing] = useState(false);
   const url = `/api/assets/${asset.id}/file`;
@@ -6971,12 +7006,17 @@ function AssetCard({
                 ? <span>已优选</span>
                 : keyframeBlocked
                   ? null
-                  : <button className="ghost" style={{ padding: "2px 8px" }} onClick={onPick}>优选</button>}
+                  : <button className="ghost" disabled={deleteBusy} style={{ padding: "2px 8px" }} onClick={onPick}>优选</button>}
             {!rejected && onReject && (
-              <button className="ghost" style={{ padding: "2px 8px" }} onClick={onReject}>驳回</button>
+              <button className="ghost" disabled={deleteBusy} style={{ padding: "2px 8px" }} onClick={onReject}>驳回</button>
             )}
             {rejected && onUnreject && (
               <button className="ghost" style={{ padding: "2px 8px" }} onClick={onUnreject}>取消驳回</button>
+            )}
+            {onDelete && (
+              <button className="danger-action" style={{ padding: "2px 8px" }} disabled={deleteBusy} onClick={onDelete}>
+                {deleteBusy ? "删除处理中…" : "删除视频"}
+              </button>
             )}
             {asset.kind === "image" && (
               <button className="ghost" style={{ padding: "2px 8px" }} onClick={() => setViewing(true)}>看全图</button>

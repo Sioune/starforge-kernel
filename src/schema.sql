@@ -207,6 +207,15 @@ CREATE TABLE IF NOT EXISTS assets (
 
 CREATE INDEX IF NOT EXISTS idx_assets_shot ON assets (shot_id, kind, created_at);
 
+-- 外部回传视频的可恢复删除记录；解除候选挂载，保留文件和历史引用。
+CREATE TABLE IF NOT EXISTS shot_video_upload_removals (
+  asset_id      TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
+  shot_id       TEXT NOT NULL,
+  drama_id      TEXT NOT NULL,
+  was_selected  INTEGER NOT NULL DEFAULT 0,
+  removed_at    TEXT NOT NULL
+);
+
 -- 视频人物身份 QC：基于真实首/中/尾帧和正式人物资产做独立审计。
 CREATE TABLE IF NOT EXISTS video_identity_qc (
   asset_id     TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,

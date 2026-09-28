@@ -64,6 +64,14 @@ export function ShotVideoClipEditor({ shotId, assets, onCreated }: {
     return () => { cancelled = true; window.clearInterval(timer); };
   }, [shotId]);
 
+  useEffect(() => {
+    if (!segments.some((segment) => !byId.has(segment.assetId))) return;
+    setSegments((current) => current.filter((segment) => byId.has(segment.assetId)));
+    setActiveIndex(0);
+    setSequencePreview(false);
+    setNote("已从精剪草稿中移除被删除的视频，其余已裁剪片段保留。");
+  }, [byId, segments]);
+
   const active = segments[activeIndex];
   const activeAsset = active ? byId.get(active.assetId) : undefined;
   const totalMs = segments.reduce((sum, segment) => sum + Math.max(0, segment.endMs - segment.startMs), 0);

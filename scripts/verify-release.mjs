@@ -46,6 +46,7 @@ run(process.execPath, [
   "src/shots/prop-continuity.test.ts",
   "src/shots/rejection-asset-recovery.test.ts",
   "src/shots/manual-video-edit.test.ts",
+  "src/shots/video-upload-management.test.ts",
   "src/runtime.test.ts",
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",
