@@ -8,6 +8,7 @@ import { assetPath, sha256Hex } from "./shared.ts";
 import type { AutomationMode } from "../../shared/automation-mode.ts";
 import { isJimengAutoTakeoverEnabled, localKernelApiBaseUrl } from "../../runtime.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE, PYTHON_EXECUTABLE } from "../../system-tools.ts";
+import { FileTaskIndex } from "../../performance/file-task-index.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -245,6 +246,7 @@ export type JimengBrowserTask = {
 };
 
 const TASK_DIR = join(ASSET_DIR, "jimeng-browser", "tasks");
+const taskIndex = new FileTaskIndex<JimengBrowserTask>(TASK_DIR, getJimengBrowserTask);
 
 function taskPath(id: string): string {
   if (!/^job_[A-Za-z0-9_-]+$/.test(id)) throw new Error("即梦网页任务 id 非法");
@@ -254,6 +256,7 @@ function taskPath(id: string): string {
 function saveTask(task: JimengBrowserTask): JimengBrowserTask {
   mkdirSync(TASK_DIR, { recursive: true });
   writeFileSync(taskPath(task.id), JSON.stringify(task, null, 2), "utf8");
+  taskIndex.invalidate(task.id);
   return task;
 }
 
@@ -860,15 +863,10 @@ export function freezeJimengTakeoverController(
   return controller;
 }
 
-export function listJimengBrowserTasks(): JimengBrowserTask[] {
-  if (!existsSync(TASK_DIR)) return [];
-  return readdirSync(TASK_DIR)
-    .filter((name) => name.endsWith(".json"))
-    .flatMap((name) => {
-      const task = getJimengBrowserTask(name.slice(0, -5));
-      return task ? [task] : [];
-    })
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+export function listJimengBrowserTasks(fresh = true): JimengBrowserTask[] {
+  // Default remains fresh for queue/lease/takeover callers. Only display feeds
+  // opt into the index; they may never become execution inputs.
+  return taskIndex.list(fresh);
 }
 
 export function updateJimengBrowserTask(

@@ -186,38 +186,21 @@ function canvasForEpisode(episode: Episode, clips: AssemblyClip[]) {
 }
 
 export function listAssemblyCandidates(dramaId?: string) {
-  const rows: {
+  const episodes = all<{
     dramaId: string; dramaTitle: string; episodeId: string; episodeCode: string; episodeTitle: string;
-    episodeOrd: number; shotCount: number; selectedVideoCount: number; missingCodes: string[];
-    assemblyId: string | null; assemblyStatus: AssemblyStatus | null;
-  }[] = [];
-  for (const drama of listDramas().filter((item) => !dramaId || item.id === dramaId)) {
-    for (const episode of listEpisodes(drama.id)) {
-      const shots = listShots(episode.id);
-      const missingCodes: string[] = [];
-      let selectedVideoCount = 0;
-      for (const shot of shots) {
-        const selected = selectedAssets(shot.id, "video");
-        if (selected) selectedVideoCount += 1;
-        else missingCodes.push(shot.code);
-      }
-      const assembly = get<AssemblyRow>("SELECT * FROM assemblies WHERE episode_id=?", episode.id);
-      rows.push({
-        dramaId: drama.id,
-        dramaTitle: drama.title,
-        episodeId: episode.id,
-        episodeCode: episode.code,
-        episodeTitle: episode.title,
-        episodeOrd: episode.ord,
-        shotCount: shots.length,
-        selectedVideoCount,
-        missingCodes,
-        assemblyId: assembly?.id ?? null,
-        assemblyStatus: assembly?.status ?? null,
-      });
-    }
-  }
-  return rows;
+    episodeOrd: number; assemblyId: string | null; assemblyStatus: AssemblyStatus | null;
+  }>(`SELECT d.id dramaId,d.title dramaTitle,e.id episodeId,e.code episodeCode,e.title episodeTitle,
+    e.ord episodeOrd,a.id assemblyId,a.status assemblyStatus FROM episodes e JOIN dramas d ON d.id=e.drama_id
+    LEFT JOIN assemblies a ON a.episode_id=e.id ${dramaId ? "WHERE d.id=?" : ""}
+    ORDER BY d.updated_at DESC,e.ord`, ...(dramaId ? [dramaId] : []));
+  const shots = all<{ episode_id: string; code: string; selected: number }>(`SELECT s.episode_id,s.code,
+    EXISTS(SELECT 1 FROM assets a WHERE a.shot_id=s.id AND a.kind='video' AND a.selected=1) selected
+    FROM shots s JOIN episodes e ON e.id=s.episode_id ${dramaId ? "WHERE e.drama_id=?" : ""} ORDER BY s.ord`, ...(dramaId ? [dramaId] : []));
+  const byEpisode = new Map<string, typeof shots>();
+  for (const shot of shots) { const list=byEpisode.get(shot.episode_id) ?? []; list.push(shot); byEpisode.set(shot.episode_id,list); }
+  return episodes.map(episode => { const list=byEpisode.get(episode.episodeId) ?? [];
+    return { ...episode, shotCount: list.length, selectedVideoCount: list.filter(s=>s.selected).length,
+      missingCodes: list.filter(s=>!s.selected).map(s=>s.code) }; });
 }
 
 export function listAssemblies(dramaId?: string) {

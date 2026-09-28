@@ -167,7 +167,8 @@ const drama = (r: DramaRow): Drama => {
   if (!r.production_contract_hash || r.production_contract_hash !== contractHash) {
     run("UPDATE dramas SET production_contract_json=?, production_contract_hash=? WHERE id=?", toJson(contract), contractHash, r.id);
   }
-  ensureProjectDirectories(r.id);
+  // Read paths do not create seven directories per entity lookup. Writers ensure
+  // their own destination, and createDrama initializes a new project's layout.
   return {
     id: r.id, title: r.title, description: r.description,
     aspectRatio: r.aspect_ratio ?? "3:4",

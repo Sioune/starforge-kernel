@@ -3,6 +3,8 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { measuredSql, memoHit } from "./performance/metrics.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -391,16 +393,58 @@ export function fromJson<T>(text: string | null | undefined, fallback: T): T {
 }
 
 /** 查询多行 */
+const readScope = new AsyncLocalStorage<Map<string, { version: string; value: unknown }>>();
+/** Only an HTTP read owns this scope. No QC result is cached between requests. */
+export function withRequestReads<T>(work: () => T): T {
+  return readScope.run(new Map(), work);
+}
+export function requestMemo<T>(key: string, work: () => T): T {
+  const scope = readScope.getStore();
+  if (!scope) return work();
+  const version = databaseVersion();
+  const hit = scope.get(`context:${key}`);
+  if (hit?.version === version) { memoHit(); return structuredClone(hit.value) as T; }
+  const value = work();
+  scope.set(`context:${key}`, { version: databaseVersion(), value: structuredClone(value) });
+  return value;
+}
+const statements = new Map<string, ReturnType<typeof db.prepare>>();
+function statement(sql: string) {
+  let value = statements.get(sql);
+  if (!value) {
+    value = db.prepare(sql);
+    if (statements.size >= 512) statements.delete(statements.keys().next().value!);
+    statements.set(sql, value);
+  }
+  return value;
+}
+const changesStatement = db.prepare("SELECT total_changes() AS n");
+const dataVersionStatement = db.prepare("PRAGMA data_version");
+export function databaseVersion(): string {
+  return `${(dataVersionStatement.get() as { data_version: number }).data_version}:${(changesStatement.get() as { n: number }).n}`;
+}
+function read<T>(mode: "all" | "get", sql: string, params: unknown[]): T {
+  const scope = readScope.getStore();
+  const key = `${mode}:${sql}:${JSON.stringify(params)}`;
+  const hit = scope?.get(key);
+  // Direct db.prepare(...).run() users also invalidate an intra-request hit.
+  const version = scope ? databaseVersion() : "";
+  if (hit?.version === version) { memoHit(); return structuredClone(hit.value) as T; }
+  const value = measuredSql(() => statement(sql)[mode](...(params as never[]))) as T;
+  scope?.set(key, { version, value: structuredClone(value) });
+  return value;
+}
 export function all<T>(sql: string, ...params: unknown[]): T[] {
-  return db.prepare(sql).all(...(params as never[])) as T[];
+  return read<T[]>("all", sql, params);
 }
 
 /** 查询单行 */
 export function get<T>(sql: string, ...params: unknown[]): T | undefined {
-  return db.prepare(sql).get(...(params as never[])) as T | undefined;
+  return read<T | undefined>("get", sql, params);
 }
 
 /** 执行写入，返回 changes 信息 */
 export function run(sql: string, ...params: unknown[]) {
-  return db.prepare(sql).run(...(params as never[]));
+  readScope.getStore()?.clear();
+  return measuredSql(() => db.prepare(sql).run(...(params as never[])));
 }

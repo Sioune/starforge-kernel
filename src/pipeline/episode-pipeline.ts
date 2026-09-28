@@ -3188,7 +3188,7 @@ export function resolveDirectorAdvice(episodeId: string, adviceId: string,
   return getEpisodePipeline(episodeId);
 }
 
-export function getEpisodePipeline(episodeId: string) {
+export function getEpisodePipeline(episodeId: string, summary = false) {
   const row = rowForEpisode(episodeId);
   if (!row) return null;
   const archiveSummary = get<{ total: number; last_reset_at: string | null }>(
@@ -3196,22 +3196,31 @@ export function getEpisodePipeline(episodeId: string) {
     episodeId,
   );
   const shots = listShots(episodeId);
-  const items = uniqueReferencedItems(episodeId);
+  const items = summary ? [] : uniqueReferencedItems(episodeId);
+  const selected = summary ? get<{ images: number; videos: number; ready: number; total: number }>(`
+    SELECT
+      (SELECT COUNT(*) FROM shots s WHERE s.episode_id=? AND EXISTS (SELECT 1 FROM assets a WHERE a.shot_id=s.id AND a.kind='image' AND a.selected=1)) images,
+      (SELECT COUNT(*) FROM shots s WHERE s.episode_id=? AND EXISTS (SELECT 1 FROM assets a WHERE a.shot_id=s.id AND a.kind='video' AND a.selected=1)) videos,
+      (SELECT COUNT(DISTINCT i.id) FROM asset_items i JOIN shot_asset_refs r ON r.item_id=i.id JOIN shots s ON s.id=r.shot_id WHERE s.episode_id=? AND i.status='approved' AND i.approved_asset_id IS NOT NULL) ready,
+      (SELECT COUNT(DISTINCT r.item_id) FROM shot_asset_refs r JOIN shots s ON s.id=r.shot_id WHERE s.episode_id=?) total`,
+    episodeId, episodeId, episodeId, episodeId)! : undefined;
   const keyframePrompts = shots.filter((shot) => shot.keyframePrompt.trim() && keyframePanelsReady(shot)).length;
-  const keyframes = shots.filter((shot) => usableSelectedAsset(shot.id, "image")).length;
+  const keyframes = summary ? selected!.images : shots.filter((shot) => usableSelectedAsset(shot.id, "image")).length;
   const videoPrompts = shots.filter((shot) => shot.videoPrompt.trim()).length;
-  const videos = shots.filter((shot) => usableSelectedAsset(shot.id, "video")).length;
-  const assetsReady = items.filter(approvedAssetItemReady).length;
-  const readinessEntries = shots.map((shot) => ({ shotId: shot.id, shotCode: shot.code,
+  const videos = summary ? selected!.videos : shots.filter((shot) => usableSelectedAsset(shot.id, "video")).length;
+  const assetsReady = summary ? selected!.ready : items.filter(approvedAssetItemReady).length;
+  const readinessEntries = (summary ? [] : shots).map((shot) => ({ shotId: shot.id, shotCode: shot.code,
     ...inspectKeyframeReadiness(shot, planShotReferences(shot.id, "image").references) }));
   const state = pipelineState(row);
-  const keyframeBlocks = Object.values(currentKeyframeBlocks(state, shots)).sort((a, b) => a.shotCode.localeCompare(b.shotCode));
+  const keyframeBlocks = Object.values(summary ? state.keyframeBlocks ?? {} : currentKeyframeBlocks(state, shots)).sort((a, b) => a.shotCode.localeCompare(b.shotCode));
   const legacyVideoCompletion = row.stage === "completed" && state.completionTarget !== "subtitled-final";
   const allVideosReady = shots.length > 0 && videos >= shots.length;
   const reportedProgress = legacyVideoCompletion
     ? progressFor("generate-videos", videos, shots.length)
     : row.progress;
   return {
+    view: summary ? "summary" : "detail",
+    countsBasis: summary ? "registered-selections-not-qc" : "fresh-qc",
     id: row.id,
     runId: row.run_id,
     episodeId: row.episode_id,
@@ -3235,8 +3244,8 @@ export function getEpisodePipeline(episodeId: string) {
     directorReview: state.directorReview ?? null,
     directorWarnings: state.directorWarnings ?? [],
     partialCompletion: Boolean(state.partialCompletion || Object.keys(state.skippedTasks ?? {}).length > 0 || keyframeBlocks.length > 0 || Object.keys(state.propContinuityBlocks ?? {}).length > 0),
-    sceneContinuity: episodeSceneContinuityPlan(episodeId),
-    keyframeReadiness: {
+    sceneContinuity: summary ? undefined : episodeSceneContinuityPlan(episodeId),
+    keyframeReadiness: summary ? undefined : {
       review: readinessEntries.filter((entry) => entry.level === "review").length,
       watch: readinessEntries.filter((entry) => entry.level === "watch").length,
       entries: readinessEntries.filter((entry) => entry.level !== "normal"),
@@ -3255,10 +3264,10 @@ export function getEpisodePipeline(episodeId: string) {
     counts: {
       shots: shots.length,
       assetsReady,
-      assetsTotal: items.length,
+      assetsTotal: summary ? selected!.total : items.length,
       keyframePrompts,
       keyframes,
-      keyframeCandidates: shots.filter((shot) => Boolean(usableKeyframeCandidate(state, shot.id))).length,
+      keyframeCandidates: summary ? Object.keys(state.keyframeCandidates ?? {}).length : shots.filter((shot) => Boolean(usableKeyframeCandidate(state, shot.id))).length,
       videoPrompts,
       videos,
     },

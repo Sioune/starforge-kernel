@@ -1,0 +1,575 @@
+import { useEffect, useState } from "react";
+import { api, type Drama, type EpisodeSummary, type ImportPreview, type ImportResult, type ProductionContract } from "./api.ts";
+import { useAsync, StudioHero, ErrorLine, useManagementConfirmation, Crumbs, prefetchEpisodeNavigation } from "./app-shared.tsx";
+
+export function DramaList() {
+  const { data, error, reload } = useAsync(() => api.dramas(), []);
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
+  const [aspectRatio, setAspectRatio] = useState("3:4");
+  const [genre, setGenre] = useState("快节奏 AI 漫剧");
+  const [visualLanguage, setVisualLanguage] = useState("完全真人实拍影视剧质感：真实人物与真实材质，真实摄影机语言；禁止动漫脸、建模脸、游戏 CG 脸与过度磨皮。");
+  const [minShotSeconds, setMinShotSeconds] = useState(10);
+  const [maxShotSeconds, setMaxShotSeconds] = useState(15);
+  const [targetEpisodeSeconds, setTargetEpisodeSeconds] = useState(90);
+  const [templateDramaId, setTemplateDramaId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [localError, setLocalError] = useState("");
+
+  const create = async () => {
+    if (!title.trim()) return;
+    setBusy(true); setLocalError("");
+    try {
+      const template = data?.dramas.find((item) => item.id === templateDramaId);
+      const base = template?.productionContract;
+      const contract: ProductionContract = {
+        schemaVersion: 1,
+        genre: genre.trim() || base?.genre || "快节奏 AI 漫剧",
+        visualLanguage: visualLanguage.trim() || base?.visualLanguage || "完全真人实拍影视剧质感：真实人物与真实材质，真实摄影机语言；禁止动漫脸、建模脸、游戏 CG 脸与过度磨皮。",
+        palette: base?.palette || "统一世界观色彩与材质；延续相邻镜头光线",
+        worldRules: base?.worldRules || "遵守剧本世界观、空间关系、物理因果与前后状态",
+        characterRules: base?.characterRules || "角色唯一实体；身份、性别、年龄、服装和伤势连续；禁止复制、分身、镜像同脸第二人",
+        promptRules: base?.promptRules || "一镜一个主导视觉任务；精确时间段；对白优先、旁白仅补足画面无法交代的信息",
+        forbiddenContent: base?.forbiddenContent || "不得出现与剧情无关的文字、编号、箭头、水印或品牌标识",
+        pacing: { minShotSeconds, maxShotSeconds, targetEpisodeSeconds, defaultAssemblySpeed: base?.pacing.defaultAssemblySpeed ?? 1.2 },
+        dialogue: base?.dialogue ?? { dialogueFirst: true, narrationPolicy: "尽量少用旁白，优先由角色对白推动剧情；旁白只补充画面和对白无法清晰交代的信息。" },
+        delivery: { ...(base?.delivery ?? { resolution: "720P", fps: 25, subtitles: true, aspectRatio }), aspectRatio },
+        automation: base?.automation ?? { mode: "safe-auto", maxConcurrentJobs: 3, autoSubtitles: true },
+      };
+      const created = await api.createDrama({
+        title: title.trim(), description: description.trim(), aspectRatio, productionContract: contract,
+        templateDramaId: templateDramaId || undefined, copyEnginePreferences: true,
+      });
+      setTitle(""); setDescription("");
+      location.hash = `#/drama/${created.drama.id}`;
+      reload();
+    }
+    catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <>
+      <StudioHero />
+      <section className="studio-projects">
+        <div className="studio-section-title">
+          <div>
+            <h2>正在创作</h2>
+            <p>选择一部漫剧，继续推进剧集、分镜与成片。</p>
+          </div>
+          <span>{data?.dramas.length ?? 0} 个项目</span>
+        </div>
+      <div className="project-create">
+        <div className="between">
+          <div><h3>项目初始化</h3><p className="hint">先锁定这部剧自己的生产规则；只复制模板配置，不复制资产和审核记录。</p></div>
+          <span className="tag ok">第二阶段</span>
+        </div>
+        <div className="project-wizard-grid">
+          <label><span>漫剧标题</span><input value={title} placeholder="例如：首席医官" onChange={(e) => setTitle(e.target.value)} /></label>
+          <label><span>项目模板</span><select value={templateDramaId} onChange={(e) => {
+            const value = e.target.value; setTemplateDramaId(value);
+            const source = data?.dramas.find((item) => item.id === value);
+            if (source) {
+              setAspectRatio(source.aspectRatio); setGenre(source.productionContract.genre);
+              setVisualLanguage(source.productionContract.visualLanguage);
+              setMinShotSeconds(source.productionContract.pacing.minShotSeconds);
+              setMaxShotSeconds(source.productionContract.pacing.maxShotSeconds);
+              setTargetEpisodeSeconds(source.productionContract.pacing.targetEpisodeSeconds);
+            }
+          }}><option value="">不使用模板</option>{data?.dramas.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
+          <label className="project-wizard-wide"><span>项目简介</span><input value={description} placeholder="一句话说明题材、主线与受众" onChange={(e) => setDescription(e.target.value)} /></label>
+          <label><span>画幅</span><select value={aspectRatio} onChange={(e) => setAspectRatio(e.target.value)}><option>3:4</option><option>9:16</option><option>1:1</option><option>4:3</option><option>16:9</option></select></label>
+          <label><span>类型 / 节奏</span><input value={genre} onChange={(e) => setGenre(e.target.value)} /></label>
+          <label className="project-wizard-wide"><span>视觉语言</span><input value={visualLanguage} onChange={(e) => setVisualLanguage(e.target.value)} /></label>
+          <label><span>单镜最短（秒）</span><input type="number" min={2} max={60} value={minShotSeconds} onChange={(e) => setMinShotSeconds(Number(e.target.value))} /></label>
+          <label><span>单镜最长（秒）</span><input type="number" min={2} max={90} value={maxShotSeconds} onChange={(e) => setMaxShotSeconds(Number(e.target.value))} /></label>
+          <label><span>单集目标（秒）</span><input type="number" min={15} max={1800} value={targetEpisodeSeconds} onChange={(e) => setTargetEpisodeSeconds(Number(e.target.value))} /></label>
+          <button className="primary project-wizard-submit" onClick={() => void create()} disabled={busy || !title.trim() || maxShotSeconds < minShotSeconds}>
+            {busy ? "正在初始化…" : "创建并进入项目"}
+          </button>
+        </div>
+        <ErrorLine text={localError} />
+      </div>
+      <ErrorLine text={error} />
+      {data && data.dramas.length === 0 && <div className="empty">还没有漫剧。从一个标题开始，让它长成完整的故事。</div>}
+      <div className="project-grid">
+        {data?.dramas.map((d) => (
+          <a className="project-card" key={d.id} href={`#/drama/${d.id}`}>
+            <span className="project-card__kicker">漫剧项目</span>
+            <h3>{d.title}</h3>
+            <p>{d.description || "还没有简介。进入项目后，从剧集和分镜开始构建。"}</p>
+            <span className="project-card__meta">最近更新 {d.updatedAt.slice(0, 10)}</span>
+          </a>
+        ))}
+      </div>
+      </section>
+    </>
+  );
+}
+
+export function EpisodeImportPanel({ dramaId, onDone }: { dramaId: string; onDone: () => void }) {
+  const [fileName, setFileName] = useState("");
+  const [document, setDocument] = useState<unknown>(null);
+  const [createShots, setCreateShots] = useState(true);
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [result, setResult] = useState<ImportResult | null>(null);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+
+  const pickFile = async (file: File | undefined) => {
+    if (!file) return;
+    setError(""); setPreview(null); setResult(null);
+    try {
+      const text = await file.text();
+      const parsed: unknown = JSON.parse(text);
+      setDocument(parsed);
+      setFileName(file.name);
+    } catch (e) {
+      setDocument(null);
+      setFileName("");
+      setError(`文件不是合法 JSON：${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const runPreview = async () => {
+    if (!document) return;
+    setBusy("preview"); setError(""); setResult(null);
+    try {
+      const res = await api.previewEpisodeImport(dramaId, document, { createShots });
+      setPreview(res.preview);
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const runImport = async () => {
+    if (!document) return;
+    setBusy("import"); setError("");
+    try {
+      const res = await api.importEpisodes(dramaId, document, { createShots });
+      setResult(res.result);
+      setPreview(null);
+      onDone();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(""); }
+  };
+
+  const newOnes = preview?.episodes.filter((e) => !e.exists).length ?? 0;
+
+  return (
+    <div className="card" style={{ borderColor: "#3d4453" }}>
+      <h2>导入剧集</h2>
+      <p className="hint" style={{ marginBottom: 10 }}>
+        选择剧集 JSON（例如“第一季80集剧情.json”），可以只导入剧集，也可以同时把剧本按段落拆成分镜。
+      </p>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <input type="file" accept=".json,application/json" style={{ maxWidth: 320 }}
+          onChange={(e) => void pickFile(e.target.files?.[0])} />
+        <label className="hint" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <input type="checkbox" checked={createShots} style={{ width: "auto" }}
+            onChange={(e) => { setCreateShots(e.target.checked); setPreview(null); }} />
+          同时按剧本创建分镜
+        </label>
+        <button disabled={!document || busy !== ""} onClick={() => void runPreview()}>
+          {busy === "preview" ? "解析中…" : "预览"}
+        </button>
+        <button className="primary" disabled={!document || busy !== ""} onClick={() => void runImport()}>
+          {busy === "import" ? "导入中…" : "确认导入"}
+        </button>
+      </div>
+
+      {fileName && <p className="hint mono" style={{ marginTop: 6 }}>已选择：{fileName}</p>}
+      <ErrorLine text={error} />
+
+      {result && (
+        <div className="err-box" style={{ background: "#12251c", borderColor: "#245c43", color: "#8ef0bf" }}>
+          导入完成：新建 {result.episodesCreated} 集、{result.shotsCreated} 个分镜
+          {result.episodesRepaired.length > 0 && `；补齐源数据 ${result.episodesRepaired.length} 集（${result.episodesRepaired.map((item) => item.code).join("、")}）`}
+          {result.skippedEpisodes.length > 0 && `；跳过已存在的 ${result.skippedEpisodes.length} 集`}
+        </div>
+      )}
+
+      {preview && (
+        <div style={{ marginTop: 12 }}>
+          <div className="row" style={{ flexWrap: "wrap", gap: 14 }}>
+            <span><strong>{newOnes}</strong> 集将新建</span>
+            <span><strong>{preview.summary.shots}</strong> 个分镜</span>
+            <span>总时长约 <strong>{Math.round(preview.summary.totalDurationMs / 60000)}</strong> 分钟</span>
+            {preview.summary.alreadyExists.length > 0 && (
+              <span className="tag warn">已存在 {preview.summary.alreadyExists.length} 集，将跳过</span>
+            )}
+          </div>
+          {preview.summary.warnings.map((w, i) => (
+            <p className="hint" key={i} style={{ color: "#e5b567", marginTop: 6 }}>⚠ {w}</p>
+          ))}
+          <div style={{ maxHeight: 220, overflowY: "auto", marginTop: 10, borderTop: "1px solid var(--line)" }}>
+            {preview.episodes.slice(0, 30).map((e) => (
+              <div className="job" key={e.code}>
+                <span>
+                  <span className="code">{e.code}</span>
+                  {e.title}
+                  <span className="hint" style={{ marginLeft: 8 }}>{e.seasonLabel}</span>
+                </span>
+                <span className="meta">
+                  {e.shotCount} 镜 · {Math.round(e.durationMs / 1000)} 秒
+                  <span className={`tag ${e.sourceStatus === "missing" ? "warn" : ""}`} style={{ marginLeft: 8 }}>
+                    {e.sourceStatus === "script" && `完整剧本 ${e.sourceLength} 字`}
+                    {e.sourceStatus === "structured-shots" && `结构化分镜 ${e.sourceLength} 字`}
+                    {e.sourceStatus === "outline" && `剧情提纲 ${e.sourceLength} 字`}
+                    {e.sourceStatus === "missing" && "未识别到本集内容"}
+                  </span>
+                  {e.willRepairSource
+                    ? <span className="tag warn" style={{ marginLeft: 8 }}>已存在 · 将只补齐空白源数据</span>
+                    : e.exists && <span className="tag warn" style={{ marginLeft: 8 }}>已存在 · 不覆盖</span>}
+                </span>
+              </div>
+            ))}
+            {preview.episodes.length > 30 && (
+              <p className="hint" style={{ padding: "8px 0" }}>
+                … 还有 {preview.episodes.length - 30} 集未显示
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved: () => void }) {
+  const dashboard = useAsync(() => api.dramaDashboard(drama.id), [drama.id]);
+  const [contract, setContract] = useState<ProductionContract>(drama.productionContract);
+  const [editing, setEditing] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => setContract(drama.productionContract), [drama.id, drama.productionContractHash, drama.productionContractVersion]);
+  const patchPacing = (patch: Partial<ProductionContract["pacing"]>) => setContract((value) => ({ ...value, pacing: { ...value.pacing, ...patch } }));
+  const patchDelivery = (patch: Partial<ProductionContract["delivery"]>) => setContract((value) => ({ ...value, delivery: { ...value.delivery, ...patch } }));
+  const save = async () => {
+    setBusy(true); setError("");
+    try {
+      await api.updateDrama(drama.id, { productionContract: contract, aspectRatio: contract.delivery.aspectRatio });
+      setEditing(false); onSaved(); dashboard.reload();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const d = dashboard.data?.dashboard;
+  const formatBytes = (bytes: number) => bytes < 1024 ** 2 ? `${Math.round(bytes / 1024)} KB` : bytes < 1024 ** 3 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  return (
+    <section className="project-control-center">
+      <div className="project-dashboard-head">
+        <div><span className="project-dashboard-kicker">PROJECT CONTROL CENTER</span><h2>项目生产总览</h2></div>
+        <button className="ghost" onClick={() => setEditing((value) => !value)}>{editing ? "收起生产契约" : "编辑生产契约"}</button>
+      </div>
+      <ErrorLine text={dashboard.error} />
+      <div className="project-metric-grid">
+        <div><span>剧集成片</span><strong>{d?.episodes.complete ?? 0}<small> / {d?.episodes.total ?? 0}</small></strong></div>
+        <div><span>分镜视频</span><strong>{d?.shots.videos ?? 0}<small> / {d?.shots.total ?? 0}</small></strong></div>
+        <div><span>资产批准</span><strong>{d?.assets.approved ?? 0}<small> / {d?.assets.total ?? 0}</small></strong></div>
+        <div><span>运行任务</span><strong>{d?.jobs.active ?? 0}</strong><small>{d?.jobs.failed ? ` ${d.jobs.failed} 个失败` : " 当前队列"}</small></div>
+        <div><span>自动流水线</span><strong>{d?.pipelines.running ?? 0}</strong><small>{d?.pipelines.attention ? ` ${d.pipelines.attention} 个待处理` : " 正常"}</small></div>
+        <div><span>项目媒体</span><strong>{d ? formatBytes(d.storage.bytes) : "—"}</strong><small>{d?.storage.files ?? 0} 个文件</small></div>
+      </div>
+      <div className="project-contract-summary">
+        <span>契约 v{drama.productionContractVersion}</span><b>{contract.genre}</b><span>{contract.delivery.aspectRatio} · {contract.delivery.resolution}</span>
+        <span>单镜 {contract.pacing.minShotSeconds}–{contract.pacing.maxShotSeconds}s</span><span>单集 {contract.pacing.targetEpisodeSeconds}s</span>
+        <span>总装默认 {contract.pacing.defaultAssemblySpeed}×</span><span>{contract.dialogue.dialogueFirst ? "对白优先" : "旁白可优先"}</span>
+      </div>
+      {editing && <div className="project-contract-editor">
+        <label><span>题材与节奏</span><input value={contract.genre} onChange={(e) => setContract({ ...contract, genre: e.target.value })} /></label>
+        <label><span>画幅</span><select value={contract.delivery.aspectRatio} onChange={(e) => patchDelivery({ aspectRatio: e.target.value })}><option>3:4</option><option>9:16</option><option>1:1</option><option>4:3</option><option>16:9</option></select></label>
+        <label className="project-wizard-wide"><span>视觉语言</span><input value={contract.visualLanguage} onChange={(e) => setContract({ ...contract, visualLanguage: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>世界观与连续性</span><textarea rows={2} value={contract.worldRules} onChange={(e) => setContract({ ...contract, worldRules: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>角色约束</span><textarea rows={2} value={contract.characterRules} onChange={(e) => setContract({ ...contract, characterRules: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>提示词规则</span><textarea rows={2} value={contract.promptRules} onChange={(e) => setContract({ ...contract, promptRules: e.target.value })} /></label>
+        <label><span>最短单镜（秒）</span><input type="number" value={contract.pacing.minShotSeconds} onChange={(e) => patchPacing({ minShotSeconds: Number(e.target.value) })} /></label>
+        <label><span>最长单镜（秒）</span><input type="number" value={contract.pacing.maxShotSeconds} onChange={(e) => patchPacing({ maxShotSeconds: Number(e.target.value) })} /></label>
+        <label><span>单集目标（秒）</span><input type="number" value={contract.pacing.targetEpisodeSeconds} onChange={(e) => patchPacing({ targetEpisodeSeconds: Number(e.target.value) })} /></label>
+        <label><span>总装默认倍速</span><input type="number" min={0.25} max={4} step={0.05} value={contract.pacing.defaultAssemblySpeed} onChange={(e) => patchPacing({ defaultAssemblySpeed: Number(e.target.value) })} /></label>
+        <label className="project-wizard-wide"><span>对白 / 旁白策略</span><textarea rows={2} value={contract.dialogue.narrationPolicy} onChange={(e) => setContract({ ...contract, dialogue: { ...contract.dialogue, narrationPolicy: e.target.value } })} /></label>
+        <label className="project-wizard-wide"><span>禁用内容</span><textarea rows={2} value={contract.forbiddenContent} onChange={(e) => setContract({ ...contract, forbiddenContent: e.target.value })} /></label>
+        <div className="project-contract-actions"><button className="primary" disabled={busy || contract.pacing.maxShotSeconds < contract.pacing.minShotSeconds} onClick={() => void save()}>{busy ? "保存中…" : "保存并发布新版本"}</button><span className="hint">保存后供本项目后续拆镜、提示词和自动化读取。</span></div>
+        <ErrorLine text={error} />
+      </div>}
+    </section>
+  );
+}
+
+export function DramaView({ dramaId }: { dramaId: string }) {
+  const { data, error, reload } = useAsync(() => api.drama(dramaId), [dramaId]);
+  const { requestConfirmation, confirmationDialog } = useManagementConfirmation();
+  const [title, setTitle] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [localError, setLocalError] = useState("");
+  const [episodeAction, setEpisodeAction] = useState<{ id: string; kind: "reset" | "delete" } | null>(null);
+  const [episodeActionError, setEpisodeActionError] = useState("");
+  const [episodeActionNote, setEpisodeActionNote] = useState("");
+  const [dramaAction, setDramaAction] = useState<"reset" | "delete" | null>(null);
+  const [dramaActionError, setDramaActionError] = useState("");
+  const [dramaActionNote, setDramaActionNote] = useState("");
+  const [showImport, setShowImport] = useState(false);
+
+  useEffect(() => {
+    const refresh = () => reload();
+    window.addEventListener("starforge:assembly-status-changed", refresh);
+    return () => window.removeEventListener("starforge:assembly-status-changed", refresh);
+  }, [reload]);
+
+  const create = async () => {
+    if (!title.trim()) return;
+    setBusy(true); setLocalError("");
+    try { await api.createEpisode(dramaId, title.trim()); setTitle(""); reload(); }
+    catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+
+  const refreshEpisodeLists = (episodeId: string, operation: "reset" | "delete") => {
+    reload();
+    window.dispatchEvent(new CustomEvent("starforge:episode-list-changed", {
+      detail: { dramaId, episodeId, operation },
+    }));
+  };
+
+  const resetEpisode = async (ep: EpisodeSummary) => {
+    setEpisodeAction({ id: ep.id, kind: "reset" });
+    setEpisodeActionError("");
+    setEpisodeActionNote("");
+    try {
+      const { impact } = await api.episodeManagementImpact(ep.id);
+      if (!impact.canReset) {
+        setEpisodeActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `重置 ${ep.code}《${ep.title}》？`,
+        message: `将清空 ${impact.shots} 个分镜、${impact.assemblies} 个总装及当前制作状态，但保留剧集编号、标题、梗概和原始剧本。\n${impact.assets} 个生成素材会保留为未挂载归档；系统不会自动重新启动任务。`,
+        confirmLabel: "确认重置剧集",
+      });
+      if (!accepted) return;
+      const response = await api.resetEpisodeForManagement(ep.id, ep.code);
+      setEpisodeActionNote(
+        `${ep.code} 已重置，可重新进入剧集拆镜。${response.result.detachedAssets > 0 ? ` 已保留 ${response.result.detachedAssets} 个历史素材。` : ""}`,
+      );
+      refreshEpisodeLists(ep.id, "reset");
+    } catch (e) {
+      setEpisodeActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEpisodeAction(null);
+    }
+  };
+
+  const deleteManagedEpisode = async (ep: EpisodeSummary) => {
+    setEpisodeAction({ id: ep.id, kind: "delete" });
+    setEpisodeActionError("");
+    setEpisodeActionNote("");
+    try {
+      const { impact } = await api.episodeManagementImpact(ep.id);
+      if (!impact.canDelete) {
+        setEpisodeActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `删除 ${ep.code}《${ep.title}》？`,
+        message: `剧集档案、${impact.shots} 个分镜和制作状态会被删除；${impact.assets} 个生成素材会保留为未挂载归档。`,
+        confirmLabel: "确认删除剧集",
+        requiredText: ep.code,
+        danger: true,
+      });
+      if (!accepted) return;
+      const response = await api.deleteEpisode(ep.id, ep.code);
+      setEpisodeActionNote(
+        `${ep.code} 已删除。${response.result.detachedAssets > 0 ? ` 已保留 ${response.result.detachedAssets} 个历史素材。` : ""}`,
+      );
+      refreshEpisodeLists(ep.id, "delete");
+    } catch (e) {
+      setEpisodeActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setEpisodeAction(null);
+    }
+  };
+
+  const resetManagedDrama = async () => {
+    const drama = data?.drama;
+    if (!drama) return;
+    setDramaAction("reset");
+    setDramaActionError("");
+    setDramaActionNote("");
+    try {
+      const { impact } = await api.dramaManagementImpact(drama.id);
+      if (!impact.canReset) {
+        setDramaActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `重置整部剧《${drama.title}》？`,
+        message: `将保留项目设置，以及 ${impact.episodes} 个剧集的编号、标题、梗概和原始剧本。\n将清空 ${impact.shots} 个分镜、${impact.assemblies} 个总装和全部制作状态；${impact.assets} 个生成素材会保留为未挂载归档。\n\n系统不会自动重新启动任何任务。`,
+        confirmLabel: "确认重置整部剧",
+      });
+      if (!accepted) return;
+      const response = await api.resetDramaForManagement(drama.id, drama.title);
+      setDramaActionNote(
+        `《${drama.title}》已整体重置，所有剧集可重新拆镜。` +
+        (response.result.detachedAssets > 0 ? ` 已保留 ${response.result.detachedAssets} 个历史素材。` : ""),
+      );
+      reload();
+      window.dispatchEvent(new CustomEvent("starforge:episode-list-changed", { detail: { dramaId: drama.id, operation: "reset" } }));
+    } catch (e) {
+      setDramaActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDramaAction(null);
+    }
+  };
+
+  const deleteManagedDrama = async () => {
+    const drama = data?.drama;
+    if (!drama) return;
+    setDramaAction("delete");
+    setDramaActionError("");
+    setDramaActionNote("");
+    try {
+      const { impact } = await api.dramaManagementImpact(drama.id);
+      if (!impact.canDelete) {
+        setDramaActionError(impact.blockers.join("\n"));
+        return;
+      }
+      const accepted = await requestConfirmation({
+        title: `删除整部剧《${drama.title}》？`,
+        message: `将从系统中删除该项目、${impact.episodes} 个剧集、${impact.shots} 个分镜及全部制作状态。${impact.assets} 个生成素材会保留为未挂载恢复资料。`,
+        confirmLabel: "确认删除整部剧",
+        requiredText: drama.title,
+        danger: true,
+      });
+      if (!accepted) return;
+      await api.deleteDrama(drama.id, drama.title);
+      window.dispatchEvent(new CustomEvent("starforge:drama-list-changed", { detail: { dramaId: drama.id, operation: "delete" } }));
+      window.location.hash = "/dramas";
+    } catch (e) {
+      setDramaActionError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDramaAction(null);
+    }
+  };
+
+  return (
+    <>
+      <Crumbs items={[{ label: "漫剧", href: "#/dramas" }, { label: data?.drama.title ?? "…" }]} />
+      <h1>{data?.drama.title ?? "载入中"}</h1>
+      <p className="sub">{data?.drama.description || "还没有简介"}</p>
+
+      {data?.drama && <ProjectControlCenter drama={data.drama} onSaved={reload} />}
+
+      <div className="card">
+        <div className="between" style={{ marginBottom: 8 }}>
+          <h2 style={{ margin: 0 }}>画面比例</h2>
+          <span className="hint">全剧统一，视频与关键帧总图都用它</span>
+        </div>
+        <div className="row">
+          <select value={data?.drama.aspectRatio ?? "3:4"} style={{ maxWidth: 200 }}
+            disabled={!data}
+            onChange={(e) => void api.updateDrama(dramaId, { aspectRatio: e.target.value }).then(reload)}>
+            <option value="3:4">3:4 竖屏（推荐 · 给发布页功能区留空间）</option>
+            <option value="9:16">9:16 竖屏（全屏竖版）</option>
+            <option value="1:1">1:1 方形</option>
+            <option value="4:3">4:3 横向</option>
+            <option value="16:9">16:9 横向</option>
+          </select>
+          <span className="hint">
+            发布到短视频平台时，3:4 比 9:16 更安全，上下会留出评论/点赞等 UI 的位置，
+            9:16 容易被平台界面压掉内容。
+          </span>
+        </div>
+        <label className="row" style={{ marginTop: 12, cursor: data ? "pointer" : "default" }}>
+          <input type="checkbox" style={{ width: "auto" }}
+            checked={data?.drama.faceGridEnabled ?? false}
+            disabled={!data}
+            onChange={(e) => void api.updateDrama(dramaId, { faceGridEnabled: e.target.checked }).then(reload)} />
+          <span>
+            <strong>生视频前启用人脸井字预处理</strong>
+            <span className="hint" style={{ display: "block", marginTop: 2 }}>
+              只处理走外部视频 API 的临时参考图：正脸加局部井字，侧脸跳过；即梦网页通道始终使用原图直传，不执行该预处理。
+            </span>
+          </span>
+        </label>
+      </div>
+
+      <div className="card">
+        <div className="between" style={{ marginBottom: 8 }}>
+          <h2 style={{ margin: 0 }}>新建剧集</h2>
+          <button className="ghost" onClick={() => setShowImport((v) => !v)}>
+            {showImport ? "收起导入" : "导入剧集"}
+          </button>
+        </div>
+        <div className="row">
+          <input value={title} placeholder="例如：第一集" onChange={(e) => setTitle(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter") void create(); }} />
+          <button className="primary" onClick={() => void create()} disabled={busy || !title.trim()}>创建</button>
+        </div>
+        <ErrorLine text={localError} />
+      </div>
+
+      {showImport && <EpisodeImportPanel dramaId={dramaId} onDone={reload} />}
+
+      {data?.drama && (
+        <section className="card drama-management-card">
+          <div className="drama-management-copy">
+            <span className="drama-management-kicker">WHOLE PROJECT MANAGEMENT</span>
+            <h2>整部剧管理</h2>
+            <p>重置会保留项目设置与各集原始剧本；删除会移除整部剧。执行前都会检查运行任务和发行记录。</p>
+          </div>
+          <div className="drama-management-summary">
+            <span><strong>{data.episodes.length}</strong> 个剧集</span>
+            <span>操作范围：整部剧</span>
+          </div>
+          <div className="drama-management-actions">
+            <button className="ghost" disabled={dramaAction !== null || data.episodes.length === 0}
+              title={data.episodes.length === 0 ? "当前没有剧集，无需重置" : undefined}
+              onClick={() => void resetManagedDrama()}>
+              {dramaAction === "reset" ? "检查全剧中…" : "重置整部剧"}
+            </button>
+            <button className="danger-action" disabled={dramaAction !== null}
+              onClick={() => void deleteManagedDrama()}>
+              {dramaAction === "delete" ? "检查全剧中…" : "删除整部剧"}
+            </button>
+          </div>
+          {dramaActionNote && <p className="episode-management-note">{dramaActionNote}</p>}
+          <ErrorLine text={dramaActionError} />
+        </section>
+      )}
+
+      <ErrorLine text={error} />
+      {episodeActionNote && <p className="episode-management-note">{episodeActionNote}</p>}
+      <ErrorLine text={episodeActionError} />
+      {data && data.episodes.length === 0 && <div className="empty">还没有剧集，可以手动新建，也可以导入。</div>}
+      <div className="list">
+        {data?.episodes.map((ep) => (
+          <div className="item episode-management-row" key={ep.id}>
+            <a className="episode-management-link" href={`#/episode/${ep.id}`}
+              onMouseEnter={() => prefetchEpisodeNavigation(ep.id)}
+              onFocus={() => prefetchEpisodeNavigation(ep.id)}
+              title={ep.assemblyComplete ? "该集总装已完成" : undefined}>
+              <span className="episode-complete-label">
+                {ep.assemblyComplete && <span className="asset-complete-dot" aria-label="总装已完成" />}
+                <span><span className="code">{ep.code}</span>{ep.title}</span>
+              </span>
+              <span className="meta">
+                {ep.seasonLabel && <span className="tag" style={{ marginRight: 8 }}>{ep.seasonLabel}</span>}
+                第 {ep.ord} 集
+                {ep.durationMs > 0 && ` · 原标注 ${Math.round(ep.durationMs / 1000)} 秒`}
+              </span>
+            </a>
+            <span className="episode-management-actions">
+              <button className="ghost" disabled={episodeAction !== null}
+                onClick={() => void resetEpisode(ep)}>
+                {episodeAction?.id === ep.id && episodeAction.kind === "reset" ? "检查中…" : "重置剧集"}
+              </button>
+              <button className="ghost danger" disabled={episodeAction !== null}
+                onClick={() => void deleteManagedEpisode(ep)}>
+                {episodeAction?.id === ep.id && episodeAction.kind === "delete" ? "检查中…" : "删除剧集"}
+              </button>
+            </span>
+          </div>
+        ))}
+      </div>
+      {confirmationDialog}
+    </>
+  );
+}

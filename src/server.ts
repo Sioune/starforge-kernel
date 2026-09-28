@@ -46,6 +46,7 @@ import {
   localKernelApiBaseUrl,
 } from "./runtime.ts";
 import { inspectSystemTools, powershellExecutable } from "./system-tools.ts";
+import { mediaResponse } from "./media/serve.ts";
 import {
   listPendingDistributionTasks,
   migrateXiaohongshuTasksToAssisted,
@@ -148,6 +149,19 @@ if (serveWeb) {
   if (!existsSync(indexPath)) {
     throw new Error(`生产前端不存在：${indexPath}；请先运行 npm run build:web`);
   }
+  app.get("/assets/*", async (c,next) => {
+    if (!/^\/assets\/[A-Za-z0-9._-]+\.(js|css)$/.test(c.req.path)) return next();
+    const accepted = (c.req.header("accept-encoding") ?? "").split(",").map(value => value.trim().split(";"));
+    const allows=(encoding:string) => accepted.some(([name,q]) => name===encoding && !/^q=0(?:\.0*)?$/.test(q?.trim() ?? ""));
+    const encoding=allows("br") ? "br" : allows("gzip") ? "gzip" : "";
+    const path=join(webDistDir,c.req.path.slice(1)+ (encoding==="br" ? ".br" : ".gz"));
+    if (!encoding || !existsSync(path)) return next();
+    const response=await mediaResponse(c.req.raw,path,c.req.path.endsWith(".css") ? "text/css; charset=utf-8" : "application/javascript; charset=utf-8");
+    response.headers.set("content-encoding",encoding);
+    response.headers.set("vary","Accept-Encoding");
+    response.headers.set("cache-control","public, max-age=31536000, immutable");
+    return response;
+  });
   app.use(
     "/*",
     serveStatic({
@@ -155,6 +169,7 @@ if (serveWeb) {
       onFound: (path, c) => {
         if (/[/\\]assets[/\\]/.test(path)) {
           c.header("cache-control", "public, max-age=31536000, immutable");
+          if (/\.(js|css)$/.test(path)) c.header("vary", "Accept-Encoding");
         }
       },
     }),

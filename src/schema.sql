@@ -303,6 +303,8 @@ CREATE TABLE IF NOT EXISTS asset_items (
   updated_at        TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_asset_items_drama ON asset_items (drama_id, kind, status);
+CREATE INDEX IF NOT EXISTS idx_asset_items_page ON asset_items (drama_id, kind, category, entity_name, variant, seq, id);
+CREATE INDEX IF NOT EXISTS idx_assets_selected ON assets (shot_id, kind, selected);
 -- UID 是创作项目内的可读编号；内部稳定身份始终使用 asset_items.id。
 -- 不同漫剧可以拥有相同的 P-XX-A-06，避免第二部剧被第一部剧的编号占用。
 CREATE UNIQUE INDEX IF NOT EXISTS idx_asset_items_drama_uid
@@ -343,6 +345,7 @@ CREATE TABLE IF NOT EXISTS shot_asset_refs (
   created_at TEXT NOT NULL,
   UNIQUE (shot_id, item_id, role)
 );
+CREATE INDEX IF NOT EXISTS idx_shot_asset_refs_item ON shot_asset_refs (item_id, shot_id);
 
 -- 数据库级项目边界：前端或 AI 即便传错 ID，也不能把另一部剧的资产挂到当前分镜。
 CREATE TRIGGER IF NOT EXISTS trg_shot_asset_refs_same_drama_insert

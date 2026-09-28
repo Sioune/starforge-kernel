@@ -497,7 +497,7 @@ export function prioritizeQueuedAssemblySubtitle(id: string, pinned: boolean) {
   return { ok: true as const, track: publicTrack(after) };
 }
 
-export function listAssemblySubtitleFeed(limit = 50, dramaId?: string) {
+export function listAssemblySubtitleFeed(limit = 50, dramaId?: string, summary = false) {
   const rows = all<SubtitleRow & {
     drama_id: string;
     assembly_title: string;
@@ -505,7 +505,7 @@ export function listAssemblySubtitleFeed(limit = 50, dramaId?: string) {
     episode_code: string;
     episode_title: string;
   }>(
-    `SELECT st.*, a.title AS assembly_title, d.id AS drama_id, d.title AS drama_title,
+    `SELECT ${summary ? "st.id,st.assembly_id,st.source_render_id,st.alignment_mode,st.status,st.progress,st.priority,st.prioritized_at,st.error_json,st.created_at,st.updated_at,st.started_at,st.finished_at,CASE WHEN json_valid(st.cues_json) THEN json_array_length(st.cues_json) ELSE 0 END AS cue_count" : "st.*"}, a.title AS assembly_title, d.id AS drama_id, d.title AS drama_title,
             e.code AS episode_code, e.title AS episode_title
        FROM assembly_subtitle_tracks st
        JOIN assemblies a ON a.id=st.assembly_id
@@ -518,7 +518,14 @@ export function listAssemblySubtitleFeed(limit = 50, dramaId?: string) {
     ...(dramaId ? [dramaId] : []), Math.max(1, Math.min(500, limit)),
   );
   return rows.map((row) => ({
-    ...publicTrack(row),
+    ...(summary ? {
+      id: row.id, assemblyId: row.assembly_id, sourceRenderId: row.source_render_id,
+      alignmentMode: row.alignment_mode, status: row.status, progress: row.progress,
+      pinned: row.status === "queued" && row.priority > 0, prioritizedAt: row.prioritized_at,
+      cueCount: Number("cue_count" in row ? row.cue_count : 0),
+      error: fromJson(row.error_json, null), createdAt: row.created_at, updatedAt: row.updated_at,
+      startedAt: row.started_at, finishedAt: row.finished_at, view: "summary" as const,
+    } : publicTrack(row)),
     dramaId: row.drama_id,
     assemblyTitle: row.assembly_title,
     dramaTitle: row.drama_title,

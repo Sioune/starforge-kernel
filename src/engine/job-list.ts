@@ -31,12 +31,18 @@ export function normalizeListRow<T extends {input_json: string}>(row: T): T {
 
 export function jobListQuery(options: {
   limit: number; targetId?: string; scope: 'all' | 'active' | 'completed'; dramaId?: string; summary?: boolean;
+  before?: { time: string; id: string };
 }) {
   const clauses: string[] = [], params: Array<string | number> = [];
   if (options.targetId) { clauses.push('target_id=?'); params.push(options.targetId); }
   if (options.dramaId) { clauses.push('drama_id=?'); params.push(options.dramaId); }
   if (options.scope === 'active') clauses.push("status IN ('queued','running')");
   if (options.scope === 'completed') clauses.push(COMPLETED_JOB_PREDICATE);
+  if (options.before) {
+    if (options.scope !== 'completed') throw new Error('历史游标仅用于完成记录');
+    clauses.push('(COALESCE(finished_at, created_at), id) < (?, ?)');
+    params.push(options.before.time, options.before.id);
+  }
   const order = options.scope === 'active'
     ? "CASE WHEN status='queued' AND priority>0 THEN 0 WHEN status='running' THEN 1 ELSE 2 END, prioritized_at DESC, created_at DESC, id DESC"
     : options.scope === 'completed' ? 'COALESCE(finished_at, created_at) DESC, id DESC' : 'created_at DESC, id DESC';

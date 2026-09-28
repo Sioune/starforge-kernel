@@ -21,6 +21,10 @@ import {
 } from "./assets/asset-items.ts";
 import { readFile, stat, unlink } from "node:fs/promises";
 import { assetContinuityLines, normalizeEntityName, readAssetContinuity, writeAssetContinuity } from "./assets/continuity-contract.ts";
+import { listAssetSummaries, assetNavigation, AssetCursorError } from "./assets/asset-list.ts";
+import { mediaResponse } from "./media/serve.ts";
+import { thumbnail } from "./media/thumbnails.ts";
+import { measureApi, performanceSnapshot } from "./performance/metrics.ts";
 import { spawnSync } from "node:child_process";
 import { FFPROBE_EXECUTABLE, inspectSystemTools } from "./system-tools.ts";
 import { cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
@@ -119,7 +123,7 @@ import {
 } from "./episodes/episode-management.ts";
 import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } from "./reference-host.ts";
 import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
-import { ASSET_DIR, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run } from "./db.ts";
+import { ASSET_DIR, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run, withRequestReads } from "./db.ts";
 import { summarizeCosts } from "./costs.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
@@ -182,6 +186,10 @@ const CAPABILITIES: Capability[] = ["text", "image", "video", "voice"];
 const ALLOWED_ASPECTS = ["3:4", "9:16", "1:1", "4:3", "16:9"];
 
 export const api = new Hono();
+api.use("*", async (c, next) => {
+  await measureApi(`${c.req.method} ${c.req.path}`, () => c.req.method === "GET" ? withRequestReads(next) : next());
+});
+api.get("/diagnostics/performance", c => c.json({ok:true,...performanceSnapshot()}));
 
 // 本地开发：允许 Vite dev server 跨端口访问
 api.use("*", async (c, next) => {
@@ -246,51 +254,7 @@ function probeUploadedVideo(filePath: string): {
 
 /** 视频必须支持 HTTP Range，否则浏览器修改 currentTime 后无法取得目标帧。 */
 async function serveMediaRange(c: Context, filePath: string, mime: string, downloadName?: string): Promise<Response> {
-  let info: Awaited<ReturnType<typeof stat>>;
-  try {
-    info = await stat(filePath);
-  } catch {
-    return Response.json({ ok: false, error: { code: "FILE_MISSING", message: "文件不存在" } }, { status: 404 });
-  }
-  const size = info.size;
-  const range = c.req.header("range");
-  const common = {
-    "content-type": mime || "application/octet-stream",
-    "accept-ranges": "bytes",
-    "cache-control": "no-store",
-    ...(downloadName
-      ? { "content-disposition": `attachment; filename="assembly.mp4"; filename*=UTF-8''${encodeURIComponent(downloadName)}` }
-      : {}),
-  };
-  if (!range) {
-    const bytes = await readFile(filePath);
-    return new Response(bytes, { headers: { ...common, "content-length": String(bytes.byteLength) } });
-  }
-
-  const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-  if (!match) {
-    return new Response(null, { status: 416, headers: { ...common, "content-range": `bytes */${size}` } });
-  }
-  let start = match[1] ? Number(match[1]) : 0;
-  let end = match[2] ? Number(match[2]) : size - 1;
-  if (!match[1] && match[2]) {
-    const suffixLength = Number(match[2]);
-    start = Math.max(0, size - suffixLength);
-    end = size - 1;
-  }
-  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end < start || start >= size) {
-    return new Response(null, { status: 416, headers: { ...common, "content-range": `bytes */${size}` } });
-  }
-  end = Math.min(end, size - 1);
-  const bytes = (await readFile(filePath)).subarray(start, end + 1);
-  return new Response(bytes, {
-    status: 206,
-    headers: {
-      ...common,
-      "content-range": `bytes ${start}-${end}/${size}`,
-      "content-length": String(bytes.byteLength),
-    },
-  });
+  return mediaResponse(c.req.raw, filePath, mime, downloadName);
 }
 
 const systemTools = inspectSystemTools();
@@ -739,7 +703,7 @@ api.get("/pipeline-feed", (c) => {
 api.get("/episodes/:id/pipeline", (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
-  return c.json({ ok: true, pipeline: getEpisodePipeline(episode.id) });
+  return c.json({ ok: true, pipeline: getEpisodePipeline(episode.id, c.req.query("view") === "summary") });
 });
 
 api.get("/episodes/:id/pipeline/preview", (c) => {
@@ -1712,7 +1676,7 @@ api.get("/assemblies/:id/subtitles", (c) => {
 
 api.get("/assembly-subtitles", (c) => {
   const limit = Number(c.req.query("limit") ?? 50);
-  return c.json({ ok: true, tracks: listAssemblySubtitleFeed(limit, c.req.query("dramaId")) });
+  return c.json({ ok: true, tracks: listAssemblySubtitleFeed(limit, c.req.query("dramaId"), c.req.query("view") === "summary") });
 });
 
 api.post("/assembly-subtitles/:id/priority", async (c) => {
@@ -1931,6 +1895,7 @@ api.post("/episodes/:id/shots", async (c) => {
 api.get("/shots/:id", (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  if (c.req.query("view") === "nav") return c.json({ok:true,shot:{id:shot.id,episodeId:shot.episodeId,code:shot.code,title:shot.title,ord:shot.ord}});
   // 兼容旧版本留下的状态死锁：提示词已经保存且与审计哈希完全一致，
   // 但周期仍停在 ready。读取工作台时自动对账为 applied。
   if (shot.keyframePrompt) markRejectionRemediationApplied(shot.id, shot.keyframePrompt);
@@ -2217,6 +2182,14 @@ api.post("/shots/:id/assets/:assetId/reject", async (c) => {
   }, 201);
 });
 
+api.get("/assets/:id/thumbnail", async (c) => {
+  const asset = getAsset(c.req.param("id"));
+  if (!asset) return fail(c as never, 404, "ASSET_NOT_FOUND", "素材不存在");
+  if (asset.kind !== "image" && asset.kind !== "video") return fail(c as never, 400, "NOT_VISUAL_MEDIA", "此素材没有缩略图");
+  try { return await serveMediaRange(c, await thumbnail(asset.path, Number(c.req.query("size"))), "image/jpeg"); }
+  catch (error) { return fail(c as never, 503, "THUMBNAIL_PENDING", error instanceof Error ? error.message : String(error)); }
+});
+
 api.get("/assets/:id/file", async (c) => {
   const asset = getAsset(c.req.param("id"));
   if (!asset) return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在");
@@ -2228,6 +2201,14 @@ api.get("/asset-items", (c) => {
   const dramaId = c.req.query("dramaId")?.trim();
   if (!dramaId) return fail(c as never, 400, "PROJECT_SCOPE_REQUIRED", "查看资产库必须指定漫剧项目");
   if (!getDrama(dramaId)) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  if (c.req.query("view") === "nav") return c.json({ ok: true, entities: assetNavigation(dramaId) });
+  if (c.req.query("view") === "summary") {
+    try { return c.json({ ok: true, ...listAssetSummaries({ dramaId, kind: c.req.query("kind"),
+      category: c.req.query("category"), itemType: c.req.query("itemType"), status: c.req.query("status"),
+      pending: c.req.query("pending") === "true", q: c.req.query("q"),
+      limit: Number(c.req.query("limit") || 60), cursor: c.req.query("cursor") }, c.req.query("paged") !== "false") }); }
+    catch (error) { if (error instanceof AssetCursorError) return fail(c as never, 400, "INVALID_CURSOR", error.message); throw error; }
+  }
   const items = listAssetItems({
     dramaId,
     kind: c.req.query("kind"),
@@ -3509,6 +3490,29 @@ api.get("/jobs", (c) => {
   const dramaId = c.req.query("dramaId");
   if (dramaId && !get("SELECT id FROM dramas WHERE id=?", dramaId)) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧项目不存在");
   const view = c.req.query("view") === "summary" ? "summary" : "full";
+  if (view === "summary" && c.req.query("paged") === "true") {
+    if (scope !== "completed") return fail(c as never, 400, "INVALID_HISTORY_SCOPE", "历史分页仅用于完成记录");
+    const targetId = c.req.query("targetId");
+    const scopeKey = JSON.stringify([dramaId ?? null, targetId ?? null]);
+    let before: { time: string; id: string } | undefined;
+    const cursor = c.req.query("cursor");
+    if (cursor) {
+      try {
+        if (cursor.length > 2048) throw new Error("invalid cursor");
+        const decoded = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+        if (decoded.scope !== scopeKey || typeof decoded.time !== "string" || typeof decoded.id !== "string"
+          || decoded.time.length > 64 || !/^job_[A-Za-z0-9_-]+$/.test(decoded.id)) throw new Error("invalid cursor");
+        before = { time: decoded.time, id: decoded.id };
+      } catch { return fail(c as never, 400, "INVALID_HISTORY_CURSOR", "历史游标无效或不属于当前项目，请重新加载"); }
+    }
+    const pageLimit = Math.min(limit, 100);
+    const rows = listJobs(pageLimit + 1, targetId, scope, dramaId, view, before);
+    const jobs = rows.slice(0, pageLimit);
+    const last = jobs.at(-1);
+    const nextCursor = rows.length > pageLimit && last ? Buffer.from(JSON.stringify({ scope: scopeKey,
+      time: last.finishedAt ?? last.createdAt, id: last.id })).toString("base64url") : null;
+    return c.json({ ok: true, view, jobs: jobs.map(withBrowserQueueState), nextCursor });
+  }
   return c.json({ ok: true, view, jobs: listJobs(limit, c.req.query("targetId"), scope, dramaId, view).map(withBrowserQueueState) });
 });
 
@@ -3558,7 +3562,7 @@ api.post("/jobs/:id/priority", async (c) => {
 
 /** 本机浏览器桥接：读取等待接管的即梦任务包。只在 localhost 服务中使用。 */
 api.get("/browser-automation/jimeng/tasks", (c) => {
-  const tasks = listJimengBrowserTasks();
+  const tasks = listJimengBrowserTasks(false);
   const activeOnly = c.req.query("active") !== "false";
   // 接管队列必须 FIFO。底层列表为方便后台页展示采用“最新优先”，不能直接把第一条
   // 当成最早任务，否则新任务会持续插队、旧任务永远得不到处理。
@@ -3569,10 +3573,19 @@ api.get("/browser-automation/jimeng/tasks", (c) => {
   const attentionTasks = tasks
     .filter((task) => task.state === "awaiting_manual" || (task.state === "awaiting_confirmation" && task.confirmationDecision === "manual_required"))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  const historySummary=c.req.query("view")==="summary";
+  const requestedOffset=Number(c.req.query("offset") || 0);
+  const requestedLimit=Number(c.req.query("limit") || 50);
+  const offset=Number.isFinite(requestedOffset) ? Math.max(0,Math.floor(requestedOffset)) : 0;
+  const limit=Number.isFinite(requestedLimit) ? Math.max(1,Math.min(100,Math.floor(requestedLimit))) : 50;
+  const publicSummary=(task: (typeof tasks)[number]) => ({id:task.id,state:task.state,conversationTitle:task.conversationTitle,
+    createdAt:task.createdAt,updatedAt:task.updatedAt,submittedAt:task.submittedAt,error:task.error,workerSlot:task.workerSlot,
+    remoteProgressPercent:task.remoteProgressPercent,checkpoint:task.automation.checkpoint,browserModel:task.browserModel});
   return c.json({
     ok: true,
-    tasks: activeOnly ? activeTasks : tasks,
-    attentionTasks,
+    tasks: historySummary ? (activeOnly ? activeTasks : tasks.slice(offset,offset+limit)).map(publicSummary) : activeOnly ? activeTasks : tasks,
+    attentionTasks:historySummary ? attentionTasks.map(publicSummary) : attentionTasks,
+    ...(historySummary ? {total:activeOnly ? activeTasks.length : tasks.length,nextOffset:!activeOnly && offset+limit<tasks.length ? offset+limit : null,view:"summary"} : {}),
   });
 });
 

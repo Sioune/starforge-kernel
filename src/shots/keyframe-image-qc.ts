@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { ASSET_DIR, all, db, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
+import { ASSET_DIR, all, db, fromJson, get, newId, nowIso, run, toJson, requestMemo } from "../db.ts";
 import { getAsset, getEpisode, getShot, selectAsset, type Asset, type Shot } from "../domain.ts";
 import { getAssetItem, listRejections } from "../assets/asset-items.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
@@ -151,6 +151,7 @@ const OUTPUT_SCHEMA = {
 } as const;
 
 function previousShotContext(shot: Shot) {
+  return requestMemo(`previousShotContext:${shot.id}`, () => {
   const episode = getEpisode(shot.episodeId);
   const adjacentShot = episode ? get<{ id: string }>(
     `SELECT s.id,s.code,e.code AS episode_code,s.title,s.prompt,s.keyframe_prompt FROM shots s JOIN episodes e ON e.id=s.episode_id
@@ -198,6 +199,7 @@ function previousShotContext(shot: Shot) {
     }));
   const primary = anchors[0];
   return { previous: primary?.shot, prior: primary?.asset, shared: primary?.entities ?? [], adjacent: primary?.adjacent ?? false, anchors };
+  });
 }
 
 export function keyframeContinuityPreview(shotId: string) {
@@ -222,6 +224,7 @@ export function keyframeContinuityPreview(shotId: string) {
 }
 
 function continuityContext(shot: Shot, asset: Asset) {
+  return requestMemo(`continuityContext:${shot.id}:${asset.id}`, () => {
   const { previous, prior, shared, adjacent, anchors } = previousShotContext(shot);
   const items = listShotAssetRefs(shot.id).map((ref) => getAssetItem(ref.itemId))
     .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
@@ -238,6 +241,7 @@ function continuityContext(shot: Shot, asset: Asset) {
     references: listShotAssetRefs(shot.id).map((ref) => [ref.itemId, ref.resolvedAssetId]),
   })).digest("hex");
   return { previous, prior, shared, adjacent, anchors, locks, signature };
+  });
 }
 
 function publicQc(row: QcRow): KeyframeImageQc {

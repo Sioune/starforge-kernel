@@ -130,3 +130,26 @@ test('limit is bounded and full list remains compatible for callers needing mode
   const unknown=await api.request('/jobs?dramaId=dra_missing&view=summary');
   assert.equal(unknown.status,404);
 });
+
+test('完成历史游标穿过同时间记录，不漏不重复、不跨项目且不受新完成任务插入影响', async () => {
+  const history = createDrama({title:'历史分页项目'});
+  for (let i=0;i<235;i++) insertJob(`job_history_${String(i).padStart(3,'0')}`,{},
+    {dramaId:history.id,finishedAt:'2026-09-29T00:00:00.000Z'});
+  const read = async (cursor?: string, dramaId=history.id) => api.request(`/jobs?view=summary&scope=completed&paged=true&limit=100&dramaId=${dramaId}${cursor?`&cursor=${encodeURIComponent(cursor)}`:''}`);
+  const first = await (await read()).json();
+  assert.equal(first.jobs.length,100); assert.ok(first.nextCursor);
+  insertJob('job_history_new',{}, {dramaId:history.id,finishedAt:'2026-10-01T00:00:00.000Z'});
+  const second = await (await read(first.nextCursor)).json();
+  const third = await (await read(second.nextCursor)).json();
+  const rows = [...first.jobs,...second.jobs,...third.jobs];
+  assert.equal(rows.length,235); assert.equal(new Set(rows.map(row=>row.id)).size,235);
+  assert.equal(third.jobs.length,35); assert.equal(third.nextCursor,null);
+  assert.ok(rows.every(row=>row.dramaId===history.id && !row.output?.text));
+  assert.equal((await read(first.nextCursor,other.id)).status,400);
+  assert.equal((await read('invalid')).status,400);
+  assert.equal((await api.request('/jobs?view=summary&scope=active&paged=true')).status,400);
+  const query=jobListQuery({limit:100,scope:'completed',summary:true,dramaId:history.id,
+    before:{time:'2026-09-29T00:00:00.000Z',id:'job_history_134'}});
+  const plan=db.prepare('EXPLAIN QUERY PLAN '+query.sql).all(...query.params).map(row=>row.detail).join('\n');
+  assert.doesNotMatch(plan,/TEMP B-TREE/);
+});

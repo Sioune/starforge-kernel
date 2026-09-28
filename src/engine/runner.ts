@@ -1013,10 +1013,10 @@ export async function tick(
 
 export type JobListScope = "all" | "active" | "completed";
 
-export function listJobs(limit = 50, targetId?: string, scope: JobListScope = "all", dramaId?: string, view: "full" | "summary" = "full"): PublicJob[] {
+export function listJobs(limit = 50, targetId?: string, scope: JobListScope = "all", dramaId?: string, view: "full" | "summary" = "full", before?: { time: string; id: string }): PublicJob[] {
   // 任务中心需要把进行中和历史完成记录分开取数。若只按 created_at 截取一个全局窗口，
   // 大批新建的排队任务会把“刚刚完成、但创建较早”的长耗时视频挤出完成列表。
-  const query = jobListQuery({limit,targetId,scope,dramaId,summary:view === "summary"});
+  const query = jobListQuery({limit,targetId,scope,dramaId,summary:view === "summary",before});
   const rows = all<JobRecord>(query.sql, ...query.params).map(row => view === "summary" ? normalizeListRow(row) : row);
   const context: PublicJobListContext = { dramaTitles: new Map(), targetLabels: new Map(), retryCandidates: [] };
   if (!rows.length) return [];

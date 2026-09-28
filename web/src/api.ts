@@ -2,9 +2,18 @@ const base = "";
 
 const getCache = new Map<string, { expiresAt: number; value: unknown }>();
 const getInflight = new Map<string, Promise<unknown>>();
+let cacheEpoch = 0;
 type CallOptions = { cacheMs?: number; signal?: AbortSignal };
+let pageReadSignal: AbortSignal | undefined;
+export function withPageReads<T>(signal: AbortSignal, load: () => T): T {
+  const previous = pageReadSignal; pageReadSignal = signal;
+  try { return load(); } finally { pageReadSignal = previous; }
+}
 
 async function call<T>(method: string, path: string, body?: unknown, options: CallOptions = {}): Promise<T> {
+  if (method !== "GET") { cacheEpoch++; getCache.clear(); getInflight.clear(); }
+  const epoch=cacheEpoch;
+  if (method === "GET" && !options.signal && pageReadSignal) options = { ...options, signal: pageReadSignal };
   const key = `${method}:${path}`;
   const cacheMs = options.signal ? 0 : options.cacheMs ?? 0;
   // Page-owned abortable reads do not share a transport with global notifications.
@@ -51,13 +60,13 @@ async function call<T>(method: string, path: string, body?: unknown, options: Ca
   if (sharedGet) getInflight.set(key, request);
   try {
     const value = await request;
-    if (method === "GET" && cacheMs > 0) {
+    if (method === "GET" && cacheMs > 0 && epoch === cacheEpoch) {
       getCache.set(key, { expiresAt: Date.now() + cacheMs, value });
     }
     if (method !== "GET") getCache.clear();
     return value;
   } finally {
-    if (sharedGet) getInflight.delete(key);
+    if (sharedGet && getInflight.get(key) === request) getInflight.delete(key);
   }
 }
 
@@ -149,12 +158,14 @@ export type EpisodePipeline = {
     status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved";
     originalAssetId?: string; newAssetId?: string }>;
   partialCompletion: boolean;
-  sceneContinuity: {
+  view?: "summary" | "detail";
+  countsBasis?: string;
+  sceneContinuity?: {
     total: number; continuous: number; sameLocation: number; newScene: number;
     autoReview: number; manualReview: number;
     entries: Array<SceneRelation & { shotId: string; shotCode: string }>;
   };
-  keyframeReadiness: {
+  keyframeReadiness?: {
     review: number; watch: number;
     entries: Array<{ shotId: string; shotCode: string; level: "watch" | "review";
       issues: string[]; priorityUids: string[]; visualContract: string }>;
@@ -539,6 +550,11 @@ export type AssetItem = {
   dependencies?: AssetDependency[];
   rejectionCount?: number;
 };
+export type AssetNavEntity = {
+  kind: string; category: AssetCategory; entityCode: string; entityName: string;
+  total: number; approved: number; itemIds: string[];
+};
+export type AssetListItem = Omit<AssetItem,"prompt"|"negativePrompt"|"specJson">;
 export type AssetDependency = {
   id: string; role: string; required: boolean; dependsOnId: string;
   upstream?: { uid: string; title: string; status: string; approvedAssetId: string | null };
@@ -870,7 +886,9 @@ export type AssemblySubtitleTrack = {
   createdAt: string; updatedAt: string; startedAt: string | null; finishedAt: string | null;
 };
 
-export type AssemblySubtitleFeedItem = AssemblySubtitleTrack & {
+export type AssemblySubtitleFeedItem = Omit<AssemblySubtitleTrack,"cues"|"style"|"stale"|"files"|"sourceRenderCurrent"|"sourceRenderRepairable"|"fileName"> & {
+  cues?: AssemblySubtitleCue[];
+  cueCount?: number;
   dramaId: string;
   assemblyTitle: string;
   dramaTitle: string;
@@ -992,8 +1010,8 @@ export const api = {
     call<{ episode: Episode }>("POST", `/api/dramas/${dramaId}/episodes`, { title }),
   episode: (id: string) => call<{ episode: Episode; shots: Shot[] }>("GET", `/api/episodes/${id}`, undefined, { cacheMs: 4_000 }),
   episodeNav: (id: string) => call<{ episode: EpisodeSummary; shots: ShotNav[] }>("GET", `/api/episodes/${id}/nav`, undefined, { cacheMs: 30_000 }),
-  episodePipeline: (id: string) =>
-    call<{ pipeline: EpisodePipeline | null }>("GET", `/api/episodes/${id}/pipeline`),
+  episodePipeline: (id: string, detail = false) =>
+    call<{ pipeline: EpisodePipeline | null }>("GET", `/api/episodes/${id}/pipeline${detail ? "" : "?view=summary"}`),
   pipelineFeed: (dramaId?: string, options: CallOptions = {}) => {
     const query = dramaId ? `?dramaId=${encodeURIComponent(dramaId)}` : "";
     return call<PipelineFeed>("GET", `/api/pipeline-feed${query}`, undefined, { cacheMs: 1_500, ...options });
@@ -1105,6 +1123,12 @@ export const api = {
     return call<{ jobs: Job[] }>("GET", `/api/jobs?${query.toString()}`, undefined, options);
   },
   job: (id: string) => call<{ job: Job }>("GET", `/api/jobs/${id}`),
+  jobHistoryPage: (dramaId?: string, cursor?: string, options: CallOptions = {}) => {
+    const query = new URLSearchParams({ view: "summary", scope: "completed", paged: "true", limit: "100" });
+    if (dramaId) query.set("dramaId", dramaId);
+    if (cursor) query.set("cursor", cursor);
+    return call<{ jobs: Job[]; nextCursor: string | null }>("GET", `/api/jobs?${query}`, undefined, options);
+  },
   cancelJob: (id: string) => call<{ job: Job }>("POST", `/api/jobs/${id}/cancel`),
   prioritizeJob: (id: string, pinned: boolean) => call<{ job: Job }>("POST", `/api/jobs/${id}/priority`, { pinned }),
   jimengBrowserTask: (id: string) =>
@@ -1241,13 +1265,18 @@ export const api = {
   profilesByCapability: (capability: string) =>
     call<{ profiles: Profile[] }>("GET", `/api/profiles?capability=${capability}`, undefined, { cacheMs: 15_000 }),
   assetItems: (dramaId: string, filter?: { kind?: string; category?: string; itemType?: string; status?: string }) => {
-    const q = new URLSearchParams({ dramaId });
+    const q = new URLSearchParams({ dramaId, view: "summary", paged: "false" });
     if (filter?.kind) q.set("kind", filter.kind);
     if (filter?.category) q.set("category", filter.category);
     if (filter?.itemType) q.set("itemType", filter.itemType);
     if (filter?.status) q.set("status", filter.status);
-    return call<{ items: AssetItem[] }>("GET", `/api/asset-items?${q}`, undefined, { cacheMs: 5_000 });
+    return call<{ items: AssetListItem[] }>("GET", `/api/asset-items?${q}`, undefined, { cacheMs: 5_000 });
   },
+  assetPage: (dramaId: string, filter: { kind?: string; category?: string; pending?: boolean; q?: string; cursor?: string }) =>
+    call<{ items: AssetListItem[]; nextCursor: string | null; filteredTotal: number; totals: { total: number; approved: number }; categories: Array<{category:string;n:number}> }>("GET",
+      `/api/asset-items?${new URLSearchParams({ dramaId, view: "summary", limit: "60", ...Object.fromEntries(Object.entries(filter).filter(([,v]) => v !== undefined).map(([k,v]) => [k,String(v)])) })}`),
+  assetNavigation: (dramaId: string) => call<{ entities: AssetNavEntity[] }>("GET", `/api/asset-items?view=nav&dramaId=${encodeURIComponent(dramaId)}`),
+  shotNav: (id: string) => call<{shot: Pick<Shot,"id"|"episodeId"|"code"|"title"|"ord">}>("GET",`/api/shots/${id}?view=nav`),
   assetItem: (id: string) =>
     call<{
       item: AssetItem; dependencies: AssetDependency[]; candidates: AssetCandidate[];
@@ -1337,7 +1366,7 @@ export const api = {
     call<{ ok: boolean }>("DELETE", `/api/assemblies/${assemblyId}/character-labels/${labelId}`),
   syncCharacterLabelCues: (assemblyId: string) =>
     call<{ added: number; track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${assemblyId}/subtitles/sync-character-labels`),
-  assemblySubtitleFeed: (limit = 50, dramaId?: string, options: CallOptions = {}) => call<{ tracks: AssemblySubtitleFeedItem[] }>("GET", `/api/assembly-subtitles?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`, undefined, options),
+  assemblySubtitleFeed: (limit = 50, dramaId?: string, options: CallOptions = {}) => call<{ tracks: AssemblySubtitleFeedItem[] }>("GET", `/api/assembly-subtitles?view=summary&limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`, undefined, options),
   generateAssemblySubtitles: (id: string, renderId?: string) =>
     call<{ track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${id}/subtitles/generate`, { renderId }),
   saveAssemblySubtitles: (id: string, body: { cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle }) =>

@@ -1,4 +1,4 @@
-import { all, fromJson } from "./db.ts";
+import { all, fromJson, databaseVersion } from "./db.ts";
 import type { Capability, Pricing, ProviderProfile } from "./providers/types.ts";
 import type { JobStatus } from "./engine/runner.ts";
 
@@ -102,9 +102,13 @@ function publicMetrics(metrics: MutableMetrics): CostMetrics {
 }
 
 /** 返回所有历史任务的本地估算成本；不请求外部供应商，也不写数据库。 */
+let cachedCosts: { version: string; value: CostSummary } | undefined;
 export function summarizeCosts(): CostSummary {
+  const version = databaseVersion();
+  if (cachedCosts?.version === version) return structuredClone({ ...cachedCosts.value, generatedAt: new Date().toISOString() });
   const rows = all<CostJobRow>(
-    "SELECT profile_id, profile_snapshot_json, capability, status, cost_micros FROM jobs ORDER BY created_at ASC",
+    `SELECT profile_id, CASE WHEN json_valid(profile_snapshot_json) THEN json_object('label',json_extract(profile_snapshot_json,'$.label'),'pricing',json_object('currency',json_extract(profile_snapshot_json,'$.pricing.currency'))) ELSE '{}' END profile_snapshot_json,
+      capability,status,cost_micros FROM jobs ORDER BY created_at ASC`,
   );
   const overall = createMetrics();
   const capabilities = new Map<Capability, MutableMetrics>();
@@ -129,7 +133,7 @@ export function summarizeCosts(): CostSummary {
     profiles.set(row.profile_id, profile);
   }
 
-  return {
+  const result: CostSummary = {
     generatedAt: new Date().toISOString(),
     overall: publicMetrics(overall),
     byCapability: [...capabilities.entries()]
@@ -147,4 +151,6 @@ export function summarizeCosts(): CostSummary {
       }))
       .sort((a, b) => b.jobs - a.jobs || a.label.localeCompare(b.label, "zh-CN")),
   };
+  cachedCosts = { version, value: result };
+  return structuredClone(result);
 }

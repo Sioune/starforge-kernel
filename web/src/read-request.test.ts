@@ -1,0 +1,33 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { api, withPageReads } from "./api.ts";
+
+test("同一路由 GET 合并，页面拥有的请求离页可取消且不影响全局读取",async()=>{
+  const original=globalThis.fetch;
+  const requests:Array<{signal:AbortSignal|undefined;resolve:(r:Response)=>void}>=[];
+  globalThis.fetch=(_input,init)=>new Promise((resolve,reject)=>{
+    const signal=init?.signal??undefined;
+    requests.push({signal,resolve});signal?.addEventListener("abort",()=>reject(new DOMException("cancelled","AbortError")),{once:true});
+  });
+  try {
+    const shared1=api.health(),shared2=api.health();assert.equal(requests.length,1);
+    const controller=new AbortController();const local=withPageReads(controller.signal,()=>api.health());assert.equal(requests.length,2);
+    controller.abort();await assert.rejects(local,{name:"AbortError"});
+    requests[0].resolve(Response.json({ok:true,status:"ok"}));assert.deepEqual(await shared1,await shared2);
+  } finally { globalThis.fetch=original; }
+});
+test("写入期间晚到的 GET 不可复活旧缓存或覆盖新的在途请求",async()=>{
+  const original=globalThis.fetch;
+  const requests:Array<{path:string;resolve:(r:Response)=>void}>=[];
+  globalThis.fetch=(input)=>new Promise(resolve=>requests.push({path:String(input),resolve}));
+  try {
+    const before=api.profilesByCapability("text");
+    const write=api.pauseEpisodePipeline("eps_perf");
+    const after=api.profilesByCapability("text");assert.equal(requests.length,3);
+    requests[1].resolve(Response.json({ok:true,pipeline:null}));await write;
+    requests[0].resolve(Response.json({ok:true,profiles:[{id:"old"}]}));await before;
+    const same=api.profilesByCapability("text");assert.equal(requests.length,3);
+    requests[2].resolve(Response.json({ok:true,profiles:[{id:"new"}]}));assert.equal((await after).profiles[0].id,"new");assert.deepEqual(await same,await after);
+    assert.equal((await api.profilesByCapability("text")).profiles[0].id,"new");
+  } finally { globalThis.fetch=original; }
+});

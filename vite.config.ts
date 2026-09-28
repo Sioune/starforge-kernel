@@ -1,5 +1,8 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { brotliCompressSync, gzipSync, constants } from "node:zlib";
+import { readFile, writeFile, readdir } from "node:fs/promises";
+import { join } from "node:path";
 
 const API_TARGET = process.env.KERNEL_API ?? "http://127.0.0.1:8787";
 
@@ -13,6 +16,19 @@ export default defineConfig(({ command }) => {
         name: "starforge-environment-title",
         transformIndexHtml(html) {
           return html.replace("__STARFORGE_PAGE_TITLE__", `星火内核 · ${environmentLabel} | STARFORGE KERNEL`);
+        },
+      },
+      {
+        name: "starforge-precompressed-chunks",
+        async closeBundle() {
+          if (command !== "build") return;
+          const dir = join(process.cwd(), "dist", "web", "assets");
+          for (const name of await readdir(dir)) {
+            if (!/\.(js|css)$/.test(name)) continue;
+            const bytes=await readFile(join(dir,name));
+            await writeFile(join(dir,`${name}.br`),brotliCompressSync(bytes,{params:{[constants.BROTLI_PARAM_QUALITY]:9}}));
+            await writeFile(join(dir,`${name}.gz`),gzipSync(bytes,{level:9}));
+          }
         },
       },
     ],

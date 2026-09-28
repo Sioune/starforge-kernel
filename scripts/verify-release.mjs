@@ -35,8 +35,10 @@ run(process.execPath, [npmCli, "run", "typecheck"]);
 run(process.execPath, [
   "--test",
   "src/db.test.ts",
+  "src/performance/performance-stages.test.ts",
   "src/engine/job-list.test.ts",
   "web/src/progressive-feed.test.ts",
+  "web/src/read-request.test.ts",
   "src/shared/automation-mode.test.ts",
   "src/shared/pipeline-mode.test.ts",
   "src/shots/style-guard.test.ts",
