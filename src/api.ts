@@ -96,7 +96,7 @@ import {
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
 import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, KeyframeManualReviewError,
   listKeyframeManualReviews, reviewKeyframeManually, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
-import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetStoryIssue, propContinuityLedger, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
+import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetPreparationIssue, propContinuityLedger, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
 import { lastPanelReference, sceneRelation, setSceneRelation, type SceneRelationMode } from "./shots/scene-continuity.ts";
 import {
   automationModeForAssetItemId, automationModeForDramaId, automationModeForEpisodeId, automationModeForShotId,
@@ -2479,12 +2479,8 @@ api.post("/asset-items/:id/generate", async (c) => {
   };
 
   if (item.kind === "prop") {
-    const preflight = propAssetStoryIssue(item.id);
-    if (preflight) return fail(c as never, 409, "PROP_STORY_INTRODUCTION_UNCONFIRMED", preflight.reason);
-    const blockedShots = referencingShots(item.id).filter((ref) =>
-      inspectPropContinuity(ref.shotId).some((finding) => finding.propName === item.entityName));
-    if (blockedShots.length) return fail(c as never, 409, "PROP_STORY_CONTINUITY_BLOCKED",
-      `「${item.entityName}」在 ${blockedShots.map((ref) => ref.code).join("、")} 的剧情出场或落地状态尚未确认；请先在分镜工作台选择删去或回溯建立，再付费生成资产。`);
+    const preflight = propAssetPreparationIssue(item.id);
+    if (preflight) return fail(c as never, 409, preflight.code, preflight.reason);
   }
 
   // 新资产 fail-closed：任何界面、脚本或自动化都不能绕过 AI 设定与默认审批。

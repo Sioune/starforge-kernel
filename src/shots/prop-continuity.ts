@@ -37,16 +37,28 @@ function verifiedState(shot: Shot, name: string, expected: PropState[], panels: 
 
 function firstVideoSegment(prompt: string): string {
   const body = prompt.split("【系统自动审核修正·开始】", 1)[0] ?? prompt;
-  const headers = [...body.matchAll(/【\d+(?:\.\d+)?-\d+(?:\.\d+)?秒[｜|]关键帧区域[:：][^】]+】/gu)];
-  return headers.length > 1 ? body.slice(headers[0]!.index, headers[1]!.index) : body;
+  const headers = [...body.matchAll(/【(\d+(?:\.\d+)?)[-–—~至](\d+(?:\.\d+)?)秒[^】]*】/gu)];
+  if (headers.length) {
+    if (Number(headers[0]![1]) !== 0) return ""; // 只有尾段的文案不是首段证据。
+    return body.slice(headers[0]!.index, headers[1]?.index ?? body.length);
+  }
+  // 独立视频提示词不一定使用四格标题，不能把中后段动作当成开场状态。
+  return body.split(/动作过程[：:]|结束画面[：:]|结尾[：:]|【(?:动作|过程|结尾|结束)[^】]*】/u, 1)[0] ?? "";
 }
 
 const FALL = /坠|掉|跌落|落地|滑落|滚落/u;
-const GROUND = /落在|地上|地面|坠地|掉落|跌落/u;
+const GROUND = /落在|落到|地上|地面|地板|脚边|身侧|坠地|落地|掉落|跌落/u;
 
 function hasStateAction(text: string, name: string, action: RegExp): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // 同一短句里出现道具和“落”不等于道具在落：视线落在驾驶舱上、
+  // 缓冲带旁的废船落地，都不能作为道具状态因果的硬证据。
+  const modifiers = "(?:已|正|仍|开始|突然|缓缓|缓慢|逐渐|直接|从[^，。；\\n]{1,12}?|随(?:身体)?(?:失衡|晃动|震动|惯性)|被){0,4}";
+  const fall = new RegExp(`${escaped}${modifiers}(?:坠(?:落|地|入|下)|掉(?:落|下)|跌落|落地|滑落|滚落)`, "u");
+  const ground = new RegExp(`${escaped}${modifiers}(?:落在|落到|躺在|散落在|留在|放在|置于|摆在|位于|在)(?:[^，。；\\n]{0,12})(?:地上|地面|地板|地砖|脚边|身侧)|${escaped}${modifiers}(?:坠地|落地|掉落|跌落)|(?:地上|地面上|地板上)(?:有|放着|躺着|留着|散落着)${escaped}`, "u");
   return text.split(/[。；;，,\n]/u).some((clause) => clause.includes(name) && action.test(clause)
-    && !/(?:不得|禁止|避免|不要|不应|去除|删除|不出现|不再)/u.test(clause));
+    && !/(?:不得|禁止|避免|不要|不应|去除|删除|不出现|不再)/u.test(clause)
+    && (action === FALL ? fall : ground).test(clause));
 }
 
 function groundedDependents(shots: Shot[], sourceIndex: number, name: string): Shot[] {
@@ -160,6 +172,23 @@ export function propAssetStoryIssue(itemId: string): { shotIds: string[]; shotCo
   });
   return unsupported.length ? { shotIds: unsupported.map((ref) => ref.shotId), shotCodes: unsupported.map((ref) => ref.code),
     reason: `「${item.entityName}」已挂载到 ${unsupported.map((ref) => ref.code).join("、")}，但这些镜头的确认分镜/关键帧规划均未建立其出场；请先确认这是关键剧情道具还是误挂，再生成资产。` } : null;
+}
+
+/** 共享道具只需有一个合法用途即可准备；冲突镜头仍由逐镜闸门拦截。
+ * 不按同名实体跨镜封禁，更不能把被过滤掉的草稿计成已准备完成。 */
+export function propAssetPreparationIssue(itemId: string, shotIds?: Set<string>):
+  { code: "PROP_STORY_INTRODUCTION_UNCONFIRMED" | "PROP_STORY_CONTINUITY_BLOCKED"; reason: string } | null {
+  const item = getAssetItem(itemId);
+  if (!item || item.kind !== "prop") return null;
+  const refs = referencingShots(itemId).filter((ref) => !shotIds || shotIds.has(ref.shotId));
+  if (!refs.length) return null; // 独立资产库的设计操作不要求先挂载镜头。
+  const unsupported = new Set(propAssetStoryIssue(itemId)?.shotIds ?? []);
+  const blocked = refs.filter((ref) => unsupported.has(ref.shotId)
+    || inspectPropContinuity(ref.shotId).some((finding) => finding.propName === item.entityName));
+  if (blocked.length < refs.length) return null;
+  const hasUnsupported = blocked.some((ref) => unsupported.has(ref.shotId));
+  return { code: hasUnsupported ? "PROP_STORY_INTRODUCTION_UNCONFIRMED" : "PROP_STORY_CONTINUITY_BLOCKED",
+    reason: `「${item.entityName}」在 ${blocked.map((ref) => ref.code).join("、")} 尚无经过确认的合法剧情用途；请先确认出场或落地依据，不能为了错误画面补造资产。` };
 }
 
 export function recordPreferredPropState(shotId: string, input: {

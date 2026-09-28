@@ -15,6 +15,7 @@ import {
   getAssetItem,
   listAssetItems,
   listAssetsByItem,
+  listRejections,
 } from "../assets/asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs } from "../assets/shot-refs.ts";
 import { hasVisibleCharacterMention } from "../assets/character-mentions.ts";
@@ -33,7 +34,7 @@ import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-
 import { getKeyframeImageQc, keyframeQcAccepted, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
 import { inspectKeyframeReadiness } from "../shots/keyframe-readiness.ts";
-import { inspectPropContinuity, propAssetStoryIssue } from "../shots/prop-continuity.ts";
+import { inspectPropContinuity, propAssetPreparationIssue } from "../shots/prop-continuity.ts";
 import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { buildCompositeKeyframePrompt, keyframeSubtitleInstructionIssue, KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
@@ -150,6 +151,8 @@ type PipelineState = {
   videoRecovery?: VideoRecoveryCheckpoint;
   videoSelectionRetryAt?: string;
   assetPhases?: Record<string, AssetPhase>;
+  /** 生成前发现已挂载资产失效时，补齐后回到原检查点，不重拆、不重做已有成果。 */
+  assetRepair?: { returnStage: "generate-keyframes" | "generate-videos"; shotId: string; itemIds: string[]; requestedAt: string };
   assemblyId?: string;
   directorRunKey?: string;
   directorApplied?: number;
@@ -499,6 +502,9 @@ const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "JIMENG_SUBMITTED_RESULT_UNRESOLVED",
   "VIDEO_RESULT_UNRESOLVED",
   "ASSET_REJECTED",
+  "PROP_STORY_INTRODUCTION_UNCONFIRMED",
+  "PROP_STORY_CONTINUITY_BLOCKED",
+  "ASSET_PREPARATION_EXHAUSTED",
   "VIDEO_PROMPT_AUDIT_UNAVAILABLE",
   "IMAGE_SAFETY_REFUSED",
   "IMAGE_SAFETY_PRESENTATION_INVALID",
@@ -1335,6 +1341,45 @@ export function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof g
   return missing.length > 0 ? `提示词明确出现人物「${missing.join("、")}」，但本镜没有挂载并就绪的人物资产` : null;
 }
 
+/** 只修复已确认挂载、仍有效且有合法剧情用途的资产，不自动杜撰资产或撤销人工作废。 */
+export function repairableMountedAssets(shot: Shot): string[] {
+  const episode = getEpisode(shot.episodeId);
+  if (!episode || inspectPropContinuity(shot.id).length) return [];
+  const missing = listShotAssetRefs(shot.id).filter((ref) => !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath));
+  if (!missing.length || missing.some((ref) => {
+    const item = getAssetItem(ref.itemId);
+    return !item || item.status === "archived" || (item.dramaId && item.dramaId !== episode.dramaId)
+      || propAssetPreparationIssue(item.id, new Set([shot.id]));
+  })) return [];
+  return [...new Set(missing.map((ref) => ref.itemId))];
+}
+
+function returnToAssetPreparation(row: PipelineRow, shot: Shot, itemIds: string[], recoverAttention = false): void {
+  const state = pipelineState(row);
+  const phases = { ...state.assetPhases };
+  for (const id of itemIds) delete phases[id];
+  updatePipeline(row, { ...(recoverAttention ? { status: "running" as const } : {}), stage: "prepare-assets",
+    activeJobId: null, error: null,
+    state: { ...clearActiveState(row, state), assetPhases: phases,
+      assetRepair: { returnStage: row.stage as "generate-keyframes" | "generate-videos", shotId: shot.id, itemIds, requestedAt: nowIso() } },
+    message: `${shot.code} 检测到 ${itemIds.length} 个已挂载资产未就绪，自动返回设定、候选生成和审核批准；补齐后继续原检查点，不提交本镜付费任务。` });
+}
+
+/** 旧版可修复的资产缺口自动接回；人工暂停、取消、剧情争议及已在途的任务不动。 */
+function recoverAssetAttention(): void {
+  const rows = all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
+    AND stage='generate-keyframes' AND active_job_id IS NULL
+    AND json_extract(error_json,'$.code')='KEYFRAME_ASSET_COVERAGE_BLOCKED' LIMIT 40`);
+  for (const row of rows) {
+    if (pipelineLaneById.has(row.id)) continue;
+    const state = pipelineState(row);
+    const shot = listShots(row.episode_id).find((shot) => !skippedTargetIds(state).has(shot.id)
+      && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image")
+      && repairableMountedAssets(shot).length);
+    if (shot) returnToAssetPreparation(row, shot, repairableMountedAssets(shot), true);
+  }
+}
+
 function reviewWarning(review: AutoReviewResult): string[] {
   if (review.status === "pass") return [];
   if (review.status === "fail") return ["自动审核未通过：" + [review.feedback, ...review.issues].filter(Boolean).join("；")];
@@ -1465,28 +1510,55 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
   }
   const state = pipelineState(row);
   const skipped = skippedTargetIds(state);
-  const unresolvedProps = new Set(pendingShots.flatMap((shot) => inspectPropContinuity(shot.id).map((finding) => finding.propName)));
-  const items = uniqueReferencedItems(row.episode_id, new Set(pendingShots.map((shot) => shot.id)))
-    .filter((item) => !skipped.has(item.id) && !(item.kind === "prop" &&
-      (unresolvedProps.has(item.entityName) || propAssetStoryIssue(item.id))));
+  const pendingIds = new Set(pendingShots.map((shot) => shot.id));
+  const referencedItems = uniqueReferencedItems(row.episode_id, pendingIds);
+  const storyBlocked = referencedItems.filter((item) => propAssetPreparationIssue(item.id, pendingIds));
+  const items = referencedItems.filter((item) => !skipped.has(item.id) && !storyBlocked.some((blocked) => blocked.id === item.id));
   const ready = items.filter(approvedAssetItemReady).length;
   const activeTarget = row.active_job_id && state.activeTargetId ? getAssetItem(state.activeTargetId) : undefined;
   const target = activeTarget ?? items.find((item) => !approvedAssetItemReady(item));
   updatePipeline(row, { progress: progressFor(row.stage, ready + skipped.size, ready + skipped.size + items.length - ready) });
   if (!target) {
+    if (state.assetRepair) {
+      const repairShot = getShot(state.assetRepair.shotId);
+      if (repairShot && listShotAssetRefs(repairShot.id).some((ref) => !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath))) {
+        throw new PipelineApiError("ASSET_PREPARATION_EXHAUSTED", `${repairShot.code} 的挂载资产仍未就绪，不能把未完成资产计成完成。请核对作废、跳过或剧情冲突项。`);
+      }
+      advance(row, state.assetRepair.returnStage, "已挂载资产补齐完成，继续原生成检查点；已有成果全部保留", { assetRepair: undefined });
+      return;
+    }
     const skippedNote = skipped.size > 0 ? `；已跳过 ${skipped.size} 个失败资产` : "";
-    advance(row, "write-keyframe-prompts", `本集引用的 ${items.length} 个可用资产均已批准${skippedNote}；开始逐镜编写关键帧提示词`);
+    const storyNote = storyBlocked.length ? `；另有 ${storyBlocked.length} 个资产因剧情用途争议暂未生成，相关镜头仍须通过逐镜闸门` : "";
+    advance(row, "write-keyframe-prompts", `本集引用的 ${items.length} 个可用资产均已批准${skippedNote}${storyNote}；开始逐镜编写关键帧提示词`);
     return;
   }
 
   const phases = { ...(state.assetPhases ?? {}) };
-  const existingCandidate = listAssetsByItem(target.id).find((candidate) => candidate.path && existsSync(candidate.path));
+  if (target.status === "archived") throw new PipelineApiError("ASSET_PREPARATION_EXHAUSTED", `「${target.title}」已经作废，请先修正挂载；自动化不会恢复作废资产。`);
+  const rejected = new Set(listRejections("asset-item", target.id).filter((entry) => !entry.resolved).map((entry) => entry.assetId));
+  const withdrawn = new Set(all<{ asset_id: string }>("SELECT asset_id FROM asset_events WHERE item_id=? AND action='unapproved' AND asset_id IS NOT NULL", target.id).map((entry) => entry.asset_id));
+  const existingCandidate = listAssetsByItem(target.id).find((candidate) => candidate.kind === "image"
+    && !rejected.has(candidate.id) && !withdrawn.has(candidate.id) && candidate.path && existsSync(candidate.path));
   const hasBrief = hasAiDesignBrief(target);
+  const workflow = assetPreparationWorkflow(target);
+  const reusableCandidate = existingCandidate && (!workflow || workflow.status === "brief-approved");
   // 挂载阶段会写入一条粗提示词，不能因此跳过 AI 设计优化。
   // 只有已有 AI 设计稿，或已经有可用候选图时，才直接进入生图。
-  const phase = (hasBrief || existingCandidate)
-    ? (phases[target.id] ?? "image")
+  const phase = row.active_job_id ? (state.activeAction === "asset-brief" ? "brief" : "image")
+    : (hasBrief || reusableCandidate)
+    ? (phases[target.id] === "done" ? "image" : phases[target.id] ?? "image")
     : "brief";
+  if (!row.active_job_id) {
+    const existingJob = get<{ id: string; capability: string }>(`SELECT id,capability FROM jobs
+      WHERE target_type='asset-item' AND target_id=? AND status IN ('queued','running')
+      AND (capability='image' OR (capability='text' AND json_extract(input_json,'$.options.assetBriefTask')=1))
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`, target.id);
+    if (existingJob) {
+      setActiveJob(row, existingJob.id, existingJob.capability === "text" ? "asset-brief" : "asset-image", target.id,
+        `自动接回「${target.title}」现有资产任务，不重复提交`);
+      return;
+    }
+  }
   if (phase === "brief") {
     if (!row.active_job_id) {
       updatePipeline(row, { state: { ...state, activeAction: "asset-brief", activeTargetId: target.id }, message: `正在完善资产设定：${target.title}` });
@@ -1540,7 +1612,13 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
   if (phase === "image") {
     if (!row.active_job_id) {
       if (existingCandidate?.id) {
-        updatePipeline(row, { state: { ...state, activeAction: "asset-image", activeTargetId: target.id }, message: `正在自动批准现有候选：${target.title}` });
+        updatePipeline(row, { state: { ...state, activeAction: "asset-image", activeTargetId: target.id }, message: `正在审核现有候选：${target.title}` });
+        const review = await auditAssetImage(config, target, existingCandidate.path);
+        if (review.status === "fail") {
+          const reason = [review.feedback, ...review.issues].filter(Boolean).join("；") || "自动审核未通过";
+          await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/reject`, { assetId: existingCandidate.id, reason });
+          throw new PipelineApiError("ASSET_IMAGE_REVIEW_FAILED", `「${target.title}」现有候选审核未通过：${reason}`);
+        }
         await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/approve`, { assetId: existingCandidate.id });
         phases[target.id] = "done";
         updatePipeline(row, { state: { ...clearActiveState(row, state), assetPhases: phases }, message: `已自动批准现有候选：${target.title}` });
@@ -1993,6 +2071,11 @@ async function tickGenerationStage(
     if (capability === "image") {
       const coverageIssue = keyframeAssetCoverageIssue(shot);
       if (coverageIssue) {
+        const repairable = repairableMountedAssets(shot);
+        if (repairable.length) {
+          returnToAssetPreparation(row, shot, repairable);
+          return;
+        }
         if (config.executionMode === "keyframe-gated") {
           updatePipeline(row, { state: { ...state, keyframeBlocks: {
             ...keyframeBlocks, [shot.id]: keyframeBlock(shot, "资产覆盖", coverageIssue),
@@ -3390,6 +3473,12 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
       return { did: true, pipelineId: latest.id, detail: `retry ${nextAttempts}/${MAX_TARGET_RETRIES}: ${code}` };
     }
 
+    if (targetId && latest.stage === "prepare-assets" && code !== "PIPELINE_JOB_CANCELLED") {
+      updatePipeline(latest, { status: "attention", activeJobId: null, state: clearActiveState(latest, state),
+        message: `「${label}」资产准备连续失败，已停止重试并保留成果；不会跳过缺失资产进入生图：${message}`,
+        error: { code: "ASSET_PREPARATION_EXHAUSTED", message } });
+      return { did: true, pipelineId: latest.id, detail: `asset preparation exhausted: ${code}` };
+    }
     if (targetId && code !== "PIPELINE_JOB_CANCELLED") {
       const retryAttempts = { ...(state.retryAttempts ?? {}) };
       delete retryAttempts[key];
@@ -3479,6 +3568,7 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
 }
 
 export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+  recoverAssetAttention();
   recoverVideoAttention();
   const rows = all<PipelineRow>(
     "SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC LIMIT 40",

@@ -10,7 +10,7 @@ const { db } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, selectedAssets } = await import("../domain.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { addShotAssetRef, listShotAssetRefs } = await import("../assets/shot-refs.ts");
-const { inspectPropContinuity, planPropRemoval, applyPropRemoval, propContinuityLedger, recordPreferredPropState } = await import("./prop-continuity.ts");
+const { inspectPropContinuity, planPropRemoval, applyPropRemoval, propAssetPreparationIssue, propContinuityLedger, recordPreferredPropState } = await import("./prop-continuity.ts");
 const { api } = await import("../api.ts");
 
 after(() => { db.close(); rmSync(testDataDir, { recursive: true, force: true }); });
@@ -103,4 +103,44 @@ test("人工核对只允许绑定当前优选图并要求说明格位", () => {
   assert.equal(recordPreferredPropState(previous.id, { propName: "凤冠", state: "worn", panel: "last", assetId, note: "右下明确佩戴在苏昭宁头上" }).ok, false);
   assert.equal(recordPreferredPropState(previous.id, { propName: "凤冠", state: "worn", panel: "last", holder: "苏昭宁", assetId, note: "右下明确佩戴在苏昭宁头上" }).ok, true);
   assert.equal(propContinuityLedger(previous.id)[0]?.entries.find((entry) => entry.shotId === previous.id)?.states[0]?.active, true);
+});
+
+test("E33：视线落在缓冲带/驾驶舱上、旁边废船落地，不是道具坠地", () => {
+  const d = createDrama({ title: "E33 动作主体测试" });
+  const e = createEpisode({ dramaId: d.id, code: "E33", title: "没有起落架的着陆" });
+  createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "BUFFER", entityName: "缓冲带", itemType: "prop-master", title: "缓冲带形制锚点" });
+  createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "COCKPIT", entityName: "驾驶舱", itemType: "prop-master", title: "驾驶舱形制锚点" });
+  createShot({ episodeId: e.id, code: "SH002", title: "铺缓冲带" });
+  const shot = createShot({ episodeId: e.id, code: "SH003", title: "蜂窝减震层",
+    keyframePrompt: "左上（First）：视线落在缓冲带上。\n右上（过渡1）：蜂窝层浮出。",
+    videoPrompt: "驾驶舱旁的祁野跳下落地。缓冲带旁的废船落地。视线落在驾驶舱舱口上。",
+    keyframePanels: [{ position: "左上", role: "First", description: "目光落在缓冲带上，焦点落在驾驶舱舱口上。" }] });
+  assert.deepEqual(inspectPropContinuity(shot.id), []);
+  const real = createShot({ episodeId: e.id, code: "SH004", title: "真实坠落", videoPrompt: "驾驶舱突然坠地。" });
+  assert.equal(inspectPropContinuity(real.id)[0]?.kind, "fall-without-origin");
+});
+
+test("共享资产有合法镜头用途时可准备，但争议镜头仍单独拦截", () => {
+  const d = createDrama({ title: "共享道具逐镜用途测试" });
+  const e = createEpisode({ dramaId: d.id, code: "E01", title: "共享凤冠" });
+  const item = createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "CROWN", entityName: "凤冠", itemType: "prop-master", title: "凤冠" });
+  const bad = createShot({ episodeId: e.id, code: "SH001", title: "无来由", videoPrompt: "凤冠突然坠地。" });
+  const good = createShot({ episodeId: e.id, code: "SH002", title: "合法造型", prompt: "苏昭宁整理佩戴的凤冠。" });
+  addShotAssetRef({ shotId: bad.id, itemId: item.id });
+  addShotAssetRef({ shotId: good.id, itemId: item.id });
+  assert.equal(propAssetPreparationIssue(item.id), null);
+  assert.equal(propAssetPreparationIssue(item.id, new Set([good.id])), null);
+  assert.ok(propAssetPreparationIssue(item.id, new Set([bad.id])));
+  assert.equal(inspectPropContinuity(bad.id)[0]?.kind, "fall-without-origin");
+});
+
+test("独立视频提示词后段才落地，不反向污染首段；真实首段地上道具仍拦截", () => {
+  const d = createDrama({ title: "独立视频首段测试" });
+  const e = createEpisode({ dramaId: d.id, code: "E01", title: "铜杯" });
+  createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "CUP", entityName: "铜杯", itemType: "prop-master", title: "铜杯" });
+  createShot({ episodeId: e.id, code: "SH001", title: "前镜" });
+  const shot = createShot({ episodeId: e.id, code: "SH002", title: "移杯",
+    videoPrompt: "【0-3秒】人物进屋。【3-8秒】铜杯落在二人身侧。" });
+  assert.deepEqual(inspectPropContinuity(shot.id), []);
+  assert.equal(inspectPropContinuity(shot.id, { videoPrompt: "【0-3秒】铜杯落在二人身侧。【3-8秒】人物进屋。" })[0]?.kind, "ground-without-handoff");
 });
