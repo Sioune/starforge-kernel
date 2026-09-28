@@ -11,7 +11,7 @@ const { createDrama, createEpisode, createShot, createShotAsset } = await import
 const { createAssetItem, approveAssetItem, addRejection, unapproveAssetItem, getAssetItem, approveAssetDesignBrief } = await import("../assets/asset-items.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
-const { startEpisodePipeline, pauseEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, repairableMountedAssets } = await import("./episode-pipeline.ts");
+const { startEpisodePipeline, pauseEpisodePipeline, resumeEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, repairableMountedAssets } = await import("./episode-pipeline.ts");
 
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 upsertProfile({ id: "text-codex-local", label: "测试文本", capability: "text", adapter: "codex-agent", config: {} });
@@ -47,10 +47,10 @@ async function mocked(body: (url: string, init?: RequestInit) => Promise<Respons
   try { await work(); } finally { globalThis.fetch = original; }
 }
 
-test("已挂载草稿在生图前自动返回准备；旧 attention 接回，候选批准后回原检查点", async () => {
+test("实际就绪状态优先于历史 done；候选批准后回原检查点", async () => {
   const f = fixture(true);
-  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=?,error_json=? WHERE episode_id=?",
-    toJson({ assetPhases: { [f.item.id]: "done" } }), toJson({ code: "KEYFRAME_ASSET_COVERAGE_BLOCKED", message: "缓冲带未就绪" }), f.episode.id);
+  run("UPDATE episode_pipelines SET stage='generate-keyframes',state_json=? WHERE episode_id=?",
+    toJson({ assetPhases: { [f.item.id]: "done" } }), f.episode.id);
   const calls: string[] = [];
   await mocked(async (url) => {
     calls.push(url);
@@ -62,9 +62,22 @@ test("已挂载草稿在生图前自动返回准备；旧 attention 接回，候
     assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
     assert.equal(getEpisodePipeline(f.episode.id)?.stage, "prepare-assets");
     await step();
+    await step();
     assert.equal(getEpisodePipeline(f.episode.id)?.stage, "generate-keyframes");
   });
   assert.equal(calls.length, 1); // 复用现有候选，不重复生图。
+  pauseEpisodePipeline(f.episode.id);
+});
+
+test("旧 attention 必须按剧集显式续跑后重新审计缺口；上线不能擅自启动其他剧集", async () => {
+  const f = fixture();
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',error_json=? WHERE episode_id=?",
+    toJson({ code: "KEYFRAME_ASSET_COVERAGE_BLOCKED", message: "缓冲带未就绪" }), f.episode.id);
+  await step();
+  assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
+  resumeEpisodePipeline(f.episode.id);
+  assert.equal(getEpisodePipeline(f.episode.id)?.stage, "prepare-assets");
+  assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
   pauseEpisodePipeline(f.episode.id);
 });
 

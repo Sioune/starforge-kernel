@@ -1354,30 +1354,15 @@ export function repairableMountedAssets(shot: Shot): string[] {
   return [...new Set(missing.map((ref) => ref.itemId))];
 }
 
-function returnToAssetPreparation(row: PipelineRow, shot: Shot, itemIds: string[], recoverAttention = false): void {
+function returnToAssetPreparation(row: PipelineRow, shot: Shot, itemIds: string[]): void {
   const state = pipelineState(row);
   const phases = { ...state.assetPhases };
   for (const id of itemIds) delete phases[id];
-  updatePipeline(row, { ...(recoverAttention ? { status: "running" as const } : {}), stage: "prepare-assets",
+  updatePipeline(row, { stage: "prepare-assets",
     activeJobId: null, error: null,
     state: { ...clearActiveState(row, state), assetPhases: phases,
       assetRepair: { returnStage: row.stage as "generate-keyframes" | "generate-videos", shotId: shot.id, itemIds, requestedAt: nowIso() } },
     message: `${shot.code} 检测到 ${itemIds.length} 个已挂载资产未就绪，自动返回设定、候选生成和审核批准；补齐后继续原检查点，不提交本镜付费任务。` });
-}
-
-/** 旧版可修复的资产缺口自动接回；人工暂停、取消、剧情争议及已在途的任务不动。 */
-function recoverAssetAttention(): void {
-  const rows = all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
-    AND stage='generate-keyframes' AND active_job_id IS NULL
-    AND json_extract(error_json,'$.code')='KEYFRAME_ASSET_COVERAGE_BLOCKED' LIMIT 40`);
-  for (const row of rows) {
-    if (pipelineLaneById.has(row.id)) continue;
-    const state = pipelineState(row);
-    const shot = listShots(row.episode_id).find((shot) => !skippedTargetIds(state).has(shot.id)
-      && !usableSelectedAsset(shot.id, "video") && !usableSelectedAsset(shot.id, "image")
-      && repairableMountedAssets(shot).length);
-    if (shot) returnToAssetPreparation(row, shot, repairableMountedAssets(shot), true);
-  }
 }
 
 function reviewWarning(review: AutoReviewResult): string[] {
@@ -3568,7 +3553,6 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
 }
 
 export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
-  recoverAssetAttention();
   recoverVideoAttention();
   const rows = all<PipelineRow>(
     "SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC LIMIT 40",

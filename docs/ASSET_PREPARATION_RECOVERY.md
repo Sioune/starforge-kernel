@@ -23,8 +23,9 @@ SH003 当时是隔离待处理，不是已有成果复用，也没有合格优�
 - 资产准备连续失败达到现有重试上限后，报 `ASSET_PREPARATION_EXHAUSTED`，
   不跳过未准备好的资产并冒充完成；人工暂停、取消、作废、剧情争议不会被
   自动恢复。
-- 旧 `KEYFRAME_ASSET_COVERAGE_BLOCKED` attention 只在没有在途任务且存在
-  明确可修复的挂载缺口时自动返回准备；其它 attention 原因保持原处理。
+- 已运行的流水线发现可修复缺口自动返回准备，不转为 attention。
+  旧 `KEYFRAME_ASSET_COVERAGE_BLOCKED` attention 由指定剧集的正常续跑重新
+  审计并进入准备；上线不扫描恢复其它剧集，避免意外启动新的付费任务。
 
 ## 验证
 
