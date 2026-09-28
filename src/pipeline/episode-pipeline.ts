@@ -9,7 +9,9 @@ import { getJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
 import { existingVideoJob, reconcileVideoResult, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
 import {
   approveAssetDesignBrief,
+  assetBriefFeedbackIssue,
   assetPreparationWorkflow,
+  composeAssetDesignFeedback,
   getAssetItem,
   listAssetItems,
   listAssetsByItem,
@@ -28,13 +30,17 @@ import {
 } from "../assembly/assembly.ts";
 import { runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
-import { getKeyframeImageQc, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
+import { getKeyframeImageQc, keyframeQcAccepted, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
 import { inspectKeyframeReadiness } from "../shots/keyframe-readiness.ts";
 import { inspectPropContinuity, propAssetStoryIssue } from "../shots/prop-continuity.ts";
 import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
-import { KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
+import { buildCompositeKeyframePrompt, keyframeSubtitleInstructionIssue, KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
+import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
+import { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATEGORY, MAX_IMAGE_SAFETY_ADAPTATIONS,
+  parseSafetyAdaptation, SAFETY_ADAPTATION_SCHEMA, safetyAdaptationInstructions, safetyAdaptationPatch,
+  safetyPresentationGuard } from "../shots/image-safety-adaptation.ts";
 import { activeVideoFeedback, videoFeedbackContext, videoPromptReadiness, videoSourceSignature, videoStory } from "../shots/video-prompt-contract.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
@@ -177,10 +183,11 @@ type PipelineState = {
   keyframeQcRetryAt?: string;
   keyframeHardFailure?: { shotId: string; category: string; consecutive: number; remediationSignature?: string };
   keyframeRemediationAttempts?: Record<string, { inputSignature: string; attempts: number; lastError?: string }>;
-  keyframeRemediationJob?: { shotId: string; inputSignature: string; jobId: string };
+  keyframeSafetyAttempts?: Record<string, { attempts: number; lastError?: string; requiresHuman?: boolean }>;
+  keyframeRemediationJob?: { shotId: string; inputSignature: string; jobId: string; kind?: "safety" };
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
   keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
-    inputSignature: string; blockedAt: string; candidateAssetId?: string }>;
+    inputSignature: string; blockedAt: string; candidateAssetId?: string; sourceJobId?: string }>;
   propContinuityBlocks?: Record<string, { shotId: string; shotCode: string; reason: string; propNames: string[] }>;
   packaging?: {
     preparedAt: string;
@@ -493,13 +500,17 @@ const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "VIDEO_RESULT_UNRESOLVED",
   "ASSET_REJECTED",
   "VIDEO_PROMPT_AUDIT_UNAVAILABLE",
+  "IMAGE_SAFETY_REFUSED",
+  "IMAGE_SAFETY_PRESENTATION_INVALID",
 ]);
 
 /** 一站到底也必须把可通过重规划修复的视觉硬门禁交给自动修复，而不是直接停在 attention。 */
 export function isAutoRepairableKeyframeFailure(code: string): boolean {
   return code === "KEYFRAME_REPEAT_HARD_GATE"
     || code === "KEYFRAME_STRATEGY_CHANGE_REQUIRED"
-    || code === "KEYFRAME_REMEDIATION_REQUIRED";
+    || code === "KEYFRAME_REMEDIATION_REQUIRED"
+    || code === "IMAGE_SAFETY_REFUSED"
+    || code === "IMAGE_SAFETY_PRESENTATION_INVALID";
 }
 
 export function keyframeInputSignature(shot: Shot): string {
@@ -563,6 +574,22 @@ function currentKeyframeBlocks(state: PipelineState, shots: Shot[]): NonNullable
       || blocks[shot.id]!.inputSignature !== keyframeInputSignature(shot))) {
       delete blocks[shot.id];
     }
+    // Reconnect an explicit refusal even after restart / a lost active pointer. An input
+    // revision or a newer successful generation must never inherit this old refusal.
+    if (!blocks[shot.id] && !usableSelectedAsset(shot.id, "image")) {
+      const job = get<{ id: string; status: string; error_json: string | null; input_json: string }>(
+        "SELECT id,status,error_json,input_json FROM jobs WHERE target_type='shot' AND target_id=? AND capability='image' ORDER BY created_at DESC,rowid DESC LIMIT 1", shot.id);
+      const error = fromJson<{ code?: string; message?: string }>(job?.error_json ?? "{}", {});
+      const request = fromJson<{ prompt?: string; options?: { keyframeSourceSignature?: string } }>(job?.input_json ?? "{}", {});
+      const refused = error.code === "IMAGE_SAFETY_REFUSED" || (["CODEX_IMAGE_FILE_MISSING", "CODEX_IMAGE_RUN_FAILED"].includes(error.code ?? "")
+        && isSelfHarmExecutionImageRefusal(error.message ?? ""));
+      const sameInput = request.options?.keyframeSourceSignature
+        ? request.options.keyframeSourceSignature === keyframeInputSignature(shot)
+        : Boolean(shot.keyframePrompt.trim() && request.prompt?.includes(shot.keyframePrompt.trim()));
+      if (job?.status === "failed" && refused && sameInput) blocks[shot.id] = {
+        ...keyframeBlock(shot, IMAGE_SAFETY_CATEGORY, error.message ?? "生图明确安全拒绝"), sourceJobId: job.id,
+      };
+    }
   }
   return blocks;
 }
@@ -586,7 +613,18 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
   const state = pipelineState(row);
   const active = state.keyframeRemediationJob;
   const attempts = { ...(state.keyframeRemediationAttempts ?? {}) };
+  const safetyAttempts = { ...(state.keyframeSafetyAttempts ?? {}) };
   if (active) {
+    const preferred = usableSelectedAsset(active.shotId, "image");
+    if (preferred && getKeyframeImageQc(preferred.id)?.manualReview?.valid) {
+      cancelQueuedJob(active.jobId);
+      const nextBlocks = { ...blocks }; delete nextBlocks[active.shotId];
+      updatePipeline(row, { activeJobId: null, state: {
+        ...clearActiveState(row, state), keyframeBlocks: nextBlocks, keyframeRemediationJob: undefined,
+        keyframeHardFailure: state.keyframeHardFailure?.shotId === active.shotId ? undefined : state.keyframeHardFailure,
+      }, message: "关键帧已由人工复核并优选，旧自动重规划结果不再回写，也不重复付费生图" });
+      return true;
+    }
     const execution = getJobExecution(active.jobId);
     const shot = getShot(active.shotId);
     if (execution && (execution.job.status === "queued" || execution.job.status === "running")) {
@@ -594,8 +632,45 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
       return true;
     }
     let failure = "";
+    let requiresHuman = false;
     if (!execution || !shot) failure = "修复任务或分镜不存在";
     else if (execution.job.status !== "succeeded") failure = execution.job.error?.message ?? "修复任务未成功";
+    else if (active.kind === "safety") {
+      const output = execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "";
+      const parsed = parseSafetyAdaptation(output, shot.durationMs);
+      if (!parsed.ok) { failure = parsed.message; requiresHuman = parsed.requiresHuman === true; }
+      else if (keyframeInputSignature(shot) !== active.inputSignature) failure = "安全改编期间输入已改变，旧方案不得覆盖当前分镜";
+      else if (JSON.stringify(parsed.plan.panels) === JSON.stringify(shot.keyframePanels)
+        || parsed.plan.visualDescription.trim() === shot.prompt.trim()) failure = "未实质改变镜头表达，不能原样重试";
+      else if (parsed.plan.panels.some((panel) => keyframeSubtitleInstructionIssue(panel.description))) failure = "安全改编四格不得包含字幕";
+      else {
+        const prepared = prepareShotPromptRequest(shot.id, "keyframe");
+        if (!prepared.ok) failure = prepared.error.message;
+        else {
+          const source = blocks[shot.id];
+          const patch = safetyAdaptationPatch(shot, parsed.plan, source?.sourceJobId ?? "", source?.reason ?? "", nowIso());
+          const nextShot = { ...shot, ...patch };
+          const prompt = buildCompositeKeyframePrompt(prepared.request.aspectRatio, parsed.plan.panels)
+            + "\n" + prepared.request.imageReferenceContract + "\n" + safetyPresentationGuard(nextShot);
+          const saved = updateShot(shot.id, { ...patch, keyframePrompt: prompt });
+          if (!saved) failure = "安全改编保存失败";
+          else {
+            // Old media remain available for comparison, but are not the new adapted version.
+            run("UPDATE assets SET selected=0 WHERE shot_id=? AND kind='video' AND selected=1", shot.id);
+            const nextBlocks = { ...blocks }; delete nextBlocks[shot.id];
+            const candidates = { ...state.keyframeCandidates }; delete candidates[shot.id];
+            const retryAttempts = { ...state.retryAttempts };
+            delete retryAttempts[retryKeyFor("generate-keyframes", "keyframe-image", shot.id)];
+            updatePipeline(row, { activeJobId: null, state: { ...state, keyframeBlocks: nextBlocks,
+              keyframeCandidates: candidates, keyframeSafetyAttempts: safetyAttempts, retryAttempts,
+              keyframeRemediationJob: undefined,
+              keyframeHardFailure: state.keyframeHardFailure?.shotId === shot.id ? undefined : state.keyframeHardFailure,
+            }, message: `${shot.code} 已改为非直接伤害的画面表达：${parsed.plan.reason}。原版本已留档；视频提示词待独立重写，新图仍须自检后优选` });
+            return true;
+          }
+        }
+      }
+    }
     else {
       const output = execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "";
       const parsed = parseShotPromptOutput(shot.id, "keyframe", output, execution.job.profileLabel);
@@ -604,7 +679,8 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
         const panels = parsed.result.panels ?? [];
         const changedPanels = JSON.stringify(panels.map((panel) => panel.description.trim()))
           !== JSON.stringify(shot.keyframePanels.map((panel) => panel.description.trim()));
-        if (!changedPanels || panels.length !== 4) failure = "新方案未实质改变四格画面规划，拒绝重复付费生图";
+        if (currentSafetyAdaptation(shot) && directHarmPresentationIssue(panels.map((panel) => panel.description).join("。"))) failure = "重规划恢复了被拒绝的直接伤害表达，保留安全改编闸门";
+        else if (!changedPanels || panels.length !== 4) failure = "新方案未实质改变四格画面规划，拒绝重复付费生图";
         else if (keyframeInputSignature(shot) !== active.inputSignature) failure = "修复任务执行期间分镜输入已改变；旧结果不再适用";
         else {
           const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
@@ -632,31 +708,45 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
         }
       }
     }
-    attempts[active.shotId] = { ...attempts[active.shotId]!, lastError: failure };
+    if (active.kind === "safety") safetyAttempts[active.shotId] = {
+      attempts: safetyAttempts[active.shotId]?.attempts ?? 1, lastError: failure, requiresHuman,
+    };
+    else attempts[active.shotId] = { ...attempts[active.shotId]!, lastError: failure };
     const failedBlock = blocks[active.shotId];
     const nextBlocks = failedBlock ? { ...blocks, [active.shotId]: { ...failedBlock,
       reason: `${failedBlock.reason}；自动重规划未通过：${failure}` } } : blocks;
-    updatePipeline(row, { activeJobId: null, state: { ...state, keyframeBlocks: nextBlocks, keyframeRemediationAttempts: attempts,
+    updatePipeline(row, { activeJobId: null, state: { ...state, keyframeBlocks: nextBlocks, keyframeRemediationAttempts: attempts, keyframeSafetyAttempts: safetyAttempts,
       keyframeRemediationJob: undefined }, message: `${shot?.code ?? "分镜"} 自动重规划未通过：${failure}；保留原输入与关键帧阻断` });
     return true;
   }
 
   const target = Object.values(blocks).find((block) =>
     !["资产覆盖", "场景承接"].includes(block.category)
-    && (attempts[block.shotId]?.attempts ?? 0) < MAX_KEYFRAME_AUTO_REPLANS);
+    && (block.category === IMAGE_SAFETY_CATEGORY
+      ? (safetyAttempts[block.shotId]?.attempts ?? 0) < MAX_IMAGE_SAFETY_ADAPTATIONS
+        && !safetyAttempts[block.shotId]?.requiresHuman
+      : (attempts[block.shotId]?.attempts ?? 0) < MAX_KEYFRAME_AUTO_REPLANS));
   if (!target) return false;
   const shot = getShot(target.shotId);
   if (!shot) return false;
   const prepared = prepareShotPromptRequest(shot.id, "keyframe");
-  const attemptNumber = (attempts[shot.id]?.attempts ?? 0) + 1;
+  const safety = target.category === IMAGE_SAFETY_CATEGORY;
+  const attemptNumber = (safety ? safetyAttempts[shot.id]?.attempts ?? 0 : attempts[shot.id]?.attempts ?? 0) + 1;
   const recordFailure = (reason: string) => {
-    attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber, lastError: reason };
+    if (safety) safetyAttempts[shot.id] = { attempts: attemptNumber, lastError: reason };
+    else attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber, lastError: reason };
     updatePipeline(row, { state: { ...state, keyframeBlocks: { ...blocks, [shot.id]: { ...target,
-      reason: `${target.reason}；自动重规划无法启动：${reason}` } }, keyframeRemediationAttempts: attempts },
+      reason: `${target.reason}；自动重规划无法启动：${reason}` } }, keyframeRemediationAttempts: attempts, keyframeSafetyAttempts: safetyAttempts },
       message: `${shot.code} 自动重规划无法启动：${reason}；保留质量闸门` });
   };
   if (!prepared.ok) { recordFailure(prepared.error.message); return true; }
-  const request = [prepared.request.prompt,
+  const neighbours = listShots(shot.episodeId).filter((candidate) => Math.abs(candidate.ord - shot.ord) === 1);
+  const request = safety ? [prepared.request.prompt,
+    safetyAdaptationInstructions(),
+    `# 模型实际拒绝记录（只作诊断，不得放入新画面）\n${target.reason}`,
+    `# 原先四格（只作改编对照，禁止照抄）\n${JSON.stringify(shot.keyframePanels)}`,
+    `# 前后镜状态（已优选的画面不能擅自推翻）\n${neighbours.map((candidate) => `${candidate.code}：${candidate.prompt}；已优选图=${Boolean(usableSelectedAsset(candidate.id, "image"))}；四格=${JSON.stringify(candidate.keyframePanels)}`).join("\n")}`,
+  ].join("\n\n") : [prepared.request.prompt,
     "# 关键帧硬门禁自动修复（必须真正改变四格内容、机位或状态安排）",
     `${target.shotCode} 上一版已被否决：${keyframeRemediationEvidence(shot.id, target.reason)}`,
     "请重新规划四格的可见主体、机位和逐格状态，使原先冲突的剧情目标都能看见。",
@@ -667,17 +757,20 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
   ].join("\n\n");
   const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
     profileId: config.textProfileId,
-    idempotencyKey: `keyframe-strategy:${row.run_id}:${shot.id}:${target.inputSignature}:${attemptNumber}`,
+    idempotencyKey: `${safety ? "image-safety" : "keyframe-strategy"}:${row.run_id}:${shot.id}:${target.inputSignature}:${attemptNumber}`,
     request: { prompt: request, options: { taskRole: "keyframe-prompt-writing",
-      codexSystemPrompt: prepared.request.systemPrompt,
-      codexOutputSchema: KEYFRAME_PROMPT_OUTPUT_SCHEMA,
+      codexSystemPrompt: safety
+        ? "你是剧情镜头改编员。将已被安全系统拒绝的直接伤害画面实质改为非直接伤害表达，保留主线事实；无法保留时要求人工。不得规避安全系统。严格按给定 schema 输出 JSON。"
+        : prepared.request.systemPrompt,
+      codexOutputSchema: safety ? SAFETY_ADAPTATION_SCHEMA : KEYFRAME_PROMPT_OUTPUT_SCHEMA,
       promptTarget: "keyframe", autoApplyPrompt: false } },
   });
   if (!created.ok) { recordFailure(created.error.message); return true; }
-  attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber };
-  updatePipeline(row, { activeJobId: created.job.id, state: { ...state, keyframeRemediationAttempts: attempts,
-    keyframeRemediationJob: { shotId: shot.id, inputSignature: target.inputSignature, jobId: created.job.id } },
-  message: `${shot.code} 关键帧硬门禁已触发第 ${attemptNumber}/${MAX_KEYFRAME_AUTO_REPLANS} 次自动机位/状态重规划；先执行文本任务，不会原样重复付费生图` });
+  if (safety) safetyAttempts[shot.id] = { attempts: attemptNumber };
+  else attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber };
+  updatePipeline(row, { activeJobId: created.job.id, state: { ...state, keyframeRemediationAttempts: attempts, keyframeSafetyAttempts: safetyAttempts,
+    keyframeRemediationJob: { shotId: shot.id, inputSignature: target.inputSignature, jobId: created.job.id, ...(safety ? { kind: "safety" as const } : {}) } },
+  message: `${shot.code} 已触发第 ${attemptNumber}/${safety ? MAX_IMAGE_SAFETY_ADAPTATIONS : MAX_KEYFRAME_AUTO_REPLANS} 次${safety ? "非直接伤害镜头改编" : "自动机位/状态重规划"}；先执行文本任务，不会原样重复付费生图` });
   return true;
 }
 
@@ -782,12 +875,16 @@ function ensureSucceededJob(job: PipelineJob): void {
       throw new PipelineApiError("JIMENG_SUBMITTED_RESULT_UNRESOLVED",
         `即梦任务 ${job.id} 已提交，回收失败不代表生成失败。请只读核对网页结果并回收原文件；禁止自动重投。${job.error?.message ? `详情：${job.error.message}` : ""}`);
     }
-    throw new PipelineApiError(job.error?.code ?? "PIPELINE_JOB_FAILED", job.error?.message ?? "后台任务失败");
+    const safetyRefusal = ["CODEX_IMAGE_FILE_MISSING", "CODEX_IMAGE_RUN_FAILED"].includes(job.error?.code ?? "")
+      && isSelfHarmExecutionImageRefusal(job.error?.message ?? "");
+    throw new PipelineApiError(safetyRefusal ? "IMAGE_SAFETY_REFUSED" : job.error?.code ?? "PIPELINE_JOB_FAILED", job.error?.message ?? "后台任务失败");
   }
 }
 
 function usableSelectedAsset(shotId: string, kind: "image" | "video") {
   const asset = selectedAssets(shotId, kind);
+  const qc = asset && kind === "image" ? getKeyframeImageQc(asset.id) : null;
+  if (qc && ["failed", "error", "stale"].includes(qc.status) && !keyframeQcAccepted(qc)) return undefined;
   return asset && asset.path && existsSync(asset.path) ? asset : undefined;
 }
 
@@ -1251,7 +1348,8 @@ async function auditAssetBrief(config: EpisodePipelineConfig, item: NonNullable<
   return runAutoReview({
     kind: "asset-brief",
     profileId: reviewProfileFor(config),
-    content: JSON.stringify({ item: { title: item.title, kind: item.kind, category: item.category, itemType: item.itemType }, brief }, null, 2),
+    content: JSON.stringify({ item: { title: item.title, kind: item.kind, category: item.category, itemType: item.itemType }, brief,
+      designFeedback: composeAssetDesignFeedback(item.id).block }, null, 2),
     rubric: [
       "资产设计稿必须继承项目视觉母系统的画风、材质、色彩和世界观。",
       "人物与服装必须保持唯一身份，不得随意改变脸型、年龄、性别、发型或既有服装。",
@@ -1259,6 +1357,7 @@ async function auditAssetBrief(config: EpisodePipelineConfig, item: NonNullable<
       "场景必须描述稳定空间结构，不能绑定只在单镜出现的短暂事件。",
       "生图提示词必须足够完整，包含主体、形体或空间、材质、配色、世界观、画风、构图与展示方式。",
       "负向提示词不得与正向提示词矛盾，不能出现待补充、自行发挥等占位语。",
+      "具体撤下和未解决驳回的造型反馈须落实到设定正文，最新反馈优先，不得恢复已被用户否定的旧造型。含义不明或仅操作性的理由不擅自推断造型。",
     ].join("\n"),
   });
 }
@@ -1342,12 +1441,15 @@ export async function auditAssetImage(config: EpisodePipelineConfig, item: NonNu
   });
 }
 
-async function applyAssetBrief(baseUrl: string, itemId: string, result: any, review?: AutoReviewResult): Promise<void> {
+async function applyAssetBrief(baseUrl: string, itemId: string, result: any, review?: AutoReviewResult, feedbackSignature?: string): Promise<void> {
+  const issue = assetBriefFeedbackIssue(itemId, feedbackSignature);
+  if (issue) throw new PipelineApiError(issue.code, issue.message);
   const item = getAssetItem(itemId);
   let currentSpec: Record<string, unknown> = {};
   try { currentSpec = JSON.parse(item?.specJson || "{}") as Record<string, unknown>; } catch { currentSpec = {}; }
   const approved = approveAssetDesignBrief(itemId, result, {
     approvedBy: "episode-automation",
+    feedbackSignature,
     extraSpec: {
       autoReview: review ? { brief: { ...review, checkedAt: nowIso() } } : currentSpec.autoReview,
     },
@@ -1399,7 +1501,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
           prompt: reviewedPrompt(result.result.prompt, review),
           negativePrompt: reviewedPrompt(result.result.negativePrompt, review, "自动审核负向要求"),
           warnings: [...(result.result.warnings ?? []), ...reviewWarning(review)],
-        }, review);
+        }, review, result.feedbackSignature);
         phases[target.id] = "image";
         updatePipeline(row, { state: { ...clearActiveState(row, state), assetPhases: phases }, message: review.status === "fail" ? `「${target.title}」设计稿已审核并补充修正要求，准备生成候选图` : `已完善「${target.title}」设定，准备生成候选图` });
         return;
@@ -1425,7 +1527,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
       prompt: reviewedPrompt(task.result.prompt, review),
       negativePrompt: reviewedPrompt(task.result.negativePrompt, review, "自动审核负向要求"),
       warnings: [...(task.result.warnings ?? []), ...reviewWarning(review)],
-    }, review);
+    }, review, task.feedbackSignature);
     phases[target.id] = "image";
     updatePipeline(row, {
       activeJobId: null,
@@ -1810,11 +1912,14 @@ async function tickGenerationStage(
       if (blocked.length || waiting.length) {
         if (blocked.length && tickKeyframeStrategyRemediation(row, config, keyframeBlocks)) return;
         const exhausted = blocked.filter((entry) =>
-          (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) >= MAX_KEYFRAME_AUTO_REPLANS);
+          entry.category === IMAGE_SAFETY_CATEGORY
+            ? (state.keyframeSafetyAttempts?.[entry.shotId]?.attempts ?? 0) >= MAX_IMAGE_SAFETY_ADAPTATIONS
+            : (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) >= MAX_KEYFRAME_AUTO_REPLANS);
         updatePipeline(row, {
           status: "attention", activeJobId: null, state: clearActiveState(row, state),
           message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => entry.shotCode).join("、")} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
-          error: { code: "KEYFRAME_REPAIR_REQUIRED", message: "仍有未通过的关键帧镜头；关键帧阶段不得判为完成，也不会进入生视频。" },
+          error: { code: blocked.some((entry) => entry.category === IMAGE_SAFETY_CATEGORY) ? "IMAGE_SAFETY_ADAPTATION_REQUIRED" : "KEYFRAME_REPAIR_REQUIRED",
+            message: "仍有未通过的关键帧镜头；关键帧阶段不得判为完成，也不会进入生视频。" },
         });
         return;
       }
@@ -1903,14 +2008,14 @@ async function tickGenerationStage(
       const reviewProfileId = reviewProfileFor(config, true);
       if (keyframe && reviewProfileId) {
         const currentQc = getKeyframeImageQc(keyframe.id);
-        if (!currentQc || currentQc.status === "stale" || currentQc.report?.version !== "keyframe-image-qc-v3") {
+        if (!currentQc?.manualReview?.valid && (!currentQc || currentQc.status === "stale" || currentQc.report?.version !== "keyframe-image-qc-v3")) {
           updatePipeline(row, { message: `生视频前重新核对 ${shot.code} 与上一镜的关键帧连续性` });
           const qc = await runKeyframeImageQc(shot.id, keyframe.id, { profileId: reviewProfileId, force: true });
-          if (qc.status === "failed" || qc.status === "error") {
+          if (!keyframeQcAccepted(qc)) {
             throw new PipelineApiError("KEYFRAME_CONTINUITY_BLOCKED",
               `${shot.code} 生视频前关键帧连续性未通过：${qc.report?.summary ?? qc.error?.message ?? "请人工检查并重新质检"}`);
           }
-        } else if (currentQc.status === "failed" || currentQc.status === "error") {
+        } else if (!keyframeQcAccepted(currentQc)) {
           throw new PipelineApiError("KEYFRAME_CONTINUITY_BLOCKED",
             `${shot.code} 已优选关键帧的质检未通过：${currentQc.report?.summary ?? currentQc.error?.message ?? "请重新质检"}`);
         }
@@ -2013,7 +2118,7 @@ async function tickGenerationStage(
           });
           return;
         }
-        await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
+        await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`, { selectionSource: "automation" });
         updatePipeline(row, {
           activeJobId: null,
           state: clearActiveState(row, pipelineState(row)),
@@ -2026,13 +2131,19 @@ async function tickGenerationStage(
       const configuredTimeout = Number(getProfile(reviewProfileId)?.config.timeoutMs) || 20 * 60_000;
       const timeoutMs = keyframeQcTimeoutForRetry(configuredTimeout, timeoutRetries);
       const qc = await runKeyframeImageQc(shot.id, candidate.id, { profileId: reviewProfileId, timeoutMs });
-      if (qc.status === "error") {
+      const humanPreferred = usableSelectedAsset(shot.id, "image");
+      if (humanPreferred?.id !== candidate.id && humanPreferred && getKeyframeImageQc(humanPreferred.id)?.manualReview?.valid) {
+        updatePipeline(row, { activeJobId: null, state: clearActiveState(row, pipelineState(row)),
+          message: `${shot.code} 已人工复核并优选另一候选，保留人工决定；本次自动审核不再覆盖` });
+        return;
+      }
+      if (qc.status === "error" && !keyframeQcAccepted(qc)) {
         throw new PipelineApiError(
           qc.error?.code === "KEYFRAME_IMAGE_QC_INVALID" ? "KEYFRAME_IMAGE_QC_INVALID" : "KEYFRAME_IMAGE_QC_ERROR",
           `${shot.code} 关键帧候选已保留，但图片 QC 异常：${qc.error?.message ?? "未知错误"}`,
         );
       }
-      if (qc.status === "failed") {
+      if (qc.status === "failed" && !keyframeQcAccepted(qc)) {
         const hardIssues = qc.report?.hardIssues ?? [];
         const category = keyframeFailureCategory(hardIssues);
         const previousFailure = pipelineState(row).keyframeHardFailure;
@@ -2068,7 +2179,7 @@ async function tickGenerationStage(
       }
     }
   }
-  await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
+  await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`, { selectionSource: "automation" });
   const nextCandidates = { ...(pipelineState(row).keyframeCandidates ?? {}) };
   delete nextCandidates[shot.id];
   const nextState = { ...clearActiveState(row, pipelineState(row)), keyframeCandidates: nextCandidates };
@@ -2076,7 +2187,10 @@ async function tickGenerationStage(
   updatePipeline(row, {
     activeJobId: null,
     state: nextState,
-    message: `${shot.code} ${capability === "image" ? "关键帧总图已通过自动审核并优选" : "视频已自动优选"}`,
+    message: `${shot.code} ${capability === "image"
+      ? getKeyframeImageQc(selectedAssets(shot.id, "image")?.id ?? "")?.manualReview?.valid
+        ? "关键帧总图已人工复核并优选，保留人工决定" : "关键帧总图已通过自动审核并优选"
+      : "视频已自动优选"}`,
   });
 }
 
@@ -2848,11 +2962,26 @@ export function resumeEpisodePipeline(
   // result. Resume must not reject it just because active_job_id was lost.
   const currentShots = listShots(episodeId);
   const preservedBlocks = currentKeyframeBlocks(state, currentShots);
+  const manuallyAcceptedIds = new Set(currentShots.filter((shot) => {
+    const image = usableSelectedAsset(shot.id, "image");
+    return image && getKeyframeImageQc(image.id)?.manualReview?.valid;
+  }).map((shot) => shot.id));
+  const obsoleteRemediation = state.keyframeRemediationJob && manuallyAcceptedIds.has(state.keyframeRemediationJob.shotId);
+  if (obsoleteRemediation) cancelQueuedJob(state.keyframeRemediationJob!.jobId);
+  // 只解绑人工已替代的关键帧任务，不取消运行任务，也不碰已提交的生视频任务。
+  if (row.stage === "generate-keyframes" && activeJobId
+    && ((state.activeAction === "keyframe-image" && manuallyAcceptedIds.has(state.activeTargetId ?? ""))
+      || (obsoleteRemediation && activeJobId === state.keyframeRemediationJob!.jobId))) {
+    cancelQueuedJob(activeJobId);
+    activeJobId = null;
+  }
   const resumedState: PipelineState = { ...scanned.state,
     keyframeBlocks: preservedBlocks, keyframeCandidates: state.keyframeCandidates,
-    keyframeHardFailure: state.keyframeHardFailure,
+    keyframeHardFailure: state.keyframeHardFailure && manuallyAcceptedIds.has(state.keyframeHardFailure.shotId)
+      ? undefined : state.keyframeHardFailure,
     keyframeRemediationAttempts: state.keyframeRemediationAttempts,
-    keyframeRemediationJob: state.keyframeRemediationJob,
+    keyframeSafetyAttempts: state.keyframeSafetyAttempts,
+    keyframeRemediationJob: obsoleteRemediation ? undefined : state.keyframeRemediationJob,
     videoRecovery: state.videoRecovery,
   };
   if (activeJobId) {
@@ -3215,7 +3344,8 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
         && (config.executionMode === "keyframe-gated" || isAutoRepairableKeyframeFailure(code))
         && blockedShot && !usableSelectedAsset(blockedShot.id, "image")) {
         const nextBlocks = { ...currentKeyframeBlocks(state, listShots(latest.episode_id)),
-          [blockedShot.id]: keyframeBlock(blockedShot, state.keyframeHardFailure?.category ?? code, message) };
+          [blockedShot.id]: { ...keyframeBlock(blockedShot, ["IMAGE_SAFETY_REFUSED", "IMAGE_SAFETY_PRESENTATION_INVALID"].includes(code) ? IMAGE_SAFETY_CATEGORY : state.keyframeHardFailure?.category ?? code, message),
+            ...(code === "IMAGE_SAFETY_REFUSED" ? { sourceJobId: latest.active_job_id ?? undefined } : {}) } };
         updatePipeline(latest, {
           status: "running", activeJobId: null,
           state: { ...clearActiveState(latest, state), keyframeBlocks: nextBlocks },

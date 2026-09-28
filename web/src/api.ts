@@ -349,6 +349,12 @@ export type KeyframeImageQc = {
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
+  reviewSignature: string;
+  manualReview: null | {
+    id: string; assetId: string; shotId: string; decision: "approve" | "revoke";
+    reason: string; actor: string; createdAt: string; signature: string; valid: boolean;
+    reviewedQc: { status: string; report: KeyframeImageQc["report"]; error: KeyframeImageQc["error"] };
+  };
 };
 export type VideoIdentityQc = {
   assetId: string;
@@ -1108,6 +1114,9 @@ export const api = {
     call<{ qc: VideoIdentityQc }>("POST", `/api/shots/${shotId}/assets/${assetId}/identity-qc`, { force }),
   runKeyframeImageQc: (shotId: string, assetId: string, force = false) =>
     call<{ qc: KeyframeImageQc }>("POST", `/api/shots/${shotId}/assets/${assetId}/keyframe-qc`, { force }),
+  reviewKeyframeManually: (shotId: string, assetId: string, body: {
+    decision: "approve" | "revoke"; reason: string; confirmed: boolean; expectedSignature: string;
+  }) => call<{ qc: KeyframeImageQc; pipelinePaused: boolean }>("POST", `/api/shots/${shotId}/assets/${assetId}/keyframe-manual-review`, body),
   shotContinuity: (shotId: string) =>
     call<{ continuity: { previousShot: string | null; previousAssetId: string | null; adjacent: boolean; sharedEntities: string[];
       comparisons: { shot: string; assetId: string; entities: string[]; adjacent: boolean }[]; locks: string[];
@@ -1230,6 +1239,7 @@ export const api = {
     call<{
       item: AssetItem; dependencies: AssetDependency[]; candidates: AssetCandidate[];
       rejections: Rejection[]; events: AssetEvent[];
+      designFeedback: { block: string; count: number; truncated: boolean };
       referencedBy: { shotId: string; code: string; title: string; role: string }[];
       generation: { ok: boolean; error?: string; references?: { role: string; path: string }[] };
       preparationWorkflow: null | {

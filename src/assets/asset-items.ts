@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { all, get, newId, nowIso, run } from "../db.ts";
 
 /** 资产种类 */
@@ -140,10 +141,12 @@ export function approveAssetDesignBrief(
     profileLabel?: string;
     [key: string]: unknown;
   },
-  options: { approvedBy?: string; approvalJobId?: string; extraSpec?: Record<string, unknown> } = {},
+  options: { approvedBy?: string; approvalJobId?: string; extraSpec?: Record<string, unknown>; feedbackSignature?: string } = {},
 ): AssetItem | undefined {
   const item = getAssetItem(itemId);
   if (!item || !brief.prompt?.trim()) return undefined;
+  // 用户在后台生成期间补充反馈时，旧结果不得覆盖新的造型要求。
+  if (options.feedbackSignature !== undefined && assetBriefFeedbackIssue(itemId, options.feedbackSignature)) return undefined;
   const now = nowIso();
   const currentSpec = parseSpecRecord(item.specJson);
   const existingWorkflow = assetPreparationWorkflow(item);
@@ -170,6 +173,7 @@ export function approveAssetDesignBrief(
       aiDesignBrief: brief,
       aiDesignProfile: brief.profileLabel ?? "AI 资产设定引擎",
       aiDesignUpdatedAt: now,
+      ...(options.feedbackSignature !== undefined ? { aiDesignFeedbackSignature: options.feedbackSignature } : {}),
       assetPreparationWorkflow: workflow,
     }),
   }, { allowPreparationWorkflowTransition: true });
@@ -598,7 +602,7 @@ export function listRejections(targetType: string, targetId: string): Rejection[
        FROM asset_rejections r
        LEFT JOIN assets a ON a.id = r.asset_id
       WHERE r.target_type = ? AND r.target_id = ?
-      ORDER BY r.created_at DESC`,
+      ORDER BY r.created_at DESC, r.rowid DESC`,
     targetType, targetId,
   ).map((r) => ({
     id: r.id,
@@ -695,9 +699,11 @@ export function composeAvoidBlock(
   targetType: string,
   targetId: string,
   mediaKind?: "image" | "video",
+  options: { since?: string } = {},
 ): { block: string; count: number; truncated: boolean } {
   const active = listRejections(targetType, targetId).filter((r) =>
-    !r.resolved && (!mediaKind || !r.mediaKind || r.mediaKind === mediaKind),
+    !r.resolved && (!mediaKind || !r.mediaKind || r.mediaKind === mediaKind)
+      && (!options.since || r.createdAt >= options.since),
   );
   const unique: string[] = [];
   const seen = new Set<string>();
@@ -809,6 +815,66 @@ export function repairApprovedAssetSelections(): number {
     run("UPDATE asset_items SET updated_at = ? WHERE id = ?", now, row.id);
   }
   return rows.length;
+}
+
+export type AssetDesignFeedback = {
+  block: string;
+  count: number;
+  truncated: boolean;
+  signature: string;
+};
+
+/** 撤下不是驳回候选：保留原图和待审语义，只把人工意见接入造型反馈。 */
+export function composeAssetDesignFeedback(itemId: string): AssetDesignFeedback {
+  const withdrawals = all<{ id: string; reason: string; created_at: string }>(
+    `SELECT id, reason, created_at FROM asset_events
+      WHERE item_id = ? AND action = 'unapproved'
+      ORDER BY created_at DESC, rowid DESC`, itemId,
+  ).filter((event) => event.reason.trim() && ![
+    "撤下正式版",
+    "正式版对应的候选被驳回，自动撤下正式版并退回待生成",
+  ].includes(event.reason.trim()));
+  // 不从 rejected 审计事件恢复理由，否则已取消的驳回又会生效。
+  const feedback = [
+    ...withdrawals.map((event) => ({ id: event.id, reason: event.reason.trim(), at: event.created_at, source: "撤下" })),
+    ...listRejections("asset-item", itemId).filter((r) => !r.resolved && r.reason.trim())
+      .map((r) => ({ id: r.id, reason: r.reason.trim(), at: r.createdAt, source: "驳回" })),
+  ].sort((a, b) => b.at.localeCompare(a.at));
+  const seen = new Set<string>();
+  const unique = feedback.filter((entry) => {
+    const key = entry.reason.replace(/\s+/g, " ");
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const used = unique.slice(0, REJECTION_LIMIT);
+  return {
+    block: used.length ? [
+      "",
+      "【资产造型反馈（人工撤下与未解决驳回，最新在前）】",
+      "具体造型要求优先于旧稿的冲突描述；历史要求冲突时以最新反馈为准。仅操作性或不明确的理由不推断新造型。",
+      ...used.map((entry) => `- [${entry.source}] ${entry.reason}`),
+    ].join("\n") : "",
+    count: used.length,
+    truncated: unique.length > REJECTION_LIMIT,
+    // 全量指纹包含事件身份；即使超出展示限额，反馈变更也不能被旧任务覆盖。
+    signature: createHash("sha256").update(JSON.stringify(feedback)).digest("hex"),
+  };
+}
+
+export const ASSET_BRIEF_FEEDBACK_CHANGED = {
+  code: "ASSET_BRIEF_FEEDBACK_CHANGED",
+  message: "资产撤下或驳回反馈已变化，旧 AI 设定未写回。请重新点击 AI 完善，按最新造型反馈生成。",
+};
+
+/** 兼容旧任务快照；没有指纹且未包含当前反馈的旧结果不能补写。 */
+export function assetBriefFeedbackIssue(itemId: string, signature?: unknown, requestPrompt?: string):
+  typeof ASSET_BRIEF_FEEDBACK_CHANGED | undefined {
+  const current = composeAssetDesignFeedback(itemId);
+  const stale = typeof signature === "string"
+    ? signature !== current.signature
+    : current.count > 0 && !requestPrompt?.includes(current.block);
+  return stale ? ASSET_BRIEF_FEEDBACK_CHANGED : undefined;
 }
 
 export function unapproveAssetItem(
@@ -1017,7 +1083,7 @@ export function composeGenerationPrompt(item: AssetItem): {
   avoidCount: number;
   truncated: boolean;
 } {
-  const avoid = composeAvoidBlock("asset-item", item.id);
+  const avoid = composeAssetDesignFeedback(item.id);
   const isolation = composeIsolationBlock(item.itemType);
   let faceInheritance = "";
   if (item.kind === "character" && item.itemType === "stage-outfit") {

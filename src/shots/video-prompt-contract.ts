@@ -3,6 +3,7 @@ import { fromJson, get } from "../db.ts";
 import { getDrama, getEpisode, getShot, updateShot, type Shot } from "../domain.ts";
 import { listRejections } from "../assets/asset-items.ts";
 import { planShotReferences } from "./reference-plan.ts";
+import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 
 export const VIDEO_PROMPT_VERSION = "video-dynamics-v2";
 export type VideoRepairScope = "motion" | "reference" | "story" | "technical";
@@ -26,6 +27,7 @@ export function videoStoryContext(shot: Shot, aspectRatio: string): string {
   return [
     `# 当前已确认分镜（唯一剧情依据）\n${shot.code}；${shot.durationMs / 1000}秒；比例${aspectRatio}`,
     JSON.stringify(videoStory(shot), null, 2),
+    safetyPresentationGuard(shot),
     "人工确认描述优先于补充字段；发现冲突必须报告，不得恢复旧动作。参考图只确定可见状态，不能凭像素或生图修正记录新增剧情。",
   ].join("\n");
 }

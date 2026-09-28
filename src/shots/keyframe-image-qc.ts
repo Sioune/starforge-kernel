@@ -2,15 +2,16 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { ASSET_DIR, fromJson, get, nowIso, run, toJson } from "../db.ts";
-import { getAsset, getEpisode, getShot, type Asset, type Shot } from "../domain.ts";
-import { getAssetItem } from "../assets/asset-items.ts";
+import { ASSET_DIR, all, db, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
+import { getAsset, getEpisode, getShot, selectAsset, type Asset, type Shot } from "../domain.ts";
+import { getAssetItem, listRejections } from "../assets/asset-items.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { assetContinuityLines } from "../assets/continuity-contract.ts";
 import { invokeText } from "../engine/invoke.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { carriesAdjacentState } from "./scene-continuity.ts";
+import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 
 export type KeyframeImageQcReport = {
   version: "keyframe-image-qc-v2" | "keyframe-image-qc-v3";
@@ -37,7 +38,94 @@ export type KeyframeImageQc = {
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
+  reviewSignature: string;
+  manualReview: KeyframeManualReview | null;
 };
+
+export type KeyframeManualReview = {
+  id: string; assetId: string; shotId: string;
+  decision: "approve" | "revoke"; reason: string; actor: string; createdAt: string;
+  signature: string; valid: boolean;
+  reviewedQc: { status: KeyframeImageQc["status"]; report: KeyframeImageQcReport | null; error: KeyframeImageQc["error"] };
+};
+
+type ManualReviewRow = {
+  id: string; asset_id: string; shot_id: string; decision: "approve" | "revoke";
+  reason: string; actor: string; created_at: string; continuity_signature: string; qc_snapshot_json: string;
+};
+
+export function listKeyframeManualReviews(assetId: string): KeyframeManualReview[] {
+  const asset = getAsset(assetId);
+  const shot = asset?.shotId ? getShot(asset.shotId) : undefined;
+  const signature = asset && shot ? continuityContext(shot, asset).signature : "";
+  const rejected = shot && listRejections("shot", shot.id).some((r) => !r.resolved && r.assetId === assetId);
+  return all<ManualReviewRow>("SELECT * FROM keyframe_manual_reviews WHERE asset_id=? ORDER BY created_at DESC,rowid DESC", assetId)
+    .map((row, index) => ({
+      id: row.id, assetId: row.asset_id, shotId: row.shot_id, decision: row.decision,
+      reason: row.reason, actor: row.actor, createdAt: row.created_at, signature: row.continuity_signature,
+      valid: index === 0 && row.decision === "approve" && row.continuity_signature === signature
+        && Boolean(asset?.path && existsSync(asset.path)) && !rejected,
+      reviewedQc: fromJson(row.qc_snapshot_json, { status: "error" as const, report: null, error: null }),
+    }));
+}
+
+/** AI 通过与人工明确采纳是不同来源，但都可供下游使用。 */
+export function keyframeQcAccepted(qc: KeyframeImageQc | null): boolean {
+  return Boolean(qc && (qc.manualReview?.valid || ["passed", "warning"].includes(qc.status)));
+}
+
+export class KeyframeManualReviewError extends Error {
+  code: string;
+  httpStatus: number;
+  constructor(code: string, message: string, httpStatus = 409) { super(message); this.code = code; this.httpStatus = httpStatus; }
+}
+
+export function reviewKeyframeManually(shotId: string, assetId: string, input: {
+  decision: "approve" | "revoke"; reason: string; confirmed: boolean; expectedSignature: string;
+}): { qc: KeyframeImageQc; pipelinePaused: boolean } {
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    const shot = getShot(shotId);
+    const asset = getAsset(assetId);
+    const dramaId = shot && getEpisode(shot.episodeId)?.dramaId;
+    if (!shot || !asset || asset.kind !== "image" || asset.shotId !== shotId || asset.dramaId !== dramaId) {
+      throw new KeyframeManualReviewError("KEYFRAME_NOT_FOUND", "找不到本分镜的关键帧候选", 404);
+    }
+    if (input.confirmed !== true || !input.reason?.trim() || input.reason.length > 2000) {
+      throw new KeyframeManualReviewError("MANUAL_REVIEW_CONFIRMATION_REQUIRED", "请填写不超过 2000 字的复核理由，并明确确认人工决定", 400);
+    }
+    if (!["approve", "revoke"].includes(input.decision)) throw new KeyframeManualReviewError("MANUAL_REVIEW_INVALID", "无效的人工复核决定", 400);
+    const qc = getKeyframeImageQc(assetId);
+    if (!qc) throw new KeyframeManualReviewError("KEYFRAME_QC_REQUIRED", "本候选没有自动质检记录，可直接人工优选，无需覆盖自动结论");
+    if (!input.expectedSignature || input.expectedSignature !== qc.reviewSignature) {
+      throw new KeyframeManualReviewError("MANUAL_REVIEW_CONTEXT_CHANGED", "图片、剧情或参考关系已变化，请刷新并重新核对后确认");
+    }
+    if (input.decision === "approve") {
+      if (!existsSync(asset.path)) throw new KeyframeManualReviewError("KEYFRAME_FILE_MISSING", "图片文件缺失，不能人工优选");
+      if (listRejections("shot", shotId).some((r) => !r.resolved && r.assetId === assetId)) {
+        throw new KeyframeManualReviewError("ASSET_REJECTED", "此图还有人工驳回记录，请先明确取消驳回，再人工复核");
+      }
+    } else if (!qc.manualReview) {
+      throw new KeyframeManualReviewError("MANUAL_REVIEW_NOT_APPROVED", "当前没有可撤销的人工采纳记录");
+    }
+    const reason = input.reason.trim();
+    // 双击/网络重试不重复写审计；撤销后再采纳仍产生新记录。
+    if (qc.manualReview?.decision !== input.decision || qc.manualReview.signature !== qc.reviewSignature || qc.manualReview.reason !== reason) {
+      run(`INSERT INTO keyframe_manual_reviews
+        (id,asset_id,shot_id,decision,reason,actor,continuity_signature,qc_snapshot_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+        newId("kmr"), assetId, shotId, input.decision, reason, "local-user", qc.reviewSignature,
+        toJson({ status: qc.status, report: qc.report, error: qc.error }), nowIso());
+    }
+    if (input.decision === "approve") selectAsset(shotId, assetId);
+    else run("UPDATE assets SET selected=0 WHERE id=? AND shot_id=?", assetId, shotId);
+    const paused = input.decision === "revoke" && asset.selected
+      ? run(`UPDATE episode_pipelines SET status='paused',message=?,updated_at=? WHERE episode_id=? AND status='running'`,
+        `${shot.code} 人工采纳已撤销；请重新优选后从检查点继续，未自动补图`, nowIso(), shot.episodeId) : undefined;
+    const result = { qc: getKeyframeImageQc(assetId)!, pipelinePaused: Boolean(paused && Number(paused.changes)) };
+    db.exec("COMMIT");
+    return result;
+  } catch (error) { db.exec("ROLLBACK"); throw error; }
+}
 
 type QcRow = {
   asset_id: string; shot_id: string; status: KeyframeImageQc["status"];
@@ -170,6 +258,8 @@ function publicQc(row: QcRow): KeyframeImageQc {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     finishedAt: row.finished_at,
+    reviewSignature: shot && asset ? continuityContext(shot, asset).signature : "",
+    manualReview: listKeyframeManualReviews(row.asset_id)[0] ?? null,
   };
 }
 
@@ -180,6 +270,10 @@ export function getKeyframeImageQc(assetId: string): KeyframeImageQc | null {
 
 /** 最近一次已完成的画面自检；通过的新候选会覆盖旧候选的问题，失效报告不用于返工。 */
 export function latestKeyframeImageQcForPrompt(shotId: string): KeyframeImageQc | null {
+  const preferred = get<{ id: string }>("SELECT id FROM assets WHERE shot_id=? AND kind='image' AND selected=1", shotId);
+  const preferredQc = preferred ? getKeyframeImageQc(preferred.id) : null;
+  // 人工明确采纳的优选图就是当前依据，晚到的其他候选失败报告不能推翻它。
+  if (preferredQc?.manualReview?.valid) return preferredQc;
   const row = get<QcRow>(
     `SELECT q.* FROM keyframe_image_qc q
      JOIN assets a ON a.id=q.asset_id AND a.shot_id=q.shot_id AND a.kind='image'
@@ -255,7 +349,7 @@ export async function runKeyframeImageQc(
   const asset = getAsset(assetId);
   if (!shot || !asset || asset.shotId !== shot.id || asset.kind !== "image") throw new Error("关键帧 QC 的图片或分镜不存在");
   const existing = getKeyframeImageQc(assetId);
-  if (existing && !options.force && ["passed", "warning", "failed"].includes(existing.status)) return existing;
+  if (existing && !options.force && (existing.manualReview?.valid || ["passed", "warning", "failed"].includes(existing.status))) return existing;
   const profileId = options.profileId ?? "text-codex-local";
   const evidence = generationEvidence(asset.id);
   const continuity = continuityContext(shot, asset);
@@ -294,6 +388,7 @@ export async function runKeyframeImageQc(
       : "没有可比较的同实体前序正式关键帧；不得凭空推断跨镜画面一致性已通过。",
     continuity.locks.length ? `本镜资产不可漂移属性：\n${continuity.locks.map((line) => `- ${line}`).join("\n")}。若图中有可见且明确的违背，列为 hardIssues；不能判断尺寸时列 warning。` : "",
     `分镜正文：${shot.prompt}`,
+    safetyPresentationGuard(shot),
     `关键帧提示词：${shot.keyframePrompt}`,
     `四格规划：${JSON.stringify(shot.keyframePanels)}`,
     `本次实际参考图清单：\n${evidence.manifest}`,

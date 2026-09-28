@@ -5,6 +5,7 @@ import { createJob, getJobExecution, type PublicJob } from "../engine/runner.ts"
 import { getProfile } from "../providers/registry.ts";
 import { autoReviewRequest, parseAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { planShotReferences } from "./reference-plan.ts";
+import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { videoFeedbackContext, videoSourceSignature, videoStory } from "./video-prompt-contract.ts";
 
 const AUDIT_VERSION = 2;
@@ -87,6 +88,7 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
       "人物身份、服装、场景和道具须连续，不得串用或新增剧情、人物、物件。附件与图号由系统另配，不要求重复外貌和资产属性。",
       "有效视频问题须转成可执行指令融入正文，不可只附审核投诉。不得引用生图提示词或其修正历史。",
       "没有图像证据时不猜测像素；不得因省略外貌或附件清单误判不合格。",
+      safetyPresentationGuard(shot),
     ].join("\n"),
   });
   const queued = createJob({ capability: "text", targetType: "shot", targetId: shotId, profileId,

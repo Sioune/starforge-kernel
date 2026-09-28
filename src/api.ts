@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { currentSafetyAdaptation, directHarmPresentationIssue, safetyPresentationGuard } from "./shots/image-safety-adaptation.ts";
 import { annotateExisting, executeEpisodeImport, planEpisodeImport } from "./import/episode-import.ts";
 import {
   buildSystemPrompt, buildUserPrompt, extractJson, extractSourceCharacterNames, extractSourceGenericCharacterNames, RESPLIT_OUTPUT_SCHEMA,
@@ -11,6 +12,7 @@ import {
 import {
   addDependency, addRejection, approveAssetDesignBrief, approveAssetItem, assetPreparationWorkflow,
   checkAssetBriefForGeneration, checkDependenciesForGeneration,
+  assetBriefFeedbackIssue, composeAssetDesignFeedback,
   composeAvoidBlock, composeGenerationPrompt, composeIsolationBlock, createAssetItem, deleteAssetItem, deleteRejection,
   stripAvoidBlock,
   getAssetItem, listAssetItems, listAssetsByItem, listDependencies, listRejections,
@@ -92,7 +94,8 @@ import {
   VIDEO_CHARACTER_DUPLICATION_NEGATIVE,
 } from "./shots/reference-plan.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
-import { getKeyframeImageQc, keyframeContinuityPreview, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
+import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, KeyframeManualReviewError,
+  listKeyframeManualReviews, reviewKeyframeManually, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
 import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetStoryIssue, propContinuityLedger, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
 import { lastPanelReference, sceneRelation, setSceneRelation, type SceneRelationMode } from "./shots/scene-continuity.ts";
 import {
@@ -107,7 +110,7 @@ import {
   addShotReference, createDrama, createEpisode, createShot, createShotAsset, createUploadedAsset,
   deleteShot, getAsset, getDrama,
   getEpisode, getShot, hasSelectedAsset, listAssets, listDramas, listEpisodes, listShotReferences, replaceEpisodeShots,
-  listShots, removeShotReference, selectAsset, updateDrama, updateEpisode, updateShot,
+  listShots, removeShotReference, selectAsset, selectedAssets, updateDrama, updateEpisode, updateShot,
 } from "./domain.ts";
 import {
   deleteDramaForManagement, deleteEpisodeForManagement, DramaManagementError, EpisodeManagementError,
@@ -2096,20 +2099,49 @@ api.post("/shots/:id/assets/:assetId/identity-qc", async (c) => {
   return c.json({ ok: qc.status !== "error", qc }, qc.status === "error" ? 502 : 200);
 });
 
-api.post("/shots/:id/assets/:assetId/select", (c) => {
+api.get("/shots/:id/assets/:assetId/keyframe-manual-reviews", (c) => {
+  const asset = getAsset(c.req.param("assetId"));
+  if (!asset || asset.shotId !== c.req.param("id") || asset.kind !== "image") return fail(c as never, 404, "KEYFRAME_NOT_FOUND", "找不到本分镜的关键帧候选");
+  return c.json({ ok: true, reviews: listKeyframeManualReviews(asset.id) });
+});
+
+api.post("/shots/:id/assets/:assetId/keyframe-manual-review", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  if (!body || typeof body !== "object" || typeof body.reason !== "string" || typeof body.expectedSignature !== "string"
+    || (body.decision !== "approve" && body.decision !== "revoke")) {
+    return fail(c as never, 400, "MANUAL_REVIEW_INVALID", "请提供人工决定、复核理由和当前图片上下文");
+  }
+  try {
+    const result = reviewKeyframeManually(c.req.param("id"), c.req.param("assetId"), {
+      decision: body.decision, reason: body.reason, confirmed: body.confirmed === true, expectedSignature: body.expectedSignature,
+    });
+    return c.json({ ok: true, ...result });
+  } catch (error) {
+    if (error instanceof KeyframeManualReviewError) return fail(c as never, error.httpStatus as never, error.code, error.message);
+    throw error;
+  }
+});
+
+api.post("/shots/:id/assets/:assetId/select", async (c) => {
   const shotId = c.req.param("id");
   const assetId = c.req.param("assetId");
+  const asset = getAsset(assetId);
+  if (!asset || asset.shotId !== shotId) return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在或不属于该分镜");
+  const body = await c.req.json().catch(() => ({})) as { selectionSource?: string };
   const rejected = listRejections("shot", shotId).some((r) => !r.resolved && r.assetId === assetId);
   if (rejected) return fail(c as never, 409, "ASSET_REJECTED", "这张候选已驳回，不能继续设为优选；请先解决驳回理由。");
-  const asset = getAsset(assetId);
+  const current = asset.kind === "image" ? selectedAssets(shotId, "image") : undefined;
+  if (body.selectionSource === "automation" && current?.id !== assetId && current && getKeyframeImageQc(current.id)?.manualReview?.valid) {
+    return c.json({ ok: true, preservedManualSelection: true, assetId: current.id });
+  }
   const keyframeQc = asset?.kind === "image" ? getKeyframeImageQc(assetId) : null;
-  if (keyframeQc?.status === "failed") {
+  if (keyframeQc?.status === "failed" && !keyframeQcAccepted(keyframeQc)) {
     return fail(c as never, 409, "KEYFRAME_QC_FAILED", "这张关键帧候选的自动质检硬门禁未通过，不能设为优选。");
   }
-  if (keyframeQc?.status === "error") {
+  if (keyframeQc?.status === "error" && !keyframeQcAccepted(keyframeQc)) {
     return fail(c as never, 409, "KEYFRAME_QC_ERROR", "这张关键帧候选的自动质检异常，请重新质检或人工处理后再优选。");
   }
-  if (keyframeQc?.status === "stale") {
+  if (keyframeQc?.status === "stale" && !keyframeQcAccepted(keyframeQc)) {
     return fail(c as never, 409, "KEYFRAME_QC_STALE", "上一镜关键帧或资产固定属性已变化，请重新质检跨镜连续性后再优选。");
   }
   const ok = selectAsset(shotId, assetId);
@@ -2235,6 +2267,7 @@ api.get("/asset-items/:id", (c) => {
     candidates: listAssetsByItem(item.id),
     rejections: listRejections("asset-item", item.id),
     events: listAssetEvents(item.id),
+    designFeedback: composeAssetDesignFeedback(item.id),
     referencedBy: referencingShots(item.id),
     generation,
     preparationWorkflow: assetPreparationWorkflow(item),
@@ -2328,6 +2361,7 @@ type AssetBriefJobOptions = {
   codexOutputSchema?: unknown;
   assetBriefTask?: boolean;
   assetBriefAttempt?: number;
+  assetBriefFeedbackSignature?: string;
 };
 
 /**
@@ -2347,10 +2381,10 @@ api.post("/asset-items/:id/design-brief", async (c) => {
   if (profile.adapter !== "codex-agent") {
     const written = await writeAssetBrief(item.id, profile.id);
     if (!written.ok) return c.json({ ok: false, error: written.error }, 502);
-    if (!approveAssetDesignBrief(item.id, written.result, { approvedBy: "daily-workflow" })) {
+    if (!approveAssetDesignBrief(item.id, written.result, { approvedBy: "daily-workflow", feedbackSignature: written.feedbackSignature })) {
       return fail(c as never, 409, "ASSET_BRIEF_APPROVAL_FAILED", "AI 资产设定已经生成，但默认审批落库失败");
     }
-    return c.json({ ok: true, mode: "immediate", result: written.result, autoApproved: true });
+    return c.json({ ok: true, mode: "immediate", result: written.result, feedbackSignature: written.feedbackSignature, autoApproved: true });
   }
 
   const prepared = prepareAssetBriefRequest(item.id);
@@ -2360,8 +2394,8 @@ api.post("/asset-items/:id/design-brief", async (c) => {
     targetType: "asset-item",
     targetId: item.id,
     profileId: profile.id,
-    activeTaskKey: `asset-brief:${item.id}:${profile.id}`,
-    idempotencyKey: body.recoveryCycleId ? `remediation-asset-brief:${body.recoveryCycleId}:${item.id}` : undefined,
+    activeTaskKey: `asset-brief:${item.id}:${profile.id}:${prepared.request.feedbackSignature}`,
+    idempotencyKey: body.recoveryCycleId ? `remediation-asset-brief:${body.recoveryCycleId}:${item.id}:${prepared.request.feedbackSignature}` : undefined,
     request: {
       prompt: prepared.request.prompt,
       options: {
@@ -2370,6 +2404,7 @@ api.post("/asset-items/:id/design-brief", async (c) => {
         codexOutputSchema: ASSET_BRIEF_OUTPUT_SCHEMA,
         assetBriefTask: true,
         assetBriefAttempt: 0,
+        assetBriefFeedbackSignature: prepared.request.feedbackSignature,
       },
     },
   });
@@ -2390,6 +2425,8 @@ api.get("/asset-items/:id/design-brief/:jobId", (c) => {
     return fail(c as never, 400, "JOB_NOT_ASSET_BRIEF", "该任务不是资产设定生成任务");
   }
   const job = stored.job;
+  const feedbackIssue = assetBriefFeedbackIssue(item.id, options.assetBriefFeedbackSignature, stored.request.prompt);
+  if (feedbackIssue) return c.json({ ok: true, status: "failed", job, error: feedbackIssue });
   if (job.status === "queued" || job.status === "running") {
     return c.json({ ok: true, status: job.status, job });
   }
@@ -2421,6 +2458,7 @@ api.get("/asset-items/:id/design-brief/:jobId", (c) => {
   if (!approveAssetDesignBrief(item.id, parsed.result, {
     approvedBy: "daily-workflow",
     approvalJobId: job.id,
+    feedbackSignature: composeAssetDesignFeedback(item.id).signature,
   })) {
     return c.json({
       ok: true,
@@ -2429,7 +2467,7 @@ api.get("/asset-items/:id/design-brief/:jobId", (c) => {
       error: { code: "ASSET_BRIEF_APPROVAL_FAILED", message: "AI 资产设定已经生成，但默认审批落库失败" },
     });
   }
-  return c.json({ ok: true, status: "succeeded", job, result: parsed.result, autoApproved: true });
+  return c.json({ ok: true, status: "succeeded", job, result: parsed.result, feedbackSignature: composeAssetDesignFeedback(item.id).signature, autoApproved: true });
 });
 
 // 生成候选
@@ -2465,7 +2503,7 @@ api.post("/asset-items/:id/generate", async (c) => {
     return c.json({ ok: false, error: { code: "UPSTREAM_NOT_APPROVED", message: deps.error }, missing: deps.missing }, 200);
   }
 
-  // 提示词 = 条目提示词 + 未解决的驳回理由
+  // 提示词 = 条目设定 + 撤下/未解决驳回的统一造型反馈。
   const composed = composeGenerationPrompt(item);
   const result = createJob({
     capability: "image",
@@ -2539,7 +2577,7 @@ api.post("/asset-items/:id/unapprove", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { reason?: string };
   const reason = (body.reason ?? "").trim();
   if (!reason) {
-    return fail(c as never, 400, "REASON_REQUIRED", "撤下正式版必须填写理由——这条记录会进入审计时间线。");
+    return fail(c as never, 400, "REASON_REQUIRED", "撤下正式版必须填写理由——将用于下一轮 AI 完善和资产生图，并保留审计记录。");
   }
   const result = unapproveAssetItem(c.req.param("id"), reason);
   if (!result.ok) return fail(c as never, 409, "UNAPPROVE_FAILED", result.error);
@@ -4200,7 +4238,7 @@ api.post("/shots/:id/generate", async (c) => {
   }
   if (capability === "video" && preferredKeyframe) {
     const qc = getKeyframeImageQc(preferredKeyframe.id);
-    if (qc && ["stale", "failed", "error"].includes(qc.status)) {
+    if (qc && ["stale", "failed", "error"].includes(qc.status) && !keyframeQcAccepted(qc)) {
       return fail(c as never, 409, "KEYFRAME_CONTINUITY_BLOCKED",
         `优选关键帧的跨镜质检${qc.status === "stale" ? "已过期" : "未通过"}：${qc.error?.message ?? qc.report?.summary ?? "请重新质检"}`);
     }
@@ -4244,7 +4282,7 @@ api.post("/shots/:id/generate", async (c) => {
     ? compactVideoSafety(referencePlan.characterNames)
     : "";
   const avoidBlock = capability === "image"
-    ? composeAvoidBlock("shot", shot.id, "image").block
+    ? composeAvoidBlock("shot", shot.id, "image", { since: currentSafetyAdaptation(shot)?.changedAt }).block
     : "";
   const continuityLocks = capability === "image"
     ? assetContinuityLines(listShotAssetRefs(shot.id)
@@ -4260,10 +4298,16 @@ api.post("/shots/:id/generate", async (c) => {
         buildImageReferenceContract(allRefs) + continuityBlock +
         (readiness?.visualContract ? `\n${readiness.visualContract}` : "") +
         (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。可改变机位和景别，不得复制上一镜画面或跳过动作。` : "") +
-        (relation?.mode === "review" && relation.source === "inferred" ? `\n【场景承接未证实】${relation.previousShotCode} 与本镜是否同场景尚无可靠证据。本镜按独立镜头设计，不复制上一镜的构图、站位或临时服装状态；同一人物及道具的稳定身份、形制与固定属性仍必须一致。` : "") + avoidBlock
+        (relation?.mode === "review" && relation.source === "inferred" ? `\n【场景承接未证实】${relation.previousShotCode} 与本镜是否同场景尚无可靠证据。本镜按独立镜头设计，不复制上一镜的构图、站位或临时服装状态；同一人物及道具的稳定身份、形制与固定属性仍必须一致。` : "") + avoidBlock + "\n" + safetyPresentationGuard(shot)
       : capability === "video"
         ? promptWithoutManualManifest + videoCharacterCountContract
         : basePrompt;
+
+  // Only an already adapted safety-refused shot gets this lint, not unrelated generation.
+  if (capability === "image" && currentSafetyAdaptation(shot)) {
+    const issue = directHarmPresentationIssue(withLegend);
+    if (issue) return fail(c as never, 409, "IMAGE_SAFETY_PRESENTATION_INVALID", issue);
+  }
 
   const sourceNegativePrompt = body.negativePrompt ?? shot.negativePrompt;
   const negativePrompt = capability === "video"

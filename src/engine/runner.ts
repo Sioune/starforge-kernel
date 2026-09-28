@@ -14,7 +14,7 @@ import type {
 import { mimeForPath, sha256Hex } from "../providers/adapters/shared.ts";
 import { getAsset, getDrama, getEpisode, getShot } from "../domain.ts";
 import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
-import { approveAssetDesignBrief, approveAssetItem, getAssetItem } from "../assets/asset-items.ts";
+import { approveAssetDesignBrief, approveAssetItem, assetBriefFeedbackIssue, composeAssetDesignFeedback, getAssetItem } from "../assets/asset-items.ts";
 import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
 import { applyShotPromptResult } from "../shots/prompt-writer.ts";
 import { spawnSync } from "node:child_process";
@@ -553,8 +553,14 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
     const request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
     const options = request.options as {
       assetBriefTask?: unknown;
+      assetBriefFeedbackSignature?: unknown;
     } | undefined;
     if (options?.assetBriefTask === true) {
+      const issue = assetBriefFeedbackIssue(job.target_id, options.assetBriefFeedbackSignature, request.prompt);
+      if (issue) {
+        failJob(job, issue.code, issue.message);
+        return;
+      }
       const snapshot = fromJson<ProviderProfile>(job.profile_snapshot_json, {
         id: job.profile_id,
         label: job.profile_id,
@@ -571,6 +577,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
         approveAssetDesignBrief(job.target_id, parsed.result, {
           approvedBy: "daily-workflow",
           approvalJobId: job.id,
+          feedbackSignature: composeAssetDesignFeedback(job.target_id).signature,
         });
       }
     }
@@ -626,8 +633,8 @@ function failJob(job: JobRecord, code: string, message: string) {
     now,
     job.id,
   );
-  // 资产条目生成失败时别卡在 generating，退回草稿好让用户改了再试
-  if (job.target_type === "asset-item") {
+  // 资产生成失败退回草稿；过期文字结果不改变目标状态，避免打断后续新生图。
+  if (job.target_type === "asset-item" && code !== "ASSET_BRIEF_FEEDBACK_CHANGED") {
     run(
       "UPDATE asset_items SET status = CASE WHEN status = 'generating' THEN 'draft' ELSE status END, updated_at = ? WHERE id = ?",
       now,
@@ -900,6 +907,13 @@ export async function tick(
     }
 
     let request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+    if (job.target_type === "asset-item" && request.options?.assetBriefTask === true) {
+      const issue = assetBriefFeedbackIssue(job.target_id, request.options.assetBriefFeedbackSignature, request.prompt);
+      if (issue) {
+        failJob(job, issue.code, issue.message);
+        return { did: true, jobId: job.id, status: "failed", detail: issue.message };
+      }
+    }
     const contextHandle = makeContext(profile, job.id, job.drama_id!, log);
     const ctx = contextHandle.context;
     disposeContext = contextHandle.dispose;
@@ -931,6 +945,8 @@ export async function tick(
         const result = await adapter.run(ctx, request);
         if (result.ok) {
           finishSuccess(job, result.output, estimated, result.meta);
+          const completed = getJob(job.id);
+          if (completed?.status === "failed") return { did: true, jobId: job.id, status: "failed", detail: completed.error?.message };
           log(`任务完成 ${job.id}`, { profile: profile.id });
           return { did: true, jobId: job.id, status: "succeeded" };
         }
@@ -969,6 +985,8 @@ export async function tick(
       }
       const out = polled.output.output!;
       finishSuccess(job, out, estimated, { ...polled.meta, ...(polled.output.raw ? {} : {}) });
+      const completed = getJob(job.id);
+      if (completed?.status === "failed") return { did: true, jobId: job.id, status: "failed", detail: completed.error?.message };
       log(`任务完成 ${job.id}`, { profile: profile.id });
       return { did: true, jobId: job.id, status: "succeeded" };
     }

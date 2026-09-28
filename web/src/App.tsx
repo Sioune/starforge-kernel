@@ -2884,7 +2884,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
       await api.unapproveAssetItem(itemId, unapproveReason);
       setUnapproving(false);
       setUnapproveReason("");
-      setNote("已撤下正式版，回到待审；本次操作已记入审计时间线");
+      setNote("已撤下正式版，回到待审；理由已加入下一轮 AI 完善和生图的造型反馈，并保留审计记录");
       reload();
     } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
   };
@@ -2997,7 +2997,7 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
           <div className="asset-brief-copy">
             <span className="prompt-engine-kicker">AI ASSET DIRECTION</span>
             <strong>AI 完善资产设定</strong>
-            <span>新建资产的必经步骤：统一读取视觉母系统、相关分镜、上游资产和历史驳回；完成后默认审批通过，再开放候选生成。</span>
+            <span>新建资产的必经步骤：统一读取视觉母系统、相关分镜、上游资产、人工撤下和未解决驳回；将造型反馈融入新设定，完成后默认审批通过，再开放候选生成。</span>
           </div>
           <label className="asset-generation-engine asset-brief-engine">
             <span>资产设定引擎</span>
@@ -3216,15 +3216,24 @@ function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; reviewJobId?
           <h2 style={{ marginTop: 0 }}>撤下正式版</h2>
           <p className="hint" style={{ marginTop: 0 }}>
             该条目当前已批准。撤下后回到<strong>待审</strong>，不再被下游引用；
-            <strong>理由必填</strong>，并会进入审计时间线。
+            <strong>理由必填</strong>，将指导下一轮 AI 完善和生图，并保留审计记录。
           </p>
           <textarea value={unapproveReason} onChange={(e) => setUnapproveReason(e.target.value)}
-            placeholder="例如：批错了版本 / 需要重新审核 / 与上游设定不符" />
+            placeholder="请写具体造型要求，例如：剑身过长，改为宽厚短剑；服装应为红色而非白色" />
           <div className="row" style={{ marginTop: 10 }}>
             <button className="primary" disabled={!unapproveReason.trim()} onClick={() => void doUnapprove()}>确认撤下</button>
             <button className="ghost" onClick={() => { setUnapproving(false); setUnapproveReason(""); }}>取消</button>
           </div>
         </div>
+      )}
+
+      {(data?.designFeedback?.count ?? 0) > 0 && (
+        <details className="card">
+          <summary>下一轮资产造型反馈（{data!.designFeedback.count}）</summary>
+          <p className="hint">AI 完善与实际生图共用以下反馈，最新反馈优先；已取消的驳回不参与。</p>
+          {data!.designFeedback.truncated && <p className="hint">反馈较多，本轮使用去重后最新 20 条。</p>}
+          <pre style={{ whiteSpace: "pre-wrap" }}>{data!.designFeedback.block.trim()}</pre>
+        </details>
       )}
 
       {/* 审计时间线 */}
@@ -5194,6 +5203,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [videoError, setVideoError] = useState("");
   const [videoAuditRetryJobId, setVideoAuditRetryJobId] = useState("");
   const [keyframeAssetError, setKeyframeAssetError] = useState("");
+  const [keyframeAssetNote, setKeyframeAssetNote] = useState("");
   const [videoAssetError, setVideoAssetError] = useState("");
   const [videoUploadBusy, setVideoUploadBusy] = useState(false);
   const [deletingVideoId, setDeletingVideoId] = useState("");
@@ -5327,6 +5337,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       setKeyframeError("");
       setVideoError("");
       setKeyframeAssetError("");
+      setKeyframeAssetNote("");
       setVideoAssetError("");
       setVideoUploadBusy(false);
       setVideoUploadNote("");
@@ -5864,7 +5875,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     setKeyframeAssetError("");
     try {
       const { qc } = await api.runKeyframeImageQc(shotId, asset.id, true);
-      if (qc.status === "failed" || qc.status === "error") {
+      if (!qc.manualReview?.valid && (qc.status === "failed" || qc.status === "error")) {
         setKeyframeAssetError(qc.report?.summary || qc.error?.message || "关键帧自动质检未通过，请查看硬门禁问题。");
       }
       reload();
@@ -6094,6 +6105,14 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     }
   };
   const rejectingLabel = rejectingAsset?.kind === "video" ? "视频" : "关键帧总图";
+  const safetyAdaptation = useMemo(() => {
+    try {
+      return (JSON.parse(data?.shot.specJson || "{}") as { imageSafetyAdaptation?: {
+        reason: string; narrativeIntent: string; changedAt: string; refusal: string;
+        original: { prompt: string; keyframePrompt: string; videoPrompt: string };
+      } }).imageSafetyAdaptation;
+    } catch { return undefined; }
+  }, [data?.shot.specJson]);
   const jimengStateCopy = jimengTask ? {
     awaiting_browser: {
       title: "即梦任务正在排队",
@@ -6265,6 +6284,19 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       <p className="sub">分镜 #{data?.shot.ord} · 建议时长 {(data?.shot.durationMs ?? 0) / 1000} 秒</p>
       <ErrorLine text={error} />
       <ErrorLine text={promptError} />
+
+      {safetyAdaptation && <div className="card">
+        <h2>生图安全拒绝后的镜头改编</h2>
+        <p>{safetyAdaptation.reason}</p>
+        <p className="hint">保留的剧情作用：{safetyAdaptation.narrativeIntent}。改编于 {safetyAdaptation.changedAt.replace("T", " ").slice(0, 19)}。
+          本次改编采用非直接伤害画面表达，新图仍需自检；视频提示词独立重写。后续人工修改以当前分镜为准。</p>
+        <details><summary>对比改编前版本与模型拒绝记录</summary>
+          <p>原分镜描述</p><pre style={{ whiteSpace: "pre-wrap" }}>{safetyAdaptation.original.prompt}</pre>
+          <p>原关键帧提示词</p><pre style={{ whiteSpace: "pre-wrap" }}>{safetyAdaptation.original.keyframePrompt}</pre>
+          {safetyAdaptation.original.videoPrompt && <><p>原视频提示词</p><pre style={{ whiteSpace: "pre-wrap" }}>{safetyAdaptation.original.videoPrompt}</pre></>}
+          <p>模型拒绝记录</p><pre style={{ whiteSpace: "pre-wrap" }}>{safetyAdaptation.refusal}</pre>
+        </details>
+      </div>}
 
       <div className="card">
         <div className="between"><h2>提示词</h2>
@@ -6745,6 +6777,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           <ErrorLine text={refineError} />
         </div>
       )}
+      {keyframeAssetNote && <p className="hint">{keyframeAssetNote}</p>}
       {grouped.image.length === 0 ? <div className="empty">还没有图。</div> : (
         <div className="assets" style={{ marginBottom: 20 }}>
           {grouped.image.map((a) => (
@@ -6755,6 +6788,15 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               onPick={() => void pick(a)}
               onKeyframeQc={() => void runKeyframeQc(a)}
               keyframeQcBusy={keyframeQcBusy === a.id}
+              onManualReview={async (body) => {
+                setKeyframeAssetError("");
+                const result = await api.reviewKeyframeManually(shotId, a.id, body);
+                setKeyframeAssetNote(body.decision === "approve"
+                  ? "已按人工复核优选，保留 AI 原结论；后续流程采用此图。若流水线已暂停或待处理，请回本集从检查点继续。"
+                  : `已撤销人工采纳${result.pipelinePaused ? "，运行中的流水线已暂停，未自动补图" : ""}。`);
+                window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+                reload(); continuity.reload();
+              }}
               onReject={() => { setRejectingAsset(a); setVideoRepairScope("motion"); setRejectReason(""); setRejectError(""); }}
               onUnreject={() => void cancelRejections(a)}
             />
@@ -6949,6 +6991,7 @@ function JobRow({ job }: { job: Job }) {
 function AssetCard({
   asset, onPick, rejectedReason, onReject, onUnreject, onIdentityQc, identityQcAllowed = true, identityQcBusy = false,
   onKeyframeQc, keyframeQcBusy = false, onDelete, deleteBusy = false,
+  onManualReview,
 }: {
   asset: Asset;
   onPick: () => void;
@@ -6962,11 +7005,38 @@ function AssetCard({
   keyframeQcBusy?: boolean;
   onDelete?: () => void;
   deleteBusy?: boolean;
+  onManualReview?: (body: { decision: "approve" | "revoke"; reason: string; confirmed: boolean; expectedSignature: string }) => Promise<void>;
 }) {
   const [viewing, setViewing] = useState(false);
+  const [manualDecision, setManualDecision] = useState<"approve" | "revoke" | null>(null);
+  const [manualReason, setManualReason] = useState("");
+  const [manualConfirmed, setManualConfirmed] = useState(false);
+  const [manualSignature, setManualSignature] = useState("");
+  const [manualBusy, setManualBusy] = useState(false);
+  const [manualError, setManualError] = useState("");
   const url = `/api/assets/${asset.id}/file`;
   const rejected = Boolean(rejectedReason);
-  const keyframeBlocked = asset.kind === "image" && ["failed", "error", "stale"].includes(asset.keyframeQc?.status ?? "");
+  const manual = asset.keyframeQc?.manualReview;
+  const keyframeBlocked = asset.kind === "image" && !manual?.valid && ["failed", "error", "stale"].includes(asset.keyframeQc?.status ?? "");
+  const beginManual = (decision: "approve" | "revoke") => {
+    setManualDecision(decision); setManualReason(""); setManualConfirmed(false); setManualError("");
+    setManualSignature(asset.keyframeQc?.reviewSignature ?? "");
+  };
+  useEffect(() => {
+    if (!manualDecision || viewing) return;
+    const onEscape = (event: KeyboardEvent) => { if (event.key === "Escape" && !manualBusy) setManualDecision(null); };
+    window.addEventListener("keydown", onEscape);
+    return () => window.removeEventListener("keydown", onEscape);
+  }, [manualDecision, manualBusy, viewing]);
+  const submitManual = async () => {
+    if (!manualDecision || !onManualReview || !manualReason.trim() || !manualConfirmed || manualBusy) return;
+    setManualBusy(true); setManualError("");
+    try {
+      await onManualReview({ decision: manualDecision, reason: manualReason.trim(), confirmed: true, expectedSignature: manualSignature });
+      setManualDecision(null);
+    } catch (error) { setManualError(error instanceof Error ? error.message : String(error)); }
+    finally { setManualBusy(false); }
+  };
   return (
     <>
       <div className={`asset${asset.selected ? " selected" : ""}${asset.kind === "image" ? " clickable" : ""}`}>
@@ -6997,6 +7067,8 @@ function AssetCard({
             {asset.kind === "image" && asset.keyframeQc?.status === "passed" && <span className="tag ok">自动质检通过</span>}
             {asset.kind === "image" && asset.keyframeQc?.status === "warning" && <span className="tag warn">质检通过 · 有提醒</span>}
             {asset.kind === "image" && asset.keyframeQc?.status === "failed" && <span className="tag err">自动质检未通过</span>}
+            {asset.kind === "image" && manual?.valid && <span className="tag ok">人工复核采纳</span>}
+            {asset.kind === "image" && manual?.decision === "approve" && !manual.valid && <span className="tag warn">人工复核已失效</span>}
             {asset.kind === "image" && asset.keyframeQc?.status === "error" && <span className="tag err">自动质检异常</span>}
             {asset.kind === "image" && asset.keyframeQc?.status === "stale" && <span className="tag warn">跨镜质检待更新</span>}
             {asset.kind === "image" && ["pending", "running"].includes(asset.keyframeQc?.status ?? "") && <span className="tag warn">自动质检中</span>}
@@ -7026,6 +7098,15 @@ function AssetCard({
                 {keyframeQcBusy ? "检查中…" : asset.keyframeQc ? "重新质检" : "自动质检"}
               </button>
             )}
+            {asset.kind === "image" && onManualReview && keyframeBlocked && (
+              <button className="primary" style={{ padding: "2px 8px" }} disabled={rejected || manualBusy}
+                title={rejected ? "请先取消人工驳回，再复核此图" : "保留自动结论，由人工明确采纳此图"}
+                onClick={() => beginManual("approve")}>人工复核并优选</button>
+            )}
+            {asset.kind === "image" && onManualReview && manual?.decision === "approve" && (
+              <button className="ghost" style={{ padding: "2px 8px" }} disabled={manualBusy}
+                onClick={() => beginManual("revoke")}>撤销人工采纳</button>
+            )}
             {asset.kind === "video" && onIdentityQc && identityQcAllowed && (
               <button className="ghost" style={{ padding: "2px 8px" }} disabled={identityQcBusy} onClick={onIdentityQc}>
                 {identityQcBusy ? "检查中…" : asset.identityQc ? "重新身份 QC" : "身份 QC"}
@@ -7048,12 +7129,50 @@ function AssetCard({
             {asset.keyframeQc.report?.warnings?.length ? ` 提醒：${asset.keyframeQc.report.warnings.join("；")}` : ""}
           </div>
         )}
+        {asset.kind === "image" && manual && (
+          <div className="hint" style={{ padding: "0 9px 9px", lineHeight: 1.6 }}>
+            {manual.decision === "revoke" ? "人工采纳已撤销" : manual.valid ? "人工决定生效" : "上下文或驳回状态已变化，需重新复核"}
+            ：{manual.reason} · {new Date(manual.createdAt).toLocaleString()}
+            <details><summary>复核时保留的自动结论</summary>
+              {manual.reviewedQc.report?.summary || manual.reviewedQc.error?.message || manual.reviewedQc.status}
+              {manual.reviewedQc.report?.hardIssues?.length ? `；${manual.reviewedQc.report.hardIssues.join("；")}` : ""}
+            </details>
+          </div>
+        )}
         {rejectedReason && (
           <div className="hint" style={{ padding: "0 9px 9px", color: "#e5b567", lineHeight: 1.6 }}>
             驳回理由：{rejectedReason}
           </div>
         )}
       </div>
+      {manualDecision && !viewing && (
+        <div className="management-confirm-backdrop" role="presentation"
+          onMouseDown={(event) => { if (event.target === event.currentTarget && !manualBusy) setManualDecision(null); }}>
+          <form className="management-confirm-dialog" role="dialog" aria-modal="true" aria-labelledby={`manual-qc-${asset.id}`}
+            style={{ maxHeight: "85vh", overflowY: "auto" }}
+            onSubmit={(event) => { event.preventDefault(); void submitManual(); }}>
+            <h2 id={`manual-qc-${asset.id}`}>{manualDecision === "approve" ? "人工复核并优选关键帧" : "撤销人工采纳"}</h2>
+            <p>{manualDecision === "approve"
+              ? "请先查看全图并核对当前剧情、资产和前后镜连续性。确认后此图将作为优选供下游使用，AI 原报告仍保留；输入变化后需重新复核，不会自动替您续跑已暂停的流水线。"
+              : "将取消此图的人工放行及优选。若流水线正在运行，会暂停并保留检查点，不自动补图。"}</p>
+            <p className="hint">自动结论：{asset.keyframeQc?.report?.summary || asset.keyframeQc?.error?.message}
+              {asset.keyframeQc?.report?.hardIssues?.length ? `；${asset.keyframeQc.report.hardIssues.join("；")}` : ""}</p>
+            <button type="button" className="ghost" onClick={() => setViewing(true)}>查看全图</button>
+            <label><span>复核理由（必填）</span>
+              <textarea autoFocus rows={3} maxLength={2000} value={manualReason} disabled={manualBusy}
+                placeholder="例如：已逐格核对，人物与前镜一致，AI 将合法分隔线误判为拼贴" onChange={(event) => setManualReason(event.target.value)} />
+            </label>
+            <label className="row"><input type="checkbox" checked={manualConfirmed} disabled={manualBusy} onChange={(event) => setManualConfirmed(event.target.checked)} />
+              {manualDecision === "approve" ? "我已人工检查并确认采纳此图，了解上述风险" : "我确认撤销人工采纳"}</label>
+            {manualError && <p className="error">{manualError}</p>}
+            <div className="management-confirm-actions">
+              <button type="button" className="ghost" disabled={manualBusy} onClick={() => setManualDecision(null)}>取消</button>
+              <button type="submit" className="primary" disabled={!manualReason.trim() || !manualConfirmed || manualBusy}>
+                {manualBusy ? "保存中…" : manualDecision === "approve" ? "确认人工复核并优选" : "确认撤销"}</button>
+            </div>
+          </form>
+        </div>
+      )}
       {viewing && (
         <Lightbox
           url={url}

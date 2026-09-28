@@ -248,6 +248,21 @@ CREATE TABLE IF NOT EXISTS keyframe_image_qc (
 CREATE INDEX IF NOT EXISTS idx_keyframe_image_qc_shot
   ON keyframe_image_qc (shot_id, status, updated_at DESC);
 
+-- 人工复核单独留痕，不把 AI 的失败报告改写成通过；决定仅对当时的图与连续性上下文生效。
+CREATE TABLE IF NOT EXISTS keyframe_manual_reviews (
+  id TEXT PRIMARY KEY,
+  asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  shot_id TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  decision TEXT NOT NULL CHECK(decision IN ('approve','revoke')),
+  reason TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  continuity_signature TEXT NOT NULL,
+  qc_snapshot_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_keyframe_manual_reviews_asset
+  ON keyframe_manual_reviews (asset_id, created_at DESC);
+
 -- 分镜参考资产
 CREATE TABLE IF NOT EXISTS shot_references (
   id         TEXT PRIMARY KEY,

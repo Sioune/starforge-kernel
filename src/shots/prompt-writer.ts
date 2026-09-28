@@ -10,6 +10,7 @@ import { shotCognitionPromptBlock } from "../cognition/character-cognition.ts";
 import { sanitizeStyleAgainstContract } from "./style-guard.ts";
 import { FIXED_KEYFRAME_PANELS, panelsFromKeyframePrompt } from "./keyframe-panels.ts";
 import { latestKeyframeImageQcForPrompt } from "./keyframe-image-qc.ts";
+import { currentSafetyAdaptation, safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { compactVideoSafety, stripVideoSystemBlocks, videoFeedbackContext, videoSourceSignature, videoStoryContext, videoPromptStamp } from "./video-prompt-contract.ts";
 
 /**
@@ -142,7 +143,7 @@ function shotContext(shot: Shot, aspectRatio: string): string {
       narration?: { line: string; startSec: number; endSec: number; purpose?: string }[];
     };
     if (spec.manualPrompt) {
-      lines.push("当前人工确认版本（唯一事实来源，最高优先级）：");
+      lines.push(currentSafetyAdaptation(shot) ? "当前安全改编的可见分镜版本（原版另行留档）：" : "当前人工确认版本（唯一事实来源，最高优先级）：");
       lines.push(spec.manualPrompt);
       lines.push("以下结构化字段仅用于补充人工确认版未提及的信息；任何冲突内容以人工确认版为准，旧台词、旧动作和旧镜头措辞必须全部丢弃。");
     }
@@ -356,7 +357,7 @@ function validateKeyframePanelsNoSubtitles(panels: ShotPanel[]): string | undefi
  * 也不会影响真正提交给生图供应商的内容。最终契约永远是：
  * 一张图片、2×2 四格、四格顺序固定、整体比例与成片一致。
  */
-function buildCompositeKeyframePrompt(aspectRatio: string, panels: ShotPanel[]): string {
+export function buildCompositeKeyframePrompt(aspectRatio: string, panels: ShotPanel[]): string {
   return [
     "只生成一张完整的图片，不要生成四张独立图片、不要输出图片组或拼贴预览。",
     `画布整体比例固定为 ${aspectRatio}，采用严格的 2×2 等分四宫格排版；每格也保持 ${aspectRatio} 比例，四格之间用细白线分隔。`,
@@ -588,7 +589,12 @@ export type PreparedShotPromptRequest = {
 /** 把最近一次有效画面自检转成返工输入；报告只描述旧图缺陷，不代表新图已通过。 */
 export function keyframeQcFeedbackBlock(shotId: string): string {
   const qc = latestKeyframeImageQcForPrompt(shotId);
-  if (!qc || qc.status === "passed" || qc.status === "stale" || !qc.report) return "";
+  if (!qc || qc.manualReview?.valid || qc.status === "passed" || qc.status === "stale" || !qc.report) return "";
+  const shot = getShot(shotId);
+  const adaptation = shot && currentSafetyAdaptation(shot);
+  // Older v2 reports have no source signature; their old direct-action requirements
+  // must also stop applying after a genuine visual revision.
+  if (adaptation && (qc.finishedAt ?? qc.updatedAt) <= adaptation.changedAt) return "";
   const report = qc.report;
   const issues = [
     ...report.hardIssues.map((issue) => `- 必须修正：${issue.trim()}`),
@@ -684,8 +690,10 @@ export function prepareShotPromptRequest(
   const drama = episode ? getDrama(episode.dramaId) : undefined;
   const aspectRatio = drama?.aspectRatio ?? "3:4";
   const assets = assetContext(shotId);
-  const cognitionBlock = target === "keyframe" ? shotCognitionPromptBlock(shot) : "";
-  const avoidBlock = target === "keyframe" ? composeAvoidBlock("shot", shotId, "image").block : "";
+  const adapted = currentSafetyAdaptation(shot);
+  // Pre-adaptation character/action directives may demand the refused action again.
+  const cognitionBlock = target === "keyframe" && !adapted ? shotCognitionPromptBlock(shot) : "";
+  const avoidBlock = target === "keyframe" ? composeAvoidBlock("shot", shotId, "image", { since: adapted?.changedAt }).block : "";
   const qcFeedbackBlock = target === "keyframe" ? keyframeQcFeedbackBlock(shotId) : "";
   const imageReferenceContract = target === "keyframe"
     ? buildImageReferenceContract(planShotReferences(shotId, "image").references)
@@ -734,6 +742,7 @@ export function prepareShotPromptRequest(
   ].filter(Boolean).join("\n") : [
     productionContractContext(drama), "# 本镜内容", shotContext(shot, aspectRatio),
     "# 本镜已挂载的资产", assets.text, cognitionBlock, imageReferenceContract, avoidBlock, qcFeedbackBlock,
+    safetyPresentationGuard(shot),
     "# 任务\n逐格写清四个连续状态，汇总一张2×2关键帧总图。",
   ].filter(Boolean).join("\n");
 
@@ -818,7 +827,7 @@ export function parseShotPromptOutput(
     }
     const rawPrompt = buildCompositeKeyframePrompt(context.aspectRatio, normalized.panels)
       + context.cognitionBlock + context.imageReferenceContract + context.avoidBlock
-      + (keyframeQcFeedbackOverride ?? context.keyframeQcFeedbackBlock);
+      + (keyframeQcFeedbackOverride ?? context.keyframeQcFeedbackBlock) + "\n" + safetyPresentationGuard(context.shot);
     const prompt = sanitizeShotPromptStyle(context.shot, rawPrompt);
     // 外部后台通路会先自动写回，之后页面仍会轮询同一任务。自身写回会使旧 QC 签名失效，
     // 因此允许“当前已保存的正是本任务结果”；其它已变更的自检一律拦截旧任务。

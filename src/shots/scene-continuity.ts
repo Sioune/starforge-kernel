@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { ASSET_DIR, fromJson, get, toJson } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Asset, type Shot } from "../domain.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
-import { getKeyframeImageQc } from "./keyframe-image-qc.ts";
+import { getKeyframeImageQc, keyframeQcAccepted } from "./keyframe-image-qc.ts";
 
 export type SceneRelationMode = "continuous" | "same-location" | "new-scene" | "review";
 export type SceneRelation = {
@@ -120,15 +120,15 @@ export function sceneRelation(shotId: string): SceneRelation | null {
   const mode = validOverride ? override!.mode! : inferred.mode;
   const asset = mode === "continuous" ? selectedAssets(previous.id, "image") : undefined;
   const qc = asset ? getKeyframeImageQc(asset.id) : null;
-  const ready = mode !== "continuous" || Boolean(asset?.path && existsSync(asset.path) && qc?.report?.version === "keyframe-image-qc-v3"
-    && ["passed", "warning"].includes(qc.status));
+  const ready = mode !== "continuous" || Boolean(asset?.path && existsSync(asset.path)
+    && (qc?.manualReview?.valid || (qc?.report?.version === "keyframe-image-qc-v3" && keyframeQcAccepted(qc))));
   const reason = mode === "review"
     ? validOverride
       ? "人工标记待复核；确认镜头关系前暂停生成"
       : "自动判断证据不足：按独立镜头生成，不注入上一镜 Last；公共人物和道具仍交由可用质检或人工质量闸门对照"
     : mode !== "continuous" ? "不要求上一镜 Last 生图参考"
     : !asset ? "上一镜尚未优选关键帧" : !asset.path || !existsSync(asset.path) ? "上一镜优选图文件缺失"
-      : !qc || !["passed", "warning"].includes(qc.status) ? "上一镜优选图尚未通过有效质检" : "上一镜 Last 已可作为生图参考";
+      : !qc || !keyframeQcAccepted(qc) ? "上一镜优选图尚未通过有效质检或人工复核" : "上一镜 Last 已可作为生图参考";
   return {
     mode, source: validOverride ? "manual" : "inferred", previousShotId: previous.id, previousShotCode: previous.code,
     evidence: validOverride ? [override!.note?.trim() || "人工指定", ...inferred.evidence] : inferred.evidence,

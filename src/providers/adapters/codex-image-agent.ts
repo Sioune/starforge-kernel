@@ -1,4 +1,5 @@
 import { Codex, type ModelReasoningEffort, type UserInput } from "@openai/codex-sdk";
+import { isSelfHarmExecutionImageRefusal, missingCodexImageError } from "../image-safety-refusal.ts";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -259,15 +260,15 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
     if (!threadId) {
       return { ok: false, error: { code: "CODEX_IMAGE_THREAD_MISSING", message: "Codex 生图任务没有返回线程 ID" } };
     }
+    // A partial/stale file is not a successful result if the provider explicitly refused.
+    if (isSelfHarmExecutionImageRefusal(turn.finalResponse ?? "")) {
+      return { ok: false, error: missingCodexImageError(threadId, turn.finalResponse ?? "") };
+    }
     const generatedPath = newestGeneratedImage(threadId);
     if (!generatedPath) {
       return {
         ok: false,
-        error: {
-          code: "CODEX_IMAGE_FILE_MISSING",
-          message: `Codex 已结束，但没有在 generated_images/${threadId} 找到图片。${turn.finalResponse ? ` Codex 返回：${turn.finalResponse.slice(0, 240)}` : ""}`,
-          retryable: false,
-        },
+        error: missingCodexImageError(threadId, turn.finalResponse ?? ""),
       };
     }
     const bytes = readFileSync(generatedPath);
@@ -295,6 +296,9 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
     };
   } catch (error) {
     const timedOut = ctx.signal.aborted;
+    if (!timedOut && isSelfHarmExecutionImageRefusal(String(error))) {
+      return { ok: false, error: missingCodexImageError("", String(error)) };
+    }
     return {
       ok: false,
       error: {

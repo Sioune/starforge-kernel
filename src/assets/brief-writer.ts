@@ -2,7 +2,8 @@ import { invokeText } from "../engine/invoke.ts";
 import { getDrama, getEpisode, getShot } from "../domain.ts";
 import { getProfile } from "../providers/registry.ts";
 import {
-  composeAvoidBlock,
+  assetBriefFeedbackIssue,
+  composeAssetDesignFeedback,
   getAssetItem,
   listAssetItems,
   listDependencies,
@@ -74,6 +75,7 @@ export const ASSET_BRIEF_SYSTEM_PROMPT = `你是影视美术指导与 AI 资产�
 5. negativePrompt 只写需要排除的画面内容；不要与正向提示词互相矛盾。
 6. 不修改资产名称、分类和类型。输出只用于人工审核，不直接生图或写库。
 7. 道具的 consistencyRules 必须写出形体比例、持握/人体相对尺度、不可变部位和材质；来源无法确定绝对尺寸时不得编造厘米数，应在 warnings 提醒人工锁定尺寸。
+8. 必须吸收人工撤下和未解决驳回的具体造型反馈：将问题转成可执行的正向形体、比例、材质、配色和一致性约束，融入 prompt 与相关设定正文，并删除旧稿中冲突的描述；negativePrompt 排除明确错误，不得只把投诉附在 warnings 或末尾。历史要求冲突以最新反馈为准；仅操作性或含义不明的理由写入 warnings，不凭空改造型或剧情。
 
 # 输出
 只输出 JSON，不要解释，不要 Markdown 代码围栏；顶层字段名与类型以用户消息里的「输出格式」为准。`;
@@ -250,7 +252,7 @@ export function parseAssetBriefOutput(text: string, profileLabel?: string):
 
 /** 同一份上下文供外部 API 与 Codex 使用，通道不参与业务规则。 */
 export function prepareAssetBriefRequest(itemId: string):
-  | { ok: true; request: { prompt: string; systemPrompt: string; outputSchema: unknown } }
+  | { ok: true; request: { prompt: string; systemPrompt: string; outputSchema: unknown; feedbackSignature: string } }
   | { ok: false; error: { code: string; message: string } } {
   const item = getAssetItem(itemId);
   if (!item) return { ok: false, error: { code: "ITEM_NOT_FOUND", message: "资产条目不存在" } };
@@ -283,7 +285,7 @@ export function prepareAssetBriefRequest(itemId: string):
     ].filter(Boolean).join("\n");
   }).join("\n") || "（尚未被任何分镜引用，只能依据当前条目与视觉母系统完善）";
 
-  const avoid = composeAvoidBlock("asset-item", item.id).block || "（没有历史驳回要求）";
+  const feedback = composeAssetDesignFeedback(item.id);
   const prompt = [
     "# 项目与资产",
     `漫剧：${drama?.title ?? "全局共享资产"}`,
@@ -305,16 +307,17 @@ export function prepareAssetBriefRequest(itemId: string):
     "# 实际出现的分镜与剧情语境",
     shotContext,
     "",
-    "# 历史驳回与必须规避",
-    avoid,
+    "# 资产造型反馈：人工撤下与未解决驳回",
+    feedback.block || "（没有资产造型反馈）",
     "",
     "# 任务",
     "在不改变剧情事实的前提下，补齐这一资产的稳定视觉身份、美术方向、材质配色、适用氛围和跨镜一致性规则，并给出可直接生图的正向与负向提示词。",
+    "造型反馈必须融入正向提示词、稳定视觉身份和一致性规则，替换旧稿中的冲突描述，不能只追加投诉或写在 warnings 中。含义不明或仅操作性的理由请提示风险，不推断新的造型。",
     "",
     "# 输出格式（必须严格遵守）",
     ASSET_BRIEF_OUTPUT_CONTRACT,
   ].filter(Boolean).join("\n");
-  return { ok: true, request: { prompt, systemPrompt: ASSET_BRIEF_SYSTEM_PROMPT, outputSchema: ASSET_BRIEF_OUTPUT_SCHEMA } };
+  return { ok: true, request: { prompt, systemPrompt: ASSET_BRIEF_SYSTEM_PROMPT, outputSchema: ASSET_BRIEF_OUTPUT_SCHEMA, feedbackSignature: feedback.signature } };
 }
 
 /** 校验失败后的修正指令；后台 Codex 通道与外部 API 通道共用同一套说法。 */
@@ -328,7 +331,7 @@ export function repairAssetBriefPrompt(issue: string): string {
 }
 
 export async function writeAssetBrief(itemId: string, profileId: string): Promise<
-  | { ok: true; result: AssetDesignBrief }
+  | { ok: true; result: AssetDesignBrief; feedbackSignature: string }
   | { ok: false; error: { code: string; message: string } }
 > {
   const prepared = prepareAssetBriefRequest(itemId);
@@ -345,9 +348,11 @@ export async function writeAssetBrief(itemId: string, profileId: string): Promis
     configOverrides: { maxTokens },
   });
   const invoked = await attempt(prepared.request.prompt);
+  const issue = assetBriefFeedbackIssue(itemId, prepared.request.feedbackSignature);
+  if (issue) return { ok: false, error: issue };
   if (!invoked.ok) return invoked;
   const parsed = parseAssetBriefOutput(invoked.text, invoked.profileLabel);
-  if (parsed.ok) return parsed;
+  if (parsed.ok) return { ...parsed, feedbackSignature: prepared.request.feedbackSignature };
   // 外部 API 拿不到强 schema，模型仍可能跑偏；照后台通道的做法自动修正一次，
   // 避免「AI 完善并自动批准」在第一轮格式不合格时直接失败。
   const retry = await attempt([
@@ -356,7 +361,9 @@ export async function writeAssetBrief(itemId: string, profileId: string): Promis
     repairAssetBriefPrompt(parsed.error.message),
     "顶层键名与类型必须严格符合上文「输出格式」，不要再嵌套对象。",
   ].join("\n"));
+  const retryIssue = assetBriefFeedbackIssue(itemId, prepared.request.feedbackSignature);
+  if (retryIssue) return { ok: false, error: retryIssue };
   if (!retry.ok) return retry;
   const reparsed = parseAssetBriefOutput(retry.text, retry.profileLabel);
-  return reparsed.ok ? reparsed : parsed;
+  return reparsed.ok ? { ...reparsed, feedbackSignature: prepared.request.feedbackSignature } : parsed;
 }
