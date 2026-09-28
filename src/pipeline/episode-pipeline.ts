@@ -45,6 +45,7 @@ import { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATE
 import { activeVideoFeedback, videoFeedbackContext, videoPromptReadiness, videoSourceSignature, videoStory } from "../shots/video-prompt-contract.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
+import { recoverVideoPromptJob, videoPromptTransportFailure, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
   generateAssemblySubtitles,
@@ -143,6 +144,8 @@ type PipelineResumeAudit = {
 };
 type PipelineState = {
   videoPromptRepairs?: Record<string, { sourceSignature: string; attempts: number; feedback: string }>;
+  videoPromptWorkflows?: Record<string, { id: string; jobId?: string; phase: "writing" | "audit" | "saving" }>;
+  videoPromptTransportRetry?: { attempts: number; retryAt: string; code: string; message: string };
   activeAction?: string;
   activeTargetId?: string;
   /** 视频已生成但尚未通过人物身份 QC 时的候选产物。 */
@@ -392,16 +395,28 @@ async function apiCall<T>(
   options: { timeoutMs?: number } = {},
 ): Promise<T> {
   const timeoutMs = Math.max(5_000, options.timeoutMs ?? 90_000);
-  const response = await fetch(`${baseUrl}${path}`, {
-    method,
-    headers: body === undefined ? {} : { "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  const payload = await response.json().catch(() => null) as {
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: body === undefined ? {} : { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
+    const timedOut = error instanceof Error && /TimeoutError|AbortError/u.test(error.name);
+    throw new PipelineApiError(timedOut ? "PIPELINE_API_TIMEOUT" : "PIPELINE_API_NETWORK",
+      `${method} ${path} 本机接口${timedOut ? "等待超时" : "连接失败"}：${error instanceof Error ? error.message : String(error)}${cause?.code ? ` (${cause.code})` : ""}`);
+  }
+  const payload = await response.json().catch(() => {
+    throw new PipelineApiError(response.ok ? "PIPELINE_API_INVALID_RESPONSE" : `HTTP_${response.status}`,
+      `${method} ${path} 本机接口未返回完整 JSON（${response.status}）`);
+  }) as {
     ok?: boolean;
     error?: { code?: string; message?: string };
   } | null;
+  if (!payload || typeof payload !== "object") throw new PipelineApiError("PIPELINE_API_INVALID_RESPONSE", `${method} ${path} 本机接口返回空结果`);
   if (!response.ok || payload?.ok === false) {
     throw new PipelineApiError(
       payload?.error?.code ?? `HTTP_${response.status}`,
@@ -476,11 +491,13 @@ function clearActiveState(row: PipelineRow, state: PipelineState): PipelineState
   delete next.videoRecovery;
   delete next.videoSelectionRetryAt;
   delete next.keyframeQcRetryAt;
+  delete next.videoPromptTransportRetry;
   return next;
 }
 
 const MAX_TARGET_RETRIES = 3;
 const MAX_VIDEO_PROMPT_REWRITES = 2;
+const MAX_VIDEO_PROMPT_TRANSPORT_RETRIES = 8;
 /** 同一轮流水线最多两次重新规划；每次必须真正改写四格输入才可再次付费生图。 */
 const MAX_KEYFRAME_AUTO_REPLANS = 2;
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
@@ -1649,6 +1666,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
 /** Video text review is a rewrite/review loop, never an append-and-submit shortcut. */
 async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
   const state = pipelineState(row);
+  if (state.videoPromptTransportRetry && Date.parse(state.videoPromptTransportRetry.retryAt) > Date.now()) return;
   const shots = listShots(row.episode_id).filter((shot) => !usableSelectedAsset(shot.id, "video"));
   const repairs = { ...(state.videoPromptRepairs ?? {}) };
   const sourceOf = (shot: Shot) => videoSourceSignature(shot, config.jimengModel ?? "");
@@ -1668,7 +1686,26 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
     } else advance(row, "generate-videos", "视频独立提示词已完成审核；开始逐镜生成视频");
     return;
   }
+  const feedback = repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id].feedback : "";
+  const prepared = prepareShotPromptRequest(shot.id, "video", {
+    videoModel: config.jimengModel, videoProfileId: config.videoProfileId, reviewFeedback: feedback,
+  });
+  if (!prepared.ok) throw new PipelineApiError(prepared.error.code, prepared.error.message);
+  const workflowId = videoPromptWorkflowId(row.run_id, shot.id, prepared.request.videoSourceSignature,
+    repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id].attempts : 0);
+  const checkpoint = (phase: "writing" | "audit" | "saving", jobId = row.active_job_id): boolean => {
+    const latest = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.id);
+    if (!latest || latest.status !== "running" || latest.run_id !== row.run_id) return false;
+    const fresh = pipelineState(latest);
+    updatePipeline(latest, { activeJobId: jobId, state: { ...fresh,
+      activeAction: "video-prompt", activeTargetId: shot.id,
+      videoPromptWorkflows: { ...fresh.videoPromptWorkflows, [shot.id]: { id: workflowId, jobId: jobId ?? undefined, phase } },
+    } });
+    row = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.id)!;
+    return true;
+  };
   const finish = async (result: { prompt: string; sourceSignature?: string; referenceManifest?: string }) => {
+    if (!checkpoint("audit")) return;
     const current = getShot(shot.id)!;
     // An asynchronous audit must not accept a result for replaced references/story.
     const source = sourceOf(current);
@@ -1688,6 +1725,7 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
       return;
     }
     const latest = getShot(shot.id)!;
+    if (!checkpoint("saving")) return;
     await apiCall(baseUrl, "PATCH", `/api/shots/${shot.id}`, {
       videoPrompt: result.prompt, videoPromptModel: config.jimengModel ?? "",
       videoPromptSourceSignature: result.sourceSignature, videoPromptReferenceManifest: result.referenceManifest,
@@ -1698,28 +1736,45 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
       repairs[shot.id] = { sourceSignature: source, attempts: previous?.sourceSignature === source ? previous.attempts + 1 : 1,
         feedback: [review.feedback, ...review.issues].filter(Boolean).join("；") };
     } else delete repairs[shot.id];
+    const workflows = { ...pipelineState(row).videoPromptWorkflows };
+    delete workflows[shot.id];
     updatePipeline(row, { activeJobId: null,
-      state: { ...clearActiveState(row, pipelineState(row)), videoPromptRepairs: repairs },
+      state: { ...clearActiveState(row, pipelineState(row)), videoPromptRepairs: repairs, videoPromptWorkflows: workflows },
       message: review.status === "fail" ? `${shot.code} 审核未通过，将吸收意见重写并复审，不追加意见直接生视频`
         : `${shot.code} 视频动态提示词已完成${review.status === "pass" ? "并通过复审" : "（自动审核已关闭）"}` });
   };
   if (!row.active_job_id) {
     const mode = assertPipelineTextRoute(config);
-    const queued = await apiCall<any>(baseUrl, "POST", `/api/shots/${shot.id}/write-prompt${mode === "codex" ? "/codex" : ""}`, {
-      target: "video", profileId: config.textProfileId, videoModel: config.jimengModel,
-      videoProfileId: config.videoProfileId,
-      pipelineTextReview: true,
-      reviewFeedback: repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id].feedback : undefined,
-    });
-    if (queued.prompt) { await finish(queued); return; }
-    setActiveJob(row, activeJobIdFrom(queued), "video-prompt", shot.id, `正在独立编写 ${shot.code} 视频提示词`);
-    return;
+    const existing = recoverVideoPromptJob({ shotId: shot.id, profileId: config.textProfileId, workflowId,
+      sourceSignature: prepared.request.videoSourceSignature, manifest: prepared.request.videoReferenceManifest,
+      model: prepared.request.videoModel, feedback, notBefore: row.created_at });
+    if (existing) {
+      if (!checkpoint("writing", existing)) return;
+      updatePipeline(row, { message: `${shot.code} 已接回原视频提示词任务，将继续原审核/保存，不重新写作` });
+    } else {
+      // POST已执行但响应丢失时，这个永久工作流键及本地检索都会复用原结果。
+      if (!checkpoint("writing", null)) return;
+      const queued = await apiCall<any>(baseUrl, "POST", `/api/shots/${shot.id}/write-prompt${mode === "codex" ? "/codex" : ""}`, {
+        target: "video", profileId: config.textProfileId, videoModel: config.jimengModel,
+        videoProfileId: config.videoProfileId, pipelineTextReview: true,
+        videoPromptWorkflowId: workflowId, reviewFeedback: feedback || undefined,
+      });
+      if (queued.prompt) { await finish(queued); return; }
+      if (!checkpoint("writing", activeJobIdFrom(queued))) return;
+      updatePipeline(row, { message: `正在独立编写 ${shot.code} 视频提示词` });
+      return;
+    }
   }
   const task = await apiCall<any>(baseUrl, "GET", `/api/shots/${shot.id}/write-prompt/codex/${row.active_job_id}`);
+  if (pipelineState(row).videoPromptTransportRetry) {
+    const fresh = pipelineState(row); delete fresh.videoPromptTransportRetry;
+    updatePipeline(row, { state: fresh, message: `${shot.code} 本机连接已恢复；继续原写作/审核任务` });
+    row = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.id)!;
+  }
   if (task.status === "queued" || task.status === "running") return;
   if (task.status === "retrying") { setActiveJob(row, activeJobIdFrom(task), "video-prompt", shot.id, task.note); return; }
   if (task.status !== "succeeded" || !task.result?.prompt) {
-    if (task.error?.message?.includes("写作期间")) {
+    if (task.error?.code === "VIDEO_PROMPT_SOURCE_CHANGED" || task.error?.message?.includes("写作期间")) {
       updatePipeline(row, { activeJobId: null, state: clearActiveState(row, state), message: `${shot.code} 依据变化，重新发起文字写作` });
       return;
     }
@@ -3376,6 +3431,25 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     const previousAttempts = key ? state.retryAttempts?.[key]?.attempts ?? 0 : 0;
     const nextAttempts = previousAttempts + 1;
 
+    // 视频文字链的技术恢复不能丢弃父任务、重写正文或进入通用“重试后跳过”。
+    // 内容/取消/审核耗尽等终态保留检查点交待处理；只有真实内容失败才由本阶段改写。
+    if (latest.stage === "write-video-prompts") {
+      if (videoPromptTransportFailure(code)) {
+        const attempts = (state.videoPromptTransportRetry?.attempts ?? 0) + 1;
+        const exhausted = attempts >= MAX_VIDEO_PROMPT_TRANSPORT_RETRIES;
+        updatePipeline(latest, { status: exhausted ? "attention" : "running",
+          state: { ...state, videoPromptTransportRetry: { attempts, code, message,
+            retryAt: new Date(Date.now() + Math.min(60_000, 2_000 * 2 ** (attempts - 1))).toISOString() } },
+          message: `${label} 原提示词与审核检查点保留；${exhausted ? "本机接口持续不可用，请修复连接后继续" : "正在恢复本机连接，只重试当前步骤"}，不会重写或跳过：${message}`,
+          error: exhausted ? { code, message } : null });
+        return { did: true, pipelineId: latest.id, detail: `video prompt transport retry ${attempts}` };
+      }
+      updatePipeline(latest, { status: "attention",
+        message: `${label} 视频提示词检查点保留，处理后继续原任务；未跳过、未重新提交视频：${message}`,
+        error: { code, message } });
+      return { did: true, pipelineId: latest.id, detail: `video prompt attention: ${code}` };
+    }
+
     if (code === "VIDEO_RESULT_SELECTION_FAILED") {
       const attempts = state.retryAttempts?.[key]?.code === code ? nextAttempts : 1;
       updatePipeline(latest, { status: attempts >= 3 ? "attention" : "running",
@@ -3555,13 +3629,50 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
   }
 }
 
+/** 已保存当前版本且审核通过的正文，不能继续显示旧通用错误造成的“跳过”。 */
+function reconcileCompletedVideoPromptState(row: PipelineRow): PipelineRow {
+  const state = pipelineState(row);
+  const skipped = { ...state.skippedTasks }, retries = { ...state.retryAttempts };
+  let changed = false;
+  const completed = new Map<string, boolean>();
+  const ready = (id: string) => {
+    if (completed.has(id)) return completed.get(id)!;
+    const shot = getShot(id);
+    const spec = shot ? fromJson<{ autoReview?: { video?: { status?: string } } }>(shot.specJson, {}) : {};
+    const readiness = shot ? videoPromptReadiness(shot) : undefined;
+    const valid = Boolean(shot?.videoPrompt.trim() && readiness?.ready && !readiness.legacy
+      && (spec.autoReview?.video?.status === "pass" || pipelineConfig(row).autoReviewEnabled === false));
+    completed.set(id, valid);
+    return valid;
+  };
+  for (const [id, record] of Object.entries(skipped)) {
+    if (record.stage === "write-video-prompts" && ready(record.targetId)) { delete skipped[id]; changed = true; }
+  }
+  for (const [key, record] of Object.entries(retries)) {
+    if (record.stage === "write-video-prompts" && ready(record.targetId)) { delete retries[key]; changed = true; }
+  }
+  if (!changed) return row;
+  const next = { ...state, skippedTasks: skipped, retryAttempts: retries,
+    partialCompletion: Boolean(Object.keys(skipped).length || Object.keys(state.keyframeBlocks ?? {}).length
+      || Object.keys(state.propContinuityBlocks ?? {}).length) };
+  updatePipeline(row, { state: next });
+  return { ...row, state_json: toJson(next) };
+}
+
 export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+  // 发布前已转入待处理/暂停的流水线也可清理已完成正文的旧误跳过。
+  // 只修正可验证的状态，不改变运行状态，不复活取消任务或人工驳回视频。
+  for (const row of all<PipelineRow>(`SELECT * FROM episode_pipelines
+    WHERE status IN ('running','attention','paused') AND state_json LIKE '%write-video-prompts%'`)) {
+    reconcileCompletedVideoPromptState(row);
+  }
   recoverVideoAttention();
   const rows = all<PipelineRow>(
     "SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC LIMIT 40",
   );
   const started: string[] = [];
-  for (const row of rows) {
+  for (const snapshot of rows) {
+    const row = reconcileCompletedVideoPromptState(snapshot);
     if (pipelineLaneById.has(row.id)) continue;
     const lane = pipelineLaneForStage(row.stage);
     const active = pipelineLaneActive.get(lane) ?? 0;

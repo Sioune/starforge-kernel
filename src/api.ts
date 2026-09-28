@@ -2941,7 +2941,7 @@ api.post("/shots/:id/write-prompt", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const body = (await c.req.json().catch(() => ({}))) as {
-    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean;
+    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean; videoPromptWorkflowId?: string;
   };
   const target = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
@@ -2979,6 +2979,8 @@ api.post("/shots/:id/write-prompt", async (c) => {
     targetId: shot.id,
     profileId,
     activeTaskKey: `prompt-writing:${shot.id}:${target}:${profileId}:${promptRevision}`,
+    idempotencyKey: target === "video" && body.pipelineTextReview && body.videoPromptWorkflowId
+      ? `pipeline-video-prompt:${body.videoPromptWorkflowId}:${profileId}:${promptRevision}` : undefined,
     request: {
       prompt: request.prompt,
       referenceImages: target === "video" && profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
@@ -2990,6 +2992,8 @@ api.post("/shots/:id/write-prompt", async (c) => {
         promptRevision,
         autoApplyPrompt: target === "keyframe",
         videoFeedbackAudit: target === "video" && !body.pipelineTextReview,
+        videoPromptWorkflowId: target === "video" && body.pipelineTextReview ? body.videoPromptWorkflowId : undefined,
+        videoPromptReviewFeedback: target === "video" ? body.reviewFeedback ?? "" : undefined,
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
         videoSourceSignature: target === "video" ? request.videoSourceSignature : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
@@ -3043,7 +3047,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   if (automationModeForShotId(shot.id) !== "codex") return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是 Codex 纯血，不能创建 Codex 提示词任务；请使用 DeepSeek 提示词通路。");
   const body = (await c.req.json().catch(() => ({}))) as {
-    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean;
+    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean; videoPromptWorkflowId?: string;
   };
   const target: PromptTarget | null = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
@@ -3075,6 +3079,8 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
     targetId: shot.id,
     profileId,
     activeTaskKey: `prompt-writing:${shot.id}:${target}:${profileId}:${promptRevision}`,
+    idempotencyKey: target === "video" && body.pipelineTextReview && body.videoPromptWorkflowId
+      ? `pipeline-video-prompt:${body.videoPromptWorkflowId}:${profileId}:${promptRevision}` : undefined,
     request: {
       prompt: request.prompt,
       referenceImages: target === "video" && profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
@@ -3086,6 +3092,8 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
         promptRevision,
         promptAttempt: 0,
         videoFeedbackAudit: target === "video" && !body.pipelineTextReview,
+        videoPromptWorkflowId: target === "video" && body.pipelineTextReview ? body.videoPromptWorkflowId : undefined,
+        videoPromptReviewFeedback: target === "video" ? body.reviewFeedback ?? "" : undefined,
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
         videoSourceSignature: target === "video" ? request.videoSourceSignature : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
@@ -3152,6 +3160,10 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
   // 就被当成“模型没有返回正文”，并立即创建一次无意义的自动重试。
   if (job.status === "queued" || job.status === "running") {
     return c.json({ ok: true, status: job.status, target, job, remediation });
+  }
+  if (job.status === "cancelled") {
+    return c.json({ ok: true, status: "cancelled", target, job,
+      error: { code: "CODEX_JOB_CANCELLED", message: "提示词任务已取消；不会通过结果解析或自动恢复重新创建写作任务。" }, remediation });
   }
   if (job.status === "failed") {
     if (remediation) {

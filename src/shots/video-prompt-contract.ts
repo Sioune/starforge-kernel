@@ -122,6 +122,6 @@ export function compactVideoSafety(names: string[]): string {
 export function stripVideoSystemBlocks(prompt: string): string {
   return prompt
     .replace(/\n?【系统自动审核修正·开始】[\s\S]*?【系统自动审核修正·结束】/gu, "")
-    .replace(/\n?【(?:跨镜头资产固定属性[^】]*|视频参考约束|关键帧自检返工注意事项[^】]*|关键帧人物参考图硬约束[^】]*|关键帧人物身份锁定[^】]*)】[\s\S]*?(?=\n【|$)/gu, "")
+    .replace(/\n?【(?:跨镜头资产固定属性[^】]*|视频参考约束|本片视觉语言硬约束[^】]*|关键帧自检返工注意事项[^】]*|关键帧人物参考图硬约束[^】]*|关键帧人物身份锁定[^】]*)】[\s\S]*?(?=\n【|$)/gu, "")
     .replace(/\n?【关键帧自检返工注意事项结束】/gu, "").trim();
 }

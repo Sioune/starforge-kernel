@@ -8,7 +8,8 @@ import { planShotReferences } from "./reference-plan.ts";
 import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { videoFeedbackContext, videoSourceSignature, videoStory } from "./video-prompt-contract.ts";
 
-const AUDIT_VERSION = 2;
+// 正文边界改变后重审原候选，不沿用由旧系统风格追加导致的否决。
+const AUDIT_VERSION = 3;
 const MAX_TECHNICAL_RETRIES = 2;
 type AuditState = {
   version: number; key: string; jobId?: string; attempt: number; round: number;
@@ -85,6 +86,7 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
     rubric: [
       "视频正文独立简洁，只写动作、运镜、完整逐字对白及原始时段。",
       "2–4个自然因果阶段连续覆盖时长，四格仅表示先后视觉状态，不要求等分；不改变确认分镜的机位与切换。",
+      "已确认分镜和优选图优先于审核建议；feedback也必须遵守原起幅、机位和切换，不得建议先建立全景再切近景等未经确认的新切镜。",
       "人物身份、服装、场景和道具须连续，不得串用或新增剧情、人物、物件。附件与图号由系统另配，不要求重复外貌和资产属性。",
       "有效视频问题须转成可执行指令融入正文，不可只附审核投诉。不得引用生图提示词或其修正历史。",
       "没有图像证据时不猜测像素；不得因省略外貌或附件清单误判不合格。",

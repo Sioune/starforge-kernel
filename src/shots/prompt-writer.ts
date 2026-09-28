@@ -737,7 +737,8 @@ export function prepareShotPromptRequest(
     "# 优选图读取规则\n只读取实际提供的图像。四格顺序为左上→右上→左下→右下，不等于等长时间段。没有视觉能力时依据确认分镜和参考映射，不宣称看到了像素。",
     videoReferenceManifest, compactVideoSafety(videoReferencePlan?.characterNames ?? []),
     videoFeedbackContext(shot),
-    options.reviewFeedback ? "# 本轮审核改写要求（融入正文，改完仍需复审）\n" + options.reviewFeedback : "",
+    options.reviewFeedback ? "# 本轮审核改写要求（融入正文，改完仍需复审）\n"
+      + "已确认分镜和优选图是依据；审核建议不得改变其起幅、机位或切换。若建议冲突，只修正与依据一致的部分，不执行冲突建议。\n" + options.reviewFeedback : "",
     "# 任务\n独立写出简洁动态提示词。不要输出系统参考映射或审核历史。",
   ].filter(Boolean).join("\n") : [
     productionContractContext(drama), "# 本镜内容", shotContext(shot, aspectRatio),
@@ -771,11 +772,11 @@ export function prepareShotPromptRequest(
 
 /** 解析并校验智能体输出，返回待人工确认的提示词，不修改数据库。 */
 /** 按分镜所属剧集的生产契约清理风格词。契约没有真人实拍要求时原样返回。 */
-function sanitizeShotPromptStyle(shot: Shot, prompt: string): string {
+function sanitizeShotPromptStyle(shot: Shot, prompt: string, appendHardConstraint = true): string {
   const episode = getEpisode(shot.episodeId);
   const drama = episode ? getDrama(episode.dramaId) : undefined;
   if (!drama) return prompt;
-  return sanitizeStyleAgainstContract(prompt, { visualLanguage: drama.productionContract.visualLanguage }).prompt;
+  return sanitizeStyleAgainstContract(prompt, { visualLanguage: drama.productionContract.visualLanguage }, { appendHardConstraint }).prompt;
 }
 
 export function parseShotPromptOutput(
@@ -855,7 +856,9 @@ export function parseShotPromptOutput(
     };
   }
   const rawFinalPrompt = prompt;
-  return { ok: true, result: { target, prompt: sanitizeShotPromptStyle(context.shot, rawFinalPrompt), profileLabel,
+  // 视频正文只保留动态指令；项目风格由参考图及提交层独立管理。
+  // 送审前不能补回通用契约，更不能把契约按200字截成残句。
+  return { ok: true, result: { target, prompt: sanitizeShotPromptStyle(context.shot, rawFinalPrompt, false), profileLabel,
     sourceSignature: videoSourceSignatureOverride ?? context.videoSourceSignature,
     referenceManifest: videoReferenceManifestOverride ?? context.videoReferenceManifest } };
 }
