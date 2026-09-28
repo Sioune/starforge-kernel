@@ -4116,7 +4116,7 @@ function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onC
           <label><span>自动化方式</span><select value={chosenExecutionMode} onChange={(event) => setExecutionMode(event.target.value)}>
             <option value="keyframe-gated">{PIPELINE_EXECUTION_MODE_LABELS["keyframe-gated"]}（推荐高品质）</option>
             <option value="end-to-end">{PIPELINE_EXECUTION_MODE_LABELS["end-to-end"]}（快速生产）</option>
-          </select><small>{chosenExecutionMode === "keyframe-gated" ? "从零自动做到全镜关键帧后暂停；人工优选确认后再继续视频与交付。" : "沿用原有十五阶段，自动推进到字幕成片。"}</small></label>
+          </select><small>{chosenExecutionMode === "keyframe-gated" ? "从零自动做到全镜关键帧后暂停；人工优选确认后再继续视频与交付。" : "视频回收后直接自动优选，不执行视频质量核验；继续总装与字幕成片。"}</small></label>
           <label><span>分析与提示词</span><select value={textProfileId} onChange={(event) => setTextProfileId(event.target.value)}>
             {allowedTextProfiles.map((profile) => <option key={profile.id} value={profile.id}>{engineProfileLabel(profile, "episode-resplit")}</option>)}
           </select></label>

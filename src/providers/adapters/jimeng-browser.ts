@@ -1290,7 +1290,7 @@ async function poll(ctx: AdapterContext, taskId: string): Promise<AdapterResult<
         : task.state === "filling" ? 0.2 : 0.05;
     return { ok: true, output: { done: false, progress } };
   }
-  const source = task.archivedPath || task.resultPath;
+  const source = task.archivedPath && existsSync(task.archivedPath) ? task.archivedPath : task.resultPath;
   if (!source || !existsSync(source)) {
     return { ok: false, error: { code: "JIMENG_RESULT_MISSING", message: "即梦任务已标记完成，但下载的视频文件不存在" } };
   }

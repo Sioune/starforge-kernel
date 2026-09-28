@@ -6,6 +6,7 @@ import { cancelQueuedJob } from "../engine/runner.ts";
 import { createJob, getJobExecution } from "../engine/runner.ts";
 import { getProfile } from "../providers/registry.ts";
 import { getJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
+import { existingVideoJob, reconcileVideoResult, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
 import {
   approveAssetDesignBrief,
   assetPreparationWorkflow,
@@ -102,7 +103,7 @@ export type EpisodePipelineConfig = {
   finishTarget: "subtitled-final";
   assemblyMode: "safe-auto";
   autoSubtitles: true;
-  /** 自动流程默认不跑人物身份 QC；只有显式开启才执行。 */
+  /** 分段模式可显式开启；一站到底始终直接优选生成视频，不执行视频 QC。 */
   videoIdentityQcEnabled?: boolean;
   /** 自动审核总开关，默认开启。 */
   autoReviewEnabled?: boolean;
@@ -139,6 +140,9 @@ type PipelineState = {
   activeTargetId?: string;
   /** 视频已生成但尚未通过人物身份 QC 时的候选产物。 */
   pendingVideoIdentityQcAssetId?: string;
+  /** 原视频任务回收的持久化检查点，绝不用于重新提交生成。 */
+  videoRecovery?: VideoRecoveryCheckpoint;
+  videoSelectionRetryAt?: string;
   assetPhases?: Record<string, AssetPhase>;
   assemblyId?: string;
   directorRunKey?: string;
@@ -309,7 +313,7 @@ function pipelineConfig(row: PipelineRow): EpisodePipelineConfig {
   if (!textProfile || !modeAllowsAdapter(config.automationMode, "text", textProfile.adapter)) config.textProfileId = modeDefaults["kernel.engine.pipeline.text"];
   const imageProfile = getProfile(config.imageProfileId);
   if (!imageProfile || !modeAllowsAdapter(config.automationMode, "image", imageProfile.adapter)) config.imageProfileId = modeDefaults["kernel.engine.pipeline.image"];
-  if (config.automationMode === "deepseek") config.videoIdentityQcEnabled = false;
+  if (config.automationMode === "deepseek" || config.executionMode === "end-to-end") config.videoIdentityQcEnabled = false;
   return config;
 }
 
@@ -459,6 +463,8 @@ function clearActiveState(row: PipelineRow, state: PipelineState): PipelineState
   delete next.activeAction;
   delete next.activeTargetId;
   delete next.pendingVideoIdentityQcAssetId;
+  delete next.videoRecovery;
+  delete next.videoSelectionRetryAt;
   delete next.keyframeQcRetryAt;
   return next;
 }
@@ -484,6 +490,8 @@ const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "KEYFRAME_STRATEGY_CHANGE_REQUIRED",
   "KEYFRAME_HANDOFF_STALE",
   "JIMENG_SUBMITTED_RESULT_UNRESOLVED",
+  "VIDEO_RESULT_UNRESOLVED",
+  "ASSET_REJECTED",
   "VIDEO_PROMPT_AUDIT_UNAVAILABLE",
 ]);
 
@@ -724,9 +732,45 @@ export function submittedJimengJobWithoutVideo(shotId: string): string | undefin
   return jobs.find(({ id }) => Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
 }
 
-function unresolvedJimengSubmissionError(shot: Shot, jobId: string): PipelineApiError {
-  return new PipelineApiError("JIMENG_SUBMITTED_RESULT_UNRESOLVED",
-    `${shot.code} 即梦任务 ${jobId} 已在网页提交，但尚无优选视频。请先只读核对该任务的网页结果；如已出片，回收原文件并优选后续跑。提交后回收超时不能自动重新付费提交。`);
+/** Repair old premature attention states automatically, but never a user pause/cancellation. */
+function recoverVideoAttention(): void {
+  const rows = all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
+    AND stage='generate-videos' AND json_extract(error_json,'$.code')='JIMENG_SUBMITTED_RESULT_UNRESOLVED'
+    ORDER BY updated_at ASC LIMIT 40`);
+  for (const row of rows) {
+    if (pipelineLaneById.has(row.id)) continue;
+    const state = pipelineState(row);
+    const shot = listShots(row.episode_id).find((candidate) => !skippedTargetIds(state).has(candidate.id)
+      && !usableSelectedAsset(candidate.id, "video") && submittedJimengJobWithoutVideo(candidate.id));
+    if (!shot) continue;
+    const jobId = existingVideoJob(shot.id) ?? submittedJimengJobWithoutVideo(shot.id)!;
+    const result = reconcileVideoResult(shot, jobId, state.videoRecovery);
+    if (result.status === "blocked") continue;
+    updatePipeline(row, { status: "running", activeJobId: jobId,
+      state: { ...state, activeAction: "video", activeTargetId: shot.id,
+        ...(result.status === "waiting" ? { videoRecovery: result.checkpoint } : {}) },
+      message: `${shot.code} 原任务结果已自动接回，继续回收与优选`, error: null });
+  }
+}
+
+async function automaticallySelectVideo(baseUrl: string, row: PipelineRow, shot: Shot, assetId: string): Promise<void> {
+  const issue = videoCandidateIssue(shot, assetId);
+  if (issue) throw new PipelineApiError("VIDEO_RESULT_UNRESOLVED", `${shot.code}：${issue}`);
+  const latest = rowForEpisode(row.episode_id);
+  if (!latest || latest.status !== "running" || latest.run_id !== row.run_id) return;
+  updatePipeline(latest, { state: { ...pipelineState(latest), activeAction: "video", activeTargetId: shot.id,
+    pendingVideoIdentityQcAssetId: assetId } });
+  try {
+    await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
+  } catch (error) {
+    if (error instanceof PipelineApiError && error.code === "ASSET_REJECTED") throw error;
+    throw new PipelineApiError("VIDEO_RESULT_SELECTION_FAILED", error instanceof Error ? error.message : String(error));
+  }
+  const next = clearActiveState(row, pipelineState(latest));
+  next.retryAttempts = { ...next.retryAttempts };
+  delete next.retryAttempts[retryKeyFor("generate-videos", "video", shot.id)];
+  updatePipeline(latest, { activeJobId: null, state: next,
+    message: `${shot.code} 原视频已落档并自动优选；未执行视频质量核验，继续后续流程`, error: null });
 }
 
 function ensureSucceededJob(job: PipelineJob): void {
@@ -1627,6 +1671,44 @@ async function tickGenerationStage(
 ): Promise<void> {
   const shots = listShots(row.episode_id);
   const state = pipelineState(row);
+  // Reconcile recovered media BEFORE pre-submission checks. Lost pointers / late callbacks
+  // must not turn a completed paid task into attention, another submission, or a skipped shot.
+  if (capability === "video") {
+    if (state.videoSelectionRetryAt && Date.now() < Date.parse(state.videoSelectionRetryAt)) return;
+    const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "video") && !skippedTargetIds(state).has(shot.id));
+    const active = state.activeTargetId ? missing.find((shot) => shot.id === state.activeTargetId) : undefined;
+    const recovered = active && (row.active_job_id || state.pendingVideoIdentityQcAssetId) ? active
+      : missing.find((shot) => existingVideoJob(shot.id) || submittedJimengJobWithoutVideo(shot.id));
+    if (recovered) {
+      const jobId = row.active_job_id && active === recovered ? row.active_job_id
+        : existingVideoJob(recovered.id) ?? submittedJimengJobWithoutVideo(recovered.id);
+      const preSubmissionFailure = jobId && get<{ status: string }>("SELECT status FROM jobs WHERE id=?", jobId)?.status === "failed"
+        && !getJimengBrowserTask(jobId)?.submittedAt;
+      if (jobId && !preSubmissionFailure) {
+        const result = reconcileVideoResult(recovered, jobId, state.videoRecovery);
+        if (result.status === "blocked") throw new PipelineApiError(
+          getJimengBrowserTask(jobId)?.submittedAt ? "JIMENG_SUBMITTED_RESULT_UNRESOLVED" : "VIDEO_RESULT_UNRESOLVED",
+          `${recovered.code} 原任务 ${jobId}：${result.message}`);
+        if (result.status === "waiting") {
+          updatePipeline(row, { activeJobId: jobId,
+            state: { ...state, activeAction: "video", activeTargetId: recovered.id, videoRecovery: result.checkpoint },
+            message: `${recovered.code}：${result.message}`, error: null });
+          return;
+        }
+        if (config.videoIdentityQcEnabled !== true) {
+          await automaticallySelectVideo(baseUrl, row, recovered, result.assetId);
+          return;
+        }
+        if (!state.pendingVideoIdentityQcAssetId) {
+          updatePipeline(row, { activeJobId: null,
+            state: { ...state, activeAction: "video-identity-qc", activeTargetId: recovered.id,
+              pendingVideoIdentityQcAssetId: result.assetId },
+            message: `${recovered.code} 原视频已落档，按分段配置执行身份 QC` });
+          return;
+        }
+      }
+    }
+  }
   if (capability === "image" && state.keyframeQcRetryAt && Date.now() < Date.parse(state.keyframeQcRetryAt)) return;
   const keyframeBlocks = capability === "image" ? currentKeyframeBlocks(state, shots) : {};
   const propContinuityBlocks = Object.fromEntries(shots.flatMap((shot) => {
@@ -1771,12 +1853,7 @@ async function tickGenerationStage(
   if (capability === "video" && state.pendingVideoIdentityQcAssetId) {
     const assetId = state.pendingVideoIdentityQcAssetId;
     if (config.videoIdentityQcEnabled !== true) {
-      await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
-      updatePipeline(row, {
-        activeJobId: null,
-        state: clearActiveState(row, pipelineState(row)),
-        message: `${shot.code} 自动流程已跳过视频 QC 并自动优选`,
-      });
+      await automaticallySelectVideo(baseUrl, row, shot, assetId);
       return;
     }
     updatePipeline(row, { message: `正在检查 ${shot.code} 的人物身份、性别连续性与分身问题` });
@@ -1799,7 +1876,10 @@ async function tickGenerationStage(
   if (!row.active_job_id) {
     if (capability === "video") {
       const submittedJobId = submittedJimengJobWithoutVideo(shot.id);
-      if (submittedJobId) throw unresolvedJimengSubmissionError(shot, submittedJobId);
+      if (submittedJobId) {
+        setActiveJob(row, submittedJobId, "video", shot.id, `${shot.code} 正在自动接回原即梦结果`);
+        return;
+      }
       if (!shot.videoPrompt.trim() || !videoPromptReadiness(shot).ready) {
         advance(row, "write-video-prompts", `${shot.code} 视频提示词依据已变化或尚未通过审核，返回独立重写与复审；不提交付费任务`);
         return;
@@ -1899,12 +1979,7 @@ async function tickGenerationStage(
     return;
   }
   if (capability === "video") {
-    await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
-    updatePipeline(row, {
-      activeJobId: null,
-      state: clearActiveState(row, pipelineState(row)),
-      message: `${shot.code} 视频已生成；自动流程跳过 QC 并自动优选`,
-    });
+    await automaticallySelectVideo(baseUrl, row, shot, assetId);
     return;
   }
   if (capability === "image") {
@@ -2436,9 +2511,8 @@ export function startEpisodePipeline(
   config.textProfileId = modeDefaults["kernel.engine.pipeline.text"];
   config.imageProfileId = modeDefaults["kernel.engine.pipeline.image"];
   config.reviewProfileId = automationMode === "codex" ? "text-codex-local" : "text-deepseek";
-  if (automationMode === "deepseek") {
-    // DeepSeek 是纯文本/API 模式，没有可用于图像证据审核的视觉通道。
-    // 宁可跳过需要看图的身份 QC，也不能暗中回退到 Codex。
+  if (automationMode === "deepseek" || config.executionMode === "end-to-end") {
+    // 一站到底直接优选已回收视频；DeepSeek 也不能暗中回退到 Codex 做视觉 QC。
     config.videoIdentityQcEnabled = false;
   }
   if (config.jimengModel !== "Seedance 2.0 mini" && config.jimengModel !== "Seedance 2.5" && config.jimengModel !== "Seedance 2.5 (样片模式)") {
@@ -2770,16 +2844,8 @@ export function resumeEpisodePipeline(
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。
   const scanned = auditEpisodeProgress(episodeId, "continue");
-  if (scanned.stage === "generate-videos" && nextConfig.videoProfileId === "video-jimeng-browser") {
-    const unresolvedShot = listShots(episodeId).find((shot) => {
-      if (usableSelectedAsset(shot.id, "video")) return false;
-      const active = activeJobId ? get<{ target_id: string; status: string }>(
-        "SELECT target_id,status FROM jobs WHERE id=?", activeJobId) : undefined;
-      return !(active?.target_id === shot.id && ["queued", "running", "succeeded"].includes(active.status))
-        && Boolean(submittedJimengJobWithoutVideo(shot.id));
-    });
-    if (unresolvedShot) throw unresolvedJimengSubmissionError(unresolvedShot, submittedJimengJobWithoutVideo(unresolvedShot.id)!);
-  }
+  // The generation stage reconnects the original task, including a recovered unselected
+  // result. Resume must not reject it just because active_job_id was lost.
   const currentShots = listShots(episodeId);
   const preservedBlocks = currentKeyframeBlocks(state, currentShots);
   const resumedState: PipelineState = { ...scanned.state,
@@ -2787,6 +2853,7 @@ export function resumeEpisodePipeline(
     keyframeHardFailure: state.keyframeHardFailure,
     keyframeRemediationAttempts: state.keyframeRemediationAttempts,
     keyframeRemediationJob: state.keyframeRemediationJob,
+    videoRecovery: state.videoRecovery,
   };
   if (activeJobId) {
     const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", activeJobId);
@@ -3109,6 +3176,18 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
     const previousAttempts = key ? state.retryAttempts?.[key]?.attempts ?? 0 : 0;
     const nextAttempts = previousAttempts + 1;
 
+    if (code === "VIDEO_RESULT_SELECTION_FAILED") {
+      const attempts = state.retryAttempts?.[key]?.code === code ? nextAttempts : 1;
+      updatePipeline(latest, { status: attempts >= 3 ? "attention" : "running",
+        state: { ...state, videoSelectionRetryAt: new Date(Date.now() + attempts * 20_000).toISOString(),
+          retryAttempts: { ...state.retryAttempts, [key]: {
+            attempts, stage: latest.stage, action, targetId: targetId ?? "", code, message, updatedAt: nowIso(),
+          } } },
+        message: `${label} 原视频保留；自动优选接口暂时失败，${attempts >= 3 ? "请修复接口后续跑" : "稍后重试优选"}，不会重新生成或跳过此镜：${message}`,
+        error: attempts >= 3 ? { code, message } : null });
+      return { did: true, pipelineId: latest.id, detail: "retry original video selection" };
+    }
+
     if (code === "KEYFRAME_IMAGE_QC_ERROR" || code === "KEYFRAME_IMAGE_QC_INVALID") {
       const qcAttempts = state.retryAttempts?.[key]?.code === code ? nextAttempts : 1;
       const nextState: PipelineState = {
@@ -3270,6 +3349,7 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did
 }
 
 export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+  recoverVideoAttention();
   const rows = all<PipelineRow>(
     "SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC LIMIT 40",
   );
