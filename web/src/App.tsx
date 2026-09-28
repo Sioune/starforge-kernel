@@ -5207,6 +5207,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [textOutput, setTextOutput] = useState("");
   const [keyframePrompt, setKeyframePrompt] = useState("");
   const [videoPrompt, setVideoPrompt] = useState("");
+  const [videoSource, setVideoSource] = useState<{ signature?: string; manifest?: string }>({});
   const [videoPromptModelDraft, setVideoPromptModelDraft] = useState("");
   const [panels, setPanels] = useState<PromptPanel[]>([]);
   const [keyframePromptProfileId, setKeyframePromptProfileId] = useEnginePreference(
@@ -5239,6 +5240,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [videoCopied, setVideoCopied] = useState(false);
   const [rejectingAsset, setRejectingAsset] = useState<Asset | null>(null);
   const [rejectReason, setRejectReason] = useState("");
+  const [videoRepairScope, setVideoRepairScope] = useState<"motion" | "reference" | "story" | "technical">("motion");
   const [rejectBusy, setRejectBusy] = useState(false);
   const promptLoaded = useRef("");
   const restoredReviewJob = useRef("");
@@ -5315,6 +5317,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       setPrompt(data.shot.prompt);
       setKeyframePrompt(data.shot.keyframePrompt ?? "");
       setVideoPrompt(stripClientReferenceManifests(data.shot.videoPrompt ?? ""));
+      setVideoSource({});
       setVideoPromptModelDraft(data.shot.videoPromptModel ?? "");
       setPanels(data.shot.keyframePanels ?? []);
       setPromptError("");
@@ -5418,6 +5421,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
             setPanels(task.result.panels ?? []);
           } else {
             setVideoPrompt(task.result.prompt);
+            setVideoSource({ signature: task.result.sourceSignature, manifest: task.result.referenceManifest });
           }
           setCurrentNote(task.note ?? "已恢复 Codex 完成结果。请在下方复核，确认后点击“保存提示词”。");
           reload();
@@ -5597,7 +5601,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         // 外部文本通路已经入队成正式任务：交给轮询跟踪，切页也不会丢。
         backgroundJobStarted = true;
         setCodexPromptJob({ id: res.job.id, target, videoModel });
-        setCurrentNote(`已交给「${res.job.profileLabel}」编写${target === "keyframe" ? "关键帧" : "视频"}提示词，任务编号 ${res.job.id}；可以切走，完成后会自动写回本分镜。`);
+        setCurrentNote(`已交给「${res.job.profileLabel}」编写${target === "keyframe" ? "关键帧" : "视频"}提示词，任务编号 ${res.job.id}；可以切走，${target === "video" ? "完成复审后请回来复核并保存" : "完成后会自动写回本分镜"}。`);
         reload();
         return;
       }
@@ -5606,6 +5610,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         setPanels(res.panels ?? []);
       } else {
         setVideoPrompt(res.prompt);
+        setVideoSource({ signature: res.sourceSignature, manifest: res.referenceManifest });
         setVideoPromptModelDraft(videoModel ?? "");
       }
       reload();
@@ -5660,10 +5665,13 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
             setPanels(task.result.panels ?? []);
           } else {
             setVideoPrompt(task.result.prompt);
+            setVideoSource({ signature: task.result.sourceSignature, manifest: task.result.referenceManifest });
             setVideoPromptModelDraft(codexPromptJob.videoModel ?? currentVideoModel);
           }
           const externalPromptJob = task.job?.adapter !== "codex-agent";
-          setCurrentNote(task.note ?? (externalPromptJob
+          setCurrentNote(task.note ?? (target === "video"
+            ? `「${task.job?.profileLabel ?? "模型"}」已完成独立写作和复审。请复核后点击“保存提示词”。`
+            : externalPromptJob
             ? `「${task.job?.profileLabel ?? "外部模型"}」已完成并通过校验，结果已自动写回本分镜。`
             : "Codex 已完成并通过校验。请复核后点击“保存提示词”。"));
           reload();
@@ -5781,7 +5789,8 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     setBusyKind("save-video"); setVideoError("");
     try {
       const unchanged = videoPrompt === data?.shot.videoPrompt && currentVideoModel === data?.shot.videoPromptModel;
-      await api.updateShot(shotId, { videoPrompt, videoPromptModel: currentVideoModel });
+      await api.updateShot(shotId, { videoPrompt, videoPromptModel: currentVideoModel,
+        videoPromptSourceSignature: videoSource.signature, videoPromptReferenceManifest: videoSource.manifest });
       setVideoPromptModelDraft(currentVideoModel);
       setVideoWriteNote(unchanged
         ? "当前视频提示词已经是数据库中的保存版本，无需重复修改。"
@@ -5885,9 +5894,10 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
     setKeyframeWriteNote("");
     try {
       const result = await api.retryRejectionRemediation(shotId, keyframePromptProfileId || undefined);
-      setCodexPromptJob({ id: result.remediation.job.id, target: "keyframe" });
-      setActiveReviewTarget("keyframe");
-      setKeyframeWriteNote("已按当前运行模式重新启动关键帧提示词驳回修复，完成后会再次执行独立审计。");
+      const target = result.remediation.target ?? "keyframe";
+      setCodexPromptJob({ id: result.remediation.job.id, target });
+      setActiveReviewTarget(target);
+      (target === "video" ? setVideoWriteNote : setKeyframeWriteNote)("已按当前运行模式重新启动对应提示词修复。");
       reload();
     } catch (e) {
       setKeyframeError(e instanceof Error ? e.message : String(e));
@@ -5931,18 +5941,23 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         shotId,
         rejectingAsset.id,
         rejectReason.trim(),
-        keyframePromptProfileId || undefined,
+        (rejectingAsset.kind === "video" && videoRepairScope === "motion" ? videoPromptProfileId : keyframePromptProfileId) || undefined,
+        rejectingAsset.kind === "video" ? videoRepairScope : undefined,
       );
       if (result.remediation && "job" in result.remediation) {
-        setCodexPromptJob({ id: result.remediation.job.id, target: "keyframe" });
-        setActiveReviewTarget("keyframe");
-        setKeyframeWriteNote("驳回已记录。系统已自动重启关键帧提示词生成，并会在完成后执行独立吸收审计。");
+        const target = result.remediation.target ?? "keyframe";
+        setCodexPromptJob({ id: result.remediation.job.id, target });
+        setActiveReviewTarget(target);
+        (target === "video" ? setVideoWriteNote : setKeyframeWriteNote)(target === "video"
+          ? "驳回已记录：保留关键帧，只重写视频动态提示词。"
+          : "驳回已记录：修复关键帧提示词并进行独立审计。");
       } else if (result.remediationSkipped) {
-        setActiveReviewTarget("keyframe");
-        setKeyframeWriteNote(result.remediationSkipped);
+        setActiveReviewTarget("video");
+        setVideoWriteNote(result.remediationSkipped);
       } else if (result.remediation && "error" in result.remediation) {
-        setActiveReviewTarget("keyframe");
-        setKeyframeError(`驳回已记录，但自动修复启动失败：${result.remediation.error.message}`);
+        const target = rejectingAsset.kind === "video" && videoRepairScope === "motion" ? "video" : "keyframe";
+        setActiveReviewTarget(target);
+        (target === "video" ? setVideoError : setKeyframeError)(`驳回已记录，但修复启动失败：${result.remediation.error.message}`);
       }
       if (rejectingAsset.kind === "video") window.dispatchEvent(new Event("starforge:shot-nav-changed"));
       setRejectingAsset(null);
@@ -6373,18 +6388,18 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           </div>
         </div>
         <p className="hint" style={{ marginTop: 0 }}>
-          以<strong>动作过程与运镜</strong>为主，并且每个时间段都会标明对应关键帧总图的
-          左上 First / 右上 过渡1 / 左下 过渡2 / 右下 Last 区域。与关键帧提示词是两回事，不要混用。
+          依据已确认分镜独立写<strong>动作、运镜、对白和节奏</strong>，通常200–400字；四格是先后状态，不强制等分时间。不带入生图修正历史。
         </p>
         {remediationNeedsVideoRewrite && latestRemediation && (
           <div className={`remediation-notice${latestRemediation.status === "applied" ? " is-ready" : " is-running"}`}>
             <div className="remediation-notice-head">
-              <strong>视频驳回优先修复关键帧</strong>
+              <strong>本次驳回已明确选择参考图修复</strong>
               <span className="tag">关键帧依赖已失效</span>
             </div>
             <p>旧关键帧已取消优选。请先完成关键帧提示词修复、生成并优选新的关键帧总图，再重写本镜视频提示词后提交生视频。</p>
           </div>
         )}
+        <p className="hint">{data?.videoPromptReadiness?.reason}</p>
         <ReferencePackingPreviewCard result={videoPacking.data} error={videoPacking.error} />
         <textarea value={videoPrompt} onChange={(e) => setVideoPrompt(e.target.value)}
           placeholder="点右上角「AI 写视频提示词」，或直接手写这一镜怎么动…" />
@@ -6693,7 +6708,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               onPick={() => void pick(a)}
               onKeyframeQc={() => void runKeyframeQc(a)}
               keyframeQcBusy={keyframeQcBusy === a.id}
-              onReject={() => { setRejectingAsset(a); setRejectReason(""); setRejectError(""); }}
+              onReject={() => { setRejectingAsset(a); setVideoRepairScope("motion"); setRejectReason(""); setRejectError(""); }}
               onUnreject={() => void cancelRejections(a)}
             />
           ))}
@@ -6755,7 +6770,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
               onPick={() => void pick(a)}
               onIdentityQc={() => void runIdentityQc(a)}
               identityQcBusy={identityQcBusy === a.id}
-              onReject={() => { setRejectingAsset(a); setRejectReason(""); setRejectError(""); }}
+              onReject={() => { setRejectingAsset(a); setVideoRepairScope("motion"); setRejectReason(""); setRejectError(""); }}
               onUnreject={() => void cancelRejections(a)}
             />
           ))}
@@ -6764,7 +6779,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
 
       <RejectionListCard
         title="视频必须规避"
-        description="视频驳回后会取消旧关键帧优选，自动补齐缺失资产并重启关键帧提示词生成；修复后再重写视频提示词。"
+        description="动作、节奏、口型或运镜问题只重写视频提示词，保留关键帧；参考图、剧情及技术问题按所选类型单独处理。"
         rejections={activeVideoRejections}
         onChanged={reload}
       />
@@ -6773,8 +6788,18 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         <div className="err-box" style={{ background: "#1f1a13", borderColor: "#6a5528", color: "var(--text)" }}>
           <h2 style={{ marginTop: 0 }}>驳回{rejectingLabel}候选</h2>
           <p className="hint" style={{ marginTop: 0 }}>
-            必须填写驳回理由。系统会自动检查并补齐缺失的人物/场景/道具资产：已有资产直接挂载，库中没有则创建带设定文字的占位条目。随后重启关键帧提示词生成、执行独立吸收审计，并在失败时报警拦截。
+            {rejectingAsset.kind === "video" ? "请选择问题来源并填写理由。默认保留关键帧，只重写视频动态；不为动作问题重复生图。" : "填写关键帧问题；系统改写生图提示词并执行独立审计。"}
           </p>
+          {rejectingAsset.kind === "video" && (
+            <label>修复方向
+              <select value={videoRepairScope} onChange={(e) => setVideoRepairScope(e.target.value as typeof videoRepairScope)}>
+                <option value="motion">动作 / 时序 / 口型 / 运镜（保留关键帧）</option>
+                <option value="reference">参考图本身错误（修复关键帧）</option>
+                <option value="story">剧情或道具来由冲突（先改确认分镜）</option>
+                <option value="technical">下载 / 超时 / 回收异常（核对已有任务）</option>
+              </select>
+            </label>
+          )}
           <textarea value={rejectReason} onChange={(e) => setRejectReason(e.target.value)}
             rows={5} autoFocus placeholder={rejectingLabel === "视频"
               ? "例如：人物动作不符合分段节拍；镜头运动方向错误；末帧没有落到规定状态；不要出现字幕水印……"

@@ -2,7 +2,7 @@ import { invokeText } from "../engine/invoke.ts";
 import { getDrama, getEpisode, getShot, updateShot, type Shot, type ShotPanel } from "../domain.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { composeAvoidBlock, stripAvoidBlock } from "../assets/asset-items.ts";
-import { buildImageReferenceContract, buildVideoCharacterCountContract, buildVideoCharacterIdentityContract, planShotReferences } from "./reference-plan.ts";
+import { buildImageReferenceContract, planShotReferences } from "./reference-plan.ts";
 import { resolveProfile } from "../providers/registry.ts";
 import type { ProviderProfile } from "../providers/types.ts";
 import { buildReferencePackingManifest, planReferencePacking } from "./reference-packer.ts";
@@ -10,6 +10,7 @@ import { shotCognitionPromptBlock } from "../cognition/character-cognition.ts";
 import { sanitizeStyleAgainstContract } from "./style-guard.ts";
 import { FIXED_KEYFRAME_PANELS, panelsFromKeyframePrompt } from "./keyframe-panels.ts";
 import { latestKeyframeImageQcForPrompt } from "./keyframe-image-qc.ts";
+import { compactVideoSafety, stripVideoSystemBlocks, videoFeedbackContext, videoSourceSignature, videoStoryContext, videoPromptStamp } from "./video-prompt-contract.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -31,6 +32,8 @@ export type WrittenPrompt = {
   panels?: PromptPanel[];
   keyframeCount?: number;
   profileLabel?: string;
+  sourceSignature?: string;
+  referenceManifest?: string;
 };
 
 const SECTION_LABELS = [
@@ -218,45 +221,17 @@ export const SYSTEM_KEYFRAME = `你是漫剧分镜的关键帧设计师。为这
 }
 注意：系统会以 panels 四个字段为唯一事实来源，重新组装最终提交给生图模型的单一提示词。`;
 
-export const SYSTEM_VIDEO = `你是漫剧视频导演。为这一镜写**以“2×2 四宫格关键帧总图”为主参考**的图生视频提示词，必须遵守「EP 方法论」的硬约束。
-
-# 关键帧总图和时间段必须对应
-本次会把一张 2×2 四宫格关键帧总图作为第一参考图传给视频模型：
-- 左上 = First：起始状态
-- 右上 = 过渡1：第一个关键推进
-- 左下 = 过渡2：第二个关键推进
-- 右下 = Last：结束状态，供下一镜衔接
-上下文中已经给出四格各自对应的秒数区间。视频提示词必须按照这个顺序推进，
-每个时间段开头写明所参考的区域，例如：
-【3-6秒｜关键帧区域：右上 过渡1】……
-
-四格只是动作控制图，最终视频必须是**一个连续镜头**，画面中不能出现四宫格、分隔线、编号或拼图边框。
-
-# 硬约束
-1. 时间分段必须从 0 连续覆盖到镜头结束时长的最后一秒，不留未说明的空档、不越界。
-2. 每个时间段都必须带“关键帧区域”标签；可以在一格区域内继续拆分更细动作，
-   但标签必须保持对应，禁止跳区或打乱左上→右上→左下→右下的顺序。
-3. 一镜只承载【一个主视觉任务】、【至多一处主要情绪转折】、【至多一个主运镜】。
-4. 动作预算上限：10 秒内最多 2 个主要动作 + 2 个辅助动作 + 3 个微表情 + 1 个运镜。这是上限，不是必须用满。
-5. 台词**必须逐字保留**，不得删改或增补，并给出说话者的起止时点。
-   写法：把原文台词完整写进对应时段，并注明是"用于口型与节奏，画面中不要出现字幕"。
-   例：第4-10秒，林见星开口说「十秒，一枚螺丝，救我自己。」（用于口型与节奏，画面中不要出现字幕）
-   台词时间轴与四格区域时间窗是两套并行标注：若一句台词跨越区域边界，只在台词开始的区域完整写一次并标明原始总时段；
-   后一区域只写“承接上一句对白至第X秒”，禁止拆台词、重复整句或擅自改变原始起止时间。
-   同时保留"说话→反应"的先后因果。
-6. 上下文中若有画外旁白，必须逐字保留并标明原始起止时间，同时写明“画外音，不做人物口型”；不得让旁白与人物对白重叠，也不得把旁白改成角色开口。
-7. 起始画面与结束画面都要写具体（位置、朝向、视线、姿态、道具、接触关系），便于与下一镜衔接。
-8. 禁止用"开始动作""情绪变化""完成动作""终态稳定"这类通用模板句凑数；每一段都要写清：谁、受什么触发、向何处、动作如何开始/变化/结束。
-9. 必须遵守上下文中的「人物实体数量锁定」：同一角色在任一单格只能有一个实体。四宫格里的重复人物只是同一角色的不同时刻；保留系统要求的 2×2 四宫格和细分隔线，但禁止任一格内部再生成分身、同脸第二人、镜像人物、画中画、额外分屏或参考图拼贴。
-
-# 关于参考图
-本次会传入关键帧总图和若干资产参考图。系统会在你的提示词后自动追加「参考图使用说明」，
-明确第几张是四宫格关键帧、第几张负责人物/场景/道具。你只写“怎么动、镜头怎么走”和区域映射，
-不要重复描述人物长相、发型、服装与场景结构。
-
-# 输出格式
-只输出 JSON，不要解释、不要代码围栏：
-{ "prompt": "整镜的生视频提示词（500-800 字，按时间分段书写，每段标注关键帧区域）" }`;
+export const SYSTEM_VIDEO = `你是漫剧视频导演，只写动态执行提示词，不写生图提示词。
+依据当前已确认分镜、对白和时长独立写作。优选图确定视觉形象及四个先后状态：左上First→右上过渡→左下过渡→右下Last，不是等长四段。
+不复述关键帧生图提示词、四格文字或生图修正历史；参考画面与剧情冲突必须报告，不凭像素或旧图修正新增剧情。
+通常200–400字，复杂对白可更长，绝不为长度目标删对白或截断因果动作。
+使用2–3个自然动作阶段，必要时4个，标题【0-3秒｜准备/接触】等；从0连续覆盖完整时长，不必逐格标签或等分。
+写清谁受何触发、接触/作用方向、过程、可见结局，保留确认机位和转场，不擅自强制单一连续镜头。
+对白与旁白逐字完整出现一次，注明说话者与原始起止秒数。对白用于口型且不出字幕；旁白标明画外音、不做人物口型。不改变音频顺序或新增重叠。
+不重复外貌、服装、场景设计或附件清单，系统按实际上传次序补上简短参考映射。
+有效视频驳回及审核意见须转成正文中的动作、时序、口型或运镜指令，去重合并；不能把抱怨和修正历史原样附在尾部。
+成片不得出现四宫格、分隔线、编号、字幕；角色唯一、不串脸、不改变既定道具尺寸。
+只输出JSON：{"prompt":"完整动态提示词"}。`;
 
 export const KEYFRAME_PROMPT_OUTPUT_SCHEMA = {
   type: "object",
@@ -291,29 +266,6 @@ export const VIDEO_PROMPT_OUTPUT_SCHEMA = {
 
 function fmtSec(value: number): string {
   return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)));
-}
-
-/**
- * 给视频提示词模型提供不可混淆的四格时间映射。
- * 四个区域按镜头时长等分为连续时间窗，确保字幕式标签和方格位置一一对应。
- */
-function keyframePanelContext(shot: Shot): string {
-  if (shot.keyframePanels.length !== 4) {
-    return "# 关键帧总图\n（当前分镜尚未保存完整的四格拆解）";
-  }
-  const durationSec = Math.max(0.1, shot.durationMs / 1000);
-  const bounds = [0, durationSec / 4, durationSec / 2, (durationSec * 3) / 4, durationSec];
-  const lines = [
-    "# 关键帧总图（视频的视觉主参考）",
-    "这张总图是 2×2 四宫格。视频必须按下面的区域和时间顺序推进：",
-  ];
-  shot.keyframePanels.forEach((panel, i) => {
-    lines.push(
-      `- ${panel.position}（${panel.role}）｜第 ${i + 1}/4 段 ${fmtSec(bounds[i])}-${fmtSec(bounds[i + 1])}秒：${panel.description}`,
-    );
-  });
-  lines.push("提示词中的每个时间分段都必须标注对应的关键帧区域，不能只写时间不写区域。");
-  return lines.join("\n");
 }
 
 export { panelsFromKeyframePrompt };
@@ -432,32 +384,44 @@ type NarrationSpec = {
   endSec?: number;
 };
 
-function videoPromptIssues(prompt: string, shot: Shot): string[] {
+export function videoPromptIssues(prompt: string, shot: Shot): string[] {
   const issues: string[] = [];
-  const regions = ["左上", "右上", "左下", "右下"] as const;
   const compactPrompt = prompt.replace(/\s+/g, "").replace(/[–—－]/g, "-");
   const durationSec = Math.max(0.1, shot.durationMs / 1000);
-  const bounds = [0, durationSec / 4, durationSec / 2, (durationSec * 3) / 4, durationSec];
-  // 只解析正式分段标题，不能用 indexOf("右上")：正文中的“人物右上方”不是关键帧区域标签。
-  const sectionHeaders = [...compactPrompt.matchAll(
-    /【(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)秒[｜|]关键帧区域[:：](左上|右上|左下|右下)[^】]*】/gu,
-  )];
-  regions.forEach((region, index) => {
-    const timeLabel = `${fmtSec(bounds[index])}-${fmtSec(bounds[index + 1])}秒`;
-    const header = sectionHeaders[index];
-    const start = Number(header?.[1]);
-    const end = Number(header?.[2]);
-    if (!header || header[3] !== region || Math.abs(start - bounds[index]) > 0.01 || Math.abs(end - bounds[index + 1]) > 0.01) {
-      issues.push(`${region}区域必须标注连续时间段 ${timeLabel}`);
+  // Causal stages and legacy four-region headers both work, without equal quarters.
+  const headers = [...compactPrompt.matchAll(/【(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)秒(?:[｜|][^】]*)?】/gu)];
+  if (headers.length < 2 || headers.length > 4) issues.push("动作时间轴需要2–4个连续阶段");
+  let end = 0;
+  for (const header of headers) {
+    const start = Number(header[1]), stop = Number(header[2]);
+    if (Math.abs(start - end) > 0.01 || stop <= start || stop > durationSec + 0.01) {
+      issues.push("动作阶段必须从0连续覆盖、不重叠、不越界");
+      break;
     }
-  });
-  if (sectionHeaders.length > 4) issues.push("视频提示词只能有四个关键帧区域主分段");
+    end = stop;
+  }
+  if (Math.abs(end - durationSec) > 0.01) issues.push("动作时间轴必须结束于" + fmtSec(durationSec) + "秒");
 
   let spec: { dialogue?: DialogueSpec[]; narration?: NarrationSpec[] } = {};
   try {
     spec = JSON.parse(shot.specJson || "{}") as typeof spec;
   } catch {
     return issues;
+  }
+  if (!Array.isArray(spec.dialogue ?? []) || !Array.isArray(spec.narration ?? [])) {
+    return [...issues, "确认分镜的对白或旁白结构无效，请先修订分镜"];
+  }
+  const expectedLines = new Map<string, number>();
+  for (const entry of [...(spec.dialogue ?? []), ...(spec.narration ?? [])]) {
+    const line = String(entry.line ?? "").trim();
+    if (line) expectedLines.set(line, (expectedLines.get(line) ?? 0) + 1);
+    const start = Number(entry.startSec), stop = Number(entry.endSec);
+    if (!Number.isFinite(start) || !Number.isFinite(stop) || start < 0 || stop <= start || stop > durationSec) {
+      issues.push("确认分镜的音频时段无效或越界，请先修订分镜，不擅自改时段");
+    }
+  }
+  for (const [line, expected] of expectedLines) {
+    if (prompt.split(line).length - 1 > expected) issues.push(`对白/旁白重复：「${line}」只能按确认分镜出现${expected}次`);
   }
   for (const dialogue of spec.dialogue ?? []) {
     const line = String(dialogue.line ?? "").trim();
@@ -468,6 +432,7 @@ function videoPromptIssues(prompt: string, shot: Shot): string[] {
     }
     const index = prompt.indexOf(line);
     const context = prompt.slice(Math.max(0, index - 120), Math.min(prompt.length, index + line.length + 120));
+    if (dialogue.speaker && !context.includes(dialogue.speaker)) issues.push(`台词「${line}」必须标明说话者${dialogue.speaker}`);
     const start = Number(dialogue.startSec);
     const end = Number(dialogue.endSec);
     const exactTime = [
@@ -616,6 +581,8 @@ export type PreparedShotPromptRequest = {
   cognitionBlock: string;
   videoReferencePlan?: ReturnType<typeof planShotReferences>;
   videoReferenceManifest: string;
+  videoSourceSignature: string;
+  localImagePaths: string[];
 };
 
 /** 把最近一次有效画面自检转成返工输入；报告只描述旧图缺陷，不代表新图已通过。 */
@@ -674,7 +641,7 @@ function videoReferencePackingManifest(
     referenceImages: referencePlan.references,
     options: videoModel ? { model: videoModel } : {},
   }, profile);
-  return buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件");
+  return buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件", true);
 }
 
 /** 移除系统动态生成的参考图附件清单，避免模型切换后残留旧编号。 */
@@ -695,7 +662,7 @@ export function stripManagedVideoPrompt(prompt: string): string {
     .replace(/\n?【人物实体数量锁定（系统强制）】[\s\S]*?(?=\n【|$)/gu, "")
     .replace(/\n?【人物语义身份锁定（系统强制）】[\s\S]*?(?=\n【|$)/gu, "")
     .replace(/\n?【人物认知任务（系统规划）】[\s\S]*?(?=\n【|$)/gu, "");
-  return stripAvoidBlock(withoutCountContract).trim();
+  return stripVideoSystemBlocks(stripAvoidBlock(withoutCountContract)).trim();
 }
 
 type PromptWriterResult =
@@ -706,7 +673,7 @@ type PromptWriterResult =
 export function prepareShotPromptRequest(
   shotId: string,
   target: PromptTarget,
-  options: { videoModel?: string; videoProfileId?: string } = {},
+  options: { videoModel?: string; videoProfileId?: string; reviewFeedback?: string } = {},
 ):
   | { ok: true; request: PreparedShotPromptRequest }
   | { ok: false; error: { code: string; message: string } } {
@@ -717,43 +684,20 @@ export function prepareShotPromptRequest(
   const drama = episode ? getDrama(episode.dramaId) : undefined;
   const aspectRatio = drama?.aspectRatio ?? "3:4";
   const assets = assetContext(shotId);
-  const cognitionBlock = shotCognitionPromptBlock(shot);
-  const avoidBlock = composeAvoidBlock("shot", shotId, target === "keyframe" ? "image" : "video").block;
+  const cognitionBlock = target === "keyframe" ? shotCognitionPromptBlock(shot) : "";
+  const avoidBlock = target === "keyframe" ? composeAvoidBlock("shot", shotId, "image").block : "";
   const qcFeedbackBlock = target === "keyframe" ? keyframeQcFeedbackBlock(shotId) : "";
   const imageReferenceContract = target === "keyframe"
     ? buildImageReferenceContract(planShotReferences(shotId, "image").references)
     : "";
   let videoReferencePlan: ReturnType<typeof planShotReferences> | undefined;
   let videoReferenceManifest = "";
-  let videoCharacterCountContract = "";
-  let videoCharacterIdentityContract = "";
+  const videoCharacterCountContract = "";
+  const videoCharacterIdentityContract = "";
 
   if (target === "video") {
-    let keyframeLayout = normalizeKeyframePanels(shot.keyframePanels);
-    if (!keyframeLayout.ok) {
-      // 人工改写过关键帧提示词时，保存动作可能把四格结构清空；
-      // 只要正文里还保留「左上/右上/左下/右下」四段，就从正文反解并回写，别让视频提示词无路可走。
-      const derivedPanels = panelsFromKeyframePrompt(shot.keyframePrompt);
-      if (derivedPanels) {
-        updateShot(shot.id, { keyframePanels: derivedPanels });
-        Object.assign(shot, { keyframePanels: derivedPanels });
-        keyframeLayout = { ok: true, panels: derivedPanels };
-      }
-    }
-    if (!keyframeLayout.ok) {
-      return {
-        ok: false,
-        error: {
-          code: "KEYFRAME_REQUIRED",
-          message: `生视频提示词必须基于规范的四格关键帧总图：${keyframeLayout.message} ` +
-            "若关键帧提示词是手动改写的，请确保正文保留「左上（First）/ 右上（过渡1）/ 左下（过渡2）/ 右下（Last）」四个分段标记，" +
-            "系统会据此还原四格结构；否则请先用「AI 写关键帧提示词」重新生成并保存。",
-        },
-      };
-    }
     videoReferencePlan = planShotReferences(shot.id, "video");
-    videoCharacterCountContract = buildVideoCharacterCountContract(videoReferencePlan.characterNames);
-    videoCharacterIdentityContract = buildVideoCharacterIdentityContract(videoReferencePlan.characterIdentities);
+
     if (videoReferencePlan.blocked.length > 0) {
       const list = videoReferencePlan.blocked
         .map((blocked) => `${blocked.uid}《${blocked.title}》（${blocked.reason}）`)
@@ -779,31 +723,19 @@ export function prepareShotPromptRequest(
     );
   }
 
-  const prompt = [
-    productionContractContext(drama),
-    "",
-    "# 本镜内容",
-    shotContext(shot, aspectRatio),
-    "",
-    target === "video" ? keyframePanelContext(shot) : "",
-    "",
-    target === "video" && options.videoModel ? `# 当前视频模型\n${options.videoModel}` : "",
-    target === "video" && options.videoModel ? `参考图编排：${videoReferenceManifest}` : "",
-    "",
-    "# 本镜已挂载的资产（关键帧总图会作为参考图传入）",
-    assets.text,
-    cognitionBlock,
-    imageReferenceContract,
-    videoCharacterCountContract,
-    videoCharacterIdentityContract,
-    target === "video" ? videoReferenceManifest : "",
-    avoidBlock,
-    qcFeedbackBlock,
-    "",
-    target === "keyframe"
-      ? "# 任务\n把这一镜按时间顺序拆成四个连续状态，逐格写清画面，再汇总成一张 2×2 四宫格关键帧总图的生成提示词。"
-      : "# 任务\n写出这一镜图生视频用的提示词，并把每个时间段与关键帧总图的左上/右上/左下/右下区域对应起来。",
-  ].join("\n");
+  const prompt = target === "video" ? [
+    productionContractContext(drama), videoStoryContext(shot, aspectRatio),
+    options.videoModel ? "# 视频模型\n" + options.videoModel : "",
+    "# 优选图读取规则\n只读取实际提供的图像。四格顺序为左上→右上→左下→右下，不等于等长时间段。没有视觉能力时依据确认分镜和参考映射，不宣称看到了像素。",
+    videoReferenceManifest, compactVideoSafety(videoReferencePlan?.characterNames ?? []),
+    videoFeedbackContext(shot),
+    options.reviewFeedback ? "# 本轮审核改写要求（融入正文，改完仍需复审）\n" + options.reviewFeedback : "",
+    "# 任务\n独立写出简洁动态提示词。不要输出系统参考映射或审核历史。",
+  ].filter(Boolean).join("\n") : [
+    productionContractContext(drama), "# 本镜内容", shotContext(shot, aspectRatio),
+    "# 本镜已挂载的资产", assets.text, cognitionBlock, imageReferenceContract, avoidBlock, qcFeedbackBlock,
+    "# 任务\n逐格写清四个连续状态，汇总一张2×2关键帧总图。",
+  ].filter(Boolean).join("\n");
 
   return {
     ok: true,
@@ -822,6 +754,8 @@ export function prepareShotPromptRequest(
       cognitionBlock,
       videoReferencePlan,
       videoReferenceManifest,
+      videoSourceSignature: target === "video" ? videoSourceSignature(shot, options.videoModel, videoReferenceManifest) : "",
+      localImagePaths: target === "video" ? (videoReferencePlan?.references.flatMap((ref) => ref.path ? [ref.path] : []) ?? []) : [],
     },
   };
 }
@@ -843,10 +777,16 @@ export function parseShotPromptOutput(
   videoReferenceManifestOverride?: string,
   videoModelOverride?: string,
   keyframeQcFeedbackOverride?: string,
+  videoSourceSignatureOverride?: string,
 ): PromptWriterResult {
   const prepared = prepareShotPromptRequest(shotId, target, { videoModel: videoModelOverride });
   if (!prepared.ok) return prepared;
   const context = prepared.request;
+  if (target === "video" && videoSourceSignatureOverride
+    && videoSourceSignatureOverride !== videoSourceSignature(context.shot, videoModelOverride, videoReferenceManifestOverride)) {
+    return { ok: false, error: { code: "VIDEO_PROMPT_SOURCE_CHANGED",
+      message: "写作期间确认剧情、优选参考图或有效视频驳回发生变化，旧结果不会覆盖，请重新写作。" } };
+  }
   let parsed: { prompt?: string; panels?: PromptPanel[] };
   try {
     parsed = extractJson(text) as typeof parsed;
@@ -896,17 +836,19 @@ export function parseShotPromptOutput(
     };
   }
 
-  const prompt = String(parsed.prompt ?? "").trim();
+  const prompt = stripManagedVideoPrompt(String(parsed.prompt ?? "").trim());
   if (!prompt) return { ok: false, error: { code: "EMPTY_PROMPT", message: "模型没有产出提示词，请重试。" } };
   const issues = videoPromptIssues(prompt, context.shot);
   if (issues.length > 0) {
     return {
       ok: false,
-      error: { code: "VIDEO_PROMPT_INVALID", message: `视频提示词未通过台词/区域校验：${issues.join("；")}` },
+      error: { code: "VIDEO_PROMPT_INVALID", message: `视频提示词未通过台词/时间轴校验：${issues.join("；")}` },
     };
   }
-  const rawFinalPrompt = stripManagedVideoPrompt(prompt) + context.cognitionBlock + context.videoCharacterCountContract + context.videoCharacterIdentityContract + context.avoidBlock;
-  return { ok: true, result: { target, prompt: sanitizeShotPromptStyle(context.shot, rawFinalPrompt), profileLabel } };
+  const rawFinalPrompt = prompt;
+  return { ok: true, result: { target, prompt: sanitizeShotPromptStyle(context.shot, rawFinalPrompt), profileLabel,
+    sourceSignature: videoSourceSignatureOverride ?? context.videoSourceSignature,
+    referenceManifest: videoReferenceManifestOverride ?? context.videoReferenceManifest } };
 }
 
 /**
@@ -918,7 +860,7 @@ export function applyShotPromptResult(
   shotId: string,
   target: PromptTarget,
   text: string,
-  options: { profileLabel?: string; videoReferenceManifest?: string; videoPromptModel?: string; keyframeQcFeedbackBlock?: string } = {},
+  options: { profileLabel?: string; videoReferenceManifest?: string; videoPromptModel?: string; keyframeQcFeedbackBlock?: string; videoSourceSignature?: string } = {},
 ): PromptWriterResult {
   const parsed = parseShotPromptOutput(
     shotId,
@@ -928,6 +870,7 @@ export function applyShotPromptResult(
     options.videoReferenceManifest,
     options.videoPromptModel,
     options.keyframeQcFeedbackBlock,
+    options.videoSourceSignature,
   );
   if (!parsed.ok) return parsed;
   if (target === "keyframe") {
@@ -938,6 +881,9 @@ export function applyShotPromptResult(
     // 只有显式带上了视频模型才覆盖这个字段，避免把用户之前记录的模型清空。
     updateShot(shotId, {
       videoPrompt: parsed.result.prompt,
+      specJson: videoPromptStamp(getShot(shotId)!, options.videoSourceSignature
+        ?? videoSourceSignature(getShot(shotId)!, options.videoPromptModel, options.videoReferenceManifest),
+        options.videoPromptModel, options.videoReferenceManifest),
       ...(options.videoPromptModel ? { videoPromptModel: options.videoPromptModel } : {}),
     });
   }
@@ -947,218 +893,31 @@ export function applyShotPromptResult(
 export async function writeShotPrompt(
   shotId: string,
   target: PromptTarget,
-  options: { profileId?: string; videoModel?: string; videoProfileId?: string } = {},
-): Promise<{ ok: true; result: WrittenPrompt } | { ok: false; error: { code: string; message: string } }> {
-  const shot = getShot(shotId);
-  if (!shot) return { ok: false, error: { code: "SHOT_NOT_FOUND", message: "分镜不存在" } };
-
-  const episode = getEpisode(shot.episodeId);
-  const drama = episode ? getDrama(episode.dramaId) : undefined;
-  const aspectRatio = drama?.aspectRatio ?? "3:4";
-
-  const assets = assetContext(shotId);
-  const cognitionBlock = shotCognitionPromptBlock(shot);
-  // 关键帧和视频的驳回理由严格隔离：视频不要被图片构图问题污染，反之亦然。
-  const avoidBlock = composeAvoidBlock("shot", shotId, target === "keyframe" ? "image" : "video").block;
-  const qcFeedbackBlock = target === "keyframe" ? keyframeQcFeedbackBlock(shotId) : "";
-  const imageReferenceContract = target === "keyframe"
-    ? buildImageReferenceContract(planShotReferences(shotId, "image").references)
-    : "";
-  let videoReferencePlan: ReturnType<typeof planShotReferences> | undefined;
-  let videoReferenceManifest = "";
-  if (target === "video") {
-    let keyframeLayout = normalizeKeyframePanels(shot.keyframePanels);
-    if (!keyframeLayout.ok) {
-      // 人工改写过关键帧提示词时，保存动作可能把四格结构清空；
-      // 只要正文里还保留「左上/右上/左下/右下」四段，就从正文反解并回写，别让视频提示词无路可走。
-      const derivedPanels = panelsFromKeyframePrompt(shot.keyframePrompt);
-      if (derivedPanels) {
-        updateShot(shot.id, { keyframePanels: derivedPanels });
-        Object.assign(shot, { keyframePanels: derivedPanels });
-        keyframeLayout = { ok: true, panels: derivedPanels };
-      }
-    }
-    if (!keyframeLayout.ok) {
-      return {
-        ok: false,
-        error: {
-          code: "KEYFRAME_REQUIRED",
-          message: `生视频提示词必须基于规范的四格关键帧总图：${keyframeLayout.message} ` +
-            "若关键帧提示词是手动改写的，请确保正文保留「左上（First）/ 右上（过渡1）/ 左下（过渡2）/ 右下（Last）」四个分段标记，" +
-            "系统会据此还原四格结构；否则请先用「AI 写关键帧提示词」重新生成并保存。",
-        },
-      };
-    }
-
-    videoReferencePlan = planShotReferences(shot.id, "video");
-    if (videoReferencePlan.blocked.length > 0) {
-      const list = videoReferencePlan.blocked
-        .map((b) => `${b.uid}《${b.title}》（${b.reason}）`)
-        .join("；");
-      return {
-        ok: false,
-        error: {
-          code: "ASSET_REF_NOT_READY",
-          message: `生视频参考图尚未就绪：${list}。请先批准对应资产，或解除该引用。`,
-        },
-      };
-    }
-    if (!videoReferencePlan.keyframe) {
-      return {
-        ok: false,
-        error: {
-          code: "KEYFRAME_REQUIRED",
-          message: "生视频提示词必须包含已优选的关键帧总图。请先在「关键帧图」区域点击“优选”。",
-        },
-      };
-    }
-    videoReferenceManifest = videoReferencePackingManifest(
-      shot,
-      aspectRatio,
-      Boolean(drama?.faceGridEnabled),
-      videoReferencePlan,
-      options.videoModel,
-      options.videoProfileId,
-    );
-  }
-
-  const videoCharacterCountContract = target === "video" && videoReferencePlan
-    ? buildVideoCharacterCountContract(videoReferencePlan.characterNames)
-    : "";
-  const videoCharacterIdentityContract = target === "video" && videoReferencePlan
-    ? buildVideoCharacterIdentityContract(videoReferencePlan.characterIdentities)
-    : "";
-  const userPrompt = [
-    productionContractContext(drama),
-    "",
-    "# 本镜内容",
-    shotContext(shot, aspectRatio),
-    "",
-    target === "video" ? keyframePanelContext(shot) : "",
-    "",
-    target === "video" && options.videoModel ? `# 当前视频模型\n${options.videoModel}` : "",
-    target === "video" && options.videoModel ? `参考图编排：${videoReferenceManifest}` : "",
-    "",
-    "# 本镜已挂载的资产（关键帧总图会作为参考图传入）",
-    assets.text,
-    cognitionBlock,
-    imageReferenceContract,
-    videoCharacterCountContract,
-    videoCharacterIdentityContract,
-    target === "video" ? videoReferenceManifest : "",
-    avoidBlock,
-    qcFeedbackBlock,
-    "",
-    target === "keyframe"
-      ? "# 任务\n把这一镜按时间顺序拆成四个连续状态，逐格写清画面，再汇总成一张 2×2 四宫格关键帧总图的生成提示词。"
-      : "# 任务\n写出这一镜图生视频用的提示词，并把每个时间段与关键帧总图的左上/右上/左下/右下区域对应起来。",
-  ].join("\n");
-
-  const invoked = await invokeText({
-    prompt: userPrompt,
-    profileId: options.profileId,
-    systemPromptOverride: target === "keyframe" ? SYSTEM_KEYFRAME : SYSTEM_VIDEO,
-    configOverrides: { maxTokens: 16384 },
-    requestOptions: {
-      codexOutputSchema: target === "keyframe" ? KEYFRAME_PROMPT_OUTPUT_SCHEMA : VIDEO_PROMPT_OUTPUT_SCHEMA,
-    },
-  });
-  if (!invoked.ok) return { ok: false, error: invoked.error };
-  if (target === "keyframe" && qcFeedbackBlock !== keyframeQcFeedbackBlock(shotId)) {
-    return { ok: false, error: {
-      code: "KEYFRAME_QC_CHANGED",
-      message: "写作期间关键帧自检结果或分镜依据发生变化；旧任务未吸收最新问题，请重新发起提示词写作。",
-    } };
-  }
-
-  let parsed: { prompt?: string; panels?: PromptPanel[]; keyframeCount?: number };
-  try {
-    parsed = extractJson(invoked.text) as never;
-  } catch (error) {
-    if (target !== "video") {
-      return { ok: false, error: { code: "INVALID_OUTPUT", message: `模型输出无法解析：${String(error)}` } };
-    }
-    const prompt = plainVideoPrompt(invoked.text);
-    if (!prompt) {
-      return { ok: false, error: { code: "EMPTY_PROMPT", message: "模型没有返回视频提示词正文" } };
-    }
-    parsed = { prompt };
-  }
-
-  if (target === "keyframe") {
-    const normalized = normalizeKeyframePanels(parsed.panels);
-    if (!normalized.ok) {
-      return { ok: false, error: { code: "KEYFRAME_PANELS_INVALID", message: normalized.message } };
-    }
-    const subtitleIssue = validateKeyframePanelsNoSubtitles(normalized.panels);
-    if (subtitleIssue) {
-      return {
-        ok: false,
-        error: {
-          code: "KEYFRAME_SUBTITLE_FORBIDDEN",
-          message: `${subtitleIssue}。关键帧总图绝不允许字幕；请只描述人物口型、表情、动作与镜头反应。`,
-        },
-      };
-    }
-    const prompt = buildCompositeKeyframePrompt(aspectRatio, normalized.panels) + cognitionBlock + imageReferenceContract + avoidBlock + qcFeedbackBlock;
-    updateShot(shotId, { keyframePrompt: prompt, keyframePanels: normalized.panels });
-    return {
-      ok: true,
-      result: {
-        target,
-        prompt,
-        panels: normalized.panels,
-        keyframeCount: 4,
-        profileLabel: invoked.profileLabel,
-      },
-    };
-  }
-
-  let prompt = String(parsed.prompt ?? "").trim();
-  if (!prompt) return { ok: false, error: { code: "EMPTY_PROMPT", message: "模型没有产出提示词，请重试。" } };
-
-  let issues = videoPromptIssues(prompt, shot);
-  if (issues.length > 0) {
-    const retry = await invokeText({
-      prompt: [
-        userPrompt,
-        "",
-        "# 返工要求",
-        "上次输出违反以下硬约束，请只修正这些问题并重新输出完整 JSON：",
-        ...issues.map((issue) => `- ${issue}`),
-        "",
-        "台词必须逐字完整出现一次，并严格保留原始起止秒数；跨越四格区域边界时，在开始区域完整写一次，后一格只写承接到结束秒数，不要重复整句、拆句或改字。",
-        "上一次输出：",
-        prompt,
-      ].join("\n"),
-      profileId: options.profileId,
-      systemPromptOverride: SYSTEM_VIDEO,
-      configOverrides: { maxTokens: 16384 },
-      requestOptions: { codexOutputSchema: VIDEO_PROMPT_OUTPUT_SCHEMA },
+  options: { profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string } = {},
+): Promise<PromptWriterResult> {
+  const prepared = prepareShotPromptRequest(shotId, target, options);
+  if (!prepared.ok) return prepared;
+  const request = prepared.request;
+  const profile = resolveProfile({ capability: "text", profileId: options.profileId });
+  const imagePaths = profile.ok && profile.profile.adapter === "codex-agent" ? request.localImagePaths : undefined;
+  let issue = "";
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const invoked = await invokeText({
+      prompt: request.prompt + (issue ? "\n# 结构校验返工\n" + issue + "\n重新输出完整JSON，逐字保留全部对白和时段。" : ""),
+      profileId: options.profileId, localImagePaths: imagePaths,
+      systemPromptOverride: request.systemPrompt,
+      requestOptions: { codexOutputSchema: request.outputSchema },
     });
-    if (!retry.ok) return { ok: false, error: retry.error };
-    try {
-      const reparsed = extractJson(retry.text) as { prompt?: string };
-      prompt = String(reparsed.prompt ?? "").trim();
-    } catch (error) {
-      return { ok: false, error: { code: "INVALID_OUTPUT", message: `返工输出无法解析：${String(error)}` } };
-    }
-    issues = videoPromptIssues(prompt, shot);
-    if (!prompt || issues.length > 0) {
-      return {
-        ok: false,
-        error: {
-          code: "VIDEO_PROMPT_INVALID",
-          message: `视频提示词未通过台词/区域校验：${issues.join("；") || "模型返回空内容"}`,
-        },
-      };
-    }
+    if (!invoked.ok) return { ok: false, error: invoked.error };
+    const result = applyShotPromptResult(shotId, target, invoked.text, {
+      profileLabel: invoked.profileLabel, videoPromptModel: request.videoModel || undefined,
+      videoReferenceManifest: request.videoReferenceManifest,
+      keyframeQcFeedbackBlock: target === "keyframe" ? request.keyframeQcFeedbackBlock : undefined,
+      videoSourceSignature: target === "video" ? request.videoSourceSignature : undefined,
+    });
+    if (result.ok || ["KEYFRAME_QC_CHANGED", "VIDEO_PROMPT_SOURCE_CHANGED"].includes(result.error.code)) return result;
+    issue = result.error.message;
+    if (attempt === 1) return result;
   }
-
-  // 第一备选方案：手动上传第三方平台时，复制的提示词必须自带语义图板作业单。
-  // 附件与板内编号使用和自动 API 相同的 reference packing，不靠用户二次核对。
-  // 历史视频驳回理由放在最末尾，保证手动复制和自动调用都能看到同一组硬约束。
-  const finalPrompt = sanitizeShotPromptStyle(shot, stripManagedVideoPrompt(prompt) + cognitionBlock + videoCharacterCountContract + videoCharacterIdentityContract + avoidBlock);
-  updateShot(shotId, { videoPrompt: finalPrompt, videoPromptModel: options.videoModel ?? "" });
-  return { ok: true, result: { target, prompt: finalPrompt, profileLabel: invoked.profileLabel } };
+  return { ok: false, error: { code: "PROMPT_FAILED", message: issue } };
 }

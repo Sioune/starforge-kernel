@@ -583,6 +583,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
       videoReferenceManifest?: unknown;
       videoPromptModel?: unknown;
       keyframeQcFeedbackBlock?: unknown;
+      videoSourceSignature?: unknown;
     } | undefined;
     const promptTarget = options?.promptTarget === "video" ? "video" : options?.promptTarget === "keyframe" ? "keyframe" : null;
     if (options?.autoApplyPrompt === true && promptTarget) {
@@ -603,6 +604,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
         videoReferenceManifest: typeof options.videoReferenceManifest === "string" ? options.videoReferenceManifest : undefined,
         videoPromptModel: typeof options.videoPromptModel === "string" ? options.videoPromptModel : undefined,
         keyframeQcFeedbackBlock: typeof options.keyframeQcFeedbackBlock === "string" ? options.keyframeQcFeedbackBlock : undefined,
+        videoSourceSignature: typeof options.videoSourceSignature === "string" ? options.videoSourceSignature : undefined,
       });
     }
   }

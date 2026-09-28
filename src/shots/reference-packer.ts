@@ -247,7 +247,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     };
     return {
       ...preview,
-      manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件"),
+      manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件", profile.capability === "video"),
       plannedSlots: individual,
     };
   }
@@ -531,7 +531,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
   };
   return {
     ...preview,
-    manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件"),
+    manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件", profile.capability === "video"),
     plannedSlots: compacted,
   };
 }
@@ -637,9 +637,18 @@ function composeBoard(slot: PlannedSlot, assetDir = ASSET_DIR): { path: string; 
 export function buildReferencePackingManifest(
   preview: Pick<ReferencePackingPreview, "slots" | "logicalCount" | "maxReferences" | "strategy">,
   referenceTerm: "附件" | "图片" = "附件",
+  compactVideo = false,
 ): string {
   const { slots, logicalCount, maxReferences } = preview;
   if (slots.length === 0) return "";
+  if (compactVideo) {
+    return [
+      `\n【实际参考${referenceTerm}映射（${slots.length}/${maxReferences}张）】`,
+      ...slots.map((slot, index) => `${referenceTerm}${index + 1}：${slot.members.map((item) =>
+        `${item.label}=${item.title}(${item.role})`).join("；") || slot.label}`),
+      "关键帧图锁定先后状态；FACE只锁脸、LOOK/OUTFIT锁衣装体型，同角色成对读取，不跨分区串用。场景锁空间，道具锁形制尺寸，各格不融合；成片不出现拼版边框或标签。",
+    ].join("\n");
+  }
   const lines = [
     "",
     `【实际参考${referenceTerm}映射（${preview.strategy === "individual" ? "逐张直传，无机械拼版" : "已按人物与资产语义机械拼版"}：${logicalCount} 项逻辑资产 → ${slots.length}/${maxReferences} 张物理参考图）】`,
@@ -790,7 +799,7 @@ export function packReferenceBundle(request: WorkerRequest, profile: ProviderPro
       warnings: plan.warnings,
     };
     const referenceTerm = profile.adapter === "jimeng-browser" ? "图片" : "附件";
-    preview.manifest = buildReferencePackingManifest(preview, referenceTerm);
+    preview.manifest = buildReferencePackingManifest(preview, referenceTerm, profile.capability === "video");
     const prompt = request.prompt.replace(/\n?【实际参考(?:附件|图片)映射（系统自动编排：[\s\S]*$/u, "")
       + preview.manifest;
     return {

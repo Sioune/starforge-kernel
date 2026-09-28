@@ -34,6 +34,7 @@ import { inspectPropContinuity, propAssetStoryIssue } from "../shots/prop-contin
 import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
+import { activeVideoFeedback, videoFeedbackContext, videoPromptReadiness, videoSourceSignature, videoStory } from "../shots/video-prompt-contract.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
@@ -132,6 +133,7 @@ type PipelineResumeAudit = {
   };
 };
 type PipelineState = {
+  videoPromptRepairs?: Record<string, { sourceSignature: string; attempts: number; feedback: string }>;
   activeAction?: string;
   activeTargetId?: string;
   /** 视频已生成但尚未通过人物身份 QC 时的候选产物。 */
@@ -461,6 +463,7 @@ function clearActiveState(row: PipelineRow, state: PipelineState): PipelineState
 }
 
 const MAX_TARGET_RETRIES = 3;
+const MAX_VIDEO_PROMPT_REWRITES = 2;
 /** 同一轮流水线最多两次重新规划；每次必须真正改写四格输入才可再次付费生图。 */
 const MAX_KEYFRAME_AUTO_REPLANS = 2;
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
@@ -480,6 +483,7 @@ const NON_RETRYABLE_TARGET_ERRORS = new Set([
   "KEYFRAME_STRATEGY_CHANGE_REQUIRED",
   "KEYFRAME_HANDOFF_STALE",
   "JIMENG_SUBMITTED_RESULT_UNRESOLVED",
+  "VIDEO_PROMPT_AUDIT_UNAVAILABLE",
 ]);
 
 /** 一站到底也必须把可通过重规划修复的视觉硬门禁交给自动修复，而不是直接停在 attention。 */
@@ -1235,10 +1239,15 @@ async function auditShotPrompt(
     const item = getAssetItem(ref.itemId);
     return { role: ref.role, uid: item?.uid, title: item?.title, type: item?.itemType };
   });
-  return runAutoReview({
+  const review = await runAutoReview({
     kind: target === "keyframe" ? "keyframe-prompt" : "video-prompt",
     profileId: reviewProfileFor(config),
-    content: JSON.stringify({ shot: { code: shot.code, title: shot.title, prompt: shot.prompt, durationMs: shot.durationMs }, prompt, panels, references: refs }, null, 2),
+    content: JSON.stringify({ shot: target === "video" ? videoStory(shot)
+      : { code: shot.code, title: shot.title, prompt: shot.prompt, durationMs: shot.durationMs }, prompt,
+      panels: target === "keyframe" ? panels : undefined, references: refs,
+      videoFeedback: target === "video" ? videoFeedbackContext(shot) : undefined }, null, 2),
+    imagePaths: target === "video" && getProfile(reviewProfileFor(config))?.adapter === "codex-agent"
+      ? planShotReferences(shot.id, "video").references.flatMap((ref) => ref.path ? [ref.path] : []) : undefined,
     rubric: target === "keyframe"
       ? [
         "关键帧提示词必须把剧情拆成 First、过渡1、过渡2、Last 四个连续状态，且每格描述完整。",
@@ -1247,12 +1256,18 @@ async function auditShotPrompt(
         "镜头、动作、对白时间和画面信息不得遗漏。",
       ].join("\n")
       : [
-        "视频提示词必须说明每张参考图的作用，以及关键帧四格分别对应的时间段。",
+        "视频正文只写动态执行；参考图角色映射由系统另行提供，不要求在正文重复附件说明、外貌、资产属性或生图修正。",
+        "2–4个自然因果动作阶段连续覆盖完整时长，四格只表示先后视觉状态，不要求等分或逐格标签；不擅自改变确认分镜的机位与切换。",
         "必须保持人物身份、服装、场景、道具连续，禁止角色互换、分身、换脸和未挂载人物。",
         "对白、旁白、动作、镜头运动和尾帧交接必须完整。",
         "不能出现无法由参考图和分镜支持的新剧情、新角色或新物件。",
+        "有效视频驳回应转成正文中的可执行指令；不能只在末尾附加投诉、旧图修正或审核意见。没有图像输入时不猜测像素。",
       ].join("\n"),
   });
+  if (target === "video" && review.status === "skipped") {
+    throw new PipelineApiError("VIDEO_PROMPT_AUDIT_UNAVAILABLE", review.skippedReason ?? "视频提示词审核暂不可用，未放行付费生成。");
+  }
+  return review;
 }
 
 export async function auditAssetImage(config: EpisodePipelineConfig, item: NonNullable<ReturnType<typeof getAssetItem>>, assetPath: string): Promise<AutoReviewResult> {
@@ -1421,17 +1436,90 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
   }
 }
 
+/** Video text review is a rewrite/review loop, never an append-and-submit shortcut. */
+async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
+  const state = pipelineState(row);
+  const shots = listShots(row.episode_id).filter((shot) => !usableSelectedAsset(shot.id, "video"));
+  const repairs = { ...(state.videoPromptRepairs ?? {}) };
+  const sourceOf = (shot: Shot) => videoSourceSignature(shot, config.jimengModel ?? "");
+  const exhausted = (shot: Shot) => {
+    const record = repairs[shot.id];
+    return record?.sourceSignature === sourceOf(shot) && record.attempts > MAX_VIDEO_PROMPT_REWRITES && !videoPromptReadiness(shot).ready;
+  };
+  const blockedBasis = (shot: Shot) => activeVideoFeedback(shot).some((item) => item.scope === "story" || item.scope === "reference");
+  const shot = row.active_job_id && state.activeTargetId ? getShot(state.activeTargetId)
+    : shots.find((item) => !blockedBasis(item) && !exhausted(item) && (!item.videoPrompt.trim() || !videoPromptReadiness(item).ready));
+  if (!shot) {
+    const blocked = shots.filter((item) => blockedBasis(item) || exhausted(item));
+    if (blocked.length) {
+      updatePipeline(row, { status: "attention", activeJobId: null, state: clearActiveState(row, state),
+        error: { code: "VIDEO_PROMPT_REPAIR_REQUIRED", message: "未通过的视频提示词不会提交付费生成，也不会计为完成。" },
+        message: `${blocked.map((item) => item.code).join("、")} 视频提示词或剧情依据待修复；其他独立镜头的文字已处理。` });
+    } else advance(row, "generate-videos", "视频独立提示词已完成审核；开始逐镜生成视频");
+    return;
+  }
+  const finish = async (result: { prompt: string; sourceSignature?: string; referenceManifest?: string }) => {
+    const current = getShot(shot.id)!;
+    // An asynchronous audit must not accept a result for replaced references/story.
+    const source = sourceOf(current);
+    const review = await auditShotPrompt(config, current, "video", result.prompt, []);
+    if (source !== sourceOf(getShot(shot.id)!)) {
+      updatePipeline(row, { activeJobId: null, state: clearActiveState(row, pipelineState(row)), message: `${shot.code} 审核期间依据变化，将按新版本重写` });
+      return;
+    }
+    const latest = getShot(shot.id)!;
+    await apiCall(baseUrl, "PATCH", `/api/shots/${shot.id}`, {
+      videoPrompt: result.prompt, videoPromptModel: config.jimengModel ?? "",
+      videoPromptSourceSignature: result.sourceSignature, videoPromptReferenceManifest: result.referenceManifest,
+      specJson: shotSpecWithReview(latest.specJson, "video", review),
+    });
+    if (review.status === "fail") {
+      const previous = repairs[shot.id];
+      repairs[shot.id] = { sourceSignature: source, attempts: previous?.sourceSignature === source ? previous.attempts + 1 : 1,
+        feedback: [review.feedback, ...review.issues].filter(Boolean).join("；") };
+    } else delete repairs[shot.id];
+    updatePipeline(row, { activeJobId: null,
+      state: { ...clearActiveState(row, pipelineState(row)), videoPromptRepairs: repairs },
+      message: review.status === "fail" ? `${shot.code} 审核未通过，将吸收意见重写并复审，不追加意见直接生视频`
+        : `${shot.code} 视频动态提示词已完成${review.status === "pass" ? "并通过复审" : "（自动审核已关闭）"}` });
+  };
+  if (!row.active_job_id) {
+    const mode = assertPipelineTextRoute(config);
+    const queued = await apiCall<any>(baseUrl, "POST", `/api/shots/${shot.id}/write-prompt${mode === "codex" ? "/codex" : ""}`, {
+      target: "video", profileId: config.textProfileId, videoModel: config.jimengModel,
+      videoProfileId: config.videoProfileId,
+      pipelineTextReview: true,
+      reviewFeedback: repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id].feedback : undefined,
+    });
+    if (queued.prompt) { await finish(queued); return; }
+    setActiveJob(row, activeJobIdFrom(queued), "video-prompt", shot.id, `正在独立编写 ${shot.code} 视频提示词`);
+    return;
+  }
+  const task = await apiCall<any>(baseUrl, "GET", `/api/shots/${shot.id}/write-prompt/codex/${row.active_job_id}`);
+  if (task.status === "queued" || task.status === "running") return;
+  if (task.status === "retrying") { setActiveJob(row, activeJobIdFrom(task), "video-prompt", shot.id, task.note); return; }
+  if (task.status !== "succeeded" || !task.result?.prompt) {
+    if (task.error?.message?.includes("写作期间")) {
+      updatePipeline(row, { activeJobId: null, state: clearActiveState(row, state), message: `${shot.code} 依据变化，重新发起文字写作` });
+      return;
+    }
+    throw new PipelineApiError(task.error?.code ?? "PROMPT_FAILED", task.error?.message ?? "视频提示词没有返回可用结果");
+  }
+  await finish(task.result);
+}
+
 async function tickPromptStage(
   baseUrl: string,
   row: PipelineRow,
   config: EpisodePipelineConfig,
   target: "keyframe" | "video",
 ): Promise<void> {
+  if (target === "video") return tickVideoPromptStage(baseUrl, row, config);
   const shots = listShots(row.episode_id);
   const state = pipelineState(row);
   const skipped = skippedTargetIds(state);
   const relevantShots = shots.filter((shot) => !skipped.has(shot.id) && !usableSelectedAsset(shot.id, "video") && (
-    target === "video" || !usableSelectedAsset(shot.id, "image")
+    !usableSelectedAsset(shot.id, "image")
   ));
   const complete = shots.length - relevantShots.length;
   updatePipeline(row, { progress: progressFor(row.stage, complete, shots.length) });
@@ -1701,6 +1789,10 @@ async function tickGenerationStage(
     if (capability === "video") {
       const submittedJobId = submittedJimengJobWithoutVideo(shot.id);
       if (submittedJobId) throw unresolvedJimengSubmissionError(shot, submittedJobId);
+      if (!shot.videoPrompt.trim() || !videoPromptReadiness(shot).ready) {
+        advance(row, "write-video-prompts", `${shot.code} 视频提示词依据已变化或尚未通过审核，返回独立重写与复审；不提交付费任务`);
+        return;
+      }
     }
     if (capability === "image") {
       const coverageIssue = keyframeAssetCoverageIssue(shot);

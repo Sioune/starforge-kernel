@@ -1,0 +1,291 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+
+const testDir = mkdtempSync(join(tmpdir(), "starforge-video-dynamics-"));
+process.env.KERNEL_DATA_DIR = testDir;
+const { db, get, run, toJson } = await import("../db.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, updateShot, updateDrama } = await import("../domain.ts");
+const { addRejection, setRejectionResolved } = await import("../assets/asset-items.ts");
+const { prepareShotPromptRequest, applyShotPromptResult, parseShotPromptOutput, videoPromptIssues, stripManagedVideoPrompt } = await import("./prompt-writer.ts");
+const { videoSourceSignature, videoFeedbackContext, videoPromptReadiness, recordVideoRepairScope } = await import("./video-prompt-contract.ts");
+const { buildReferencePackingManifest } = await import("./reference-packer.ts");
+const { api } = await import("../api.ts");
+const { upsertProfile } = await import("../providers/registry.ts");
+const { getEpisodePipeline, startEpisodePipeline, tickEpisodePipelines } = await import("../pipeline/episode-pipeline.ts");
+
+after(() => { db.close(); rmSync(testDir, { recursive: true, force: true }); });
+
+function fixture(title = "独立视频写作") {
+  const drama = createDrama({ title, enginePreferences: { automationMode: "codex" } });
+  const episode = createEpisode({ dramaId: drama.id, title: "E01" });
+  const shot = createShot({ episodeId: episode.id, title: "开门", durationMs: 10_000,
+    prompt: "沈雾白推开门，回头说话。",
+    specJson: toJson({ firstFrame: "沈雾白扶着门把手", lastFrame: "门打开，她回头",
+      camera: "原位中景，确认分镜允许切到背面",
+      dialogue: [{ speaker: "沈雾白", line: "门开了。", startSec: 2, endSec: 4 }],
+      narration: [{ line: "她终于回来了。", startSec: 6, endSec: 8 }] }) });
+  const path = join(testDir, `${shot.id}.png`);
+  writeFileSync(path, "fixture image; no generation");
+  const image = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", mime: "image/png", path, bytes: 28, sha256: shot.id });
+  selectAsset(shot.id, image.id);
+  return { drama, episode, shot, image };
+}
+
+const output = "【0-2秒｜接触】沈雾白转动门把，门缝打开。\n【2-5秒｜推进】她推门并回头，2-4秒沈雾白说「门开了。」（用于口型，不出字幕）。\n【5-10秒｜结果】门已打开，确认分镜切到背面；6-8秒画外旁白「她终于回来了。」（不做人物口型）。";
+
+test("视频输入不读取生图文本或四格文字，准备请求无数据库副作用", () => {
+  const { shot } = fixture();
+  updateShot(shot.id, { keyframePrompt: "旧图修正：全部换红衣；请加凤冠", keyframePanels: [] });
+  const before = getShot(shot.id)!;
+  const signature = videoSourceSignature(before);
+  const prepared = prepareShotPromptRequest(shot.id, "video");
+  assert.equal(prepared.ok, true);
+  if (!prepared.ok) return;
+  assert.doesNotMatch(prepared.request.prompt, /全部换红衣|请加凤冠|四格各自对应的秒数区间/u);
+  assert.match(prepared.request.prompt, /沈雾白推开门/u);
+  assert.deepEqual(getShot(shot.id), before);
+  updateShot(shot.id, { keyframePrompt: "纯粹生图改稿", keyframePanels: [
+    { position: "左上", role: "First", description: "图片版本的细节，不是视频剧情" } as never,
+  ] });
+  assert.equal(videoSourceSignature(getShot(shot.id)!), signature);
+});
+
+test("自然三阶段可通过；旧四格也兼容，不允许漏时段、改台词或缺旁白口型规则", () => {
+  const { shot } = fixture();
+  assert.deepEqual(videoPromptIssues(output, shot), []);
+  const legacy = output.replace("【0-2秒｜接触】", "【0-2秒｜关键帧区域：左上 First】");
+  assert.deepEqual(videoPromptIssues(legacy, shot), []);
+  assert.ok(videoPromptIssues(output.replace("【2-5秒", "【3-5秒"), shot).length);
+  assert.ok(videoPromptIssues(output.replace("门开了。", "门关了。"), shot).some((item) => item.includes("台词")));
+  assert.ok(videoPromptIssues(output + "再次说「门开了。」", shot).some((item) => item.includes("重复")));
+  assert.ok(videoPromptIssues(output.replace("不做人物口型", "做人物口型"), shot).some((item) => item.includes("口型")));
+});
+
+test("图片驳回不污染视频；有效视频问题去重、只作为改写输入，不粘到正文", () => {
+  const { drama, shot } = fixture();
+  const badImage = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", path: "bad.png", mime: "image/png", bytes: 1, sha256: "bad" });
+  addRejection({ targetType: "shot", targetId: shot.id, assetId: badImage.id, reason: "红衣颜色错误" });
+  const video = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", path: "bad.mp4", mime: "video/mp4", bytes: 1, sha256: "video" });
+  const a = addRejection({ targetType: "shot", targetId: shot.id, assetId: video.id, reason: "推门方向错误。" });
+  const b = addRejection({ targetType: "shot", targetId: shot.id, assetId: video.id, reason: "推门方向错误！" });
+  assert.equal(a.ok && b.ok, true);
+  const feedback = videoFeedbackContext(getShot(shot.id)!);
+  assert.doesNotMatch(feedback, /红衣颜色错误/u);
+  assert.equal(feedback.match(/推门方向错误/gu)?.length, 1);
+  const parsed = parseShotPromptOutput(shot.id, "video", JSON.stringify({ prompt: output }));
+  assert.equal(parsed.ok, true);
+  if (parsed.ok) assert.doesNotMatch(parsed.result.prompt, /推门方向错误|必须优先规避/u);
+  if (a.ok && b.ok) { setRejectionResolved(a.rejection.id, true); setRejectionResolved(b.rejection.id, true); }
+  assert.equal(videoFeedbackContext(getShot(shot.id)!), "");
+});
+
+test("旧文本任务不得覆盖新剧情/新优选图；重复轮询自身写回不误判", () => {
+  const { drama, shot } = fixture();
+  const request = prepareShotPromptRequest(shot.id, "video");
+  assert.equal(request.ok, true);
+  if (!request.ok) return;
+  const opts = { videoSourceSignature: request.request.videoSourceSignature, videoReferenceManifest: request.request.videoReferenceManifest };
+  assert.equal(applyShotPromptResult(shot.id, "video", JSON.stringify({ prompt: output }), opts).ok, true);
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, true);
+  assert.equal(applyShotPromptResult(shot.id, "video", JSON.stringify({ prompt: output }), opts).ok, true);
+  const image2 = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", path: "new.png", mime: "image/png", bytes: 1, sha256: "new" });
+  selectAsset(shot.id, image2.id);
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, false);
+  const stale = applyShotPromptResult(shot.id, "video", JSON.stringify({ prompt: output }), opts);
+  assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.error.code, "VIDEO_PROMPT_SOURCE_CHANGED");
+  updateShot(shot.id, { prompt: "当前剧情变更，角色不再推门" });
+  assert.equal(applyShotPromptResult(shot.id, "video", JSON.stringify({ prompt: output }), opts).ok, false);
+});
+
+test("剧情/参考错误拦截付费；技术错误不进入创作输入；改稿后旧意见不强灌", () => {
+  const { drama, shot } = fixture();
+  const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", path: "rejected.mp4", bytes: 1, mime: "video/mp4", sha256: "r" });
+  const rejected = addRejection({ targetType: "shot", targetId: shot.id, assetId: asset.id, reason: "服务器回收超时" });
+  assert.equal(rejected.ok, true); if (!rejected.ok) return;
+  recordVideoRepairScope(shot.id, rejected.rejection.id, "technical");
+  assert.equal(videoFeedbackContext(getShot(shot.id)!), "");
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, true);
+  recordVideoRepairScope(shot.id, rejected.rejection.id, "story");
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, false);
+  recordVideoRepairScope(shot.id, rejected.rejection.id, "motion");
+  updateShot(shot.id, { prompt: "已确认删除推门动作" });
+  assert.equal(videoFeedbackContext(getShot(shot.id)!), "");
+});
+
+test("视频历史系统区块从提交正文剥离，物理参考位短映射不丢分区", () => {
+  const legacy = output + "\n【跨镜头资产固定属性（不得随构图或镜头变化）】\n一千字属性\n【系统自动审核修正·开始】\n旧图左下错误\n【系统自动审核修正·结束】";
+  assert.equal(stripManagedVideoPrompt(legacy), output);
+  const manifest = buildReferencePackingManifest({ logicalCount: 3, maxReferences: 5, strategy: "individual", slots: [
+    { key: "keyframe", kind: "original", role: "keyframe", label: "关键帧", members: [{ label: "A", title: "本镜总图", role: "keyframe" }] },
+    { key: "character", kind: "board", role: "character-board", label: "人物板", members: [{ label: "FACE", title: "沈雾白", role: "character" }, { label: "LOOK", title: "沈雾白全身", role: "character" }] },
+  ] } as never, "图片", true);
+  assert.match(manifest, /图片1：A=本镜总图/u);
+  assert.match(manifest, /图片2：FACE=沈雾白.*LOOK=沈雾白全身/u);
+  assert.ok(manifest.length < 400);
+});
+
+upsertProfile({ id: "text-codex-local", label: "测试Codex", capability: "text", adapter: "codex-agent", enabled: true,
+  priority: 1, config: {}, transfer: { dataClasses: ["prompt", "referenceImage"], payloadShape: "json-inline" }, features: {} });
+
+test("API动作驳回只排队文字任务，不取消关键帧、不生成图片视频；技术问题不排队", async () => {
+  const { drama, shot, image } = fixture();
+  const video = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", path: "bad-api.mp4", mime: "video/mp4", bytes: 1, sha256: "api" });
+  const response = await api.request(`/shots/${shot.id}/assets/${video.id}/reject`, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "口型过早", repairScope: "motion" }) });
+  const body = await response.json() as any;
+  assert.equal(response.status, 201);
+  assert.equal(body.remediation?.target, "video");
+  assert.equal(body.remediation?.job?.capability, "text");
+  assert.equal(get<{ selected: number }>("SELECT selected FROM assets WHERE id=?", image.id)?.selected, 1);
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND capability IN ('image','video')", shot.id)?.n, 0);
+  const before = get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", shot.id)?.n;
+  await api.request(`/shots/${shot.id}/assets/${video.id}/reject`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason: "下载失败", repairScope: "technical" }) });
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", shot.id)?.n, before);
+  assert.equal(get<{ selected: number }>("SELECT selected FROM assets WHERE id=?", image.id)?.selected, 1);
+});
+
+process.env.VIDEO_PROMPT_TEST_KEY = "fixture-not-a-real-key";
+upsertProfile({ id: "text-deepseek", label: "假DeepSeek（无网络）", capability: "text", adapter: "deepseek-chat", enabled: true, secretRef: "VIDEO_PROMPT_TEST_KEY",
+  priority: 1, config: { baseUrl: "http://review.invalid/v1", model: "test" },
+  transfer: { dataClasses: ["prompt"], payloadShape: "json-inline" }, features: {} });
+function mockReview(pass: boolean) {
+  return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
+    status: pass ? "pass" : "fail", score: pass ? 95 : 40, issues: pass ? [] : ["推门方向须朝外"], feedback: pass ? "" : "推门朝外，保持回头对白时段",
+  }) } }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+}
+function completeTextJob(id: string, text = output) {
+  run("UPDATE jobs SET status='succeeded', output_json=? WHERE id=?", toJson({ kind: "text", text: JSON.stringify({ prompt: text }) }), id);
+}
+
+test("手动视频写作复审失败→正文重写→再次复审；重复轮询只审一次、不提前写回", async () => {
+  const { drama, shot } = fixture("手动复审闭环");
+  updateDrama(drama.id, { enginePreferences: { automationMode: "deepseek", "kernel.engine.video-prompt.text": "text-deepseek" } });
+  const queued = await api.request(`/shots/${shot.id}/write-prompt`, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ target: "video", profileId: "text-deepseek" }) });
+  const first = await queued.json() as any;
+  assert.equal(first.mode, "background", JSON.stringify(first));
+  completeTextJob(first.job.id);
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    assert.match(String(input), /^http:\/\/review.invalid\//u);
+    calls++;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    return mockReview(calls > 1);
+  };
+  try {
+    const path = `/shots/${shot.id}/write-prompt/codex/${first.job.id}`;
+    const [a, b] = await Promise.all([api.request(path), api.request(path)]);
+    const retry = await a.json() as any, sameRetry = await b.json() as any;
+    assert.equal(retry.status, "retrying");
+    assert.equal(retry.job.id, sameRetry.job.id);
+    assert.equal(calls, 1);
+    const input = get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", retry.job.id)!;
+    assert.match(input.input_json, /推门朝外/u);
+    assert.equal(getShot(shot.id)?.videoPrompt, "");
+    completeTextJob(retry.job.id, output.replace("她推门并回头", "她将门朝外推开并回头"));
+    const passed = await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`);
+    const done = await passed.json() as any;
+    assert.equal(done.status, "succeeded");
+    assert.doesNotMatch(done.result.prompt, /系统自动审核修正|推门方向须朝外/u);
+    await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`);
+    assert.equal(calls, 2);
+    assert.equal(getShot(shot.id)?.videoPrompt, "");
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test("自动化视频文字审核失败不直接付费；吸收意见重写后复审成功才推进", async () => {
+  const { drama, episode, shot } = fixture("自动复审闭环");
+  updateDrama(drama.id, { enginePreferences: { automationMode: "deepseek", "kernel.engine.pipeline.text": "text-deepseek" } });
+  startEpisodePipeline(episode.id, { resplitPolicy: "continue", automationMode: "deepseek", textProfileId: "text-deepseek", autoReviewEnabled: true });
+  run("UPDATE episode_pipelines SET status='running',stage='write-video-prompts',state_json='{}' WHERE episode_id=?", episode.id);
+  const originalFetch = globalThis.fetch;
+  let audits = 0, paid = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.startsWith("http://review.invalid/")) { audits++; return mockReview(audits > 1); }
+    if (url.includes("/generate")) { paid++; throw new Error("禁止付费生成"); }
+    assert.match(url, /^http:\/\/fixture.local\/api\//u);
+    return api.request(url.replace("/api/", "/"), init);
+  };
+  const tick = async () => { await tickEpisodePipelines("http://fixture.local"); await new Promise((resolve) => setTimeout(resolve, 30)); };
+  try {
+    await tick();
+    let job = getEpisodePipeline(episode.id)?.activeJobId;
+    assert.ok(job, JSON.stringify(getEpisodePipeline(episode.id)));
+    completeTextJob(job);
+    await tick();
+    assert.equal(getEpisodePipeline(episode.id)?.stage, "write-video-prompts");
+    assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, false);
+    assert.doesNotMatch(getShot(shot.id)!.videoPrompt, /系统自动审核修正|推门方向须朝外/u);
+    await tick();
+    job = getEpisodePipeline(episode.id)?.activeJobId;
+    assert.ok(job);
+    assert.match(get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", job)!.input_json, /推门朝外/u);
+    completeTextJob(job, output.replace("她推门并回头", "她将门朝外推开并回头"));
+    await tick();
+    await tick();
+    assert.equal(getEpisodePipeline(episode.id)?.stage, "generate-videos");
+    assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, true);
+    assert.equal(audits, 2);
+    assert.equal(paid, 0);
+  } finally { globalThis.fetch = originalFetch; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id); }
+});
+
+test("两次自动改写仍未通过时明确待处理，不绕过审核、不付费抽片", async () => {
+  const { drama, episode } = fixture("复审次数上限");
+  updateDrama(drama.id, { enginePreferences: { automationMode: "deepseek", "kernel.engine.pipeline.text": "text-deepseek" } });
+  startEpisodePipeline(episode.id, { resplitPolicy: "continue", automationMode: "deepseek", textProfileId: "text-deepseek", autoReviewEnabled: true });
+  run("UPDATE episode_pipelines SET status='running',stage='write-video-prompts',state_json='{}' WHERE episode_id=?", episode.id);
+  const originalFetch = globalThis.fetch;
+  let audits = 0, paid = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.startsWith("http://review.invalid/")) { audits++; return mockReview(false); }
+    if (url.includes("/generate")) { paid++; throw new Error("禁止付费生成"); }
+    assert.match(url, /^http:\/\/fixture.local\/api\//u);
+    return api.request(url.replace("/api/", "/"), init);
+  };
+  const tick = async () => { await tickEpisodePipelines("http://fixture.local"); await new Promise((resolve) => setTimeout(resolve, 30)); };
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await tick();
+      const job = getEpisodePipeline(episode.id)?.activeJobId;
+      assert.ok(job, JSON.stringify(getEpisodePipeline(episode.id)));
+      completeTextJob(job);
+      await tick();
+    }
+    await tick();
+    assert.equal(getEpisodePipeline(episode.id)?.status, "attention");
+    assert.equal(getEpisodePipeline(episode.id)?.error?.code, "VIDEO_PROMPT_REPAIR_REQUIRED");
+    assert.equal(audits, 3);
+    assert.equal(paid, 0);
+  } finally { globalThis.fetch = originalFetch; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id); }
+});
+
+test("生视频前依据变化返回文字重写阶段，不以旧提示词付费提交", async () => {
+  const { drama, episode, shot } = fixture("付费前版本复核");
+  const prepared = prepareShotPromptRequest(shot.id, "video");
+  assert.equal(prepared.ok, true);
+  if (!prepared.ok) return;
+  assert.equal(applyShotPromptResult(shot.id, "video", JSON.stringify({ prompt: output }), {
+    videoSourceSignature: prepared.request.videoSourceSignature, videoReferenceManifest: prepared.request.videoReferenceManifest,
+  }).ok, true);
+  updateShot(shot.id, { prompt: "已确认开门方向朝外，回头说话" });
+  updateDrama(drama.id, { enginePreferences: { automationMode: "deepseek", "kernel.engine.pipeline.text": "text-deepseek" } });
+  startEpisodePipeline(episode.id, { resplitPolicy: "continue", automationMode: "deepseek", textProfileId: "text-deepseek" });
+  run("UPDATE episode_pipelines SET status='running',stage='generate-videos',state_json='{}' WHERE episode_id=?", episode.id);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error("依据变化不应提交任务或付费调用"); };
+  try {
+    await tickEpisodePipelines("http://fixture.local");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(getEpisodePipeline(episode.id)?.stage, "write-video-prompts");
+    assert.equal(getEpisodePipeline(episode.id)?.activeJobId, null);
+  } finally { globalThis.fetch = originalFetch; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id); }
+});

@@ -44,6 +44,8 @@ import {
   type KeyframePanelChoice,
 } from "./shots/keyframe-refine.ts";
 import { sanitizeStyleAgainstContract } from "./shots/style-guard.ts";
+import { compactVideoSafety, recordVideoRepairScope, validVideoRepairScope, videoFeedbackContext, videoPromptReadiness, videoPromptStamp, videoSourceSignature, videoStory, type VideoRepairScope } from "./shots/video-prompt-contract.ts";
+import { runAutoReview, type AutoReviewResult } from "./workflow/auto-review.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
   keyframeSubtitleInstructionIssue, stripKeyframeSubtitleInstructions, stripManagedVideoPrompt,
@@ -84,7 +86,7 @@ import {
   clearRecapSegment, listRecapSegments, queueRecapRender, RECAP_KINDS, type RecapKind,
 } from "./assembly/recap.ts";
 import {
-  buildImageReferenceContract, buildVideoCharacterCountContract, buildVideoCharacterIdentityContract,
+  buildImageReferenceContract,
   buildVideoCharacterIdentityNegative, planShotReferences,
   VIDEO_CHARACTER_DUPLICATION_NEGATIVE,
 } from "./shots/reference-plan.ts";
@@ -1921,6 +1923,7 @@ api.get("/shots/:id", (c) => {
     references: listShotReferences(shot.id),
     assetRefs: listShotAssetRefs(shot.id),
     rejections: listRejections("shot", shot.id),
+    videoPromptReadiness: videoPromptReadiness(shot),
     remediations: listRejectionRemediationCycles(shot.id),
     jobs: listJobs(20, shot.id),
   });
@@ -1933,6 +1936,8 @@ api.patch("/shots/:id", async (c) => {
     videoPrompt?: string;
     videoPromptModel?: string;
     remediationId?: string;
+    videoPromptSourceSignature?: string;
+    videoPromptReferenceManifest?: string;
   } & Record<string, unknown>;
   if (body.remediationId && body.keyframePrompt !== undefined) {
     const cycle = getRejectionRemediationCycle(body.remediationId);
@@ -1967,6 +1972,22 @@ api.patch("/shots/:id", async (c) => {
   const patch = derivedKeyframePanels
     ? { ...withVideoPrompt, keyframePanels: derivedKeyframePanels }
     : withVideoPrompt;
+  if (typeof body.videoPrompt === "string") {
+    const candidate = { ...before, ...patch } as typeof before;
+    if (body.videoPromptSourceSignature && body.videoPromptSourceSignature !== videoSourceSignature(
+      candidate, body.videoPromptModel ?? "", body.videoPromptReferenceManifest ?? "")) {
+      return fail(c as never, 409, "VIDEO_PROMPT_SOURCE_CHANGED", "预览生成后剧情或优选参考图已改变，请重新写作；旧结果未覆盖。");
+    }
+    const source = videoSourceSignature(candidate, body.videoPromptModel ?? "", body.videoPromptReferenceManifest ?? "");
+    const spec = fromJson<Record<string, unknown>>(videoPromptStamp(candidate, source,
+      body.videoPromptModel ?? "", body.videoPromptReferenceManifest ?? ""), {});
+    if (candidate.videoPrompt !== before.videoPrompt) {
+      const reviews = { ...(spec.autoReview as Record<string, unknown> ?? {}) };
+      if (!body.specJson) delete reviews.video;
+      spec.autoReview = reviews;
+    }
+    (patch as Record<string, unknown>).specJson = JSON.stringify(spec);
+  }
   const updated = updateShot(before.id, patch as never);
   if (!updated) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const remediation = body.keyframePrompt === undefined
@@ -2100,31 +2121,36 @@ api.post("/shots/:id/assets/:assetId/reject", async (c) => {
   if (!asset || asset.shotId !== shot.id) {
     return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在或不属于该分镜");
   }
-  const body = (await c.req.json().catch(() => ({}))) as { reason?: string; profileId?: string };
-  const result = addRejection({
-    targetType: "shot",
-    targetId: shot.id,
-    assetId: asset.id,
-    reason: body.reason ?? "",
-  });
+  const body = (await c.req.json().catch(() => ({}))) as { reason?: string; profileId?: string; repairScope?: unknown };
+  if (body.repairScope !== undefined && !validVideoRepairScope(body.repairScope)) {
+    return fail(c as never, 400, "INVALID_REPAIR_SCOPE", "修复类型只能为 motion/reference/story/technical");
+  }
+  const result = addRejection({ targetType: "shot", targetId: shot.id, assetId: asset.id, reason: body.reason ?? "" });
   if (!result.ok) return fail(c as never, 400, "REASON_REQUIRED", result.error);
-  const remediation = (asset.kind === "image" || asset.kind === "video")
+  const scope: VideoRepairScope = validVideoRepairScope(body.repairScope) ? body.repairScope : "motion";
+  if (asset.kind === "video") {
+    recordVideoRepairScope(shot.id, result.rejection.id, scope);
+    if (scope === "motion") {
+      const queued = queueVideoPromptRepair(shot.id, body.profileId);
+      return c.json({ ok: true, rejection: result.rejection,
+        remediation: queued.ok ? { cycle: null, job: queued.job, target: "video" }
+          : { cycle: null, error: queued.error } }, 201);
+    }
+    if (scope === "story" || scope === "technical") {
+      return c.json({ ok: true, rejection: result.rejection, remediation: null,
+        remediationSkipped: scope === "story"
+          ? "剧情冲突已记录：先在确认分镜中修改并检查依赖镜头，不自动补资产。"
+          : "技术故障已记录：保留关键帧与提示词，从现有任务检查点核对回收；不会自动重复付费提交。" }, 201);
+    }
+  }
+  const remediation = asset.kind === "image" || (asset.kind === "video" && scope === "reference")
     ? await startKeyframeRejectionRemediation({
-        shotId: shot.id,
-        triggerAssetId: asset.id,
-        triggerMediaKind: asset.kind,
-        requestedProfileId: body.profileId,
-      })
-    : null;
-  return c.json({
-    ok: true,
-    rejection: result.rejection,
-    remediation: remediation?.ok
-      ? { cycle: remediation.cycle, job: remediation.job }
-      : remediation
-        ? { cycle: remediation.cycle ?? null, error: remediation.error }
-        : null,
-
+      shotId: shot.id, triggerAssetId: asset.id,
+      triggerMediaKind: asset.kind === "video" ? "video" : "image", requestedProfileId: body.profileId,
+    }) : null;
+  return c.json({ ok: true, rejection: result.rejection,
+    remediation: remediation?.ok ? { cycle: remediation.cycle, job: remediation.job, target: "keyframe" }
+      : remediation ? { cycle: remediation.cycle ?? null, error: remediation.error } : null,
   }, 201);
 });
 
@@ -2841,24 +2867,43 @@ function resolveGenerationPrompt(
   return (shot.prompt ?? "").trim() || shot.title;
 }
 
+
+/** Dynamics-only repair with project-mode routing and a source snapshot. */
+function queueVideoPromptRepair(shotId: string, requestedProfileId?: string) {
+  const profileId = workflowProfileForMode({ mode: automationModeForShotId(shotId),
+    key: "kernel.engine.video-prompt.text", capability: "text", requestedProfileId });
+  const profile = getProfile(profileId);
+  if (!profile) return { ok: false as const, error: { code: "PROFILE_NOT_FOUND", message: "视频提示词组合不存在" } };
+  const prepared = prepareShotPromptRequest(shotId, "video", { videoModel: getShot(shotId)?.videoPromptModel || undefined });
+  if (!prepared.ok) return prepared;
+  const request = prepared.request;
+  return createJob({ capability: "text", targetType: "shot", targetId: shotId, profileId,
+    activeTaskKey: ["video-repair", shotId, profileId, request.videoSourceSignature].join(":"),
+    request: { prompt: request.prompt,
+      referenceImages: profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
+      options: { taskRole: "video-prompt-writing", promptTarget: "video", promptAttempt: 0,
+        codexSystemPrompt: request.systemPrompt, codexOutputSchema: request.outputSchema,
+        autoApplyPrompt: false, videoFeedbackAudit: true, videoSourceSignature: request.videoSourceSignature,
+        videoReferenceManifest: request.videoReferenceManifest, videoPromptModel: request.videoModel } },
+  });
+}
+
 // ── AI 写分镜提示词（关键帧 / 生视频 分开）───────────────────────
 api.post("/shots/:id/write-prompt", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const body = (await c.req.json().catch(() => ({}))) as {
-    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string;
+    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean;
   };
   const target = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
   const profileId = workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: target === "keyframe" ? "kernel.engine.keyframe-prompt.text" : "kernel.engine.video-prompt.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
   if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "供应商组合不存在");
-  if (profile.adapter === "codex-agent") {
+  if (profile.adapter === "codex-agent" && target === "keyframe") {
     // 本机 Codex 仍走同步等待；真正的后台通道是 /write-prompt/codex。
     const result = await writeShotPrompt(shot.id, target, {
       profileId,
-      videoModel: target === "video" ? body.videoModel : undefined,
-      videoProfileId: target === "video" ? body.videoProfileId : undefined,
     });
     if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
     return c.json({ ok: true, mode: "immediate", ...result.result });
@@ -2869,6 +2914,7 @@ api.post("/shots/:id/write-prompt", async (c) => {
   const prepared = prepareShotPromptRequest(shot.id, target, {
     videoModel: target === "video" ? body.videoModel : undefined,
     videoProfileId: target === "video" ? body.videoProfileId : undefined,
+    reviewFeedback: target === "video" ? body.reviewFeedback : undefined,
   });
   if (!prepared.ok) return c.json({ ok: false, error: prepared.error }, 400);
   const request = prepared.request;
@@ -2887,14 +2933,17 @@ api.post("/shots/:id/write-prompt", async (c) => {
     activeTaskKey: `prompt-writing:${shot.id}:${target}:${profileId}:${promptRevision}`,
     request: {
       prompt: request.prompt,
+      referenceImages: target === "video" && profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
       options: {
         taskRole: target === "keyframe" ? "keyframe-prompt-writing" : "video-prompt-writing",
         codexSystemPrompt: request.systemPrompt,
         codexOutputSchema: target === "keyframe" ? KEYFRAME_PROMPT_OUTPUT_SCHEMA : VIDEO_PROMPT_OUTPUT_SCHEMA,
         promptTarget: target,
         promptRevision,
-        autoApplyPrompt: true,
+        autoApplyPrompt: target === "keyframe",
+        videoFeedbackAudit: target === "video" && !body.pipelineTextReview,
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
+        videoSourceSignature: target === "video" ? request.videoSourceSignature : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
         keyframeQcFeedbackBlock: target === "keyframe" ? request.keyframeQcFeedbackBlock : undefined,
       },
@@ -2911,11 +2960,41 @@ type CodexPromptJobOptions = {
   promptRevision?: string;
   promptAttempt?: number;
   videoReferenceManifest?: string;
+  videoSourceSignature?: string;
+  videoFeedbackAudit?: boolean;
+  videoAuditAttempt?: number;
   videoPromptModel?: string;
   keyframeQcFeedbackBlock?: string;
   remediationCycleId?: string;
   remediationAttempt?: number;
 };
+
+const videoAuditInFlight = new Map<string, Promise<AutoReviewResult>>();
+async function auditVideoPromptJob(jobId: string, shotId: string, prompt: string, profileId: string): Promise<AutoReviewResult> {
+  const shot = getShot(shotId)!;
+  const auditKey = sha256Hex(JSON.stringify({ source: videoSourceSignature(shot), prompt }));
+  const execution = getJobExecution(jobId)!;
+  const cached = (execution.job.output as { meta?: Record<string, any> } | undefined)?.meta?.videoPromptAudit;
+  if (cached?.key === auditKey) return cached.review;
+  const key = `${jobId}:${auditKey}`;
+  const pending = videoAuditInFlight.get(key);
+  if (pending) return pending;
+  const task = (async () => {
+    const refs = planShotReferences(shotId, "video");
+    const review = await runAutoReview({ kind: "video-prompt", profileId,
+      content: JSON.stringify({ story: videoStory(shot), prompt, feedback: videoFeedbackContext(shot),
+        references: refs.references.map(({ title, role }) => ({ title, role })) }),
+      imagePaths: getProfile(profileId)?.adapter === "codex-agent" ? refs.references.flatMap((ref) => ref.path ? [ref.path] : []) : undefined,
+      rubric: "视频正文必须独立简洁，只写动作、运镜、完整逐字对白及原始时段。2–4个因果阶段连续覆盖时长，四格不要求等分。有效视频问题须转成可执行指令并融入正文，不可只附审核投诉。不得引用生图提示词或其修正历史、新增剧情或道具；资产与图号由系统另配，不要求重复外貌和附件清单。",
+    });
+    const current = getJobExecution(jobId)!;
+    const output = { ...current.job.output, meta: { ...((current.job.output as { meta?: Record<string, unknown> } | undefined)?.meta ?? {}), videoPromptAudit: { key: auditKey, review } } };
+    run("UPDATE jobs SET output_json=? WHERE id=?", JSON.stringify(output), jobId);
+    return review;
+  })();
+  videoAuditInFlight.set(key, task);
+  try { return await task; } finally { videoAuditInFlight.delete(key); }
+}
 
 function repairCodexPromptWritingPrompt(target: PromptTarget, issue: string): string {
   return [
@@ -2923,7 +3002,7 @@ function repairCodexPromptWritingPrompt(target: PromptTarget, issue: string): st
     "请重新输出完整 JSON，不要解释、不要 Markdown 代码围栏。",
     `- 校验问题：${issue}`,
     target === "video"
-      ? "必须保留全部原始台词和时间，并按左上→右上→左下→右下连续标注关键帧区域。跨区域台词只在开始区域完整写一次，后一格仅标注承接至结束秒数。"
+      ? "必须逐字保留全部对白和时间；2–4个因果阶段从0连续覆盖时长，不强制四格等分，不重复台词。"
       : "必须严格输出四格，位置与角色依次为：左上 First、右上 过渡1、左下 过渡2、右下 Last。",
   ].join("\n");
 }
@@ -2942,7 +3021,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   if (automationModeForShotId(shot.id) !== "codex") return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是 Codex 纯血，不能创建 Codex 提示词任务；请使用 DeepSeek 提示词通路。");
   const body = (await c.req.json().catch(() => ({}))) as {
-    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string;
+    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean;
   };
   const target: PromptTarget | null = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
@@ -2955,6 +3034,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
   const prepared = prepareShotPromptRequest(shot.id, target, {
     videoModel: target === "video" ? body.videoModel : undefined,
     videoProfileId: target === "video" ? body.videoProfileId : undefined,
+    reviewFeedback: target === "video" ? body.reviewFeedback : undefined,
   });
   if (!prepared.ok) return c.json({ ok: false, error: prepared.error }, 400);
   const request = prepared.request;
@@ -2975,6 +3055,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
     activeTaskKey: `prompt-writing:${shot.id}:${target}:${profileId}:${promptRevision}`,
     request: {
       prompt: request.prompt,
+      referenceImages: target === "video" && profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
       options: {
         taskRole: target === "keyframe" ? "keyframe-prompt-writing" : "video-prompt-writing",
         codexSystemPrompt: request.systemPrompt,
@@ -2982,7 +3063,9 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
         promptTarget: target,
         promptRevision,
         promptAttempt: 0,
+        videoFeedbackAudit: target === "video" && !body.pipelineTextReview,
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
+        videoSourceSignature: target === "video" ? request.videoSourceSignature : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
         keyframeQcFeedbackBlock: target === "keyframe" ? request.keyframeQcFeedbackBlock : undefined,
       },
@@ -3067,9 +3150,10 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
     requestOptions.videoReferenceManifest,
     requestOptions.videoPromptModel,
     requestOptions.keyframeQcFeedbackBlock,
+    requestOptions.videoSourceSignature,
   );
   if (!parsed.ok) {
-    if (parsed.error.code !== "KEYFRAME_QC_CHANGED" && (requestOptions.promptAttempt ?? 0) < 1) {
+    if (!["KEYFRAME_QC_CHANGED", "VIDEO_PROMPT_SOURCE_CHANGED"].includes(parsed.error.code) && (requestOptions.promptAttempt ?? 0) < 1) {
       const retry = createJob({
         capability: "text",
         targetType: "shot",
@@ -3109,6 +3193,32 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
       error: { code: "CODEX_PROMPT_INVALID", message: `提示词结果无效：${parsed.error.message}` },
       remediation,
     });
+  }
+
+  if (target === "video" && requestOptions.videoFeedbackAudit) {
+    const review = await auditVideoPromptJob(job.id, shot.id, parsed.result.prompt, job.profileId);
+    // Recheck after slow visual/text review; the source may have changed while the audit was running.
+    if (requestOptions.videoSourceSignature !== videoSourceSignature(getShot(shot.id)!, requestOptions.videoPromptModel, requestOptions.videoReferenceManifest)) {
+      return c.json({ ok: true, status: "failed", target, job,
+        error: { code: "VIDEO_PROMPT_SOURCE_CHANGED", message: "复审期间剧情或参考图改变，旧结果未写回。" } });
+    }
+    if (review.status === "skipped") return c.json({ ok: true, status: "failed", target, job,
+      error: { code: "VIDEO_PROMPT_AUDIT_UNAVAILABLE", message: review.skippedReason ?? "视频文字复审不可用；未放行。" } });
+    if (review.status === "fail") {
+      if ((requestOptions.videoAuditAttempt ?? 0) < 2) {
+        const rewrite = prepareShotPromptRequest(shot.id, "video", { videoModel: requestOptions.videoPromptModel,
+          reviewFeedback: [review.feedback, ...review.issues].filter(Boolean).join("；") });
+        if (!rewrite.ok) return c.json({ ok: true, status: "failed", target, job, error: rewrite.error });
+        const retry = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: job.profileId,
+          idempotencyKey: `video-review-rewrite:${job.id}`, retryOfJobId: job.id,
+          request: { ...stored.request, prompt: rewrite.request.prompt,
+            options: { ...requestOptions, promptAttempt: 0, videoAuditAttempt: (requestOptions.videoAuditAttempt ?? 0) + 1 } } });
+        if (retry.ok) return c.json({ ok: true, status: "retrying", target, job: retry.job,
+          note: "视频提示词复审未通过，已转成正文改写要求；改完会再次复审，不追加投诉直接生视频。" });
+      }
+      return c.json({ ok: true, status: "failed", target, job,
+        error: { code: "VIDEO_PROMPT_AUDIT_FAILED", message: "两次文字修复后仍未通过复审；候选保留待人工处理：" + [review.feedback, ...review.issues].join("；") } });
+    }
   }
 
   if (target === "keyframe" && remediation) {
@@ -3269,6 +3379,17 @@ api.post("/shots/:id/rejection-remediation/retry", async (c) => {
   const trigger = rejected.find((item) => item.mediaKind === "video") ?? rejected[0];
   if (!trigger?.assetId) {
     return fail(c as never, 409, "NO_ACTIVE_REJECTION", "当前没有可修复的驳回理由");
+  }
+  if (trigger.mediaKind === "video") {
+    const spec = fromJson<Record<string, any>>(shot.specJson, {});
+    const scope = spec.videoRejectionScopes?.[trigger.id]?.scope ?? "motion";
+    if (scope === "motion") {
+      const queued = queueVideoPromptRepair(shot.id, body.profileId);
+      if (!queued.ok) return c.json({ ok: false, error: queued.error }, 409);
+      return c.json({ ok: true, remediation: { cycle: null, job: queued.job, target: "video" } }, 202);
+    }
+    if (scope !== "reference") return fail(c as never, 409, "VIDEO_REPAIR_ROUTE_REQUIRED",
+      scope === "story" ? "先修订确认分镜，不走关键帧资产补齐。" : "请核对现有任务与产物，不重复创建付费任务。");
   }
   const result = await startKeyframeRejectionRemediation({
     shotId: shot.id,
@@ -3944,6 +4065,10 @@ api.post("/shots/:id/generate", async (c) => {
   if (!CAPABILITIES.includes(capability)) {
     return fail(c as never, 400, "INVALID_CAPABILITY", `能力域只能是 ${CAPABILITIES.join(" / ")}`);
   }
+  if (capability === "video") {
+    const readiness = videoPromptReadiness(shot);
+    if (!readiness.ready) return fail(c as never, 409, "VIDEO_PROMPT_REVIEW_REQUIRED", readiness.reason);
+  }
   if (capability === "image" || capability === "video") {
     const propFindings = inspectPropContinuity(shot.id,
       capability === "image" ? { imagePrompt: body.prompt } : { videoPrompt: body.prompt });
@@ -4108,17 +4233,12 @@ api.post("/shots/:id/generate", async (c) => {
     ? stripManagedVideoPrompt(basePrompt)
     : basePrompt;
   const videoCharacterCountContract = capability === "video"
-    ? buildVideoCharacterCountContract(referencePlan.characterNames)
-    : "";
-  const videoCharacterIdentityContract = capability === "video"
-    ? buildVideoCharacterIdentityContract(referencePlan.characterIdentities)
+    ? compactVideoSafety(referencePlan.characterNames)
     : "";
   const avoidBlock = capability === "image"
     ? composeAvoidBlock("shot", shot.id, "image").block
-    : capability === "video"
-      ? composeAvoidBlock("shot", shot.id, "video").block
-      : "";
-  const continuityLocks = capability === "image" || capability === "video"
+    : "";
+  const continuityLocks = capability === "image"
     ? assetContinuityLines(listShotAssetRefs(shot.id)
       .map((ref) => getAssetItem(ref.itemId))
       .filter((item): item is NonNullable<typeof item> => Boolean(item)))
@@ -4134,7 +4254,7 @@ api.post("/shots/:id/generate", async (c) => {
         (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。可改变机位和景别，不得复制上一镜画面或跳过动作。` : "") +
         (relation?.mode === "review" && relation.source === "inferred" ? `\n【场景承接未证实】${relation.previousShotCode} 与本镜是否同场景尚无可靠证据。本镜按独立镜头设计，不复制上一镜的构图、站位或临时服装状态；同一人物及道具的稳定身份、形制与固定属性仍必须一致。` : "") + avoidBlock
       : capability === "video"
-        ? promptWithoutManualManifest + videoCharacterCountContract + videoCharacterIdentityContract + continuityBlock + avoidBlock
+        ? promptWithoutManualManifest + videoCharacterCountContract
         : basePrompt;
 
   const sourceNegativePrompt = body.negativePrompt ?? shot.negativePrompt;

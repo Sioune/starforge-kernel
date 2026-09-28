@@ -562,6 +562,8 @@ export type WrittenPrompt = {
   panels?: PromptPanel[];
   keyframeCount?: number;
   profileLabel?: string;
+  sourceSignature?: string;
+  referenceManifest?: string;
 };
 export type CodexPromptTask = {
   status: "queued" | "running" | "retrying" | "assets_pending" | "succeeded" | "failed";
@@ -647,7 +649,7 @@ export type RejectionRemediationCycle = {
 };
 
 export type RejectionRemediationResult =
-  | { cycle: RejectionRemediationCycle; job: Job }
+  | { cycle: RejectionRemediationCycle | null; job: Job; target?: "keyframe" | "video" }
   | { cycle: RejectionRemediationCycle | null; error: { code: string; message: string } };
 
 export type ReplaceBlocked = {
@@ -1033,6 +1035,7 @@ export const api = {
     shot: Shot; assets: Asset[]; references: ShotReference[];
     assetRefs: ShotAssetRef[]; rejections: Rejection[]; remediations: RejectionRemediationCycle[]; jobs: Job[];
     dramaAspect: string; dramaTitle: string; dramaFaceGridEnabled: boolean;
+    videoPromptReadiness?: { ready: boolean; legacy: boolean; reason: string };
   }>("GET", `/api/shots/${id}`, undefined, { cacheMs: 3_000 }),
   propContinuity: (shotId: string) => call<{ findings: PropContinuityFinding[]; ledger: PropContinuityLedger[] }>("GET", `/api/shots/${shotId}/prop-continuity`),
   propRemovalPreview: (shotId: string, propName: string) => call<{ plan: PropRemovalPlan }>("GET", `/api/shots/${shotId}/prop-continuity/removal?propName=${encodeURIComponent(propName)}`),
@@ -1062,7 +1065,7 @@ export const api = {
     call<{ ref: ShotAssetRef }>("POST", `/api/shots/${shotId}/asset-refs`, body),
   removeShotAssetRef: (shotId: string, refId: string) =>
     call<{ ok: boolean }>("DELETE", `/api/shots/${shotId}/asset-refs/${refId}`),
-  updateShot: (id: string, patch: Partial<Shot> & { remediationId?: string }) => call<{ shot: Shot; remediation?: RejectionRemediationCycle }>("PATCH", `/api/shots/${id}`, patch),
+  updateShot: (id: string, patch: Partial<Shot> & { remediationId?: string; videoPromptSourceSignature?: string; videoPromptReferenceManifest?: string }) => call<{ shot: Shot; remediation?: RejectionRemediationCycle }>("PATCH", `/api/shots/${id}`, patch),
   generate: (shotId: string, body: { capability: string; profileId?: string; prompt?: string; options?: Record<string, unknown> }) =>
     call<{ job: Job; referencePacking?: ReferencePackingPreview }>("POST", `/api/shots/${shotId}/generate`, body),
   referencePacking: (shotId: string, capability: "image" | "video", profileId?: string, model?: string) => {
@@ -1108,9 +1111,9 @@ export const api = {
       "GET", `/api/shots/${shotId}/continuity`),
   setShotSceneContinuity: (shotId: string, mode: SceneRelation["mode"] | "auto", note = "") =>
     call<{ relation: SceneRelation }>("PATCH", `/api/shots/${shotId}/scene-continuity`, { mode, note }),
-  rejectShotAsset: (shotId: string, assetId: string, reason: string, profileId?: string) =>
+  rejectShotAsset: (shotId: string, assetId: string, reason: string, profileId?: string, repairScope?: "motion" | "reference" | "story" | "technical") =>
     call<{ rejection: Rejection; remediation: RejectionRemediationResult | null; remediationSkipped?: string | null }>(
-      "POST", `/api/shots/${shotId}/assets/${assetId}/reject`, { reason, profileId },
+      "POST", `/api/shots/${shotId}/assets/${assetId}/reject`, { reason, profileId, repairScope },
     ),
   keyframeRefinePlan: (shotId: string) =>
     call<{

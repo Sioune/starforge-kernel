@@ -396,12 +396,13 @@ export async function startKeyframeRejectionRemediation(input: {
   | { ok: true; cycle: PromptRemediationCycle; job: PublicJob }
   | { ok: false; error: { code: string; message: string }; cycle?: PromptRemediationCycle }
 > {
-  const activeRejections = listRejections("shot", input.shotId).filter((rejection) => !rejection.resolved);
+  const activeRejections = listRejections("shot", input.shotId).filter((rejection) => !rejection.resolved
+    && (rejection.mediaKind !== "video" || (input.triggerMediaKind === "video" && rejection.assetId === input.triggerAssetId)));
   if (activeRejections.length === 0) {
     return { ok: false, error: { code: "NO_ACTIVE_REJECTION", message: "当前没有需要修复的驳回理由" } };
   }
 
-  // 视频被驳回说明当前关键帧已经不能继续作为最终视频的视觉依据；只取消优选，不删文件。
+  // Only an explicitly selected reference-image repair enters here for video rejections.
   if (input.triggerMediaKind === "video") {
     run("UPDATE assets SET selected=0 WHERE shot_id=? AND kind='image'", input.shotId);
   }
