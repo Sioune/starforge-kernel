@@ -655,6 +655,10 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
   if (!source?.output_path || !existsSync(source.output_path)) {
     return { ok: false as const, error: "当前剪辑版本没有可用的无字幕母版，请先渲染本版总装；旧版母版不会再被用于字幕导出。" };
   }
+  try {
+    const ord=get<{ord:number}>("SELECT ord FROM episodes WHERE id=?",assembly.episode_id)?.ord ?? 1;
+    resolveMergeInputs(assemblyId,assembly.episode_id,ord);
+  } catch(error) { return {ok:false as const,error:error instanceof Error ? error.message : String(error)}; }
   if (row.source_render_id !== source.id || row.source_edl_hash !== currentEdlHash) {
     run(
       "UPDATE assembly_subtitle_tracks SET source_render_id=?, source_edl_hash=?, output_path=NULL, updated_at=? WHERE id=?",
@@ -709,26 +713,28 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     audioSegs.push(`[a${i}]`);
   };
   if (merge.lead) addSegment(merge.lead.path, false);
+  const featureAudioIndex = inputIndex;
   addSegment(source.output_path, true);
   if (merge.tail) addSegment(merge.tail.path, false);
   filters.push(`${videoSegs.join("")}concat=n=${videoSegs.length}:v=1:a=0[vcat]`);
-  filters.push(`${audioSegs.join("")}concat=n=${audioSegs.length}:v=0:a=1[acat]`);
   let audioLabel = "acat";
   if (merge.bgmPath) {
     inputs.push("-stream_loop", "-1", "-i", merge.bgmPath);
     const b = inputIndex++;
-    const totalSec = outputDurationMs / 1000;
+    const totalSec = totalDurationMs / 1000;
     const fadeOutStart = Math.max(0, totalSec - merge.bgmFadeOutSec);
-    filters.push(`[${b}:a]volume=${merge.bgmVolumeDb}dB,afade=t=in:st=0:d=${merge.bgmFadeInSec},afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${merge.bgmFadeOutSec}[bgm]`);
-    filters.push("[acat]asplit=2[voice][sc]");
+    filters.push(`[${b}:a]atrim=duration=${totalSec.toFixed(3)},asetpts=PTS-STARTPTS,aresample=48000,volume=${merge.bgmVolumeDb}dB,afade=t=in:st=0:d=${merge.bgmFadeInSec},afade=t=out:st=${fadeOutStart.toFixed(2)}:d=${merge.bgmFadeOutSec}[bgm]`);
     if (merge.bgmDucking) {
+      filters.push(`[a${featureAudioIndex}]asplit=2[voice][sc]`);
       filters.push("[bgm][sc]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=300[bgmduck]");
     } else {
+      filters.push(`[a${featureAudioIndex}]anull[voice]`);
       filters.push("[bgm]anull[bgmduck]");
     }
     filters.push("[voice][bgmduck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]");
-    audioLabel = "aout";
+    audioSegs[featureAudioIndex] = "[aout]";
   }
+  filters.push(`${audioSegs.join("")}concat=n=${audioSegs.length}:v=0:a=1[acat]`);
   const args = [
     "-hide_banner", "-y", ...inputs,
     "-filter_complex", filters.join(";"),

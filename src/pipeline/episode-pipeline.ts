@@ -57,9 +57,9 @@ import {
   getRecapSegment,
   queueRecapRender,
   recapPlan,
-  resolveFeatureBgm,
   type RecapKind,
 } from "../assembly/recap.ts";
+import { assemblyBgmInfo } from "../assembly/feature-bgm.ts";
 import {
   normalizePipelineExecutionMode,
   keyframePolicyWithoutVisualReview,
@@ -2545,8 +2545,11 @@ async function tickAssemblyPackage(row: PipelineRow): Promise<void> {
       else skipped.push(`${kind === "recap" ? "前情回顾" : "下集预告"}：${queued.error}`);
     }
 
-    const bgmIncluded = config.includeBgm !== false && Boolean(resolveFeatureBgm(episode.ord));
-    if (config.includeBgm !== false && !bgmIncluded) skipped.push("正片 BGM：未找到约定的 bgm1 / bgm2 音频文件");
+    const bgm = assemblyBgmInfo(state.assemblyId);
+    const bgmIncluded = config.includeBgm !== false && bgm.available;
+    if (config.includeBgm !== false && !bgmIncluded) skipped.push(bgm.mode === "custom"
+      ? "正片 BGM：自选文件缺失，不会擅自改用默认 BGM"
+      : "正片 BGM：未找到约定的 bgm1 / bgm2 音频文件");
     run(
       `UPDATE assemblies SET include_recap=?, include_preview=?, include_bgm=?, bgm_ducking=1, updated_at=? WHERE id=?`,
       segmentIds.recap ? 1 : 0,

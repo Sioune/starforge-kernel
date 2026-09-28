@@ -73,6 +73,7 @@ run(process.execPath, [
   "src/assembly/advisor.test.ts",
   "src/assembly/character-labels.test.ts",
   "src/assembly/recap.test.ts",
+  "src/assembly/recap-bgm.test.ts",
 ]);
 run(process.execPath, ["scripts/audit-environment-boundaries.mjs"]);
 run(process.execPath, ["scripts/audit-api-contract.mjs"]);

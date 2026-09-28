@@ -4,7 +4,9 @@ import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "n
 import { join } from "node:path";
 import { all, DATA_DIR, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
-import { findKuaishouPoster } from "../distribution/posters.ts";
+import { findRecapPoster } from "./recap-poster.ts";
+import { BGM_DIR, assemblyBgmPath } from "./feature-bgm.ts";
+export { BGM_DIR, resolveFeatureBgm } from "./feature-bgm.ts";
 
 /** 片头片尾类型：前情回顾 / 下集预告。 */
 export type RecapKind = "recap" | "preview";
@@ -21,7 +23,6 @@ export type RecapConfig = {
 
 export const DEFAULT_RECAP_CONFIG: RecapConfig = { beatMs: 500, coverMs: 1100, fadeMs: 300 };
 export const RECAP_KINDS: readonly RecapKind[] = ["recap", "preview"];
-export const BGM_DIR = join(DATA_DIR, "assets", "bgm");
 
 type RecapRow = {
   id: string;
@@ -38,6 +39,8 @@ type RecapRow = {
   updated_at: string;
   started_at: string | null;
   finished_at: string | null;
+  source_manifest_json: string;
+  duration_ms: number | null;
 };
 
 export type RecapSegment = {
@@ -57,6 +60,8 @@ export type RecapSegment = {
   fileName: string | null;
   exists: boolean;
   durationMs: number;
+  stale: boolean;
+  sourceIssue: string | null;
   error: { code: string; message: string } | null;
   createdAt: string;
   updatedAt: string;
@@ -87,8 +92,8 @@ export function resolveBgmPath(kind: RecapKind): string | null {
 }
 
 function episodeRow(id: string) {
-  return get<{ id: string; drama_id: string; code: string; title: string; ord: number }>(
-    "SELECT id, drama_id, code, title, ord FROM episodes WHERE id=?", id,
+  return get<{ id: string; drama_id: string; code: string; title: string; ord: number; season_no: number | null }>(
+    "SELECT id, drama_id, code, title, ord, season_no FROM episodes WHERE id=?", id,
   );
 }
 
@@ -97,10 +102,10 @@ function sourceEpisodeFor(episodeId: string, kind: RecapKind) {
   const episode = episodeRow(episodeId);
   if (!episode) return null;
   const offset = kind === "recap" ? -1 : 1;
-  return get<{ id: string; drama_id: string; code: string; title: string; ord: number }>(
-    "SELECT id, drama_id, code, title, ord FROM episodes WHERE drama_id=? AND ord=?",
-    episode.drama_id, episode.ord + offset,
-  ) ?? null;
+  const candidates = all<NonNullable<ReturnType<typeof episodeRow>>>(
+    "SELECT id, drama_id, code, title, ord, season_no FROM episodes WHERE drama_id=? AND ord=? AND COALESCE(season_no,1)=?",
+    episode.drama_id, episode.ord + offset, episode.season_no ?? 1);
+  return candidates.length === 1 ? candidates[0] : null;
 }
 
 /** 取源集每个分镜的优选关键帧总图，按分镜顺序。 */
@@ -109,7 +114,8 @@ export function recapFrames(episodeId: string) {
     `SELECT s.code AS shot_code, s.title AS title, a.id AS asset_id, a.path AS path
        FROM shots s
        JOIN assets a ON a.shot_id = s.id AND a.kind='image' AND a.selected=1
-      WHERE s.episode_id=?
+       JOIN episodes e ON e.id=s.episode_id
+      WHERE s.episode_id=? AND (a.drama_id IS NULL OR a.drama_id=e.drama_id)
       ORDER BY s.ord ASC`,
     episodeId,
   );
@@ -131,7 +137,7 @@ type RecapCover = {
  * 生成”仍然做出无封面的片段。
  */
 function recapCover(source: { id: string; code: string; title: string }, frames = recapFrames(source.id)): RecapCover | null {
-  const poster = findKuaishouPoster(source.code, source.title);
+  const poster = findRecapPoster(source.id);
   if (poster?.exists) {
     return { path: poster.path, fileName: poster.fileName, source: "poster" };
   }
@@ -182,7 +188,8 @@ function rowToSegment(row: RecapRow): RecapSegment {
   const frames = row.source_episode_id ? recapFrames(row.source_episode_id) : [];
   const cover = source ? recapCover(source, frames) : null;
   const coverMs = cover ? config.coverMs : 0;
-  const durationMs = coverMs + frames.length * config.beatMs;
+  const durationMs = row.duration_ms ?? coverMs + frames.length * config.beatMs;
+  const sourceIssue = recapSourceIssue(row);
   return {
     id: row.id,
     dramaId: row.drama_id,
@@ -197,12 +204,33 @@ function rowToSegment(row: RecapRow): RecapSegment {
     cover: cover ? { fileName: cover.fileName, source: cover.source } : null,
     frameCount: frames.length,
     fileName: row.output_path ? row.output_path.split(/[\\/]/u).pop() ?? null : null,
-    exists: Boolean(row.output_path && existsSync(row.output_path)),
+    exists: Boolean(row.status === "succeeded" && !sourceIssue && row.output_path && existsSync(row.output_path)),
     durationMs,
+    stale: Boolean(sourceIssue),
+    sourceIssue,
     error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function planManifest(plan: Extract<ReturnType<typeof recapPlan>, {ok:true}>) {
+  return { version: 2, dramaId: plan.episode.drama_id, episodeId: plan.episode.id, sourceEpisodeId: plan.source.id,
+    assetIds: plan.frames.map(frame => frame.asset_id), coverPath: plan.cover?.path ?? null };
+}
+function recapSourceIssue(row: RecapRow): string | null {
+  const expected = sourceEpisodeFor(row.episode_id, row.kind);
+  const episode = episodeRow(row.episode_id);
+  if (!expected || !episode || row.drama_id !== episode.drama_id || row.source_episode_id !== expected.id) {
+    return "片头片尾的来源不是本项目同季的相邻剧集，请重新生成";
+  }
+  if (row.status !== "succeeded") return null;
+  const plan = recapPlan(row.episode_id,row.kind);
+  const manifest = fromJson<Record<string,unknown>>(row.source_manifest_json, {});
+  if (!plan.ok || JSON.stringify(manifest) !== JSON.stringify(planManifest(plan))) {
+    return "素材归属未经新版核验，或源剧集封面/优选关键帧已更新，请重新生成片头片尾";
+  }
+  return null;
 }
 
 export function listRecapSegments(episodeId: string): RecapSegment[] {
@@ -224,6 +252,7 @@ export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Pa
     return { ok: false as const, error: `《${plan.source.code} ${plan.source.title}》还没有优选的关键帧总图，无法生成` };
   }
   const existing = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
+  if (existing?.status === "running") return {ok:false as const,error:"该片头片尾正在生成，请完成后再重新生成"};
   // 点击“重新生成”必须保留这段片头片尾已调过的节拍配置，只刷新上游封面/关键帧。
   const priorConfig = existing ? normalizeConfig(fromJson<Partial<RecapConfig>>(existing.config_json, {})) : DEFAULT_RECAP_CONFIG;
   const normalized = normalizeConfig({ ...priorConfig, ...config });
@@ -231,9 +260,9 @@ export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Pa
   const id = existing?.id ?? newId("rcp");
   if (existing) {
     run(
-      `UPDATE assembly_recaps SET source_episode_id=?, status='queued', progress=0, config_json=?, error_json=NULL,
-              output_path=NULL, updated_at=?, started_at=NULL, finished_at=NULL WHERE id=?`,
-      plan.source.id, toJson(normalized), now, id,
+      `UPDATE assembly_recaps SET drama_id=?,source_episode_id=?, status='queued', progress=0, config_json=?, error_json=NULL,
+              output_path=NULL,source_manifest_json='{}',duration_ms=NULL, updated_at=?, started_at=NULL, finished_at=NULL WHERE id=?`,
+      plan.episode.drama_id, plan.source.id, toJson(normalized), now, id,
     );
   } else {
     run(
@@ -267,6 +296,8 @@ function runFfmpeg(args: string[]): Promise<void> {
 async function renderRecap(row: RecapRow): Promise<void> {
   const plan = recapPlan(row.episode_id, row.kind);
   if (!plan.ok) throw new Error(plan.error);
+  if (plan.episode.drama_id !== row.drama_id || plan.source.id !== row.source_episode_id) throw new Error("来源剧集发生变化，请重新生成");
+  if (!plan.frames.length) throw new Error("源剧集没有可用的优选关键帧，已停止生成");
   const config = normalizeConfig(fromJson<Partial<RecapConfig>>(row.config_json, {}));
   const { width, height, fps } = plan.canvas;
   const beatSec = config.beatMs / 1000;
@@ -301,21 +332,26 @@ async function renderRecap(row: RecapRow): Promise<void> {
   const bgmPath = plan.bgmPath;
   const args = ["-hide_banner", "-y", ...inputs];
   if (bgmPath) args.push("-stream_loop", "-1", "-i", bgmPath);
+  else args.push("-f","lavfi","-i","anullsrc=r=48000:cl=stereo");
   args.push("-filter_complex", filters.join(";"), "-map", "[vout]");
   if (bgmPath) {
     args.push("-map", `${index}:a`, "-t", totalSec.toFixed(3), "-af", `afade=t=out:st=${Math.max(0, totalSec - 0.5).toFixed(3)}:d=0.5`);
   } else {
-    args.push("-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-map", `${index}:a`, "-t", totalSec.toFixed(3));
+    args.push("-map", `${index}:a`, "-t", totalSec.toFixed(3));
   }
   args.push(
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", String(fps),
     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputPath,
   );
   await runFfmpeg(args);
+  const current = recapPlan(row.episode_id,row.kind);
+  if (!current.ok || JSON.stringify(planManifest(current)) !== JSON.stringify(planManifest(plan))) {
+    throw new Error("生成期间源剧集素材已变化，请重新生成；旧输出不会加入成片");
+  }
   run(
-    `UPDATE assembly_recaps SET status='succeeded', progress=1, output_path=?, error_json=NULL,
+    `UPDATE assembly_recaps SET status='succeeded', progress=1, output_path=?, source_manifest_json=?,duration_ms=?,error_json=NULL,
             updated_at=?, finished_at=? WHERE id=?`,
-    outputPath, nowIso(), nowIso(), row.id,
+    outputPath, toJson(planManifest(plan)), Math.round(totalSec*1000), nowIso(), nowIso(), row.id,
   );
 }
 
@@ -343,16 +379,6 @@ export async function tickRecapRender(): Promise<{ did: boolean; id?: string; st
  * 没有勾选或对应段落未生成时原样返回。
  */
 /** 正片 BGM：单数集用 BGM1，双数集用 BGM2。 */
-export function resolveFeatureBgm(episodeOrd: number): string | null {
-  if (!existsSync(BGM_DIR)) return null;
-  const wanted = (episodeOrd % 2 === 0 ? "bgm2" : "bgm1");
-  const files = readdirSync(BGM_DIR);
-  for (const ext of ["mp3", "m4a", "wav", "aac", "ogg"]) {
-    const hit = files.find((name) => name.toLowerCase() === `${wanted}.${ext}`);
-    if (hit) return join(BGM_DIR, hit);
-  }
-  return null;
-}
 
 export type MergeInputs = {
   lead: { path: string; durationMs: number } | null;
@@ -369,16 +395,18 @@ export type MergeInputs = {
  * 只做解析，不启动 ffmpeg —— 调用方在同一次 ffmpeg 里完成拼接与混音。
  */
 export function resolveMergeInputs(assemblyId: string, episodeId: string, episodeOrd: number): MergeInputs {
-  const options = get<{ include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
-    "SELECT include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", assemblyId,
+  const options = get<{ episode_id: string; include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
+    "SELECT episode_id,include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", assemblyId,
   );
+  if (options && options.episode_id !== episodeId) throw new Error("总装与剧集归属不一致，已停止合成");
   const segment = (kind: RecapKind) => {
     const row = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
-    if (!row?.output_path || !existsSync(row.output_path)) return null;
+    if (!row?.output_path || row.status !== "succeeded" || !existsSync(row.output_path)) throw new Error("所选片头片尾未就绪，请生成后再合成");
     const info = rowToSegment(row);
-    return { path: row.output_path, durationMs: Math.max(800, info.durationMs) };
+    if (info.sourceIssue) throw new Error(info.sourceIssue);
+    return { path: row.output_path, durationMs: Math.max(1, info.durationMs) };
   };
-  const bgmPath = options?.include_bgm ? resolveFeatureBgm(episodeOrd) : null;
+  const bgmPath = options?.include_bgm ? assemblyBgmPath(assemblyId) : null;
   return {
     lead: options?.include_recap ? segment("recap") : null,
     tail: options?.include_preview ? segment("preview") : null,

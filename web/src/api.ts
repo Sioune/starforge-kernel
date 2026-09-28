@@ -833,6 +833,10 @@ export type CharacterLabel = {
   holdMs: number; fadeMs: number; sortOrder: number; createdAt: string; updatedAt: string;
 };
 export type RecapKind = "recap" | "preview";
+export type AssemblyBgmInfo = {
+  mode: "default" | "custom"; defaultDirectory: string; defaultFileName: string | null; expectedDefaultName: string;
+  customFileName: string | null; customAvailable: boolean; activeFileName: string | null; available: boolean;
+};
 export type RecapSegment = {
   id: string; dramaId: string; episodeId: string; kind: RecapKind;
   sourceEpisodeId: string | null; sourceEpisodeCode: string; sourceEpisodeTitle: string;
@@ -841,6 +845,7 @@ export type RecapSegment = {
   config: { beatMs: number; coverMs: number; fadeMs: number };
   cover: { fileName: string; source: "poster" | "keyframe" } | null;
   frameCount: number; fileName: string | null; exists: boolean; durationMs: number;
+  stale: boolean; sourceIssue: string | null;
   error: { code: string; message: string } | null;
   createdAt: string; updatedAt: string;
 };
@@ -1310,10 +1315,18 @@ export const api = {
   renderAssembly: (id: string) => call<{ render: AssemblyRender }>("POST", `/api/assemblies/${id}/render`),
   assemblyRenders: (id: string) => call<{ renders: AssemblyRender[] }>("GET", `/api/assemblies/${id}/renders`),
   assemblySubtitles: (id: string) => call<{ track: AssemblySubtitleTrack | null }>("GET", `/api/assemblies/${id}/subtitles`),
-  recaps: (assemblyId: string) => call<{ segments: RecapSegment[]; includeRecap: boolean; includePreview: boolean; includeBgm: boolean; bgmVolumeDb: number; bgmDucking: boolean }>("GET", `/api/assemblies/${assemblyId}/recaps`),
+  recaps: (assemblyId: string) => call<{ segments: RecapSegment[]; includeRecap: boolean; includePreview: boolean; includeBgm: boolean; bgmVolumeDb: number; bgmDucking: boolean; bgm: AssemblyBgmInfo }>("GET", `/api/assemblies/${assemblyId}/recaps`),
+  uploadAssemblyBgm: async (assemblyId: string, file: File) => {
+    const form = new FormData(); form.append("file",file);
+    const res = await fetch(`/api/assemblies/${assemblyId}/bgm/upload`,{method:"POST",body:form});
+    const value = await res.json();
+    if (!res.ok || value.ok === false) throw new Error(value.error?.message ?? "BGM 上传失败");
+    getCache.clear();
+    return value as {ok:true; bgm:AssemblyBgmInfo};
+  },
   generateRecap: (assemblyId: string, kind: RecapKind, config?: { beatMs?: number; coverMs?: number; fadeMs?: number }) =>
     call<{ segment: RecapSegment }>("POST", `/api/assemblies/${assemblyId}/recaps/${kind}/generate`, config ?? {}),
-  setRecapOptions: (assemblyId: string, body: { includeRecap?: boolean; includePreview?: boolean; includeBgm?: boolean; bgmVolumeDb?: number; bgmDucking?: boolean }) =>
+  setRecapOptions: (assemblyId: string, body: { includeRecap?: boolean; includePreview?: boolean; includeBgm?: boolean; bgmVolumeDb?: number; bgmDucking?: boolean; bgmMode?: "default" | "custom" }) =>
     call<{ ok: boolean }>("PATCH", `/api/assemblies/${assemblyId}/recap-options`, body),
   characterLabels: (assemblyId: string) => call<{ labels: CharacterLabel[] }>("GET", `/api/assemblies/${assemblyId}/character-labels`),
   ensureCharacterLabels: (assemblyId: string) =>

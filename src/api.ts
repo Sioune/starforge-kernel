@@ -88,6 +88,7 @@ import {
 import {
   clearRecapSegment, listRecapSegments, queueRecapRender, RECAP_KINDS, type RecapKind,
 } from "./assembly/recap.ts";
+import { assemblyBgmInfo, assemblyBgmPath, assertBgmEditable, BgmError, uploadAssemblyBgm } from "./assembly/feature-bgm.ts";
 import {
   buildImageReferenceContract,
   buildVideoCharacterIdentityNegative, planShotReferences,
@@ -1782,6 +1783,7 @@ api.get("/assemblies/:id/recaps", (c) => {
     includeBgm: Boolean(options?.include_bgm),
     bgmVolumeDb: Number(options?.bgm_volume_db ?? -20),
     bgmDucking: options ? Boolean(options.bgm_ducking) : true,
+    bgm: assemblyBgmInfo(c.req.param("id")),
   });
 });
 
@@ -1793,6 +1795,8 @@ api.get("/assemblies/:id/recaps/:kind/file", async (c) => {
   const row = get<{ output_path: string | null }>(
     "SELECT output_path FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind,
   );
+  const segment = listRecapSegments(episodeId).find(item => item.kind === kind);
+  if (segment?.sourceIssue) return fail(c as never, 409, "RECAP_SOURCE_INVALID", segment.sourceIssue);
   if (!row?.output_path) return fail(c as never, 404, "RECAP_NOT_FOUND", "片头片尾还没生成");
   const buffer = await readFile(row.output_path).catch(() => null);
   if (!buffer) return fail(c as never, 404, "RECAP_FILE_MISSING", "片头片尾文件不存在，请重新生成");
@@ -1819,10 +1823,33 @@ api.delete("/assemblies/:id/recaps/:kind", (c) => {
   return c.json({ ok: true });
 });
 
+api.post("/assemblies/:id/bgm/upload", async (c) => {
+  if (!episodeIdForAssembly(c.req.param("id"))) return fail(c as never,404,"ASSEMBLY_NOT_FOUND","总装不存在");
+  const body = await c.req.parseBody();
+  const file = body["file"];
+  if (!(file instanceof File)) return fail(c as never,400,"FILE_REQUIRED","请选择 BGM 音频文件");
+  try { return c.json({ok:true,bgm:await uploadAssemblyBgm(c.req.param("id"),file)},201); }
+  catch(error) { if (error instanceof BgmError) return fail(c as never,error.status,error.code,error.message); throw error; }
+});
+
+api.get("/assemblies/:id/bgm/file", async (c) => {
+  try {
+    const mode = c.req.query("mode");
+    if (mode && mode !== "default" && mode !== "custom") return fail(c as never,400,"BGM_MODE_INVALID","未知 BGM 模式");
+    const path = assemblyBgmPath(c.req.param("id"),mode as "default" | "custom" | undefined);
+    const mime = ({".mp3":"audio/mpeg",".wav":"audio/wav",".m4a":"audio/mp4",".aac":"audio/aac",".ogg":"audio/ogg",".flac":"audio/flac"} as Record<string,string>)[extname(path).toLowerCase()];
+    return serveMediaRange(c,path,mime ?? "application/octet-stream");
+  } catch(error) { if (error instanceof BgmError) return fail(c as never,error.status,error.code,error.message); throw error; }
+});
+
 api.patch("/assemblies/:id/recap-options", async (c) => {
   const episodeId = episodeIdForAssembly(c.req.param("id"));
   if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
-  const body = (await c.req.json().catch(() => ({}))) as { includeRecap?: boolean; includePreview?: boolean; includeBgm?: boolean; bgmVolumeDb?: number; bgmDucking?: boolean };
+  const body = (await c.req.json().catch(() => ({}))) as { includeRecap?: boolean; includePreview?: boolean; includeBgm?: boolean; bgmVolumeDb?: number; bgmDucking?: boolean; bgmMode?: "default" | "custom" };
+  if (body.bgmMode !== undefined && !["default","custom"].includes(body.bgmMode)) return fail(c as never,400,"BGM_MODE_INVALID","未知 BGM 模式");
+  if (body.bgmVolumeDb !== undefined && !Number.isFinite(Number(body.bgmVolumeDb))) return fail(c as never,400,"BGM_VOLUME_INVALID","BGM 音量必须为有效数字");
+  try { assertBgmEditable(c.req.param("id")); }
+  catch(error) { if (error instanceof BgmError) return fail(c as never,error.status,error.code,error.message); throw error; }
   const current = get<{ include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
     "SELECT include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", c.req.param("id"),
   );
@@ -1835,6 +1862,7 @@ api.patch("/assemblies/:id/recap-options", async (c) => {
     body.bgmDucking === undefined ? (current?.bgm_ducking ?? 1) : body.bgmDucking ? 1 : 0,
     new Date().toISOString(), c.req.param("id"),
   );
+  if (body.bgmMode !== undefined) run("UPDATE assemblies SET bgm_mode=? WHERE id=?",body.bgmMode,c.req.param("id"));
   return c.json({ ok: true });
 });
 

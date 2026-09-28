@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { api, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
+import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 
 function statusLabel(status: string): string {
@@ -328,7 +328,9 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [labelBusy, setLabelBusy] = useState("");
   const [labelFeedback, setLabelFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [recapSegments, setRecapSegments] = useState<RecapSegment[]>([]);
-  const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false, includeBgm: false, bgmVolumeDb: -20, bgmDucking: true });
+  const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false, includeBgm: false, bgmVolumeDb: -20, bgmDucking: true, bgmMode: "default" as "default" | "custom" });
+  const [bgmInfo, setBgmInfo] = useState<AssemblyBgmInfo | null>(null);
+  const [bgmBusy, setBgmBusy] = useState(false);
   const [recapBusy, setRecapBusy] = useState("");
   const [recapFeedback, setRecapFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -379,12 +381,14 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     try {
       const result = await api.recaps(assemblyId);
       setRecapSegments(result.segments);
+      setBgmInfo(result.bgm);
       setRecapOptions({
         includeRecap: result.includeRecap,
         includePreview: result.includePreview,
         includeBgm: result.includeBgm,
         bgmVolumeDb: result.bgmVolumeDb,
         bgmDucking: result.bgmDucking,
+        bgmMode: result.bgm.mode,
       });
     } catch (e) {
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
@@ -402,13 +406,22 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     const next = { ...recapOptions, ...patch };
     setRecapOptions(next);
     try {
-      await api.setRecapOptions(assemblyId, {
-        includeRecap: next.includeRecap, includePreview: next.includePreview,
-        includeBgm: next.includeBgm, bgmVolumeDb: next.bgmVolumeDb, bgmDucking: next.bgmDucking,
-      });
+      await api.setRecapOptions(assemblyId, patch);
+      if (patch.bgmMode !== undefined) await loadRecaps();
     } catch (e) {
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+      await loadRecaps();
     }
+  };
+
+  const uploadBgm = async (file: File) => {
+    setBgmBusy(true);
+    try {
+      await api.uploadAssemblyBgm(assemblyId,file);
+      await loadRecaps();
+      setRecapFeedback({kind:"success",text:"BGM 已校验并保存，已选用自选模式；下一次生成字幕成片时将使用该文件，已有成片不被覆盖。"});
+    } catch(e) { setRecapFeedback({kind:"error",text:e instanceof Error ? e.message : String(e)}); }
+    finally { setBgmBusy(false); }
   };
 
   const generateRecap = async (kind: RecapKind) => {
@@ -435,13 +448,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     const next = { ...recapOptions, ...(kind === "recap" ? { includeRecap: checked } : { includePreview: checked }) };
     setRecapOptions(next);
     try {
-      await api.setRecapOptions(assemblyId, {
-        includeRecap: next.includeRecap,
-        includePreview: next.includePreview,
-        includeBgm: next.includeBgm,
-        bgmVolumeDb: next.bgmVolumeDb,
-        bgmDucking: next.bgmDucking,
-      });
+      await api.setRecapOptions(assemblyId, kind === "recap" ? {includeRecap:checked} : {includePreview:checked});
     } catch (e) {
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     }
@@ -1697,7 +1704,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                   <strong>{label}</strong>
                   {segment && (
                     <span className={`tag ${segment.status === "succeeded" ? "ok" : segment.status === "failed" ? "err" : "warn"}`}>
-                      {{ draft: "未生成", queued: "排队中", running: "生成中", succeeded: "已就绪", failed: "失败" }[segment.status]}
+                      {segment.stale ? "需重新生成" : { draft: "未生成", queued: "排队中", running: "生成中", succeeded: "已就绪", failed: "失败" }[segment.status]}
                     </span>
                   )}
                 </div>
@@ -1719,6 +1726,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                   </label>
                 </div>
                 {segment?.error && <div className="err-box">{segment.error.message}</div>}
+                {segment?.sourceIssue && <div className="err-box">{segment.sourceIssue}</div>}
               </div>
             );
           })}
@@ -1726,9 +1734,21 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         <div className="assembly-recap-bgm">
           <strong>正片 BGM</strong>
           <label className="assembly-recap-toggle">
-            <input type="checkbox" checked={recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ includeBgm: e.target.checked })} />
+            <input type="checkbox" checked={recapOptions.includeBgm} disabled={bgmBusy} onChange={(e) => void toggleRecapOption({ includeBgm: e.target.checked })} />
             加入成片
           </label>
+          <label className="assembly-recap-toggle">BGM 模式
+            <select aria-label="正片 BGM 模式" value={recapOptions.bgmMode} disabled={bgmBusy}
+              onChange={e => void toggleRecapOption({bgmMode:e.target.value as "default" | "custom"})}>
+              <option value="default">默认 BGM</option>
+              <option value="custom">自选 BGM（上传文件）</option>
+            </select>
+          </label>
+          {recapOptions.bgmMode === "custom" && <label className="assembly-recap-toggle">
+            {bgmBusy ? "音频校验中…" : "上传 / 替换自选 BGM"}
+            <input aria-label="上传自选 BGM" type="file" accept=".mp3,.wav,.m4a,.aac,.ogg,.flac" disabled={bgmBusy}
+              onChange={e => { const file=e.target.files?.[0]; e.target.value=""; if(file) void uploadBgm(file); }} />
+          </label>}
           <label className="assembly-recap-toggle">音量
             <input type="range" min={-40} max={0} step={1} value={recapOptions.bgmVolumeDb} disabled={!recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ bgmVolumeDb: Number(e.target.value) })} />
             <span>{recapOptions.bgmVolumeDb} dB</span>
@@ -1737,7 +1757,15 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
             <input type="checkbox" checked={recapOptions.bgmDucking} disabled={!recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ bgmDucking: e.target.checked })} />
             对白自动让路（ducking）
           </label>
-          <span className="hint">单数集用 BGM1、双数集用 BGM2，自动循环到片长并淡出</span>
+          <span className="hint">{recapOptions.bgmMode === "custom"
+            ? `自选文件：${bgmInfo?.customFileName ?? "尚未上传"}；不会自动回退到默认 BGM`
+            : `默认文件：${bgmInfo?.defaultFileName ?? (bgmInfo?.expectedDefaultName ?? "BGM1/BGM2") + "（缺失）"}；单数集用 BGM1、双数集用 BGM2`}</span>
+          <span className="hint">默认 BGM 文件夹：{bgmInfo?.defaultDirectory ?? "加载中…"}</span>
+          <span className="hint">MP3 / WAV / M4A / AAC / OGG / FLAC，最大 100MB；自动循环到正片长度并淡出，前情回顾与下集预告保留各自配乐。</span>
+          {(recapOptions.bgmMode === "custom" ? bgmInfo?.customAvailable : bgmInfo?.defaultFileName) &&
+            <audio aria-label="试听正片 BGM" controls preload="none" key={recapOptions.bgmMode + bgmInfo?.activeFileName}
+              src={`/api/assemblies/${assemblyId}/bgm/file?mode=${recapOptions.bgmMode}`} />}
+          {recapOptions.includeBgm && bgmInfo && !bgmInfo.available && <span className="err-box">当前 BGM 文件未就绪，请上传自选文件或补齐默认文件后再合成。</span>}
         </div>
       </div>
 
