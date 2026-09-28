@@ -23,6 +23,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { packReferenceBundle, type ReferencePackingPreview } from "../shots/reference-packer.ts";
 import { pasteRefinePanel } from "../shots/keyframe-refine.ts";
 import { PYTHON_EXECUTABLE } from "../system-tools.ts";
+import { jobListQuery, JOB_LIST_PROJECTION, normalizeListRow } from "./job-list.ts";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -198,11 +199,19 @@ function businessRetryFor(options: Record<string, unknown> | undefined): Busines
 }
 
 /** 兼容修复前的任务：按同目标、同专属通道及相邻修正轮次找回首轮父任务。 */
-function inferLegacyRetryParent(row: JobRecord, request: WorkerRequest): string | null {
+type PublicJobListContext = {
+  dramaTitles: Map<string, string>;
+  targetLabels: Map<string, string>;
+  retryCandidates: JobRecord[];
+};
+
+function inferLegacyRetryParent(row: JobRecord, request: WorkerRequest, context?: PublicJobListContext): string | null {
   const options = request.options as Record<string, unknown> | undefined;
   const retry = businessRetryFor(options);
   if (!retry) return null;
-  const candidates = all<JobRecord>(
+  const candidates = context ? context.retryCandidates.filter(candidate => candidate.target_type === row.target_type
+    && candidate.target_id === row.target_id && candidate.profile_id === row.profile_id
+    && candidate.created_at < row.created_at).slice(0, 30) : all<JobRecord>(
     `SELECT * FROM jobs
        WHERE target_type=? AND target_id=? AND profile_id=? AND created_at<?
        ORDER BY created_at DESC LIMIT 30`,
@@ -221,7 +230,7 @@ function inferLegacyRetryParent(row: JobRecord, request: WorkerRequest): string 
   return parent?.id ?? null;
 }
 
-export function publicJob(row: JobRecord): PublicJob {
+export function publicJob(row: JobRecord, context?: PublicJobListContext): PublicJob {
   const profile = fromJson<ProviderProfile | null>(row.profile_snapshot_json, null);
   const request = fromJson<WorkerRequest>(row.input_json, { prompt: "" });
   const requestOptions = request.options as {
@@ -250,7 +259,7 @@ export function publicJob(row: JobRecord): PublicJob {
   return {
     id: row.id,
     dramaId: row.drama_id,
-    dramaTitle: row.drama_id ? (getDrama(row.drama_id)?.title ?? null) : null,
+    dramaTitle: row.drama_id ? (context ? context.dramaTitles.get(row.drama_id) ?? null : getDrama(row.drama_id)?.title ?? null) : null,
     capability: row.capability,
     profileId: row.profile_id,
     profileLabel: profile?.label ?? row.profile_id,
@@ -259,11 +268,11 @@ export function publicJob(row: JobRecord): PublicJob {
     workerLaneLabel: WORKER_LANE_LABELS[workerLane],
     targetType: row.target_type,
     targetId: row.target_id,
-    targetLabel: publicTargetLabel(row),
+    targetLabel: context ? context.targetLabels.get(`${row.target_type}:${row.target_id}`) ?? null : publicTargetLabel(row),
     reviewKind,
     retryOfJobId: typeof requestOptions?.retryOfJobId === "string"
       ? requestOptions.retryOfJobId
-      : inferLegacyRetryParent(row, request),
+      : inferLegacyRetryParent(row, request, context),
     status: row.status,
     attempt: row.attempt,
     progress: row.progress,
@@ -1004,23 +1013,41 @@ export async function tick(
 
 export type JobListScope = "all" | "active" | "completed";
 
-export function listJobs(limit = 50, targetId?: string, scope: JobListScope = "all", dramaId?: string): PublicJob[] {
+export function listJobs(limit = 50, targetId?: string, scope: JobListScope = "all", dramaId?: string, view: "full" | "summary" = "full"): PublicJob[] {
   // 任务中心需要把进行中和历史完成记录分开取数。若只按 created_at 截取一个全局窗口，
   // 大批新建的排队任务会把“刚刚完成、但创建较早”的长耗时视频挤出完成列表。
-  const clauses: string[] = [];
-  const params: unknown[] = [];
-  if (targetId) { clauses.push("target_id=?"); params.push(targetId); }
-  if (dramaId) { clauses.push("drama_id=?"); params.push(dramaId); }
-  if (scope === "active") clauses.push("status IN ('queued','running')");
-  if (scope === "completed") clauses.push("status IN ('succeeded','failed','cancelled')");
-  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-  const order = scope === "active"
-    ? "CASE WHEN status='queued' AND priority>0 THEN 0 WHEN status='running' THEN 1 ELSE 2 END, prioritized_at DESC, created_at DESC"
-    : scope === "completed"
-      ? "COALESCE(finished_at, created_at) DESC"
-      : "created_at DESC";
-  const rows = all<JobRecord>(`SELECT * FROM jobs ${where} ORDER BY ${order} LIMIT ?`, ...params, limit);
-  return rows.map(publicJob);
+  const query = jobListQuery({limit,targetId,scope,dramaId,summary:view === "summary"});
+  const rows = all<JobRecord>(query.sql, ...query.params).map(row => view === "summary" ? normalizeListRow(row) : row);
+  const context: PublicJobListContext = { dramaTitles: new Map(), targetLabels: new Map(), retryCandidates: [] };
+  if (!rows.length) return [];
+  const placeholders = (ids: string[]) => ids.map(() => "?").join(",");
+  const idsFor = (type: string) => [...new Set(rows.filter(row => row.target_type === type).map(row => row.target_id))];
+  // Batch lightweight labels, never getDrama()/getShot(): those parse full contracts/specs and create directories.
+  const dramas = [...new Set(rows.map(row => row.drama_id).filter((id): id is string => Boolean(id)))];
+  if (dramas.length) for (const row of all<{id:string;title:string}>(`SELECT id,title FROM dramas WHERE id IN (${placeholders(dramas)})`, ...dramas)) context.dramaTitles.set(row.id,row.title);
+  const shots = idsFor("shot");
+  if (shots.length) for (const row of all<{id:string;code:string;title:string;ord:number;episode_title:string;drama_title:string}>(
+    `SELECT s.id,s.code,s.title,e.ord,e.title AS episode_title,d.title AS drama_title
+      FROM shots s JOIN episodes e ON e.id=s.episode_id LEFT JOIN dramas d ON d.id=e.drama_id WHERE s.id IN (${placeholders(shots)})`, ...shots)) {
+    context.targetLabels.set(`shot:${row.id}`, [row.drama_title, `E${String(row.ord).padStart(2,"0")} ${row.episode_title}`, `${row.code} ${row.title}`.trim()].filter(Boolean).join(" · "));
+  }
+  const episodes = idsFor("episode");
+  if (episodes.length) for (const row of all<{id:string;code:string;title:string;drama_title:string}>(
+    `SELECT e.id,e.code,e.title,d.title AS drama_title FROM episodes e LEFT JOIN dramas d ON d.id=e.drama_id WHERE e.id IN (${placeholders(episodes)})`, ...episodes)) {
+    context.targetLabels.set(`episode:${row.id}`, [row.drama_title, `${row.code} ${row.title}`].filter(Boolean).join(" · "));
+  }
+  const items = idsFor("asset-item");
+  if (items.length) for (const row of all<{id:string;entity_name:string;title:string;uid:string;drama_title:string}>(
+    `SELECT i.id,i.entity_name,i.title,i.uid,d.title AS drama_title FROM asset_items i LEFT JOIN dramas d ON d.id=i.drama_id WHERE i.id IN (${placeholders(items)})`, ...items)) {
+    context.targetLabels.set(`asset-item:${row.id}`, [row.drama_title,row.entity_name,row.title,row.uid].filter(Boolean).join(" · "));
+  }
+  const retryTargets = [...new Set(rows.filter(row => {
+    const options = fromJson<WorkerRequest>(row.input_json,{prompt:""}).options as Record<string,unknown> | undefined;
+    return typeof options?.retryOfJobId !== "string" && businessRetryFor(options);
+  }).map(row => row.target_id))];
+  if (retryTargets.length) context.retryCandidates = all<JobRecord>(
+    `SELECT ${JOB_LIST_PROJECTION} FROM jobs WHERE target_id IN (${placeholders(retryTargets)}) ORDER BY created_at DESC`, ...retryTargets).map(normalizeListRow);
+  return rows.map(row => publicJob(row, context));
 }
 
 export function getJob(id: string): PublicJob | undefined {

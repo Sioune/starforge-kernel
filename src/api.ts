@@ -3462,7 +3462,7 @@ function withBrowserQueueState<T extends ReturnType<typeof getJob>>(job: T): T &
   queuePending?: boolean;
   queueLabel?: string | null;
 } {
-  if (!job || job.adapter !== "jimeng-browser") return job as T & { queuePending?: boolean; queueLabel?: string | null };
+  if (!job || job.adapter !== "jimeng-browser" || !["queued","running"].includes(job.status)) return job as T & { queuePending?: boolean; queueLabel?: string | null };
   const task = getJimengBrowserTask(job.id);
   if (!task || !isJimengTaskQueuePending(task)) return { ...job, queuePending: job.status === "queued", queueLabel: null };
   return {
@@ -3475,12 +3475,13 @@ function withBrowserQueueState<T extends ReturnType<typeof getJob>>(job: T): T &
 }
 
 api.get("/jobs", (c) => {
-  const limit = Math.min(500, Number(c.req.query("limit") ?? 50) || 50);
+  const limit = Math.max(1, Math.min(500, Math.floor(Number(c.req.query("limit") ?? 50)) || 50));
   const requestedScope = c.req.query("scope");
   const scope = requestedScope === "active" || requestedScope === "completed" ? requestedScope : "all";
   const dramaId = c.req.query("dramaId");
-  if (dramaId && !getDrama(dramaId)) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧项目不存在");
-  return c.json({ ok: true, jobs: listJobs(limit, c.req.query("targetId"), scope, dramaId).map(withBrowserQueueState) });
+  if (dramaId && !get("SELECT id FROM dramas WHERE id=?", dramaId)) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧项目不存在");
+  const view = c.req.query("view") === "summary" ? "summary" : "full";
+  return c.json({ ok: true, view, jobs: listJobs(limit, c.req.query("targetId"), scope, dramaId, view).map(withBrowserQueueState) });
 });
 
 api.get("/jobs/:id", (c) => {

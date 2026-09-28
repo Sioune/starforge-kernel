@@ -21,6 +21,7 @@
     "pilot:cognition": "node scripts/pilot-character-cognition.ts",
     "distribution:audit": "node scripts/audit-distribution-platforms.mjs",
     "release:verify": "node scripts/verify-release.mjs",
+    "benchmark:tasks": "node scripts/benchmark-task-feed.mjs",
     "backup:db": "node scripts/backup-database.mjs",
     "data:relocate": "node scripts/relocate-data-paths.mjs",
     "smoke": "node scripts/smoke.mjs"

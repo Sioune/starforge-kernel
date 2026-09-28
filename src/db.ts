@@ -241,6 +241,16 @@ ensureColumn("jobs", "drama_id", "drama_id TEXT REFERENCES dramas(id) ON DELETE 
 backfillJobsProjectOwnership();
 db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_drama_status ON jobs (drama_id, status, priority, created_at)");
 
+// Read-side pilot: preserve completion-time semantics and fetch narrow rows before labels.
+// Only additive indexes; original task bodies, submit markers and idempotency records are untouched.
+db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_recent ON jobs (created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_jobs_drama_recent ON jobs (drama_id, created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_jobs_target_recent ON jobs (target_id, created_at DESC, id DESC);
+  CREATE INDEX IF NOT EXISTS idx_jobs_completed_recent ON jobs (COALESCE(finished_at, created_at) DESC, id DESC)
+    WHERE status IN ('succeeded','failed','cancelled');
+  CREATE INDEX IF NOT EXISTS idx_jobs_drama_completed_recent ON jobs (drama_id, COALESCE(finished_at, created_at) DESC, id DESC)
+    WHERE status IN ('succeeded','failed','cancelled');`);
+
 // 很早期的任务可能指向后来被“重拆分镜”替换掉的旧 target，无法再通过 JOIN 反查。
 // 若升级时库里明确只有一部漫剧，这些历史记录仍属于该项目；只补所有权，不改任务结果。
 const jobScopeMigration = db.prepare(

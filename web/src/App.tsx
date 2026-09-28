@@ -3,6 +3,7 @@ import { api, type Asset, type AssetCandidate, type AssetCategory, type AssetIte
 import { AssemblyDetailView, AssemblyOverview } from "./AssemblyView.tsx";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { DistributionCenter } from "./DistributionCenter.tsx";
+import { createProgressiveFeed, feedTask } from "./progressive-feed.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode, type WorkflowPreferenceKey } from "../../src/shared/automation-mode.ts";
 import { PIPELINE_EXECUTION_MODE_LABELS, type PipelineExecutionMode } from "../../src/shared/pipeline-mode.ts";
@@ -565,8 +566,8 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
     const poll = async () => {
       try {
         const [activeJobResult, completedJobResult, assemblyResult, subtitleResult, distributionResult] = await Promise.allSettled([
-          api.jobs(undefined, 100, "active"),
-          api.jobs(undefined, 25, "completed"),
+          api.jobSummaries(100, "active"),
+          api.jobSummaries(25, "completed"),
           api.assemblyRenderFeed(50),
           api.assemblySubtitleFeed(50),
           api.distributionTasks(),
@@ -1196,68 +1197,50 @@ function TaskCenterView({ dramaId }: { dramaId?: string }) {
   const [cancellingIds, setCancellingIds] = useState<Set<string>>(() => new Set());
   const [prioritizingIds, setPrioritizingIds] = useState<Set<string>>(() => new Set());
   const [copiedId, setCopiedId] = useState("");
-  const mountedRef = useRef(true);
+  const feedRef = useRef<ReturnType<typeof createProgressiveFeed> | null>(null);
 
   const load = useCallback(async (manual = false) => {
     if (manual) setRefreshing(true);
-    const [activeJobResult, completedJobResult, renderResult, subtitleResult, pipelineResult, distributionResult] = await Promise.allSettled([
-      api.jobs(undefined, 100, "active", dramaId),
-      api.jobs(undefined, 100, "completed", dramaId),
-      api.assemblyRenderFeed(100, dramaId),
-      api.assemblySubtitleFeed(100, dramaId),
-      api.pipelineFeed(dramaId),
-      api.distributionTasks(dramaId),
-    ]);
-    if (!mountedRef.current) return;
-    const failures: string[] = [];
-    setJobs((current) => {
-      const active = activeJobResult.status === "fulfilled"
-        ? activeJobResult.value.jobs
-        : current.filter((job) => job.status === "queued" || job.status === "running");
-      const completed = completedJobResult.status === "fulfilled"
-        ? completedJobResult.value.jobs
-        : current.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled");
-      return [...active, ...completed];
-    });
-    if (activeJobResult.status === "rejected") failures.push("进行中任务：" + String(activeJobResult.reason));
-    if (completedJobResult.status === "rejected") failures.push("完成记录：" + String(completedJobResult.reason));
-    if (renderResult.status === "fulfilled") setRenders(renderResult.value.renders);
-    else failures.push("总装渲染：" + String(renderResult.reason));
-    if (subtitleResult.status === "fulfilled") setSubtitleTracks(subtitleResult.value.tracks);
-    else failures.push("字幕任务：" + String(subtitleResult.reason));
-    if (pipelineResult.status === "fulfilled") {
-      setPipelines(pipelineResult.value.pipelines);
-      setLanes(pipelineResult.value.lanes);
-    } else {
-      failures.push("流水线进度：" + String(pipelineResult.reason));
-    }
-    if (distributionResult.status === "fulfilled") setDistributionTasks(distributionResult.value.tasks);
-    else failures.push("平台发行：" + String(distributionResult.reason));
-    setSyncedAt(new Date());
-    setError(failures.join("；"));
-    setLoading(false);
-    setRefreshing(false);
+    await feedRef.current?.refresh(manual);
   }, [dramaId]);
 
   useEffect(() => {
-    mountedRef.current = true;
+    let stopped = false;
+    setJobs([]); setRenders([]); setSubtitleTracks([]); setDistributionTasks([]); setPipelines([]); setLanes([]);
+    setLoading(true); setError(""); setSyncedAt(null);
+    const loaded = () => setLoading(false);
+    const feed = createProgressiveFeed([
+      feedTask("进行中任务", signal => api.jobSummaries(100,"active",dramaId,{signal}), value => {
+        setJobs(current => [...value.jobs, ...current.filter(job => job.status !== "queued" && job.status !== "running")]); loaded();
+      }),
+      feedTask("完成记录", signal => api.jobSummaries(100,"completed",dramaId,{signal}), value => {
+        setJobs(current => [...current.filter(job => job.status === "queued" || job.status === "running"), ...value.jobs]); loaded();
+      }),
+      feedTask("总装渲染", signal => api.assemblyRenderFeed(100,dramaId,{signal}), value => { setRenders(value.renders); loaded(); }),
+      feedTask("字幕任务", signal => api.assemblySubtitleFeed(100,dramaId,{signal}), value => { setSubtitleTracks(value.tracks); loaded(); }),
+      feedTask("流水线进度", signal => api.pipelineFeed(dramaId,{signal}), value => { setPipelines(value.pipelines); setLanes(value.lanes); loaded(); }),
+      feedTask("平台发行", signal => api.distributionTasks(dramaId,undefined,{signal}), value => { setDistributionTasks(value.tasks); loaded(); }),
+    ], failures => { setSyncedAt(new Date()); setError(failures.join("；")); setLoading(false); setRefreshing(false); });
+    feedRef.current = feed;
     let timer = 0;
     const poll = async () => {
-      await load();
-      if (mountedRef.current) {
+      await feed.refresh();
+      if (!stopped) {
         const delay = document.visibilityState === "hidden" ? 15_000 : 5_000;
         timer = window.setTimeout(() => void poll(), delay);
       }
     };
     void poll();
     return () => {
-      mountedRef.current = false;
+      stopped = true;
+      feed.dispose();
+      if (feedRef.current === feed) feedRef.current = null;
       window.clearTimeout(timer);
     };
   }, [load]);
 
   useEffect(() => {
-    const refresh = () => void load();
+    const refresh = () => void load(true);
     window.addEventListener("starforge:job-created", refresh);
     return () => window.removeEventListener("starforge:job-created", refresh);
   }, [load]);

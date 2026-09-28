@@ -2,15 +2,17 @@ const base = "";
 
 const getCache = new Map<string, { expiresAt: number; value: unknown }>();
 const getInflight = new Map<string, Promise<unknown>>();
-type CallOptions = { cacheMs?: number };
+type CallOptions = { cacheMs?: number; signal?: AbortSignal };
 
 async function call<T>(method: string, path: string, body?: unknown, options: CallOptions = {}): Promise<T> {
   const key = `${method}:${path}`;
-  const cacheMs = options.cacheMs ?? 0;
+  const cacheMs = options.signal ? 0 : options.cacheMs ?? 0;
+  // Page-owned abortable reads do not share a transport with global notifications.
+  const sharedGet = method === "GET" && !options.signal;
 
   // GET 请求统一做 in-flight 去重；命中短 TTL 缓存时直接返回，避免页面切换、
   // 路由校正和侧边栏同时请求同一份数据。写操作完成后清空缓存，保证不回读旧数据。
-  if (method === "GET") {
+  if (sharedGet) {
     const hit = getCache.get(key);
     if (hit && hit.expiresAt > Date.now()) return hit.value as T;
     const pending = getInflight.get(key);
@@ -22,6 +24,7 @@ async function call<T>(method: string, path: string, body?: unknown, options: Ca
       method,
       headers: body === undefined ? {} : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)]) : undefined,
     });
     const text = await res.text();
     let parsed: unknown = null;
@@ -45,7 +48,7 @@ async function call<T>(method: string, path: string, body?: unknown, options: Ca
     return parsed as T;
   })();
 
-  if (method === "GET") getInflight.set(key, request);
+  if (sharedGet) getInflight.set(key, request);
   try {
     const value = await request;
     if (method === "GET" && cacheMs > 0) {
@@ -54,7 +57,7 @@ async function call<T>(method: string, path: string, body?: unknown, options: Ca
     if (method !== "GET") getCache.clear();
     return value;
   } finally {
-    if (method === "GET") getInflight.delete(key);
+    if (sharedGet) getInflight.delete(key);
   }
 }
 
@@ -986,9 +989,9 @@ export const api = {
   episodeNav: (id: string) => call<{ episode: EpisodeSummary; shots: ShotNav[] }>("GET", `/api/episodes/${id}/nav`, undefined, { cacheMs: 30_000 }),
   episodePipeline: (id: string) =>
     call<{ pipeline: EpisodePipeline | null }>("GET", `/api/episodes/${id}/pipeline`),
-  pipelineFeed: (dramaId?: string) => {
+  pipelineFeed: (dramaId?: string, options: CallOptions = {}) => {
     const query = dramaId ? `?dramaId=${encodeURIComponent(dramaId)}` : "";
-    return call<PipelineFeed>("GET", `/api/pipeline-feed${query}`, undefined, { cacheMs: 1_500 });
+    return call<PipelineFeed>("GET", `/api/pipeline-feed${query}`, undefined, { cacheMs: 1_500, ...options });
   },
   episodePipelinePreview: (id: string, resplitPolicy: "continue" | "rebuild" = "continue") =>
     call<{
@@ -1090,6 +1093,11 @@ export const api = {
     if (dramaId) query.set("dramaId", dramaId);
     if (scope !== "all") query.set("scope", scope);
     return call<{ jobs: Job[] }>("GET", `/api/jobs?${query.toString()}`);
+  },
+  jobSummaries: (limit = 50, scope: "all" | "active" | "completed" = "all", dramaId?: string, options: CallOptions = {}) => {
+    const query = new URLSearchParams({ limit: String(limit), scope, view: "summary" });
+    if (dramaId) query.set("dramaId", dramaId);
+    return call<{ jobs: Job[] }>("GET", `/api/jobs?${query.toString()}`, undefined, options);
   },
   job: (id: string) => call<{ job: Job }>("GET", `/api/jobs/${id}`),
   cancelJob: (id: string) => call<{ job: Job }>("POST", `/api/jobs/${id}/cancel`),
@@ -1316,7 +1324,7 @@ export const api = {
     call<{ ok: boolean }>("DELETE", `/api/assemblies/${assemblyId}/character-labels/${labelId}`),
   syncCharacterLabelCues: (assemblyId: string) =>
     call<{ added: number; track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${assemblyId}/subtitles/sync-character-labels`),
-  assemblySubtitleFeed: (limit = 50, dramaId?: string) => call<{ tracks: AssemblySubtitleFeedItem[] }>("GET", `/api/assembly-subtitles?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`),
+  assemblySubtitleFeed: (limit = 50, dramaId?: string, options: CallOptions = {}) => call<{ tracks: AssemblySubtitleFeedItem[] }>("GET", `/api/assembly-subtitles?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`, undefined, options),
   generateAssemblySubtitles: (id: string, renderId?: string) =>
     call<{ track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${id}/subtitles/generate`, { renderId }),
   saveAssemblySubtitles: (id: string, body: { cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle }) =>
@@ -1330,7 +1338,7 @@ export const api = {
     call<{ answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/ai-ask`, { message, profileId }),
   runAssemblyDirector: (id: string, profileId?: string) =>
     call<{ assembly: AssemblyDetail; summary: SafeDirectorRunSummary; messages: AssemblyAiMessage[] }>("POST", `/api/assemblies/${id}/director-run`, { profileId }),
-  assemblyRenderFeed: (limit = 50, dramaId?: string) => call<{ renders: AssemblyRenderFeedItem[] }>("GET", `/api/assembly-renders?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`),
+  assemblyRenderFeed: (limit = 50, dramaId?: string, options: CallOptions = {}) => call<{ renders: AssemblyRenderFeedItem[] }>("GET", `/api/assembly-renders?limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`, undefined, options),
   assemblyRender: (id: string) => call<{ render: AssemblyRender }>("GET", `/api/assembly-renders/${id}`),
   prioritizeAssemblyRender: (id: string, pinned: boolean) =>
     call<{ render: AssemblyRender }>("POST", `/api/assembly-renders/${id}/priority`, { pinned }),
@@ -1340,8 +1348,8 @@ export const api = {
     call<{ channel: DistributionChannel }>("PATCH", `/api/distribution/channels/${platform}?dramaId=${encodeURIComponent(dramaId)}`, body),
   distributionCandidates: (dramaId: string, platform: DistributionPlatform = "kuaishou") =>
     call<{ candidates: DistributionCandidate[] }>("GET", `/api/distribution/candidates?dramaId=${encodeURIComponent(dramaId)}&platform=${platform}`),
-  distributionTasks: (dramaId?: string, platform?: DistributionPlatform) =>
-    call<{ tasks: DistributionTask[] }>("GET", `/api/distribution/tasks?${dramaId ? `dramaId=${encodeURIComponent(dramaId)}&` : ""}${platform ? `platform=${platform}` : ""}`),
+  distributionTasks: (dramaId?: string, platform?: DistributionPlatform, options: CallOptions = {}) =>
+    call<{ tasks: DistributionTask[] }>("GET", `/api/distribution/tasks?${dramaId ? `dramaId=${encodeURIComponent(dramaId)}&` : ""}${platform ? `platform=${platform}` : ""}`, undefined, options),
   createDistributionTask: (body: { dramaId: string; platform: DistributionPlatform; renderId: string }) =>
     call<{ task: DistributionTask }>("POST", "/api/distribution/tasks", body),
   updateDistributionTask: (id: string, body: Partial<Pick<DistributionTask, "title" | "description" | "hashtags" | "coverPath" | "coverLandscapePath" | "platformOptions" | "publishMode" | "scheduledAt" | "visibility" | "authorDeclaration" | "collectionName" | "interaction">>) =>
