@@ -44,8 +44,8 @@ import {
   type KeyframePanelChoice,
 } from "./shots/keyframe-refine.ts";
 import { sanitizeStyleAgainstContract } from "./shots/style-guard.ts";
-import { compactVideoSafety, recordVideoRepairScope, validVideoRepairScope, videoFeedbackContext, videoPromptReadiness, videoPromptStamp, videoSourceSignature, videoStory, type VideoRepairScope } from "./shots/video-prompt-contract.ts";
-import { runAutoReview, type AutoReviewResult } from "./workflow/auto-review.ts";
+import { compactVideoSafety, recordVideoRepairScope, validVideoRepairScope, videoPromptReadiness, videoPromptStamp, videoSourceSignature, type VideoRepairScope } from "./shots/video-prompt-contract.ts";
+import { videoPromptAuditTask } from "./shots/video-prompt-audit.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
   keyframeSubtitleInstructionIssue, stripKeyframeSubtitleInstructions, stripManagedVideoPrompt,
@@ -2962,39 +2962,13 @@ type CodexPromptJobOptions = {
   videoReferenceManifest?: string;
   videoSourceSignature?: string;
   videoFeedbackAudit?: boolean;
+  videoPromptAuditParentJobId?: string;
   videoAuditAttempt?: number;
   videoPromptModel?: string;
   keyframeQcFeedbackBlock?: string;
   remediationCycleId?: string;
   remediationAttempt?: number;
 };
-
-const videoAuditInFlight = new Map<string, Promise<AutoReviewResult>>();
-async function auditVideoPromptJob(jobId: string, shotId: string, prompt: string, profileId: string): Promise<AutoReviewResult> {
-  const shot = getShot(shotId)!;
-  const auditKey = sha256Hex(JSON.stringify({ source: videoSourceSignature(shot), prompt }));
-  const execution = getJobExecution(jobId)!;
-  const cached = (execution.job.output as { meta?: Record<string, any> } | undefined)?.meta?.videoPromptAudit;
-  if (cached?.key === auditKey) return cached.review;
-  const key = `${jobId}:${auditKey}`;
-  const pending = videoAuditInFlight.get(key);
-  if (pending) return pending;
-  const task = (async () => {
-    const refs = planShotReferences(shotId, "video");
-    const review = await runAutoReview({ kind: "video-prompt", profileId,
-      content: JSON.stringify({ story: videoStory(shot), prompt, feedback: videoFeedbackContext(shot),
-        references: refs.references.map(({ title, role }) => ({ title, role })) }),
-      imagePaths: getProfile(profileId)?.adapter === "codex-agent" ? refs.references.flatMap((ref) => ref.path ? [ref.path] : []) : undefined,
-      rubric: "视频正文必须独立简洁，只写动作、运镜、完整逐字对白及原始时段。2–4个因果阶段连续覆盖时长，四格不要求等分。有效视频问题须转成可执行指令并融入正文，不可只附审核投诉。不得引用生图提示词或其修正历史、新增剧情或道具；资产与图号由系统另配，不要求重复外貌和附件清单。",
-    });
-    const current = getJobExecution(jobId)!;
-    const output = { ...current.job.output, meta: { ...((current.job.output as { meta?: Record<string, unknown> } | undefined)?.meta ?? {}), videoPromptAudit: { key: auditKey, review } } };
-    run("UPDATE jobs SET output_json=? WHERE id=?", JSON.stringify(output), jobId);
-    return review;
-  })();
-  videoAuditInFlight.set(key, task);
-  try { return await task; } finally { videoAuditInFlight.delete(key); }
-}
 
 function repairCodexPromptWritingPrompt(target: PromptTarget, issue: string): string {
   return [
@@ -3075,11 +3049,28 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
   return c.json({ ok: true, job: result.job }, 202);
 });
 
+/** 技术故障只重试审核，沿用已有候选，不触发提示词重写或付费生成。 */
+api.post("/shots/:id/write-prompt/codex/:jobId/retry-audit", (c) => {
+  const shot = getShot(c.req.param("id"));
+  const stored = getJobExecution(c.req.param("jobId"));
+  if (!shot || !stored || stored.job.targetId !== shot.id) return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到该分镜的提示词任务");
+  const options = stored.request.options as CodexPromptJobOptions | undefined;
+  if (options?.promptTarget !== "video" || stored.job.status !== "succeeded") return fail(c as never, 409, "AUDIT_RETRY_INVALID", "只能重试已完成视频文字候选的审核");
+  const parsed = parseShotPromptOutput(shot.id, "video", stored.job.output?.text ?? "", stored.job.profileLabel,
+    options.videoReferenceManifest, options.videoPromptModel, undefined, options.videoSourceSignature);
+  if (!parsed.ok) return c.json({ ok: false, error: parsed.error }, 409);
+  const audit = videoPromptAuditTask(stored.job.id, shot.id, parsed.result.prompt, stored.job.profileId, { restart: true });
+  return c.json({ ok: true, job: stored.job, note: audit.status === "pending" ? audit.note : "审核已有有效结论，不重复执行。" });
+});
+
 /** 读取 Codex 提示词任务；未通过四格/台词/时间校验时自动修正一次。 */
 api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
-  const stored = getJobExecution(c.req.param("jobId"));
+  let stored = getJobExecution(c.req.param("jobId"));
+  // 独立审核任务只返回审核 JSON；页面恢复时必须回到原写作任务，不得误当提示词解析。
+  const auditParent = (stored?.request.options as CodexPromptJobOptions | undefined)?.videoPromptAuditParentJobId;
+  if (auditParent && stored?.job.targetId === shot.id) stored = getJobExecution(auditParent);
   if (!stored || stored.job.targetId !== shot.id) {
     return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这个分镜的 Codex 提示词任务");
   }
@@ -3196,14 +3187,17 @@ api.get("/shots/:id/write-prompt/codex/:jobId", async (c) => {
   }
 
   if (target === "video" && requestOptions.videoFeedbackAudit) {
-    const review = await auditVideoPromptJob(job.id, shot.id, parsed.result.prompt, job.profileId);
+    const audit = videoPromptAuditTask(job.id, shot.id, parsed.result.prompt, job.profileId);
+    if (audit.status === "pending") return c.json({ ok: true, status: audit.job.status, target, job,
+      auditJob: audit.job, note: audit.note });
+    const review = audit.review;
     // Recheck after slow visual/text review; the source may have changed while the audit was running.
     if (requestOptions.videoSourceSignature !== videoSourceSignature(getShot(shot.id)!, requestOptions.videoPromptModel, requestOptions.videoReferenceManifest)) {
       return c.json({ ok: true, status: "failed", target, job,
         error: { code: "VIDEO_PROMPT_SOURCE_CHANGED", message: "复审期间剧情或参考图改变，旧结果未写回。" } });
     }
     if (review.status === "skipped") return c.json({ ok: true, status: "failed", target, job,
-      error: { code: "VIDEO_PROMPT_AUDIT_UNAVAILABLE", message: review.skippedReason ?? "视频文字复审不可用；未放行。" } });
+      error: { code: "VIDEO_PROMPT_AUDIT_UNAVAILABLE", message: review.skippedReason ?? "视频文字复审不可用；未放行。" }, auditRetryJobId: job.id });
     if (review.status === "fail") {
       if ((requestOptions.videoAuditAttempt ?? 0) < 2) {
         const rewrite = prepareShotPromptRequest(shot.id, "video", { videoModel: requestOptions.videoPromptModel,

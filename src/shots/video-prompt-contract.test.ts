@@ -6,14 +6,17 @@ import { after, test } from "node:test";
 
 const testDir = mkdtempSync(join(tmpdir(), "starforge-video-dynamics-"));
 process.env.KERNEL_DATA_DIR = testDir;
-const { db, get, run, toJson } = await import("../db.ts");
+const { db, all, get, run, toJson } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, updateShot, updateDrama } = await import("../domain.ts");
 const { addRejection, setRejectionResolved } = await import("../assets/asset-items.ts");
 const { prepareShotPromptRequest, applyShotPromptResult, parseShotPromptOutput, videoPromptIssues, stripManagedVideoPrompt } = await import("./prompt-writer.ts");
 const { videoSourceSignature, videoFeedbackContext, videoPromptReadiness, recordVideoRepairScope } = await import("./video-prompt-contract.ts");
 const { buildReferencePackingManifest } = await import("./reference-packer.ts");
 const { api } = await import("../api.ts");
-const { upsertProfile } = await import("../providers/registry.ts");
+const { upsertProfile, getProfile } = await import("../providers/registry.ts");
+const { tick: tickWorker, getJobExecution, recoverInterruptedLocalJobs } = await import("../engine/runner.ts");
+const { tickVideoPromptAudits } = await import("./video-prompt-audit.ts");
+const { runAutoReview } = await import("../workflow/auto-review.ts");
 const { getEpisodePipeline, startEpisodePipeline, tickEpisodePipelines } = await import("../pipeline/episode-pipeline.ts");
 
 after(() => { db.close(); rmSync(testDir, { recursive: true, force: true }); });
@@ -182,15 +185,22 @@ test("手动视频写作复审失败→正文重写→再次复审；重复轮�
     const path = `/shots/${shot.id}/write-prompt/codex/${first.job.id}`;
     const [a, b] = await Promise.all([api.request(path), api.request(path)]);
     const retry = await a.json() as any, sameRetry = await b.json() as any;
-    assert.equal(retry.status, "retrying");
-    assert.equal(retry.job.id, sameRetry.job.id);
+    assert.equal(retry.status, "queued");
+    assert.equal(retry.auditJob.id, sameRetry.auditJob.id);
+    assert.equal(calls, 0);
+    await tickWorker(() => {}, "external-text");
+    const rewritten = await (await api.request(path)).json() as any;
+    assert.equal(rewritten.status, "retrying");
     assert.equal(calls, 1);
+    retry.job = rewritten.job;
     const input = get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", retry.job.id)!;
     assert.match(input.input_json, /推门朝外/u);
     assert.equal(getShot(shot.id)?.videoPrompt, "");
     completeTextJob(retry.job.id, output.replace("她推门并回头", "她将门朝外推开并回头"));
     const passed = await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`);
-    const done = await passed.json() as any;
+    assert.equal((await passed.json() as any).status, "queued");
+    await tickWorker(() => {}, "external-text");
+    const done = await (await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`)).json() as any;
     assert.equal(done.status, "succeeded");
     assert.doesNotMatch(done.result.prompt, /系统自动审核修正|推门方向须朝外/u);
     await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`);
@@ -213,7 +223,15 @@ test("自动化视频文字审核失败不直接付费；吸收意见重写后�
     assert.match(url, /^http:\/\/fixture.local\/api\//u);
     return api.request(url.replace("/api/", "/"), init);
   };
-  const tick = async () => { await tickEpisodePipelines("http://fixture.local"); await new Promise((resolve) => setTimeout(resolve, 30)); };
+  const tick = async () => {
+    await tickEpisodePipelines("http://fixture.local");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    if (get("SELECT id FROM jobs WHERE status='queued' AND json_extract(input_json,'$.options.taskRole')='video-prompt-audit' AND target_id=?", shot.id)) {
+      await tickWorker(() => {}, "external-text");
+      await tickEpisodePipelines("http://fixture.local");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+  };
   try {
     await tick();
     let job = getEpisodePipeline(episode.id)?.activeJobId;
@@ -238,7 +256,7 @@ test("自动化视频文字审核失败不直接付费；吸收意见重写后�
 });
 
 test("两次自动改写仍未通过时明确待处理，不绕过审核、不付费抽片", async () => {
-  const { drama, episode } = fixture("复审次数上限");
+  const { drama, episode, shot } = fixture("复审次数上限");
   updateDrama(drama.id, { enginePreferences: { automationMode: "deepseek", "kernel.engine.pipeline.text": "text-deepseek" } });
   startEpisodePipeline(episode.id, { resplitPolicy: "continue", automationMode: "deepseek", textProfileId: "text-deepseek", autoReviewEnabled: true });
   run("UPDATE episode_pipelines SET status='running',stage='write-video-prompts',state_json='{}' WHERE episode_id=?", episode.id);
@@ -251,7 +269,15 @@ test("两次自动改写仍未通过时明确待处理，不绕过审核、不�
     assert.match(url, /^http:\/\/fixture.local\/api\//u);
     return api.request(url.replace("/api/", "/"), init);
   };
-  const tick = async () => { await tickEpisodePipelines("http://fixture.local"); await new Promise((resolve) => setTimeout(resolve, 30)); };
+  const tick = async () => {
+    await tickEpisodePipelines("http://fixture.local");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    if (get("SELECT id FROM jobs WHERE status='queued' AND json_extract(input_json,'$.options.taskRole')='video-prompt-audit' AND target_id=?", shot.id)) {
+      await tickWorker(() => {}, "external-text");
+      await tickEpisodePipelines("http://fixture.local");
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+  };
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       await tick();
@@ -288,4 +314,106 @@ test("生视频前依据变化返回文字重写阶段，不以旧提示词付�
     assert.equal(getEpisodePipeline(episode.id)?.stage, "write-video-prompts");
     assert.equal(getEpisodePipeline(episode.id)?.activeJobId, null);
   } finally { globalThis.fetch = originalFetch; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id); }
+});
+
+function completeAudit(id: string, pass = true) {
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text",
+    text: JSON.stringify({ status: pass ? "pass" : "fail", score: pass ? 96 : 30,
+      issues: pass ? [] : ["动作方向错误"], feedback: pass ? "" : "朝外推门" }) }), id);
+}
+async function codexCandidate() {
+  const f = fixture("Codex审核恢复");
+  const queued = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex`, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ target: "video", profileId: "text-codex-local" }) })).json() as any;
+  completeTextJob(queued.job.id);
+  return { ...f, jobId: queued.job.id, path: `/shots/${f.shot.id}/write-prompt/codex/${queued.job.id}` };
+}
+test("同步自动审核继承组合等待时限，不再写死五分钟", async () => {
+  upsertProfile({ ...getProfile("text-deepseek")!, id: "review-short", config: { ...getProfile("text-deepseek")!.config, timeoutMs: 25 } });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (_input, init) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => resolve(mockReview(true)), 150);
+    init?.signal?.addEventListener("abort", () => { clearTimeout(timer); reject(new DOMException("timeout", "AbortError")); }, { once: true });
+  });
+  try {
+    const review = await runAutoReview({ kind: "video-prompt", profileId: "review-short", content: "候选", rubric: "审核" });
+    assert.equal(review.status, "skipped");
+    assert.equal(review.errorCode, "REQUEST_TIMEOUT");
+    assert.equal(review.retryable, true);
+  } finally { globalThis.fetch = originalFetch; }
+});
+test("旧五分钟超时缓存可恢复；继承20分钟配置，轮询与页面恢复不重复审核", async () => {
+  upsertProfile({ ...getProfile("text-codex-local")!, config: { reasoningEffort: "high", timeoutMs: 1200000 } });
+  const f = await codexCandidate();
+  const before = getJobExecution(f.jobId)!.job.output!;
+  run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ ...before, meta: { videoPromptAudit: {
+    key: "legacy", review: { status: "skipped", score: 0, issues: ["超时"], feedback: "", skippedReason: "Codex timeout" } } } }), f.jobId);
+  const [one, two] = await Promise.all([api.request(f.path), api.request(f.path)]);
+  const a = await one.json() as any, b = await two.json() as any;
+  assert.equal(a.status, "queued");
+  assert.equal(a.job.id, f.jobId);
+  assert.equal(a.auditJob.id, b.auditJob.id);
+  assert.equal(a.auditJob.workerLane, "codex-analysis");
+  assert.equal(a.auditJob.profileId, "text-codex-local");
+  const snapshot = get<{ profile_snapshot_json: string }>("SELECT profile_snapshot_json FROM jobs WHERE id=?", a.auditJob.id)!;
+  assert.equal(JSON.parse(snapshot.profile_snapshot_json).config.timeoutMs, 1200000);
+  completeAudit(a.auditJob.id);
+  const restored = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex/${a.auditJob.id}`)).json() as any;
+  assert.equal(restored.status, "succeeded");
+  assert.equal(restored.job.id, f.jobId);
+  assert.equal(restored.result.prompt, output);
+  assert.equal(getShot(f.shot.id)?.videoPrompt, "");
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, 2);
+});
+test("技术超时仅重试审核，页面关闭也恢复；不占内容返工预算、不生成媒体", async () => {
+  const f = await codexCandidate();
+  const first = await (await api.request(f.path)).json() as any;
+  const original = getJobExecution(f.jobId)!;
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "等待超时" }), first.auditJob.id);
+  tickVideoPromptAudits();
+  const retry = await (await api.request(f.path)).json() as any;
+  assert.equal(retry.status, "queued");
+  assert.notEqual(retry.auditJob.id, first.auditJob.id);
+  assert.equal(retry.job.id, f.jobId);
+  assert.equal(getJobExecution(f.jobId)!.request.options?.videoAuditAttempt, original.request.options?.videoAuditAttempt);
+  assert.equal(getJobExecution(f.jobId)!.job.output?.text, original.job.output?.text);
+  run("UPDATE jobs SET status='running' WHERE id=?", retry.auditJob.id);
+  recoverInterruptedLocalJobs();
+  assert.equal(getJobExecution(retry.auditJob.id)?.job.status, "queued");
+  completeAudit(retry.auditJob.id);
+  assert.equal((await (await api.request(f.path)).json() as any).status, "succeeded");
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND capability IN ('image','video')", f.shot.id)!.n, 0);
+});
+test("技术重试有上限；人工仅重试审核幂等，不能当质量通过或取消后自动重启", async () => {
+  const f = await codexCandidate();
+  let pending = await (await api.request(f.path)).json() as any;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "等待超时" }), pending.auditJob.id);
+    pending = await (await api.request(f.path)).json() as any;
+  }
+  assert.equal(pending.status, "failed");
+  assert.equal(pending.error.code, "VIDEO_PROMPT_AUDIT_UNAVAILABLE");
+  assert.equal(pending.auditRetryJobId, f.jobId);
+  const count = get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n;
+  await api.request(f.path);
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, count);
+  for (let i = 0; i < 2; i++) assert.equal((await api.request(f.path + "/retry-audit", { method: "POST" })).status, 200);
+  const again = await (await api.request(f.path)).json() as any;
+  assert.equal(again.status, "queued");
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, count + 1);
+  run("UPDATE jobs SET status='cancelled',error_json=NULL WHERE id=?", again.auditJob.id);
+  tickVideoPromptAudits();
+  assert.equal((await (await api.request(f.path)).json() as any).status, "failed");
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, count + 1);
+});
+test("独立审核中参考图变化，旧审核通过也不放行或重写旧候选", async () => {
+  const f = await codexCandidate();
+  const pending = await (await api.request(f.path)).json() as any;
+  completeAudit(pending.auditJob.id);
+  updateShot(f.shot.id, { prompt: "已经确认不再推门，而是跑出房间" });
+  const result = await (await api.request(f.path)).json() as any;
+  assert.equal(result.status, "failed");
+  assert.match(result.error.message, /写作期间|依据|参考/u);
+  assert.equal(getShot(f.shot.id)?.videoPrompt, "");
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, 2);
 });

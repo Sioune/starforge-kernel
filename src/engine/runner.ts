@@ -165,6 +165,7 @@ export function classifyWorkerLane(
   if (options?.taskRole === "asset-brief" || options?.assetBriefTask === true) return "codex-asset-brief";
   if (options?.taskRole === "keyframe-prompt-writing") return "codex-keyframe-prompt";
   if (options?.taskRole === "video-prompt-writing") return "codex-video-prompt";
+  if (options?.taskRole === "video-prompt-audit") return "codex-analysis";
   if (options?.taskRole === "prompt-writing" && options?.promptTarget === "keyframe") return "codex-keyframe-prompt";
   if (options?.taskRole === "prompt-writing" && options?.promptTarget === "video") return "codex-video-prompt";
   if (options?.taskRole === "prompt-writing") return "codex-prompt-writing";

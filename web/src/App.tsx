@@ -5191,6 +5191,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
   const [promptError, setPromptError] = useState("");
   const [keyframeError, setKeyframeError] = useState("");
   const [videoError, setVideoError] = useState("");
+  const [videoAuditRetryJobId, setVideoAuditRetryJobId] = useState("");
   const [keyframeAssetError, setKeyframeAssetError] = useState("");
   const [videoAssetError, setVideoAssetError] = useState("");
   const [videoUploadBusy, setVideoUploadBusy] = useState(false);
@@ -5334,6 +5335,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
       setTextOutput("");
       setVideoCopied(false);
       setCodexPromptJob(null);
+      setVideoAuditRetryJobId("");
       setKeyframeWriteNote("");
       setVideoWriteNote("");
       setJimengTask(null);
@@ -5429,6 +5431,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           return;
         }
         setCurrentError(task.error?.message ?? "Codex 提示词任务没有返回可审核结果");
+        if (target === "video") setVideoAuditRetryJobId(task.auditRetryJobId ?? "");
         reload();
         focusResult();
       })
@@ -5639,9 +5642,9 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         if (!active) return;
         if (task.status === "queued" || task.status === "running") {
           setCurrentError("");
-          setCurrentNote(task.status === "queued"
+          setCurrentNote(task.note ?? (task.status === "queued"
             ? "Codex 提示词任务已入队，等待本机执行。"
-            : `Codex 正在读取分镜、资产引用与历史驳回要求，编写${target === "keyframe" ? "关键帧" : "视频"}提示词。`);
+            : `Codex 正在读取分镜、资产引用与历史驳回要求，编写${target === "keyframe" ? "关键帧" : "视频"}提示词。`));
           return;
         }
         if (task.status === "retrying") {
@@ -5678,6 +5681,7 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
           return;
         }
         setCurrentError(task.error?.message ?? "Codex 提示词任务没有返回可用结果");
+        if (target === "video") setVideoAuditRetryJobId(task.auditRetryJobId ?? "");
         reload();
       } catch (e) {
         if (!active) return;
@@ -6600,6 +6604,19 @@ function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: 
         )}
         {videoWriteNote && <div className="prompt-write-note">{videoWriteNote}</div>}
         <ErrorLine text={videoError} />
+        {videoAuditRetryJobId && <button disabled={Boolean(busyKind)} onClick={async () => {
+          setBusyKind("write-video");
+          setVideoError("");
+          try {
+            const task = await api.retryVideoPromptAudit(shotId, videoAuditRetryJobId);
+            setCodexPromptJob({ id: task.job.id, target: "video", videoModel: currentVideoModel });
+            setVideoWriteNote(task.note ?? "沿用已有候选，仅重试审核。");
+            setVideoAuditRetryJobId("");
+          } catch (error) {
+            setVideoError(error instanceof Error ? error.message : String(error));
+            setBusyKind("");
+          }
+        }}>仅重试审核（保留提示词）</button>}
       </div>
 
       <div className="card">

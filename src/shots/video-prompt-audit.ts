@@ -1,0 +1,123 @@
+import { all, run, toJson } from "../db.ts";
+import { sha256Hex } from "../providers/adapters/shared.ts";
+import { getShot } from "../domain.ts";
+import { createJob, getJobExecution, type PublicJob } from "../engine/runner.ts";
+import { getProfile } from "../providers/registry.ts";
+import { autoReviewRequest, parseAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
+import { planShotReferences } from "./reference-plan.ts";
+import { videoFeedbackContext, videoSourceSignature, videoStory } from "./video-prompt-contract.ts";
+
+const AUDIT_VERSION = 2;
+const MAX_TECHNICAL_RETRIES = 2;
+type AuditState = {
+  version: number; key: string; jobId?: string; attempt: number; round: number;
+  prompt: string; profileId: string; review?: AutoReviewResult;
+};
+export type VideoPromptAuditTask =
+  | { status: "pending"; job: PublicJob; note: string }
+  | { status: "completed"; review: AutoReviewResult };
+
+function stateOf(job: PublicJob): AuditState | undefined {
+  return (job.output as { meta?: { videoPromptAudit?: AuditState } } | null)?.meta?.videoPromptAudit;
+}
+function persist(parentId: string, state: AuditState): void {
+  const parent = getJobExecution(parentId);
+  if (!parent) return;
+  const output = parent.job.output as (NonNullable<PublicJob["output"]> & { meta?: Record<string, unknown> });
+  run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ ...output,
+    meta: { ...output?.meta, videoPromptAudit: state } }), parentId);
+}
+function unavailable(code: string, message: string, retryable = false): AutoReviewResult {
+  return { status: "skipped", score: 0, issues: [message], feedback: "",
+    skippedReason: "自动审核调用失败：" + message, errorCode: code, retryable };
+}
+function technicalFailure(code: string): boolean {
+  return /TIMEOUT|NETWORK|RATE_LIMIT|HTTP_(429|5\d\d)|CODEX_RUN_FAILED|INVOKE_FAILED|INVALID_OUTPUT|INTERNAL_ERROR/u.test(code);
+}
+
+/**
+ * 审核是独立持久化文字任务；HTTP 轮询不再长时间等待模型。
+ * 技术重试只复用同一候选与证据，不占用内容改写预算，也不创建图片/视频任务。
+ */
+export function videoPromptAuditTask(parentId: string, shotId: string, prompt: string, profileId: string,
+  options: { restart?: boolean } = {}): VideoPromptAuditTask {
+  const parent = getJobExecution(parentId), shot = getShot(shotId), profile = getProfile(profileId);
+  if (!parent || parent.job.targetId !== shotId || !shot || !profile || profile.capability !== "text") {
+    return { status: "completed", review: unavailable("AUDIT_INPUT_MISSING", "审核任务、分镜或文本组合不存在") };
+  }
+  const sourceOptions = parent.request.options as { videoPromptModel?: string; videoReferenceManifest?: string } | undefined;
+  const key = sha256Hex(toJson({ version: AUDIT_VERSION,
+    source: videoSourceSignature(shot, sourceOptions?.videoPromptModel, sourceOptions?.videoReferenceManifest),
+    prompt, profileId, adapter: profile.adapter, config: profile.config }));
+  const previous = stateOf(parent.job);
+  let state: AuditState = previous?.version === AUDIT_VERSION && previous.key === key
+    ? previous : { version: AUDIT_VERSION, key, attempt: 0, round: 0, prompt, profileId };
+  if (options.restart && state.review?.status === "skipped") {
+    state = { version: AUDIT_VERSION, key, attempt: 0, round: state.round + 1, prompt, profileId };
+  }
+  if (state.review) return { status: "completed", review: state.review };
+  const audit = state.jobId ? getJobExecution(state.jobId)?.job : undefined;
+  if (audit?.status === "queued" || audit?.status === "running") {
+    return { status: "pending", job: audit,
+      note: `视频提示词已写好；独立审核${audit.status === "queued" ? "排队中" : "执行中"}${state.attempt ? `（技术重试 ${state.attempt}/${MAX_TECHNICAL_RETRIES}）` : ""}。刷新或离开页面不会重写候选，不会提交视频。` };
+  }
+  if (audit) {
+    const review = audit.status === "succeeded" && audit.output?.kind === "text"
+      ? parseAutoReview(audit.output.text ?? "", audit.profileLabel)
+      : unavailable(audit.error?.code ?? "AUDIT_CANCELLED", audit.error?.message ?? "审核任务已取消",
+        technicalFailure(audit.error?.code ?? ""));
+    if (review.status !== "skipped" || !review.retryable || state.attempt >= MAX_TECHNICAL_RETRIES) {
+      state.review = review.status === "skipped" ? { ...review,
+        skippedReason: `${review.skippedReason}；候选已保留，未放行生视频。可“仅重试审核”，无需重新生成提示词。` } : review;
+      persist(parentId, state);
+      return { status: "completed", review: state.review };
+    }
+    state = { ...state, attempt: state.attempt + 1, jobId: undefined };
+  }
+  const refs = planShotReferences(shotId, "video");
+  const request = autoReviewRequest({
+    kind: "video-prompt", profileId,
+    content: toJson({ story: videoStory(shot), prompt, feedback: videoFeedbackContext(shot),
+      references: refs.references.map(({ title, role }) => ({ title, role })) }),
+    imagePaths: profile.adapter === "codex-agent"
+      ? [...new Set(refs.references.flatMap((ref) => ref.path ? [ref.path] : []))] : undefined,
+    rubric: [
+      "视频正文独立简洁，只写动作、运镜、完整逐字对白及原始时段。",
+      "2–4个自然因果阶段连续覆盖时长，四格仅表示先后视觉状态，不要求等分；不改变确认分镜的机位与切换。",
+      "人物身份、服装、场景和道具须连续，不得串用或新增剧情、人物、物件。附件与图号由系统另配，不要求重复外貌和资产属性。",
+      "有效视频问题须转成可执行指令融入正文，不可只附审核投诉。不得引用生图提示词或其修正历史。",
+      "没有图像证据时不猜测像素；不得因省略外貌或附件清单误判不合格。",
+    ].join("\n"),
+  });
+  const queued = createJob({ capability: "text", targetType: "shot", targetId: shotId, profileId,
+    idempotencyKey: `video-prompt-audit:${parentId}:${key}:${state.round}:${state.attempt}`,
+    retryOfJobId: parentId,
+    request: { ...request, options: { ...request.options, taskRole: "video-prompt-audit", promptTarget: "video",
+      videoPromptAuditParentJobId: parentId, videoPromptAuditAttempt: state.attempt } } });
+  if (!queued.ok) {
+    state.review = unavailable(queued.error.code, queued.error.message);
+    persist(parentId, state);
+    return { status: "completed", review: state.review };
+  }
+  state.jobId = queued.job.id;
+  persist(parentId, state);
+  return { status: "pending", job: queued.job,
+    note: `视频提示词已写好，已排队独立审核${state.attempt ? `（技术重试 ${state.attempt}/${MAX_TECHNICAL_RETRIES}）` : ""}；候选保留，不重写、不提交视频。` };
+}
+
+/** 页面关闭后也收敛审核状态并进行有限的技术重试；内容返工仍由原工作流处理。 */
+export function tickVideoPromptAudits(): void {
+  const rows = all<{ id: string; target_id: string }>(`SELECT id,target_id FROM jobs
+    WHERE status='succeeded' AND json_extract(output_json,'$.meta.videoPromptAudit.version')=?
+      AND json_extract(output_json,'$.meta.videoPromptAudit.review') IS NULL`, AUDIT_VERSION);
+  for (const row of rows) {
+    const parent = getJobExecution(row.id)!;
+    const state = stateOf(parent.job);
+    if (!state) continue;
+    const shot = getShot(row.target_id);
+    const original = parent.request.options as { videoSourceSignature?: string; videoPromptModel?: string; videoReferenceManifest?: string } | undefined;
+    if (!shot || (original?.videoSourceSignature && original.videoSourceSignature !==
+      videoSourceSignature(shot, original.videoPromptModel, original.videoReferenceManifest))) continue;
+    videoPromptAuditTask(row.id, row.target_id, state.prompt, state.profileId);
+  }
+}

@@ -36,6 +36,7 @@ import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
 import { activeVideoFeedback, videoFeedbackContext, videoPromptReadiness, videoSourceSignature, videoStory } from "../shots/video-prompt-contract.ts";
 import { runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
+import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
   generateAssemblySubtitles,
@@ -1462,7 +1463,17 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
     const current = getShot(shot.id)!;
     // An asynchronous audit must not accept a result for replaced references/story.
     const source = sourceOf(current);
-    const review = await auditShotPrompt(config, current, "video", result.prompt, []);
+    const audit = config.autoReviewEnabled !== false && row.active_job_id
+      ? videoPromptAuditTask(row.active_job_id, shot.id, result.prompt, reviewProfileFor(config)) : undefined;
+    if (audit?.status === "pending") {
+      updatePipeline(row, { message: `${shot.code} ${audit.note}` });
+      return;
+    }
+    const review = audit?.status === "completed" ? audit.review
+      : await auditShotPrompt(config, current, "video", result.prompt, []);
+    if (config.autoReviewEnabled !== false && review.status === "skipped") {
+      throw new PipelineApiError("VIDEO_PROMPT_AUDIT_UNAVAILABLE", review.skippedReason ?? "文字审核不可用，候选保留，未放行生视频");
+    }
     if (source !== sourceOf(getShot(shot.id)!)) {
       updatePipeline(row, { activeJobId: null, state: clearActiveState(row, pipelineState(row)), message: `${shot.code} 审核期间依据变化，将按新版本重写` });
       return;

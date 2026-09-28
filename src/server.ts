@@ -23,6 +23,7 @@ import { tickRecapRender } from "./assembly/recap.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
 import { listPendingRejectionRemediationReviews } from "./shots/rejection-remediation.ts";
 import { tickRejectionAssetRecoveries } from "./shots/rejection-asset-recovery.ts";
+import { tickVideoPromptAudits } from "./shots/video-prompt-audit.ts";
 import { recoverInterruptedManualVideoEdits, tickManualVideoEdits } from "./shots/manual-video-edit.ts";
 import { getReferenceHostConfig } from "./reference-host.ts";
 import { repairCharacterAssetRefPairs, repairShotAssetRefRoles } from "./assets/shot-refs.ts";
@@ -471,6 +472,7 @@ function pumpLane(lane: WorkerLane) {
 }
 
 function pumpAllLanes() {
+  tickVideoPromptAudits();
   for (const lane of WORKER_LANES) pumpLane(lane);
 }
 

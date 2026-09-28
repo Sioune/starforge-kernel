@@ -574,6 +574,7 @@ export type CodexPromptTask = {
   error?: { code: string; message: string; detail?: string[] } | null;
   remediation?: RejectionRemediationCycle | null;
   audit?: RejectionRemediationCycle["audit"];
+  auditRetryJobId?: string;
 };
 
 export type AssetDesignBrief = {
@@ -1061,6 +1062,8 @@ export const api = {
     call<{ job: Job }>("POST", `/api/shots/${shotId}/write-prompt/codex`, { target, profileId, videoModel, videoProfileId }),
   codexPromptTask: (shotId: string, jobId: string) =>
     call<CodexPromptTask>("GET", `/api/shots/${shotId}/write-prompt/codex/${jobId}`),
+  retryVideoPromptAudit: (shotId: string, jobId: string) =>
+    call<{ job: Job; note?: string }>("POST", `/api/shots/${shotId}/write-prompt/codex/${jobId}/retry-audit`),
   addShotAssetRef: (shotId: string, body: { itemId: string; role: string }) =>
     call<{ ref: ShotAssetRef }>("POST", `/api/shots/${shotId}/asset-refs`, body),
   removeShotAssetRef: (shotId: string, refId: string) =>

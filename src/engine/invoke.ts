@@ -5,7 +5,7 @@ import type { AdapterContext, ProviderProfile, WorkerRequest } from "../provider
 
 export type InvokeResult =
   | { ok: true; text: string; profileLabel: string }
-  | { ok: false; error: { code: string; message: string } };
+  | { ok: false; error: { code: string; message: string; retryable?: boolean } };
 
 /**
  * 同步调用一次文本能力，用于"拆镜"这类需要立刻拿到结果的交互。
@@ -70,7 +70,7 @@ export async function invokeText(input: {
   try {
     const result = await adapter.run(ctx, request);
     if (!result.ok) {
-      return { ok: false, error: { code: result.error.code, message: result.error.message } };
+      return { ok: false, error: { code: result.error.code, message: result.error.message, retryable: result.error.retryable } };
     }
     if (result.output.kind !== "text" || !result.output.text) {
       return { ok: false, error: { code: "NOT_TEXT", message: "该组合没有返回文本" } };
