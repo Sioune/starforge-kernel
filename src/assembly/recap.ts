@@ -6,6 +6,9 @@ import { all, DATA_DIR, fromJson, get, newId, nowIso, projectAssetDir, run, toJs
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { findRecapPoster } from "./recap-poster.ts";
 import { BGM_DIR, assemblyBgmPath } from "./feature-bgm.ts";
+import { recapTemplate, type RecapTemplate, type RecapTemplateId } from "../shared/recap-template.ts";
+import { dramaRecapTemplate } from "./recap-template.ts";
+import { recapPackagingFilters } from "./recap-template-render.ts";
 export { BGM_DIR, resolveFeatureBgm } from "./feature-bgm.ts";
 
 /** 片头片尾类型：前情回顾 / 下集预告。 */
@@ -19,9 +22,11 @@ export type RecapConfig = {
   coverMs: number;
   /** 封面淡入淡出时长（毫秒）。 */
   fadeMs: number;
+  /** 排队时冻结的全剧模板；外部请求不能在单集覆盖。 */
+  templateId: RecapTemplateId;
 };
 
-export const DEFAULT_RECAP_CONFIG: RecapConfig = { beatMs: 500, coverMs: 1100, fadeMs: 300 };
+export const DEFAULT_RECAP_CONFIG: RecapConfig = { beatMs: 500, coverMs: 1100, fadeMs: 300, templateId: "original" };
 export const RECAP_KINDS: readonly RecapKind[] = ["recap", "preview"];
 
 type RecapRow = {
@@ -54,6 +59,7 @@ export type RecapSegment = {
   status: RecapStatus;
   progress: number | null;
   config: RecapConfig;
+  template: RecapTemplate;
   /** 当前源集可用的封面；空值表示还没有可用封面。 */
   cover: { fileName: string; source: "poster" | "keyframe" } | null;
   frameCount: number;
@@ -77,6 +83,7 @@ function normalizeConfig(value: Partial<RecapConfig> | null | undefined): RecapC
     beatMs: clamp(value?.beatMs, 200, 2000, DEFAULT_RECAP_CONFIG.beatMs),
     coverMs: clamp(value?.coverMs, 0, 4000, DEFAULT_RECAP_CONFIG.coverMs),
     fadeMs: clamp(value?.fadeMs, 0, 1200, DEFAULT_RECAP_CONFIG.fadeMs),
+    templateId: recapTemplate(value?.templateId).id,
   };
 }
 
@@ -179,6 +186,7 @@ export function recapPlan(episodeId: string, kind: RecapKind) {
     cover,
     bgmPath: resolveBgmPath(kind),
     canvas: canvasFor(episode.id),
+    template: dramaRecapTemplate(episode.drama_id),
   };
 }
 
@@ -188,7 +196,8 @@ function rowToSegment(row: RecapRow): RecapSegment {
   const frames = row.source_episode_id ? recapFrames(row.source_episode_id) : [];
   const cover = source ? recapCover(source, frames) : null;
   const coverMs = cover ? config.coverMs : 0;
-  const durationMs = row.duration_ms ?? coverMs + frames.length * config.beatMs;
+  const renderedTemplate = recapTemplate(config.templateId);
+  const durationMs = row.duration_ms ?? coverMs + frames.length * config.beatMs + renderedTemplate.transitionMs;
   const sourceIssue = recapSourceIssue(row);
   return {
     id: row.id,
@@ -201,6 +210,7 @@ function rowToSegment(row: RecapRow): RecapSegment {
     status: row.status,
     progress: row.progress,
     config,
+    template: renderedTemplate,
     cover: cover ? { fileName: cover.fileName, source: cover.source } : null,
     frameCount: frames.length,
     fileName: row.output_path ? row.output_path.split(/[\\/]/u).pop() ?? null : null,
@@ -215,8 +225,10 @@ function rowToSegment(row: RecapRow): RecapSegment {
 }
 
 function planManifest(plan: Extract<ReturnType<typeof recapPlan>, {ok:true}>) {
-  return { version: 2, dramaId: plan.episode.drama_id, episodeId: plan.episode.id, sourceEpisodeId: plan.source.id,
-    assetIds: plan.frames.map(frame => frame.asset_id), coverPath: plan.cover?.path ?? null };
+  // 未选择新模板的历史项目维持 v2；已有包装不被无故失效。
+  return { version: plan.template.id === "original" ? 2 : 3, dramaId: plan.episode.drama_id, episodeId: plan.episode.id, sourceEpisodeId: plan.source.id,
+    assetIds: plan.frames.map(frame => frame.asset_id), coverPath: plan.cover?.path ?? null,
+    ...(plan.template.id === "original" ? {} : { template: { id: plan.template.id, version: plan.template.version } }) };
 }
 function recapSourceIssue(row: RecapRow): string | null {
   const expected = sourceEpisodeFor(row.episode_id, row.kind);
@@ -227,6 +239,11 @@ function recapSourceIssue(row: RecapRow): string | null {
   if (row.status !== "succeeded") return null;
   const plan = recapPlan(row.episode_id,row.kind);
   const manifest = fromJson<Record<string,unknown>>(row.source_manifest_json, {});
+  const savedTemplate = manifest.template as { id?: unknown; version?: unknown } | undefined;
+  if (plan.ok && ((savedTemplate?.id ?? "original") !== plan.template.id ||
+    (savedTemplate && savedTemplate.version !== plan.template.version))) {
+    return `全剧包装已切换为「${plan.template.label}」，请重新生成片头片尾；已有成片保持不变`;
+  }
   if (!plan.ok || JSON.stringify(manifest) !== JSON.stringify(planManifest(plan))) {
     return "素材归属未经新版核验，或源剧集封面/优选关键帧已更新，请重新生成片头片尾";
   }
@@ -255,7 +272,7 @@ export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Pa
   if (existing?.status === "running") return {ok:false as const,error:"该片头片尾正在生成，请完成后再重新生成"};
   // 点击“重新生成”必须保留这段片头片尾已调过的节拍配置，只刷新上游封面/关键帧。
   const priorConfig = existing ? normalizeConfig(fromJson<Partial<RecapConfig>>(existing.config_json, {})) : DEFAULT_RECAP_CONFIG;
-  const normalized = normalizeConfig({ ...priorConfig, ...config });
+  const normalized = normalizeConfig({ ...priorConfig, ...config, templateId: plan.template.id });
   const now = nowIso();
   const id = existing?.id ?? newId("rcp");
   if (existing) {
@@ -299,38 +316,51 @@ async function renderRecap(row: RecapRow): Promise<void> {
   if (plan.episode.drama_id !== row.drama_id || plan.source.id !== row.source_episode_id) throw new Error("来源剧集发生变化，请重新生成");
   if (!plan.frames.length) throw new Error("源剧集没有可用的优选关键帧，已停止生成");
   const config = normalizeConfig(fromJson<Partial<RecapConfig>>(row.config_json, {}));
+  if (config.templateId !== plan.template.id) throw new Error("全剧模板在排队后发生变化，请重新生成片头片尾");
   const { width, height, fps } = plan.canvas;
+  const packaging = recapPackagingFilters(plan.template, row.kind, plan.canvas);
   const beatSec = config.beatMs / 1000;
   const coverSec = plan.cover && config.coverMs > 0 ? config.coverMs / 1000 : 0;
   const fadeSec = Math.min(config.fadeMs / 1000, Math.max(0, coverSec / 2));
 
   const inputs: string[] = [];
   const filters: string[] = [];
+  if (packaging) filters.push("[0:v]split=2[source0][backdrop]");
   let index = 0;
+  const sourceLabel = (i: number) => i === 0 && packaging ? "[source0]" : `[${i}:v]`;
   const template = (inLabel: string, outLabel: string, extra = "") =>
     `${inLabel}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p${extra}${outLabel}`;
 
   if (coverSec > 0 && plan.cover) {
     inputs.push("-loop", "1", "-t", coverSec.toFixed(3), "-i", plan.cover.path);
     const extra = fadeSec > 0 ? `,fade=t=in:st=0:d=${fadeSec.toFixed(3)},fade=t=out:st=${(coverSec - fadeSec).toFixed(3)}:d=${fadeSec.toFixed(3)}` : "";
-    filters.push(template(`[${index}:v]`, `[v${index}]`, extra));
+    filters.push(template(sourceLabel(index), `[v${index}]`, extra));
     index += 1;
   }
   for (const frame of plan.frames) {
     inputs.push("-loop", "1", "-t", beatSec.toFixed(3), "-i", frame.path);
-    filters.push(template(`[${index}:v]`, `[v${index}]`));
+    filters.push(template(sourceLabel(index), `[v${index}]`));
     index += 1;
   }
-  const totalSec = coverSec + plan.frames.length * beatSec;
-  filters.push(`${Array.from({ length: index }, (_, i) => `[v${i}]`).join("")}concat=n=${index}:v=1:a=0[vout]`);
+  const contentSec = coverSec + plan.frames.length * beatSec;
+  filters.push(`${Array.from({ length: index }, (_, i) => `[v${i}]`).join("")}concat=n=${index}:v=1:a=0[content]`);
+  const totalSec = contentSec + (packaging?.seconds ?? 0);
+  if (packaging) {
+    filters.push(`[content]${packaging.badge},fade=t=in:st=0:d=0.08,fade=t=out:st=${Math.max(0, contentSec - 0.08).toFixed(3)}:d=0.08[marked]`);
+    // 分隔背景只用当前来源集素材：淡化、虚化后叠加光 / 绢纹，不引入其他剧画面。
+    filters.push(`[backdrop]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p,gblur=sigma=12,eq=saturation=0.3:brightness=-0.1,colorchannelmixer=rr=0.32:gg=0.32:bb=0.32,tpad=stop_mode=clone:stop_duration=${packaging.seconds},trim=duration=${packaging.seconds},setpts=PTS-STARTPTS[dimmed]`);
+    filters.push(`${packaging.background}[texture]`);
+    filters.push(`[dimmed][texture]blend=all_mode=screen:shortest=1,${packaging.card}[boundary]`);
+    filters.push(`${row.kind === "recap" ? "[marked][boundary]" : "[boundary][marked]"}concat=n=2:v=1:a=0[vout]`);
+  } else filters.push("[content]null[vout]");
 
   const outputDir = join(projectAssetDir(row.drama_id), "recaps");
   mkdirSync(outputDir, { recursive: true });
   const stamp = nowIso().replace(/[-:TZ.]/gu, "").slice(0, 14);
-  const outputPath = join(outputDir, `${plan.source.code}_${row.kind}_${stamp}.mp4`);
+  const outputPath = join(outputDir, `${plan.source.code}_${row.kind}_${stamp}_${newId("pkg")}.mp4`);
 
   const bgmPath = plan.bgmPath;
-  const args = ["-hide_banner", "-y", ...inputs];
+  const args = ["-hide_banner", "-nostdin", "-y", "-filter_complex_threads", "2", ...inputs];
   if (bgmPath) args.push("-stream_loop", "-1", "-i", bgmPath);
   else args.push("-f","lavfi","-i","anullsrc=r=48000:cl=stereo");
   args.push("-filter_complex", filters.join(";"), "-map", "[vout]");

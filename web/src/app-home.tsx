@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, type Drama, type EpisodeSummary, type ImportPreview, type ImportResult, type ProductionContract } from "./api.ts";
 import { useAsync, StudioHero, ErrorLine, useManagementConfirmation, Crumbs, prefetchEpisodeNavigation } from "./app-shared.tsx";
+import { RECAP_TEMPLATES, type RecapTemplateId } from "../../src/shared/recap-template.ts";
 
 export function DramaList() {
   const { data, error, reload } = useAsync(() => api.dramas(), []);
@@ -294,6 +295,37 @@ export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved
   );
 }
 
+function DramaRecapTemplateSettings({ dramaId }: { dramaId: string }) {
+  const { data, error, reload } = useAsync(() => api.dramaRecapTemplate(dramaId), [dramaId]);
+  const [selected, setSelected] = useState<RecapTemplateId>("original");
+  useEffect(() => { if (data) setSelected(data.template.id); }, [data?.template.id]);
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const select = async (id: RecapTemplateId) => {
+    const previous = selected;
+    setSelected(id);
+    setBusy(true); setSaveError(""); setNote("");
+    try {
+      const result = await api.setDramaRecapTemplate(dramaId, id);
+      reload();
+      setNote(`已保存「${result.template.label}」，整部剧的回顾与预告统一使用。${result.affectedSegments ? `已有 ${result.affectedSegments} 段需重新生成；` : ""}已交付成片不被覆盖。`);
+    } catch (e) { setSelected(previous); setSaveError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  return <section className="card assembly-recap-template">
+    <label>全剧片头片尾模板
+      <select aria-label="项目全剧片头片尾模板" value={selected} disabled={!data || busy}
+        onChange={e => void select(e.target.value as RecapTemplateId)}>
+        {RECAP_TEMPLATES.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+      </select>
+    </label>
+    <span className="hint">{data?.template.description} 新剧开始自动化前即可选择；同剧所有集的手动生成、自动总装使用同一个模板，也可在总装页更改。</span>
+    {note && <span role="status" className="hint">{note}</span>}
+    <ErrorLine text={saveError || error} />
+  </section>;
+}
+
 export function DramaView({ dramaId }: { dramaId: string }) {
   const { data, error, reload } = useAsync(() => api.drama(dramaId), [dramaId]);
   const { requestConfirmation, confirmationDialog } = useManagementConfirmation();
@@ -456,6 +488,7 @@ export function DramaView({ dramaId }: { dramaId: string }) {
       <p className="sub">{data?.drama.description || "还没有简介"}</p>
 
       {data?.drama && <ProjectControlCenter drama={data.drama} onSaved={reload} />}
+      {data?.drama && <DramaRecapTemplateSettings key={data.drama.id} dramaId={data.drama.id} />}
 
       <div className="card">
         <div className="between" style={{ marginBottom: 8 }}>

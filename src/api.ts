@@ -93,6 +93,7 @@ import {
   clearRecapSegment, listRecapSegments, queueRecapRender, RECAP_KINDS, type RecapKind,
 } from "./assembly/recap.ts";
 import { assemblyBgmInfo, assemblyBgmPath, assertBgmEditable, BgmError, uploadAssemblyBgm } from "./assembly/feature-bgm.ts";
+import { dramaRecapTemplate, setDramaRecapTemplate, RecapTemplateError } from "./assembly/recap-template.ts";
 import {
   buildImageReferenceContract,
   buildVideoCharacterIdentityNegative, planShotReferences,
@@ -499,6 +500,22 @@ api.patch("/dramas/:id/automation-mode", async (c) => {
     enginePreferences: switchAutomationPreferences(drama.enginePreferences, body.mode),
   });
   return c.json({ ok: true, drama: updated });
+});
+
+api.get("/dramas/:id/recap-template", (c) => {
+  try { return c.json({ ok: true, template: dramaRecapTemplate(c.req.param("id")) }); }
+  catch (error) {
+    if (error instanceof RecapTemplateError) return fail(c as never, error.status, error.code, error.message);
+    throw error;
+  }
+});
+api.patch("/dramas/:id/recap-template", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { templateId?: unknown };
+  try { return c.json({ ok: true, ...setDramaRecapTemplate(c.req.param("id"), body?.templateId) }); }
+  catch (error) {
+    if (error instanceof RecapTemplateError) return fail(c as never, error.status, error.code, error.message);
+    throw error;
+  }
 });
 
 api.patch("/dramas/:id/engine-preferences", async (c) => {
@@ -1742,13 +1759,17 @@ function episodeIdForAssembly(assemblyId: string): string | null {
 }
 
 api.get("/assemblies/:id/recaps", (c) => {
-  const episodeId = episodeIdForAssembly(c.req.param("id"));
-  if (!episodeId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const owner = get<{ episode_id: string; drama_id: string }>(
+    "SELECT a.episode_id,e.drama_id FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?", c.req.param("id"));
+  if (!owner) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const episodeId = owner.episode_id;
   const options = get<{ include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
     "SELECT include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", c.req.param("id"),
   );
   return c.json({
     ok: true,
+    dramaId: owner.drama_id,
+    template: dramaRecapTemplate(owner.drama_id),
     segments: listRecapSegments(episodeId),
     includeRecap: Boolean(options?.include_recap),
     includePreview: Boolean(options?.include_preview),

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
+import { RECAP_TEMPLATES, recapTemplate, type RecapTemplateId } from "../../src/shared/recap-template.ts";
 
 function statusLabel(status: string): string {
   return {
@@ -328,6 +329,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [labelBusy, setLabelBusy] = useState("");
   const [labelFeedback, setLabelFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [recapSegments, setRecapSegments] = useState<RecapSegment[]>([]);
+  const [recapTemplateOwner, setRecapTemplateOwner] = useState("");
+  const [recapLoadedAssembly, setRecapLoadedAssembly] = useState("");
+  const recapReadSequence = useRef(0);
+  const recapAssemblyRef = useRef(assemblyId);
+  recapAssemblyRef.current = assemblyId;
+  const [recapTemplateId, setRecapTemplateId] = useState<RecapTemplateId>("original");
+  const [recapTemplateBusy, setRecapTemplateBusy] = useState(false);
   const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false, includeBgm: false, bgmVolumeDb: -20, bgmDucking: true, bgmMode: "default" as "default" | "custom" });
   const [bgmInfo, setBgmInfo] = useState<AssemblyBgmInfo | null>(null);
   const [bgmBusy, setBgmBusy] = useState(false);
@@ -378,8 +386,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   useEffect(() => { void loadCharacterLabels(); }, [assemblyId]);
 
   const loadRecaps = async () => {
+    const sequence = ++recapReadSequence.current;
     try {
       const result = await api.recaps(assemblyId);
+      if (sequence !== recapReadSequence.current || recapAssemblyRef.current !== assemblyId) return;
+      setRecapLoadedAssembly(assemblyId);
+      setRecapTemplateOwner(result.dramaId);
+      setRecapTemplateId(result.template.id);
       setRecapSegments(result.segments);
       setBgmInfo(result.bgm);
       setRecapOptions({
@@ -391,6 +404,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         bgmMode: result.bgm.mode,
       });
     } catch (e) {
+      if (sequence !== recapReadSequence.current || recapAssemblyRef.current !== assemblyId) return;
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     }
   };
@@ -412,6 +426,25 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
       await loadRecaps();
     }
+  };
+
+  const changeRecapTemplate = async (templateId: RecapTemplateId) => {
+    if (recapLoadedAssembly !== assemblyId || !recapTemplateOwner) return;
+    const previous = recapTemplateId;
+    setRecapTemplateId(templateId);
+    setRecapTemplateBusy(true);
+    try {
+      const result = await api.setDramaRecapTemplate(recapTemplateOwner, templateId);
+      if (recapAssemblyRef.current !== assemblyId) return;
+      setRecapTemplateId(result.template.id);
+      await loadRecaps();
+      setRecapFeedback({ kind: "success", text: `已将整部剧设为「${result.template.label}」。所有集的前情回顾和下集预告共用；后续自动总装也使用此模板。${result.affectedSegments ? `现有 ${result.affectedSegments} 段片头片尾需重新生成；` : ""}已有成片不被覆盖。` });
+    } catch (e) {
+      if (recapAssemblyRef.current !== assemblyId) return;
+      setRecapTemplateId(previous);
+      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+    }
+    finally { setRecapTemplateBusy(false); }
   };
 
   const uploadBgm = async (file: File) => {
@@ -1690,6 +1723,21 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
             <div className="hint">用上一集／下一集的优选关键帧总图做卡点快闪，配封面过渡和约定 BGM；勾选后烧录字幕成片时会自动拼到最前与最后。</div>
           </div>
         </div>
+        <div className="assembly-recap-template">
+          <label>全剧包装模板
+            <select aria-label="全剧片头片尾模板" value={recapTemplateId}
+              disabled={recapLoadedAssembly !== assemblyId || !recapTemplateOwner || recapTemplateBusy || recapRunning || recapBusy !== ""}
+              onChange={e => void changeRecapTemplate(e.target.value as RecapTemplateId)}>
+              {RECAP_TEMPLATES.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+            </select>
+          </label>
+          <div className="hint">{recapTemplateBusy ? "正在保存全剧设置…" : recapTemplate(recapTemplateId).description} 一次选择，整部剧生效；不影响其他剧。</div>
+          {recapTemplateId !== "original" && <div className={`assembly-recap-style-samples is-${recapTemplateId}`} aria-label="包装样式示意">
+            <div><span>前情回顾</span><strong>本集正片</strong><small>回顾全程角标 → 分隔转场 → 正片</small></div>
+            <div><span>下集预告</span><strong>下集预告</strong><small>正片 → 分隔转场 → 预告全程角标</small></div>
+          </div>}
+          <small className="hint">切换后旧片头片尾标记为需重新生成，不会自动改写已经交付的成片。</small>
+        </div>
         {recapFeedback && (
           <div className={`assembly-subtitle-feedback is-${recapFeedback.kind}`} role="status">{recapFeedback.text}</div>
         )}
@@ -1714,14 +1762,14 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                     : kind === "recap" ? "还没有生成（取材上一集）" : "还没有生成（取材下一集）"}
                 </div>
                 <div className="row">
-                  <button disabled={recapBusy !== "" || segment?.status === "running" || segment?.status === "queued"} onClick={() => void generateRecap(kind)}>
+                  <button disabled={recapTemplateBusy || recapBusy !== "" || segment?.status === "running" || segment?.status === "queued"} onClick={() => void generateRecap(kind)}>
                     {recapBusy === kind || segment?.status === "queued" || segment?.status === "running" ? "生成中…" : segment ? "重新生成" : "生成"}
                   </button>
                   {segment?.exists && (
                     <a className="assembly-download" href={`/api/assemblies/${assemblyId}/recaps/${kind}/file`} target="_blank" rel="noreferrer">预览</a>
                   )}
                   <label className="assembly-recap-toggle">
-                    <input type="checkbox" checked={include} disabled={!segment?.exists} onChange={(e) => void toggleRecap(kind, e.target.checked)} />
+                    <input type="checkbox" checked={include} disabled={!segment?.exists && !include} onChange={(e) => void toggleRecap(kind, e.target.checked)} />
                     加入成片
                   </label>
                 </div>

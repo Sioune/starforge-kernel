@@ -1,3 +1,4 @@
+import type { RecapTemplate, RecapTemplateId } from "../../src/shared/recap-template.ts";
 const base = "";
 
 const getCache = new Map<string, { expiresAt: number; value: unknown }>();
@@ -859,6 +860,7 @@ export type RecapSegment = {
   status: "draft" | "queued" | "running" | "succeeded" | "failed";
   progress: number | null;
   config: { beatMs: number; coverMs: number; fadeMs: number };
+  template: RecapTemplate;
   cover: { fileName: string; source: "poster" | "keyframe" } | null;
   frameCount: number; fileName: string | null; exists: boolean; durationMs: number;
   stale: boolean; sourceIssue: string | null;
@@ -1345,7 +1347,10 @@ export const api = {
   renderAssembly: (id: string) => call<{ render: AssemblyRender }>("POST", `/api/assemblies/${id}/render`),
   assemblyRenders: (id: string) => call<{ renders: AssemblyRender[] }>("GET", `/api/assemblies/${id}/renders`),
   assemblySubtitles: (id: string) => call<{ track: AssemblySubtitleTrack | null }>("GET", `/api/assemblies/${id}/subtitles`),
-  recaps: (assemblyId: string) => call<{ segments: RecapSegment[]; includeRecap: boolean; includePreview: boolean; includeBgm: boolean; bgmVolumeDb: number; bgmDucking: boolean; bgm: AssemblyBgmInfo }>("GET", `/api/assemblies/${assemblyId}/recaps`),
+  recaps: (assemblyId: string) => call<{ dramaId: string; template: RecapTemplate; segments: RecapSegment[]; includeRecap: boolean; includePreview: boolean; includeBgm: boolean; bgmVolumeDb: number; bgmDucking: boolean; bgm: AssemblyBgmInfo }>("GET", `/api/assemblies/${assemblyId}/recaps`),
+  setDramaRecapTemplate: (dramaId: string, templateId: RecapTemplateId) =>
+    call<{ template: RecapTemplate; changed: boolean; affectedSegments: number }>("PATCH", `/api/dramas/${dramaId}/recap-template`, { templateId }),
+  dramaRecapTemplate: (dramaId: string) => call<{ template: RecapTemplate }>("GET", `/api/dramas/${dramaId}/recap-template`),
   uploadAssemblyBgm: async (assemblyId: string, file: File) => {
     const form = new FormData(); form.append("file",file);
     const res = await fetch(`/api/assemblies/${assemblyId}/bgm/upload`,{method:"POST",body:form});

@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS dramas (
   production_contract_version INTEGER NOT NULL DEFAULT 1,
   production_contract_hash TEXT NOT NULL DEFAULT '',
   template_source_drama_id TEXT,
+  recap_template_id TEXT NOT NULL DEFAULT 'original',
   created_at  TEXT NOT NULL,
   updated_at  TEXT NOT NULL
 );

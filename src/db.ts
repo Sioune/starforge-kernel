@@ -216,6 +216,8 @@ ensureColumn("dramas", "production_contract_json", "production_contract_json TEX
 ensureColumn("dramas", "production_contract_version", "production_contract_version INTEGER NOT NULL DEFAULT 1");
 ensureColumn("dramas", "production_contract_hash", "production_contract_hash TEXT NOT NULL DEFAULT ''");
 ensureColumn("dramas", "template_source_drama_id", "template_source_drama_id TEXT");
+// 包装模板独立于供应商偏好和剧情契约，全剧持久化。
+ensureColumn("dramas", "recap_template_id", "recap_template_id TEXT NOT NULL DEFAULT 'original'");
 
 // 二进制产物显式记录项目所有权。旧文件不搬迁，仅补元数据，继续兼容原路径。
 ensureColumn("assets", "drama_id", "drama_id TEXT REFERENCES dramas(id) ON DELETE CASCADE");
