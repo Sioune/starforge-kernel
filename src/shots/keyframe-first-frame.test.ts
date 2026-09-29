@@ -11,7 +11,7 @@ process.env.KERNEL_DATA_DIR = dir;
 const { db, get, run, toJson, newId, nowIso } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getAsset, getShot, selectAsset, selectedAssets, updateShot } = await import("../domain.ts");
 const { PYTHON_EXECUTABLE } = await import("../system-tools.ts");
-const { firstFramePlan, firstFrameSnapshot, setFirstFrameMode, validateFirstFrameSnapshot, exactBoundaryEvidence } = await import("./keyframe-first-frame.ts");
+const { firstFramePlan, firstFrameSnapshot, setFirstFrameMode, validateFirstFrameSnapshot, exactBoundaryEvidence, prepareFirstFrameRequest } = await import("./keyframe-first-frame.ts");
 const { composeKeyframeHandoff } = await import("./keyframe-refine.ts");
 const { getKeyframeImageQc, keyframeContinuitySignature, reviewKeyframeManually, runKeyframeImageQc } = await import("./keyframe-image-qc.ts");
 const { setSceneRelation } = await import("./scene-continuity.ts");
@@ -216,6 +216,10 @@ test("生成途中前镜优选改变：旧图留档可本地修复，不贴旧�
 
 test("单格精修仍输出单格，回贴后再次锁定首格；锁定首格禁止付费重画", async () => {
   const f = fixture(), adapter = getAdapter("codex-image-agent")!;
+  const prepared = prepareFirstFrameRequest(f.current.id, { prompt: "图1是本格底图", options: { panelRefine: { panel: "top-right" } },
+    referenceImages: [{ role: "keyframe-panel-base", path: f.base.path }] });
+  assert.equal(prepared.referenceImages?.[0].role, "keyframe-panel-base", "追加承接图不能错置原单格底图编号");
+  assert.equal(prepared.referenceImages?.[1].role, "scene-handoff");
   const original = adapter.run;
   let calls = 0;
   adapter.run = async (_ctx, request) => {

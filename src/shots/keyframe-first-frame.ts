@@ -148,8 +148,8 @@ export function prepareFirstFrameRequest(shotId: string, request: WorkerRequest)
     : "\n【首帧像素锁定】系统会在落档前将上一镜优选总图右下 Last 原像素贴回本镜左上 First；请保持2×2版式，其余三格按本镜剧情推进。首格不重新设计人物、姿态和构图。"),
     options: { ...options, keyframeFirstFrameReuse: snapshot },
     referenceImages: request.referenceImages?.some((ref) => ref.role === "scene-handoff") ? request.referenceImages
-      : [{ role: "scene-handoff", itemType: "scene-handoff", path: source.path,
-        logicalId: `scene-handoff:${source.id}:${source.sha256}`, title: "上一镜优选总图（仅右下 Last 是本镜首帧）" }, ...(request.referenceImages ?? [])] };
+      : [...(request.referenceImages ?? []), { role: "scene-handoff", itemType: "scene-handoff", path: source.path,
+        logicalId: `scene-handoff:${source.id}:${source.sha256}`, title: "上一镜优选总图（仅右下 Last 是本镜首帧）" }] };
 }
 
 /** Local manual repair produces a NEW, unselected candidate; never pretends a new image has passed QC. */
