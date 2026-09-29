@@ -18,6 +18,28 @@ const { api } = await import("../api.ts");
 
 after(() => { db.close(); rmSync(testDataDir, { recursive: true, force: true }); });
 
+test("页面打开后新增挂载：生成409携带人工处理目标，特批后不伪造资产就绪", async () => {
+  const d = createDrama({ title: "迟到挂载页面闭环" });
+  const e = createEpisode({ dramaId: d.id, code: "E01", title: "开匣" });
+  const s = createShot({ episodeId: e.id, code: "SH007", title: "开匣", prompt: "苏昭宁拿出钥匙。" });
+  const item = createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "KEY", entityName: "木匣钥匙", itemType: "prop-master", title: "木匣钥匙" });
+  const initial = await (await api.request(`/asset-items/${item.id}`)).json();
+  assert.equal(initial.storyPreparationIssue, null);
+  assert.deepEqual(initial.referencedBy, []);
+  addShotAssetRef({ shotId: s.id, itemId: item.id });
+  const jobs = get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n;
+  const response = await api.request(`/asset-items/${item.id}/generate`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  assert.equal(response.status, 409);
+  const blocked = await response.json();
+  assert.equal(blocked.error.code, "PROP_STORY_INTRODUCTION_UNCONFIRMED");
+  assert.deepEqual(blocked.storyPreparationIssue.shots, [{ shotId: s.id, code: "SH007", title: "开匣" }]);
+  await api.request(`/shots/${s.id}/prop-continuity/approval`, { method: "POST", headers: { "content-type": "application/json" }, body: '{"approved":true}' });
+  const fresh = await (await api.request(`/asset-items/${item.id}`)).json();
+  assert.equal(fresh.storyPreparationIssue, null);
+  assert.equal(fresh.item.status, "draft");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, jobs);
+});
+
 test("密报名称不一致：资产页和分镜页均展示出场拦截；人工确认后可解除且不提交生图", async () => {
   const d = createDrama({ title: "名称闭环" });
   const e = createEpisode({ dramaId: d.id, code: "E04", title: "罪名已备" });

@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { startPolling } from "./polling.ts";
+import { assetStoryControls, assetStoryIssueFromError, type AssetStoryIssue } from "./asset-story-controls.ts";
 import { type AssetListItem } from "./api.ts";
 import { api, type AssetCandidate, type AssetCategory, type AssetItem, type Job, type AssetEvent, type Rejection } from "./api.ts";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -265,6 +266,10 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   const [busy, setBusy] = useState("");
   const [note, setNote] = useState("");
   const [localError, setLocalError] = useState("");
+  const [storyFailure, setStoryFailure] = useState<{ itemId: string; issue: AssetStoryIssue } | null>(null);
+  const currentItem = useRef(itemId);
+  currentItem.current = itemId;
+  const storyControls = assetStoryControls(data, itemId, storyFailure);
   const [rejecting, setRejecting] = useState<AssetCandidate | null>(null);
   const [reason, setReason] = useState("");
   const [viewing, setViewing] = useState<AssetCandidate | null>(null);
@@ -432,7 +437,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   }, [reviewJobId, data?.item.id, itemId, acceptBriefResult]);
 
   const generate = async () => {
-    setBusy("gen"); setLocalError(""); setNote("");
+    setBusy("gen"); setLocalError(""); setNote(""); setStoryFailure(null);
     try {
       const res = await api.generateAssetItem(itemId, { profileId: imageProfileId || undefined });
       if (res.job) {
@@ -448,8 +453,16 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
           `${res.avoidCount ? `，本次规避 ${res.avoidCount} 条历史问题` : ""}`,
       );
       reload();
-    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(""); }
+    } catch (e) {
+      if (currentItem.current !== itemId) return;
+      const issue = assetStoryIssueFromError(e);
+      setStoryFailure(issue ? { itemId, issue } : null);
+      setLocalError(e instanceof Error ? e.message : String(e));
+      // A failed preflight can reveal mounts made after this page was opened.
+      // Re-read controls without resetting unsaved prompt/alias edits.
+      await reload();
+    }
+    finally { if (currentItem.current === itemId) setBusy(""); }
   };
 
   const approve = async (assetId: string) => {
@@ -555,23 +568,26 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
       <ErrorLine text={error} />
       <ErrorLine text={localError} />
       {note && <p className="hint" style={{ color: "#3ecf8e" }}>{note}</p>}
-      {data?.storyPreparationIssue && <div className="card" style={{ borderColor: "#8a6929" }}>
-        <h2>道具出场待确认 · 可在此处理</h2>
-        <p className="hint">{data.storyPreparationIssue.reason}</p>
+      {storyControls && <div className="card" style={{ borderColor: "#8a6929" }}>
+        <h2>道具出场与人工确认 · 可在此处理</h2>
+        <p className="hint">{storyControls.historical ? "最近一次生成拦截（可重新检查当前状态）：" : ""}{storyControls.issue?.reason ?? "当前资产准备检查没有拦截；仍可在这里查看关联分镜并人工裁定，无需通过填写别名来解锁。"}</p>
         <p className="hint">特批只解除所选分镜的道具剧情检查，不会发起付费生成，也不代替资产审核。共享资产有一处确认用途即可准备，其他镜头的剧情检查仍保留。</p>
-        {data.storyPreparationIssue.shots.map(shot => <div className="row" key={shot.shotId}>
+        {storyControls.shots.map(shot => <div className="row" key={shot.shotId}>
           <a href={`#/shot/${shot.shotId}`}>{shot.code} {shot.title}</a>
           <button className="primary" disabled={Boolean(busy)} onClick={async () => {
             setBusy("story-approval"); setLocalError(""); setNote("");
             try {
               await api.setPropContinuityApproval(shot.shotId, true);
+              if (currentItem.current !== itemId) return;
+              setStoryFailure(null);
               await reload();
+              if (currentItem.current !== itemId) return;
               setNote(`${shot.code} 已人工特批，道具剧情检查已解除。请使用下方生成按钮继续；本次确认未提交生图。`);
-            } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
-            finally { setBusy(""); }
-          }}>人工特批 {shot.code}，解除剧情拦截</button>
+            } catch (e) { if (currentItem.current === itemId) setLocalError(e instanceof Error ? e.message : String(e)); }
+            finally { if (currentItem.current === itemId) setBusy(""); }
+          }}>人工特批 {shot.code}，按当前方案继续</button>
         </div>)}
-        <button disabled={Boolean(busy)} onClick={() => { setLocalError(""); void reload(); }}>已在分镜页处理，重新检查</button>
+        <button disabled={Boolean(busy)} onClick={() => { setStoryFailure(null); setLocalError(""); void reload(); }}>重新检查当前状态</button>
       </div>}
 
       {/* 依赖 */}
@@ -605,7 +621,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
           <button disabled={busy !== "" || !hasUnsavedContinuity} onClick={() => void saveContinuity()}>{busy === "continuity" ? "保存中…" : "保存连续性契约"}</button>
         </div>
         <p className="hint">别名只用于指认同一个实体，不会自动合并已有资产；疑似同义称呼若确实是不同人物，可在下方明确区分。固定属性会进入关键帧和视频生成约束及质检。</p>
-        <label className="asset-prompt-field"><span>同一实体的其他称呼（每行一个，如“患者”）</span>
+        <label className="asset-prompt-field"><span>同一实体的其他称呼（每行一个；仅登记确定的别名，不是人工确认入口）</span>
           <textarea value={aliasesText} onChange={(e) => setAliasesText(e.target.value)} placeholder="患者" /></label>
         <label className="asset-prompt-field"><span>明确不是同一实体（每行填另一资产的主名）</span>
           <textarea value={distinctText} onChange={(e) => setDistinctText(e.target.value)} placeholder="灰肺病人" /></label>

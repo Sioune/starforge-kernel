@@ -2654,7 +2654,8 @@ api.post("/asset-items/:id/generate", async (c) => {
 
   if (item.kind === "prop") {
     const preflight = propAssetPreparationIssue(item.id);
-    if (preflight) return fail(c as never, 409, preflight.code, preflight.reason);
+    if (preflight) return c.json({ ok: false, error: { code: preflight.code, message: preflight.reason },
+      storyPreparationIssue: preflight }, 409);
   }
 
   // 新资产 fail-closed：任何界面、脚本或自动化都不能绕过 AI 设定与默认审批。

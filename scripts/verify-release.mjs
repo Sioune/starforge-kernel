@@ -59,6 +59,7 @@ run(process.execPath, [
   "src/workflow/review-rules.test.ts",
   "src/workflow/review-repair.test.ts",
   "web/src/review-evidence.test.ts",
+  "web/src/asset-story-controls.test.ts",
   "web/src/progressive-feed.test.ts",
   "web/src/read-request.test.ts",
   "web/src/polling.test.ts",
