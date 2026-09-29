@@ -7,11 +7,11 @@ import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-re
 import type { AssemblyClip } from "./assembly.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 import { resolveMergeInputs } from "./recap.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 
-export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
+export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
 
 export type AssemblySubtitleCue = {
@@ -647,10 +647,12 @@ export function saveAssemblySubtitles(
 }
 
 export function queueAssemblySubtitleRender(assemblyId: string) {
+  const owner = captureMediaQueueOwner();
+  reconcileMediaQueueOwners("subtitle-render");
   const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", assemblyId);
   const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
   if (!assembly || !row) return { ok: false as const, error: "请先生成字幕底稿" };
-  if (row.status === "queued" || row.status === "running") return { ok: true as const, track: publicTrack(row, assembly) };
+  if (row.status === "queued" || row.status === "running" || row.status === "paused") return { ok: true as const, track: publicTrack(row, assembly) };
   const currentEdlHash = edlHash(assembly.edl_json);
   const cues = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
   if (cues.length === 0) return { ok: false as const, error: "字幕轨中没有可渲染字幕" };
@@ -674,8 +676,8 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
     );
   }
   run(
-    "UPDATE assembly_subtitle_tracks SET status='queued', progress=0, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL WHERE id=?",
-    nowIso(), row.id,
+    "UPDATE assembly_subtitle_tracks SET status='queued', progress=0, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL,business_owner_json=? WHERE id=?",
+    nowIso(), owner, row.id,
   );
   return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
 }
@@ -806,23 +808,36 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
 }
 
 export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trackId?: string; status?: AssemblySubtitleStatus }> {
-  const active = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE status='running' LIMIT 1");
-  if (active) return { did: false };
+  reconcileMediaQueueOwners("subtitle-render");
   const queued = get<SubtitleRow>(
     `SELECT * FROM assembly_subtitle_tracks WHERE status='queued'
+      AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+        AND m.kind='subtitle-render' AND m.target_id=assembly_subtitle_tracks.assembly_id)
       ORDER BY priority DESC,
                CASE WHEN priority > 0 THEN prioritized_at END DESC,
                updated_at ASC LIMIT 1`,
   );
   if (!queued) return { did: false };
   const startedAt = nowIso();
-  const claimed = run("UPDATE assembly_subtitle_tracks SET status='running', progress=0, started_at=?, updated_at=? WHERE id=? AND status='queued'", startedAt, nowIso(), queued.id);
-  if (Number(claimed.changes) !== 1) return { did: false };
   try {
-    await withMediaWork("subtitle-render", queued.assembly_id, queued.source_edl_hash,
-      async (progress) => { progress("字幕合成与完整解码校验"); await burnSubtitleTrack({ ...queued, started_at: startedAt }); });
+    const rendered = await withQueuedMediaWork("subtitle-render", queued.id, queued.assembly_id, queued.source_edl_hash,
+      async (progress) => {
+        const claimed = run(`UPDATE assembly_subtitle_tracks SET status='running', progress=0, started_at=?, updated_at=?
+          WHERE id=? AND status='queued' AND updated_at=?`, startedAt, startedAt, queued.id, queued.updated_at);
+        if (Number(claimed.changes) !== 1) return false;
+        progress("字幕合成与完整解码校验");
+        await burnSubtitleTrack({ ...queued, started_at: startedAt });
+        return true;
+      });
+    if (!rendered) return { did: false };
     return { did: true, trackId: queued.id, status: "succeeded" };
   } catch (error) {
+    const controlled = settleMediaQueueControl("subtitle-render", queued.id, startedAt, error);
+    if (controlled) return { did: true, trackId: queued.id, status: controlled };
+    if ((error as { code?: string }).code === "MEDIA_WORK_BUSY") {
+      run("UPDATE assembly_subtitle_tracks SET status='queued',started_at=NULL WHERE id=? AND status='running' AND started_at=?", queued.id, startedAt);
+      return { did: true, trackId: queued.id, status: "queued" };
+    }
     const message = error instanceof Error ? error.message : String(error);
     run(
       "UPDATE assembly_subtitle_tracks SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=? AND status='running' AND started_at=?",
@@ -833,16 +848,16 @@ export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trac
 }
 
 /**
- * node --watch、系统重启或进程异常退出时，FFmpeg 子进程不会留下可恢复句柄，
- * 但数据库可能仍是 running。服务启动时将这类孤儿任务退回队首重跑；输出使用
- * FFmpeg -y 覆盖同名临时成片，不会碰无字幕母版。
+ * 仅恢复已不被媒体执行回执持有的业务记录；进程存活/无法确认结束时保留原任务。
  */
 export function recoverInterruptedSubtitleRenders(): number {
   const recovered = run(
     `UPDATE assembly_subtitle_tracks
         SET status='queued', progress=0, output_path=NULL, error_json=NULL,
             started_at=NULL, finished_at=NULL
-      WHERE status='running'`,
+      WHERE status='running'
+        AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+          AND m.kind='subtitle-render' AND m.target_id=assembly_subtitle_tracks.assembly_id)`,
   );
   return Number(recovered.changes);
 }

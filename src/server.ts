@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
 import { DATA_DIR, ROOT } from "./db.ts";
-import { REF_DIR, cleanupSelfHostedRefs } from "./reference-host.ts";
+import { selfHostedReferenceResponse, cleanupSelfHostedRefs } from "./reference-host.ts";
 import { api } from "./api.ts";
 import {
   getJob,
@@ -23,6 +23,8 @@ import { recoverInterruptedSubtitleRenders, tickAssemblySubtitleRender } from ".
 import { recoverInterruptedRecapRenders, tickRecapRender } from "./assembly/recap.ts";
 import { recoverInterruptedKeyframeImageQcs } from "./shots/keyframe-image-qc.ts";
 import { recoverInterruptedTextInvocations } from "./engine/durable-invoke.ts";
+import { recoverInterruptedMediaWork } from "./runtime/media-work.ts";
+import { reconcileMediaQueueOwners } from "./runtime/media-queue-owner.ts";
 import { refreshProviderOwnerIdentities } from "./engine/provider-account-lease.ts";
 import { reserveJimengTakeover, bindJimengTakeoverProcess, finishJimengTakeover,
   validateJimengTakeoverWorkers, recordJimengWorkerHealth } from "./providers/takeover-owner.ts";
@@ -37,6 +39,7 @@ import { getReferenceHostConfig } from "./reference-host.ts";
 import { repairCharacterAssetRefPairs, repairShotAssetRefRoles } from "./assets/shot-refs.ts";
 import { repairApprovedAssetSelections, repairStageOutfitFaceDependencies } from "./assets/asset-items.ts";
 import { tickEpisodePipelines } from "./pipeline/episode-pipeline.ts";
+import { reconcileSavedRemediations } from "./shots/remediation-reconciliation.ts";
 import {
   assignJimengWorkerSlot,
   compareJimengAutomationQueue,
@@ -123,31 +126,7 @@ const app = new Hono();
  *  - 文件名是随机 base64url，不可枚举
  *  - 只允许读 public-refs 目录，且只直接拼随机名，不接受路径穿越
  */
-app.get("/ref/:file", async (c) => {
-  const file = c.req.param("file");
-  if (!/^[A-Za-z0-9_-]{8,}\.(png|jpe?g|webp|gif)$/i.test(file)) {
-    return c.json({ ok: false, error: "invalid reference path" }, 400);
-  }
-  try {
-    const bytes = await readFile(join(REF_DIR, file));
-    const ext = file.split(".").pop()!.toLowerCase();
-    const mime =
-      ext === "png" ? "image/png"
-      : ext === "webp" ? "image/webp"
-      : ext === "gif" ? "image/gif"
-      : "image/jpeg";
-    return new Response(bytes, {
-      headers: {
-        "content-type": mime,
-        // 参考图内容不可变（文件名带随机串），可放心长缓存；过期由服务端清理
-        "cache-control": "public, max-age=86400, immutable",
-        "access-control-allow-origin": "*",
-      },
-    });
-  } catch {
-    return c.json({ ok: false, error: "reference not found" }, 404);
-  }
-});
+app.get("/ref/:file", (c) => selfHostedReferenceResponse(c.req.raw, c.req.param("file")));
 
 app.route("/api", api);
 
@@ -414,6 +393,9 @@ async function pumpJimengTakeovers(): Promise<void> {
 // 核对失败时保守保留租约；各业务恢复器再按原任务证据处理，不批量重新付费提交。
 await refreshProviderOwnerIdentities();
 const recoveredJobs = recoverInterruptedLocalJobs();
+const recoveredMedia = await recoverInterruptedMediaWork();
+reconcileMediaQueueOwners();
+if (recoveredMedia > 0) console.log(`[本地媒体] 已标记 ${recoveredMedia} 个进程确已结束的执行，等待原业务检查点恢复`);
 const recoveredInvocations = recoverInterruptedTextInvocations();
 if (recoveredInvocations > 0) console.log(`[文本执行] 已标记 ${recoveredInvocations} 个中断审核，等待原业务重接；不批量重做`);
 if (recoveredJobs > 0) {
@@ -608,6 +590,8 @@ const remediationReviews = createFairWorkPump<ReturnType<typeof listPendingRejec
   }, onError: (error, item) => console.error("[驳回修复] 自动审计出错", item.jobId, error),
 });
 if (backgroundAutomationEnabled) setInterval(() => {
+  try { reconcileSavedRemediations(); }
+  catch (error) { console.error("[驳回修复] 保存状态对账失败，下轮继续", error); }
   remediationReviews.tick(listPendingRejectionRemediationReviews(20));
 }, tickMs);
 
@@ -648,7 +632,6 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   assemblySubtitleBusy = true;
   try {
     const result = await tickAssemblySubtitleRender();
-    void tickRecapRender().catch(() => {});
     if (result.did) console.log("[字幕] 渲染推进", result);
   } catch (error) {
     console.error("[字幕] 渲染推进出错", error);
@@ -656,6 +639,38 @@ if (backgroundAutomationEnabled) setInterval(async () => {
     assemblySubtitleBusy = false;
   }
 }, tickMs);
+
+// 回顾/预告不依赖字幕任务先返回；各自执行，实际媒体进程仍共用资源预算。
+let recapBusy = false;
+if (backgroundAutomationEnabled) setInterval(async () => {
+  if (recapBusy) return;
+  recapBusy = true;
+  try {
+    const result = await tickRecapRender();
+    if (result.did) console.log("[回顾/预告] 渲染推进", result);
+  } catch (error) { console.error("[回顾/预告] 渲染推进出错", error); }
+  finally { recapBusy = false; }
+}, tickMs);
+
+// 排队扫描暂时让过仍被持有的目标；后台核对其实际进程退出后恢复候选资格。
+// 独立循环，慢进程身份探测不占住总装/字幕/回顾的派发调用。
+let mediaRecoveryBusy = false;
+setInterval(async () => {
+  if (mediaRecoveryBusy) return;
+  mediaRecoveryBusy = true;
+  try {
+    const count = await recoverInterruptedMediaWork();
+    reconcileMediaQueueOwners();
+    if (count) console.log("[媒体执行] 原执行器及子进程均已结束，可从原业务检查点接回", count);
+    // Reconcile even if the receipt was recovered by another service or before our last restart.
+    // Manual edits run with automation disabled; do not strand their interrupted business rows.
+    let resumed = recoverInterruptedManualVideoEdits();
+    if (backgroundAutomationEnabled) resumed += recoverInterruptedAssemblyRenders()
+      + recoverInterruptedSubtitleRenders() + recoverInterruptedRecapRenders();
+    if (resumed) console.log("[媒体执行] 已按原任务编号接回本地合成", resumed);
+  } catch (error) { console.error("[媒体执行] 核对执行器出错", error); }
+  finally { mediaRecoveryBusy = false; }
+}, Math.max(tickMs, 5000));
 
 // 总装渲染独立队列；不和模型生成任务争用 runner 的状态机。
 let assemblyBusy = false;

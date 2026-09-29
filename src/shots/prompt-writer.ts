@@ -14,6 +14,7 @@ import { latestKeyframeImageQcForPrompt } from "./keyframe-image-qc.ts";
 import { currentSafetyAdaptation, safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { compactVideoSafety, stripVideoSystemBlocks, videoFeedbackContext, videoSourceSignature, videoStoryContext, videoPromptStamp } from "./video-prompt-contract.ts";
 import { videoPromptAudioIssues } from "./video-prompt-audio.ts";
+import { productionReviewRules } from "../workflow/review-rules.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -533,7 +534,7 @@ export type PreparedShotPromptRequest = {
 /** 把最近一次有效画面自检转成返工输入；报告只描述旧图缺陷，不代表新图已通过。 */
 export function keyframeQcFeedbackBlock(shotId: string): string {
   const qc = latestKeyframeImageQcForPrompt(shotId);
-  if (!qc || qc.manualReview?.valid || qc.status === "passed" || qc.status === "stale" || !qc.report) return "";
+  if (!qc || qc.manualReview?.valid || !["failed", "warning"].includes(qc.status) || !qc.report) return "";
   const shot = getShot(shotId);
   const adaptation = shot && currentSafetyAdaptation(shot);
   // Older v2 reports have no source signature; their old direct-action requirements
@@ -676,6 +677,7 @@ export function prepareShotPromptRequest(
   }
 
   const prompt = target === "video" ? [
+    productionReviewRules("video-prompt"),
     productionContractContext(drama), videoStoryContext(shot, aspectRatio),
     options.videoModel ? "# 视频模型\n" + options.videoModel : "",
     "# 优选图读取规则\n只读取实际提供的图像。四格顺序为左上→右上→左下→右下，不等于等长时间段。没有视觉能力时依据确认分镜和参考映射，不宣称看到了像素。",
@@ -685,6 +687,7 @@ export function prepareShotPromptRequest(
       + "已确认分镜和优选图是依据；审核建议不得改变其起幅、机位或切换。若建议冲突，只修正与依据一致的部分，不执行冲突建议。\n" + options.reviewFeedback : "",
     "# 任务\n独立写出简洁动态提示词。不要输出系统参考映射或审核历史。",
   ].filter(Boolean).join("\n") : [
+    productionReviewRules("keyframe-prompt"),
     productionContractContext(drama), "# 本镜内容", shotContext(shot, aspectRatio),
     "# 本镜已挂载的资产", assets.text, cognitionBlock, imageReferenceContract, avoidBlock, qcFeedbackBlock,
     safetyPresentationGuard(shot),

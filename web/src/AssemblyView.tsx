@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { startPolling } from "./polling.ts";
+import { useLatestRead } from "./use-latest-read.ts";
 import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 import { RECAP_TEMPLATES, recapTemplate, type RecapTemplateId } from "../../src/shared/recap-template.ts";
@@ -13,6 +15,8 @@ function statusLabel(status: string): string {
     queued: "排队中",
     running: "渲染中",
     succeeded: "成功",
+    paused: "随流水线暂停",
+    cancelled: "已取消",
   }[status] ?? status;
 }
 
@@ -90,6 +94,8 @@ function subtitleStatusLabel(status: AssemblySubtitleTrack["status"]): string {
     running: "正在烧录",
     succeeded: "字幕版已完成",
     failed: "字幕版生成失败",
+    paused: "随流水线暂停",
+    cancelled: "已取消",
   }[status];
 }
 
@@ -345,50 +351,51 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const pendingSeekRef = useRef<number | null>(null);
   const seekingRef = useRef(false);
   const resumeAfterSeekRef = useRef(false);
+  const assemblyRead = useLatestRead(assemblyId);
+  const subtitleRead = useLatestRead(assemblyId);
+  const recapRead = useLatestRead(assemblyId);
+  const labelRead = useLatestRead(assemblyId);
+  const dirtyRef = useRef(dirty), subtitleDirtyRef = useRef(subtitleDirty);
+  dirtyRef.current = dirty; subtitleDirtyRef.current = subtitleDirty;
 
-  const load = async () => {
-    try {
-      const result = await api.assembly(assemblyId);
+  const load = (signal?: AbortSignal, preserveDraft = false) =>
+    assemblyRead.run(() => api.assembly(assemblyId), result => {
       setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      if (!preserveDraft || !dirtyRef.current) {
+        setClips(result.assembly.clips);
+        setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+        setDirty(false);
+      }
       setSelectedId((current) => current || result.assembly.clips[0]?.id || "");
-      setDirty(false);
       setError("");
-    } catch (e) {
+    }, e => {
       setError(e instanceof Error ? e.message : String(e));
-    }
-  };
+    }, signal);
 
   useEffect(() => { void load(); }, [assemblyId]);
-  const loadSubtitles = async () => {
-    try {
-      const result = await api.assemblySubtitles(assemblyId);
+  const loadSubtitles = (signal?: AbortSignal, preserveDraft = false) =>
+    subtitleRead.run(() => api.assemblySubtitles(assemblyId), result => {
       setSubtitle(result.track);
-      if (result.track) {
+      if (result.track && (!preserveDraft || !subtitleDirtyRef.current)) {
         setSubtitleCues(result.track.cues);
         setSubtitleStyle(result.track.style);
       }
-      setSubtitleDirty(false);
-    } catch (e) {
+      if (!preserveDraft || !subtitleDirtyRef.current) setSubtitleDirty(false);
+    }, e => {
       setError(e instanceof Error ? e.message : String(e));
-    }
-  };
+    }, signal);
   useEffect(() => { void loadSubtitles(); }, [assemblyId]);
-  const loadCharacterLabels = async () => {
-    try {
-      const result = await api.characterLabels(assemblyId);
+  const loadCharacterLabels = () =>
+    labelRead.run(() => api.characterLabels(assemblyId), result => {
       setCharacterLabels(result.labels);
-    } catch (e) {
+    }, e => {
       setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
-    }
-  };
+    });
   useEffect(() => { void loadCharacterLabels(); }, [assemblyId]);
 
-  const loadRecaps = async () => {
+  const loadRecaps = async (signal?: AbortSignal) => {
     const sequence = ++recapReadSequence.current;
-    try {
-      const result = await api.recaps(assemblyId);
+    await recapRead.run(() => api.recaps(assemblyId), result => {
       if (sequence !== recapReadSequence.current || recapAssemblyRef.current !== assemblyId) return;
       setRecapLoadedAssembly(assemblyId);
       setRecapTemplateOwner(result.dramaId);
@@ -403,17 +410,16 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         bgmDucking: result.bgmDucking,
         bgmMode: result.bgm.mode,
       });
-    } catch (e) {
+    }, e => {
       if (sequence !== recapReadSequence.current || recapAssemblyRef.current !== assemblyId) return;
       setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
-    }
+    }, signal);
   };
   useEffect(() => { void loadRecaps(); }, [assemblyId]);
   const recapRunning = recapSegments.some((item) => item.status === "queued" || item.status === "running");
   useEffect(() => {
     if (!recapRunning) return;
-    const timer = window.setInterval(() => { void loadRecaps(); }, 3000);
-    return () => window.clearInterval(timer);
+    return startPolling(loadRecaps, 3000, false);
   }, [recapRunning, assemblyId]);
 
   const toggleRecapOption = async (patch: Partial<typeof recapOptions>) => {
@@ -559,16 +565,14 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const activeRender = assembly?.renders.find((render) => render.status === "queued" || render.status === "running");
   useEffect(() => {
     if (!activeRender) return;
-    const timer = window.setInterval(() => { void load(); }, 2000);
-    return () => window.clearInterval(timer);
-  }, [activeRender?.id, activeRender?.status]);
+    return startPolling(signal => load(signal, true), 2000, false);
+  }, [assemblyId, activeRender?.id, activeRender?.status]);
 
   const activeSubtitle = subtitle?.status === "queued" || subtitle?.status === "running";
   useEffect(() => {
     if (!activeSubtitle) return;
-    const timer = window.setInterval(() => { void loadSubtitles(); }, 2000);
-    return () => window.clearInterval(timer);
-  }, [subtitle?.id, subtitle?.status]);
+    return startPolling(signal => loadSubtitles(signal, true), 2000, false);
+  }, [assemblyId, subtitle?.id, subtitle?.status]);
 
   const selectedIndex = clips.findIndex((clip) => clip.id === selectedId);
   const selected = clips[selectedIndex];
@@ -1752,7 +1756,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                   <strong>{label}</strong>
                   {segment && (
                     <span className={`tag ${segment.status === "succeeded" ? "ok" : segment.status === "failed" ? "err" : "warn"}`}>
-                      {segment.stale ? "需重新生成" : { draft: "未生成", queued: "排队中", running: "生成中", succeeded: "已就绪", failed: "失败" }[segment.status]}
+                      {segment.stale ? "需重新生成" : { draft: "未生成", queued: "排队中", running: "生成中", succeeded: "已就绪", failed: "失败", paused: "随流水线暂停", cancelled: "已取消" }[segment.status]}
                     </span>
                   )}
                 </div>
@@ -1979,7 +1983,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
       <div className="card">
         <h2>成片列表</h2>
         {assembly.renders.length === 0 && !subtitle?.files.video && <div className="hint">还没有渲染记录。</div>}
-        {subtitle && (subtitle.files.video || subtitle.status === "queued" || subtitle.status === "running" || subtitle.status === "failed") && (
+        {subtitle && (subtitle.files.video || ["queued", "running", "failed", "paused", "cancelled"].includes(subtitle.status)) && (
           <div className="job assembly-output-row subtitle" key={`subtitle-${subtitle.id}`}>
             <div className="assembly-output-main">
               <div className="assembly-output-head">

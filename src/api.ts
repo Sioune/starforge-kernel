@@ -3,8 +3,11 @@ import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposit
 import { listDurableTextInvocations, cancelDurableTextInvocation, authorizeDurableTextRetry } from "./engine/durable-invoke.ts";
 import { readResultReceipt, reconcileResultOnce, resultReceiptVersion } from "./engine/result-receipts.ts";
 import { listMediaWork } from "./runtime/media-work.ts";
+import { mediaResourceSnapshot, mediaResourceDiagnostics } from "./runtime/media-resource-budget.ts";
 import { listJimengTakeoverOwners } from "./providers/takeover-owner.ts";
 import { automationRuntimeSnapshot, recordAutomationEvent } from "./pipeline/automation-observability.ts";
+import { executionMetricsSnapshot } from "./pipeline/execution-metrics.ts";
+import { manualMutationTarget, beginManualIntervention, settleManualIntervention } from "./pipeline/manual-interventions.ts";
 import { currentSafetyAdaptation, directHarmPresentationIssue, safetyPresentationGuard } from "./shots/image-safety-adaptation.ts";
 import { annotateExisting, executeEpisodeImport, planEpisodeImport } from "./import/episode-import.ts";
 import {
@@ -13,7 +16,7 @@ import {
 } from "./import/shot-resplit.ts";
 import {
   buildEpisodeCognitionPlan, cognitionBriefForEpisode, getEpisodeCognitionPlan,
-  listCharacterCognitionProfiles, listEpisodeFamiliarity, syncCharacterCognitionProfiles,
+  listCharacterCognitionProfiles, listEpisodeFamiliarity,
 } from "./cognition/character-cognition.ts";
 import {
   addDependency, addRejection, approveAssetDesignBrief, approveAssetItem, assetPreparationWorkflow,
@@ -49,7 +52,7 @@ import {
 } from "./assets/brief-writer.ts";
 import {
   applyEpisodeMounting, buildEpisodeMountingPrompt, MOUNTING_OUTPUT_SCHEMA, MOUNTING_SYSTEM_PROMPT,
-  planEpisodeMounting, planEpisodeMountingFromOutput,
+  planEpisodeMounting, planEpisodeMountingFromOutput, episodeMountingInputSignature,
 } from "./assets/asset-mounting.ts";
 import {
   createKeyframeRefineJob, detectPanelFromReasons, listKeyframeRefineCandidates, panelLabel, planKeyframeRefine,
@@ -77,7 +80,6 @@ import {
   parseRejectionAssetGaps,
   recordRejectionAudit,
   rejectionRemediationSuperseded,
-  repairOptionalAssetGapAudit,
   setRejectionRemediationStatus,
   startKeyframeRejectionRemediation,
   type RejectionAssetCooperation,
@@ -108,7 +110,7 @@ import {
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
 import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, KeyframeManualReviewError,
   listKeyframeManualReviews, reviewKeyframeManually, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
-import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetPreparationIssue, propContinuityLedger, propContinuityApproval, setPropContinuityApproval, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
+import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetPreparationIssue, propIntroductionIssues, propContinuityLedger, propContinuityApproval, setPropContinuityApproval, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
 import { lastPanelReference, sceneRelation, setSceneRelation, type SceneRelationMode } from "./shots/scene-continuity.ts";
 import { applyFirstFrameToCandidate, firstFramePlan, setFirstFrameMode, type FirstFrameMode } from "./shots/keyframe-first-frame.ts";
 import {
@@ -198,7 +200,7 @@ const ALLOWED_ASPECTS = ["3:4", "9:16", "1:1", "4:3", "16:9"];
 export const api = new Hono();
 api.use("*", (c, next) => {
   const pipelineId = c.req.header("x-kernel-pipeline-id"), runId = c.req.header("x-kernel-pipeline-run");
-  if (c.req.method === "GET" || (!pipelineId && !runId)) return next();
+  if (c.req.method === "GET" || c.req.method === "HEAD" || (!pipelineId && !runId)) return next();
   if (!pipelineId || !runId || pipelineId.length > 100 || runId.length > 100)
     return fail(c as never, 400, "PIPELINE_OWNER_INVALID", "流水线业务归属标记无效");
   const owner = { pipelineId, runId, shotNodeId: c.req.header("x-kernel-shot-node-id") };
@@ -206,9 +208,35 @@ api.use("*", (c, next) => {
     return fail(c as never, 409, "PIPELINE_OWNER_NOT_RUNNING", "原流水线已暂停、取消或换轮次；本次迟到操作未执行");
   return withJobBusinessOwner(owner, next);
 });
+api.use("*", async (c, next) => {
+  if (currentJobBusinessOwner() || !["POST", "PATCH", "PUT", "DELETE"].includes(c.req.method)) return next();
+  const path = c.req.path.replace(/^\/api(?=\/)/u, "");
+  let body: Record<string, unknown> = {};
+  // Only root creation/upload routes need a body to identify ownership. Hono
+  // caches parsed bodies, so downstream handlers receive the same original data.
+  if (path === "/assemblies" || path === "/asset-items") body = await c.req.json().catch(() => ({}));
+  if (path === "/uploads") body = await c.req.parseBody().catch(() => ({}));
+  let target = manualMutationTarget(c.req.method, path, body && typeof body === "object" ? body : {});
+  const resume = /^\/episodes\/([^/]+)\/pipeline\/(start|resume)$/u.exec(path);
+  if (resume && get("SELECT id FROM episode_pipelines WHERE episode_id=? AND status IN ('paused','attention','cancelled')", resume[1]!))
+    target = { type: "episode", id: resume[1]! }; // Repeated Start is really Resume, not a fresh run.
+  if (target?.type === "jimeng-task") {
+    const task = getJimengBrowserTask(target.id);
+    if (task && c.req.method === "PATCH") {
+      const transport = await c.req.json().catch(() => ({}));
+      if (verifyJimengLease(task, typeof transport?.leaseToken === "string" ? transport.leaseToken : "")) return next();
+    }
+    target = task ? { type: "job", id: task.jobId } : undefined;
+  }
+  const tail = path.split("/").at(-1) ?? "";
+  const action = `${c.req.method}:${target?.type ?? "unknown"}:${/^[a-z][a-z-]{0,60}$/u.test(tail) ? tail : "edit"}`;
+  const receipt = target ? beginManualIntervention(target, action, { resumeCancelled: Boolean(resume) }) : undefined;
+  try { await next(); settleManualIntervention(receipt, c.res.ok); }
+  catch (error) { settleManualIntervention(receipt, false); throw error; }
+});
 api.use("/episodes/:id/pipeline/*", async (c, next) => {
   await next();
-  if (c.req.method !== "POST" || !c.res.ok) return;
+  if (c.req.method !== "POST" || !c.res.ok || currentJobBusinessOwner()) return;
   const action = c.req.path.split("/").at(-1);
   const kinds = { start: "manual-start", "start-assembly": "manual-start", resume: "manual-resume", pause: "manual-pause", cancel: "manual-cancel" } as const;
   const kind = kinds[action as keyof typeof kinds];
@@ -250,7 +278,7 @@ for (const path of ["/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/de
   });
 }
 api.use("*", async (c, next) => {
-  await measureApi(`${c.req.method} ${c.req.path}`, () => c.req.method === "GET" ? withRequestReads(next) : next());
+  await measureApi(`${c.req.method} ${c.req.path}`, () => ["GET", "HEAD"].includes(c.req.method) ? withRequestReads(next) : next());
 });
 api.get("/diagnostics/performance", c => c.json({ok:true,...performanceSnapshot()}));
 
@@ -765,7 +793,8 @@ api.post("/episodes/:id/mount-assets/apply", async (c) => {
     const result = applyEpisodeMounting({ ...plan, episodeId: episode.id });
     return c.json({ ok: true, result });
   } catch (error) {
-    return fail(c as never, 500, "MOUNT_FAILED", `挂载失败：${String(error)}`);
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code ? 409 : 500, coded.code ?? "MOUNT_FAILED", `挂载失败：${coded.message ?? String(error)}`);
   }
 });
 
@@ -913,6 +942,7 @@ type CodexMountJobOptions = {
   codexSystemPrompt?: string;
   codexOutputSchema?: unknown;
   mountingAttempt?: number;
+  mountingInputSignature?: string;
 };
 
 function repairCodexMountingPrompt(issue: string): string {
@@ -954,6 +984,7 @@ api.post("/episodes/:id/mount-assets/codex", async (c) => {
         codexSystemPrompt: MOUNTING_SYSTEM_PROMPT,
         codexOutputSchema: MOUNTING_OUTPUT_SCHEMA,
         mountingAttempt: 0,
+        mountingInputSignature: episodeMountingInputSignature(episode.id),
       },
     },
   });
@@ -984,8 +1015,12 @@ api.post("/episodes/:id/mount-assets/codex/:jobId", (c) => {
   }
 
   const requestOptions = (stored.request.options ?? {}) as CodexMountJobOptions;
+  if (!requestOptions.mountingInputSignature || requestOptions.mountingInputSignature !== episodeMountingInputSignature(episode.id)) {
+    return c.json({ ok: true, status: "failed", job, error: { code: "MOUNTING_INPUT_CHANGED",
+      message: "分析来源分镜已变化或旧任务未记录版本，需重新分析当前分镜；旧结果没有写入。" } });
+  }
   const text = job.output?.kind === "text" ? job.output.text ?? "" : "";
-  const planned = planEpisodeMountingFromOutput(episode.id, text, job.profileLabel);
+  const planned = planEpisodeMountingFromOutput(episode.id, text, job.profileLabel, requestOptions.mountingInputSignature);
   if (!planned.ok) {
     if ((requestOptions.mountingAttempt ?? 0) < 1) {
       const retry = createJob({
@@ -1019,7 +1054,9 @@ api.post("/episodes/:id/mount-assets/codex/:jobId", (c) => {
 api.get("/episodes/:id/cognition", (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
-  const profiles = syncCharacterCognitionProfiles(episode.dramaId);
+  // Reading a page must not rewrite business rows or invalidate scheduling caches.
+  // The explicit /cognition/plan command synchronizes assets before building a plan.
+  const profiles = listCharacterCognitionProfiles(episode.dramaId);
   return c.json({
     ok: true,
     enabled: getEpisodeCognitionPlan(episode.id)?.enabled ?? false,
@@ -1632,6 +1669,7 @@ function distributionPlatform(value: unknown): DistributionPlatform | null {
 api.get("/distribution/channels", (c) => {
   const dramaId = String(c.req.query("dramaId") ?? "").trim();
   if (!dramaId) return fail(c as never, 400, "DRAMA_REQUIRED", "发行中心需要明确项目");
+  if (!getDrama(dramaId)) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧项目不存在");
   return c.json({ ok: true, channels: listDistributionChannels(dramaId) });
 });
 
@@ -1858,9 +1896,9 @@ api.get("/assemblies/:id/recaps/:kind/file", async (c) => {
   const segment = listRecapSegments(episodeId).find(item => item.kind === kind);
   if (segment?.sourceIssue) return fail(c as never, 409, "RECAP_SOURCE_INVALID", segment.sourceIssue);
   if (!row?.output_path) return fail(c as never, 404, "RECAP_NOT_FOUND", "片头片尾还没生成");
-  const buffer = await readFile(row.output_path).catch(() => null);
-  if (!buffer) return fail(c as never, 404, "RECAP_FILE_MISSING", "片头片尾文件不存在，请重新生成");
-  return new Response(buffer, { headers: { "content-type": "video/mp4", "cache-control": "no-store" } });
+  const response = await serveMediaRange(c, row.output_path, "video/mp4");
+  if (response.status === 404) return fail(c as never, 404, "RECAP_FILE_MISSING", "片头片尾文件不存在，请重新生成");
+  return response;
 });
 
 api.post("/assemblies/:id/recaps/:kind/generate", async (c) => {
@@ -1968,14 +2006,7 @@ api.get("/assembly-subtitles/:id/file", async (c) => {
   if (rawKind === "video") {
     return serveMediaRange(c, file.path, file.mime, c.req.query("download") ? downloadName : undefined);
   }
-  const bytes = await readFile(file.path);
-  return new Response(bytes, {
-    headers: {
-      "content-type": file.mime,
-      "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(downloadName)}`,
-      "cache-control": "no-store",
-    },
-  });
+  return serveMediaRange(c, file.path, file.mime, downloadName);
 });
 
 api.post("/episodes/:id/shots", async (c) => {
@@ -1992,10 +2023,7 @@ api.get("/shots/:id", (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   if (c.req.query("view") === "nav") return c.json({ok:true,shot:{id:shot.id,episodeId:shot.episodeId,code:shot.code,title:shot.title,ord:shot.ord}});
-  // 兼容旧版本留下的状态死锁：提示词已经保存且与审计哈希完全一致，
-  // 但周期仍停在 ready。读取工作台时自动对账为 applied。
-  if (shot.keyframePrompt) markRejectionRemediationApplied(shot.id, shot.keyframePrompt);
-  for (const cycle of listRejectionRemediationCycles(shot.id)) repairOptionalAssetGapAudit(cycle.id);
+  // 浏览工作台只读；旧周期对账由后台恢复器与显式保存入口执行。
   const shotEpisode = getEpisode(shot.episodeId);
   const shotDrama = shotEpisode ? getDrama(shotEpisode.dramaId) : undefined;
   const manualEditByAsset = new Map(listManualVideoEdits(shot.id, 100)
@@ -2129,7 +2157,7 @@ api.get("/shots/:id/prop-continuity", (c) => {
   const approval = propContinuityApproval(shotId);
   const warnings = inspectPropContinuity(shotId, undefined, { includeApproved: true });
   return c.json({ ok: true, findings: approval.approved ? [] : warnings, warnings,
-    approval, ledger: propContinuityLedger(shotId) });
+    approval, introductionIssues: propIntroductionIssues(shotId), ledger: propContinuityLedger(shotId) });
 });
 
 api.post("/shots/:id/prop-continuity/approval", async (c) => {
@@ -2403,6 +2431,7 @@ api.get("/asset-items/:id", (c) => {
     events: listAssetEvents(item.id),
     designFeedback: composeAssetDesignFeedback(item.id),
     referencedBy: referencingShots(item.id),
+    storyPreparationIssue: propAssetPreparationIssue(item.id),
     generation,
     preparationWorkflow: assetPreparationWorkflow(item),
     // 把系统级注入的约束一并回传，界面要如实展示"实际发出去的是什么"
@@ -3632,9 +3661,11 @@ function withBrowserQueueState<T extends ReturnType<typeof getJob>>(job: T): T &
 api.get("/runtime/text-invocations", (c) => c.json({ ok: true,
   invocations: listDurableTextInvocations({ dramaId: c.req.query("dramaId"),
     activeOnly: c.req.query("activeOnly") === "true", limit: Number(c.req.query("limit") || 50) }) }));
-api.get("/runtime/media-work", (c) => c.json({ ok: true, work: listMediaWork() }));
+api.get("/runtime/media-work", (c) => c.json({ ok: true, work: listMediaWork(), resources: mediaResourceSnapshot(), resourceDiagnostics: mediaResourceDiagnostics() }));
 api.get("/runtime/jimeng-owners", (c) => c.json({ ok: true, owners: listJimengTakeoverOwners() }));
 api.get("/runtime/automation", (c) => c.json({ ok: true, ...automationRuntimeSnapshot(c.req.query("dramaId")) }));
+// Historical aggregation is explicit, not part of every lightweight queue poll.
+api.get("/runtime/automation/metrics", (c) => c.json({ ok: true, ...executionMetricsSnapshot(c.req.query("dramaId")) }));
 
 api.post("/runtime/text-invocations/:id/cancel", (c) => c.json({ ok: true, cancelled: cancelDurableTextInvocation(c.req.param("id")) }));
 api.post("/runtime/text-invocations/:id/retry", (c) => {
@@ -3753,8 +3784,7 @@ api.get("/browser-automation/jimeng/tasks/:id", (c) => {
   if (task) {
     // “队列第 N 位”只描述尚未被浏览器接管的等待任务。已经上传、提交或回收中的
     // 任务仍占用自动化通道，但不能继续显示成“排队中”，否则用户会误以为没有执行。
-    const pendingQueue = listJimengBrowserTasks()
-      .filter(isJimengTaskQueuePending)
+    const pendingQueue = listJimengBrowserTasks(false, isJimengTaskQueuePending)
       .sort(compareJimengAutomationQueue);
     const queueIndex = pendingQueue.findIndex((item) => item.id === task.id);
     return c.json({

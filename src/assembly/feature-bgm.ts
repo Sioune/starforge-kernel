@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { mkdir, writeFile, unlink } from "node:fs/promises";
 import { basename, extname, join, resolve, relative } from "node:path";
 import { DATA_DIR, get, nowIso, projectAssetDir, run } from "../db.ts";
 import { FFPROBE_EXECUTABLE } from "../system-tools.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type BgmMode = "default" | "custom";
 export const BGM_DIR = resolve(process.env.KERNEL_BGM_DIR ?? join(DATA_DIR, "assets", "bgm"));
@@ -72,24 +73,27 @@ export function assertBgmEditable(assemblyId: string) {
     throw new BgmError("BGM_RENDER_IN_PROGRESS", "字幕成片正在排队或合成，请完成后再更改 BGM");
   }
 }
-function probeAudio(path: string): Promise<void> {
-  return new Promise((resolveProbe, reject) => {
-    const child = spawn(FFPROBE_EXECUTABLE, ["-v","error","-show_entries","stream=codec_type:stream_disposition=attached_pic:format=duration","-of","json",path],
-      { windowsHide: true });
-    let output = "", done = false;
-    const finish = (error?: Error) => { if (done) return; done = true; clearTimeout(timer); error ? reject(error) : resolveProbe(); };
-    const timer = setTimeout(() => { child.kill(); finish(new BgmError("BGM_PROBE_TIMEOUT","音频读取超时，请检查文件",422)); }, 15_000);
-    child.stdout.on("data", chunk => { output += String(chunk); });
-    child.on("error", () => finish(new BgmError("BGM_PROBE_FAILED","无法启动音频校验，请检查 FFprobe 配置",422)));
-    child.on("close", code => {
-      try {
-        const info = JSON.parse(output);
-        const duration = Number(info.format?.duration);
-        if (code !== 0 || !info.streams?.some((s: {codec_type:string}) => s.codec_type === "audio") ||
-          info.streams?.some((s: {codec_type:string;disposition?:{attached_pic?:number}}) => s.codec_type === "video" && !s.disposition?.attached_pic) || !Number.isFinite(duration) || duration <= 0) throw new Error();
-        finish();
-      } catch { finish(new BgmError("BGM_AUDIO_INVALID","文件不是有效的纯音频 BGM，请上传可播放的音频文件",422)); }
-    });
+async function probeAudio(path: string): Promise<void> {
+  return withMediaWork("bgm-probe", path, path, async () => {
+    let output: string;
+    try {
+      ({ stdout: output } = await captureObservedProcess(FFPROBE_EXECUTABLE,
+        ["-v","error","-show_entries","stream=codec_type:stream_disposition=attached_pic:format=duration","-of","json",path],
+        { timeoutMs: 15_000 }));
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "PROCESS_CANCELLED" || code?.startsWith("MEDIA_WORK_")) throw error;
+      if (code === "PROCESS_TIMEOUT" || code === "PROCESS_STALLED")
+        throw new BgmError("BGM_PROBE_TIMEOUT", "音频读取超时，请检查文件", 422);
+      if (code === "ENOENT" || code === "EACCES")
+        throw new BgmError("BGM_PROBE_FAILED", "无法启动音频校验，请检查 FFprobe 配置", 422);
+      throw new BgmError("BGM_AUDIO_INVALID", "文件不是有效的纯音频 BGM，请上传可播放的音频文件", 422);
+    }
+    try {
+      const info = JSON.parse(output), duration = Number(info.format?.duration);
+      if (!info.streams?.some((s: {codec_type:string}) => s.codec_type === "audio") ||
+        info.streams?.some((s: {codec_type:string;disposition?:{attached_pic?:number}}) => s.codec_type === "video" && !s.disposition?.attached_pic) || !Number.isFinite(duration) || duration <= 0) throw new Error();
+    } catch { throw new BgmError("BGM_AUDIO_INVALID", "文件不是有效的纯音频 BGM，请上传可播放的音频文件", 422); }
   });
 }
 export async function uploadAssemblyBgm(assemblyId: string, file: File) {

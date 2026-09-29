@@ -37,6 +37,9 @@ export type AssemblyAdvisorAnswer = {
   };
 };
 
+/** Keep adapter failures machine-readable all the way to the pipeline checkpoint. */
+export type AssemblyAdvisorFailure = { ok: false; error: string; code?: string; retryable?: boolean };
+
 export type AssemblyReviewCheck = {
   checked: boolean;
   status: "passed" | "issues" | "not-checked";
@@ -411,7 +414,7 @@ export async function askAssemblyAdvisor(
   assemblyId: string,
   message: string,
   options: { localImagePaths?: string[]; visualEvidenceNote?: string; profileId?: string; autoApplyRisky?: boolean } = {},
-): Promise<{ ok: true; answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] } | { ok: false; error: string }> {
+): Promise<{ ok: true; answer: AssemblyAdvisorAnswer; profileLabel?: string; messages: AssemblyAiMessage[] } | AssemblyAdvisorFailure> {
   const clean = message.trim();
   if (!clean) return { ok: false, error: "请输入要分析的剪辑问题" };
   const assembly = getAssembly(assemblyId);
@@ -426,7 +429,7 @@ export async function askAssemblyAdvisor(
       ? requested.id : getDrama(assembly.dramaId)?.enginePreferences["kernel.engine.assembly-director.text"],
   });
   const route = assertWorkflowProfileAllowed({ mode, capability: "text", profileId, channelLabel: "AI 总装导演" });
-  if (!route.ok) return { ok: false, error: route.error.message };
+  if (!route.ok) return { ok: false, error: route.error.message, code: route.error.code, retryable: false };
 
   const now = nowIso();
   run(
@@ -587,7 +590,7 @@ export async function askAssemblyAdvisor(
         "INSERT INTO assembly_ai_messages (id, assembly_id, role, content, payload_json, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)",
         newId("aim"), assemblyId, fallback, toJson({ reply: fallback, severity: "warning", suggestions: [] }), nowIso(),
       );
-      return { ok: false, error: invoked.error.message };
+      return { ok: false, error: invoked.error.message, code: invoked.error.code, retryable: invoked.error.retryable };
     }
     profileLabel = invoked.profileLabel;
     parsedAnswer = extractJson(invoked.text) ?? {
@@ -737,7 +740,7 @@ export async function runSafeAssemblyDirector(
   assemblyId: string,
   runKey: string,
   options: { profileId?: string; allowRisky?: boolean } = {},
-): Promise<{ ok: true; assembly: NonNullable<ReturnType<typeof getAssembly>>; summary: SafeDirectorRunSummary } | { ok: false; error: string }> {
+): Promise<{ ok: true; assembly: NonNullable<ReturnType<typeof getAssembly>>; summary: SafeDirectorRunSummary } | AssemblyAdvisorFailure> {
   const existing = get<{ status: string; result_json: string }>(
     "SELECT status, result_json FROM assembly_automation_runs WHERE run_key=? AND assembly_id=?",
     runKey, assemblyId,
@@ -807,9 +810,9 @@ export async function runSafeAssemblyDirector(
   if (!reviewed.ok) {
     run(
       "UPDATE assembly_automation_runs SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE run_key=?",
-      toJson({ code: "DIRECTOR_REVIEW_FAILED", message: reviewed.error }), nowIso(), nowIso(), runKey,
+      toJson({ code: reviewed.code ?? "DIRECTOR_REVIEW_FAILED", message: reviewed.error, retryable: reviewed.retryable }), nowIso(), nowIso(), runKey,
     );
-    return { ok: false, error: reviewed.error };
+    return reviewed;
   }
   const coverage = reviewed.answer.reviewCoverage;
   const expectedClipCount = assembly.clips.length;

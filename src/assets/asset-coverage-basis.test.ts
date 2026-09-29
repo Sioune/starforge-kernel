@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+
+const directory = mkdtempSync(join(tmpdir(), "starforge-coverage-basis-"));
+process.env.KERNEL_DATA_DIR = directory;
+const { db, get, run } = await import("../db.ts");
+const { createDrama, createEpisode, createShot, updateShot } = await import("../domain.ts");
+const { createAssetItem } = await import("./asset-items.ts");
+const { addShotAssetRef, removeShotAssetRef } = await import("./shot-refs.ts");
+const { planEpisodeMountingFromOutput, applyEpisodeMounting } = await import("./asset-mounting.ts");
+const { assetCoverageBasis, recordAssetCoverageBasis } = await import("./asset-coverage-basis.ts");
+const { assetDiscoveryInput, assetDiscoveryPlan } = await import("./runtime-asset-discovery.ts");
+const { writeAssetContinuity } = await import("./continuity-contract.ts");
+after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+
+function fixture() {
+  const drama = createDrama({ title: "清点证据范围" });
+  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "进入" });
+  const shot = createShot({ episodeId: episode.id, code: "SH001", title: "相见", prompt: "林岚走进客舱。" });
+  return { drama, episode, shot };
+}
+function fullPlan(episodeId: string) {
+  const result = planEpisodeMountingFromOutput(episodeId, JSON.stringify({ shots: [
+    { index: 1, characters: ["林岚"], props: [], locations: [] }], newEntities: [] }));
+  assert.ok(result.ok); return result.plan;
+}
+
+test("完整清点回执不随衍生提示词、批准进度或其他镜头失效，实际叙事与身份改动必须失效", () => {
+  const f = fixture();
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "LAN", entityName: "林岚",
+    itemType: "identity-face", title: "林岚面部" });
+  const ref = addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  assert.ok(ref.ok);
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown"); recordAssetCoverageBasis(f.shot.id, "test:inventory");
+  const signature = assetDiscoveryInput(f.shot.id, "check", "inventory").inputSignature;
+  updateShot(f.shot.id, { keyframePrompt: "润色图像描述", videoPrompt: "润色视频描述", specJson: '{"autoReview":{"pending":true}}' });
+  run("UPDATE asset_items SET status='approved' WHERE id=?", item.id);
+  createShot({ episodeId: f.episode.id, code: "SH002", title: "另一镜", prompt: "另一间房" });
+  createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "B", entityName: "无关物品", itemType: "prop-master", title: "另一镜道具" });
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+  assert.equal(assetDiscoveryInput(f.shot.id, "check", "inventory").inputSignature, signature);
+  for (const mutation of [
+    () => updateShot(f.shot.id, { prompt: "林岚接过钥匙。" }),
+    () => updateShot(f.shot.id, { specJson: '{"firstFrame":"林岚与医生站在窗前"}' }),
+    () => run("UPDATE asset_items SET entity_name='医生' WHERE id=?", item.id),
+    () => run("UPDATE asset_items SET spec_json=? WHERE id=?", writeAssetContinuity("{}", { aliases: ["老医生"], distinctFrom: [], locks: [] }), item.id),
+    () => run("UPDATE asset_items SET status='archived' WHERE id=?", item.id),
+    () => removeShotAssetRef(f.shot.id, ref.ref.id),
+  ]) {
+    mutation(); assert.equal(assetCoverageBasis(f.shot.id), "stale");
+    recordAssetCoverageBasis(f.shot.id, "test:rechecked");
+  }
+});
+
+test("另一镜改稿不废弃本镜在途完整清点，应用仅补当前镜且不认证其他镜", () => {
+  const f = fixture();
+  const next = createShot({ episodeId: f.episode.id, code: "SH002", title: "另一镜", prompt: "灯暗" });
+  const input = assetDiscoveryInput(f.shot.id, "旧镜补全", "inventory");
+  updateShot(next.id, { prompt: "灯亮" });
+  const plan = assetDiscoveryPlan(input, { decision: "mount", reason: "人物明确出场", entities: [
+    { kind: "character", name: "林岚", quote: "林岚走进客舱。", visual: "已确认人物形象", reason: "本镜可见" }] });
+  assert.ok(plan.ok); applyEpisodeMounting(plan.plan);
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+  assert.equal(assetCoverageBasis(next.id), "unknown");
+});
+
+test("清点回执与资产挂载同事务：回执落库失败时草稿和引用全部回滚", () => {
+  const f = fixture(), plan = fullPlan(f.episode.id);
+  db.exec(`CREATE TRIGGER reject_inventory BEFORE INSERT ON shot_asset_coverage
+    WHEN NEW.shot_id='${f.shot.id}' BEGIN SELECT RAISE(ABORT, 'inventory-write-failed'); END`);
+  try { assert.throws(() => applyEpisodeMounting(plan), /inventory-write-failed/); }
+  finally { db.exec("DROP TRIGGER reject_inventory"); }
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM asset_items WHERE drama_id=?", f.drama.id)!.n, 0);
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM shot_asset_refs WHERE shot_id=?", f.shot.id)!.n, 0);
+  applyEpisodeMounting(plan); assert.equal(assetCoverageBasis(f.shot.id), "current");
+});

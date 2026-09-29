@@ -7,7 +7,7 @@ import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Asset,
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { getKeyframeImageQc, keyframeQcAccepted } from "./keyframe-image-qc.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 
 export type SceneRelationMode = "continuous" | "same-location" | "new-scene" | "review";
 export type SceneRelation = {
@@ -198,6 +198,7 @@ export async function lastPanelReference(asset: Asset): Promise<string> {
         "-vf", "crop=iw/2:ih/2:iw/2:ih/2", "-frames:v", "1", "-q:v", "2", "-y", temporary,
       ], { timeoutMs: 90_000 });
       if (!existsSync(temporary)) throw new Error("无法提取上一镜 Last：FFmpeg 没有输出图片");
+      assertMediaWorkCurrent();
       await rename(temporary, output);
       return output;
     } finally { await rm(temporary, { force: true }); }

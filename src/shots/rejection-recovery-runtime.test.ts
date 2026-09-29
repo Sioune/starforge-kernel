@@ -13,7 +13,7 @@ const { addRejection, approveAssetDesignBrief, approveAssetItem, createAssetItem
 const { createJob } = await import("../engine/runner.ts");
 const { getAdapter } = await import("../providers/adapters/index.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
-const { startEpisodePipeline } = await import("../pipeline/episode-pipeline.ts");
+const { startEpisodePipeline, getEpisodePipeline, pauseEpisodePipeline, cancelEpisodePipeline } = await import("../pipeline/episode-pipeline.ts");
 const { auditKeyframeRemediation, getRejectionRemediationCycle, remediationAssetReady, updateRejectionAssetRecovery } = await import("./rejection-remediation.ts");
 const { tickRejectionAssetRecoveries } = await import("./rejection-asset-recovery.ts");
 
@@ -59,7 +59,11 @@ function fixture(review = false) {
   return { drama, episode, shot, item, cycleId, assetId, imagePath, parentId: parent.job.id };
 }
 const reviewText = (pass: boolean) => JSON.stringify({ status: pass ? "pass" : "fail", score: pass ? 90 : 30,
-  issues: pass ? [] : ["木桌被错误画成石桌"], feedback: pass ? "" : "保持唯一木桌的木质结构与纹理", warnings: [] });
+  issues: pass ? [] : ["木桌被错误画成石桌"], feedback: pass ? "" : "保持唯一木桌的木质结构与纹理", warnings: [],
+  findings: pass ? [] : [{ ruleId: "ASSET_FORM", applicability: "applicable", condition: "已批准设定要求唯一木桌",
+    severity: "error", message: "木桌被错误画成石桌",
+    evidence: [{ sourceId: "image:1", location: "候选资产图的桌面与桌腿", observation: "可见石质结构而非已批准的木质结构" }],
+    expected: "保持已确认的木桌形制与材质", repair: { action: "correct-asset", instruction: "保持唯一木桌的木质结构与纹理" } }] });
 function successfulReview() {
   adapter.run = async () => ({ ok: true, output: { kind: "text", text: reviewText(true) } });
 }
@@ -204,7 +208,12 @@ test("后台非阻塞调度允许另一部剧在慢审核期间继续完成", as
     assert.equal(remediationAssetReady(first.item.id), false);
     assert.equal(remediationAssetReady(second.item.id), true);
   } finally {
-    release(); await firstDone;
+    release();
+    // A failed approval assertion must not leave the entire release verifier waiting forever.
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => reject(new Error("首个恢复任务未在释放审核后完成审批")), 2000);
+      firstDone.then(() => { clearTimeout(timeout); resolve(); }, error => { clearTimeout(timeout); reject(error); });
+    });
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 });
@@ -248,7 +257,7 @@ test("多个恢复周期共享同一资产时只有一个审核/审批执行者"
   assert.deepEqual({ reviews, approvals }, { reviews: 1, approvals: 1 });
 });
 
-test("设定任务技术失败从原步骤有限重试，不消耗图片质量预算；取消任务不复活", async () => {
+test("设定任务技术失败从原步骤退避重试，不消耗图片质量预算；取消任务不复活", async () => {
   const f = fixture();
   updateRejectionAssetRecovery(f.cycleId, { recovery: { wave: 1, itemId: f.item.id, phase: "brief", jobId: "old-brief" } });
   const methods: string[] = [];
@@ -275,6 +284,34 @@ test("设定任务技术失败从原步骤有限重试，不消耗图片质量�
   assert.equal(getRejectionRemediationCycle(f.cycleId)!.audit.assetRecovery!.lastError?.code, "ASSET_BRIEF_CANCELLED");
 });
 
+test("补资产审核连续五次超时后低频重审原候选，服务恢复自动批准，不转人工或重新生图", async () => {
+  const f = fixture(true); let reviews = 0, approvals = 0;
+  adapter.run = async () => {
+    reviews++;
+    return reviews <= 5 ? { ok: false, error: { code: "CODEX_TIMEOUT", message: "服务暂不可用", retryable: true } }
+      : { ok: true, output: { kind: "text", text: reviewText(true) } };
+  };
+  globalThis.fetch = async url => {
+    assert.ok(String(url).endsWith(`/${f.item.id}/approve`), "only approve original candidate, never generate");
+    approvals++; assert.ok(approveAssetItem(f.item.id, f.assetId).ok);
+    return Response.json({ ok: true });
+  };
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    await tickRejectionAssetRecoveries("http://fixture.local");
+    const cycle = getRejectionRemediationCycle(f.cycleId)!;
+    const recovery = cycle.audit.assetRecovery!;
+    assert.equal(cycle.status, "assets_pending"); assert.equal(recovery.technicalAttempts, attempt);
+    assert.equal(recovery.qualityAttempts ?? 0, 0); assert.equal(recovery.action, "retry-review");
+    if (attempt >= 3) assert.ok(Date.parse(recovery.nextCheckAt!) - Date.now() > 290_000);
+    await tickRejectionAssetRecoveries("http://fixture.local");
+    assert.equal(reviews, attempt, "not due: no repeated paid review"); assert.equal(approvals, 0);
+    updateRejectionAssetRecovery(f.cycleId, { recovery: { ...recovery, nextCheckAt: undefined } });
+  }
+  await tickRejectionAssetRecoveries("http://fixture.local");
+  assert.equal(reviews, 6); assert.equal(approvals, 1); assert.equal(remediationAssetReady(f.item.id), true);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.item.id)!.n, 0);
+});
+
 test("审核期间人工批准资产后，迟到的驳回结果不能撤回人工成果", async () => {
   const f = fixture(true);
   adapter.run = async () => {
@@ -287,4 +324,26 @@ test("审核期间人工批准资产后，迟到的驳回结果不能撤回人�
   assert.equal(writes, 0);
   assert.equal(remediationAssetReady(f.item.id), true);
   assert.equal(getRejectionRemediationCycle(f.cycleId)?.audit.assetRecovery?.qualityAttempts ?? 0, 0);
+});
+
+test("自动补资产保留原运行归属；审核期间暂停不审批，取消后不继续检查", async () => {
+  const f = fixture(true);
+  const pipeline = getEpisodePipeline(f.episode.id)!;
+  const request = JSON.parse(get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", f.parentId)!.input_json);
+  request.options.pipelineOwner = { pipelineId: pipeline.id, runId: pipeline.runId };
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), f.parentId);
+  let reviews = 0, writes = 0;
+  adapter.run = async () => {
+    reviews++; pauseEpisodePipeline(f.episode.id);
+    return { ok: true, output: { kind: "text", text: reviewText(true) } };
+  };
+  globalThis.fetch = async () => { writes++; return Response.json({ ok: true }); };
+  await tickRejectionAssetRecoveries("http://fixture.local");
+  assert.equal(writes, 0); assert.equal(reviews, 1); assert.equal(remediationAssetReady(f.item.id), false);
+  const snapshot = getRejectionRemediationCycle(f.cycleId)!;
+  await tickRejectionAssetRecoveries("http://fixture.local");
+  assert.deepEqual(getRejectionRemediationCycle(f.cycleId), snapshot);
+  cancelEpisodePipeline(f.episode.id);
+  await tickRejectionAssetRecoveries("http://fixture.local");
+  assert.equal(writes, 0); assert.equal(reviews, 1);
 });

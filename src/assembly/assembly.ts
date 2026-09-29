@@ -8,10 +8,11 @@ import {
 } from "../domain.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
+import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
-export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed";
+export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblyTransition = { type: "hard-cut" | "fade"; durationMs: number };
 
 /** 快节奏漫剧的总装基准速度；只用于新进入 EDL 的片段，不回写历史成片。 */
@@ -128,6 +129,8 @@ async function probeMedia(filePath: string): Promise<Probe> {
       audioCodec: audio?.codec_name,
     };
   } catch (error) {
+    const code = (error as { code?: string }).code;
+    if (code === "PROCESS_CANCELLED" || code?.startsWith("MEDIA_WORK_")) throw error;
     return { ok: false, error: String(error) };
   }
 }
@@ -818,6 +821,7 @@ export async function runQc(id: string): Promise<AssemblyQcReport | null> {
   };
   const currentSelectionVersion = listShots(row.episode_id).map((shot) => `${shot.id}:${selectedAssets(shot.id, "video")?.id ?? ""}`).join("|");
   if (currentSelectionVersion !== selectionVersion) throw new Error("ASSEMBLY_INPUT_CHANGED：QC 期间优选视频已更新，旧检查结果不写回新版");
+  assertMediaWorkCurrent();
   const saved = run(
     "UPDATE assemblies SET qc_json=?, status=?, updated_at=? WHERE id=? AND edl_json=? AND canvas_width=? AND canvas_height=? AND fps=?",
     toJson(report), report.ok ? "ready" : "draft", nowIso(), id, row.edl_json, row.canvas_width, row.canvas_height, row.fps,
@@ -828,23 +832,26 @@ export async function runQc(id: string): Promise<AssemblyQcReport | null> {
 }
 
 export async function queueAssemblyRender(id: string) {
+  captureMediaQueueOwner();
+  reconcileMediaQueueOwners("assembly-render");
   const assembly = getAssembly(id);
   if (!assembly) return { ok: false as const, error: "总装不存在" };
   const active = get<{ id: string }>(
-    "SELECT id FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running') LIMIT 1",
+    "SELECT id FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running','paused') LIMIT 1",
     id,
   );
   if (active) return { ok: true as const, render: get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", active.id)! };
   const qc = await runQc(id);
   if (!qc?.ok) return { ok: false as const, error: "QC 未通过：仍有缺失镜头或无效片段，不能正式渲染。" };
-  const concurrentlyQueued = get<RenderRow>("SELECT * FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running') LIMIT 1", id);
+  const owner = captureMediaQueueOwner();
+  const concurrentlyQueued = get<RenderRow>("SELECT * FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running','paused') LIMIT 1", id);
   if (concurrentlyQueued) return { ok: true as const, render: concurrentlyQueued };
   const renderId = newId("rnd");
   const source = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id)!;
   const sourceEdlHash = createHash("sha256").update(source.edl_json).digest("hex");
   run(
-    "INSERT INTO assembly_renders (id, assembly_id, status, source_edl_hash, created_at) VALUES (?, ?, 'queued', ?, ?)",
-    renderId, id, sourceEdlHash, nowIso(),
+    "INSERT INTO assembly_renders (id, assembly_id, status, source_edl_hash, created_at, business_owner_json) VALUES (?, ?, 'queued', ?, ?, ?)",
+    renderId, id, sourceEdlHash, nowIso(), owner,
   );
   run("UPDATE assemblies SET status='rendering', updated_at=? WHERE id=?", nowIso(), id);
   return { ok: true as const, render: get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", renderId)! };
@@ -1117,23 +1124,36 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
 }
 
 export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: string; status?: AssemblyRenderStatus }> {
-  const active = get<RenderRow>("SELECT * FROM assembly_renders WHERE status='running' LIMIT 1");
-  if (active) return { did: false };
+  reconcileMediaQueueOwners("assembly-render");
   const queued = get<RenderRow>(
     `SELECT * FROM assembly_renders WHERE status='queued'
+      AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+        AND m.kind='assembly-render' AND m.target_id=assembly_renders.assembly_id)
       ORDER BY priority DESC,
                CASE WHEN priority > 0 THEN prioritized_at END DESC,
                created_at ASC LIMIT 1`,
   );
   if (!queued) return { did: false };
   const startedAt = nowIso();
-  const claimed = run("UPDATE assembly_renders SET status='running', progress=0, started_at=? WHERE id=? AND status='queued'", startedAt, queued.id);
-  if (Number(claimed.changes) !== 1) return { did: false };
   try {
-    await withMediaWork("assembly-render", queued.assembly_id, queued.source_edl_hash,
-      async (progress) => { progress("渲染与完整解码校验"); await renderAssembly(queued.assembly_id, queued.id, startedAt); });
+    const rendered = await withQueuedMediaWork("assembly-render", queued.id, queued.assembly_id, queued.source_edl_hash,
+      async (progress) => {
+        // Acquire the persistent execution lease before exposing a running business row.
+        const claimed = run("UPDATE assembly_renders SET status='running', progress=0, started_at=? WHERE id=? AND status='queued' AND source_edl_hash=?", startedAt, queued.id, queued.source_edl_hash);
+        if (Number(claimed.changes) !== 1) return false;
+        progress("渲染与完整解码校验");
+        await renderAssembly(queued.assembly_id, queued.id, startedAt);
+        return true;
+      });
+    if (!rendered) return { did: false };
     return { did: true, renderId: queued.id, status: "succeeded" };
   } catch (error) {
+    const controlled = settleMediaQueueControl("assembly-render", queued.id, startedAt, error);
+    if (controlled) return { did: true, renderId: queued.id, status: controlled };
+    if ((error as { code?: string }).code === "MEDIA_WORK_BUSY") {
+      run("UPDATE assembly_renders SET status='queued',started_at=NULL WHERE id=? AND status='running' AND started_at=?", queued.id, startedAt);
+      return { did: true, renderId: queued.id, status: "queued" };
+    }
     const message = error instanceof Error ? error.message : String(error);
     const failed = run(
       "UPDATE assembly_renders SET status='failed', error_json=?, finished_at=? WHERE id=? AND status='running' AND started_at=?",
@@ -1147,15 +1167,17 @@ export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: s
 }
 
 /**
- * 服务重启时 FFmpeg 子进程句柄已经丢失，但数据库可能仍停在 running。
- * 将孤儿渲染退回队首；源视频和 EDL 都不改，重新执行仍只产生同一个渲染任务结果。
+ * 先由 recoverInterruptedMediaWork 核对执行器及子进程；仍有运行回执的目标不可重置。
+ * 无持有者的业务记录按原编号接回，保留源视频、EDL、排队时间与优先级。
  */
 export function recoverInterruptedAssemblyRenders(): number {
   const recovered = run(
     `UPDATE assembly_renders
         SET status='queued', progress=0, output_path=NULL, error_json=NULL,
             started_at=NULL, finished_at=NULL
-      WHERE status='running'`,
+      WHERE status='running'
+        AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+          AND m.kind='assembly-render' AND m.target_id=assembly_renders.assembly_id)`,
   );
   run(
     `UPDATE assemblies

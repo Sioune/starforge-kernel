@@ -555,6 +555,24 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
       <ErrorLine text={error} />
       <ErrorLine text={localError} />
       {note && <p className="hint" style={{ color: "#3ecf8e" }}>{note}</p>}
+      {data?.storyPreparationIssue && <div className="card" style={{ borderColor: "#8a6929" }}>
+        <h2>道具出场待确认 · 可在此处理</h2>
+        <p className="hint">{data.storyPreparationIssue.reason}</p>
+        <p className="hint">特批只解除所选分镜的道具剧情检查，不会发起付费生成，也不代替资产审核。共享资产有一处确认用途即可准备，其他镜头的剧情检查仍保留。</p>
+        {data.storyPreparationIssue.shots.map(shot => <div className="row" key={shot.shotId}>
+          <a href={`#/shot/${shot.shotId}`}>{shot.code} {shot.title}</a>
+          <button className="primary" disabled={Boolean(busy)} onClick={async () => {
+            setBusy("story-approval"); setLocalError(""); setNote("");
+            try {
+              await api.setPropContinuityApproval(shot.shotId, true);
+              await reload();
+              setNote(`${shot.code} 已人工特批，道具剧情检查已解除。请使用下方生成按钮继续；本次确认未提交生图。`);
+            } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+            finally { setBusy(""); }
+          }}>人工特批 {shot.code}，解除剧情拦截</button>
+        </div>)}
+        <button disabled={Boolean(busy)} onClick={() => { setLocalError(""); void reload(); }}>已在分镜页处理，重新检查</button>
+      </div>}
 
       {/* 依赖 */}
       <div className="card">

@@ -9,6 +9,7 @@ process.env.KERNEL_DATA_DIR = directory;
 const { db, get, run, toJson } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, updateShot } = await import("../domain.ts");
 const { createAssetItem, getAssetItem, assetPreparationWorkflow } = await import("../assets/asset-items.ts");
+const { episodeMountingInputSignature } = await import("../assets/asset-mounting.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { createJob } = await import("./runner.ts");
 const { api } = await import("../api.ts");
@@ -99,7 +100,7 @@ test("HTTP 业务 owner 栅栏在原流水线取消后拒绝迟到的新任务�
 function episodeResultJob(kind: "mount-assets" | "resplit") {
   const context = fixture(), { episode } = context;
   run("UPDATE episodes SET source_script=?,synopsis=? WHERE id=?", "苏昭宁站在门前，抬眼看向苏靖。苏昭宁：爹！", "苏昭宁寻找父亲苏靖。", episode.id);
-  const options = kind === "mount-assets" ? { taskRole: "asset-mount", mountingAttempt: 0 }
+  const options = kind === "mount-assets" ? { taskRole: "asset-mount", mountingAttempt: 0, mountingInputSignature: episodeMountingInputSignature(episode.id) }
     : { taskRole: "episode-resplit", resplitAttempt: 0, resplit: { minSeconds: 10, maxSeconds: 15, targetSeconds: 90 } };
   const queued = createJob({ capability: "text", targetType: "episode", targetId: episode.id, profileId: "text-codex-local",
     request: { prompt: "只读结果回归", options } });
@@ -109,6 +110,15 @@ function episodeResultJob(kind: "mount-assets" | "resplit") {
   const count = () => get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", episode.id)!.n;
   return { ...context, jobId: queued.job.id, path, count };
 }
+
+test("资产分析旧输入回执不被当成输出格式错误重试；必须改为重新分析最新分镜", async () => {
+  const { shot, path, count } = episodeResultJob("mount-assets");
+  updateShot(shot.id, { prompt: "人工改稿：此镜只出现苏靖，不再出现苏昭宁。" });
+  const result = await (await api.request(path, { method: "POST" })).json() as any;
+  assert.equal(result.status, "failed");
+  assert.equal(result.error.code, "MOUNTING_INPUT_CHANGED");
+  assert.equal(count(), 1, "never repair the obsolete prompt");
+});
 
 for (const kind of ["mount-assets", "resplit"] as const) {
   test(`${kind} GET 只查询；POST 并发修复一次；取消覆盖旧回执且禁止复活`, async () => {

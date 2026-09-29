@@ -1,4 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { startPolling } from "./polling.ts";
+import { useLatestRead } from "./use-latest-read.ts";
 import { api, type DistributionCandidate, type DistributionChannel, type DistributionPlatform, type DistributionTask, type DistributionTaskStatus } from "./api.ts";
 
 const STATUS_COPY: Record<DistributionTaskStatus, { label: string; tone: string; hint: string }> = {
@@ -146,18 +148,20 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
   const [copied, setCopied] = useState("");
   const [manualPostUrl, setManualPostUrl] = useState("");
   const [manualFeedback, setManualFeedback] = useState("");
+  const read = useLatestRead(`${dramaId}:${platform}`);
+  const selectedRef = useRef(selectedId);
+  selectedRef.current = selectedId;
 
-  const reload = async (preserveDraft = false, preferredSelectedId?: string) => {
+  const reload = async (preserveDraft = false, preferredSelectedId?: string, signal?: AbortSignal) => {
     if (!dramaId) return;
-    try {
-      const [channelResult, candidateResult, taskResult] = await Promise.all([
+    await read.run(() => Promise.all([
         api.distributionChannels(dramaId), api.distributionCandidates(dramaId, platform), api.distributionTasks(dramaId, platform),
-      ]);
+      ]), ([channelResult, candidateResult, taskResult]) => {
       setChannels(channelResult.channels);
       setCandidates(candidateResult.candidates);
       setTasks(taskResult.tasks);
       setError("");
-      const targetSelectedId = preferredSelectedId ?? selectedId;
+      const targetSelectedId = preferredSelectedId ?? selectedRef.current;
       // 请求切换平台时，旧请求可能比新请求更晚返回。即便发生这种竞态，也不
       // 允许旧平台任务进入当前平台编辑器并把按钮文案带回“快手”。
       const currentPlatformTasks = taskResult.tasks.filter((task) => task.platform === platform);
@@ -169,16 +173,16 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
         setSelectedId(nextSelected.id);
         if (!preserveDraft || nextSelected.id !== targetSelectedId) setDraft(taskToDraft(nextSelected));
       }
-    } catch (reason) {
+    }, reason => {
       setError(reason instanceof Error ? reason.message : String(reason));
-    }
+    }, signal);
   };
 
   useEffect(() => {
-    void reload(Boolean(selectedId));
-    const timer = window.setInterval(() => void reload(true), document.visibilityState === "hidden" ? 15_000 : 5_000);
-    return () => window.clearInterval(timer);
-  }, [dramaId, selectedId, platform]);
+    setSelectedId(""); selectedRef.current = ""; setDraft(null);
+    setTasks([]); setCandidates([]); setChannels([]); setError("");
+    return startPolling(signal => reload(true, undefined, signal), 5000);
+  }, [dramaId, platform]);
 
   const platformTasks = useMemo(() => tasks.filter((task) => task.platform === platform), [platform, tasks]);
   const selected = platformTasks.find((task) => task.id === selectedId) ?? null;

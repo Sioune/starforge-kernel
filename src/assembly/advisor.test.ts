@@ -88,3 +88,20 @@ test("DeepSeek 导演遵循项目组合的 32768 预算，不被固定 8192 覆�
   try { assert.equal((await askAssemblyAdvisor(created.assembly.id, "检查节奏")).ok, true); }
   finally { adapter.run = original; delete process.env.DIRECTOR_TEST_SECRET; }
 });
+
+test("导演调用保留供应商错误码和显式重试性，不把错误文案作为恢复判断", async () => {
+  upsertProfile({ id: "text-codex-local", label: "Codex", capability: "text", adapter: "codex-agent", enabled: true });
+  const drama = createDrama({ title: "导演技术错误", enginePreferences: { automationMode: "codex" } });
+  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "错误传播" });
+  const assembly = await createAssemblyFromEpisode(episode.id);
+  assert.ok(assembly.ok);
+  const adapter = getAdapter("codex-agent")!, original = adapter.run;
+  try {
+    for (const retryable of [true, false]) {
+      adapter.run = async () => ({ ok: false, error: { code: "PROVIDER_CUSTOM_FAILURE", message: "同样文案", retryable } });
+      const result = await askAssemblyAdvisor(assembly.assembly.id, `检查 ${retryable}`);
+      assert.equal(result.ok, false);
+      if (!result.ok) assert.deepEqual({ code: result.code, retryable: result.retryable }, { code: "PROVIDER_CUSTOM_FAILURE", retryable });
+    }
+  } finally { adapter.run = original; }
+});

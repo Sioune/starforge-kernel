@@ -1,5 +1,6 @@
 import type { AssetItem, AssetItemType } from "./asset-items.ts";
 import type { ProductionContract } from "../domain.ts";
+import { productionReviewRules } from "../workflow/review-rules.ts";
 
 export type AssetReviewContext = {
   projectTitle?: string;
@@ -28,7 +29,7 @@ const TYPE_RULES: Record<AssetItemType, string> = {
 /** Workflow/history metadata is not visual evidence. Keep unknown user visual fields. */
 const OPERATIONAL_KEYS = new Set([
   "assetPreparationWorkflow", "autoReview", "aiDesignProfile", "aiDesignUpdatedAt", "aiDesignFeedbackSignature",
-  "provenance", "来源", "三级分类", "warnings", "profileLabel", "createdAt", "updatedAt",
+  "provenance", "来源", "三级分类", "warnings", "profileLabel", "createdAt", "updatedAt", "formalAssetCorrection",
 ]);
 const LEGACY_MOUNTING_NOTES = [
   "由挂载分析自动创建，仅补齐提示词，未触发生图。请人工复核视觉描述后再生成。",
@@ -92,7 +93,7 @@ export function buildAssetReviewContract(
   ];
   return {
     version: "asset-review-v2", itemType: item.itemType, styleContext,
-    generationRules: [TYPE_RULES[item.itemType], styleRule,
+    generationRules: [productionReviewRules("asset-brief"), TYPE_RULES[item.itemType], styleRule,
       "操作流程备注不属于画面内容；按当前工作流完成设计，不在提示词中要求等待人工审批。明确的人工造型约束仍必须遵守。"].join("\n"),
     briefRubric: [...common,
       "设计稿需有稳定身份、美术方向、材质配色与本类型展示方式；正负提示词不得矛盾，不能以待补充或自行发挥代替可执行设定。",

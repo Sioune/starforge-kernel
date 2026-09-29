@@ -1,0 +1,46 @@
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { StrategyAuditInput } from "./keyframe-strategy-audit.ts";
+import { strategyReport } from "./fixtures/strategy-audit.ts";
+const directory = mkdtempSync(join(tmpdir(), "starforge-strategy-audit-"));
+process.env.KERNEL_DATA_DIR = directory;
+const { parseStrategyAudit, strategyAuditRequest } = await import("./keyframe-strategy-audit.ts");
+const { db } = await import("../db.ts");
+after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+
+const input: StrategyAuditInput = { confirmed: "通风口逐格关闭，末格保持关闭", before: ["终端独占画面"],
+  after: ["斜侧中景，终端与完全关闭的风口同框"], references: "已有客舱参考", issues: [{ id: "F1", description: "末格风口不可辨" }] };
+test("独立策略请求要求逐义比较，不把同义词或自夸当作改变，不自动回写", () => {
+  const request = strategyAuditRequest(input);
+  for (const text of ["换同义词", "不生成新剧情", "before:1", "after:1", "末格风口不可辨", "已有客舱参考"]) assert.ok(request.prompt.includes(text));
+  assert.equal(request.options?.autoApplyPrompt, false);
+  assert.equal(request.options?.taskRole, "keyframe-strategy-audit");
+  for (const verdict of ["changed", "equivalent", "conflict", "uncertain"] as const)
+    assert.equal(parseStrategyAudit(JSON.stringify(strategyReport(input, verdict)), input).verdict, verdict);
+});
+test("变化结论必须覆盖原问题且不违反剧情，伪造引用或自相矛盾作为技术异常", () => {
+  const valid = strategyReport(input);
+  const bad = [
+    { ...valid, changes: [] },
+    { ...valid, coverage: [] },
+    { ...valid, invariants: valid.invariants.slice(0, 2) },
+    { ...valid, invariants: valid.invariants.map(i => ({ ...i, status: "uncertain" })) },
+    { ...valid, invariants: valid.invariants.map(i => ({ ...i, evidence: i.evidence.slice(1) })) },
+    { ...valid, changes: [{ ...valid.changes[0], after: { source: "after:9", quote: "凭空引用" } }] },
+    { ...valid, changes: [{ ...valid.changes[0], issueIds: ["F2"] }] },
+    { ...valid, coverage: [{ ...valid.coverage[0], status: "unaddressed" }] },
+    { ...valid, verdict: "equivalent" },
+    { ...valid, verdict: "conflict" },
+  ];
+  for (const report of bad) assert.throws(() => parseStrategyAudit(JSON.stringify(report), input), /重规划对照报告无效/);
+  assert.throws(() => parseStrategyAudit("truncated {", input));
+});
+test("同义改写的独立否决保留为 equivalent，相同引文不能伪造通过", () => {
+  const synonyms = { ...input, before: ["终端独占画面"], after: ["画面中只看见终端"] };
+  assert.equal(parseStrategyAudit(JSON.stringify(strategyReport(synonyms, "equivalent")), synonyms).verdict, "equivalent");
+  const identical = { ...input, before: ["终端，独占画面。"], after: ["终端独占画面"] };
+  assert.throws(() => parseStrategyAudit(JSON.stringify(strategyReport(identical)), identical), /相同引文/);
+});

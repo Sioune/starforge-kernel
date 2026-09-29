@@ -52,6 +52,9 @@ export function ensureProjectDirectories(dramaId: string) {
 }
 
 export const db = new DatabaseSync(join(DATA_DIR, "kernel.sqlite"));
+// Startup has not accepted requests yet. A second process may still be committing
+// a checkpoint: allow a bounded wait before treating migration as failed.
+db.exec("PRAGMA busy_timeout = 5000");
 db.exec("PRAGMA journal_mode = WAL");
 db.exec("PRAGMA foreign_keys = ON");
 db.exec(readFileSync(join(here, "schema.sql"), "utf8"));
@@ -116,6 +119,17 @@ function ensureColumn(table: string, column: string, ddl: string): void {
 // 密钥可以直接在界面里填；明文只落在本机 data/kernel.sqlite（已 gitignore），
 // 接口永不回传原值，只回传"是否已设置"和掩码。
 ensureColumn("provider_profiles", "secret_value", "secret_value TEXT");
+ensureColumn("automation_run_observations", "observation_version", "observation_version INTEGER NOT NULL DEFAULT 1");
+ensureColumn("automation_recovery_observations", "resolution_job_id", "resolution_job_id TEXT");
+ensureColumn("media_work_runs", "child_processes_json", "child_processes_json TEXT NOT NULL DEFAULT '[]'");
+for (const table of ["assembly_renders", "assembly_subtitle_tracks", "assembly_recaps"]) {
+  ensureColumn(table, "business_owner_json", "business_owner_json TEXT");
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_business_owner ON ${table}
+    (CASE WHEN json_valid(business_owner_json) THEN json_extract(business_owner_json,'$.pipelineId') END, status)
+    WHERE business_owner_json IS NOT NULL`);
+  db.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_owned_pending ON ${table}(status)
+    WHERE business_owner_json IS NOT NULL AND status IN ('queued','running','paused')`);
+}
 
 // 剧集导入用到的来源字段：保留原始剧本与梗概，便于后续拆分镜和回溯
 ensureColumn("episodes", "synopsis", "synopsis TEXT NOT NULL DEFAULT ''");
@@ -375,6 +389,9 @@ ensureColumn("distribution_tasks", "platform_options_json", "platform_options_js
 
 installInputRevision(db);
 installPendingAuditIndex(db);
+// Do not retain the startup timeout on the synchronous request-path connection.
+// Absorb brief cross-process commits, but surface persistent locks to callers.
+db.exec("PRAGMA busy_timeout = 100");
 
 export function nowIso(): string {
   return new Date().toISOString();

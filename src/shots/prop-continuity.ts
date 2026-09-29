@@ -4,6 +4,7 @@ import { fromJson, get, newId, nowIso, run, toJson, withReadContext, requestMemo
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { getAssetItem, listAssetItems, referencingShots } from "../assets/asset-items.ts";
 import { listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
+import { readAssetContinuity } from "../assets/continuity-contract.ts";
 import { getKeyframeImageQc } from "./keyframe-image-qc.ts";
 import { sceneRelation } from "./scene-continuity.ts";
 import { PROP_STATES, type PropState, type PropPanel } from "./prop-state-evidence.ts";
@@ -146,34 +147,61 @@ function verifiedOrigin(shot: Shot | undefined, name: string, previous: boolean)
 
 /** 只对具有明确状态因果的道具做硬判断；来源剧本提及不等于视觉上已经建立。 */
 export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string },
-  options?: { includeApproved?: boolean }): PropContinuityFinding[] {
+  options?: { includeApproved?: boolean; additionalPropNames?: string[] }): PropContinuityFinding[] {
   return withReadContext(() => {
     if (!options?.includeApproved && propContinuityApproval(shotId).approved) return [];
-    return inspectPropContinuityRead(shotId, draft);
+    return inspectPropContinuityRead(shotId, draft, options?.additionalPropNames);
   });
 }
 
-function inspectPropContinuityRead(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string }): PropContinuityFinding[] {
+function propStateNeeds(shot: Shot, name: string, draft?: { imagePrompt?: string; videoPrompt?: string }, aliases: string[] = []) {
+  const video = draft?.videoPrompt ?? shot.videoPrompt;
+  const names = [name, ...aliases];
+  const fall = names.some(n => hasStateAction(video, n, FALL));
+  const groundedFirst = names.some(n => hasStateAction(shot.keyframePanels[0]?.description ?? "", n, GROUND)
+    || hasStateAction(firstVideoSegment(video), n, GROUND)
+    || Boolean(draft?.imagePrompt && hasStateAction(draft.imagePrompt.split(/右上（|右上\(/u)[0] ?? "", n, GROUND)));
+  return { fall, groundedFirst };
+}
+
+/** Only the checkpoint's finding reasons, not the UI's downstream editing plan, are
+ * cached. Return the actual prior image whose observations can change those reasons. */
+export function propCheckpointEvidenceSource(shotId: string): { catalogDramaId?: string; previousShotId?: string } {
+  if (propContinuityApproval(shotId).approved) return {};
+  const shot = getShot(shotId), episode = shot && getEpisode(shot.episodeId);
+  if (!shot || !episode) return {};
+  const needsEvidence = listAssetItems({ dramaId: episode.dramaId, kind: "prop" }).some(item => {
+    const name = item.entityName.trim();
+    if (item.status === "archived" || name.length < 2) return false;
+    const needs = propStateNeeds(shot, name, undefined, readAssetContinuity(item.specJson).aliases);
+    return needs.fall || needs.groundedFirst;
+  });
+  if (!needsEvidence) return { catalogDramaId: episode.dramaId };
+  const shots = listShots(episode.id), index = shots.findIndex(candidate => candidate.id === shot.id);
+  const previous = index > 0 ? shots[index - 1] : undefined;
+  return { catalogDramaId: episode.dramaId,
+    previousShotId: previous && inheritsPropTimeline(shot, previous) ? previous.id : undefined };
+}
+
+function inspectPropContinuityRead(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string }, additionalPropNames: string[] = []): PropContinuityFinding[] {
   const shot = getShot(shotId);
   const episode = shot ? getEpisode(shot.episodeId) : undefined;
   if (!shot || !episode) return [];
   const shots = listShots(episode.id);
   const index = shots.findIndex((candidate) => candidate.id === shot.id);
   const adjacent = index > 0 ? shots[index - 1] : undefined;
-  const names = [...new Set(listAssetItems({ dramaId: episode.dramaId, kind: "prop" })
-    .filter((item) => item.status !== "archived")
-    .map((item) => item.entityName.trim()).filter((name) => name.length >= 2))];
+  const items = listAssetItems({ dramaId: episode.dramaId, kind: "prop" }).filter(item => item.status !== "archived");
+  const names = [...new Set([...items
+    .map((item) => item.entityName.trim()), ...additionalPropNames.map(name => name.trim())].filter((name) => name.length >= 2))];
   const results: PropContinuityFinding[] = [];
   const video = draft?.videoPrompt ?? shot.videoPrompt;
   const firstSegment = firstVideoSegment(video);
   let previous: Shot | undefined;
   let previousResolved = false;
   for (const name of names) {
-    const fall = hasStateAction(video, name, FALL);
+    const aliases = items.filter(item => item.entityName.trim() === name).flatMap(item => readAssetContinuity(item.specJson).aliases);
+    const { fall, groundedFirst } = propStateNeeds(shot, name, draft, aliases);
     const firstPanel = shot.keyframePanels[0]?.description ?? "";
-    const groundedFirst = hasStateAction(firstPanel, name, GROUND)
-      || hasStateAction(firstSegment, name, GROUND)
-      || (draft?.imagePrompt ? hasStateAction(draft.imagePrompt.split(/右上（|右上\(/u)[0] ?? "", name, GROUND) : false);
     // No state transition for this prop: no image/QC/dependency traversal is needed.
     if (!fall && !groundedFirst) continue;
     if (!previousResolved) {
@@ -274,12 +302,15 @@ export function propContinuityLedger(shotId: string): PropContinuityLedger[] {
 export function propAssetStoryIssue(itemId: string): { shotIds: string[]; shotCodes: string[]; reason: string } | null {
   const item = getAssetItem(itemId);
   if (!item || item.kind !== "prop") return null;
+  // Only explicitly registered aliases are identities; never guess by substring
+  // (e.g. 密信 and 密报 may intentionally be different props).
+  const names = [item.entityName, ...readAssetContinuity(item.specJson).aliases].filter(Boolean);
   const unsupported = referencingShots(itemId).filter((ref) => {
     const shot = getShot(ref.shotId);
     if (!shot || propContinuityApproval(shot.id).approved) return false;
-    return !shot.prompt.includes(item.entityName)
-      && !shot.keyframePrompt.includes(item.entityName)
-      && !shot.keyframePanels.some((panel) => panel.description.includes(item.entityName))
+    return !names.some(name => shot.prompt.includes(name)
+      || shot.keyframePrompt.includes(name)
+      || shot.keyframePanels.some((panel) => panel.description.includes(name)))
       && !states(shot).some((entry) => entry.propName === item.entityName
         && entry.assetId === selectedAssets(shot.id, "image")?.id);
   });
@@ -287,10 +318,21 @@ export function propAssetStoryIssue(itemId: string): { shotIds: string[]; shotCo
     reason: `「${item.entityName}」已挂载到 ${unsupported.map((ref) => ref.code).join("、")}，但这些镜头的确认分镜/关键帧规划均未建立其出场；请先确认这是关键剧情道具还是误挂，再生成资产。` } : null;
 }
 
+/** Expose introduction-only blocks too: they have no fall/ground finding and may
+ * have no ledger entry, but must still have a visible human decision route. */
+export function propIntroductionIssues(shotId: string) {
+  return listShotAssetRefs(shotId).flatMap(ref => {
+    const issue = propAssetStoryIssue(ref.itemId);
+    return issue?.shotIds.includes(shotId) ? [{ itemId: ref.itemId,
+      propName: ref.item?.entityName ?? "", reason: issue.reason }] : [];
+  });
+}
+
 /** 共享道具只需有一个合法用途即可准备；冲突镜头仍由逐镜闸门拦截。
  * 不按同名实体跨镜封禁，更不能把被过滤掉的草稿计成已准备完成。 */
 export function propAssetPreparationIssue(itemId: string, shotIds?: Set<string>):
-  { code: "PROP_STORY_INTRODUCTION_UNCONFIRMED" | "PROP_STORY_CONTINUITY_BLOCKED"; reason: string } | null {
+  { code: "PROP_STORY_INTRODUCTION_UNCONFIRMED" | "PROP_STORY_CONTINUITY_BLOCKED"; reason: string;
+    shots: Array<{ shotId: string; code: string; title: string }> } | null {
   const item = getAssetItem(itemId);
   if (!item || item.kind !== "prop") return null;
   const refs = referencingShots(itemId).filter((ref) => !shotIds || shotIds.has(ref.shotId));
@@ -301,7 +343,8 @@ export function propAssetPreparationIssue(itemId: string, shotIds?: Set<string>)
   if (blocked.length < refs.length) return null;
   const hasUnsupported = blocked.some((ref) => unsupported.has(ref.shotId));
   return { code: hasUnsupported ? "PROP_STORY_INTRODUCTION_UNCONFIRMED" : "PROP_STORY_CONTINUITY_BLOCKED",
-    reason: `「${item.entityName}」在 ${blocked.map((ref) => ref.code).join("、")} 尚无经过确认的合法剧情用途；请先确认出场或落地依据，不能为了错误画面补造资产。` };
+    shots: blocked.map(ref => ({ shotId: ref.shotId, code: ref.code, title: ref.title })),
+    reason: `「${item.entityName}」在 ${blocked.map((ref) => ref.code).join("、")} 的出场名称或状态依据待确认。这是本系统的剧情检查，并非生图平台风控。可人工特批对应分镜，或在资产别名中登记确认过的同一实体名称后重新检查。` };
 }
 
 export function recordPreferredPropState(shotId: string, input: {

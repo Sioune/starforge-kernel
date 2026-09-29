@@ -10,7 +10,7 @@ import type { WorkerRequest } from "../providers/types.ts";
 import { composeKeyframeHandoff } from "./keyframe-refine.ts";
 import { sceneRelation } from "./scene-continuity.ts";
 import { panelsFromKeyframePrompt } from "./keyframe-panels.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 
 export type FirstFrameMode = "auto" | "reference-only" | "copy-last";
 export type FirstFramePlan = {
@@ -191,6 +191,7 @@ export async function applyFirstFrameToCandidate(shotId: string, baseAssetId: st
       toJson({ prompt: "上一镜 Last → 本镜 First 本地像素替换", options: { taskRole: "keyframe-image", keyframeFirstFrameReuse: snapshot, firstFrameComposeKey: key },
         referenceImages: [{ role: "scene-handoff", path: snapshot.sourcePath, title: "上一镜优选总图（右下 Last）" }, { role: "keyframe-base", path: base.path, title: "本镜原总图（保留其余三格）" }] }),
       toJson({ kind: "file", path, mime: "image/png", width: composed.width, height: composed.height, raw: { keyframeFirstFrameReuse: evidence } }), at, at, at);
+    assertMediaWorkCurrent();
     const asset = createShotAsset({ id: assetId, dramaId: drama.id, shotId, kind: "image", mime: "image/png", path, bytes: bytes.length,
       width: composed.width, height: composed.height, sha256 });
     run("UPDATE assets SET job_id=? WHERE id=?", jobId, assetId);

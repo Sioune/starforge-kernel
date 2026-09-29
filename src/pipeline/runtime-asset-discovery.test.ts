@@ -1,0 +1,661 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, afterEach, test } from "node:test";
+
+const directory = mkdtempSync(join(tmpdir(), "starforge-runtime-discovery-"));
+process.env.KERNEL_DATA_DIR = directory;
+const { db, get, all, run, toJson, newId } = await import("../db.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, getShot } = await import("../domain.ts");
+const { createAssetItem, listAssetItems, getAssetItem } = await import("../assets/asset-items.ts");
+const { listShotAssetRefs, addShotAssetRef } = await import("../assets/shot-refs.ts");
+const { assetDiscoveryInput, parseAssetDiscovery, assetDiscoveryPlan, assetDiscoveryRequest } = await import("../assets/runtime-asset-discovery.ts");
+const { applyEpisodeMounting, planEpisodeMountingFromOutput } = await import("../assets/asset-mounting.ts");
+const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
+const { createJob } = await import("../engine/runner.ts");
+const { getProfile, upsertProfile } = await import("../providers/registry.ts");
+const { jobBusinessOwnerDisposition } = await import("../engine/job-business-owner.ts");
+(await import("../providers/seed.ts")).seedProfilesIfEmpty();
+const { startEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature, cancelEpisodePipeline,
+  pauseEpisodePipeline, resumeEpisodePipeline } = await import("./episode-pipeline.ts");
+afterEach(() => run("UPDATE episode_pipelines SET status='paused'"));
+after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+
+function fixture(name = "小满", known = false, dramaId?: string) {
+  const drama = dramaId ? { id: dramaId } : createDrama({ title: "运行中缺口", enginePreferences: { automationMode: "codex" } });
+  const episodeCount = get<{n:number}>("SELECT COUNT(*) n FROM episodes WHERE drama_id=?", drama.id)!.n;
+  const episode = createEpisode({ dramaId: drama.id, code: `E${String(episodeCount + 1).padStart(2, "0")}`, title: "进入客舱" });
+  const prompt = `${name}走进客舱，停在窗前。`;
+  const shot = createShot({ episodeId: episode.id, code: "SH001", title: "到来", prompt, keyframePrompt: "四格表现走入与停留" });
+  if (known) for (const itemType of ["identity-face", "stage-outfit"] as const)
+    createAssetItem({ dramaId: drama.id, kind: "character", entityCode: "XMAN", entityName: name, itemType, title: name });
+  startEpisodePipeline(episode.id, { executionMode: "end-to-end", textProfileId: "text-codex-local", autoReviewEnabled: false });
+  run("UPDATE episode_pipelines SET stage='generate-keyframes',state_json='{}' WHERE episode_id=?", episode.id);
+  return { drama, episode, shot, name, prompt };
+}
+function flag(f: ReturnType<typeof fixture>, candidateId = "original-candidate") {
+  const finding = { ruleId: "IDENTITY", applicability: "applicable", condition: "确认人物出场", severity: "error",
+    message: `${f.name}缺少身份参考`, evidence: [{ sourceId: "image:1", location: "左上", observation: "身份不可辨" }],
+    expected: "使用已确认身份", repair: { action: "correct-asset", instruction: `核对${f.name}的参考缺口` } };
+  run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson({ keyframeHardFailure: {
+    shotId: f.shot.id, category: "人物身份", consecutive: 1, remediationSignature: keyframeInputSignature(getShot(f.shot.id)!),
+    repairEvidence: { sourceAssetId: candidateId, contractVersion: "production-review-v1", findings: [finding] },
+  } }), f.episode.id);
+}
+function checkpoint(id: string) {
+  const child = get<any>("SELECT * FROM episode_shot_pipelines WHERE episode_id=?", id);
+  const row = child ?? get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?", id)!;
+  return { ...row, table: child ? "episode_shot_pipelines" : "episode_pipelines", state: JSON.parse(row.state_json) };
+}
+async function step() {
+  await tickEpisodePipelines("http://discovery-test.local");
+  const deadline = Date.now() + 4000;
+  while (getPipelineExecutionSnapshot().lanes.some(l => l.active) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(getPipelineExecutionSnapshot().lanes.every(l => !l.active));
+}
+const report = (name: string, quote: string, kind = "character") => ({ decision: "mount", reason: "确认画面明确出场，需要稳定参考",
+  entities: [{ name, kind, quote, reason: "本镜可见", visual: `${name}沿用确认造型，设计具体外形` }] });
+function finish(id: string, value: unknown) {
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: typeof value === "string" ? value : toJson(value) }), id);
+}
+function due(row: ReturnType<typeof checkpoint>) {
+  row.state.recoveryIssues[row.state.activeRecoveryKey].nextCheckAt = "2000-01-01T00:00:00Z";
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+}
+function count(shotId: string, capability = "text") {
+  return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
+}
+
+async function formalFixture() {
+  const f = fixture("清禾", true);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) {
+    const path = join(directory, `${item.id}.png`); writeFileSync(path, "formal original");
+    const asset = createShotAsset({ dramaId: f.drama.id, shotId: f.shot.id, kind: "image", mime: "image/png", path, bytes: 15, sha256: item.id });
+    run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?", item.id, asset.id);
+    run("UPDATE asset_items SET status='approved',approved_asset_id=?,prompt='固定圆脸，黑色长发，白色长袍' WHERE id=?", asset.id, item.id);
+    assert.ok(addShotAssetRef({ shotId: f.shot.id, itemId: item.id }).ok);
+  }
+  const path = join(directory, `${f.shot.id}.png`); writeFileSync(path, "failed candidate");
+  const candidate = createShotAsset({ dramaId: f.drama.id, shotId: f.shot.id, kind: "image", mime: "image/png", path, bytes: 16, sha256: f.shot.id });
+  flag(f, candidate.id); await step(); await step();
+  const row = checkpoint(f.episode.id);
+  assert.ok(row.state.assetDiscovery?.input.formal?.visualAvailable);
+  const proposal = { decision: "correct-asset", reason: "原图脸型与确认契约不一致", entities: [],
+    corrections: row.state.assetDiscovery.input.formal.assets.map((a: any) => ({ itemId: a.itemId, assetId: a.assetId,
+      ruleId: "ASSET_FORM", quote: "固定圆脸", location: "原图面部", observation: "原图呈细长脸", instruction: "恢复固定圆脸，不改变原服装发型" })) };
+  const audit = (approved = true) => ({ approved, reason: approved ? "原图确实需要恢复确认脸型" : "原图是正确的，分镜提示词没有明确遵循面部参考",
+    checks: proposal.corrections.map((c: any) => ({ itemId: c.itemId, assetId: c.assetId, valid: approved, evidence: "逐项对照原图面部与固定圆脸契约" })) });
+  finish(row.active_job_id, proposal); await step();
+  const pending = checkpoint(f.episode.id);
+  assert.ok(pending.state.assetDiscovery.proposalJobId);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2, "仅提案不建修订资产");
+  const request = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", pending.active_job_id).input_json);
+  assert.equal(request.options.taskRole, "formal-asset-correction-audit");
+  assert.equal(request.referenceImages.length, 3);
+  return { ...f, candidate, proposal, audit, pending };
+}
+
+test("正式纠形独立审核截断只重试原审核；通过后进入准备，关自动审核仍需验收修订资产", async () => {
+  const f = await formalFixture();
+  finish(f.pending.active_job_id, "truncated"); await step();
+  const broken = checkpoint(f.episode.id);
+  assert.equal(broken.state.assetDiscovery.invalidJobId, f.pending.active_job_id);
+  due(broken); await step();
+  const retried = checkpoint(f.episode.id);
+  assert.notEqual(retried.active_job_id, f.pending.active_job_id);
+  assert.deepEqual(retried.state.assetDiscovery.proposal, f.proposal);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  finish(retried.active_job_id, f.audit()); await step();
+  const prepared = checkpoint(f.episode.id);
+  assert.equal(prepared.stage, "prepare-assets");
+  assert.equal(prepared.state.assetRepair.returnStage, "generate-keyframes");
+  assert.equal(prepared.state.assetDiscovery, undefined);
+  const ids = prepared.state.assetRepair.itemIds as string[];
+  assert.equal(ids.length, 2); assert.ok(ids.every(id => getAssetItem(id)!.status === "draft"));
+  const { getAdapter } = await import("../providers/adapters/index.ts");
+  const adapter = getAdapter("codex-agent")!, previous = adapter.run, previousFetch = globalThis.fetch;
+  let briefReviews = 0, imageReviews = 0, approvals = 0;
+  adapter.run = async (_ctx, request) => {
+    const role = String(request.options?.taskRole);
+    assert.equal(role, "workflow-auto-review");
+    assert.match(request.prompt, /correctionRequirements/);
+    assert.match(request.prompt, /恢复固定圆脸，不改变原服装发型/);
+    if (request.referenceImages?.length) imageReviews++;
+    else briefReviews++;
+    return { ok: true, output: { kind: "text", text: toJson({ status: "pass", score: 95, issues: [], feedback: "", warnings: [], findings: [] }) } };
+  };
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const jobMatch = /\/api\/jobs\/([^/]+)$/u.exec(path);
+    if (jobMatch) {
+      const job = get<any>("SELECT * FROM jobs WHERE id=?", jobMatch[1]!);
+      return Response.json({ ok: true, job: { id: job.id, status: job.status, output: JSON.parse(job.output_json) } });
+    }
+    const match = /\/api\/asset-items\/([^/]+)\/(design-brief|generate|approve)/u.exec(path); assert.ok(match, path);
+    const [, itemId, action] = match; assert.ok(ids.includes(itemId!));
+    if (action === "design-brief") return Response.json({ ok: true, mode: "immediate", result: { prompt: "恢复固定圆脸，不改变原服装发型", negativePrompt: "水印", warnings: [] } });
+    if (action === "generate") {
+      const path = join(directory, `${itemId}.png`); writeFileSync(path, "corrected fixture");
+      const asset = createShotAsset({ dramaId: f.drama.id, shotId: f.shot.id, kind: "image", mime: "image/png", path, bytes: 17, sha256: itemId! });
+      run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?", itemId!, asset.id);
+      const id = newId("job");
+      run(`INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,output_json,created_at)
+        VALUES(?,?,'image','image-codex-local','{}','asset-item',?,'{}','succeeded',?,?)`, id, f.drama.id, itemId!, toJson({ kind: "image", assetId: asset.id }), new Date().toISOString());
+      return Response.json({ ok: true, job: { id } });
+    }
+    approvals++;
+    const body = JSON.parse(String(init?.body));
+    run("UPDATE asset_items SET status='approved',approved_asset_id=? WHERE id=?", body.assetId, itemId!);
+    return Response.json({ ok: true });
+  };
+  try { for (let i = 0; i < 18 && checkpoint(f.episode.id).stage === "prepare-assets"; i++) await step(); }
+  finally { adapter.run = previous; globalThis.fetch = previousFetch; }
+  assert.equal(checkpoint(f.episode.id).stage, "generate-keyframes", toJson(checkpoint(f.episode.id)));
+  assert.equal(briefReviews, 2); assert.equal(imageReviews, 2); assert.equal(approvals, 2);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
+test("正式纠形独立否决回到文字重规划，不新建资产、不继续抽图", async () => {
+  const f = await formalFixture();
+  finish(f.pending.active_job_id, f.audit(false)); await step();
+  const row = checkpoint(f.episode.id);
+  assert.equal(row.state.assetDiscovery, undefined);
+  assert.match(row.state.keyframeBlocks[f.shot.id].reason, /原图是正确/);
+  assert.equal(row.state.keyframeBlocks[f.shot.id].repairEvidence, undefined);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("独立纠形审核的暂停及人工改稿隔离迟到回执", async () => {
+  const f = await formalFixture();
+  pauseEpisodePipeline(f.episode.id);
+  finish(f.pending.active_job_id, f.audit()); await step();
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  resumeEpisodePipeline(f.episode.id);
+  run("UPDATE shots SET prompt='清禾独自走出客舱，已经人工改稿' WHERE id=?", f.shot.id);
+  await step();
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  assert.equal(checkpoint(f.episode.id).state.assetDiscovery, undefined);
+});
+
+test("正式修订切换到无视觉模式不能沿用关闭审核政策直接批准", async () => {
+  const f = await formalFixture();
+  finish(f.pending.active_job_id, f.audit()); await step();
+  const row = checkpoint(f.episode.id);
+  const item = getAssetItem(row.state.assetRepair.itemIds[0])!;
+  const { auditAssetImage } = await import("./episode-pipeline.ts");
+  await assert.rejects(auditAssetImage({ ...JSON.parse(row.config_json), automationMode: "deepseek", autoReviewEnabled: false }, item, f.candidate.path),
+    (error: any) => error.code === "FORMAL_ASSET_VISUAL_REQUIRED");
+  assert.equal(getAssetItem(item.id)!.status, "draft");
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+function emptyInventory(f: ReturnType<typeof fixture>) {
+  run("UPDATE shots SET prompt='客舱空无一人' WHERE id=?", f.shot.id);
+  const planned = planEpisodeMountingFromOutput(f.episode.id, toJson({ shots: [{ index: 1, characters: [], locations: [], props: [] }], newEntities: [] }));
+  assert.ok(planned.ok); applyEpisodeMounting(planned.plan);
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+}
+
+test("无清点回执的旧镜头先清点，通道 A→B→A 只替换未执行分析且不复用取消任务", async () => {
+  const f = fixture("路由核对");
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  upsertProfile({ ...getProfile("text-codex-local")!, id: "text-codex-inventory-alternate" });
+  await step();
+  const original = checkpoint(f.episode.id);
+  assert.equal(original.state.assetDiscovery.input.purpose, "inventory");
+  const ids = [original.active_job_id];
+  for (const profileId of ["text-codex-inventory-alternate", "text-codex-local"]) {
+    pauseEpisodePipeline(f.episode.id);
+    const snapshot = get<any>("SELECT * FROM jobs WHERE id=?", ids.at(-1)!);
+    resumeEpisodePipeline(f.episode.id, { textProfileId: profileId });
+    assert.equal(checkpoint(f.episode.id).active_job_id, null);
+    assert.equal(checkpoint(f.episode.id).state.assetDiscovery, undefined);
+    await step(); const current = checkpoint(f.episode.id);
+    assert.ok(current.active_job_id); assert.ok(!ids.includes(current.active_job_id));
+    const created = get<any>("SELECT * FROM jobs WHERE id=?", current.active_job_id);
+    assert.equal(created.profile_id, profileId); assert.equal(created.status, "queued");
+    const cancelled = get<any>("SELECT * FROM jobs WHERE id=?", snapshot.id);
+    assert.equal(cancelled.status, "cancelled");
+    assert.equal(cancelled.input_json, snapshot.input_json);
+    assert.equal(cancelled.profile_snapshot_json, snapshot.profile_snapshot_json);
+    ids.push(current.active_job_id);
+    pauseEpisodePipeline(f.episode.id); resumeEpisodePipeline(f.episode.id, { textProfileId: profileId });
+    await step(); assert.equal(checkpoint(f.episode.id).active_job_id, current.active_job_id);
+  }
+  assert.equal(count(f.shot.id), 3); assert.equal(count(f.shot.id, "image"), 0);
+  finish(ids.at(-1)!, report(f.name, f.prompt)); await step();
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+  assert.equal(checkpoint(f.episode.id).stage, "prepare-assets");
+});
+
+test("已开始的清点任务切换通道后仍接回原结果，不重复提交文字或图片", async () => {
+  const f = fixture("原任务持有者"); await step();
+  const original = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='running',attempt=1 WHERE id=?", original.active_job_id);
+  const snapshot = get<any>("SELECT * FROM jobs WHERE id=?", original.active_job_id);
+  upsertProfile({ ...getProfile("text-codex-local")!, id: "text-codex-inventory-started" });
+  pauseEpisodePipeline(f.episode.id);
+  resumeEpisodePipeline(f.episode.id, { textProfileId: "text-codex-inventory-started" });
+  await step();
+  assert.equal(checkpoint(f.episode.id).active_job_id, original.active_job_id);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", original.active_job_id), snapshot);
+  finish(original.active_job_id, report(f.name, f.prompt)); await step();
+  assert.equal(checkpoint(f.episode.id).stage, "prepare-assets");
+  assert.equal(count(f.shot.id), 1); assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("确认剧情新增库中全无的人物，付费生图前自动重新清点，不等已有覆盖错误或图片否决", async () => {
+  const f = fixture("林岚"); emptyInventory(f);
+  run("UPDATE shots SET prompt=? WHERE id=?", f.prompt, f.shot.id);
+  assert.equal(assetCoverageBasis(f.shot.id), "stale");
+  await step();
+  const row = checkpoint(f.episode.id);
+  assert.equal(row.state.assetDiscovery.input.purpose, "inventory");
+  assert.equal(row.state.activeAction, "asset-discovery");
+  assert.deepEqual(row.state.assetDiscovery.input.mounted, []);
+  assert.equal(count(f.shot.id, "image"), 0);
+  finish(row.active_job_id, report(f.name, f.prompt)); await step();
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 2);
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+  assert.equal(checkpoint(f.episode.id).stage, "prepare-assets");
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("改稿后完整清点无新实体只分析一次，重复调度保持原生图任务", async () => {
+  const f = fixture(); emptyInventory(f);
+  run("UPDATE shots SET prompt='客舱空无一人，光线逐渐变暗' WHERE id=?", f.shot.id);
+  await step(); const row = checkpoint(f.episode.id);
+  finish(row.active_job_id, { decision: "covered", reason: "仅空景光线变化，没有需要新建或补挂的稳定实体", entities: [] });
+  await step(); assert.equal(assetCoverageBasis(f.shot.id), "current");
+  const originalFetch = globalThis.fetch; let submits = 0;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith("/generate")) {
+      submits++; assert.equal(JSON.parse(String(init?.body)).capability, "image");
+      const created = createJob({ capability: "image", targetType: "shot", targetId: f.shot.id,
+        profileId: "image-codex-local", request: { prompt: "确认的空景四格" } });
+      assert.ok(created.ok); return Response.json({ job: { id: created.job.id } });
+    }
+    const id = path.split("/").at(-1)!;
+    const job = get<any>("SELECT id,status FROM jobs WHERE id=?", id); assert.ok(job);
+    return Response.json({ job });
+  };
+  try { for (let i = 0; i < 4; i++) await step(); } finally { globalThis.fetch = originalFetch; }
+  assert.equal(count(f.shot.id), 1); assert.equal(submits, 1); assert.equal(count(f.shot.id, "image"), 1);
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+});
+
+test("已覆盖判定必须匹配挂载；局部补缺不能证明完整覆盖，登记别名变化使旧建议失效", () => {
+  const f = fixture("患者", true);
+  const inventory = assetDiscoveryInput(f.shot.id, "全量清点", "inventory");
+  const covered = { ...report(f.name, f.prompt), decision: "covered" };
+  assert.throws(() => parseAssetDiscovery(toJson(covered), inventory), /未完整挂载/);
+  assert.throws(() => parseAssetDiscovery(toJson({ decision: "covered", reason: "误放行", entities: [] }), assetDiscoveryInput(f.shot.id, "错误")), /绕过/);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  assert.equal(parseAssetDiscovery(toJson(covered), assetDiscoveryInput(f.shot.id, "全量清点", "inventory")).decision, "covered");
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  const input = assetDiscoveryInput(f.shot.id, "补缺"), delta = assetDiscoveryPlan(input, parseAssetDiscovery(toJson(report(f.name, f.prompt)), input));
+  assert.ok(delta.ok); applyEpisodeMounting(delta.plan);
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown", "局部补缺没有伪造整镜清点回执");
+  for (const item of listAssetItems({ dramaId: f.drama.id })) run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { aliases: ["病人"] } }), item.id);
+  run("UPDATE shots SET prompt='病人走进客舱' WHERE id=?", f.shot.id);
+  assert.equal(parseAssetDiscovery(toJson({ ...report("病人", "病人走进客舱"), decision: "covered" }),
+    assetDiscoveryInput(f.shot.id, "别名清点", "inventory")).decision, "covered", "registered alias refers to the same mounted identity");
+  const old = assetDiscoveryInput(f.shot.id, "缺口");
+  const proposed = parseAssetDiscovery(toJson(report("患者", "病人走进客舱")), old);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) run("UPDATE asset_items SET spec_json='{}' WHERE id=?", item.id);
+  const result = assetDiscoveryPlan(old, proposed); assert.equal(result.ok, false);
+  if (!result.ok) assert.equal(result.code, "ASSET_DISCOVERY_STALE");
+});
+
+test("完整清点中的暂停、续跑与再次改稿：复用原任务且不写入迟到版本", async () => {
+  const f = fixture(); emptyInventory(f);
+  run("UPDATE shots SET prompt='客舱仍无人，灯光渐暗' WHERE id=?", f.shot.id);
+  await step(); const row = checkpoint(f.episode.id);
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+  finish(row.active_job_id, { decision: "covered", reason: "无人空景", entities: [] });
+  await step(); assert.equal(assetCoverageBasis(f.shot.id), "stale");
+  run("UPDATE shots SET prompt='林岚走入客舱' WHERE id=?", f.shot.id);
+  run("UPDATE episode_pipelines SET status='running' WHERE episode_id=?", f.episode.id);
+  await step(); assert.equal(assetCoverageBasis(f.shot.id), "stale");
+  assert.equal(checkpoint(f.episode.id).state.assetDiscovery, undefined);
+  await step();
+  assert.notEqual(checkpoint(f.episode.id).active_job_id, row.active_job_id);
+  assert.equal(count(f.shot.id), 2); assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 0);
+});
+
+test("运行中未挂载草稿重新发现后复用挂载，自动返回准备资产，不新建重复实体", async () => {
+  const f = fixture("小满", true); await step();
+  const row = checkpoint(f.episode.id);
+  assert.equal(row.state.activeAction, "asset-discovery");
+  const request = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id).input_json);
+  assert.equal(request.options.taskRole, "runtime-asset-discovery");
+  assert.equal(request.options.autoApplyPrompt, false);
+  finish(row.active_job_id, report(f.name, f.prompt)); await step();
+  const resumed = checkpoint(f.episode.id);
+  assert.equal(resumed.stage, "prepare-assets");
+  assert.equal(resumed.state.assetRepair.returnStage, "generate-keyframes");
+  assert.equal(resumed.state.assetDiscovery, undefined);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 2);
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+for (const returnStage of ["generate-keyframes", "generate-videos", "write-keyframe-prompts", "write-video-prompts"]) test(`缺资产经完整准备返回 ${returnStage} 原检查点，不陷入重复提示词改写`, async () => {
+  const f = fixture("小满", returnStage !== "generate-keyframes");
+  if (returnStage === "generate-keyframes") {
+    flag(f); await step(); await step();
+    const row = checkpoint(f.episode.id);
+    assert.equal(row.state.activeAction, "asset-discovery");
+    finish(row.active_job_id, report(f.name, f.prompt)); await step();
+  } else {
+    // Establish an existing per-shot checkpoint, then simulate a reference becoming
+    // unavailable after this shot has already reached video generation.
+    await step();
+    const child = checkpoint(f.episode.id);
+    run("UPDATE jobs SET status='cancelled' WHERE id=?", child.active_job_id);
+    run("UPDATE episode_shot_pipelines SET stage=?,active_job_id=NULL,state_json='{}' WHERE id=?", returnStage, child.id);
+    for (const item of listAssetItems({ dramaId: f.drama.id })) assert.ok(addShotAssetRef({ shotId: f.shot.id, itemId: item.id }).ok);
+    run("UPDATE episode_pipelines SET stage=? WHERE episode_id=?", returnStage, f.episode.id);
+    const before = count(f.shot.id);
+    await step();
+    assert.equal(count(f.shot.id), before, "先补真实依赖，而不是重写同一份视频提示词");
+  }
+  assert.equal(checkpoint(f.episode.id).stage, "prepare-assets");
+  assert.equal(checkpoint(f.episode.id).state.assetRepair.returnStage, returnStage);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  const originalFetch = globalThis.fetch;
+  const generated: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const match = /\/api\/asset-items\/([^/]+)\/(design-brief|generate|approve)/u.exec(path);
+    assert.ok(match, path);
+    const [, itemId, action] = match;
+    if (action === "design-brief") return Response.json({ ok: true, mode: "immediate", result: { prompt: `${f.name}的稳定外形设定`, negativePrompt: "水印", warnings: [] } });
+    if (action === "generate") {
+      assert.equal(JSON.parse(getAssetItem(itemId!)!.specJson).assetPreparationWorkflow.status, "brief-approved");
+      const path = join(directory, `${itemId}.png`); writeFileSync(path, "fixture image");
+      const asset = createShotAsset({ dramaId: f.drama.id, shotId: f.shot.id, kind: "image", mime: "image/png", path, bytes: 13, sha256: itemId! });
+      run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?", itemId!, asset.id);
+      const id = newId("job"); generated.push(itemId!);
+      run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,output_json,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`, id, f.drama.id, "image", "image-codex-local", "{}", "asset-item", itemId!, "{}", "succeeded",
+        toJson({ kind: "image", assetId: asset.id }), new Date().toISOString());
+      return Response.json({ ok: true, job: { id } });
+    }
+    const body = JSON.parse(String(init?.body));
+    run("UPDATE asset_items SET status='approved',approved_asset_id=? WHERE id=?", body.assetId, itemId!);
+    return Response.json({ ok: true });
+  };
+  // Existing job reads are local read-only API projections, no provider calls.
+  const wrapped = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const match = /\/api\/jobs\/([^/]+)$/u.exec(String(url));
+    if (match) {
+      const job = get<any>("SELECT * FROM jobs WHERE id=?", match[1]!);
+      return Response.json({ ok: true, job: { id: job.id, status: job.status, output: JSON.parse(job.output_json) } });
+    }
+    return wrapped(url, init);
+  };
+  try { for (let i = 0; i < 15 && checkpoint(f.episode.id).stage === "prepare-assets"; i++) await step(); }
+  finally { globalThis.fetch = originalFetch; }
+  assert.equal(checkpoint(f.episode.id).stage, returnStage);
+  assert.equal(generated.length, 2);
+  assert.equal(new Set(generated).size, 2);
+  assert.ok(listShotAssetRefs(f.shot.id).every(ref => ref.ready));
+  assert.equal(count(f.shot.id, "image"), 0, "补依赖期间没有重复提交分镜图片");
+  assert.equal(count(f.shot.id, "video"), 0);
+});
+
+test("两集同时发现同一人物时复用同一组草稿；别名复用且只挂目标镜", () => {
+  const first = fixture("患者", true);
+  for (const item of listAssetItems({ dramaId: first.drama.id }))
+    run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { aliases: ["病人"] } }), item.id);
+  const second = fixture("病人", false, first.drama.id);
+  const a = assetDiscoveryInput(first.shot.id, "缺人物"), b = assetDiscoveryInput(second.shot.id, "缺人物");
+  for (const [input, f] of [[a, first], [b, second]] as const) {
+    const parsed = parseAssetDiscovery(toJson(report("患者", f.prompt)), input);
+    const plan = assetDiscoveryPlan(input, parsed); assert.ok(plan.ok);
+    assert.equal(plan.plan.shots.length, 1); applyEpisodeMounting(plan.plan);
+  }
+  assert.equal(listAssetItems({ dramaId: first.drama.id }).length, 2);
+  assert.deepEqual(listShotAssetRefs(first.shot.id).map(r => r.itemId).sort(), listShotAssetRefs(second.shot.id).map(r => r.itemId).sort());
+});
+
+test("两份全新实体方案在建库前同时完成，先后应用只创建一组共享资产", () => {
+  const first = fixture("林岚"), second = fixture("林岚", false, first.drama.id);
+  const plans = [first, second].map(f => {
+    const input = assetDiscoveryInput(f.shot.id, "缺少人物");
+    const planned = assetDiscoveryPlan(input, parseAssetDiscovery(toJson(report(f.name, f.prompt)), input));
+    assert.ok(planned.ok); return planned.plan;
+  });
+  assert.equal(applyEpisodeMounting(plans[0]!).createdItems, 2);
+  assert.equal(applyEpisodeMounting(plans[1]!).createdItems, 0);
+  assert.equal(listAssetItems({ dramaId: first.drama.id }).length, 2);
+  assert.deepEqual(listShotAssetRefs(first.shot.id).map(r => r.itemId).sort(), listShotAssetRefs(second.shot.id).map(r => r.itemId).sort());
+});
+
+test("报告必须引用确认分镜；未知道具坠落在创建资产之前被拦截", () => {
+  const f = fixture();
+  run("UPDATE shots SET keyframe_prompt='凤冠突然坠地' WHERE id=?", f.shot.id);
+  const input = assetDiscoveryInput(f.shot.id, "审核要求补凤冠");
+  assert.throws(() => parseAssetDiscovery(toJson(report("凤冠", "凤冠突然坠地", "prop")), input), /逐字出场依据/);
+  run("UPDATE shots SET prompt='凤冠突然坠地' WHERE id=?", f.shot.id);
+  const changed = assetDiscoveryInput(f.shot.id, "补道具");
+  const plan = assetDiscoveryPlan(changed, parseAssetDiscovery(toJson(report("凤冠", "凤冠突然坠地", "prop")), changed));
+  assert.equal(plan.ok, false); if (!plan.ok) assert.equal(plan.code, "ASSET_DISCOVERY_STORY_CONFLICT");
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 0);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  assert.ok(assetDiscoveryRequest(input).prompt.includes("衍生提示词"));
+});
+
+test("资产发现连续技术失败与截断累计退避，只重试原分析；暂停和改稿不应用旧结果", async () => {
+  const f = fixture("小满", true); await step();
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    let row = checkpoint(f.episode.id);
+    if (attempt % 2) run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "测试超时", retryable: true }), row.active_job_id);
+    else finish(row.active_job_id, "{truncated");
+    await step(); row = checkpoint(f.episode.id);
+    assert.equal(row.state.recoveryIssues[row.state.activeRecoveryKey].attempts.technical, attempt);
+    due(row); await step();
+    assert.equal(count(f.shot.id), attempt + 1);
+    assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  }
+  const row = checkpoint(f.episode.id);
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+  finish(row.active_job_id, report(f.name, f.prompt)); await step();
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  run("UPDATE shots SET prompt='人工改为无人客舱' WHERE id=?", f.shot.id);
+  run("UPDATE episode_pipelines SET status='running' WHERE episode_id=?", f.episode.id); await step();
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  assert.equal(checkpoint(f.episode.id).state.assetDiscovery, undefined);
+  assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(get<any>("SELECT COUNT(*) n FROM automation_recovery_observations WHERE run_id=? AND resolution_evidence IS NOT NULL", row.run_id)!.n, 0);
+});
+
+for (const legacy of [false, true]) test(`有效原报告才结清资产发现技术故障，${legacy ? "接回旧版遗失指针" : "重试派发不是成功"}`, async () => {
+  const f = fixture("小满", true); await step();
+  let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, "{truncated"); await step();
+  row = checkpoint(f.episode.id);
+  const key = row.state.activeRecoveryKey, input = row.state.assetDiscovery.input.inputSignature;
+  due(row); await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.state.recoveryIssues[key].status, "retry_at");
+  const originalReceipt = row.active_job_id;
+  if (legacy) {
+    delete row.state.activeRecoveryKey;
+    run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  }
+  assert.equal(get<any>("SELECT resolution_evidence FROM automation_recovery_observations WHERE run_id=? AND issue_key=?", row.run_id, key)!.resolution_evidence, null);
+  finish(originalReceipt, report(f.name, f.prompt)); await step();
+  row = checkpoint(f.episode.id);
+  assert.equal(row.stage, "prepare-assets");
+  const resolved = row.state.recoveryIssues[key];
+  assert.equal(resolved.status, "resolved"); assert.equal(resolved.inputVersion, input);
+  assert.equal(resolved.resolutionEvidence, "original-analysis-recovered");
+  assert.equal(resolved.resolutionJobId, originalReceipt); assert.equal(resolved.attempts.technical, 1);
+  const proof = get<any>("SELECT * FROM automation_recovery_observations WHERE run_id=? AND issue_key=?", row.run_id, key)!;
+  assert.equal(proof.resolution_job_id, originalReceipt); assert.equal(proof.resolution_evidence, "original-analysis-recovered");
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("连续超时每次只记一次并累计退避，恢复前不报告成功；新文本回执保留原问题身份", async () => {
+  const f = fixture(); await step();
+  let firstSeen = "", key = "";
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    let row = checkpoint(f.episode.id);
+    run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "超时", retryable: true }), row.active_job_id);
+    await step(); row = checkpoint(f.episode.id); key = row.state.activeRecoveryKey;
+    const issue = row.state.recoveryIssues[key];
+    firstSeen ||= issue.firstSeenAt;
+    assert.equal(issue.firstSeenAt, firstSeen); assert.equal(issue.attempts.technical, attempt);
+    assert.equal(issue.status, attempt >= 3 ? "waiting_provider" : "retry_at");
+    await step(); assert.equal(count(f.shot.id), attempt, "退避期不派发");
+    due(row); await step(); assert.equal(count(f.shot.id), attempt + 1);
+  }
+  let row = checkpoint(f.episode.id); finish(row.active_job_id, report(f.name, f.prompt)); await step();
+  row = checkpoint(f.episode.id);
+  assert.equal(row.state.recoveryIssues[key].attempts.technical, 4);
+  assert.equal(row.state.recoveryIssues[key].resolutionEvidence, "original-analysis-recovered");
+  assert.equal(row.state.recoveryIssues[key].firstSeenAt, firstSeen);
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("有效否决只恢复文字计算，不放行纠形；错任务回执不算技术恢复", async () => {
+  for (const mismatch of [false, true]) {
+    const f = await formalFixture();
+    finish(f.pending.active_job_id, "truncated"); await step();
+    let row = checkpoint(f.episode.id); const key = row.state.activeRecoveryKey;
+    due(row); await step(); row = checkpoint(f.episode.id);
+    if (mismatch) run("UPDATE jobs SET target_id=? WHERE id=?", newId("wrong-shot"), row.active_job_id);
+    finish(row.active_job_id, f.audit(false)); await step(); row = checkpoint(f.episode.id);
+    const proof = get<any>("SELECT * FROM automation_recovery_observations WHERE run_id=? AND issue_key=?", row.run_id, key)!;
+    assert.equal(proof.resolution_evidence, mismatch ? null : "original-analysis-recovered");
+    assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+    assert.equal(count(f.shot.id, "image"), 0);
+    if (mismatch) assert.match(row.error_json, /ASSET_DISCOVERY_RECEIPT_MISMATCH/);
+    else assert.equal(row.state.assetDiscoveryReports[f.shot.id].report.decision, "rewrite-prompt");
+    run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+  }
+});
+
+test("视频原任务仍在执行时，后来缺失的挂载不触发补图或重复提交", async () => {
+  const f = fixture("小满", true);
+  await step(); const child = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='cancelled' WHERE id=?", child.active_job_id);
+  run("UPDATE episode_shot_pipelines SET stage='generate-videos',active_job_id=NULL,state_json='{}' WHERE id=?", child.id);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) assert.ok(addShotAssetRef({ shotId: f.shot.id, itemId: item.id }).ok);
+  const result = createJob({ capability: "video", targetType: "shot", targetId: f.shot.id,
+    profileId: "video-jimeng-browser", request: { prompt: "原已确认视频内容" } });
+  assert.ok(result.ok);
+  run("UPDATE jobs SET status='running' WHERE id=?", result.job.id);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { assert.fail("原任务执行中不发出补资产/重写/重生请求"); };
+  try { await step(); await step(); } finally { globalThis.fetch = originalFetch; }
+  const waiting = checkpoint(f.episode.id);
+  assert.equal(waiting.status, "running"); assert.equal(waiting.stage, "generate-videos");
+  assert.equal(waiting.active_job_id, result.job.id); assert.equal(waiting.state.assetRepair, undefined);
+  assert.equal(count(f.shot.id, "video"), 1); assert.equal(count(f.shot.id, "image"), 0);
+});
+
+for (const [cancelOwner, sharedPointer] of [[false, false], [false, true], [true, false]]) test(`共享缺失资产只生成一次，${cancelOwner ? "取消原准备者后其他集接回原任务" : sharedPointer ? "两集同时接回同一在途编号也只审批一次" : "两集分别唤醒原检查点"}`, async () => {
+  const first = fixture("陆舟", true), second = fixture("陆舟", false, first.drama.id);
+  await step();
+  for (const f of [first, second]) {
+    const row = checkpoint(f.episode.id);
+    assert.equal(row.state.activeAction, "asset-discovery");
+    finish(row.active_job_id, report(f.name, f.prompt));
+  }
+  await step();
+  assert.ok([first, second].every(f => checkpoint(f.episode.id).stage === "prepare-assets"));
+  const originalFetch = globalThis.fetch;
+  const submitted: Array<{ id: string; itemId: string; assetId: string }> = [];
+  const briefCalls: string[] = [], approvals: string[] = [];
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const jobMatch = /\/api\/jobs\/([^/]+)$/u.exec(path);
+    if (jobMatch) {
+      const job = get<any>("SELECT * FROM jobs WHERE id=?", jobMatch[1]!);
+      return Response.json({ ok: true, job: { id: job.id, status: job.status,
+        output: job.output_json ? JSON.parse(job.output_json) : undefined } });
+    }
+    const match = /\/api\/asset-items\/([^/]+)\/(design-brief|generate|approve)/u.exec(path);
+    assert.ok(match, `不允许缺依赖时调用分镜生成：${path}`);
+    const [, itemId, action] = match;
+    if (action === "design-brief") {
+      briefCalls.push(itemId!);
+      return Response.json({ ok: true, mode: "immediate", result: { prompt: "陆舟稳定外形设定", negativePrompt: "水印", warnings: [] } });
+    }
+    if (action === "generate") {
+      const file = join(directory, `${newId("shared")}.png`); writeFileSync(file, "fixture image");
+      const asset = createShotAsset({ dramaId: first.drama.id, shotId: first.shot.id, kind: "image", mime: "image/png", path: file, bytes: 13, sha256: itemId! });
+      run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?", itemId!, asset.id);
+      const id = newId("job"); submitted.push({ id, itemId: itemId!, assetId: asset.id });
+      const headers = new Headers(init?.headers);
+      const pipelineOwner = { pipelineId: headers.get("x-kernel-pipeline-id"), runId: headers.get("x-kernel-pipeline-run"),
+        shotNodeId: headers.get("x-kernel-shot-node-id") };
+      assert.ok(pipelineOwner.pipelineId && pipelineOwner.runId && pipelineOwner.shotNodeId);
+      run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`, id, first.drama.id, "image", "image-codex-local", "{}", "asset-item", itemId!,
+        toJson({ options: { pipelineOwner } }), "queued", new Date().toISOString());
+      return Response.json({ ok: true, job: { id } });
+    }
+    const body = JSON.parse(String(init?.body)); approvals.push(itemId!);
+    run("UPDATE asset_items SET status='approved',approved_asset_id=? WHERE id=?", body.assetId, itemId!);
+    return Response.json({ ok: true });
+  };
+  const awakened = new Set<string>(); let cancelledEpisode: string | undefined;
+  try {
+    for (let i = 0; i < 8 && !submitted.length; i++) await step();
+    assert.equal(submitted.length, 1);
+    const originalJob = submitted[0]!;
+    // Multiple scheduling rounds while the shared image is pending must not submit again.
+    for (let i = 0; i < 3; i++) await step();
+    assert.equal(submitted.length, 1);
+    if (sharedPointer) {
+      // Reproduce the legitimate late-adoption schedule deterministically: both
+      // dependency checkpoints may point at the same job; this is not a new submission.
+      for (const f of [first, second]) {
+        const follower = checkpoint(f.episode.id);
+        run(`UPDATE ${follower.table} SET active_job_id=?,state_json=? WHERE id=?`, originalJob.id,
+          toJson({ ...follower.state, activeTargetId: originalJob.itemId, activeAction: "asset-image" }), follower.id);
+      }
+    }
+    if (cancelOwner) {
+      const owner = [first, second].find(f => checkpoint(f.episode.id).active_job_id === originalJob.id)!;
+      assert.ok(owner); cancelledEpisode = owner.episode.id;
+      cancelEpisodePipeline(cancelledEpisode);
+      await step();
+      assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", originalJob.id)!.status, "queued");
+      const survivor = [first, second].find(f => f.episode.id !== cancelledEpisode)!;
+      assert.equal(checkpoint(survivor.episode.id).active_job_id, originalJob.id, "存活依赖镜接回原编号");
+      assert.equal(submitted.length, 1);
+      const originalOwner = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", originalJob.id)!.input_json).options.pipelineOwner;
+      assert.equal(jobBusinessOwnerDisposition(originalOwner, { type: "asset-item", id: originalJob.itemId }), "runnable",
+        "执行器不能因原集取消而拒绝仍被其他运行集需要的共享任务");
+    }
+    for (let i = 0; i < 20 && awakened.size < (cancelOwner ? 1 : 2); i++) {
+      for (const task of submitted) run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=? AND status='queued'",
+        toJson({ kind: "image", assetId: task.assetId }), task.id);
+      await step();
+      for (const f of [first, second]) if (f.episode.id !== cancelledEpisode && checkpoint(f.episode.id).stage === "generate-keyframes") {
+        awakened.add(f.episode.id);
+        run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+      }
+    }
+  } finally { globalThis.fetch = originalFetch; }
+  assert.equal(awakened.size, cancelOwner ? 1 : 2);
+  assert.equal(submitted.length, 2); assert.equal(new Set(submitted.map(t => t.itemId)).size, 2);
+  assert.equal(briefCalls.length, 2, JSON.stringify(briefCalls)); assert.equal(approvals.length, 2, JSON.stringify(approvals));
+  assert.ok([first, second].every(f => listShotAssetRefs(f.shot.id).every(ref => ref.ready)));
+  assert.ok([first, second].every(f => count(f.shot.id, "image") === 0 && count(f.shot.id, "video") === 0));
+  if (cancelledEpisode) assert.equal(get<any>("SELECT status FROM episode_pipelines WHERE episode_id=?", cancelledEpisode)!.status, "cancelled");
+  for (const f of [first, second]) cancelEpisodePipeline(f.episode.id);
+  const owner = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", submitted[0]!.id)!.input_json).options.pipelineOwner;
+  assert.equal(jobBusinessOwnerDisposition(owner, { type: "asset-item", id: submitted[0]!.itemId }), "cancelled",
+    "没有运行中依赖时，共享资产也不能越过全部取消决定");
+});

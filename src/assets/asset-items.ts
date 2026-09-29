@@ -289,7 +289,7 @@ export function createAssetItem(input: {
   negativePrompt?: string;
   aspectRatio?: string;
   specJson?: string;
-}): AssetItem {
+}, options: { deferFaceDependency?: boolean } = {}): AssetItem {
   const id = newId("ait");
   const variant = (input.variant ?? "A").trim().toUpperCase() || "A";
   const seq = input.seq ?? defaultSeq(input.itemType);
@@ -319,9 +319,9 @@ export function createAssetItem(input: {
   const created = getAssetItem(id)!;
   // 角色身份链是平台规则：两个条目无论按什么顺序创建，配对项出现后
   // 都自动让全身造型依赖同角色的面部锚点。
-  if (created.kind === "character" && created.itemType === "stage-outfit") {
+  if (!options.deferFaceDependency && created.kind === "character" && created.itemType === "stage-outfit") {
     ensureStageOutfitFaceDependency(created.id);
-  } else if (created.kind === "character" && created.itemType === "identity-face") {
+  } else if (!options.deferFaceDependency && created.kind === "character" && created.itemType === "identity-face") {
     for (const outfit of listAssetItems({ kind: "character", itemType: "stage-outfit" }).filter((candidate) =>
       candidate.dramaId === created.dramaId && candidate.entityName === created.entityName
     )) {
@@ -511,7 +511,12 @@ function matchingFaceAnchor(outfit: AssetItem): AssetItem | undefined {
 export function ensureStageOutfitFaceDependency(itemId: string): FaceDependencyRepair {
   const outfit = getAssetItem(itemId);
   if (!outfit || outfit.kind !== "character" || outfit.itemType !== "stage-outfit") return "not-outfit";
-  const face = matchingFaceAnchor(outfit);
+  // Preserve an already chosen valid identity dependency. A newly created variant
+  // must not add a second face to unrelated, already approved costumes.
+  const chosen = listDependencies(outfit.id).map(dependency => getAssetItem(dependency.dependsOnId))
+    .find(candidate => candidate?.kind === "character" && candidate.itemType === "identity-face"
+      && candidate.dramaId === outfit.dramaId && candidate.entityName === outfit.entityName);
+  const face = chosen ?? matchingFaceAnchor(outfit);
   if (!face) return "missing";
   const existing = listDependencies(outfit.id).find((dependency) => dependency.dependsOnId === face.id);
   if (existing) {

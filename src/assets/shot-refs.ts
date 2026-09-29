@@ -78,6 +78,11 @@ export function roleForAssetKind(kind: string): ShotAssetRole {
   return ROLE_BY_ASSET_KIND[kind] ?? "reference";
 }
 
+export function sameCharacter(a: AssetItem, b: AssetItem): boolean {
+  return a.kind === "character" && b.kind === "character" && a.dramaId === b.dramaId
+    && Boolean((a.entityCode && b.entityCode && a.entityCode === b.entityCode) || a.entityName === b.entityName);
+}
+
 /**
  * 修复历史引用里由“默认人物角色”造成的错误分类。
  * 例如道具“熵逆仓”曾被写成 role=character，启动时按资产自身种类纠正。
@@ -173,25 +178,21 @@ export function repairCharacterAssetRefPairs(): number {
   let added = 0;
   const requiredTypes: AssetItemType[] = ["identity-face", "stage-outfit"];
   for (const [shotId, itemIds] of byShot) {
-    const items = [...itemIds].map(getAssetItem).filter((item): item is AssetItem => Boolean(item));
+    const shot = getShot(shotId), dramaId = shot && getEpisode(shot.episodeId)?.dramaId;
+    if (!dramaId) continue;
+    const items = [...itemIds].map(getAssetItem).filter((item): item is AssetItem => Boolean(item && item.dramaId === dramaId));
     if (items.length === 0) continue;
     const existingIds = new Set(items.map((item) => item.id));
-    const existingTypesByEntity = new Map<string, Set<AssetItemType>>();
     for (const item of items) {
       if (item.kind !== "character") continue;
-      const types = existingTypesByEntity.get(item.entityName) ?? new Set<AssetItemType>();
-      types.add(item.itemType);
-      existingTypesByEntity.set(item.entityName, types);
-    }
-    for (const item of items) {
-      if (item.kind !== "character") continue;
-      const entityTypes = existingTypesByEntity.get(item.entityName) ?? new Set<AssetItemType>();
       for (const missingType of requiredTypes) {
-        if (entityTypes.has(missingType)) continue;
-        const companion = listAssetItems({ dramaId: item.dramaId ?? undefined, kind: "character" })
+        // A chosen draft/variant is still an explicit identity choice. Startup must
+        // not add the old approved version merely because its registered name differs.
+        if (items.some(candidate => candidate.itemType === missingType && sameCharacter(candidate, item))) continue;
+        const companion = listAssetItems({ dramaId, kind: "character" })
           .filter((candidate) =>
             candidate.itemType === missingType &&
-            candidate.entityName === item.entityName &&
+            sameCharacter(candidate, item) &&
             candidate.status === "approved" &&
             Boolean(candidate.approvedAssetId),
           )
@@ -206,7 +207,7 @@ export function repairCharacterAssetRefPairs(): number {
           newId("sar"), shotId, companion.id, "character", nowIso(),
         );
         existingIds.add(companion.id);
-        entityTypes.add(companion.itemType);
+        items.push(companion);
         added += 1;
       }
     }
@@ -277,6 +278,7 @@ export function resolveShotReferenceImages(shotId: string): {
   const shot = getShot(shotId);
   const episode = shot ? getEpisode(shot.episodeId) : undefined;
   const dramaId = episode?.dramaId;
+  const mounted = listShotAssetRefs(shotId).map(ref => ({ ref, item: getAssetItem(ref.itemId) }));
   const references: {
     role: string; path: string; url?: string; title: string; uid: string; itemType: string;
     assetKind: string; category: string; entityCode: string; entityName: string; logicalId: string;
@@ -320,15 +322,12 @@ export function resolveShotReferenceImages(shotId: string): {
     return true;
   };
 
-  const sameEntity = (a: AssetItem, b: AssetItem) =>
-    (a.entityCode && b.entityCode && a.entityCode === b.entityCode) || a.entityName === b.entityName;
-
   const findCompanion = (item: AssetItem, desiredType: AssetItemType): AssetItem | undefined => {
     const candidates = listAssetItems({ dramaId, kind: "character" })
       .filter((candidate) =>
         candidate.id !== item.id &&
         candidate.itemType === desiredType &&
-        sameEntity(candidate, item) &&
+        sameCharacter(candidate, item) &&
         candidate.status === "approved" &&
         Boolean(candidate.approvedAssetId),
       )
@@ -340,10 +339,13 @@ export function resolveShotReferenceImages(shotId: string): {
     return candidates[0];
   };
 
-  for (const ref of listShotAssetRefs(shotId)) {
-    const item = getAssetItem(ref.itemId);
+  for (const { ref, item } of mounted) {
     if (!item) {
       addBlocked({ uid: ref.itemId, title: "（已删除的资产）", reason: "引用的资产条目已被删除" });
+      continue;
+    }
+    if (!dramaId || item.dramaId !== dramaId) {
+      addBlocked({ uid: item.uid, title: item.title, reason: "已挂载资产属于其他漫剧，不能作为本镜参考；请修正挂载" });
       continue;
     }
     if (!addItem(item)) continue;
@@ -352,6 +354,15 @@ export function resolveShotReferenceImages(shotId: string): {
     // 分镜只挂了其中一个时，自动补齐另一个；缺失或不批准则 fail-closed。
     if (item.kind === "character" && (item.itemType === "identity-face" || item.itemType === "stage-outfit")) {
       const companionType: AssetItemType = item.itemType === "identity-face" ? "stage-outfit" : "identity-face";
+      // Explicit choices win even across variants, and even while awaiting approval.
+      // Do not silently replace a selected draft, or append contradictory older faces/
+      // outfits merely because they happen to share the first item's variant code.
+      const explicit = mounted.flatMap(entry => entry.item && entry.item.dramaId === dramaId
+        && entry.item.kind === "character" && entry.item.itemType === companionType && sameCharacter(entry.item, item) ? [entry.item] : []);
+      if (explicit.length) {
+        for (const companion of explicit) addItem(companion);
+        continue;
+      }
       const companion = findCompanion(item, companionType);
       if (companion) {
         addItem(companion);

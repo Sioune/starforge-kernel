@@ -19,3 +19,12 @@ test("an active worker cannot evade the overall deadline by emitting heartbeats"
     timeoutMs: 250, idleTimeoutMs: 1000,
   }), (error: Error & { code?: string }) => error.code === "PROCESS_TIMEOUT");
 });
+
+test("spawn failure closes the child and releases its media resource permit", async () => {
+  const { mediaResourceSnapshot } = await import("./media-resource-budget.ts");
+  await assert.rejects(runObservedProcess("starforge-test-nonexistent-executable", [],
+    { timeoutMs: 1000, idleTimeoutMs: 1000, resourceUnits: 2 }), (error: NodeJS.ErrnoException) => error.code === "ENOENT");
+  assert.equal(mediaResourceSnapshot().used, 0);
+  await runObservedProcess(process.execPath, ["-e", "process.exit(0)"],
+    { timeoutMs: 2000, idleTimeoutMs: 2000, resourceUnits: 2 });
+});

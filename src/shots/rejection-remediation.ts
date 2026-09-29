@@ -990,8 +990,9 @@ export function applyRejectionRemediation(
   return setCycle(cycle.id, { status: "applied" });
 }
 
-export function markRejectionRemediationApplied(shotId: string, prompt: string): PromptRemediationCycle | undefined {
-  const cycle = listRejectionRemediationCycles(shotId).find((item) => item.status === "ready" && !rejectionRemediationSuperseded(item));
+export function markRejectionRemediationApplied(shotId: string, prompt: string, cycleId?: string): PromptRemediationCycle | undefined {
+  const cycle = listRejectionRemediationCycles(shotId).find((item) => (!cycleId || item.id === cycleId)
+    && item.status === "ready" && !rejectionRemediationSuperseded(item));
   if (!cycle) return undefined;
   const expectedHash = cycle.audit.promptSha256;
   const exactAuditMatch = Boolean(expectedHash && expectedHash === hashPrompt(prompt));

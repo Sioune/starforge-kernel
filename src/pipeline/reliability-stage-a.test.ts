@@ -67,7 +67,11 @@ test("流水线设定候选读回不提前批准；取消任务也不能批准",
 test("资产设计稿真实失败返回改稿而非批准；反馈进入下一次设计任务", async () => {
   const f = fixture(); forwardLocalApi();
   adapter.run = async () => ({ ok: true, output: { kind: "text", text: toJson({ status: "fail", score: 70,
-    issues: ["已确认黑发却写成金发"], feedback: "恢复已确认黑发，删除金发描述", warnings: [] }) } });
+    issues: ["已确认黑发却写成金发"], feedback: "恢复已确认黑发，删除金发描述", warnings: [], findings: [{
+      ruleId: "IDENTITY", applicability: "applicable", condition: "人物已确认黑发", severity: "error", message: "已确认黑发却写成金发",
+      evidence: [{ sourceId: "artifact", location: "人物外貌", observation: "设计稿写金发" }], expected: "确认人物黑发",
+      repair: { action: "rewrite-prompt", instruction: "恢复已确认黑发，删除金发描述" },
+    }] }) } });
   startEpisodePipeline(f.episode.id, {});
   run("UPDATE episode_pipelines SET stage='prepare-assets' WHERE episode_id=?", f.episode.id);
   await step();
@@ -101,7 +105,7 @@ test("审核技术超时保留同一候选任务；恢复只重审，不耗内�
   assert.notEqual(assetPreparationWorkflow(getAssetItem(f.item.id)!)?.status, "brief-approved");
   issue.nextCheckAt = "2000-01-01T00:00:00Z";
   run("UPDATE episode_shot_pipelines SET state_json=? WHERE episode_id=? AND scope_shot_id=?", toJson(state), f.episode.id, f.shot.id);
-  adapter.run = async () => ({ ok: true, output: { kind: "text", text: toJson({ status: "pass", score: 99, issues: [], feedback: "", warnings: [] }) } });
+  adapter.run = async () => ({ ok: true, output: { kind: "text", text: toJson({ status: "pass", score: 99, issues: [], feedback: "", warnings: [], findings: [] }) } });
   await step();
   assert.equal(assetPreparationWorkflow(getAssetItem(f.item.id)!)?.status, "brief-approved");
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.item.id)?.n, 1);

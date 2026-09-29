@@ -892,10 +892,10 @@ export function freezeJimengTakeoverController(
   return controller;
 }
 
-export function listJimengBrowserTasks(fresh = true): JimengBrowserTask[] {
+export function listJimengBrowserTasks(fresh = true, predicate?: (task: JimengBrowserTask) => boolean): JimengBrowserTask[] {
   // Default remains fresh for queue/lease/takeover callers. Only display feeds
   // opt into the index; they may never become execution inputs.
-  return taskIndex.list(fresh);
+  return taskIndex.list(fresh, predicate);
 }
 
 export function updateJimengBrowserTask(

@@ -1,8 +1,10 @@
 import type { DatabaseSync } from "node:sqlite";
+import { installScopedInputRevision } from "./scoped-input-revision.ts";
 
 /** Scheduling caches track business inputs, not queue heartbeats or pipeline messages.
  * Triggers also cover direct SQL and other connections; rollback rolls back the revision. */
 export function installInputRevision(db: DatabaseSync): void {
+  installScopedInputRevision(db);
   db.exec(`CREATE TABLE IF NOT EXISTS scheduling_input_revision (
     id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
     INSERT OR IGNORE INTO scheduling_input_revision VALUES(1,0);`);

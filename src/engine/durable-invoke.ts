@@ -112,7 +112,9 @@ export function recoverInterruptedTextInvocations(): number {
 }
 
 export function listDurableTextInvocations(options: { limit?: number; activeOnly?: boolean; dramaId?: string } = {}) {
-  ensureDurableInvokeSchema();
+  // Initialization/recovery belongs to server startup or an explicit invocation,
+  // not the status page (which would otherwise register a provider lease owner).
+  if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='durable_text_invocations'")) return [];
   const clauses = [options.activeOnly ? "status IN ('queued','running','interrupted')" : "",
     options.dramaId ? "json_extract(scope_json,'$.dramaId')=?" : ""].filter(Boolean);
   const rows = all<CallRow>(`SELECT id,status,attempt,scope_json,created_at,started_at,heartbeat_at,finished_at,

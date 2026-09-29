@@ -352,11 +352,15 @@ export type ManualVideoEdit = {
   segments: ManualVideoSegment[]; outputAssetId: string; progressText: string; errorText: string;
   createdAt: string; updatedAt: string; startedAt: string | null; finishedAt: string | null;
 };
+export type StructuredReviewReport = {
+  reviewContractVersion?: string;
+  findings?: import("../../src/workflow/review-rules.ts").ReviewFinding[];
+};
 export type KeyframeImageQc = {
   assetId: string;
   shotId: string;
   status: "pending" | "running" | "passed" | "warning" | "failed" | "error" | "stale";
-  report: null | {
+  report: null | StructuredReviewReport & {
     version: string;
     overall: "pass" | "warning" | "fail";
     score: number;
@@ -386,7 +390,7 @@ export type VideoIdentityQc = {
   assetId: string;
   shotId: string;
   status: "pending" | "running" | "passed" | "failed" | "error";
-  report: null | {
+  report: null | StructuredReviewReport & {
     version: string;
     overall: "pass" | "fail" | "inconclusive";
     summary: string;
@@ -586,6 +590,7 @@ export type ShotMountPlan = {
 };
 export type EpisodeMountPlan = {
   episodeId: string; episodeCode: string; episodeTitle: string;
+  inputSignature?: string;
   shots: ShotMountPlan[];
   newEntities: { kind: string; category: AssetCategory; name: string; visual: string; itemType: string; prompt: string; aspectRatio: string; consistency?: string; reason?: string }[];
   summary: { shots: number; totalEntities: number; matched: number; toCreate: number; newRefs: number; skippedExistingRefs: number };
@@ -874,7 +879,7 @@ export type AssemblyBgmInfo = {
 export type RecapSegment = {
   id: string; dramaId: string; episodeId: string; kind: RecapKind;
   sourceEpisodeId: string | null; sourceEpisodeCode: string; sourceEpisodeTitle: string;
-  status: "draft" | "queued" | "running" | "succeeded" | "failed";
+  status: "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
   progress: number | null;
   config: { beatMs: number; coverMs: number; fadeMs: number };
   template: RecapTemplate;
@@ -895,7 +900,7 @@ export type AssemblySubtitleStyle = {
 };
 export type AssemblySubtitleTrack = {
   id: string; assemblyId: string; sourceRenderId: string | null; alignmentMode: "structured" | "speech-aligned";
-  status: "draft" | "queued" | "running" | "succeeded" | "failed"; progress: number | null;
+  status: "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled"; progress: number | null;
   cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle; stale: boolean;
   sourceRenderCurrent: boolean; sourceRenderRepairable: boolean;
   files: { srt: boolean; ass: boolean; video: boolean };
@@ -1092,7 +1097,8 @@ export const api = {
     videoPromptReadiness?: { ready: boolean; legacy: boolean; reason: string };
   }>("GET", `/api/shots/${id}`, undefined, { cacheMs: 3_000 }),
   propContinuity: (shotId: string) => call<{ findings: PropContinuityFinding[]; warnings: PropContinuityFinding[];
-    approval: PropContinuityApproval; ledger: PropContinuityLedger[] }>("GET", `/api/shots/${shotId}/prop-continuity`),
+    approval: PropContinuityApproval; introductionIssues: { itemId: string; propName: string; reason: string }[];
+    ledger: PropContinuityLedger[] }>("GET", `/api/shots/${shotId}/prop-continuity`),
   setPropContinuityApproval: (shotId: string, approved: boolean) => call<{ approval: PropContinuityApproval }>("POST", `/api/shots/${shotId}/prop-continuity/approval`, { approved }),
   propRemovalPreview: (shotId: string, propName: string) => call<{ plan: PropRemovalPlan }>("GET", `/api/shots/${shotId}/prop-continuity/removal?propName=${encodeURIComponent(propName)}`),
   applyPropRemoval: (shotId: string, propName: string, fingerprint: string) => call<{ plan: PropRemovalPlan }>("POST", `/api/shots/${shotId}/prop-continuity/removal`, { propName, fingerprint }),
@@ -1309,6 +1315,7 @@ export const api = {
       rejections: Rejection[]; events: AssetEvent[];
       designFeedback: { block: string; count: number; truncated: boolean };
       referencedBy: { shotId: string; code: string; title: string; role: string }[];
+      storyPreparationIssue: null | { code: string; reason: string; shots: { shotId: string; code: string; title: string }[] };
       generation: { ok: boolean; error?: string; references?: { role: string; path: string }[] };
       preparationWorkflow: null | {
         required: true; status: "brief-required" | "brief-approved";

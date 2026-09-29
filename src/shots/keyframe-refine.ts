@@ -11,7 +11,7 @@ import { resolveAutomationMode, workflowProfileForMode } from "../workflow/autom
 import type { ReferencePackingPreview } from "./reference-packer.ts";
 import { buildImageReferenceContract, planShotReferences, type GenerationReference } from "./reference-plan.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 
 /**
  * 关键帧「带历史驳回档案精修」。
@@ -256,6 +256,7 @@ async function runPanelCompose(payload: Record<string, unknown>): Promise<
       const detail = parsed.error ?? (result.stderr || stdout || "分格处理失败");
       throw new Error(detail.slice(0, 400));
     }
+    assertMediaWorkCurrent();
     await rename(temporary, outputPath);
     return { ok: true as const, outputPath, width: parsed.width, height: parsed.height, handoff: parsed.handoff };
   } finally {

@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { spawn } from "node:child_process";
 import { after, test } from "node:test";
 
 const directory = mkdtempSync(join(tmpdir(), "starforge-keyframe-qc-lifecycle-"));
@@ -16,6 +18,7 @@ const { getKeyframeImageQc, keyframeContinuitySignature, runKeyframeImageQc, rec
 const { inspectPropContinuity, recordPreferredPropState, propContinuityLedger, propEvidenceAuditTargets, planPropRemoval } = await import("./prop-continuity.ts");
 const { setSceneRelation } = await import("./scene-continuity.ts");
 const { PROP_STATES, PROP_STATE_LABELS } = await import("./prop-state-evidence.ts");
+const { keyframeQcFeedbackBlock } = await import("./prompt-writer.ts");
 const adapter = getAdapter("codex-agent")!;
 const originalRun = adapter.run;
 after(() => { adapter.run = originalRun; db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -42,8 +45,45 @@ function fixture() {
 const observation = (state = "falling", panel = "last", confidence = "clear", name = "船票") => ({ propName: name, state,
   holder: "", panel, note: `图1的${panel}格可清楚辨认${name}处于${state}状态`, confidence });
 function answer(propStates: unknown[] = [observation()], extra: Record<string, unknown> = {}) {
-  return { overall: "warning", score: 97, summary: "核心状态正确", hardIssues: [], warnings: ["轻微构图可改善"], feedback: "", propStates, ...extra };
+  return { overall: "warning", score: 97, summary: "核心状态正确", hardIssues: [], warnings: ["轻微构图可改善"], feedback: "", propStates,
+    findings: [finding("warning")], ...extra };
 }
+function finding(severity: "warning" | "error") {
+  return { ruleId: severity === "error" ? "STORY_STATE" : "PRESENTATION", applicability: "applicable",
+    condition: "本镜要求四格表达船票飞散下落状态", severity,
+    message: severity === "error" ? "核心剧情状态缺失" : "轻微构图可改善",
+    evidence: [{ sourceId: "image:1", location: "右下 Last", observation: severity === "error" ? "船票始终在关闭箱内，缺少下落" : "船票下落成立，构图略偏" }],
+    expected: "船票可读地下落", repair: { action: "replan-shot", instruction: severity === "error" ? "调整右下机位清楚展示票从箱内飞散后下落" : "" } };
+}
+test("证据复核版本绑定，旧失败只读呈现待复核；改输入后不携带旧核对要求", async () => {
+  const f = fixture();
+  const pending = { ...finding("error"), repair: { action: "review-evidence", instruction: "核对末格实际是否有下落船票" } };
+  const report = { ...answer([], { overall: "fail", hardIssues: [pending.message], warnings: [], feedback: pending.repair.instruction, findings: [pending] }),
+    version: "keyframe-image-qc-v3", reviewContractVersion: "production-review-v1", continuitySignature: keyframeContinuitySignature(f.first.id, f.asset.id), checkedAt: nowIso() };
+  run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,references_json,profile_id,created_at,updated_at)
+    VALUES(?,?,'failed',?,'[]','text-codex-local',?,?)`, f.asset.id, f.first.id, toJson(report), nowIso(), nowIso());
+  const changes = get<{ n: number }>("SELECT total_changes() n")!.n;
+  assert.equal(getKeyframeImageQc(f.asset.id)?.status, "error");
+  assert.equal(getKeyframeImageQc(f.asset.id)?.error?.code, "REVIEW_EVIDENCE_REQUIRED");
+  assert.equal(keyframeQcFeedbackBlock(f.first.id), "", "待复核旧报告不能作为手动重写的确定缺陷");
+  assert.equal(get<{ n: number }>("SELECT total_changes() n")!.n, changes);
+  let calls = 0;
+  adapter.run = async (_ctx, request) => {
+    calls++;
+    if (calls === 1) {
+      assert.match(request.prompt, /上轮审核要求复核原产物证据/);
+      return { ok: false, error: { code: "CODEX_TIMEOUT", message: "超时", retryable: true } };
+    }
+    assert.doesNotMatch(request.prompt, /上轮审核要求复核原产物证据/);
+    return { ok: true, output: { kind: "text", text: toJson(answer()) } };
+  };
+  const first = await runKeyframeImageQc(f.first.id, f.asset.id);
+  assert.equal(first.error?.findings?.[0].repair.action, "review-evidence");
+  updateShot(f.first.id, { prompt: "新版剧情：船票缓缓下落到箱边。" });
+  const second = await runKeyframeImageQc(f.first.id, f.asset.id);
+  assert.equal(second.status, "warning"); assert.equal(calls, 2);
+});
+
 function mock(value: ReturnType<typeof answer>, wait?: Promise<void>) {
   let calls = 0;
   adapter.run = async () => { calls++; if (wait) await wait; return { ok: true, output: { kind: "text", text: JSON.stringify(value) } }; };
@@ -103,9 +143,9 @@ test("人工同图同格证据优先；换优选、改图片版本或改输入�
   assert.equal(inspectPropContinuity(f.next.id)[0]?.kind, "ground-without-handoff");
 });
 
-test("硬失败、主结论 fail、不确定或矛盾观察均不能生成放行证据", async () => {
-  for (const result of [answer([observation()], { hardIssues: ["核心剧情状态缺失"] }),
-    answer([observation()], { overall: "fail" }), answer([observation("falling", "last", "uncertain")]),
+test("有证据的硬失败、不确定或矛盾观察均不能生成放行证据", async () => {
+  for (const result of [answer([observation()], { overall: "fail", hardIssues: ["核心剧情状态缺失"], warnings: [], findings: [finding("error")] }),
+    answer([observation("falling", "last", "uncertain")]),
     answer([observation(), observation("absent")]), answer([observation("held")])]) {
     const f = fixture(); mock(result);
     const qc = await runKeyframeImageQc(f.first.id, f.asset.id);
@@ -113,6 +153,47 @@ test("硬失败、主结论 fail、不确定或矛盾观察均不能生成放行
     assert.equal(inspectPropContinuity(f.next.id)[0]?.kind, "ground-without-handoff");
     assert.deepEqual(propEvidenceAuditTargets(f.next.id), []); // No repeated audit until the model invents proof.
   }
+});
+
+test("无依据否决、结论矛盾与外部图片编号只触发原图重审，不落为内容失败", async () => {
+  const hard = finding("error");
+  const invalid = [
+    answer([], { overall: "fail" }),
+    answer([], { findings: undefined }),
+    answer([], { overall: "fail", hardIssues: [hard.message], warnings: [], findings: [{ ...hard, applicability: "uncertain" }] }),
+    ...["image:99", "artifact", "rubric"].map(sourceId => answer([], { overall: "fail", hardIssues: [hard.message], warnings: [],
+      findings: [{ ...hard, evidence: [{ ...hard.evidence[0], sourceId }] }] })),
+    answer([], { overall: "fail", hardIssues: [hard.message], warnings: [], findings: [{ ...hard, ruleId: "PRESENTATION" }] }),
+  ];
+  for (const result of invalid) {
+    const f = fixture(); mock(result);
+    const qc = await runKeyframeImageQc(f.first.id, f.asset.id);
+    assert.equal(qc.status, "error");
+    assert.equal(qc.error?.code, "KEYFRAME_IMAGE_QC_INVALID");
+    assert.equal(qc.error?.retryable, true);
+    assert.equal(qc.report?.propVisualEvidence, undefined);
+    assert.deepEqual(propEvidenceAuditTargets(f.next.id).map(target => target.assetId), [f.asset.id]);
+    const calls = mock(answer());
+    const recovered = await runKeyframeImageQc(f.first.id, f.asset.id);
+    assert.equal(recovered.status, "warning"); assert.equal(calls(), 1);
+    assert.equal(recovered.report?.reviewContractVersion, "production-review-v1");
+    assert.equal(recovered.report?.findings?.[0]?.ruleId, "PRESENTATION");
+    assert.equal(get<{ selected: number }>("SELECT selected FROM assets WHERE id=?", f.asset.id)?.selected, 1);
+  }
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
+});
+
+test("关键帧修复仅取有效硬问题指令；历史已完成报告不被升级强制重审", async () => {
+  const f = fixture(), hard = finding("error");
+  mock(answer([], { overall: "fail", hardIssues: [hard.message], warnings: [], findings: [hard], feedback: "附加凤冠并全部重画" }));
+  const qc = await runKeyframeImageQc(f.first.id, f.asset.id);
+  assert.equal(qc.status, "failed");
+  assert.equal(qc.report?.feedback, hard.repair.instruction);
+  const legacy = { ...qc.report! }; delete legacy.findings; delete legacy.reviewContractVersion;
+  run("UPDATE keyframe_image_qc SET report_json=? WHERE asset_id=?", toJson(legacy), f.asset.id);
+  const calls = mock(answer());
+  assert.deepEqual((await runKeyframeImageQc(f.first.id, f.asset.id)).report, legacy);
+  assert.equal(calls(), 0);
 });
 
 test("容器内释放落地、空中/释放后落地合法；静态摆到地上或其他道具动作不能伪造转移", async () => {
@@ -185,6 +266,27 @@ test("旧版只有 PID 的过期审核不会被复用 PID 永久阻塞", () => {
     f.asset.id, f.first.id, toJson({ _execution: { owner: "legacy", processId: process.ppid, expiresAt: new Date(0).toISOString() } }), at, at);
   assert.equal(recoverInterruptedKeyframeImageQcs(), 1);
   assert.equal(getKeyframeImageQc(f.asset.id)?.error?.code, "KEYFRAME_IMAGE_QC_INTERRUPTED");
+});
+
+test("关键帧复核进程实际退出后仍接回待核事项；恢复不新建或选择图片", async () => {
+  const f = fixture(), instruction = "复核船票是否实际脱离箱口";
+  const pending = { ...finding("error"), repair: { action: "review-evidence", instruction } };
+  mock(answer([], { overall: "fail", hardIssues: [pending.message], warnings: [], feedback: instruction, findings: [pending] }));
+  assert.equal((await runKeyframeImageQc(f.first.id, f.asset.id)).error?.code, "REVIEW_EVIDENCE_REQUIRED");
+  const child = spawn(process.execPath, [fileURLToPath(new URL("../workflow/fixtures/review-context-crash.mjs", import.meta.url)),
+    JSON.stringify({ mode: "keyframe", shotId: f.first.id, assetId: f.asset.id, expectedInstruction: instruction })],
+    { env: process.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  let output = ""; child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const timer = setTimeout(() => child.kill(), 15_000);
+  const exit = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); }).finally(() => clearTimeout(timer));
+  assert.equal(exit, 77, output); assert.match(output, /review-followup-restored/);
+  assert.equal(getKeyframeImageQc(f.asset.id)?.status, "running");
+  assert.equal(recoverInterruptedKeyframeImageQcs(), 1);
+  adapter.run = async (_ctx, request) => {
+    assert.ok(request.prompt.includes(instruction)); return { ok: true, output: { kind: "text", text: toJson(answer()) } };
+  };
+  assert.equal((await runKeyframeImageQc(f.first.id, f.asset.id)).status, "warning");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
 });
 
 test("同候选并发人工/自动复核只调用一次；不新增或优选生图任务", async () => {

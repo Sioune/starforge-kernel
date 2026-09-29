@@ -34,6 +34,16 @@ npm run start:prod   # 读取可选 .env.production，启动 API + 已构建前�
 npm run backup:db -- C:\Starforge\shared\backups # 在线一致性 SQLite 快照
 ```
 
+开发端单独运行测试时，使用 `node --import ./scripts/test-runtime-isolation.mjs --test <测试文件>`。
+该预加载器为测试创建隔离的媒体资源账本；正式发布验证已自动带上它，不能用生产共享账本做故障注入。
+
+本地媒体处理采用跨服务共享额度（默认 4 单位，FFmpeg/Python 各 2、FFprobe 为 1）。
+同一系统账号下开发、生产默认共用 `LOCALAPPDATA/Starforge/runtime/media-resources.sqlite`，不按项目或业务数据库隔离。
+若服务使用不同系统账号，必须将 `KERNEL_MEDIA_RESOURCE_DB` 配为同一可访问路径；无此配置不能声称跨账号共享。
+各服务应统一 `KERNEL_MEDIA_RESOURCE_UNITS`。并存请求配置不同时取更小上限；降低上限不会杀掉已经启动的进程，而是等它们退出后再发新任务。
+资源等待不计入媒体执行超时；取消等待不会启动进程。服务崩溃后仍需确认子进程已结束才能收回占用。
+极端情况下若崩溃恰在 spawn 与 PID 落档之间，保留不确定预约，通过 `/api/runtime/media-work` 的 `resourceDiagnostics` 检查，不能用超时强行释放。
+
 生产环境不要运行 `dev:all`。生产数据、浏览器 Profile 和密钥必须放在发布目录之外；完整流程见
 [生产发布手册](docs/PRODUCTION_DEPLOYMENT.md)。
 

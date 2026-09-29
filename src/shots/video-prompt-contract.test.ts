@@ -159,7 +159,13 @@ upsertProfile({ id: "text-deepseek", label: "假DeepSeek（无网络）", capabi
 function mockReview(pass: boolean) {
   return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: JSON.stringify({
     status: pass ? "pass" : "fail", score: pass ? 95 : 40, issues: pass ? [] : ["推门方向须朝外"], feedback: pass ? "" : "推门朝外，保持回头对白时段",
+    findings: pass ? [] : [actionFinding("推门方向须朝外", "推门朝外，保持回头对白时段")],
   }) } }] }), { status: 200, headers: { "Content-Type": "application/json" } });
+}
+function actionFinding(message: string, instruction: string) {
+  return { ruleId: "STORY_STATE", applicability: "applicable", condition: "确认分镜要求向外推门", severity: "error", message,
+    evidence: [{ sourceId: "artifact", location: "动作正文的推门段", observation: "正文动作方向与确认向外推门不符" }],
+    expected: "向外推门且保持原对白时段", repair: { action: "rewrite-prompt", instruction } };
 }
 function completeTextJob(id: string, text = output) {
   run("UPDATE jobs SET status='succeeded', output_json=? WHERE id=?", toJson({ kind: "text", text: JSON.stringify({ prompt: text }) }), id);
@@ -355,7 +361,8 @@ test("生视频前依据变化返回文字重写阶段，不以旧提示词付�
 function completeAudit(id: string, pass = true) {
   run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text",
     text: JSON.stringify({ status: pass ? "pass" : "fail", score: pass ? 96 : 30,
-      issues: pass ? [] : ["动作方向错误"], feedback: pass ? "" : "朝外推门" }) }), id);
+      issues: pass ? [] : ["动作方向错误"], feedback: pass ? "" : "朝外推门",
+      findings: pass ? [] : [actionFinding("动作方向错误", "朝外推门")] }) }), id);
 }
 async function codexCandidate() {
   const f = fixture("Codex审核恢复");
@@ -364,6 +371,49 @@ async function codexCandidate() {
   completeTextJob(queued.job.id);
   return { ...f, jobId: queued.job.id, path: `/shots/${f.shot.id}/write-prompt/codex/${queued.job.id}` };
 }
+
+test("新审核缺结构化证据只重审原候选；不重写、不消耗内容次数、不生成媒体", async () => {
+  const f = await codexCandidate();
+  const pending = await (await api.request(f.path, { method: "POST" })).json() as any;
+  const original = getJobExecution(f.jobId)!;
+  assert.equal(getJobExecution(pending.auditJob.id)!.request.options?.reviewContractVersion, "production-review-v1");
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({
+    status: "fail", score: 20, issues: ["看起来不够好"], feedback: "全部重新生成", warnings: [],
+  }) }), pending.auditJob.id);
+  tickVideoPromptAudits();
+  const retry = await (await api.request(f.path, { method: "POST" })).json() as any;
+  assert.equal(retry.status, "queued");
+  assert.equal(retry.job.id, f.jobId);
+  assert.notEqual(retry.auditJob.id, pending.auditJob.id);
+  assert.equal(getJobExecution(f.jobId)!.request.options?.videoAuditAttempt, original.request.options?.videoAuditAttempt);
+  assert.equal(getJobExecution(f.jobId)!.job.output?.text, original.job.output?.text);
+  assert.equal(getShot(f.shot.id)!.videoPrompt, "");
+  completeAudit(retry.auditJob.id);
+  const done = await (await api.request(f.path, { method: "POST" })).json() as any;
+  assert.equal(done.status, "succeeded");
+  assert.equal(done.job.id, f.jobId);
+  assert.equal(done.result.prompt, output);
+  const jobs = all<{ capability: string; input_json: string }>("SELECT capability,input_json FROM jobs WHERE target_id=?", f.shot.id);
+  assert.equal(jobs.length, 3);
+  assert.ok(jobs.every(job => job.capability === "text"));
+  assert.equal(jobs.filter(job => JSON.parse(job.input_json).options.taskRole === "video-prompt-audit").length, 2);
+});
+
+test("升级前已提交的审核按原契约接回，不强制重审或重复生成", async () => {
+  const f = await codexCandidate();
+  const pending = await (await api.request(f.path, { method: "POST" })).json() as any;
+  const execution = getJobExecution(pending.auditJob.id)!;
+  delete execution.request.options!.reviewContractVersion;
+  run("UPDATE jobs SET input_json=?,status='succeeded',output_json=? WHERE id=?", toJson(execution.request),
+    toJson({ kind: "text", text: toJson({ status: "pass", score: 90, issues: [], feedback: "" }) }), pending.auditJob.id);
+  tickVideoPromptAudits();
+  for (let i = 0; i < 2; i++) {
+    const done = await (await api.request(f.path, { method: "POST" })).json() as any;
+    assert.equal(done.status, "succeeded");
+    assert.equal(done.result.prompt, output);
+  }
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, 2);
+});
 test("同步自动审核继承组合等待时限，不再写死五分钟", async () => {
   upsertProfile({ ...getProfile("text-deepseek")!, id: "review-short", config: { ...getProfile("text-deepseek")!.config, timeoutMs: 25 } });
   const originalFetch = globalThis.fetch;
@@ -401,6 +451,29 @@ test("旧五分钟超时缓存可恢复；继承20分钟配置，轮询与页面
   assert.equal(getShot(f.shot.id)?.videoPrompt, "");
   assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, 2);
 });
+test("视频文字证据复核只重审原候选，后台重试保留具体要求而不改写正文", async () => {
+  const f = await codexCandidate();
+  const first = await (await api.request(f.path, { method: "POST" })).json() as any;
+  const finding = { ...actionFinding("门的方向需核对", "核对确认分镜的推门方向"),
+    repair: { action: "review-evidence", instruction: "核对确认分镜的推门方向" } };
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({
+    status: "fail", score: 45, issues: [finding.message], warnings: [], feedback: finding.repair.instruction, findings: [finding],
+  }) }), first.auditJob.id);
+  tickVideoPromptAudits();
+  const retry = await (await api.request(f.path, { method: "POST" })).json() as any;
+  assert.equal(retry.status, "queued"); assert.equal(retry.job.id, f.jobId);
+  assert.notEqual(retry.auditJob.id, first.auditJob.id);
+  const request = getJobExecution(retry.auditJob.id)!.request;
+  assert.match(request.prompt, /上轮审核要求复核原产物证据/);
+  assert.match(request.prompt, /核对确认分镜的推门方向/);
+  completeAudit(retry.auditJob.id);
+  const done = await (await api.request(f.path, { method: "POST" })).json() as any;
+  assert.equal(done.status, "succeeded"); assert.equal(done.result.prompt, output);
+  const jobs = all<{ capability: string; input_json: string }>("SELECT capability,input_json FROM jobs WHERE target_id=?", f.shot.id);
+  assert.equal(jobs.length, 3); assert.ok(jobs.every(job => job.capability === "text"));
+  assert.equal(jobs.filter(job => JSON.parse(job.input_json).options.taskRole === "video-prompt-audit").length, 2);
+});
+
 test("技术超时仅重试审核，页面关闭也恢复；不占内容返工预算、不生成媒体", async () => {
   const f = await codexCandidate();
   const first = await (await api.request(f.path, { method: "POST" })).json() as any;

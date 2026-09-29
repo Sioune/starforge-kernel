@@ -7,7 +7,7 @@ import { all, ensureProjectDirectories, fromJson, get, newId, nowIso, projectAss
 import { createShotAsset, getAsset, getDrama, getEpisode, getShot, listAssets, type Asset } from "../domain.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 
 export type ManualVideoSegment = { assetId: string; startMs: number; endMs: number };
 export type ManualVideoEditStatus = "queued" | "running" | "succeeded" | "failed";
@@ -130,7 +130,9 @@ export async function queueManualVideoEdit(shotId: string, input: unknown): Prom
 
 export function recoverInterruptedManualVideoEdits(): number {
   return Number(run(
-    "UPDATE shot_video_edits SET status='queued', progress_text='服务重启后恢复精剪', updated_at=? WHERE status='running'",
+    `UPDATE shot_video_edits SET status='queued', started_at=NULL, progress_text='执行器结束后恢复原精剪任务', updated_at=? WHERE status='running'
+      AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+        AND m.kind='manual-video-edit' AND m.target_id=COALESCE(shot_video_edits.shot_id,shot_video_edits.id))`,
     nowIso(),
   ).changes);
 }
@@ -223,8 +225,10 @@ async function renderEdit(edit: ManualVideoEdit): Promise<Asset> {
       assetType: "VEDIT", createdAt: edit.createdAt, sha256: digest, assetId: edit.outputAssetId, path: "manual-edit.mp4",
     });
     await mkdir(dirname(destination), { recursive: true });
+    assertMediaWorkCurrent();
     await rename(tempOutput, destination);
     try {
+      assertMediaWorkCurrent();
       const current = getManualVideoEdit(edit.id);
       if (current?.status !== "running" || current.startedAt !== edit.startedAt || JSON.stringify(current.segments) !== JSON.stringify(edit.segments)
         || !getShot(shot.id) || sources.some(({ asset }) => getAsset(asset.id)?.path !== asset.path))
@@ -244,20 +248,31 @@ async function renderEdit(edit: ManualVideoEdit): Promise<Asset> {
 
 /** 仅执行人工提交的本地剪辑清单；不调用 AI 或任何视频生成网站。 */
 export async function tickManualVideoEdits(): Promise<boolean> {
-  const row = get<EditRow>("SELECT * FROM shot_video_edits WHERE status='queued' ORDER BY created_at ASC LIMIT 1");
+  const row = get<EditRow>(`SELECT * FROM shot_video_edits WHERE status='queued'
+    AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+      AND m.kind='manual-video-edit' AND m.target_id=COALESCE(shot_video_edits.shot_id,shot_video_edits.id))
+    ORDER BY created_at ASC LIMIT 1`);
   if (!row) return false;
   const startedAt = nowIso();
-  const claimed = run(
-    "UPDATE shot_video_edits SET status='running', progress_text='准备片段', started_at=?, updated_at=? WHERE id=? AND status='queued'",
-    startedAt, nowIso(), row.id,
-  );
-  if (!claimed.changes) return false;
   try {
-    const asset = await withMediaWork("manual-video-edit", row.shot_id ?? row.id, row.segments_json,
-      async (mark) => { mark("按人工清单精剪与合并"); return renderEdit(toEdit({ ...row, status: "running", started_at: startedAt })); });
-    run(`UPDATE shot_video_edits SET status='succeeded', output_asset_id=?, progress_text='已生成候选，等待人工预览和优选',
-      error_text='', finished_at=?, updated_at=? WHERE id=? AND status='running' AND started_at=?`, asset.id, nowIso(), nowIso(), row.id, startedAt);
+    return await withMediaWork("manual-video-edit", row.shot_id ?? row.id, row.segments_json,
+      async (mark) => {
+        const claimed = run(`UPDATE shot_video_edits SET status='running', progress_text='准备片段', started_at=?, updated_at=?
+          WHERE id=? AND status='queued' AND segments_json=?`, startedAt, startedAt, row.id, row.segments_json);
+        if (!claimed.changes) return false;
+        mark("按人工清单精剪与合并");
+        const asset = await renderEdit(toEdit({ ...row, status: "running", started_at: startedAt }));
+        assertMediaWorkCurrent();
+        const saved = run(`UPDATE shot_video_edits SET status='succeeded', output_asset_id=?, progress_text='已生成候选，等待人工预览和优选',
+          error_text='', finished_at=?, updated_at=? WHERE id=? AND status='running' AND started_at=?`, asset.id, nowIso(), nowIso(), row.id, startedAt);
+        if (Number(saved.changes) !== 1) throw new Error("精剪任务已变更，未回写旧执行结果");
+        return true;
+      });
   } catch (error) {
+    if ((error as { code?: string }).code === "MEDIA_WORK_BUSY") {
+      run("UPDATE shot_video_edits SET status='queued',started_at=NULL,progress_text='等待原本地媒体执行结束' WHERE id=? AND status='running' AND started_at=?", row.id, startedAt);
+      return true;
+    }
     run(`UPDATE shot_video_edits SET status='failed', error_text=?, progress_text='精剪失败', finished_at=?, updated_at=? WHERE id=? AND status='running' AND started_at=?`,
       error instanceof Error ? error.message.slice(0, 2000) : String(error).slice(0, 2000), nowIso(), nowIso(), row.id, startedAt);
   }

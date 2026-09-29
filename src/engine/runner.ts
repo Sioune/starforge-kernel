@@ -137,7 +137,7 @@ export type PublicJob = {
   attempt: number;
   progress: number | null;
   output: SyncOutput | null;
-  error: { code: string; message: string } | null;
+  error: { code: string; message: string; retryable?: boolean } | null;
   costMicros: number;
   pinned: boolean;
   prioritizedAt: string | null;
@@ -285,7 +285,7 @@ export function publicJob(row: JobRecord, context?: PublicJobListContext): Publi
     attempt: row.attempt,
     progress: row.progress,
     output: fromJson<SyncOutput | null>(row.output_json, null),
-    error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+    error: fromJson<PublicJob["error"]>(row.error_json, null),
     costMicros: row.cost_micros,
     pinned: row.status === "queued" && row.priority > 0,
     prioritizedAt: row.prioritized_at,

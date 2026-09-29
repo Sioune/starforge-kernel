@@ -1,31 +1,50 @@
-import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
 import type {
   AdapterContext,
   AdapterResult,
   ProviderAdapter,
   SyncOutput,
-  WorkerRequest,
 } from "../types.ts";
 import { assetPath, ensureParent, sha256Hex } from "./shared.ts";
 import { FFMPEG_EXECUTABLE } from "../../system-tools.ts";
+import { ProcessWatchdogError, runObservedProcess } from "../../runtime/process-watchdog.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../../runtime/media-work.ts";
 
 /**
  * 本地适配器：不访问任何外部供应商，用于在没有密钥时把整条管线跑通。
  * 产物是真实文件（图片/视频可播放），所以 UI、产物登记、后续组装都能真实验证。
  */
 
-function runFfmpeg(args: string[], ctx: AdapterContext): { ok: boolean; message: string } {
-  const result = spawnSync(FFMPEG_EXECUTABLE, ["-hide_banner", "-loglevel", "error", "-y", ...args], {
-    encoding: "utf8",
-    windowsHide: true,
-  });
-  if (result.error) return { ok: false, message: String(result.error) };
-  if (result.status !== 0) {
-    return { ok: false, message: (result.stderr || result.stdout || "").trim().slice(0, 500) };
+function assertActive(ctx: AdapterContext): void {
+  assertMediaWorkCurrent();
+  if (ctx.signal.aborted) throw new ProcessWatchdogError("PROCESS_CANCELLED", "本地占位生成已取消");
+}
+
+async function renderPlaceholder(ctx: AdapterContext, kind: "image" | "video", args: string[], path: string,
+  output: SyncOutput): Promise<AdapterResult<SyncOutput>> {
+  try {
+    return await withMediaWork(`local-placeholder-${kind}`, ctx.jobId ?? path,
+      JSON.stringify([ctx.jobAttempt ?? 0, args]), async () => {
+        assertActive(ctx);
+        await runObservedProcess(FFMPEG_EXECUTABLE, ["-hide_banner", "-loglevel", "error", "-y", ...args], {
+          signal: ctx.signal, timeoutMs: 120_000, idleTimeoutMs: 60_000,
+        });
+        const bytes = kind === "image" ? await readFile(path) : undefined;
+        const size = bytes?.byteLength ?? (await stat(path)).size;
+        assertActive(ctx);
+        ctx.log(`本地占位${kind === "image" ? "图" : "片"}已生成`, { path, bytes: size });
+        return { ok: true as const, output: { ...output, bytes: size },
+          meta: { adapter: `local-${kind}`, ...(bytes ? { sha256: sha256Hex(bytes) } : {}) } };
+      });
+  } catch (error) {
+    const code = (error as { code?: string }).code;
+    return { ok: false, error: {
+      code: code && /^(PROCESS_|MEDIA_)/u.test(code) ? code : "FFMPEG_FAILED",
+      message: (error instanceof Error ? error.message : String(error)).slice(0, 1000),
+      ...((code === "PROCESS_TIMEOUT" || code === "PROCESS_STALLED" || code === "MEDIA_WORK_BUSY") ? { retryable: true } : {}),
+    } };
   }
-  void ctx;
-  return { ok: true, message: "" };
 }
 
 /** 由提示词派生一个稳定的颜色，便于肉眼区分不同分镜 */
@@ -92,30 +111,18 @@ export const mockImageAdapter: ProviderAdapter = {
     const aspect = String(request.options?.aspectRatio ?? "9:16");
     const size = sizeForAspect(aspect, Number(request.options?.width ?? 720));
     const color = colorFromSeed(request.prompt);
-    const path = assetPath(ctx.dataDir, "local-placeholder", ".png");
+    const path = assetPath(ctx.dataDir, `local-placeholder/${randomUUID()}`, ".png");
     ensureParent(path);
-    const done = runFfmpeg(
+    return renderPlaceholder(ctx, "image",
       ["-f", "lavfi", "-i", `color=c=${color}:s=${size}`, "-frames:v", "1", path],
-      ctx,
-    );
-    if (!done.ok) {
-      return { ok: false, error: { code: "FFMPEG_FAILED", message: done.message } };
-    }
-    const bytes = readFileSync(path);
-    ctx.log("本地占位图已生成", { path, size });
-    return {
-      ok: true,
-      output: {
+      path, {
         kind: "file",
         path,
         mime: "image/png",
-        bytes: bytes.byteLength,
         width: Number(size.split("x")[0]),
         height: Number(size.split("x")[1]),
         raw: { placeholder: true, color },
-      },
-      meta: { sha256: sha256Hex(bytes), adapter: "local-image" },
-    };
+      });
   },
 };
 
@@ -133,9 +140,9 @@ export const mockVideoAdapter: ProviderAdapter = {
     const size = padToEven(sizeForAspect(aspect, Number(request.options?.width ?? 720)));
     const color = colorFromSeed(request.prompt);
     const fps = Number(request.options?.fps ?? 24);
-    const path = assetPath(ctx.dataDir, "local-placeholder", ".mp4");
+    const path = assetPath(ctx.dataDir, `local-placeholder/${randomUUID()}`, ".mp4");
     ensureParent(path);
-    const done = runFfmpeg(
+    return renderPlaceholder(ctx, "video",
       [
         "-f", "lavfi",
         "-i", `color=c=${color}:s=${size}:d=${seconds}:r=${fps}`,
@@ -144,25 +151,14 @@ export const mockVideoAdapter: ProviderAdapter = {
         "-movflags", "+faststart",
         path,
       ],
-      ctx,
-    );
-    if (!done.ok) {
-      return { ok: false, error: { code: "FFMPEG_FAILED", message: done.message } };
-    }
-    ctx.log("本地占位片已生成", { path, size, seconds });
-    return {
-      ok: true,
-      output: {
+      path, {
         kind: "file",
         path,
         mime: "video/mp4",
-        bytes: 0,
         width: Number(size.split("x")[0]),
         height: Number(size.split("x")[1]),
         durationMs: seconds * 1000,
         raw: { placeholder: true, color },
-      },
-      meta: { adapter: "local-video" },
-    };
+      });
   },
 };

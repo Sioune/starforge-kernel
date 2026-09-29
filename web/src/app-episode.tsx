@@ -562,9 +562,9 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
 
   useEffect(() => {
     if (!pipeline || (pipeline.status !== "running" && pipeline.status !== "attention")) return;
-    return startPolling(async () => {
+    return startPolling(async signal => {
       await pipelineResult.reload();
-      onChanged();
+      if (!signal.aborted) onChanged();
     }, showDiagnostics ? 15_000 : 2000, false);
   }, [pipeline?.id, pipeline?.status, pipelineResult.reload, onChanged, showDiagnostics]);
 
@@ -979,7 +979,7 @@ export function CharacterCognitionPanel({ episodeId, onChanged }: { episodeId: s
             </span>}
           </div>
           <p className="hint" style={{ margin: "6px 0 0" }}>
-            拆镜前规划“观众这一镜要记住谁、记住什么、靠什么记住”。首版为顾问模式，不阻断现有生产。
+            拆镜前规划“观众这一镜要记住谁、记住什么、靠什么记住”。生成计划或重新分析时同步最新人物资产；浏览不修改档案。顾问模式不阻断现有生产。
           </p>
         </div>
         <div className="row" style={{ gap: 6 }}>
@@ -1805,6 +1805,7 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
   const [ledgerHolder, setLedgerHolder] = useState("");
   const [ledgerNote, setLedgerNote] = useState("");
   const findings = data?.findings ?? [];
+  const introductionIssues = data?.introductionIssues ?? [];
   const ledger = data?.ledger ?? [];
   const approved = data?.approval?.approved === true;
   const setApproval = async (next: boolean) => {
@@ -1855,12 +1856,16 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
     } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
-  if (!findings.length && !ledger.length && !error && !approved) return null;
+  if (!findings.length && !introductionIssues.length && !ledger.length && !error && !approved) return null;
   return <div className="card" style={{ borderColor: "#8a6929" }}>
     <h2>道具剧情连续性 · 人工裁定</h2>
     <p className="hint">{approved
       ? "已人工特批：本镜道具剧情连续性直接放行。修改提示词、替换参考图和重启后仍有效，直到你主动撤销。"
-      : "可由你直接特批当前方案，无需填写格位、持有人或证明材料。"}</p>
+      : "可由你直接特批当前方案，无需填写格位、持有人或证明材料；同时解除本镜挂载道具的剧情出场检查，不代表资产已生成或已通过质量审核。"}</p>
+    {introductionIssues.map(issue => <p className="hint" key={issue.itemId}>
+      <a href={`#/asset/${issue.itemId}`}>{issue.propName}</a> · {issue.reason}
+      若仅名称不同，可在资产页登记确认的别名；也可使用下方按钮特批本镜。
+    </p>)}
     <div className="row">
       {approved ? <><span className="tag">人工特批已生效</span>
         <button disabled={busy} onClick={() => void setApproval(false)}>撤销本镜特批</button></>

@@ -7,6 +7,7 @@ import { mimeForPath } from "./providers/adapters/shared.ts";
 import { PYTHON_EXECUTABLE } from "./system-tools.ts";
 import { captureObservedProcess, ProcessWatchdogError } from "./runtime/process-watchdog.ts";
 import { withMediaWork } from "./runtime/media-work.ts";
+import { mediaResponse } from "./media/serve.ts";
 
 /**
  * 参考图外链（图床）
@@ -132,6 +133,21 @@ async function uploadTmpfiles(
 
 /** 自建图床的落盘目录，由内核在 /ref/* 下公开提供 */
 export const REF_DIR = join(DATA_DIR, "public-refs");
+
+/** Read only: never uploads, renews or cleans up references on a download request. */
+export async function selfHostedReferenceResponse(request: Request, file: string): Promise<Response> {
+  if (!/^[A-Za-z0-9_-]{8,}\.(png|jpe?g|webp|gif)$/i.test(file)) {
+    return Response.json({ ok: false, error: "invalid reference path" }, { status: 400 });
+  }
+  const ext = extname(file).toLowerCase();
+  const mime = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/jpeg";
+  const response = await mediaResponse(request, join(REF_DIR, file), mime);
+  if (response.status === 404) return Response.json({ ok: false, error: "reference not found" }, { status: 404 });
+  // Random immutable names preserve the existing public-download contract.
+  response.headers.set("cache-control", "public, max-age=86400, immutable");
+  response.headers.set("access-control-allow-origin", "*");
+  return response;
+}
 /** 上传用的轻量副本缓存；不修改正式资产，只减少供应商下载等待。 */
 const UPLOAD_CACHE_DIR = join(DATA_DIR, "reference-upload-cache");
 const UPLOAD_MAX_DIM = 1600;

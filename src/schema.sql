@@ -447,6 +447,7 @@ CREATE TABLE IF NOT EXISTS assembly_renders (
   height        INTEGER,
   duration_ms   INTEGER,
   source_edl_hash TEXT NOT NULL DEFAULT '',
+  business_owner_json TEXT,
   priority      INTEGER NOT NULL DEFAULT 0,
   prioritized_at TEXT,
   error_json    TEXT,
@@ -466,6 +467,7 @@ CREATE TABLE IF NOT EXISTS assembly_subtitle_tracks (
   source_render_id TEXT REFERENCES assembly_renders(id) ON DELETE SET NULL,
   source_edl_hash TEXT NOT NULL DEFAULT '',
   alignment_mode  TEXT NOT NULL DEFAULT 'structured', -- structured | speech-aligned
+  business_owner_json TEXT,
   status          TEXT NOT NULL DEFAULT 'draft', -- draft | queued | running | succeeded | failed
   progress        REAL,
   priority        INTEGER NOT NULL DEFAULT 0,
@@ -598,6 +600,9 @@ CREATE TABLE IF NOT EXISTS prompt_remediation_cycles (
 
 CREATE INDEX IF NOT EXISTS idx_prompt_remediation_shot
   ON prompt_remediation_cycles (shot_id, target, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_prompt_remediation_reconcile
+  ON prompt_remediation_cycles (id)
+  WHERE status IN ('ready','audit_failed','failed') AND target='keyframe';
 
 -- 分镜级人工片段精剪：清单与输出均可追溯；不会自动优选或提交第三方任务。
 CREATE TABLE IF NOT EXISTS shot_video_edits (
@@ -642,6 +647,7 @@ CREATE TABLE IF NOT EXISTS assembly_recaps (
   episode_id        TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
   kind              TEXT NOT NULL, -- recap | preview
   source_episode_id TEXT REFERENCES episodes(id) ON DELETE SET NULL,
+  business_owner_json TEXT,
   status            TEXT NOT NULL DEFAULT 'draft', -- draft | queued | running | succeeded | failed
   progress          REAL,
   config_json       TEXT NOT NULL DEFAULT '{}',
@@ -652,4 +658,112 @@ CREATE TABLE IF NOT EXISTS assembly_recaps (
   started_at        TEXT,
   finished_at       TEXT,
   UNIQUE (episode_id, kind)
+);
+
+-- Local media execution receipts; they never authorize another external paid submission.
+CREATE TABLE IF NOT EXISTS media_work_runs (
+  id TEXT PRIMARY KEY,
+  work_key TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  input_version TEXT NOT NULL,
+  status TEXT NOT NULL,
+  phase TEXT NOT NULL,
+  progress REAL NOT NULL DEFAULT 0,
+  owner_token TEXT NOT NULL,
+  owner_pid INTEGER NOT NULL,
+  owner_birth TEXT,
+  business_owner_json TEXT,
+  child_processes_json TEXT NOT NULL DEFAULT '[]',
+  created_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,
+  finished_at TEXT,
+  error TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_work_live ON media_work_runs(work_key)
+  WHERE status='running';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_work_target_live ON media_work_runs(kind,target_id)
+  WHERE status='running';
+CREATE INDEX IF NOT EXISTS idx_media_work_recent ON media_work_runs(created_at DESC);
+
+-- A full semantic asset inventory's confirmed story/reference basis, not a quality pass.
+CREATE TABLE IF NOT EXISTS shot_asset_coverage (
+  shot_id TEXT PRIMARY KEY REFERENCES shots(id) ON DELETE CASCADE,
+  input_signature TEXT NOT NULL,
+  source TEXT NOT NULL,
+  checked_at TEXT NOT NULL
+);
+
+-- One mutable review checkpoint per business target/run, not an approval or generation job.
+CREATE TABLE IF NOT EXISTS workflow_review_contexts (
+  scope_key TEXT PRIMARY KEY,
+  input_signature TEXT NOT NULL,
+  claim_token TEXT NOT NULL,
+  findings_json TEXT,
+  updated_at TEXT NOT NULL
+);
+
+-- Observed execution facts, not paid-generation accounting. Partial historical runs
+-- cannot be used as evidence of unattended completion.
+CREATE TABLE IF NOT EXISTS automation_run_observations (
+  run_id TEXT PRIMARY KEY,
+  episode_id TEXT NOT NULL,
+  drama_id TEXT NOT NULL,
+  coverage TEXT NOT NULL,
+  observation_version INTEGER NOT NULL DEFAULT 1,
+  run_scope TEXT NOT NULL,
+  execution_mode TEXT NOT NULL,
+  observed_at TEXT NOT NULL,
+  status TEXT NOT NULL,
+  delivered INTEGER NOT NULL DEFAULT 0,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_automation_observation_drama ON automation_run_observations(drama_id,observed_at);
+CREATE TABLE IF NOT EXISTS automation_manual_interventions (
+  request_id TEXT NOT NULL,
+  run_id TEXT NOT NULL REFERENCES automation_run_observations(run_id),
+  action TEXT NOT NULL,
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  outcome TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  PRIMARY KEY(run_id,request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_manual_intervention_request ON automation_manual_interventions(request_id);
+-- Independently verified revisions never replace a shared original in place.
+CREATE TABLE IF NOT EXISTS asset_correction_variants (
+  correction_key TEXT PRIMARY KEY,
+  source_item_id TEXT NOT NULL REFERENCES asset_items(id) ON DELETE CASCADE,
+  source_asset_id TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE,
+  -- Keep a tombstone when a user deletes the revision: do not recreate it silently.
+  replacement_item_id TEXT NOT NULL,
+  audit_job_id TEXT NOT NULL,
+  correction_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automation_observation_episode ON automation_run_observations(episode_id,finished_at);
+CREATE TABLE IF NOT EXISTS automation_wait_observations (
+  run_id TEXT NOT NULL REFERENCES automation_run_observations(run_id),
+  target_key TEXT NOT NULL,
+  level TEXT NOT NULL,
+  category TEXT NOT NULL,
+  since_at TEXT NOT NULL,
+  totals_json TEXT NOT NULL DEFAULT '{}',
+  PRIMARY KEY(run_id,target_key)
+);
+CREATE TABLE IF NOT EXISTS automation_recovery_observations (
+  run_id TEXT NOT NULL REFERENCES automation_run_observations(run_id),
+  issue_key TEXT NOT NULL,
+  input_version TEXT NOT NULL,
+  first_seen_at TEXT NOT NULL,
+  category TEXT NOT NULL,
+  action TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempts_technical INTEGER NOT NULL DEFAULT 0,
+  attempts_content INTEGER NOT NULL DEFAULT 0,
+  observed_at TEXT NOT NULL,
+  resolved_at TEXT,
+  resolution_evidence TEXT,
+  resolution_job_id TEXT,
+  PRIMARY KEY(run_id,issue_key,input_version,first_seen_at)
 );

@@ -247,6 +247,9 @@ test("强制 AI 复检即使再次失败也不擦除人工采纳及原快照；�
   let calls = 0;
   adapter.run = async () => { calls++; return { ok: true, output: { kind: "text", text: JSON.stringify({
     overall: "fail", score: 20, summary: "新的 AI 失败", hardIssues: ["新一次 AI 判断"], warnings: [], feedback: "再画",
+    findings: [{ ruleId: "STORY_STATE", applicability: "applicable", condition: "确认本镜明亮会议室", severity: "error",
+      message: "新一次 AI 判断", evidence: [{ sourceId: "image:1", location: "右下", observation: "会议室变黑且无法辨认" }],
+      expected: "会议室保持明亮可读", repair: { action: "replan-shot", instruction: "调整光照以呈现会议室状态" } }],
   }) } }; };
   try {
     await runKeyframeImageQc(f.shot.id, f.image.id);

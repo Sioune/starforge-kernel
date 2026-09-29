@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
+import { strategyReport } from "../shots/fixtures/strategy-audit.ts";
 
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-pipeline-mode-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
@@ -15,6 +16,7 @@ const { upsertProfile } = await import("../providers/registry.ts");
 const { createAssemblyFromEpisode, getAssembly, saveAssembly } = await import("../assembly/assembly.ts");
 const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import("../assets/shot-refs.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
+const { recordAssetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
 const { getEpisodePipeline, getPipelineExecutionSnapshot, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, submittedJimengJobWithoutVideo, tickEpisodePipelines } = await import("./episode-pipeline.ts");
@@ -181,14 +183,24 @@ test("E55 旧硬门禁续跑先自动重规划四格，而非原样重复付费�
   assert.equal(get<{ capability: string }>("SELECT capability FROM jobs WHERE id=?", blocked.activeJobId)?.capability, "text");
   assert.equal(blocked.counts.keyframes, 0);
   const panels = [
-    { position: "左上", role: "First", description: "客舱广角，通风口叶片全部闭合，风道被完全遮住。" },
-    { position: "右上", role: "过渡1", description: "同一组通风口仍闭合，人物回头确认终端的状态灯。" },
-    { position: "左下", role: "过渡2", description: "风口叶片沿同一固定轴线打开，露出清晰风道缝隙。" },
-    { position: "右下", role: "Last", description: "终端与重新开启的通风口同框，人物确认安全状态。" },
+    { position: "左上", role: "First", description: "客舱广角，通风口叶片开始闭合，风道缝隙变小。" },
+    { position: "右上", role: "过渡1", description: "同一组通风口接近闭合，人物回头确认终端的状态灯。" },
+    { position: "左下", role: "过渡2", description: "风口叶片沿同一固定轴线完全闭合，遮住风道缝隙。" },
+    { position: "右下", role: "Last", description: "斜侧中景，终端与完全闭合的通风口同框，人物确认安全状态。" },
   ];
   run("UPDATE jobs SET status='succeeded',output_json=?,finished_at=? WHERE id=?",
     toJson({ kind: "text", text: JSON.stringify({ panels, prompt: "四格重新规划" }) }), new Date().toISOString(), blocked.activeJobId);
   await new Promise((resolve) => setTimeout(resolve, 20));
+  await tickEpisodePipelines("http://127.0.0.1:1");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const auditPipeline = getEpisodePipeline(episode.id)!;
+  const auditCheckpoint = get<{state_json:string}>("SELECT state_json FROM episode_shot_pipelines WHERE episode_id=?", episode.id)
+    ?? get<{state_json:string}>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", episode.id)!;
+  const auditState = JSON.parse(auditCheckpoint.state_json);
+  assert.ok(auditState.keyframeRemediationJob?.validationInput);
+  assert.equal(getShot(shot.id)?.keyframePanels.length, 0, "独立审核前不覆盖输入");
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",
+    toJson({ kind: "text", text: toJson(strategyReport(auditState.keyframeRemediationJob.validationInput)) }), auditPipeline.activeJobId);
   await tickEpisodePipelines("http://127.0.0.1:1");
   await new Promise((resolve) => setTimeout(resolve, 20));
   const changed = getEpisodePipeline(episode.id)!;
@@ -277,6 +289,7 @@ test("隔离镜头不挡住其它独立镜头的生成调度", async () => {
       { position: "左下", role: "过渡2", description: "空景。" },
       { position: "右下", role: "Last", description: "空景结束。" },
     ] });
+  recordAssetCoverageBasis(independent.id, "test:confirmed-empty-scene-inventory");
   startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
   run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes',state_json=? WHERE episode_id=?",
@@ -315,6 +328,7 @@ test("道具无来由坠落只隔离冲突镜头，独立镜头仍可排队生�
       { position: "左下", role: "过渡2", description: "空景。" },
       { position: "右下", role: "Last", description: "空景结束。" },
     ] });
+  recordAssetCoverageBasis(independent.id, "test:confirmed-empty-scene-inventory");
   startEpisodePipeline(episode.id, { executionMode: "keyframe-gated" });
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
   run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes' WHERE episode_id=?", episode.id);
@@ -322,7 +336,7 @@ test("道具无来由坠落只隔离冲突镜头，独立镜头仍可排队生�
   const requested: string[] = [];
   globalThis.fetch = async (input) => {
     requested.push(String(input));
-    return new Response(JSON.stringify({ job: { id: "job_mock_prop_independent" } }),
+    return new Response(JSON.stringify({ job: { id: "job_mock_prop_independent", status: "queued" } }),
       { status: 200, headers: { "content-type": "application/json" } });
   };
   try {
@@ -331,9 +345,11 @@ test("道具无来由坠落只隔离冲突镜头，独立镜头仍可排队生�
   } finally {
     globalThis.fetch = originalFetch;
   }
-  assert.equal(requested.length, 1);
-  assert.match(requested[0]!, new RegExp(independent.id));
-  assert.doesNotMatch(requested[0]!, new RegExp(blockedShot.id));
+  // A scheduler yield may let the first dispatch finish before the second tick.
+  // Polling that same queued job is permitted; a second generation is not.
+  assert.deepEqual(requested.filter(url => !url.endsWith("/api/jobs/job_mock_prop_independent")),
+    [`http://127.0.0.1:1/api/shots/${independent.id}/generate`]);
+  assert.ok(requested.every(url => !url.includes(blockedShot.id)));
   assert.equal(getEpisodePipeline(episode.id)?.propContinuityBlocks.length, 1);
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });
@@ -341,6 +357,7 @@ test("道具无来由坠落只隔离冲突镜头，独立镜头仍可排队生�
 test("异步任务发起期间暂停流水线，旧 tick 不得将状态写回运行中", async () => {
   const { episode, shot } = fixture("并发暂停状态守卫测试");
   run("UPDATE shots SET prompt=?,keyframe_prompt=? WHERE id=?", "空景中的一盏灯点亮。", "空景四格：灯从暗到亮。", shot.id);
+  recordAssetCoverageBasis(shot.id, "test:confirmed-empty-scene-inventory");
   startEpisodePipeline(episode.id, { executionMode: "end-to-end" });
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id<>?", episode.id);
   run("UPDATE episode_pipelines SET status='running',stage='generate-keyframes' WHERE episode_id=?", episode.id);

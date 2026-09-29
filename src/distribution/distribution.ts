@@ -293,11 +293,18 @@ export function ensureDistributionChannel(dramaId: string, platform: Distributio
 }
 
 export function listDistributionChannels(dramaId: string) {
-  ensureDistributionChannel(dramaId, "kuaishou");
-  ensureDistributionChannel(dramaId, "xiaohongshu");
-  ensureDistributionChannel(dramaId, "douyin");
-  ensureDistributionChannel(dramaId, "bilibili");
-  return all<ChannelRow>("SELECT * FROM distribution_channels WHERE drama_id=? ORDER BY platform", dramaId).map(publicChannel);
+  const existing = all<ChannelRow>("SELECT * FROM distribution_channels WHERE drama_id=? ORDER BY platform", dramaId);
+  const drama = get<{ created_at: string }>("SELECT created_at FROM dramas WHERE id=?", dramaId);
+  if (!drama) return [];
+  // Browsing must not create channels or migrate editable Bilibili tasks. Defaults
+  // are a read projection; explicit channel saves / task preparation persist them.
+  return (Object.keys(PLATFORM_DEFAULTS) as DistributionPlatform[]).sort().map(platform => {
+    const row = existing.find(channel => channel.platform === platform);
+    const defaults = PLATFORM_DEFAULTS[platform];
+    return publicChannel(row ?? { id: `default:${dramaId}:${platform}`, drama_id: dramaId, platform,
+      account_label: defaults.accountLabel, enabled: 1, config_json: toJson(defaults.config),
+      created_at: drama.created_at, updated_at: drama.created_at });
+  });
 }
 
 export function updateDistributionChannel(dramaId: string, platform: DistributionPlatform, patch: {

@@ -18,6 +18,47 @@ const { api } = await import("../api.ts");
 
 after(() => { db.close(); rmSync(testDataDir, { recursive: true, force: true }); });
 
+test("密报名称不一致：资产页和分镜页均展示出场拦截；人工确认后可解除且不提交生图", async () => {
+  const d = createDrama({ title: "名称闭环" });
+  const e = createEpisode({ dramaId: d.id, code: "E04", title: "罪名已备" });
+  const s = createShot({ episodeId: e.id, code: "SH006", title: "罪名已备", prompt: "苏靖双手展开密报。" });
+  const item = createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "REPORT", entityName: "侯府密报", itemType: "prop-master", title: "侯府密报形制锚点" });
+  addShotAssetRef({ shotId: s.id, itemId: item.id });
+  const assetView = async () => (await api.request(`/asset-items/${item.id}`)).json();
+  const shotView = async () => (await api.request(`/shots/${s.id}/prop-continuity`)).json();
+  const before = getShot(s.id);
+  const jobsBefore = get<{ n: number }>("SELECT count(*) n FROM jobs")!.n;
+  const view = await shotView();
+  assert.deepEqual(view.findings, []);
+  assert.deepEqual(view.ledger, [], "no matching canonical name; previously the entire decision card disappeared");
+  assert.equal(view.introductionIssues[0].itemId, item.id);
+  assert.equal((await assetView()).storyPreparationIssue.shots[0].shotId, s.id);
+  await api.request(`/shots/${s.id}/prop-continuity/approval`, { method: "POST", headers: { "content-type": "application/json" }, body: '{"approved":true}' });
+  assert.equal((await assetView()).storyPreparationIssue, null);
+  assert.deepEqual((await shotView()).introductionIssues, []);
+  assert.deepEqual(getShot(s.id), before);
+  assert.equal(get<{ n: number }>("SELECT count(*) n FROM jobs")!.n, jobsBefore);
+  await api.request(`/shots/${s.id}/prop-continuity/approval`, { method: "POST", headers: { "content-type": "application/json" }, body: '{"approved":false}' });
+  assert.equal((await assetView()).storyPreparationIssue.code, "PROP_STORY_INTRODUCTION_UNCONFIRMED");
+});
+
+test("明确别名可建立出场，不猜测同义词，也不能绕过坠落的视觉因果检查", async () => {
+  const d = createDrama({ title: "别名出场" });
+  const e = createEpisode({ dramaId: d.id, code: "E04", title: "密报" });
+  const s = createShot({ episodeId: e.id, code: "SH006", title: "阅报", prompt: "苏靖展开密报。" });
+  const item = createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "REPORT", entityName: "侯府密报", itemType: "prop-master", title: "密报" });
+  addShotAssetRef({ shotId: s.id, itemId: item.id });
+  assert.ok(propAssetPreparationIssue(item.id));
+  const res = await api.request(`/asset-items/${item.id}/continuity`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ aliases: ["密报"], locks: [] }) });
+  assert.equal(res.status, 200);
+  assert.equal(propAssetPreparationIssue(item.id), null);
+  updateShot(s.id, { videoPrompt: "密报突然坠落。" });
+  assert.equal(inspectPropContinuity(s.id)[0]?.propName, "侯府密报");
+  assert.equal(propAssetPreparationIssue(item.id)?.code, "PROP_STORY_CONTINUITY_BLOCKED");
+  updateShot(s.id, { prompt: "苏靖展开密信。", videoPrompt: "" });
+  assert.equal(propAssetPreparationIssue(item.id)?.code, "PROP_STORY_INTRODUCTION_UNCONFIRMED");
+});
+
 const drama = createDrama({ title: "凤阙连续性测试" });
 const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "重生", sourceScript: "凤冠坠地。随后重生闺房，镜中有新的凤冠。" });
 const crown = createAssetItem({ dramaId: drama.id, kind: "prop", entityCode: "CROWN", entityName: "凤冠", itemType: "prop-master", title: "凤冠" });

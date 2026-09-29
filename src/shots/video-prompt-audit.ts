@@ -7,6 +7,7 @@ import { getProfile } from "../providers/registry.ts";
 import { autoReviewRequest, parseAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { planShotReferences } from "./reference-plan.ts";
 import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
+import { REVIEW_CONTRACT_VERSION, needsEvidenceReview, type ReviewFinding } from "../workflow/review-rules.ts";
 import { videoFeedbackContext, videoSourceSignature, videoStory } from "./video-prompt-contract.ts";
 
 // 正文边界改变后重审原候选，不沿用由旧系统风格追加导致的否决。
@@ -15,6 +16,7 @@ const MAX_TECHNICAL_RETRIES = 2;
 type AuditState = {
   version: number; key: string; jobId?: string; attempt: number; round: number;
   prompt: string; profileId: string; review?: AutoReviewResult;
+  evidenceFollowup?: ReviewFinding[];
 };
 export type VideoPromptAuditTask =
   | { status: "pending"; job: PublicJob; note: string }
@@ -56,17 +58,21 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
   let state: AuditState = previous?.version === AUDIT_VERSION && previous.key === key
     ? previous : { version: AUDIT_VERSION, key, attempt: 0, round: 0, prompt, profileId };
   if (options.restart && state.review?.status === "skipped") {
-    state = { version: AUDIT_VERSION, key, attempt: 0, round: state.round + 1, prompt, profileId };
+    state = { version: AUDIT_VERSION, key, attempt: 0, round: state.round + 1, prompt, profileId,
+      evidenceFollowup: needsEvidenceReview(state.review.findings) ? state.review.findings : state.evidenceFollowup };
   }
   if (state.review) return { status: "completed", review: state.review };
-  const audit = state.jobId ? getJobExecution(state.jobId)?.job : undefined;
+  const auditExecution = state.jobId ? getJobExecution(state.jobId) : undefined;
+  const audit = auditExecution?.job;
   if (audit?.status === "queued" || audit?.status === "running") {
     return { status: "pending", job: audit,
       note: `视频提示词已写好；独立审核${audit.status === "queued" ? "排队中" : "执行中"}${state.attempt ? `（技术重试 ${state.attempt}/${MAX_TECHNICAL_RETRIES}）` : ""}。刷新或离开页面不会重写候选，不会提交视频。` };
   }
   if (audit) {
     const review = audit.status === "succeeded" && audit.output?.kind === "text"
-      ? parseAutoReview(audit.output.text ?? "", audit.profileLabel)
+      ? parseAutoReview(audit.output.text ?? "", audit.profileLabel,
+        auditExecution?.request.options?.reviewContractVersion === REVIEW_CONTRACT_VERSION
+          ? { kind: "video-prompt", imageCount: auditExecution.request.referenceImages?.length ?? 0 } : undefined)
       : unavailable(audit.error?.code ?? "AUDIT_CANCELLED", audit.error?.message ?? "审核任务已取消",
         technicalFailure(audit.error?.code ?? ""));
     if (review.status !== "skipped" || !review.retryable || state.attempt >= MAX_TECHNICAL_RETRIES) {
@@ -75,11 +81,13 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
       persist(parentId, state);
       return { status: "completed", review: state.review };
     }
-    state = { ...state, attempt: state.attempt + 1, jobId: undefined };
+    state = { ...state, attempt: state.attempt + 1, jobId: undefined,
+      evidenceFollowup: needsEvidenceReview(review.findings) ? review.findings : state.evidenceFollowup };
   }
   const refs = planShotReferences(shotId, "video");
   const request = autoReviewRequest({
     kind: "video-prompt", profileId,
+    evidenceFollowup: state.evidenceFollowup,
     content: toJson({ story: videoStory(shot), prompt, feedback: videoFeedbackContext(shot),
       references: refs.references.map(({ title, role }) => ({ title, role })) }),
     imagePaths: profile.adapter === "codex-agent"

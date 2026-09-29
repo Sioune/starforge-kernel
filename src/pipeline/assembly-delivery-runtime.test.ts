@@ -25,8 +25,10 @@ test("两剧两集从已回收视频自动汇聚，真实总装/导演建议/母
     "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", video], { timeoutMs: 30_000 });
   const ids: string[] = [], seen = new Map<string, Set<string>>();
   let directorCalls = 0;
+  const recovered = new Set<string>();
   adapter.run = async () => {
     directorCalls++;
+    if (directorCalls === 1) return { ok: false, error: { code: "CODEX_TIMEOUT", message: "故障注入：导演审核超时", retryable: true } };
     return { ok: true, output: { kind: "text", text: JSON.stringify({ reply: "隔离测试：按指定建议进行轻微剪辑", severity: "info",
       reviewCoverage: { continuity: { checked: true, checkedClipCount: 2, checkedBoundaryCount: 1, summary: "两镜均检查" },
         paceAndRepetition: { checked: true, checkedClipCount: 2, summary: "检查节奏和重复" } },
@@ -62,17 +64,33 @@ test("两剧两集从已回收视频自动汇聚，真实总装/导演建议/母
       for (const id of ids) {
         const view = getEpisodePipeline(id, true)!; seen.get(id)!.add(view.stage);
         assert.notEqual(view.status, "attention", JSON.stringify({ id, stage: view.stage, error: view.error }));
+        const checkpoint = get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", id)!;
+        const state = JSON.parse(checkpoint.state_json);
+        const issue = state.recoveryIssues?.[state.activeRecoveryKey];
+        if (issue?.code === "CODEX_TIMEOUT") {
+          assert.equal(view.stage, "director-review");
+          assert.deepEqual(issue.attempts, { technical: 1, content: 0, paid: 0 });
+          const persisted = get<{ error_json: string }>("SELECT error_json FROM assembly_automation_runs WHERE run_key=?", state.directorRunKey)!;
+          assert.equal(JSON.parse(persisted.error_json).code, "CODEX_TIMEOUT");
+          assert.equal(JSON.parse(persisted.error_json).retryable, true);
+          issue.nextCheckAt = "2000-01-01T00:00:00Z";
+          run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", JSON.stringify(state), id);
+          recovered.add(id);
+        }
         if (view.outputs.assemblyId && view.stage === "technical-trim")
           run("UPDATE assemblies SET canvas_width=192,canvas_height=256,fps=12 WHERE id=?", view.outputs.assemblyId);
       }
       await tickAssemblyRender(); await tickAssemblySubtitleRender();
     }
-    assert.equal(directorCalls, 4, "each assembly director invokes exactly once");
+    assert.equal(directorCalls, 5, "four directors plus one retry of the failed review, no repeated editing");
+    assert.equal(recovered.size, 1);
     for (const id of ids) {
       const view = getEpisodePipeline(id, true)!;
       assert.equal(view.status, "completed", JSON.stringify({ stage: view.stage, error: view.error }));
       assert.equal(view.finalComplete, true); assert.equal(view.partialCompletion, false);
       assert.equal(view.outputs.directorApplied, 1);
+      assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM assembly_automation_runs WHERE assembly_id=?", view.outputs.assemblyId)!.n, 1,
+        "technical recovery keeps the same director run key");
       const assembly = getAssembly(view.outputs.assemblyId!)!;
       assert.equal(assembly.clips.length, 2); assert.equal(assembly.clips[0].sourceOutMs, 1800);
       assert.equal(assembly.qc?.ok, true);

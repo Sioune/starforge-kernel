@@ -13,6 +13,7 @@ const { db, all, get, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, selectedAssets, updateShot } = await import("../domain.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
+const { recordAssetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { setPropContinuityApproval } = await import("../shots/prop-continuity.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
@@ -60,7 +61,7 @@ async function settle() {
   assert.ok(getPipelineExecutionSnapshot().lanes.every((lane) => !lane.active), "stub pipeline must finish each local tick");
 }
 async function step() { await tickEpisodePipelines("http://fixture.local"); await settle(); }
-type Row = { id: string; target_id: string; target_type: string; drama_id: string; capability: "text" | "image" | "video"; status: string; output_json: string | null };
+type Row = { id: string; target_id: string; target_type: string; drama_id: string; capability: "text" | "image" | "video"; status: string; output_json: string | null; input_json: string };
 function insertJob(dramaId: string, targetId: string, capability: Row["capability"], targetType = "shot", input = {}, requestedProfileId?: string) {
   const id = newId("job"), profileId = requestedProfileId ?? (capability === "text" ? "text-codex-local" : capability === "image" ? "image-codex-local" : "video-jimeng-browser");
   run(`INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
@@ -105,7 +106,9 @@ function fakeProvider() {
 }
 function finishPending() {
   for (const job of all<Row>("SELECT * FROM jobs WHERE status='queued' AND target_type='shot'")) {
-    const output = job.capability === "text" ? { kind: "text", text: toJson({ prompt }) }
+    const inventory = JSON.parse(job.input_json).options?.taskRole === "runtime-asset-discovery";
+    const output = job.capability === "text" ? { kind: "text", text: toJson(inventory
+      ? { decision: "covered", reason: "本测试确认场景只有空景灯光变化，无稳定实体需要补挂", entities: [] } : { prompt }) }
       : { kind: "file", assetId: asset(job.drama_id, job.target_id, job.capability, job.id).id };
     run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson(output), job.id);
   }
@@ -171,6 +174,8 @@ test("two dramas × two episodes progress across keyframe/prompt/video stages to
     assert.ok(selectedAssets(id, "video"));
   }
   assert.equal(calls.filter((call) => call.path.endsWith("/generate") && call.body.capability === "video").length, 12);
+  assert.equal(all("SELECT id FROM jobs WHERE json_extract(input_json,'$.options.taskRole')='runtime-asset-discovery'").length, 4,
+    "each previously un-inventoried image shot is checked once, across both dramas");
   assert.equal(all("SELECT id FROM jobs WHERE json_extract(input_json,'$.options.taskRole')='video-identity-qc'").length, 0);
 });
 
@@ -357,6 +362,7 @@ test("ordinary start and assembly resume keep the same run and checkpoints; comp
 test("child queued text and image jobs adopt new routes once, keeping their original snapshots and run", async () => {
   const drama = createDrama({ title: "child route refresh", enginePreferences: { automationMode: "codex" } });
   const ep = episode(drama.id), imageShot = shot(ep.id, "SH001"), textShot = shot(ep.id, "SH002");
+  recordAssetCoverageBasis(imageShot.id, "test:confirmed-empty-scene-inventory");
   selectAsset(textShot.id, asset(drama.id, textShot.id, "image").id);
   begin(ep.id); const calls = fakeProvider(); await step(); pauseEpisodePipeline(ep.id);
   const before = getEpisodePipeline(ep.id)!;
@@ -393,7 +399,8 @@ test("child queued text and image jobs adopt new routes once, keeping their orig
 test("child route switch preserves started, submitted, recovered and manually cancelled image jobs", async () => {
   const drama = createDrama({ title: "immutable child routes", enginePreferences: { automationMode: "codex" } }), ep = episode(drama.id);
   const cases = ["running", "retried", "remote", "succeeded", "cancelled"] as const;
-  for (let n = 0; n < cases.length; n++) shot(ep.id, `SH00${n + 1}`);
+  for (let n = 0; n < cases.length; n++)
+    recordAssetCoverageBasis(shot(ep.id, `SH00${n + 1}`).id, "test:confirmed-empty-scene-inventory");
   begin(ep.id); const calls = fakeProvider(); await step(); await step(); pauseEpisodePipeline(ep.id);
   const before = getEpisodePipeline(ep.id)!;
   for (let n = 0; n < cases.length; n++) {

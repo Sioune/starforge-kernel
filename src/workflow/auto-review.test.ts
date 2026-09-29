@@ -53,6 +53,21 @@ test("非法/矛盾的审核输出是技术失败，不成为素材拒绝或质�
   }
 });
 
+test("复核证据不是内容否决或质量通过，警告级复核不阻断", () => {
+  const f = { ruleId: "IDENTITY", applicability: "applicable", condition: "正式人物为黑发", severity: "error", message: "发色需要核对",
+    evidence: [{ sourceId: "artifact", location: "人物描述", observation: "深色头发" }], expected: "确认发色一致",
+    repair: { action: "review-evidence", instruction: "核对原文是否确指黑发" } };
+  const result = parseAutoReview(JSON.stringify({ status: "fail", score: 45, issues: [f.message], warnings: [], feedback: f.repair.instruction, findings: [f] }),
+    "测试", { kind: "asset-brief", imageCount: 0 });
+  assert.equal(result.status, "skipped"); assert.equal(result.skippedKind, "technical");
+  assert.equal(result.errorCode, "REVIEW_EVIDENCE_REQUIRED"); assert.equal(result.retryable, true);
+  assert.equal(result.feedback, ""); assert.deepEqual(result.findings, [f]);
+  assert.equal(autoReviewAllowsProgress(result, { allowPolicySkip: true, allowCapabilitySkip: true }), false);
+  const warning = parseAutoReview(JSON.stringify({ status: "pass", score: 80, issues: [], warnings: [f.message], feedback: "",
+    findings: [{ ...f, severity: "warning", applicability: "uncertain" }] }), "测试", { kind: "asset-brief", imageCount: 0 });
+  assert.equal(warning.status, "pass");
+});
+
 test("通用提示明确证据与硬软分界，非 schema 通道也获得 warnings 契约", () => {
   const request = autoReviewRequest({ kind: "asset-brief", profileId: "review-deepseek", content: "车夫面部", rubric: "只审头肩" });
   assert.match(request.prompt, /硬性问题写 issues/);
@@ -98,11 +113,32 @@ test("DeepSeek 文本审核保留指定组合，不因支持 Codex 自动切换"
   const original = adapter.run;
   adapter.run = async (ctx) => {
     assert.equal(ctx.profile.id, "review-deepseek");
-    return { ok: true, output: { kind: "text", text: JSON.stringify({ status: "pass", score: 95, issues: [], feedback: "", warnings: [] }) } };
+    return { ok: true, output: { kind: "text", text: JSON.stringify({ status: "pass", score: 95, issues: [], feedback: "", warnings: [], findings: [] }) } };
   };
   try {
     const result = await runAutoReview({ kind: "asset-brief", profileId: "review-deepseek", content: "车夫面部", rubric: "只审头肩" });
     assert.equal(result.status, "pass");
     assert.equal(result.profileLabel, "DeepSeek 审核");
   } finally { adapter.run = original; }
+});
+
+test("新审核强制结构化发现，矛盾/缺证据是技术故障；旧格式仅在旧记录解析入口兼容", () => {
+  const context = { kind: "asset-brief" as const, imageCount: 0 };
+  const f = { ruleId: "IDENTITY", applicability: "applicable", condition: "确认黑发", severity: "error", message: "写成金发",
+    evidence: [{ sourceId: "artifact", location: "人物外貌", observation: "金发" }], expected: "黑发",
+    repair: { action: "rewrite-prompt", instruction: "恢复黑发" } };
+  const value = { status: "fail", score: 70, issues: ["写成金发"], feedback: "不应采纳的额外改稿", warnings: [], findings: [f] };
+  const result = parseAutoReview(JSON.stringify(value), undefined, context);
+  assert.equal(result.status, "fail"); assert.equal(result.feedback, "恢复黑发");
+  assert.equal(result.findings?.[0].ruleId, "IDENTITY");
+  for (const broken of [{ ...value, findings: undefined }, { ...value, issues: ["并非发现中的问题"] },
+    { ...value, findings: [{ ...f, evidence: [] }] }, { ...value, findings: [{ ...f, applicability: "uncertain" }] }]) {
+    const failed = parseAutoReview(JSON.stringify(broken), undefined, context);
+    assert.equal(failed.status, "skipped"); assert.equal(failed.skippedKind, "technical");
+    assert.equal(failed.errorCode, "AUTO_REVIEW_INVALID_OUTPUT");
+  }
+  const old = parseAutoReview(JSON.stringify({ ...value, findings: undefined }));
+  assert.equal(old.status, "fail"); assert.equal(old.reviewContractVersion, undefined);
+  const warning = { ...f, ruleId: "PRESENTATION", severity: "warning" };
+  assert.equal(parseAutoReview(JSON.stringify({ status: "pass", score: 5, issues: [], warnings: [f.message], feedback: "", findings: [warning] }), undefined, context).status, "pass");
 });

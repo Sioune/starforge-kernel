@@ -151,6 +151,79 @@ test("即梦索引内部变更、外部变化、删除及强制新鲜读取均�
     rmSync(join(dir,"job_index.json"));assert.equal(index.list(true).length,0);
   }finally{index.close();}
 });
+
+test("即梦队列状态热读取和定时核对不重新解析历史；只返回待处理任务", async t => {
+  const dir = join(data, "queue-index"); mkdirSync(dir);
+  let loads = 0, now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const index = new FileTaskIndex<{ id: string; createdAt: string; state: string }>(dir, id => {
+    loads++; try { return JSON.parse(readFileSync(join(dir, `${id}.json`), "utf8")); } catch { return undefined; }
+  });
+  const write = (id: string, state: string) => writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, state, createdAt: "2026-01-01" }));
+  try {
+    for (let i = 0; i < 600; i++) write(`job_history_${i}`, "completed");
+    write("job_waiting", "awaiting_browser");
+    const pending = () => index.list(false, row => row.state === "awaiting_browser");
+    assert.deepEqual(pending().map(row => row.id), ["job_waiting"]);
+    const initial = loads;
+    for (let i = 0; i < 10; i++) pending();
+    assert.equal(loads, initial);
+    now += 31_000; pending(); assert.equal(loads, initial, "reconciliation must not parse unchanged history");
+    // Simulate a missed OS event: the metadata reconciliation still picks up the edit.
+    index.close(); write("job_waiting", "submitted"); now += 31_000;
+    assert.deepEqual(pending(), []); assert.equal(loads, initial + 1);
+  } finally { index.close(); }
+});
+
+test("人物认知 GET 全程只读；显式生成计划同步新资产、保留已有人工档案", async () => {
+  const d = createDrama({ title: "只读人物认知" });
+  const e = createEpisode({ dramaId: d.id, code: "E01", title: "相见", sourceScript: "苏昭宁走入房间。" });
+  createShot({ episodeId: e.id, code: "SH001", title: "苏昭宁出场", prompt: "苏昭宁走入房间。" });
+  createAssetItem({ dramaId: d.id, kind: "character", entityName: "苏昭宁", entityCode: "SU", itemType: "identity-face", title: "面部" });
+  const changes = () => get<{ n: number }>("SELECT total_changes() n")!.n;
+  const read = async () => (await (await api.request(`/episodes/${e.id}/cognition`)).json());
+  let before = changes(); assert.deepEqual((await read()).profiles, []); assert.equal(changes(), before);
+  const plan = await api.request(`/episodes/${e.id}/cognition/plan`, { method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ enabled: true, applyToShots: true }) });
+  assert.equal(plan.status, 200);
+  run("UPDATE character_cognition_profiles SET identity_hook='人工保留身份描述' WHERE drama_id=?", d.id);
+  const snapshot = db.prepare("SELECT * FROM character_cognition_profiles WHERE drama_id=?").all(d.id);
+  before = changes();
+  for (let i = 0; i < 5; i++) assert.equal((await read()).profiles[0].identityHook, "人工保留身份描述");
+  assert.equal(changes(), before);
+  assert.deepEqual(db.prepare("SELECT * FROM character_cognition_profiles WHERE drama_id=?").all(d.id), snapshot);
+  assert.ok((await read()).plan.shots.length > 0);
+});
+
+test("即梦单任务 API 只解析目标与变化文件，不扫描已缓存历史，实时队列顺序正确", async t => {
+  const dir = join(data, "assets", "jimeng-browser", "tasks"); mkdirSync(dir, { recursive: true });
+  const adapter = await import("../providers/adapters/jimeng-browser.ts");
+  const write = (id: string, state: string, createdAt: string, priority = 0) => writeFileSync(join(dir, `${id}.json`), JSON.stringify({
+    id, jobId: id, state, createdAt, updatedAt: createdAt, priority, options: {}, referenceImages: [],
+    ...(state === "completed" ? { testHistoryMarker: "history-read-regression" } : {}),
+  }));
+  for (let i = 0; i < 250; i++) write(`job_api_history_${i}`, "completed", "2026-01-01");
+  write("job_api_first", "awaiting_browser", "2026-09-29T00:00:00Z");
+  write("job_api_pinned", "awaiting_browser", "2026-09-29T01:00:00Z", 1);
+  adapter.listJimengBrowserTasks(true); // Startup reconciliation is outside a warm status poll.
+  await new Promise(resolve => setTimeout(resolve, 50));
+  adapter.listJimengBrowserTasks(false); // Drain watcher events from fixture writes.
+  let historyReads = 0;
+  const parse = JSON.parse;
+  t.mock.method(JSON, "parse", (text: string, ...rest: any[]) => {
+    if (text.includes("history-read-regression")) historyReads++;
+    return parse(text, ...rest);
+  });
+  const request = async () => (await (await api.request("/browser-automation/jimeng/tasks/job_api_first")).json());
+  for (let i = 0; i < 5; i++) {
+    const result = await request(); assert.equal(result.queueDepth, 2); assert.equal(result.queuePosition, 2);
+  }
+  assert.equal(historyReads, 0);
+  write("job_api_pinned", "submitted", "2026-09-29T01:00:00Z");
+  await new Promise(resolve => setTimeout(resolve, 100));
+  const changed = await request(); assert.equal(changed.queueDepth, 1); assert.equal(changed.queuePosition, 1);
+  assert.equal(historyReads, 0);
+});
 test("真实缩略图生成是派生文件，重复请求复用；原图修改使缓存失效",async()=>{
   const path=join(data,"source.ppm");writeFileSync(path,Buffer.concat([Buffer.from("P6\n800 600\n255\n"),Buffer.alloc(800*600*3,128)]));
   const before=readFileSync(path);const [a,b]=await Promise.all([thumbnail(path,256),thumbnail(path,256)]);assert.equal(a,b);assert.ok(readFileSync(a).length<before.length/10);assert.deepEqual(readFileSync(path),before);

@@ -18,6 +18,9 @@ import { isProviderOwnerAlive, providerProcessToken } from "../engine/provider-a
 import { confirmedPropObservations, PROP_PANELS, PROP_STATES, type PropVisualEvidence } from "./prop-state-evidence.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
+import { REVIEW_CONTRACT_VERSION, REVIEW_FINDINGS_SCHEMA, parseReviewFindings, reviewFindingSummary,
+  assertEvidenceResolved, ReviewEvidenceRequired, needsEvidenceReview, evidenceReviewContext, REVIEW_EVIDENCE_REQUIRED,
+  structuredReviewInstructions, type ReviewFinding } from "../workflow/review-rules.ts";
 
 export type KeyframeImageQcReport = {
   version: "keyframe-image-qc-v2" | "keyframe-image-qc-v3";
@@ -32,6 +35,8 @@ export type KeyframeImageQcReport = {
   continuitySignature?: string;
   previousShot?: string | null;
   propVisualEvidence?: PropVisualEvidence;
+  reviewContractVersion?: string;
+  findings?: ReviewFinding[];
 };
 
 export type KeyframeImageQc = {
@@ -39,7 +44,7 @@ export type KeyframeImageQc = {
   shotId: string;
   status: "pending" | "running" | "passed" | "warning" | "failed" | "error" | "stale";
   report: KeyframeImageQcReport | null;
-  error: { code: string; message: string } | null;
+  error: { code: string; message: string; retryable?: boolean; findings?: ReviewFinding[]; inputSignature?: string } | null;
   references: Array<{ index: number; title: string; role: string; path: string }>;
   profileId: string;
   createdAt: string;
@@ -149,7 +154,7 @@ type JobRow = { input_json: string };
 const OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["overall", "score", "summary", "hardIssues", "warnings", "feedback", "propStates"],
+  required: ["overall", "score", "summary", "hardIssues", "warnings", "feedback", "propStates", "findings"],
   properties: {
     overall: { type: "string", enum: ["pass", "warning", "fail"] },
     // 数值范围在落库前由代码收敛；schema 保持为 Codex 结构化输出支持最稳定的子集。
@@ -158,6 +163,7 @@ const OUTPUT_SCHEMA = {
     hardIssues: { type: "array", items: { type: "string" } },
     warnings: { type: "array", items: { type: "string" } },
     feedback: { type: "string" },
+    findings: REVIEW_FINDINGS_SCHEMA,
     propStates: {
       type: "array", items: {
         type: "object", additionalProperties: false,
@@ -175,6 +181,8 @@ const OUTPUT_SCHEMA = {
 function previousShotContext(shot: Shot) {
   return requestMemo(`previousShotContext:${shot.id}`, () => {
   const episode = getEpisode(shot.episodeId);
+  const dependencies = [`shot:${shot.id}`, `row:episodes:${shot.episodeId}`];
+  if (episode) dependencies.push(`shot-order:${episode.dramaId}`);
   const adjacentShot = episode ? get<{ id: string }>(
     `SELECT s.id,s.code,e.code AS episode_code,s.title,s.prompt,s.keyframe_prompt FROM shots s JOIN episodes e ON e.id=s.episode_id
      WHERE e.drama_id=? AND (e.ord < ? OR (e.ord=? AND s.ord < ?))
@@ -182,6 +190,7 @@ function previousShotContext(shot: Shot) {
     episode.dramaId, episode.ord, episode.ord, shot.ord,
   ) : undefined;
   const adjacentFull = adjacentShot ? getShot(adjacentShot.id) : undefined;
+  if (adjacentFull) dependencies.push(`row:shots:${adjacentFull.id}`, `row:episodes:${adjacentFull.episodeId}`);
   const sceneOverride = fromJson<{ sceneContinuity?: { mode?: string; previousShotId?: string } }>(shot.specJson, {}).sceneContinuity;
   const adjacentComparable = Boolean(adjacentFull && (sceneOverride?.previousShotId === adjacentFull.id
     ? sceneOverride.mode === "continuous" || (sceneOverride.mode === "same-location" && carriesAdjacentState(adjacentFull, shot))
@@ -195,6 +204,7 @@ function previousShotContext(shot: Shot) {
   const byAsset = new Map<string, { row: PriorRow; entities: string[] }>();
   for (const item of currentEntities) {
     if (!episode) break;
+    dependencies.push(`entity-anchor:${episode.dramaId}:${item.kind}:${item.entityName}`);
     const row = get<PriorRow>(
     `SELECT s.id,s.code,e.code AS episode_code,s.title,s.prompt,s.keyframe_prompt,
        a.id AS asset_id,a.path AS asset_path,a.sha256 AS asset_sha256,e.ord AS episode_ord,s.ord AS shot_ord
@@ -208,6 +218,8 @@ function previousShotContext(shot: Shot) {
      ORDER BY e.ord DESC,s.ord DESC LIMIT 1`,
       episode.dramaId, episode.ord, episode.ord, shot.ord, item.kind, item.entityName,
     );
+    // Subscribe before the file check: a missing anchor may be restored in-place.
+    if (row) dependencies.push(`row:shots:${row.id}`, `row:assets:${row.asset_id}`);
     if (!row?.asset_path || !existsSync(row.asset_path)) continue;
     const existing = byAsset.get(row.asset_id);
     if (existing) existing.entities.push(item.entityName);
@@ -220,8 +232,15 @@ function previousShotContext(shot: Shot) {
       entities, adjacent: adjacentComparable && row.id === adjacentShot?.id,
     }));
   const primary = anchors[0];
-  return { previous: primary?.shot, prior: primary?.asset, shared: primary?.entities ?? [], adjacent: primary?.adjacent ?? false, anchors };
+  return { previous: primary?.shot, prior: primary?.asset, shared: primary?.entities ?? [], adjacent: primary?.adjacent ?? false, anchors, dependencies };
   });
+}
+
+/** Scheduling uses the very same anchor search as QC. Keeping subscriptions alongside
+ * that search prevents a second, subtly different definition of cross-shot evidence. */
+export function keyframeQcEvidenceDependencies(shotId: string): string[] {
+  const shot = getShot(shotId);
+  return shot ? previousShotContext(shot).dependencies : [`shot:${shotId}`];
 }
 
 export function keyframeContinuityPreview(shotId: string) {
@@ -287,13 +306,16 @@ function publicQc(row: QcRow): KeyframeImageQc {
   const signature = shot && asset ? continuityContext(shot, asset).signature : "";
   const stale = report?.version === "keyframe-image-qc-v3" && shot && asset && ["passed", "warning", "failed"].includes(row.status)
     && report.continuitySignature !== signature;
+  const evidencePending = !stale && needsEvidenceReview(report?.findings);
   return {
     assetId: row.asset_id,
     shotId: row.shot_id,
-    status: stale ? "stale" : row.status,
+    status: stale ? "stale" : evidencePending ? "error" : row.status,
     report,
     error: stale ? { code: "KEYFRAME_QC_STALE", message: "同实体前序镜头或固定属性已变化，请重新质检跨镜连续性。" }
-      : fromJson<{ code: string; message: string } | null>(row.error_json, null),
+      : evidencePending ? { code: REVIEW_EVIDENCE_REQUIRED, message: evidenceReviewContext(report?.findings), retryable: true,
+        findings: report?.findings, inputSignature: report?.continuitySignature }
+      : fromJson<KeyframeImageQc["error"]>(row.error_json, null),
     references: fromJson<KeyframeImageQc["references"]>(row.references_json, []),
     profileId: row.profile_id,
     createdAt: row.created_at,
@@ -383,7 +405,8 @@ function generationEvidence(assetId: string): {
 }
 
 type QcOptions = { profileId?: string; force?: boolean; timeoutMs?: number };
-type QcExecution = { owner: string; inputSignature: string; expiresAt: string; processId?: number; processToken?: string };
+type QcExecution = { owner: string; inputSignature: string; expiresAt: string; processId?: number; processToken?: string;
+  evidenceFollowup?: ReviewFinding[] };
 const qcInFlight = new Map<string, Promise<KeyframeImageQc>>();
 
 function hasLiveForeignOwner(execution: QcExecution | undefined): boolean {
@@ -449,16 +472,21 @@ async function executeKeyframeImageQc(
   const asset = getAsset(assetId);
   if (!shot || !asset || asset.shotId !== shot.id || asset.kind !== "image") throw new Error("关键帧 QC 的图片或分镜不存在");
   const existing = getKeyframeImageQc(assetId);
-  if (existing && !options.force && (existing.manualReview?.valid || ["passed", "warning", "failed"].includes(existing.status))) return existing;
+  if (existing && !options.force && (existing.manualReview?.valid
+    || ["passed", "warning", "failed"].includes(existing.status) && !needsEvidenceReview(existing.report?.findings))) return existing;
   const previousRow = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
   const previousExecution = fromJson<{ _execution?: QcExecution }>(previousRow?.report_json, {})._execution;
   if (existing?.status === "running" && hasLiveForeignOwner(previousExecution)) return existing;
   const profileId = options.profileId ?? "text-codex-local";
   const evidence = generationEvidence(asset.id);
   const continuity = continuityContext(shot, asset);
+  const evidenceFollowup = existing?.error?.inputSignature === continuity.signature ? existing.error.findings
+    : existing?.report?.continuitySignature === continuity.signature && needsEvidenceReview(existing.report.findings) ? existing.report.findings
+    : previousExecution?.inputSignature === continuity.signature ? previousExecution.evidenceFollowup : undefined;
   const startedAt = nowIso();
   const timeoutMs = options.timeoutMs ?? (Number(getProfile(profileId)?.config.timeoutMs) || 20 * 60_000);
   const execution: QcExecution = { owner, inputSignature: continuity.signature, processId: process.pid, processToken: providerProcessToken(),
+    evidenceFollowup,
     expiresAt: new Date(Date.now() + timeoutMs + 60_000).toISOString() };
   const claim = run(
     `INSERT INTO keyframe_image_qc (asset_id,shot_id,status,report_json,error_json,references_json,profile_id,created_at,updated_at,finished_at)
@@ -470,11 +498,11 @@ async function executeKeyframeImageQc(
     previousRow?.status === "running" ? previousRow.report_json : "",
   );
   if (!Number(claim.changes)) return getKeyframeImageQc(assetId)!;
-  const fail = (code: string, message: string) => {
+  const fail = (code: string, message: string, retryable?: boolean, findings = evidenceFollowup) => {
     const at = nowIso();
     run(`UPDATE keyframe_image_qc SET status='error', error_json=?, updated_at=?, finished_at=?
       WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
-    toJson({ code, message }), at, at, asset.id, owner);
+    toJson({ code, message, retryable, ...(findings ? { findings, inputSignature: continuity.signature } : {}) }), at, at, asset.id, owner);
     return getKeyframeImageQc(asset.id)!;
   };
   if (!existsSync(asset.path)) return fail("KEYFRAME_FILE_MISSING", "关键帧图片文件不存在，无法执行 QC");
@@ -513,6 +541,9 @@ async function executeKeyframeImageQc(
     .map((item) => item.entityName.trim()).filter(Boolean))];
   const prompt = [
     `审核分镜 ${shot.code}《${shot.title}》的关键帧总图。图1是候选图；${hasSheet ? "图2是本次生成实际传入的全部物理参考图联系表。" : "本次没有可读取的参考图联系表。"}`,
+    structuredReviewInstructions("keyframe-image", images.length, "hardIssues"),
+    evidenceReviewContext(evidenceFollowup),
+    "每项硬错误必须包含 image:1 的候选图具体格位与实际观察；仅提示词、规则或参考图不能证明候选画面错误。overall 必须与 findings 一致：有 error 才 fail，只有 warning 则 warning，无 error/warning 则 pass。",
     "唯一合法版式：一张完整的 3:4 或项目指定比例画布，内部为固定 2×2 四宫格；左上 First、右上过渡1、左下过渡2、右下 Last。四格之间的细白线或细中性色分隔线是合法结构，不得把它误判为拼贴框或分屏。",
     "硬门禁仅包括：不是单张2×2四宫格；出现剧情无关文字/字幕/面板标签/水印；核心人物数量或身份明显错误、同一人物分身；关键剧情状态明显缺失；与实际参考图中的核心资产发生明确冲突；与紧邻上一镜公共实体的服装、配饰、道具尺寸或状态发生清晰且无剧情依据的跳变；与同实体上次出现镜头的稳定身份、道具形制、材质或相对尺寸发生明确冲突。",
     "以下只记 warning，不得判 fail：轻微构图、景别、视线、手势、机位、动作力度或非实体连续性的尾帧衔接仍可优化，但四个剧情状态已经成立。不要凭不可见细节猜测资产不一致。",
@@ -538,11 +569,11 @@ async function executeKeyframeImageQc(
     profileId,
     localImagePaths: images,
     systemPromptOverride: "你是漫剧关键帧的生产门禁审核员。严格区分阻断性硬错误与可优化提醒，不把主观摄影偏好当作生成失败。",
-    requestOptions: { codexOutputSchema: OUTPUT_SCHEMA, taskRole: "keyframe-image-qc" },
+    requestOptions: { codexOutputSchema: OUTPUT_SCHEMA, taskRole: "keyframe-image-qc", reviewContractVersion: REVIEW_CONTRACT_VERSION },
     scope: { dramaId: getEpisode(shot.episodeId)?.dramaId, targetType: "shot", targetId: shot.id, taskRole: "keyframe-image-qc" },
     ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
   });
-  if (!invoked.ok) return fail(invoked.error.code, invoked.error.message);
+  if (!invoked.ok) return fail(invoked.error.code, invoked.error.message, invoked.error.retryable);
   const current = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
   if (current?.status !== "running" || fromJson<{ _execution?: QcExecution }>(current?.report_json, {})._execution?.owner !== owner) {
     if (current) return publicQc(current);
@@ -553,20 +584,33 @@ async function executeKeyframeImageQc(
   }
   try {
     const parsed = extractJson(invoked.text) as unknown as Omit<KeyframeImageQcReport, "version" | "checkedAt" | "referenceManifest"> & { propStates?: unknown };
-    if (!["pass", "warning", "fail"].includes(parsed.overall) || !Array.isArray(parsed.hardIssues) || !Array.isArray(parsed.warnings)) {
+    if (!["pass", "warning", "fail"].includes(parsed.overall) || !Array.isArray(parsed.hardIssues) || !Array.isArray(parsed.warnings)
+      || !parsed.hardIssues.every(issue => typeof issue === "string") || !parsed.warnings.every(warning => typeof warning === "string")
+      || typeof parsed.score !== "number" || !Number.isFinite(parsed.score) || typeof parsed.summary !== "string"
+      || typeof parsed.feedback !== "string") {
       throw new Error("关键帧图片 QC 结构不完整");
     }
     if (propNames.length && !Array.isArray(parsed.propStates)) {
       throw new Error("关键帧图片 QC 缺少道具视觉状态数组；保留原图，只重审补齐结构化观察");
     }
-    const overall: KeyframeImageQcReport["overall"] = parsed.hardIssues.length > 0 || parsed.overall === "fail"
-      ? "fail"
-      : parsed.warnings.length > 0 || parsed.overall === "warning"
-        ? "warning"
-        : "pass";
+    const findings = parseReviewFindings(parsed.findings, { kind: "keyframe-image", imageCount: images.length });
+    const findingSummary = reviewFindingSummary(findings);
+    if (findings.some(f => f.severity === "error" && !f.evidence.some(e => e.sourceId === "image:1")))
+      throw new Error("关键帧硬错误缺少候选图格位证据；不得仅凭提示词或参考图否决候选");
+    const overall: KeyframeImageQcReport["overall"] = findingSummary.issues.length ? "fail" : findingSummary.warnings.length ? "warning" : "pass";
+    if (overall !== parsed.overall
+      || JSON.stringify(findingSummary.issues) !== JSON.stringify(parsed.hardIssues.map(x => x.trim()).filter(Boolean))
+      || JSON.stringify(findingSummary.warnings) !== JSON.stringify(parsed.warnings.map(x => x.trim()).filter(Boolean)))
+      throw new Error("关键帧审核结论与结构化规则、证据或严重性矛盾；保留原图，只重审");
+    assertEvidenceResolved(findings);
     const rawScore = Number(parsed.score) || 0;
     const report: KeyframeImageQcReport = {
-      ...parsed,
+      summary: parsed.summary.trim(),
+      hardIssues: findingSummary.issues,
+      warnings: findingSummary.warnings,
+      feedback: findingSummary.feedback,
+      findings,
+      reviewContractVersion: REVIEW_CONTRACT_VERSION,
       overall,
       score: Math.max(0, Math.min(100, rawScore > 0 && rawScore <= 1 ? rawScore * 100 : rawScore)),
       version: "keyframe-image-qc-v3",
@@ -585,6 +629,7 @@ async function executeKeyframeImageQc(
     status, toJson(report), report.checkedAt, report.checkedAt, asset.id, owner);
     return getKeyframeImageQc(asset.id)!;
   } catch (error) {
-    return fail("KEYFRAME_IMAGE_QC_INVALID", error instanceof Error ? error.message : String(error));
+    if (error instanceof ReviewEvidenceRequired) return fail(error.code, error.message, true, error.findings);
+    return fail("KEYFRAME_IMAGE_QC_INVALID", error instanceof Error ? error.message : String(error), true);
   }
 }

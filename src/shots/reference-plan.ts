@@ -1,7 +1,7 @@
-import { listShotAssetRefs, resolveShotReferenceImages } from "../assets/shot-refs.ts";
+import { listShotAssetRefs, resolveShotReferenceImages, sameCharacter } from "../assets/shot-refs.ts";
 import { getAssetItem, type AssetItem } from "../assets/asset-items.ts";
 import { fromJson } from "../db.ts";
-import { generationReferences, selectedAssets, type Asset } from "../domain.ts";
+import { generationReferences, selectedAssets, getShot, getEpisode, type Asset } from "../domain.ts";
 
 /**
  * 一次视频/图片来源生成实际使用的参考图计划。
@@ -77,15 +77,24 @@ function semanticIdentity(name: string, items: AssetItem[]): CharacterSemanticId
 }
 
 export function characterSemanticIdentities(shotId: string): CharacterSemanticIdentity[] {
-  const groups = new Map<string, AssetItem[]>();
+  const shot = getShot(shotId), dramaId = shot && getEpisode(shot.episodeId)?.dramaId;
+  const groups: AssetItem[][] = [];
   for (const ref of listShotAssetRefs(shotId)) {
     const item = getAssetItem(ref.itemId);
-    if (!item || item.kind !== "character") continue;
+    if (!item || item.kind !== "character" || !dramaId || item.dramaId !== dramaId) continue;
     const name = item.entityName.trim();
     if (!name) continue;
-    groups.set(name, [...(groups.get(name) ?? []), item]);
+    const group = groups.find(items => items.some(other => sameCharacter(item, other)));
+    if (group) group.push(item);
+    else groups.push([item]);
   }
-  return [...groups.entries()].map(([name, items]) => semanticIdentity(name, items));
+  return groups.map(items => {
+    // The face identifies the person; a costume's registered alias is not another
+    // cast member. Keep both source UIDs and never infer aliases from similar words.
+    const named = [...items].sort((a, b) => Number(b.itemType === "identity-face") - Number(a.itemType === "identity-face")
+      || a.entityName.localeCompare(b.entityName))[0]!;
+    return semanticIdentity(named.entityName.trim(), items);
+  });
 }
 
 /** 视频模型只收场景关键帧时，用文字补回图片无法稳定表达的年龄、性别与身份语义。 */
@@ -196,11 +205,8 @@ export function planShotReferences(shotId: string, capability: string): Referenc
   const keyframe = capability === "video" ? selectedAssets(shotId, "image") : undefined;
 
   const mountedRefs = listShotAssetRefs(shotId);
-  const characterNames = [...new Set(mountedRefs
-    .filter((ref) => ref.item?.kind === "character")
-    .map((ref) => ref.item?.entityName.trim() ?? "")
-    .filter(Boolean))];
   const characterIdentities = characterSemanticIdentities(shotId);
+  const characterNames = characterIdentities.map(identity => identity.name);
 
   // 主要角色、剧情配角以及已正式设定的固定群像必须用参考图固定；
   // 只有一次性路人/未归档背景人群可在参考位不足时省略。

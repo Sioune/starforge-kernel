@@ -3,6 +3,7 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, ty
 import { withPageReads } from "./api.ts";
 import { api, type Asset, type AssetCategory, type AssetItem, type Job, type Profile, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type ReferencePackingResponse, type Rejection, type RejectionRemediationCycle } from "./api.ts";
 import { APP_ENVIRONMENT_LABEL } from "./environment.ts";
+import { ReviewEvidence } from "./review-evidence.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 
 export type Route =
@@ -784,12 +785,15 @@ export function AssetCard({
             {asset.identityQc.report?.characters?.filter((character) => character.status !== "pass")
               .map((character) => ` ${character.name}：${(character.issues ?? []).join("；") || character.evidence || "无法核验"}`)
               .join("") || ""}
+            <ReviewEvidence report={asset.identityQc.report} assetId={asset.id} />
           </div>
         )}
         {asset.kind === "image" && asset.keyframeQc && (
           <div className="hint" style={{ padding: "0 9px 9px", color: ["passed", "warning"].includes(asset.keyframeQc.status) ? "#79d6a3" : "#e5b567", lineHeight: 1.6 }}>
             {asset.keyframeQc.report?.summary || asset.keyframeQc.error?.message || "正在使用本次生成的真实参考图核对关键帧候选。"}
             {asset.keyframeQc.report?.hardIssues?.length ? ` 硬门禁：${asset.keyframeQc.report.hardIssues.join("；")}` : ""}
+            <ReviewEvidence report={asset.keyframeQc.report} assetId={asset.id}
+              stale={asset.keyframeQc.status === "stale"} references={asset.keyframeQc.references} />
             {asset.keyframeQc.report?.warnings?.length ? ` 提醒：${asset.keyframeQc.report.warnings.join("；")}` : ""}
           </div>
         )}
@@ -800,6 +804,7 @@ export function AssetCard({
             <details><summary>复核时保留的自动结论</summary>
               {manual.reviewedQc.report?.summary || manual.reviewedQc.error?.message || manual.reviewedQc.status}
               {manual.reviewedQc.report?.hardIssues?.length ? `；${manual.reviewedQc.report.hardIssues.join("；")}` : ""}
+              <ReviewEvidence report={manual.reviewedQc.report} assetId={asset.id} />
             </details>
           </div>
         )}

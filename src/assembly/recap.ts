@@ -8,11 +8,12 @@ import { recapTemplate, type RecapTemplate, type RecapTemplateId } from "../shar
 import { dramaRecapTemplate } from "./recap-template.ts";
 import { recapPackagingFilters } from "./recap-template-render.ts";
 import { ProcessWatchdogError, runObservedProcess } from "../runtime/process-watchdog.ts";
+import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 export { BGM_DIR, resolveFeatureBgm } from "./feature-bgm.ts";
 
 /** 片头片尾类型：前情回顾 / 下集预告。 */
 export type RecapKind = "recap" | "preview";
-export type RecapStatus = "draft" | "queued" | "running" | "succeeded" | "failed";
+export type RecapStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 
 export type RecapConfig = {
   /** 每张关键帧停留时长（毫秒），也就是卡点节拍。 */
@@ -262,6 +263,8 @@ export function getRecapSegment(episodeId: string, kind: RecapKind): RecapSegmen
 
 /** 生成或更新一段片头片尾任务（排队渲染）。 */
 export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Partial<RecapConfig>) {
+  const owner = captureMediaQueueOwner();
+  reconcileMediaQueueOwners("recap-render");
   const plan = recapPlan(episodeId, kind);
   if (!plan.ok) return { ok: false as const, error: plan.error };
   if (plan.frames.length === 0) {
@@ -277,15 +280,15 @@ export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Pa
   if (existing) {
     run(
       `UPDATE assembly_recaps SET drama_id=?,source_episode_id=?, status='queued', progress=0, config_json=?, error_json=NULL,
-              output_path=NULL,source_manifest_json='{}',duration_ms=NULL, updated_at=?, started_at=NULL, finished_at=NULL WHERE id=?`,
-      plan.episode.drama_id, plan.source.id, toJson(normalized), now, id,
+              output_path=NULL,source_manifest_json='{}',duration_ms=NULL, updated_at=?, started_at=NULL, finished_at=NULL,business_owner_json=? WHERE id=?`,
+      plan.episode.drama_id, plan.source.id, toJson(normalized), now, owner, id,
     );
   } else {
     run(
       `INSERT INTO assembly_recaps
-         (id, drama_id, episode_id, kind, source_episode_id, status, progress, config_json, created_at, updated_at)
-       VALUES (?,?,?,?,?,'queued',0,?,?,?)`,
-      id, plan.episode.drama_id, episodeId, kind, plan.source.id, toJson(normalized), now, now,
+         (id, drama_id, episode_id, kind, source_episode_id, status, progress, config_json, created_at, updated_at,business_owner_json)
+       VALUES (?,?,?,?,?,'queued',0,?,?,?,?)`,
+      id, plan.episode.drama_id, episodeId, kind, plan.source.id, toJson(normalized), now, now, owner,
     );
   }
   return { ok: true as const, segment: getRecapSegment(episodeId, kind)! };
@@ -296,15 +299,14 @@ export function clearRecapSegment(episodeId: string, kind: RecapKind) {
   return { ok: true as const };
 }
 
-const activeRecapIds = new Set<string>();
-
-/** Called at service startup. These rows no longer have an owning render promise. */
+/** Call after execution recovery; live or uncertain persistent owners remain untouched. */
 export function recoverInterruptedRecapRenders(): number {
   let recovered = 0;
   for (const row of all<RecapRow>("SELECT * FROM assembly_recaps WHERE status='running'")) {
-    if (activeRecapIds.has(row.id)) continue;
     recovered += Number(run(`UPDATE assembly_recaps SET status='queued', progress=0, started_at=NULL,
-      finished_at=NULL, error_json=NULL, updated_at=? WHERE id=? AND status='running'`, nowIso(), row.id).changes);
+      finished_at=NULL, error_json=NULL WHERE id=? AND status='running'
+      AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+        AND m.kind='recap-render' AND m.target_id=assembly_recaps.id)`, row.id).changes);
   }
   return recovered;
 }
@@ -398,34 +400,47 @@ async function renderRecap(row: RecapRow): Promise<void> {
   if (!current.ok || JSON.stringify(planManifest(current)) !== JSON.stringify(planManifest(plan))) {
     throw new Error("生成期间源剧集素材已变化，请重新生成；旧输出不会加入成片");
   }
-  run(
+  const saved = run(
     `UPDATE assembly_recaps SET status='succeeded', progress=1, output_path=?, source_manifest_json=?,duration_ms=?,error_json=NULL,
             updated_at=?, finished_at=? WHERE id=? AND status='running' AND started_at=?`,
     outputPath, toJson(planManifest(plan)), Math.round(totalSec*1000), nowIso(), nowIso(), row.id, row.started_at,
   );
+  if (Number(saved.changes) !== 1) throw new Error("回顾或预告任务已变更，未回写旧执行结果");
 }
 
 export async function tickRecapRender(): Promise<{ did: boolean; id?: string; status?: RecapStatus }> {
-  const active = get<RecapRow>("SELECT * FROM assembly_recaps WHERE status='running' LIMIT 1");
-  if (active) return { did: false };
-  const queued = get<RecapRow>("SELECT * FROM assembly_recaps WHERE status='queued' ORDER BY updated_at ASC LIMIT 1");
+  reconcileMediaQueueOwners("recap-render");
+  const queued = get<RecapRow>(`SELECT * FROM assembly_recaps WHERE status='queued'
+    AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
+      AND m.kind='recap-render' AND m.target_id=assembly_recaps.id)
+    ORDER BY updated_at ASC LIMIT 1`);
   if (!queued) return { did: false };
   const startedAt = nowIso();
-  const claimed = run("UPDATE assembly_recaps SET status='running', progress=0.15, started_at=?, updated_at=? WHERE id=? AND status='queued'", startedAt, startedAt, queued.id);
-  if (Number(claimed.changes) !== 1) return { did: false };
-  activeRecapIds.add(queued.id);
   try {
-    await renderRecap({ ...queued, status: "running", started_at: startedAt });
+    const rendered = await withQueuedMediaWork("recap-render", queued.id, queued.id, queued.config_json,
+      async (progress) => {
+        const claimed = run(`UPDATE assembly_recaps SET status='running', progress=0.15, started_at=?, updated_at=?
+          WHERE id=? AND status='queued' AND updated_at=?`, startedAt, startedAt, queued.id, queued.updated_at);
+        if (Number(claimed.changes) !== 1) return false;
+        progress("渲染回顾或预告");
+        await renderRecap({ ...queued, status: "running", started_at: startedAt });
+        return true;
+      });
+    if (!rendered) return { did: false };
     return { did: true, id: queued.id, status: "succeeded" };
   } catch (error) {
+    const controlled = settleMediaQueueControl("recap-render", queued.id, startedAt, error);
+    if (controlled) return { did: true, id: queued.id, status: controlled };
+    if ((error as { code?: string }).code === "MEDIA_WORK_BUSY") {
+      run("UPDATE assembly_recaps SET status='queued',started_at=NULL WHERE id=? AND status='running' AND started_at=?", queued.id, startedAt);
+      return { did: true, id: queued.id, status: "queued" };
+    }
     const message = error instanceof Error ? error.message : String(error);
     run(
       "UPDATE assembly_recaps SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=? AND status='running' AND started_at=?",
       toJson({ code: error instanceof ProcessWatchdogError ? `RECAP_${error.code}` : "RECAP_RENDER_FAILED", message }), nowIso(), nowIso(), queued.id, startedAt,
     );
     return { did: true, id: queued.id, status: "failed" };
-  } finally {
-    activeRecapIds.delete(queued.id);
   }
 }
 

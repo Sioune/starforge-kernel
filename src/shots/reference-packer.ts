@@ -7,7 +7,7 @@ import { sha256Hex } from "../providers/adapters/shared.ts";
 import type { ProviderProfile, WorkerRequest } from "../providers/types.ts";
 import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 
 export type ReferenceImage = NonNullable<WorkerRequest["referenceImages"]>[number];
 
@@ -629,6 +629,7 @@ async function composeBoard(slot: PlannedSlot, assetDir = ASSET_DIR): Promise<{ 
       },
     );
     if (!existsSync(partialPath) || statSync(partialPath).size === 0) throw new Error(`${slot.label}生成后未找到有效文件`);
+    assertMediaWorkCurrent();
     await rename(partialPath, outputPath);
     } finally { await rm(partialPath, { force: true }).catch(() => undefined); }
   }

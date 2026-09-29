@@ -172,17 +172,21 @@ test("真实字幕成片拼接带包装的片头片尾，时长包含两次分�
 });
 
 test("自动总装包装步骤也排队全剧当前模板，供应商配置和历史快照不能覆盖", async () => {
-  const { tickEpisodePipelines } = await import("../pipeline/episode-pipeline.ts");
+  const { tickEpisodePipelines, getPipelineExecutionSnapshot } = await import("../pipeline/episode-pipeline.ts");
   setDramaRecapTemplate("dra_tpl", "scifi");
-  run("INSERT INTO episode_pipelines(id,episode_id,status,stage,config_json,state_json,created_at,updated_at) VALUES('p_tpl_package','ep_tpl2','running','assembly-package',?,?,?,?)",
+  run("INSERT INTO episode_pipelines(id,episode_id,run_id,status,stage,config_json,state_json,created_at,updated_at) VALUES('p_tpl_package','ep_tpl2','run_tpl_package','running','assembly-package',?,?,?,?)",
     toJson({ automationMode: "deepseek", includeRecap: true, includePreview: true, includeBgm: false, includeCharacterLabels: false, templateId: "ancient" }),
     toJson({ assemblyId: "asm_ep_tpl2" }), stamp, stamp);
   await tickEpisodePipelines("http://127.0.0.1:1");
-  for (let i = 0; i < 20 && getRecapSegment("ep_tpl2", "recap")?.status !== "queued"; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  for (let i = 0; i < 500 && getPipelineExecutionSnapshot().lanes.some(lane => lane.active); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.ok(getPipelineExecutionSnapshot().lanes.every(lane => !lane.active));
+  assert.equal(get<{ status: string }>("SELECT status FROM episode_pipelines WHERE id='p_tpl_package'")!.status, "running");
   for (const kind of ["recap", "preview"] as const) {
     const segment = getRecapSegment("ep_tpl2", kind)!;
     assert.equal(segment.status, "queued"); assert.equal(segment.template.id, "scifi");
     assert.equal(segment.config.beatMs, 500, "自动包装仍保留手动调整过的节拍");
+    assert.deepEqual(JSON.parse(get<{ business_owner_json: string }>("SELECT business_owner_json FROM assembly_recaps WHERE id=?", segment.id)!.business_owner_json),
+      { pipelineId: "p_tpl_package", runId: "run_tpl_package" });
   }
   assert.equal(get<{ n: number }>("SELECT COUNT(*) AS n FROM jobs")?.n, 0, "包装不能生成模型任务或付费素材");
   run("UPDATE episode_pipelines SET status='paused' WHERE id='p_tpl_package'");

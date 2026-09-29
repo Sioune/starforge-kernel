@@ -2,6 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { classifyRecovery, planRecoveryIssue, recoveryDue } from "./recovery-policy.ts";
 
+test("结构化可重试性保留；未知临时服务码可恢复，显式不可重试不得循环", () => {
+  assert.equal(classifyRecovery("PROVIDER_TEMPORARILY_UNAVAILABLE", true).category, "technical");
+  assert.equal(classifyRecovery("CODEX_TIMEOUT", false).category, "decision");
+  assert.equal(classifyRecovery("UNKNOWN_FAILURE").category, "decision");
+  const issue = planRecoveryIssue({ key: "director", runId: "run", inputVersion: "edl", code: "PROVIDER_TEMPORARILY_UNAVAILABLE",
+    message: "busy", retryable: true });
+  assert.equal(issue.retryable, true);
+  assert.deepEqual(issue.attempts, { technical: 1, content: 0, paid: 0 });
+});
+
 test("技术重审与内容/付费预算分离；快速预算耗尽后低频等待服务，不假通过或遗弃", () => {
   const input = { key: "shot:qc", runId: "run-a", inputVersion: "candidate-a", code: "KEYFRAME_IMAGE_QC_ERROR", message: "timeout" };
   let issue = planRecoveryIssue(input, undefined, 0);

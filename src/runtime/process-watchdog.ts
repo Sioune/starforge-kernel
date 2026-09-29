@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { acquireMediaResources, mediaProcessUnits } from "./media-resource-budget.ts";
+import { mediaExecutionContext } from "./media-context.ts";
 
 export class ProcessWatchdogError extends Error {
   code: "PROCESS_TIMEOUT" | "PROCESS_STALLED" | "PROCESS_CANCELLED";
@@ -9,7 +11,7 @@ export class ProcessWatchdogError extends Error {
 }
 
 /** Keep slow media work off the API event loop; only release its slot after the child exits. */
-export function runObservedProcess(executable: string, args: string[], options: {
+export async function runObservedProcess(executable: string, args: string[], options: {
   timeoutMs: number;
   idleTimeoutMs: number;
   cwd?: string;
@@ -17,13 +19,29 @@ export function runObservedProcess(executable: string, args: string[], options: 
   signal?: AbortSignal;
   onOutput?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
+  resourceUnits?: number;
 }): Promise<void> {
-  return new Promise((resolve, reject) => {
+  const context = mediaExecutionContext.getStore();
+  const signal = context ? AbortSignal.any([context.signal, ...(options.signal ? [options.signal] : [])]) : options.signal;
+  const units = options.resourceUnits ?? mediaProcessUnits(executable);
+  context?.assertCurrent();
+  if (units) context?.phase("waiting_resource");
+  const release = await acquireMediaResources(units, signal);
+  try {
+    context?.assertCurrent();
+    if (units) context?.phase("processing");
+    options = { ...options, signal };
+    await release.beginSpawn();
+    context?.assertCurrent();
+    await new Promise<void>((resolve, reject) => {
     if (options.signal?.aborted) { reject(new ProcessWatchdogError("PROCESS_CANCELLED", "媒体任务已取消")); return; }
     const child = spawn(executable, args, { cwd: options.cwd, env: options.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
     let stderr = "";
     let lastOutputAt = Date.now();
     let failure: Error | undefined;
+    let releaseChild = () => {};
+    try { if (child.pid) { release.childStarted(child.pid); if (context) releaseChild = context.childStarted(child.pid); } }
+    catch (e) { failure = e instanceof Error ? e : new Error(String(e)); child.kill("SIGKILL"); }
     const terminate = (code: ProcessWatchdogError["code"], message: string) => {
       if (failure) return;
       failure = new ProcessWatchdogError(code, message);
@@ -56,14 +74,20 @@ export function runObservedProcess(executable: string, args: string[], options: 
         child.kill("SIGKILL");
       }
     });
-    child.once("error", (error) => { cleanup(); reject(error); });
+    // Even an error can occur after spawn (for example a failed kill). The slot
+    // and child receipt belong to the live process until close, not to its caller.
+    child.once("error", (error) => { failure ??= error; });
     child.once("close", (code) => {
       cleanup();
+      release.childExited();
+      releaseChild();
       if (failure) reject(failure);
       else if (code === 0) resolve();
       else reject(new Error(stderr.trim().split("\n").slice(-6).join(" ") || `媒体进程退出码 ${code}`));
     });
-  });
+    });
+    context?.assertCurrent();
+  } finally { release(); }
 }
 
 export async function captureObservedProcess(executable: string, args: string[], options: {

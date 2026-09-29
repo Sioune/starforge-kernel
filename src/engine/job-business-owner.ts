@@ -3,9 +3,9 @@ import { get } from "../db.ts";
 
 export type JobBusinessOwner = { pipelineId: string; runId: string; shotNodeId?: string };
 export type JobOwnerDisposition = "runnable" | "waiting" | "cancelled";
-const context = new AsyncLocalStorage<JobBusinessOwner>();
+const context = new AsyncLocalStorage<JobBusinessOwner | undefined>();
 export const currentJobBusinessOwner = () => context.getStore();
-export function withJobBusinessOwner<T>(owner: JobBusinessOwner, work: () => T): T { return context.run(owner, work); }
+export function withJobBusinessOwner<T>(owner: JobBusinessOwner | undefined, work: () => T): T { return context.run(owner, work); }
 
 /** Missing ownership is a manual/legacy job, never implicitly attached to the current run. */
 export function jobBusinessOwnerDisposition(owner: unknown, target?: { type: string; id: string }): JobOwnerDisposition {

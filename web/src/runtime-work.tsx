@@ -10,6 +10,56 @@ const labels: Record<string, string> = { queued: "等待账号名额", running: 
   failed: "调用失败", cancelled: "已取消", succeeded: "已完成", waiting_provider: "等待服务恢复",
   waiting_dependency: "等待依赖", retry_at: "退避后重试", repairing: "修复输入", needs_decision: "需要判断" };
 
+type ExecutionMetrics = {
+  observedAt: string; unattendedCompletionRate: number | null;
+  completion: { eligible: number; unattended: number; assisted: number; notDelivered: number };
+  interventions: Array<{ action: string; outcome: string; count: number }>;
+};
+
+/** Historical aggregation is an explicit read, never part of the five-second
+ * task poll. Closing or switching projects aborts the previous request. */
+function ExecutionMetricsPanel({ dramaId }: { dramaId?: string }) {
+  const [open, setOpen] = useState(false), [refresh, setRefresh] = useState(0);
+  const [snapshot, setSnapshot] = useState<{ scope?: string; value: ExecutionMetrics }>();
+  const [loading, setLoading] = useState(false), [error, setError] = useState("");
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setLoading(true); setError(""); setSnapshot(undefined);
+    void (async () => {
+      try {
+        const response = await fetch(`/api/runtime/automation/metrics${dramaId ? `?dramaId=${encodeURIComponent(dramaId)}` : ""}`,
+          { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) });
+        if (!response.ok) throw new Error("统计读取失败，请手动刷新；不会影响后台任务");
+        const value: ExecutionMetrics = await response.json();
+        if (!controller.signal.aborted) setSnapshot({ scope: dramaId, value });
+      } catch (e) { if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e)); }
+      finally { if (!controller.signal.aborted) setLoading(false); }
+    })();
+    return () => controller.abort();
+  }, [open, refresh, dramaId]);
+  const metrics = snapshot?.scope === dramaId ? snapshot?.value : undefined;
+  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>自动化完成统计 · 按需读取</summary>
+    {open && <>
+      <button type="button" disabled={loading} onClick={() => setRefresh(value => value + 1)}>{loading ? "读取中…" : "刷新统计"}</button>
+      {error && <p role="status">{error}</p>}
+      {metrics && <>
+        <p>无人介入完成率：{metrics.unattendedCompletionRate === null ? "暂无完整样本" : `${(metrics.unattendedCompletionRate * 100).toFixed(1)}%`}
+          {` · 无人介入交付 ${metrics.completion.unattended} / 已结束完整运行 ${metrics.completion.eligible}`}</p>
+        <p>介入后交付 {metrics.completion.assisted} · 尚未交付的结束运行 {metrics.completion.notDelivered}</p>
+        <small>仅统计新口径完整记录的一站到底运行；失败、取消计入分母。旧记录、分段模式、单独总装和进行中运行不混算。
+          首次启动不算介入；中途改稿、换素材、特批、改配置、暂停或续跑等 API 处理尝试计入，拒绝和未结案也保留。
+          不覆盖直接改库等未接入记录的操作。</small>
+        <ul>{metrics.interventions.map(item => <li key={`${item.action}:${item.outcome}`}>
+          {item.action} · {{ accepted: "请求已接受", rejected: "请求被拒绝", pending: "回执未结案" }[item.outcome] ?? item.outcome}：{item.count}
+        </li>)}</ul>
+        <small>介入明细包含当前范围内全部已记录运行；共享操作按受影响运行分别记录，不等于点击次数。快照时间：{new Date(metrics.observedAt).toLocaleString("zh-CN")}</small>
+      </>}
+    </>}
+  </details>;
+}
+
 export function RuntimeWorkPanel({ dramaId }: { dramaId?: string }) {
   const [calls, setCalls] = useState<Invocation[]>([]), [issues, setIssues] = useState<Recovery[]>([]);
   const [error, setError] = useState("");
@@ -22,9 +72,10 @@ export function RuntimeWorkPanel({ dramaId }: { dramaId?: string }) {
     const poll = async () => {
       try {
         const suffix = dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : "";
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
         const [a, b] = await Promise.all([
-          fetch(`/api/runtime/text-invocations?limit=30${suffix}`, { signal: controller.signal }),
-          fetch(`/api/runtime/automation?view=summary${suffix}`, { signal: controller.signal }),
+          fetch(`/api/runtime/text-invocations?limit=30${suffix}`, { signal }),
+          fetch(`/api/runtime/automation?view=summary${suffix}`, { signal }),
         ]);
         if (!a.ok || !b.ok) throw new Error("后台运行详情暂不可用，现有任务仍由服务调度");
         const [invocations, runtime] = await Promise.all([a.json(), b.json()]);
@@ -60,6 +111,7 @@ export function RuntimeWorkPanel({ dramaId }: { dramaId?: string }) {
       <span>{active.length} 个文本/审核调用 · {issues.length} 项待恢复问题（包含独立于生成队列的工作）</span></div>
     {error && <p role="status">{error}</p>}
     {notice && <p role="status">{notice}</p>}
+    <ExecutionMetricsPanel dramaId={dramaId} />
     {issues.map(issue => <div className="pipeline-lane-card" key={`${issue.episodeId}:${issue.key}`}>
       <a href={`#/episode/${issue.episodeId}`}>{issue.dramaTitle} · {issue.episodeCode}</a>
       <strong>{labels[issue.status] ?? issue.status}</strong><p>{issue.message}</p>

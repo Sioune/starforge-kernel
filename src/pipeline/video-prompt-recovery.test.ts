@@ -42,7 +42,11 @@ function completeWriter(id: string, text = prompt) {
 }
 function completeAudit(id: string, pass = true) {
   run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({ status: pass ? "pass" : "fail", score: pass ? 100 : 30,
-    issues: pass ? [] : ["修改动作"], feedback: pass ? "" : "保持机位修正开门动作" }) }), id);
+    issues: pass ? [] : ["修改动作"], feedback: pass ? "" : "保持机位修正开门动作",
+    findings: pass ? [] : [{ ruleId: "STORY_STATE", applicability: "applicable", condition: "确认分镜要求门打开后离开",
+      severity: "error", message: "修改动作", evidence: [{ sourceId: "artifact", location: "开门段",
+        observation: "候选开门动作未落实确认的结果状态" }], expected: "先打开门再离开",
+      repair: { action: "rewrite-prompt", instruction: "保持机位修正开门动作" } }] }) }), id);
 }
 function writers(shotId: string) {
   return all<{ id: string }>("SELECT id FROM jobs WHERE target_id=? AND json_extract(input_json,'$.options.taskRole')='video-prompt-writing'", shotId);

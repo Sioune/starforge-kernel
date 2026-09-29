@@ -3,9 +3,11 @@ import { all, nowIso } from "../db.ts";
 import { checkAssetBriefForGeneration, getAssetItem, listAssetsByItem, listRejections } from "../assets/asset-items.ts";
 import { getShot } from "../domain.ts";
 import { getJobExecution } from "../engine/runner.ts";
+import { currentJobBusinessOwner, jobBusinessOwnerDisposition, withJobBusinessOwner, type JobBusinessOwner } from "../engine/job-business-owner.ts";
 import { getProfile } from "../providers/registry.ts";
 import { autoReviewAllowsProgress } from "../workflow/auto-review.ts";
 import { auditAssetImage, getEpisodePipeline } from "../pipeline/episode-pipeline.ts";
+import { isTransientTechnicalFailure, technicalRecoveryDelayMs } from "../pipeline/recovery-policy.ts";
 import {
   createRejectionAuditRetryJob,
   getRejectionRemediationCycle,
@@ -25,22 +27,30 @@ class RecoveryError extends Error {
   technical: boolean;
   constructor(code: string, message: string, technical = false) { super(message); this.code = code; this.technical = technical; }
 }
-const MAX_TECHNICAL_RETRIES = 3;
 const MAX_QUALITY_REPAIRS = 2;
 const activeCycles = new Map<string, Promise<void>>();
 const activeItemIds = new Set<string>();
 type Recovery = NonNullable<RejectionAudit["assetRecovery"]>;
 
+function cycleOwner(cycle: PromptRemediationCycle): unknown {
+  return cycle.jobId ? getJobExecution(cycle.jobId)?.request.options?.pipelineOwner : undefined;
+}
+
 async function apiCall<T>(baseUrl: string, method: "GET" | "POST", path: string, body?: unknown, timeoutMs = 90_000): Promise<T> {
   try {
+    const owner = currentJobBusinessOwner();
+    if (jobBusinessOwnerDisposition(owner) !== "runnable") throw new RecoveryError("RECOVERY_OWNER_WAIT", "原流水线已暂停、取消或换轮次");
     const response = await fetch(`${baseUrl}${path}`, {
       method, signal: AbortSignal.timeout(timeoutMs),
-      headers: body === undefined ? undefined : { "content-type": "application/json" },
+      headers: { ...(body === undefined ? {} : { "content-type": "application/json" }),
+        ...(owner ? { "x-kernel-pipeline-id": owner.pipelineId, "x-kernel-pipeline-run": owner.runId,
+          ...(owner.shotNodeId ? { "x-kernel-shot-node-id": owner.shotNodeId } : {}) } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const result = await response.json() as T & { ok?: boolean; error?: { code?: string; message?: string } };
+    const result = await response.json() as T & { ok?: boolean; error?: { code?: string; message?: string; retryable?: boolean } };
     if (!response.ok || result.ok === false) throw new RecoveryError(result.error?.code ?? `HTTP_${response.status}`,
-      result.error?.message || `${method} ${path} 失败（${response.status}）`, response.status === 429 || response.status >= 500);
+      result.error?.message || `${method} ${path} 失败（${response.status}）`,
+      result.error?.retryable ?? (isTransientTechnicalFailure(result.error?.code ?? "") || response.status === 408 || response.status === 429 || response.status >= 500));
     return result;
   } catch (error) {
     if (error instanceof RecoveryError) throw error;
@@ -70,10 +80,9 @@ function technicalRetry(cycle: PromptRemediationCycle, code: string, message: st
   const next: Recovery = { ...prior, technicalAttempts: attempts, lastCheckedAt: nowIso(),
     lastError: { code, message, kind: "technical" },
     action: prior.phase === "review" ? "retry-review" : prior.action === "rewrite-design" ? "rewrite-design" : "wait-original",
-    nextCheckAt: new Date(Date.now() + Math.min(60_000, 2000 * 2 ** (attempts - 1))).toISOString() };
-  if (attempts > MAX_TECHNICAL_RETRIES) { stop(latest, `技术恢复已重试 ${MAX_TECHNICAL_RETRIES} 次：${message}；可恢复原步骤，不需要重画已落档图片`, next); return; }
+    nextCheckAt: new Date(Date.now() + technicalRecoveryDelayMs(attempts)).toISOString() };
   updateRejectionAssetRecovery(cycle.id, { recovery: next,
-    summary: `资产补齐技术恢复 ${attempts}/${MAX_TECHNICAL_RETRIES}：${message}；候选和原任务保留，稍后只重试当前步骤。` });
+    summary: `资产补齐技术恢复第 ${attempts} 次${attempts >= 3 ? "，已转低频等待服务恢复" : ""}：${message}；候选和原任务保留，稍后只重试当前步骤。` });
 }
 
 function requestCycleId(cycle: PromptRemediationCycle, recovery: Recovery): string {
@@ -102,7 +111,7 @@ export async function tickRejectionAssetRecoveries(baseUrl: string, options: { w
   const pendingItemId = (cycle: PromptRemediationCycle) => cycle.audit.assetCooperation?.mounted
     .find(({ itemId }) => !remediationAssetReady(itemId))?.itemId;
   const candidates = listPendingRejectionAssetRecoveries(100).filter((cycle) => !activeCycles.has(cycle.id)
-    && !activeItemIds.has(pendingItemId(cycle) ?? ""));
+    && !activeItemIds.has(pendingItemId(cycle) ?? "") && jobBusinessOwnerDisposition(cycleOwner(cycle)) === "runnable");
   // Round-robin across projects before taking another cycle from the same project.
   const projects = new Map<string, PromptRemediationCycle[]>();
   for (const cycle of candidates) {
@@ -128,6 +137,7 @@ export async function tickRejectionAssetRecoveries(baseUrl: string, options: { w
   if (selected.length === 0 && activeCycles.size === 0) {
     if (invalidateSupersededReadyRemediation()) return true;
     for (const legacy of listLegacyRejectionAssetRecoveries(20)) {
+      if (jobBusinessOwnerDisposition(cycleOwner(legacy)) !== "runnable") continue;
       if (!legacy.jobId || !legacy.audit.assetCooperation?.mounted.every(({ itemId }) => remediationAssetReady(itemId))) continue;
       const execution = getJobExecution(legacy.jobId);
       if (!execution || execution.job.status !== "succeeded") continue;
@@ -143,7 +153,10 @@ export async function tickRejectionAssetRecoveries(baseUrl: string, options: { w
     if (itemId) activeItemIds.add(itemId);
     // Touch before awaiting: a long-lived child job cannot monopolize the oldest queue position.
     updateRejectionAssetRecovery(cycle.id, { recovery: { ...(cycle.audit.assetRecovery ?? { wave: 1 }), lastCheckedAt: nowIso() } });
-    const work = advanceRecovery(baseUrl, cycle).then(() => {}).catch((error) => {
+    const owner = cycleOwner(cycle);
+    const work = (owner ? withJobBusinessOwner(owner as JobBusinessOwner, () => advanceRecovery(baseUrl, cycle))
+      : advanceRecovery(baseUrl, cycle)).then(() => {}).catch((error) => {
+      if (error instanceof RecoveryError && ["RECOVERY_OWNER_WAIT", "PIPELINE_OWNER_NOT_RUNNING"].includes(error.code)) return;
       if (error instanceof RecoveryError && !error.technical) stop(cycle, error.message,
         { ...(getRejectionRemediationCycle(cycle.id)?.audit.assetRecovery ?? { wave: 1 }),
           lastError: { code: error.code, message: error.message, kind: "input" } });
@@ -216,7 +229,8 @@ async function advanceRecovery(baseUrl: string, cycle: PromptRemediationCycle): 
         updateRejectionAssetRecovery(cycle.id, { recovery: { ...recovery, jobId: result.job.id } });
       } else if (result.status === "failed") {
         const code = result.error?.code ?? "ASSET_BRIEF_FAILED", message = result.error?.message ?? "未知错误";
-        if (result.error?.retryable === true || /^(CODEX_(TIMEOUT|QUEUE_TIMEOUT|PROCESS_ERROR)|HTTP_(408|429|5\d\d)|REQUEST_TIMEOUT|NETWORK_ERROR)$/u.test(code)) {
+        if (isTransientTechnicalFailure(code, result.error?.retryable)
+          || (result.error?.retryable !== false && /^(CODEX_(QUEUE_TIMEOUT|PROCESS_ERROR)|NETWORK_ERROR)$/u.test(code))) {
           technicalRetry(cycle, code, message, { ...recovery, jobId: undefined, phase: "brief",
             briefRetryAttempt: (recovery.briefRetryAttempt ?? 0) + 1, action: "rewrite-design" });
         } else stop(cycle, `${item.title} 资产设定失败：${message}`, { ...recovery,
@@ -282,7 +296,8 @@ async function advanceRecovery(baseUrl: string, cycle: PromptRemediationCycle): 
     const review = await auditAssetImage(pipeline.config, getAssetItem(item.id)!, candidate.path);
     // A user may cancel/replace the cycle or approve an asset while the review is in flight.
     if (getRejectionRemediationCycle(cycle.id)?.status !== "assets_pending"
-      || rejectionRemediationSuperseded(cycle) || remediationAssetReady(item.id)) return true;
+      || rejectionRemediationSuperseded(cycle) || remediationAssetReady(item.id)
+      || jobBusinessOwnerDisposition(currentJobBusinessOwner()) !== "runnable") return true;
     if (review.status === "skipped" && !autoReviewAllowsProgress(review, {
       allowPolicySkip: pipeline.config.autoReviewEnabled === false,
       allowCapabilitySkip: pipeline.config.automationMode === "deepseek",

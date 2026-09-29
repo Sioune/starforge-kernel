@@ -1,11 +1,14 @@
 import { invokeText } from "../engine/invoke.ts";
+import { createHash } from "node:crypto";
+import { db } from "../db.ts";
 import {
   createAssetItem, getAssetItem, listAssetItems, normalizeAssetCategory,
   type AssetCategory, type AssetItem, type AssetItemType, type AssetKind,
 } from "./asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs } from "./shot-refs.ts";
-import { getEpisode, listShots, type Shot } from "../domain.ts";
+import { getEpisode, getShot, listShots, type Shot } from "../domain.ts";
 import { readAssetContinuity, resolveRegisteredEntityName, unresolvedPossibleRoleAlias } from "./continuity-contract.ts";
+import { recordAssetCoverageBasis } from "./asset-coverage-basis.ts";
 
 /**
  * 从分镜内容推导需要哪些资产，并挂载到分镜上。
@@ -81,6 +84,9 @@ export type NewEntityPlan = {
 
 export type EpisodeMountPlan = {
   episodeId: string;
+  /** Runtime delta repairs are not a complete semantic inventory. */
+  coverageScope?: "complete" | "delta";
+  inputSignature?: string;
   episodeCode: string;
   episodeTitle: string;
   shots: ShotMountPlan[];
@@ -227,6 +233,24 @@ type MountingModelOutput = {
   newEntities?: { kind?: string; category?: string; name?: string; visual?: string; consistency?: string; reason?: string }[];
 };
 
+/** Only confirmed narrative inputs, not derived prompts/QC or changing task status. */
+export function episodeMountingInputSignature(episodeId: string): string {
+  const episode = getEpisode(episodeId);
+  const shots = listShots(episodeId).map(shot => {
+    let spec: Record<string, unknown> = {};
+    try { spec = JSON.parse(shot.specJson || "{}"); } catch { /* legacy plain shot */ }
+    return { id: shot.id, code: shot.code, title: shot.title, prompt: shot.prompt, focusCharacters: shot.focusCharacters,
+      narrative: ["logline", "beats", "dialogue", "narration", "firstFrame", "lastFrame", "focusCharacters"]
+        .map(key => spec?.[key] ?? null) };
+  });
+  return createHash("sha256").update(JSON.stringify({ dramaId: episode?.dramaId,
+    code: episode?.code, title: episode?.title, shots })).digest("hex");
+}
+
+function mountingFailure(code: string, message: string): never {
+  throw Object.assign(new Error(message), { code });
+}
+
 /** Codex 的严格结构化输出约束；业务层仍会再核对镜头索引和资产库。 */
 export const MOUNTING_OUTPUT_SCHEMA = {
   type: "object",
@@ -300,9 +324,14 @@ export function planEpisodeMountingFromOutput(
   episodeId: string,
   text: string,
   profileLabel?: string,
+  expectedInputSignature?: string,
 ): MountingPlanResult {
   const episode = getEpisode(episodeId);
   if (!episode) return { ok: false, error: { code: "EPISODE_NOT_FOUND", message: "剧集不存在" } };
+  const inputSignature = episodeMountingInputSignature(episodeId);
+  if (expectedInputSignature && expectedInputSignature !== inputSignature) {
+    return { ok: false, error: { code: "MOUNTING_INPUT_CHANGED", message: "资产分析期间确认分镜已变化，请按最新分镜重新分析；旧方案未写入。" } };
+  }
   const shots = listShots(episodeId);
   if (shots.length === 0) {
     return { ok: false, error: { code: "NO_SHOTS", message: "该集还没有分镜，无法分析。" } };
@@ -532,6 +561,7 @@ export function planEpisodeMountingFromOutput(
     ok: true,
     plan: {
       episodeId,
+      inputSignature,
       episodeCode: episode.code,
       episodeTitle: episode.title,
       shots: shotPlans,
@@ -562,6 +592,7 @@ export async function planEpisodeMounting(
     return { ok: false, error: { code: "NO_SHOTS", message: "该集还没有分镜，无法分析。" } };
   }
   const library = listAssetItems({ dramaId: episode.dramaId });
+  const inputSignature = episodeMountingInputSignature(episodeId);
   const invoked = await invokeText({
     prompt: buildEpisodeMountingPrompt({ code: episode.code, title: episode.title }, shots, library),
     scope: { dramaId: episode.dramaId, targetType: "episode", targetId: episode.id, taskRole: "asset-mount" },
@@ -572,7 +603,7 @@ export async function planEpisodeMounting(
     requestOptions: { codexOutputSchema: MOUNTING_OUTPUT_SCHEMA },
   });
   if (!invoked.ok) return { ok: false, error: invoked.error };
-  return planEpisodeMountingFromOutput(episodeId, invoked.text, invoked.profileLabel);
+  return planEpisodeMountingFromOutput(episodeId, invoked.text, invoked.profileLabel, inputSignature);
 }
 
 /**
@@ -582,15 +613,55 @@ export async function planEpisodeMounting(
  * 模型在「分镜里列的名字」和「newEntities 里列的名字」可能写法不同，
  * 靠名称做第二次匹配会静默丢条目（实际踩过：报告"新建 0 条"，但确实有 3 个新实体）。
  */
-export function applyEpisodeMounting(plan: EpisodeMountPlan): {
+export function applyEpisodeMounting(plan: EpisodeMountPlan) {
+  db.exec("SAVEPOINT apply_episode_mounting");
+  try {
+    const result = applyEpisodeMountingAtomic(plan);
+    db.exec("RELEASE SAVEPOINT apply_episode_mounting");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK TO SAVEPOINT apply_episode_mounting");
+    db.exec("RELEASE SAVEPOINT apply_episode_mounting");
+    throw error;
+  }
+}
+
+function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
   createdItems: number;
   addedRefs: number;
   createdUids: string[];
   skipped: { shotCode: string; name: string; reason: string }[];
 } {
+  // Never mutate the retained preview; repeated application is idempotent.
+  const plan = structuredClone(original);
   const episode = getEpisode(plan.episodeId);
   if (!episode) throw new Error("剧集不存在");
+  if (!plan.inputSignature || plan.inputSignature !== episodeMountingInputSignature(plan.episodeId)) {
+    mountingFailure("MOUNTING_INPUT_CHANGED", "确认分镜已变化或方案缺少版本信息，请重新分析；没有创建或挂载任何资产。");
+  }
+  for (const shot of plan.shots) {
+    if (getShot(shot.shotId)?.episodeId !== episode.id) {
+      mountingFailure("MOUNTING_SHOT_MISMATCH", "方案包含不属于本集的分镜；没有写入任何资产。");
+    }
+  }
   const currentLibrary = listAssetItems({ dramaId: episode.dramaId });
+  const normalize = (value: string) => value.replace(/\s+/g, "").trim();
+  for (const entity of plan.shots.flatMap(shot => shot.entities)) {
+    const canonical = resolveRegisteredEntityName(currentLibrary, entity.kind, entity.name) ?? entity.name;
+    const itemType = entity.itemType ?? ITEM_TYPE_BY_KIND[entity.kind];
+    const matches = currentLibrary.filter(item => item.kind === entity.kind && item.itemType === itemType
+      && normalize(item.entityName) === normalize(canonical));
+    const explicit = entity.matchedItemId ? getAssetItem(entity.matchedItemId) : undefined;
+    if (entity.matchedItemId && (!explicit || explicit.dramaId !== episode.dramaId || !matches.some(item => item.id === explicit.id))) {
+      mountingFailure("MOUNTING_ASSET_MISMATCH", `「${entity.name}」的匹配条目已失效或不属于本剧，需重新分析。`);
+    }
+    // Newly created shared drafts are reusable; multiple costume variants are not interchangeable.
+    const reusable = explicit ?? (matches.length === 1 ? matches[0] : undefined);
+    if (!explicit && matches.length > 1) mountingFailure("MOUNTING_VARIANT_AMBIGUOUS", `「${entity.name}」存在多个造型，请明确选择后再挂载。`);
+    if (reusable?.status === "archived") mountingFailure("MOUNTING_ASSET_ARCHIVED", `「${entity.name}」已作废，不自动恢复或创建替代资产。`);
+    if (reusable) { entity.matchedItemId = reusable.id; entity.needsCreate = false; }
+    entity.name = canonical;
+  }
   const names = [...new Set(plan.shots.flatMap((shot) => shot.entities
     .filter((entity) => entity.kind === "character")
     .map((entity) => resolveRegisteredEntityName(currentLibrary, "character", entity.name) ?? entity.name)))];
@@ -605,10 +676,6 @@ export function applyEpisodeMounting(plan: EpisodeMountPlan): {
     const possibleExisting = currentLibrary.find((item) => item.kind === "character"
       && unresolvedPossibleRoleAlias(currentLibrary, name, item.entityName));
     if (possibleExisting) throw new Error(`「${name}」可能是现有角色「${possibleExisting.entityName}」。请先绑定别名并重新分析。`);
-  }
-  for (const entity of plan.shots.flatMap((shot) => shot.entities).filter((entry) => entry.needsCreate)) {
-    const registered = resolveRegisteredEntityName(currentLibrary, entity.kind, entity.name);
-    if (registered) throw new Error(`「${entity.name}」已登记为资产「${registered}」，请重跑资产分析以复用正式身份。`);
   }
 
   const norm = (s: string) => s.replace(/\s+/g, "").trim();
@@ -693,10 +760,12 @@ export function applyEpisodeMounting(plan: EpisodeMountPlan): {
         addedRefs += 1;
         existing.add(itemId);
       } else {
-        skipped.push({ shotCode: shotPlan.code, name: entity.name, reason: result.error.message });
+        mountingFailure(result.error.code, result.error.message);
       }
     }
   }
 
+  if (plan.coverageScope !== "delta" && !skipped.length)
+    for (const shot of plan.shots) recordAssetCoverageBasis(shot.shotId, "mounting-plan");
   return { createdItems: createdByKey.size, addedRefs, createdUids, skipped };
 }
