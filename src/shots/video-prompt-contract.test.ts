@@ -165,6 +165,42 @@ function completeTextJob(id: string, text = output) {
   run("UPDATE jobs SET status='succeeded', output_json=? WHERE id=?", toJson({ kind: "text", text: JSON.stringify({ prompt: text }) }), id);
 }
 
+test("凤阙短句误判修复：复用已有候选进入独立审核，不重写、不付费生视频", async () => {
+  const { drama, shot } = fixture("凤阙完整台词回归");
+  updateDrama(drama.id, { enginePreferences: { automationMode: "deepseek", "kernel.engine.video-prompt.text": "text-deepseek" } });
+  updateShot(shot.id, { durationMs: 15_000, specJson: toJson({ dialogue: [
+    { speaker: "苏昭宁", line: "爹。", startSec: 4, endSec: 5 },
+    { speaker: "苏靖", line: "那记得先告诉爹。爹看看能不能替你把罪顶了。", startSec: 10, endSec: 15 },
+  ], narration: [] }) });
+  const candidate = "【0-5秒｜相拥】苏昭宁对白（4-5秒）：「爹。」\n【5-10秒｜倾听】两人保持相拥。\n【10-15秒｜承诺】苏靖对白（10-15秒）：「那记得先告诉爹。爹看看能不能替你把罪顶了。」";
+  const queued = await (await api.request(`/shots/${shot.id}/write-prompt`, { method: "POST",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ target: "video", profileId: "text-deepseek" }) })).json() as any;
+  completeTextJob(queued.job.id, candidate);
+  const path = `/shots/${shot.id}/write-prompt/codex/${queued.job.id}`;
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async (input) => {
+    assert.match(String(input), /^http:\/\/review.invalid\//u);
+    calls++;
+    return mockReview(true);
+  };
+  try {
+    const review = await (await api.request(path)).json() as any;
+    assert.equal(review.status, "queued");
+    assert.equal(review.job.id, queued.job.id);
+    assert.equal(review.auditJob.capability, "text");
+    await tickWorker(() => {}, "external-text");
+    const done = await (await api.request(path)).json() as any;
+    assert.equal(done.status, "succeeded");
+    assert.equal(done.job.id, queued.job.id);
+    assert.match(done.result.prompt, /那记得先告诉爹。/u);
+    await api.request(path);
+    assert.equal(calls, 1);
+    assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND json_extract(input_json,'$.options.promptTarget')='video' AND coalesce(json_extract(input_json,'$.options.taskRole'),'')<>'video-prompt-audit'", shot.id)?.n, 1);
+    assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND capability IN ('image','video')", shot.id)?.n, 0);
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("手动视频写作复审失败→正文重写→再次复审；重复轮询只审一次、不提前写回", async () => {
   const { drama, shot } = fixture("手动复审闭环");
   updateDrama(drama.id, { enginePreferences: { automationMode: "deepseek", "kernel.engine.video-prompt.text": "text-deepseek" } });

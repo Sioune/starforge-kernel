@@ -48,6 +48,7 @@ run(process.execPath, [
   "src/shots/keyframe-manual-review.test.ts",
   "src/shots/prompt-writer-qc.test.ts",
   "src/shots/video-prompt-contract.test.ts",
+  "src/shots/video-prompt-audio.test.ts",
   "src/shots/image-safety-adaptation.test.ts",
   "src/shots/prop-continuity.test.ts",
   "src/shots/rejection-asset-recovery.test.ts",

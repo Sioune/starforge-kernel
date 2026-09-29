@@ -12,6 +12,7 @@ import { FIXED_KEYFRAME_PANELS, panelsFromKeyframePrompt } from "./keyframe-pane
 import { latestKeyframeImageQcForPrompt } from "./keyframe-image-qc.ts";
 import { currentSafetyAdaptation, safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { compactVideoSafety, stripVideoSystemBlocks, videoFeedbackContext, videoSourceSignature, videoStoryContext, videoPromptStamp } from "./video-prompt-contract.ts";
+import { videoPromptAudioIssues } from "./video-prompt-audio.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -412,71 +413,13 @@ export function videoPromptIssues(prompt: string, shot: Shot): string[] {
   if (!Array.isArray(spec.dialogue ?? []) || !Array.isArray(spec.narration ?? [])) {
     return [...issues, "确认分镜的对白或旁白结构无效，请先修订分镜"];
   }
-  const expectedLines = new Map<string, number>();
   for (const entry of [...(spec.dialogue ?? []), ...(spec.narration ?? [])]) {
-    const line = String(entry.line ?? "").trim();
-    if (line) expectedLines.set(line, (expectedLines.get(line) ?? 0) + 1);
     const start = Number(entry.startSec), stop = Number(entry.endSec);
     if (!Number.isFinite(start) || !Number.isFinite(stop) || start < 0 || stop <= start || stop > durationSec) {
       issues.push("确认分镜的音频时段无效或越界，请先修订分镜，不擅自改时段");
     }
   }
-  for (const [line, expected] of expectedLines) {
-    if (prompt.split(line).length - 1 > expected) issues.push(`对白/旁白重复：「${line}」只能按确认分镜出现${expected}次`);
-  }
-  for (const dialogue of spec.dialogue ?? []) {
-    const line = String(dialogue.line ?? "").trim();
-    if (!line) continue;
-    if (!prompt.includes(line)) {
-      issues.push(`台词没有逐字完整出现：「${line}」`);
-      continue;
-    }
-    const index = prompt.indexOf(line);
-    const context = prompt.slice(Math.max(0, index - 120), Math.min(prompt.length, index + line.length + 120));
-    if (dialogue.speaker && !context.includes(dialogue.speaker)) issues.push(`台词「${line}」必须标明说话者${dialogue.speaker}`);
-    const start = Number(dialogue.startSec);
-    const end = Number(dialogue.endSec);
-    const exactTime = [
-      `第${start}-${end}秒`,
-      `第${start}–${end}秒`,
-      `${start}-${end}秒`,
-      `${start}–${end}秒`,
-      `【${start}-${end}秒`,
-      `【${start}–${end}秒`,
-    ].some((needle) => context.includes(needle));
-    // 接受“1秒开始……持续至6秒”这类等价自然表达；此前只认连字符导致合法结果被卡住。
-    const compactContext = context.replace(/\s+/g, "").replace(/[–—－]/g, "-");
-    const startLabel = fmtSec(start).replace(".", "\\.");
-    const endLabel = fmtSec(end).replace(".", "\\.");
-    const naturalTime = new RegExp(
-      `(?:第)?${startLabel}秒.{0,${Math.max(100, line.length + 60)}}(?:持续至|直到|延续至|说到|说完(?:于)?)(?:第)?${endLabel}秒`,
-      "u",
-    ).test(compactContext);
-    const correctTime = exactTime || naturalTime;
-    if (!correctTime) {
-      issues.push(`台词「${line}」必须标注并保持原始时间 ${start}-${end} 秒，不得拆改时段`);
-    }
-  }
-  for (const narration of spec.narration ?? []) {
-    const line = String(narration.line ?? "").trim();
-    if (!line) continue;
-    if (!prompt.includes(line)) {
-      issues.push(`旁白没有逐字完整出现：「${line}」`);
-      continue;
-    }
-    const index = prompt.indexOf(line);
-    const context = prompt.slice(Math.max(0, index - 120), Math.min(prompt.length, index + line.length + 140));
-    const start = Number(narration.startSec);
-    const end = Number(narration.endSec);
-    const correctTime = [
-      `第${start}-${end}秒`, `第${start}–${end}秒`, `${start}-${end}秒`, `${start}–${end}秒`,
-      `【${start}-${end}秒`, `【${start}–${end}秒`,
-    ].some((needle) => context.includes(needle));
-    if (!correctTime) issues.push(`旁白「${line}」必须标注并保持原始时间 ${start}-${end} 秒`);
-    if (!/(?:画外|旁白)/u.test(context) || !/(?:不做|无需|禁止).{0,8}口型/u.test(context)) {
-      issues.push(`旁白「${line}」必须明确标注为画外音且不做人物口型`);
-    }
-  }
+  issues.push(...videoPromptAudioIssues(prompt, spec.dialogue ?? [], spec.narration ?? []));
   return issues;
 }
 
