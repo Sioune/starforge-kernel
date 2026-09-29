@@ -41,7 +41,7 @@ import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-
 import { getKeyframeImageQc, keyframeQcAccepted, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
 import { inspectKeyframeReadiness } from "../shots/keyframe-readiness.ts";
-import { inspectPropContinuity, propAssetPreparationIssue, propEvidenceAuditTargets } from "../shots/prop-continuity.ts";
+import { inspectPropContinuity, propAssetPreparationIssue, propEvidenceAuditTargets, propContinuityApproval } from "../shots/prop-continuity.ts";
 import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { buildCompositeKeyframePrompt, keyframeSubtitleInstructionIssue, KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
@@ -436,11 +436,14 @@ function shotCheckpointSignature(shot: Shot): string {
   const image = selectedAssets(shot.id, "image");
   const video = selectedAssets(shot.id, "video");
   const qc = image ? getKeyframeImageQc(image.id) : null;
+  const decisionId = propContinuityApproval(shot.id).decisionId;
   return createHash("sha256").update(toJson({ input: keyframeInputSignature(shot), video: videoSourceSignature(shot, shot.videoPromptModel),
     image: image && [image.id, qc?.status, qc?.manualReview?.valid], selectedVideo: video?.id,
     references: listShotAssetRefs(shot.id).map((ref) => [ref.itemId, ref.ready, ref.resolvedAssetId]),
     // New verified predecessor evidence can repair a real dependency without rewriting this shot.
     props: inspectPropContinuity(shot.id).map((finding) => finding.reason),
+    // No decision preserves legacy checkpoint hashes; release alone must not resume blocked work.
+    ...(decisionId ? { propDecision: decisionId } : {}),
     mediaJobs: all<{ id: string; status: string; assetId: string | null }>(`SELECT id,status,json_extract(output_json,'$.assetId') AS assetId
       FROM jobs WHERE target_type='shot' AND target_id=? AND capability IN ('image','video') ORDER BY created_at DESC,rowid DESC LIMIT 2`, shot.id),
   })).digest("hex");

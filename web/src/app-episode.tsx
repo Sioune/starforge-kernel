@@ -831,7 +831,14 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
             <b>道具剧情连续性待确认 {pipeline.propContinuityBlocks.length} 镜 · 这些镜头不会付费提交</b>
             {pipeline.propContinuityBlocks.map((block) => <span key={block.shotId}>
               <a href={`#/shot/${block.shotId}`}>{block.shotCode}</a> · {block.propNames.join("、")}：{block.reason}
-              <small>在分镜工作台预览跨镜删改，或核对优选画面并回溯建立出场过程；无依赖镜头继续处理。</small>
+              <button className="primary" style={{ marginLeft: 8 }} disabled={busy !== ""}
+                onClick={() => {
+                  setBusy(`prop-approval-${block.shotId}`); setError("");
+                  void api.setPropContinuityApproval(block.shotId, true).then(() => pipelineResult.reload())
+                    .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setBusy(""));
+                }}>人工特批：按当前方案继续</button>
+              <small>可在这里一键特批，无需补证据或改稿；也可进入分镜工作台自行修改。无依赖镜头继续处理。</small>
             </span>)}
           </div>}
           {pipeline.skippedTasks.length > 0 && (
@@ -1799,6 +1806,15 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
   const [ledgerNote, setLedgerNote] = useState("");
   const findings = data?.findings ?? [];
   const ledger = data?.ledger ?? [];
+  const approved = data?.approval?.approved === true;
+  const setApproval = async (next: boolean) => {
+    setBusy(true); setLocalError("");
+    try {
+      await api.setPropContinuityApproval(shotId, next);
+      setPlan(null); onChanged(); await reload();
+    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
   const inspectRemoval = async (name: string) => {
     setLocalError(""); setPlan(null);
     try { setPlan((await api.propRemovalPreview(shotId, name)).plan); }
@@ -1839,11 +1855,22 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
     } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
-  if (!findings.length && !ledger.length && !error) return null;
+  if (!findings.length && !ledger.length && !error && !approved) return null;
   return <div className="card" style={{ borderColor: "#8a6929" }}>
-    <h2>道具剧情连续性 · 付费前闸门</h2>
-    <p className="hint">原剧本出现过道具，不等于已在优选画面中建立。请先处理剧情与跨镜状态，再补资产或提交生成。</p>
+    <h2>道具剧情连续性 · 人工裁定</h2>
+    <p className="hint">{approved
+      ? "已人工特批：本镜道具剧情连续性直接放行。修改提示词、替换参考图和重启后仍有效，直到你主动撤销。"
+      : "可由你直接特批当前方案，无需填写格位、持有人或证明材料。"}</p>
+    <div className="row">
+      {approved ? <><span className="tag">人工特批已生效</span>
+        <button disabled={busy} onClick={() => void setApproval(false)}>撤销本镜特批</button></>
+        : <button className="primary" disabled={busy || !data} onClick={() => void setApproval(true)}>人工特批：按当前方案继续</button>}
+    </div>
     <ErrorLine text={error} /><ErrorLine text={localError} />
+    {approved && Boolean(data?.warnings.length) && <details>
+      <summary>查看系统提示（已特批，不阻拦）</summary>
+      {data!.warnings.map((warning) => <p className="hint" key={warning.id}>{warning.propName}：{warning.reason}</p>)}
+    </details>}
     {ledger.length > 0 && <details>
       <summary>逐镜道具台账 · 剧本/确认分镜/优选画面分开记录</summary>
       {ledger.map((prop) => <div key={prop.propName} style={{ padding: "8px 0" }}>

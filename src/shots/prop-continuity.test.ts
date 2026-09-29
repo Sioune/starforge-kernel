@@ -6,11 +6,14 @@ import { after, test } from "node:test";
 
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-prop-continuity-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
-const { db } = await import("../db.ts");
-const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, selectedAssets } = await import("../domain.ts");
+const { db, get } = await import("../db.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, getShot, updateShot, selectAsset, selectedAssets } = await import("../domain.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { addShotAssetRef, listShotAssetRefs } = await import("../assets/shot-refs.ts");
-const { inspectPropContinuity, planPropRemoval, applyPropRemoval, propAssetPreparationIssue, propContinuityLedger, recordPreferredPropState } = await import("./prop-continuity.ts");
+const { inspectPropContinuity, planPropRemoval, applyPropRemoval, propAssetPreparationIssue, propContinuityLedger,
+  recordPreferredPropState, propContinuityApproval } = await import("./prop-continuity.ts");
+const { schedulingRead } = await import("../pipeline/scheduling-reads.ts");
+const { keyframeInputSignature } = await import("../pipeline/episode-pipeline.ts");
 const { api } = await import("../api.ts");
 
 after(() => { db.close(); rmSync(testDataDir, { recursive: true, force: true }); });
@@ -143,4 +146,52 @@ test("独立视频提示词后段才落地，不反向污染首段；真实首�
     videoPrompt: "【0-3秒】人物进屋。【3-8秒】铜杯落在二人身侧。" });
   assert.deepEqual(inspectPropContinuity(shot.id), []);
   assert.equal(inspectPropContinuity(shot.id, { videoPrompt: "【0-3秒】铜杯落在二人身侧。【3-8秒】人物进屋。" })[0]?.kind, "ground-without-handoff");
+});
+
+test("无图片/证据也可一键人工特批；生成入口、资产准备、调度缓存共同放行，输入不改写", async () => {
+  const d = createDrama({ title: "人工最终裁定" });
+  const e = createEpisode({ dramaId: d.id, code: "E01", title: "玉佩" });
+  const item = createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "JADE", entityName: "苏靖玉佩", itemType: "prop-master", title: "玉佩" });
+  const s = createShot({ episodeId: e.id, code: "SH003", title: "玉佩坠落", videoPrompt: "苏靖玉佩突然坠落。" });
+  const other = createShot({ episodeId: e.id, code: "SH004", title: "另一镜", videoPrompt: "苏靖玉佩突然坠落。" });
+  addShotAssetRef({ shotId: s.id, itemId: item.id });
+  const request = () => api.request(`/shots/${s.id}/generate`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ capability: "image" }) });
+  assert.equal((await (await request()).json()).error.code, "PROP_STORY_CONTINUITY_BLOCKED");
+  const cached = () => schedulingRead(`approval:${s.id}`, () => inspectPropContinuity(s.id));
+  assert.ok(cached().length); assert.ok(propAssetPreparationIssue(item.id));
+  const before = getShot(s.id)!; const inputSignature = keyframeInputSignature(before);
+  const jobsBefore = get<{ n: number }>("SELECT count(*) n FROM jobs")!.n;
+  const approve = () => api.request(`/shots/${s.id}/prop-continuity/approval`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: '{"approved":true}' });
+  assert.equal((await (await approve()).json()).approval.approved, true);
+  const id = propContinuityApproval(s.id).decisionId;
+  await approve(); assert.equal(propContinuityApproval(s.id).decisionId, id, "double click is idempotent");
+  assert.deepEqual(cached(), [], "business revision immediately invalidates old blocked cache");
+  assert.equal(propAssetPreparationIssue(item.id), null);
+  assert.ok(inspectPropContinuity(other.id).length, "only the manually approved shot is released");
+  assert.deepEqual(getShot(s.id), before); assert.equal(keyframeInputSignature(getShot(s.id)!), inputSignature);
+  const allowed = await (await request()).json();
+  assert.equal(allowed.error.code, "ASSET_REF_NOT_READY", "the prop gate is passed without pretending a missing file exists");
+  assert.equal(get<{ n: number }>("SELECT count(*) n FROM jobs")!.n, jobsBefore);
+  const view = await (await api.request(`/shots/${s.id}/prop-continuity`)).json();
+  assert.deepEqual(view.findings, []); assert.ok(view.warnings.length); assert.equal(view.approval.approved, true);
+});
+
+test("人工特批跨改稿和换优选持续有效；主动撤销恢复检查，保留历次裁定", async () => {
+  const s = get<{ shot_id: string }>("SELECT shot_id FROM shot_prop_continuity_decisions ORDER BY rowid DESC LIMIT 1")!.shot_id;
+  updateShot(s, { videoPrompt: "苏靖玉佩仍突然坠落。", prompt: "已人工调整的剧情" });
+  const image = createShotAsset({ dramaId: get<{ drama_id: string }>("SELECT drama_id FROM episodes WHERE id=?", getShot(s)!.episodeId)!.drama_id,
+    shotId: s, kind: "image", path: join(testDataDir, "new-preferred.png"), mime: "image/png", bytes: 1, sha256: "new" });
+  selectAsset(s, image.id);
+  assert.deepEqual(inspectPropContinuity(s, { imagePrompt: "苏靖玉佩落地。", videoPrompt: "苏靖玉佩坠地。" }), []);
+  assert.ok(inspectPropContinuity(s, undefined, { includeApproved: true }).length);
+  const connection = new (await import("node:sqlite")).DatabaseSync(join(testDataDir, "kernel.sqlite"), { readOnly: true });
+  try { assert.equal(connection.prepare("SELECT action FROM shot_prop_continuity_decisions WHERE shot_id=? ORDER BY rowid DESC LIMIT 1").get(s)!.action, "approve"); }
+  finally { connection.close(); }
+  const response = await api.request(`/shots/${s}/prop-continuity/approval`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: '{"approved":false}' });
+  assert.equal((await response.json()).approval.approved, false);
+  assert.ok(inspectPropContinuity(s).length);
+  assert.equal(get<{ n: number }>("SELECT count(*) n FROM shot_prop_continuity_decisions WHERE shot_id=?", s)!.n, 2);
 });

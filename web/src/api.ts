@@ -257,6 +257,9 @@ export type PropContinuityFinding = {
   previousPreferredAssetId: string | null; currentPreferredAssetId: string | null;
   dependentShotIds: string[]; recommendation: "remove" | "establish-or-remove";
 };
+export type PropContinuityApproval = {
+  approved: boolean; decisionId: string | null; note: string; decidedAt: string | null;
+};
 export type PropRemovalPlan = {
   fingerprint: string; propName: string;
   changes: Array<{ shotId: string; shotCode: string; field: string; before: string; after: string }>;
@@ -1088,7 +1091,9 @@ export const api = {
     dramaAspect: string; dramaTitle: string; dramaFaceGridEnabled: boolean;
     videoPromptReadiness?: { ready: boolean; legacy: boolean; reason: string };
   }>("GET", `/api/shots/${id}`, undefined, { cacheMs: 3_000 }),
-  propContinuity: (shotId: string) => call<{ findings: PropContinuityFinding[]; ledger: PropContinuityLedger[] }>("GET", `/api/shots/${shotId}/prop-continuity`),
+  propContinuity: (shotId: string) => call<{ findings: PropContinuityFinding[]; warnings: PropContinuityFinding[];
+    approval: PropContinuityApproval; ledger: PropContinuityLedger[] }>("GET", `/api/shots/${shotId}/prop-continuity`),
+  setPropContinuityApproval: (shotId: string, approved: boolean) => call<{ approval: PropContinuityApproval }>("POST", `/api/shots/${shotId}/prop-continuity/approval`, { approved }),
   propRemovalPreview: (shotId: string, propName: string) => call<{ plan: PropRemovalPlan }>("GET", `/api/shots/${shotId}/prop-continuity/removal?propName=${encodeURIComponent(propName)}`),
   applyPropRemoval: (shotId: string, propName: string, fingerprint: string) => call<{ plan: PropRemovalPlan }>("POST", `/api/shots/${shotId}/prop-continuity/removal`, { propName, fingerprint }),
   verifyPropState: (shotId: string, input: { propName: string; state: PropState;

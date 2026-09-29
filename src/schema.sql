@@ -44,6 +44,18 @@ CREATE TABLE IF NOT EXISTS shots (
   UNIQUE (episode_id, code)
 );
 
+-- 人工对本镜道具剧情连续性的最终裁定；独立于提示词和 QC 输入版本。
+CREATE TABLE IF NOT EXISTS shot_prop_continuity_decisions (
+  id            TEXT PRIMARY KEY,
+  shot_id       TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  action        TEXT NOT NULL CHECK(action IN ('approve','revoke')),
+  note          TEXT NOT NULL DEFAULT '',
+  findings_json TEXT NOT NULL DEFAULT '[]',
+  created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shot_prop_continuity_decisions
+  ON shot_prop_continuity_decisions(shot_id);
+
 -- 人物认知系统：与既有分镜、提示词和媒体产物解耦。
 -- 档案记录“观众应如何记住角色”，剧集计划记录本集认知节奏，台账累计熟悉度。
 CREATE TABLE IF NOT EXISTS character_cognition_profiles (

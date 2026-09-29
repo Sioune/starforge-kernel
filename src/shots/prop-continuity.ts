@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { fromJson, nowIso, run, toJson, withReadContext, requestMemo } from "../db.ts";
+import { fromJson, get, newId, nowIso, run, toJson, withReadContext, requestMemo } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { getAssetItem, listAssetItems, referencingShots } from "../assets/asset-items.ts";
 import { listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
@@ -27,6 +27,30 @@ export type PropContinuityLedger = {
     keyframePromptMentioned: boolean; videoPromptMentioned: boolean;
     preferredAssetId: string | null; states: Array<PropStateEvidence & { active: boolean }> }>;
 };
+
+export type PropContinuityApproval = {
+  approved: boolean; decisionId: string | null; note: string; decidedAt: string | null;
+};
+
+export function propContinuityApproval(shotId: string): PropContinuityApproval {
+  const decision = get<{ id: string; action: string; note: string; created_at: string }>(
+    "SELECT id,action,note,created_at FROM shot_prop_continuity_decisions WHERE shot_id=? ORDER BY rowid DESC LIMIT 1", shotId);
+  return { approved: decision?.action === "approve", decisionId: decision?.id ?? null,
+    note: decision?.note ?? "", decidedAt: decision?.created_at ?? null };
+}
+
+/** Human decision is final for this shot until explicitly revoked. No image proof or
+ * version fingerprint is required, and no authored input/QC result is rewritten. */
+export function setPropContinuityApproval(shotId: string, approved: boolean, note = ""):
+  { ok: true; approval: PropContinuityApproval } | { ok: false; error: string } {
+  if (!getShot(shotId)) return { ok: false, error: "分镜不存在" };
+  const current = propContinuityApproval(shotId);
+  if (current.approved === approved) return { ok: true, approval: current };
+  run(`INSERT INTO shot_prop_continuity_decisions(id,shot_id,action,note,findings_json,created_at)
+    VALUES(?,?,?,?,?,?)`, newId("pdec"), shotId, approved ? "approve" : "revoke", note.trim(),
+    toJson(inspectPropContinuity(shotId, undefined, { includeApproved: true })), nowIso());
+  return { ok: true, approval: propContinuityApproval(shotId) };
+}
 
 function states(shot: Shot): PropStateEvidence[] {
   return requestMemo(`propStates:${shot.id}`, () => {
@@ -121,8 +145,12 @@ function verifiedOrigin(shot: Shot | undefined, name: string, previous: boolean)
 }
 
 /** 只对具有明确状态因果的道具做硬判断；来源剧本提及不等于视觉上已经建立。 */
-export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string }): PropContinuityFinding[] {
-  return withReadContext(() => inspectPropContinuityRead(shotId, draft));
+export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string },
+  options?: { includeApproved?: boolean }): PropContinuityFinding[] {
+  return withReadContext(() => {
+    if (!options?.includeApproved && propContinuityApproval(shotId).approved) return [];
+    return inspectPropContinuityRead(shotId, draft);
+  });
 }
 
 function inspectPropContinuityRead(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string }): PropContinuityFinding[] {
@@ -248,7 +276,7 @@ export function propAssetStoryIssue(itemId: string): { shotIds: string[]; shotCo
   if (!item || item.kind !== "prop") return null;
   const unsupported = referencingShots(itemId).filter((ref) => {
     const shot = getShot(ref.shotId);
-    if (!shot) return false;
+    if (!shot || propContinuityApproval(shot.id).approved) return false;
     return !shot.prompt.includes(item.entityName)
       && !shot.keyframePrompt.includes(item.entityName)
       && !shot.keyframePanels.some((panel) => panel.description.includes(item.entityName))

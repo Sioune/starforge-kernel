@@ -13,6 +13,7 @@ const { db, all, get, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectAsset, selectedAssets, updateShot } = await import("../domain.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
+const { setPropContinuityApproval } = await import("../shots/prop-continuity.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
 const { getProfile, upsertProfile } = await import("../providers/registry.ts");
@@ -120,6 +121,25 @@ test("pure DAG only waits on explicit Last; quality gate and fair drama/episode 
     { id: "3", dramaId: "A", episodeId: "A2", updatedAt: "1" }, { id: "4", dramaId: "B", episodeId: "B1", updatedAt: "1" },
   ]);
   assert.deepEqual(ordered.map((item) => item.id), ["1", "4", "3", "2"]);
+});
+
+test("道具阻断的自动检查点收到人工特批后直接续进视频阶段，不重写或重生关键帧", async () => {
+  const d = createDrama({ title: "特批后自动续进", enginePreferences: { automationMode: "codex" } });
+  const ep = episode(d.id);
+  createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "JADE", entityName: "苏靖玉佩", itemType: "prop-master", title: "玉佩" });
+  const s = shot(ep.id, "SH003", prompt + "\n苏靖玉佩突然坠落。");
+  const image = asset(d.id, s.id, "image"); selectAsset(s.id, image.id);
+  begin(ep.id); const calls = fakeProvider();
+  await step(); await step(); await step();
+  const blocked = getEpisodePipeline(ep.id)!;
+  assert.equal(blocked.status, "attention"); assert.ok(blocked.propContinuityBlocks.length);
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=?", s.id).length, 0);
+  assert.ok(setPropContinuityApproval(s.id, true).ok);
+  for (let i = 0; i < 4 && !all("SELECT id FROM jobs WHERE target_id=? AND capability='video'", s.id).length; i++) await step();
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=? AND capability='video'", s.id).length, 1);
+  assert.equal(selectedAssets(s.id, "image")?.id, image.id);
+  assert.equal(getEpisodePipeline(ep.id)?.propContinuityBlocks.length, 0);
+  assert.ok(calls.filter(call => call.method === "POST").every(call => call.path.endsWith("/generate")));
 });
 
 test("two dramas × two episodes progress across keyframe/prompt/video stages to all videos, without episode-wide barriers", async () => {

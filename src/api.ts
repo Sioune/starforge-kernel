@@ -108,7 +108,7 @@ import {
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
 import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, KeyframeManualReviewError,
   listKeyframeManualReviews, reviewKeyframeManually, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
-import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetPreparationIssue, propContinuityLedger, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
+import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetPreparationIssue, propContinuityLedger, propContinuityApproval, setPropContinuityApproval, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
 import { lastPanelReference, sceneRelation, setSceneRelation, type SceneRelationMode } from "./shots/scene-continuity.ts";
 import { applyFirstFrameToCandidate, firstFramePlan, setFirstFrameMode, type FirstFrameMode } from "./shots/keyframe-first-frame.ts";
 import {
@@ -2125,7 +2125,20 @@ api.post("/shots/:id/assets/:assetId/copy-first-frame", async (c) => {
 
 api.get("/shots/:id/prop-continuity", (c) => {
   if (!getShot(c.req.param("id"))) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
-  return c.json({ ok: true, findings: inspectPropContinuity(c.req.param("id")), ledger: propContinuityLedger(c.req.param("id")) });
+  const shotId = c.req.param("id");
+  const approval = propContinuityApproval(shotId);
+  const warnings = inspectPropContinuity(shotId, undefined, { includeApproved: true });
+  return c.json({ ok: true, findings: approval.approved ? [] : warnings, warnings,
+    approval, ledger: propContinuityLedger(shotId) });
+});
+
+api.post("/shots/:id/prop-continuity/approval", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { approved?: boolean; note?: string };
+  if (typeof body.approved !== "boolean" || (body.note !== undefined && typeof body.note !== "string"))
+    return fail(c as never, 400, "PROP_APPROVAL_INVALID", "请选择人工特批或撤销特批");
+  const result = setPropContinuityApproval(c.req.param("id"), body.approved, body.note);
+  if (!result.ok) return fail(c as never, 404, "SHOT_NOT_FOUND", result.error);
+  return c.json(result);
 });
 
 api.get("/shots/:id/prop-continuity/removal", (c) => {
@@ -4323,7 +4336,7 @@ api.post("/shots/:id/generate", async (c) => {
     const propFindings = inspectPropContinuity(shot.id,
       capability === "image" ? { imagePrompt: body.prompt } : { videoPrompt: body.prompt });
     if (propFindings.length) return fail(c as never, 409, "PROP_STORY_CONTINUITY_BLOCKED",
-      `${shot.code} 道具剧情连续性未确认：${propFindings.map((finding) => finding.reason).join("；")}。请先在分镜工作台查看跨镜修改差异，选择删去无来由状态或回溯建立道具出场；不会因资产已入库而放行付费生成。`);
+      `${shot.code} 道具剧情连续性待确认：${propFindings.map((finding) => finding.reason).join("；")}可在分镜工作台点击「人工特批：按当前方案继续」直接放行，也可自行修改剧情。`);
   }
   let requestedProfile = body.profileId ? getProfile(body.profileId) : undefined;
   if (capability === "video" && requestedProfile?.adapter === "jimeng-browser") {
