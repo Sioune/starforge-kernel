@@ -185,16 +185,16 @@ test("凤阙短句误判修复：复用已有候选进入独立审核，不重�
     return mockReview(true);
   };
   try {
-    const review = await (await api.request(path)).json() as any;
+    const review = await (await api.request(path, { method: "POST" })).json() as any;
     assert.equal(review.status, "queued");
     assert.equal(review.job.id, queued.job.id);
     assert.equal(review.auditJob.capability, "text");
     await tickWorker(() => {}, "external-text");
-    const done = await (await api.request(path)).json() as any;
+    const done = await (await api.request(path, { method: "POST" })).json() as any;
     assert.equal(done.status, "succeeded");
     assert.equal(done.job.id, queued.job.id);
     assert.match(done.result.prompt, /那记得先告诉爹。/u);
-    await api.request(path);
+    await api.request(path, { method: "POST" });
     assert.equal(calls, 1);
     assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND json_extract(input_json,'$.options.promptTarget')='video' AND coalesce(json_extract(input_json,'$.options.taskRole'),'')<>'video-prompt-audit'", shot.id)?.n, 1);
     assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND capability IN ('image','video')", shot.id)?.n, 0);
@@ -219,13 +219,13 @@ test("手动视频写作复审失败→正文重写→再次复审；重复轮�
   };
   try {
     const path = `/shots/${shot.id}/write-prompt/codex/${first.job.id}`;
-    const [a, b] = await Promise.all([api.request(path), api.request(path)]);
+    const [a, b] = await Promise.all([api.request(path, { method: "POST" }), api.request(path, { method: "POST" })]);
     const retry = await a.json() as any, sameRetry = await b.json() as any;
     assert.equal(retry.status, "queued");
     assert.equal(retry.auditJob.id, sameRetry.auditJob.id);
     assert.equal(calls, 0);
     await tickWorker(() => {}, "external-text");
-    const rewritten = await (await api.request(path)).json() as any;
+    const rewritten = await (await api.request(path, { method: "POST" })).json() as any;
     assert.equal(rewritten.status, "retrying");
     assert.equal(calls, 1);
     retry.job = rewritten.job;
@@ -233,13 +233,13 @@ test("手动视频写作复审失败→正文重写→再次复审；重复轮�
     assert.match(input.input_json, /推门朝外/u);
     assert.equal(getShot(shot.id)?.videoPrompt, "");
     completeTextJob(retry.job.id, output.replace("她推门并回头", "她将门朝外推开并回头"));
-    const passed = await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`);
+    const passed = await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`, { method: "POST" });
     assert.equal((await passed.json() as any).status, "queued");
     await tickWorker(() => {}, "external-text");
-    const done = await (await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`)).json() as any;
+    const done = await (await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`, { method: "POST" })).json() as any;
     assert.equal(done.status, "succeeded");
     assert.doesNotMatch(done.result.prompt, /系统自动审核修正|推门方向须朝外/u);
-    await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`);
+    await api.request(`/shots/${shot.id}/write-prompt/codex/${retry.job.id}`, { method: "POST" });
     assert.equal(calls, 2);
     assert.equal(getShot(shot.id)?.videoPrompt, "");
   } finally { globalThis.fetch = originalFetch; }
@@ -384,7 +384,7 @@ test("旧五分钟超时缓存可恢复；继承20分钟配置，轮询与页面
   const before = getJobExecution(f.jobId)!.job.output!;
   run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ ...before, meta: { videoPromptAudit: {
     key: "legacy", review: { status: "skipped", score: 0, issues: ["超时"], feedback: "", skippedReason: "Codex timeout" } } } }), f.jobId);
-  const [one, two] = await Promise.all([api.request(f.path), api.request(f.path)]);
+  const [one, two] = await Promise.all([api.request(f.path, { method: "POST" }), api.request(f.path, { method: "POST" })]);
   const a = await one.json() as any, b = await two.json() as any;
   assert.equal(a.status, "queued");
   assert.equal(a.job.id, f.jobId);
@@ -394,7 +394,7 @@ test("旧五分钟超时缓存可恢复；继承20分钟配置，轮询与页面
   const snapshot = get<{ profile_snapshot_json: string }>("SELECT profile_snapshot_json FROM jobs WHERE id=?", a.auditJob.id)!;
   assert.equal(JSON.parse(snapshot.profile_snapshot_json).config.timeoutMs, 1200000);
   completeAudit(a.auditJob.id);
-  const restored = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex/${a.auditJob.id}`)).json() as any;
+  const restored = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex/${a.auditJob.id}`, { method: "POST" })).json() as any;
   assert.equal(restored.status, "succeeded");
   assert.equal(restored.job.id, f.jobId);
   assert.equal(restored.result.prompt, output);
@@ -403,11 +403,11 @@ test("旧五分钟超时缓存可恢复；继承20分钟配置，轮询与页面
 });
 test("技术超时仅重试审核，页面关闭也恢复；不占内容返工预算、不生成媒体", async () => {
   const f = await codexCandidate();
-  const first = await (await api.request(f.path)).json() as any;
+  const first = await (await api.request(f.path, { method: "POST" })).json() as any;
   const original = getJobExecution(f.jobId)!;
   run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "等待超时" }), first.auditJob.id);
   tickVideoPromptAudits();
-  const retry = await (await api.request(f.path)).json() as any;
+  const retry = await (await api.request(f.path, { method: "POST" })).json() as any;
   assert.equal(retry.status, "queued");
   assert.notEqual(retry.auditJob.id, first.auditJob.id);
   assert.equal(retry.job.id, f.jobId);
@@ -417,37 +417,37 @@ test("技术超时仅重试审核，页面关闭也恢复；不占内容返工�
   recoverInterruptedLocalJobs();
   assert.equal(getJobExecution(retry.auditJob.id)?.job.status, "queued");
   completeAudit(retry.auditJob.id);
-  assert.equal((await (await api.request(f.path)).json() as any).status, "succeeded");
+  assert.equal((await (await api.request(f.path, { method: "POST" })).json() as any).status, "succeeded");
   assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND capability IN ('image','video')", f.shot.id)!.n, 0);
 });
 test("技术重试有上限；人工仅重试审核幂等，不能当质量通过或取消后自动重启", async () => {
   const f = await codexCandidate();
-  let pending = await (await api.request(f.path)).json() as any;
+  let pending = await (await api.request(f.path, { method: "POST" })).json() as any;
   for (let attempt = 0; attempt < 3; attempt++) {
     run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "等待超时" }), pending.auditJob.id);
-    pending = await (await api.request(f.path)).json() as any;
+    pending = await (await api.request(f.path, { method: "POST" })).json() as any;
   }
   assert.equal(pending.status, "failed");
   assert.equal(pending.error.code, "VIDEO_PROMPT_AUDIT_UNAVAILABLE");
   assert.equal(pending.auditRetryJobId, f.jobId);
   const count = get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n;
-  await api.request(f.path);
+  await api.request(f.path, { method: "POST" });
   assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, count);
   for (let i = 0; i < 2; i++) assert.equal((await api.request(f.path + "/retry-audit", { method: "POST" })).status, 200);
-  const again = await (await api.request(f.path)).json() as any;
+  const again = await (await api.request(f.path, { method: "POST" })).json() as any;
   assert.equal(again.status, "queued");
   assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, count + 1);
   run("UPDATE jobs SET status='cancelled',error_json=NULL WHERE id=?", again.auditJob.id);
   tickVideoPromptAudits();
-  assert.equal((await (await api.request(f.path)).json() as any).status, "failed");
+  assert.equal((await (await api.request(f.path, { method: "POST" })).json() as any).status, "failed");
   assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, count + 1);
 });
 test("独立审核中参考图变化，旧审核通过也不放行或重写旧候选", async () => {
   const f = await codexCandidate();
-  const pending = await (await api.request(f.path)).json() as any;
+  const pending = await (await api.request(f.path, { method: "POST" })).json() as any;
   completeAudit(pending.auditJob.id);
   updateShot(f.shot.id, { prompt: "已经确认不再推门，而是跑出房间" });
-  const result = await (await api.request(f.path)).json() as any;
+  const result = await (await api.request(f.path, { method: "POST" })).json() as any;
   assert.equal(result.status, "failed");
   assert.match(result.error.message, /写作期间|依据|参考/u);
   assert.equal(getShot(f.shot.id)?.videoPrompt, "");

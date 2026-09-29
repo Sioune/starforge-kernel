@@ -74,7 +74,7 @@ test("后期发现的资产就绪后自动重写复审，不重复生成或绕�
   assert.equal(getRejectionRemediationCycle(cycleId)?.status, "audit_retry");
   const nextJobId = getRejectionRemediationCycle(cycleId)?.jobId;
   assert.notEqual(nextJobId, first.job.id);
-  const stalePoll = await api.request(`/shots/${shot.id}/write-prompt/codex/${first.job.id}`);
+  const stalePoll = await api.request(`/shots/${shot.id}/write-prompt/codex/${first.job.id}`, { method: "POST" });
   assert.equal(stalePoll.status, 200);
   const staleBody = await stalePoll.json() as { status: string; job: { id: string } };
   assert.equal(staleBody.status, "retrying");

@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, beforeEach, test } from "node:test";
+import type { TakeoverDependencies, TakeoverProcessProbe, TakeoverReservation, TakeoverTask, TakeoverWorker } from "./takeover-owner.ts";
+
+const directory = mkdtempSync(join(tmpdir(), "starforge-takeover-owner-"));
+process.env.KERNEL_DATA_DIR = directory;
+const { db, run } = await import("../db.ts");
+const { reserveJimengTakeover, bindJimengTakeoverProcess, finishJimengTakeover, recoverJimengTakeoverOwners,
+  jimengTakeoverAction, hasJimengSubmission, recordJimengWorkerHealth, jimengWorkerHealth,
+  listJimengTakeoverOwners, ensureTakeoverOwnerSchema, validateJimengTakeoverWorkers } = await import("./takeover-owner.ts");
+const { patchJimengSubmissionGuards } = await import("./jimeng-submission-guard-patch.ts");
+ensureTakeoverOwnerSchema();
+after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+beforeEach(() => { run("DELETE FROM jimeng_takeover_attempts"); run("DELETE FROM jimeng_takeover_worker_health"); });
+
+const A = { slot: "A" as const, cdpPort: 9222, profileDir: "chrome-profile" };
+const B = { slot: "B" as const, cdpPort: 9223, profileDir: "chrome-profile-2" };
+function task(id = "job_one", extra: Partial<TakeoverTask> = {}): TakeoverTask {
+  return { id, state: "awaiting_browser", automation: { checkpoint: "task_created" } as TakeoverTask["automation"], ...extra };
+}
+function runtime() {
+  let now = 1_000_000;
+  const processes = new Map<number, TakeoverProcessProbe>([
+    [1, { state: "alive", identity: { pid: 1, birth: "parent-v1" } }],
+    [2, { state: "alive", identity: { pid: 2, birth: "child-v1" } }],
+  ]);
+  const deps: TakeoverDependencies = { now: () => now, ownerIdentity: { pid: 1, birth: "parent-v1" },
+    probeProcess: async (pid) => processes.get(pid) ?? { state: "dead" } };
+  return { deps, processes, advance: (ms: number) => { now += ms; } };
+}
+async function reserve(t: TakeoverTask, worker: TakeoverWorker = A, deps = runtime().deps): Promise<TakeoverReservation> {
+  const result = await reserveJimengTakeover(t, worker, deps);
+  if (!result.ok) throw new Error(result.detail);
+  return result.reservation;
+}
+
+test("同任务和同工作位双重互斥；A占用不阻塞B", async () => {
+  const r = runtime();
+  const results = await Promise.all([reserveJimengTakeover(task(), A, r.deps), reserveJimengTakeover(task(), A, r.deps)]);
+  assert.equal(results.filter((result) => result.ok).length, 1);
+  assert.equal((await reserveJimengTakeover(task("other"), A, r.deps)).ok, false);
+  assert.equal((await reserveJimengTakeover(task(), B, r.deps)).ok, false);
+  assert.equal((await reserveJimengTakeover(task("other"), B, r.deps)).ok, true);
+  assert.equal(listJimengTakeoverOwners().length, 2);
+});
+
+test("wrapper PID+birth落库才给READY；重复或旧owner绑定不会放行", async () => {
+  const r = runtime(), reservation = await reserve(task(), A, r.deps);
+  assert.equal((await bindJimengTakeoverProcess({ ...reservation, ownerToken: "wrong" }, 2, r.deps)).ok, false);
+  const bound = await bindJimengTakeoverProcess(reservation, 2, r.deps); assert.equal(bound.ok, true);
+  if (bound.ok) assert.equal(bound.startupLine, `STARFORGE_JIMENG_READY:${reservation.attemptId}\n`);
+  assert.deepEqual(listJimengTakeoverOwners()[0]?.child, { pid: 2, birth: "child-v1" });
+  assert.equal((await bindJimengTakeoverProcess(reservation, 2, r.deps)).ok, false);
+});
+
+test("冷却到期也不重启活进程；新内核重启仍保留原执行者", async () => {
+  const r = runtime(), reservation = await reserve(task(), A, r.deps);
+  await bindJimengTakeoverProcess(reservation, 2, r.deps);
+  r.advance(90 * 60_000);
+  r.processes.set(1, { state: "dead" });
+  const restarted = { ...r.deps, ownerIdentity: { pid: 3, birth: "parent-v2" } };
+  assert.equal(await recoverJimengTakeoverOwners(restarted), 0);
+  const next = await reserveJimengTakeover(task(), A, restarted);
+  assert.equal(next.ok, false); if (!next.ok) assert.equal(next.reason, "owner_alive");
+});
+
+test("PID复用不冒充旧owner，恢复有退避；晚到exit不能解锁新attempt", async () => {
+  const r = runtime(), old = await reserve(task(), A, r.deps);
+  await bindJimengTakeoverProcess(old, 2, r.deps);
+  r.processes.set(2, { state: "alive", identity: { pid: 2, birth: "reused-by-another-process" } });
+  assert.equal(await recoverJimengTakeoverOwners(r.deps), 1);
+  const cooling = await reserveJimengTakeover(task(), A, r.deps);
+  assert.equal(cooling.ok, false); if (!cooling.ok) assert.equal(cooling.reason, "cooldown");
+  r.advance(5 * 60_000 + 1);
+  const next = await reserve(task(), A, r.deps); assert.equal(next.attempt, 2);
+  assert.equal(finishJimengTakeover(old, { exitCode: 0 }, r.deps), false);
+  assert.equal(listJimengTakeoverOwners()[0]?.attemptId, next.attemptId);
+});
+
+test("进程身份不可读时保留占用；spawn前父进程崩溃才能回收reservation", async () => {
+  const r = runtime(); await reserve(task(), A, r.deps);
+  r.processes.set(1, { state: "unknown", reason: "probe denied" });
+  assert.equal(await recoverJimengTakeoverOwners(r.deps), 0);
+  assert.equal((await reserveJimengTakeover(task(), A, r.deps)).ok, false);
+  r.processes.set(1, { state: "dead" });
+  assert.equal(await recoverJimengTakeoverOwners(r.deps), 1);
+  assert.equal(listJimengTakeoverOwners().length, 0);
+});
+
+test("恢复探测过程中reservation被绑定时，旧探测不能误清新的child owner", async () => {
+  const r = runtime(), reservation = await reserve(task(), A, r.deps);
+  let resolve!: (value: TakeoverProcessProbe) => void;
+  const probe = new Promise<TakeoverProcessProbe>((done) => { resolve = done; });
+  const recovery = recoverJimengTakeoverOwners({ ...r.deps, probeProcess: async () => probe });
+  await bindJimengTakeoverProcess(reservation, 2, r.deps);
+  resolve({ state: "dead" });
+  assert.equal(await recovery, 0);
+  assert.equal(listJimengTakeoverOwners()[0]?.status, "running");
+});
+
+test("A登录/浏览器故障只影响A；B可继续，工作位与配置不可静默迁移", async () => {
+  const r = runtime(); recordJimengWorkerHealth(A, { status: "login-required", detail: "A需登录", retryAfterMs: 300_000 }, r.deps);
+  assert.equal((await reserveJimengTakeover(task("onA", { workerSlot: "A" }), A, r.deps)).ok, false);
+  await reserve(task("onB", { workerSlot: "B" }), B, r.deps);
+  assert.equal((await reserveJimengTakeover(task("onA", { workerSlot: "A" }), B, r.deps)).ok, false);
+  assert.equal(jimengWorkerHealth(A)?.detail, "A需登录"); assert.equal(jimengWorkerHealth(B), null);
+  assert.equal(validateJimengTakeoverWorkers([A, B]), null);
+  assert.match(validateJimengTakeoverWorkers([A, { ...B, profileDir: A.profileDir }])!, /独立/u);
+  assert.match(validateJimengTakeoverWorkers([A, { ...B, cdpPort: A.cdpPort }])!, /独立/u);
+});
+
+test("原任务不可换端口或Profile；成功检查点可立即继续但保留工作位", async () => {
+  const r = runtime(), first = await reserve(task(), A, r.deps);
+  assert.equal(finishJimengTakeover(first, { exitCode: 0 }, r.deps), true);
+  const changed = await reserveJimengTakeover(task(), { ...A, profileDir: "another-profile" }, r.deps);
+  assert.equal(changed.ok, false); if (!changed.ok) assert.equal(changed.reason, "worker_config_conflict");
+  assert.equal((await reserve(task(), A, r.deps)).attempt, 2);
+});
+
+test("提交时间/检查点优先于退回filling的旧状态；只选collect，不重新prepare/submit", () => {
+  for (const state of ["filling", "blocked_setup", "awaiting_confirmation", "submitted", "awaiting_collection"] as const) {
+    const t = task("paid", { state, submittedAt: "2026-09-29T00:00:00Z" });
+    assert.equal(hasJimengSubmission(t), true); assert.equal(jimengTakeoverAction(t), "collect");
+  }
+  for (const checkpoint of ["submitted", "result_watch_installed", "result_collected"] as const) {
+    assert.equal(jimengTakeoverAction(task("paid", { automation: { checkpoint } as TakeoverTask["automation"] })), "collect");
+  }
+  assert.equal(jimengTakeoverAction(task("paused", { state: "paused", submittedAt: "already" })), null);
+  assert.equal(jimengTakeoverAction(task("manual", { state: "awaiting_confirmation", confirmationDecision: "manual_required" })), null);
+});
+
+test("wrapper先等READY，Chrome与控制器Job隔离；submitted分支不调用旧prepare脚本", () => {
+  const wrapper = readFileSync(new URL("../../scripts/jimeng-takeover-owned.ps1", import.meta.url), "utf8");
+  assert.ok(wrapper.indexOf("$ReadyLine = [Console]::ReadLine()") < wrapper.indexOf("Invoke-RestMethod"));
+  assert.ok(wrapper.indexOf("start-chrome.ps1") < wrapper.indexOf("$ControllerJobHandle ="));
+  assert.match(wrapper, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/u);
+  assert.match(wrapper, /if \(-not \$Submitted\) \{[\s\S]*& \$OriginalScript[\s\S]*-SkipChromeStart/u);
+  const collectionBranch = wrapper.split("# Submitted means collection only")[1]!;
+  assert.doesNotMatch(collectionBranch, /& \$OriginalScript/u);
+  assert.match(collectionBranch, /& \$Node \$WatchScript watch --jobId/u);
+  assert.match(collectionBranch, /Do not call any tools/u);
+});
+
+test("外部提交守卫补丁幂等、锚点不匹配拒绝；提交前两次重新读取原task", () => {
+  const sample = `async function main() {\n  const task = await getTask(kernelApi, jobId);\n      await submit.click();\n      if (await confirmation.count()) await confirmation.click();\n}`;
+  const patched = patchJimengSubmissionGuards(sample);
+  assert.equal(patchJimengSubmissionGuards(patched), patched);
+  assert.match(patched, /if \(!\["inspect", "watch", "recover-submitted"\]\.includes\(command\)\) assertUnsubmittedTask\(task\)/u);
+  assert.equal(patched.split("assertUnsubmittedTask(await getTask(kernelApi, jobId))").length - 1, 2);
+  assert.throws(() => patchJimengSubmissionGuards("unknown code"), /版本不匹配/u);
+  assert.equal(patchJimengSubmissionGuards(sample.replace(/\n/gu, "\r\n")).includes("\r\n"), true);
+});

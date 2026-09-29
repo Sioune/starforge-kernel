@@ -75,7 +75,7 @@ test("旧外部上传也可删除：隐藏候选、清除优选、保留文件�
   const assets = await (await api.request(`/shots/${shot.id}/assets`)).json() as { assets: { id: string }[] };
   assert.ok(!assets.assets.some((asset) => asset.id === upload.id));
   assert.equal((await api.request(`/shots/${shot.id}/assets/${upload.id}/select`, { method: "POST" })).status, 404);
-  assert.throws(() => queueManualVideoEdit(shot.id, [{ assetId: upload.id, startMs: 0, endMs: 500 }]), /不属于当前分镜/);
+  await assert.rejects(() => queueManualVideoEdit(shot.id, [{ assetId: upload.id, startMs: 0, endMs: 500 }]), /不属于当前分镜/);
   assert.equal(get<{ resolved: number }>("SELECT resolved FROM asset_rejections WHERE id=?", rejection)?.resolved, 1);
   assert.equal(get<{ resolved: number }>("SELECT resolved FROM asset_rejections WHERE id=?", otherRejection)?.resolved, 0);
   assert.equal(get<{ count: number }>("SELECT count(*) count FROM jobs")!.count, jobs);
@@ -105,10 +105,10 @@ test("拒绝跨镜/跨项目删除，重复请求幂等，生成视频/图片/�
   }
 });
 
-test("在途精剪和参考挂载阻止删除；历史精剪保留源文件，可删除候选", () => {
+test("在途精剪和参考挂载阻止删除；历史精剪保留源文件，可删除候选", async () => {
   const { shot, video } = fixture();
   const upload = video();
-  const edit = queueManualVideoEdit(shot.id, [{ assetId: upload.id, startMs: 0, endMs: 500 }]);
+  const edit = await queueManualVideoEdit(shot.id, [{ assetId: upload.id, startMs: 0, endMs: 500 }]);
   for (const status of ["queued", "running"]) {
     run("UPDATE shot_video_edits SET status=? WHERE id=?", status, edit.id);
     assert.throws(() => removeExternalUploadedVideo(shot.id, upload.id), /人工精剪/);

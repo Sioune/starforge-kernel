@@ -1,4 +1,5 @@
 import { invokeText } from "../engine/invoke.ts";
+import { normalizeVideoPromptBoilerplate } from "./video-prompt-normalize.ts";
 import { getDrama, getEpisode, getShot, updateShot, type Shot, type ShotPanel } from "../domain.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { composeAvoidBlock, stripAvoidBlock } from "../assets/asset-items.ts";
@@ -789,7 +790,7 @@ export function parseShotPromptOutput(
     };
   }
 
-  const prompt = stripManagedVideoPrompt(String(parsed.prompt ?? "").trim());
+  const prompt = normalizeVideoPromptBoilerplate(stripManagedVideoPrompt(String(parsed.prompt ?? "").trim())).prompt;
   if (!prompt) return { ok: false, error: { code: "EMPTY_PROMPT", message: "模型没有产出提示词，请重试。" } };
   const issues = videoPromptIssues(prompt, context.shot);
   if (issues.length > 0) {
@@ -855,11 +856,13 @@ export async function writeShotPrompt(
   const request = prepared.request;
   const profile = resolveProfile({ capability: "text", profileId: options.profileId });
   const imagePaths = profile.ok && profile.profile.adapter === "codex-agent" ? request.localImagePaths : undefined;
+  const shot = getShot(shotId)!;
   let issue = "";
   for (let attempt = 0; attempt < 2; attempt++) {
     const invoked = await invokeText({
       prompt: request.prompt + (issue ? "\n# 结构校验返工\n" + issue + "\n重新输出完整JSON，逐字保留全部对白和时段。" : ""),
       profileId: options.profileId, localImagePaths: imagePaths,
+      scope: { dramaId: getEpisode(shot.episodeId)?.dramaId, targetType: "shot", targetId: shotId, taskRole: `${target}-prompt-writing` },
       systemPromptOverride: request.systemPrompt,
       requestOptions: { codexOutputSchema: request.outputSchema },
     });

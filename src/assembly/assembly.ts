@@ -1,4 +1,3 @@
-import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -8,6 +7,8 @@ import {
   type Asset, type Episode, type Shot,
 } from "../domain.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
+import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed";
@@ -95,17 +96,16 @@ function readEdl(row: AssemblyRow): AssemblyEdl {
   };
 }
 
-function probeMedia(filePath: string): Probe {
+async function probeMedia(filePath: string): Promise<Probe> {
   if (!existsSync(filePath)) return { ok: false, error: "文件不存在" };
-  const result = spawnSync(
+  try {
+  const result = await captureObservedProcess(
     FFPROBE_EXECUTABLE,
     [
       "-v", "error", "-show_streams", "-show_format", "-of", "json", filePath,
     ],
-    { encoding: "utf8", windowsHide: true, timeout: 30_000 },
+    { timeoutMs: 30_000 },
   );
-  if (result.status !== 0) return { ok: false, error: (result.stderr || "ffprobe 失败").trim() };
-  try {
     const parsed = JSON.parse(result.stdout || "{}") as {
       streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string }[];
       format?: { duration?: string };
@@ -113,6 +113,8 @@ function probeMedia(filePath: string): Probe {
     const video = parsed.streams?.find((stream) => stream.codec_type === "video");
     const audio = parsed.streams?.find((stream) => stream.codec_type === "audio");
     const durationSec = Number(parsed.format?.duration ?? "");
+    if (!video?.width || !video.height || !Number.isFinite(durationSec) || durationSec <= 0)
+      return { ok: false, error: "媒体缺少有效视频流、画幅或时长" };
     const rate = video?.avg_frame_rate && video.avg_frame_rate !== "0/0" ? video.avg_frame_rate : video?.r_frame_rate;
     const [num, den] = (rate ?? "").split("/").map(Number);
     return {
@@ -289,7 +291,7 @@ export function getAssembly(id: string) {
   };
 }
 
-export function createAssemblyFromEpisode(episodeId: string) {
+export async function createAssemblyFromEpisode(episodeId: string) {
   const episode = getEpisode(episodeId);
   if (!episode) return { ok: false as const, error: "剧集不存在" };
   const existing = get<AssemblyRow>("SELECT * FROM assemblies WHERE episode_id=?", episodeId);
@@ -313,11 +315,11 @@ export function createAssemblyFromEpisode(episodeId: string) {
     id, episodeId, title, canvas.width, canvas.height, canvas.fps,
     toJson({ version: 1, clips, excludedShotIds: [] } satisfies AssemblyEdl), now, now,
   );
-  runQc(id);
+  await runQc(id);
   return { ok: true as const, assembly: getAssembly(id)! };
 }
 
-export function resyncAssembly(id: string) {
+export async function resyncAssembly(id: string) {
   const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
   if (!row) return null;
   const shots = listShots(row.episode_id);
@@ -345,7 +347,7 @@ export function resyncAssembly(id: string) {
     "UPDATE assemblies SET edl_json=?, canvas_width=?, canvas_height=?, fps=?, updated_at=? WHERE id=?",
     toJson({ version: 1, clips, excludedShotIds: [...excludedShotIds] } satisfies AssemblyEdl), canvas.width, canvas.height, canvas.fps, nowIso(), id,
   );
-  runQc(id);
+  await runQc(id);
   return getAssembly(id);
 }
 
@@ -355,15 +357,15 @@ type DetectedTrim = {
   reasons: string[];
 };
 
-function detectBoundaryTrims(filePath: string, sourceInMs: number, sourceOutMs: number): DetectedTrim {
-  const result = spawnSync(
+async function detectBoundaryTrims(filePath: string, sourceInMs: number, sourceOutMs: number): Promise<DetectedTrim> {
+  const result = await captureObservedProcess(
     FFMPEG_EXECUTABLE,
     [
       "-hide_banner", "-nostats", "-i", filePath,
       "-vf", "blackdetect=d=0.15:pix_th=0.10,freezedetect=n=-60dB:d=0.45",
       "-an", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
     ],
-    { encoding: "utf8", windowsHide: true, timeout: 60_000 },
+    { timeoutMs: 60_000 },
   );
   const log = `${result.stderr ?? ""}\n${result.stdout ?? ""}`;
   const black = [...log.matchAll(/black_start:([0-9.]+)\s+black_end:([0-9.]+)/g)].map((match) => ({
@@ -399,32 +401,84 @@ function detectBoundaryTrims(filePath: string, sourceInMs: number, sourceOutMs: 
   return { inMs, outMs, reasons };
 }
 
-export function autoTrimAssembly(id: string) {
+export async function autoTrimAssembly(id: string) {
   const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
   if (!row) return null;
+  return withMediaWork("assembly-trim", id, row.edl_json, async (progress) => {
   const edl = readEdl(row);
   const changes: { clipId: string; shotId: string; beforeInMs: number; beforeOutMs: number; afterInMs: number; afterOutMs: number; reasons: string[] }[] = [];
-  const clips = edl.clips.map((clip) => {
+  const clips: AssemblyClip[] = [];
+  for (const clip of edl.clips) {
+    progress(`分析片段 ${clips.length + 1}/${edl.clips.length}`, clips.length / Math.max(1, edl.clips.length));
     const shot = getShot(clip.shotId);
     const asset = shot ? selectedAssets(shot.id, "video") : undefined;
-    if (!asset || asset.id !== clip.assetId || !existsSync(asset.path)) return clip;
-    const detected = detectBoundaryTrims(asset.path, clip.sourceInMs, clip.sourceOutMs);
-    if (detected.inMs === clip.sourceInMs && detected.outMs === clip.sourceOutMs) return clip;
+    if (!asset || asset.id !== clip.assetId || !existsSync(asset.path)) { clips.push(clip); continue; }
+    const detected = await detectBoundaryTrims(asset.path, clip.sourceInMs, clip.sourceOutMs);
+    if (detected.inMs === clip.sourceInMs && detected.outMs === clip.sourceOutMs) { clips.push(clip); continue; }
     changes.push({
       clipId: clip.id, shotId: clip.shotId,
       beforeInMs: clip.sourceInMs, beforeOutMs: clip.sourceOutMs,
       afterInMs: detected.inMs, afterOutMs: detected.outMs, reasons: detected.reasons,
     });
-    return { ...clip, sourceInMs: detected.inMs, sourceOutMs: detected.outMs };
-  });
+    clips.push({ ...clip, sourceInMs: detected.inMs, sourceOutMs: detected.outMs });
+  }
+  if (get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id)?.edl_json !== row.edl_json)
+    throw new Error("ASSEMBLY_INPUT_CHANGED：技术修剪期间总装已被修改；保留人工改动，请基于新版重新分析");
   if (changes.length > 0) {
-    run("UPDATE assemblies SET edl_json=?, updated_at=? WHERE id=?", toJson({ version: 1, clips, excludedShotIds: edl.excludedShotIds ?? [] } satisfies AssemblyEdl), nowIso(), id);
-    runQc(id);
+    run("UPDATE assemblies SET edl_json=?, updated_at=? WHERE id=? AND edl_json=?", toJson({ version: 1, clips, excludedShotIds: edl.excludedShotIds ?? [] } satisfies AssemblyEdl), nowIso(), id, row.edl_json);
+    await runQc(id);
   }
   return { assembly: getAssembly(id)!, changes };
+  });
 }
 
-export function saveAssembly(id: string, input: { title?: string; clips?: AssemblyClip[]; excludedShotIds?: string[]; historyReason?: string }) {
+/** Only intersect existing edit ranges with measured source bounds; never re-trim/reorder/rebuild the EDL. */
+export async function repairAssemblyOutOfRange(id: string) {
+  const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
+  if (!row) return { ok: false as const, changed: false, reason: "总装不存在", changes: [] };
+  return withMediaWork("assembly-boundary-repair", id, row.edl_json, async (progress) => {
+    const edl = readEdl(row);
+    const changes: { clipId: string; beforeInMs: number; beforeOutMs: number; afterInMs: number; afterOutMs: number; sourceDurationMs: number }[] = [];
+    const measured = new Map<string, Probe>();
+    const clips: AssemblyClip[] = [];
+    for (const clip of edl.clips) {
+      progress(`核对素材实际边界 ${clips.length + 1}/${edl.clips.length}`, clips.length / Math.max(1, edl.clips.length));
+      const asset = selectedAssets(clip.shotId, "video");
+      if (!asset || asset.id !== clip.assetId) return { ok: false as const, changed: false, changes: [], reason: "优选素材已改变，不能借边界修复替换人工剪辑" };
+      let probe = measured.get(asset.id);
+      if (!probe) { probe = await probeMedia(asset.path); measured.set(asset.id, probe); }
+      if (!probe.ok || !probe.durationMs) return { ok: false as const, changed: false, changes: [], reason: `无法实测素材边界：${probe.error ?? clip.id}` };
+      if (!Number.isFinite(clip.sourceInMs) || !Number.isFinite(clip.sourceOutMs))
+        return { ok: false as const, changed: false, changes: [], reason: "剪辑区间不是有限数字，需要修正输入" };
+      const start = Math.max(0, clip.sourceInMs), end = Math.min(clip.sourceOutMs, probe.durationMs);
+      // Expanding to a different scene interval just to reach 400ms is editorial work, not a safe clamp.
+      if (end - start < 400) return { ok: false as const, changed: false, changes: [], reason: "有效源片段不足 400ms，不能凭空扩展或移动人工选区" };
+      if (start !== clip.sourceInMs || end !== clip.sourceOutMs) changes.push({ clipId: clip.id,
+        beforeInMs: clip.sourceInMs, beforeOutMs: clip.sourceOutMs, afterInMs: start, afterOutMs: end, sourceDurationMs: probe.durationMs });
+      clips.push({ ...clip, sourceInMs: start, sourceOutMs: end });
+    }
+    if (get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id)?.edl_json !== row.edl_json
+      || edl.clips.some((clip) => selectedAssets(clip.shotId, "video")?.id !== clip.assetId))
+      throw new Error("ASSEMBLY_INPUT_CHANGED：边界核对期间剪辑或优选素材已变化，不覆盖人工改动");
+    if (changes.length) {
+      // The check and write are synchronous on the DB connection; preserve every non-boundary field verbatim.
+      run("INSERT INTO assembly_edl_history (id,assembly_id,title,edl_json,status,qc_json,reason,created_at) VALUES (?,?,?,?,?,?,?,?)",
+        newId("aed"), id, row.title, row.edl_json, row.status, row.qc_json, "按源视频实测时长修正越界入出点（其余剪辑保留）", nowIso());
+      const saved = run("UPDATE assemblies SET edl_json=?,qc_json='{}',status='draft',updated_at=? WHERE id=? AND edl_json=?",
+        toJson({ ...fromJson<AssemblyEdl>(row.edl_json, edl), clips }), nowIso(), id, row.edl_json);
+      if (Number(saved.changes) !== 1) throw new Error("ASSEMBLY_INPUT_CHANGED：边界修复失去输入版本，不写回旧版");
+      run(`DELETE FROM assembly_edl_history WHERE assembly_id=? AND id NOT IN
+        (SELECT id FROM assembly_edl_history WHERE assembly_id=? ORDER BY created_at DESC LIMIT 30)`, id, id);
+    }
+    const qc = await runQc(id);
+    return { ok: Boolean(qc?.ok), changed: changes.length > 0, changes, assembly: getAssembly(id)!, qc,
+      reason: qc?.ok ? undefined : "边界已核对，但仍有其他 QC 错误，不能放行" };
+  });
+}
+
+type AssemblyEditInput = { title?: string; clips?: AssemblyClip[]; excludedShotIds?: string[]; historyReason?: string };
+/** Synchronous EDL transaction primitive; marks QC pending, never invokes media processing. */
+export function saveAssemblySnapshot(id: string, input: AssemblyEditInput) {
   const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
   if (!row) return { ok: false as const, error: "总装不存在" };
   const oldEdl = readEdl(row);
@@ -479,12 +533,18 @@ export function saveAssembly(id: string, input: { title?: string; clips?: Assemb
     );
   }
   run(
-    "UPDATE assemblies SET title=?, edl_json=?, updated_at=? WHERE id=?",
+    "UPDATE assemblies SET title=?, edl_json=?, qc_json='{}', status='draft', updated_at=? WHERE id=?",
     nextTitle,
     nextEdlJson,
     nowIso(), id,
   );
-  runQc(id);
+  return { ok: true as const, assembly: getAssembly(id)! };
+}
+
+export async function saveAssembly(id: string, input: AssemblyEditInput) {
+  const saved = saveAssemblySnapshot(id, input);
+  if (!saved.ok) return saved;
+  await runQc(id);
   return { ok: true as const, assembly: getAssembly(id)! };
 }
 
@@ -511,7 +571,7 @@ function speechConflictsForRange(shotId: string, startMs: number, endMs: number)
 }
 
 /** 人工区间切除：保留左右内容并用硬切相接，保存前一版 EDL 供撤销。 */
-export function removeAssemblyClipRange(
+export async function removeAssemblyClipRange(
   assemblyId: string,
   clipId: string,
   startSourceMs: number,
@@ -574,7 +634,7 @@ export function removeAssemblyClipRange(
     };
     next.splice(index, 1, left, right);
   }
-  const saved = saveAssembly(assemblyId, {
+  const saved = await saveAssembly(assemblyId, {
     clips: next,
     historyReason: `人工区间切除 · ${clip.shotCode} ${start}–${end}ms`,
   });
@@ -591,7 +651,7 @@ export function removeAssemblyClipRange(
 }
 
 /** 在播放头位置把一个 EDL 片段拆成两段；不修改源视频，也不丢失任何画面。 */
-export function splitAssemblyClip(assemblyId: string, clipId: string, atSourceMs: number) {
+export async function splitAssemblyClip(assemblyId: string, clipId: string, atSourceMs: number) {
   const assembly = getAssembly(assemblyId);
   if (!assembly) return { ok: false as const, error: "总装不存在" };
   const index = assembly.clips.findIndex((clip) => clip.id === clipId);
@@ -623,7 +683,7 @@ export function splitAssemblyClip(assemblyId: string, clipId: string, atSourceMs
     transitionIn: { type: "hard-cut", durationMs: 0 },
   };
   next.splice(index, 1, left, right);
-  const saved = saveAssembly(assemblyId, {
+  const saved = await saveAssembly(assemblyId, {
     clips: next,
     excludedShotIds: assembly.excludedShotIds,
     historyReason: `人工切割片段 · ${clip.shotCode} @ ${at}ms`,
@@ -633,7 +693,7 @@ export function splitAssemblyClip(assemblyId: string, clipId: string, atSourceMs
 }
 
 /** 删除一个已切出的 EDL 片段；只有删掉该镜头最后一段时才将整镜记为人工排除。 */
-export function deleteAssemblyClip(assemblyId: string, clipId: string) {
+export async function deleteAssemblyClip(assemblyId: string, clipId: string) {
   const assembly = getAssembly(assemblyId);
   if (!assembly) return { ok: false as const, error: "总装不存在" };
   const index = assembly.clips.findIndex((clip) => clip.id === clipId);
@@ -653,7 +713,7 @@ export function deleteAssemblyClip(assemblyId: string, clipId: string) {
   const excludedShotIds = removedLastShotFragment
     ? [...new Set([...(assembly.excludedShotIds ?? []), clip.shotId])]
     : (assembly.excludedShotIds ?? []).filter((shotId) => shotId !== clip.shotId);
-  const saved = saveAssembly(assemblyId, {
+  const saved = await saveAssembly(assemblyId, {
     clips: next,
     excludedShotIds,
     historyReason: `删除所选片段 · ${clip.shotCode} ${clip.sourceInMs}–${clip.sourceOutMs}ms`,
@@ -686,10 +746,12 @@ export function undoAssemblyEdit(id: string) {
   return { ok: true as const, assembly: getAssembly(id)!, undoneReason: history.reason };
 }
 
-export function runQc(id: string): AssemblyQcReport | null {
+export async function runQc(id: string): Promise<AssemblyQcReport | null> {
   const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
   if (!row) return null;
+  return withMediaWork("assembly-qc", id, row.edl_json, async (progress) => {
   const shots = listShots(row.episode_id);
+  const selectionVersion = shots.map((shot) => `${shot.id}:${selectedAssets(shot.id, "video")?.id ?? ""}`).join("|");
   const edl = readEdl(row);
   const clipsByShot = new Map<string, AssemblyClip[]>();
   for (const clip of edl.clips) {
@@ -703,6 +765,7 @@ export function runQc(id: string): AssemblyQcReport | null {
   const excludedShotIds = new Set(edl.excludedShotIds ?? []);
   let totalDurationMs = 0;
   for (const shot of shots) {
+    progress(`核验 ${shot.code}`, shots.indexOf(shot) / Math.max(1, shots.length));
     const shotClips = clipsByShot.get(shot.id) ?? [];
     if (shotClips.length === 0) {
       if (excludedShotIds.has(shot.id)) {
@@ -726,7 +789,7 @@ export function runQc(id: string): AssemblyQcReport | null {
       issues.push({ level: "error", code: "ASSET_CHANGED", message: `${shot.code} 的优选视频已变化，请先同步素材`, shotId: shot.id, clipId: shotClips[0]?.id });
       continue;
     }
-    const probe = probeMedia(asset.path);
+    const probe = await probeMedia(asset.path);
     if (!probe.ok) {
       issues.push({ level: "error", code: "MEDIA_UNREADABLE", message: `${shot.code} 视频无法读取：${probe.error ?? "未知错误"}`, shotId: shot.id, clipId: shotClips[0]?.id });
       continue;
@@ -753,14 +816,18 @@ export function runQc(id: string): AssemblyQcReport | null {
     excludedShots,
     issues,
   };
-  run(
-    "UPDATE assemblies SET qc_json=?, status=?, updated_at=? WHERE id=?",
-    toJson(report), report.ok ? "ready" : "draft", nowIso(), id,
+  const currentSelectionVersion = listShots(row.episode_id).map((shot) => `${shot.id}:${selectedAssets(shot.id, "video")?.id ?? ""}`).join("|");
+  if (currentSelectionVersion !== selectionVersion) throw new Error("ASSEMBLY_INPUT_CHANGED：QC 期间优选视频已更新，旧检查结果不写回新版");
+  const saved = run(
+    "UPDATE assemblies SET qc_json=?, status=?, updated_at=? WHERE id=? AND edl_json=? AND canvas_width=? AND canvas_height=? AND fps=?",
+    toJson(report), report.ok ? "ready" : "draft", nowIso(), id, row.edl_json, row.canvas_width, row.canvas_height, row.fps,
   );
+  if (Number(saved.changes) !== 1) throw new Error("ASSEMBLY_INPUT_CHANGED：QC 期间总装已修改，旧检查结果不写回新版");
   return report;
+  });
 }
 
-export function queueAssemblyRender(id: string) {
+export async function queueAssemblyRender(id: string) {
   const assembly = getAssembly(id);
   if (!assembly) return { ok: false as const, error: "总装不存在" };
   const active = get<{ id: string }>(
@@ -768,8 +835,10 @@ export function queueAssemblyRender(id: string) {
     id,
   );
   if (active) return { ok: true as const, render: get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", active.id)! };
-  const qc = runQc(id);
+  const qc = await runQc(id);
   if (!qc?.ok) return { ok: false as const, error: "QC 未通过：仍有缺失镜头或无效片段，不能正式渲染。" };
+  const concurrentlyQueued = get<RenderRow>("SELECT * FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running') LIMIT 1", id);
+  if (concurrentlyQueued) return { ok: true as const, render: concurrentlyQueued };
   const renderId = newId("rnd");
   const source = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id)!;
   const sourceEdlHash = createHash("sha256").update(source.edl_json).digest("hex");
@@ -909,30 +978,30 @@ function clipLabel(clip: AssemblyClip): string {
   return shot ? `${shot.code} ${shot.title}` : clip.shotId;
 }
 
-async function renderAssembly(assemblyId: string, renderId: string): Promise<void> {
+async function renderAssembly(assemblyId: string, renderId: string, startedAt: string): Promise<void> {
   const assemblyRow = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId);
   if (!assemblyRow) throw new Error("总装不存在");
-  run(
-    "UPDATE assembly_renders SET source_edl_hash=? WHERE id=?",
-    createHash("sha256").update(assemblyRow.edl_json).digest("hex"), renderId,
-  );
+  const sourceHash = createHash("sha256").update(assemblyRow.edl_json).digest("hex");
+  if (get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", renderId)?.source_edl_hash !== sourceHash)
+    throw new Error("ASSEMBLY_INPUT_CHANGED：排队后总装已修改，不将旧渲染任务悄悄改绑到新版");
   const edl = readEdl(assemblyRow);
   if (edl.clips.length === 0) throw new Error("没有可渲染片段");
   const episode = getEpisode(assemblyRow.episode_id);
   const drama = episode ? getDrama(episode.dramaId) : undefined;
   if (!episode || !drama) throw new Error("总装所属项目不存在");
-  const clips = edl.clips.map((clip) => {
+  const clips: { clip: AssemblyClip; asset: Asset; probe: Probe; sourceInMs: number; sourceOutMs: number; speed: number; durationMs: number }[] = [];
+  for (const clip of edl.clips) {
     const shot = getShot(clip.shotId);
     const asset = shot ? selectedAssets(shot.id, "video") : undefined;
     if (!asset || asset.id !== clip.assetId) throw new Error(`${clipLabel(clip)} 的素材已经变化，请先同步素材`);
     if (!existsSync(asset.path)) throw new Error(`${clipLabel(clip)} 的视频文件不存在`);
-    const probe = probeMedia(asset.path);
+    const probe = await probeMedia(asset.path);
     if (!probe.ok || !probe.durationMs) throw new Error(`${clipLabel(clip)} 无法读取：${probe.error ?? "未知错误"}`);
     const sourceInMs = Math.max(0, Math.min(clip.sourceInMs, probe.durationMs - 400));
     const sourceOutMs = Math.max(sourceInMs + 400, Math.min(clip.sourceOutMs, probe.durationMs));
     const speed = clipSpeed(clip);
-    return { clip, asset, probe, sourceInMs, sourceOutMs, speed, durationMs: (sourceOutMs - sourceInMs) / speed };
-  });
+    clips.push({ clip, asset, probe, sourceInMs, sourceOutMs, speed, durationMs: (sourceOutMs - sourceInMs) / speed });
+  }
 
   const projectAssets = projectAssetDir(drama.id);
   const tempDir = join(projectAssets, "assembly", assemblyId, renderId);
@@ -952,7 +1021,7 @@ async function renderAssembly(assemblyId: string, renderId: string): Promise<voi
     renderId,
   }));
 
-  const args: string[] = ["-hide_banner", "-y"];
+  const args: string[] = ["-hide_banner", "-nostdin", "-y"];
   for (const item of clips) args.push("-i", item.asset.path);
   const filters: string[] = [];
   clips.forEach((item, index) => {
@@ -1013,10 +1082,8 @@ async function renderAssembly(assemblyId: string, renderId: string): Promise<voi
   );
 
   let lastProgressUpdate = 0;
-  const child = spawn(FFMPEG_EXECUTABLE, args, { windowsHide: true });
-  let stderr = "";
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
+  await runObservedProcess(FFMPEG_EXECUTABLE, args, { timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000,
+  onOutput(chunk) {
     for (const line of chunk.split(/\r?\n/)) {
       const match = /^out_time_us=(\d+)/.exec(line.trim());
       if (!match) continue;
@@ -1024,36 +1091,29 @@ async function renderAssembly(assemblyId: string, renderId: string): Promise<voi
       if (now - lastProgressUpdate < 1000) continue;
       lastProgressUpdate = now;
       const seconds = Number(match[1]) / 1_000_000;
-      run("UPDATE assembly_renders SET progress=? WHERE id=?", Math.min(0.99, seconds / Math.max(0.1, totalDuration)), renderId);
+      run("UPDATE assembly_renders SET progress=? WHERE id=? AND status='running' AND started_at=?", Math.min(0.94, seconds / Math.max(0.1, totalDuration) * 0.94), renderId, startedAt);
     }
+  },
   });
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => {
-    stderr = (stderr + chunk).slice(-8000);
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(stderr || `ffmpeg 退出码 ${code}`));
-    });
-  });
-  const outputProbe = probeMedia(outputPath);
+  const outputProbe = await probeMedia(outputPath);
   if (!outputProbe.ok) throw new Error(`成片校验失败：${outputProbe.error ?? "未知错误"}`);
-  const decoded = spawnSync(FFMPEG_EXECUTABLE, [
+  run("UPDATE assembly_renders SET progress=0.96 WHERE id=? AND status='running' AND started_at=?", renderId, startedAt);
+  await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
-  ], { encoding: "utf8", windowsHide: true, timeout: 240_000 });
-  if (decoded.status !== 0) throw new Error(`无字幕母版完整解码校验失败：${(decoded.stderr || "ffmpeg 失败").trim()}`);
-  run(
+  ], { timeoutMs: 240_000 });
+  if (get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)?.edl_json !== assemblyRow.edl_json
+    || clips.some(({ clip }) => selectedAssets(clip.shotId, "video")?.id !== clip.assetId))
+    throw new Error("ASSEMBLY_INPUT_CHANGED：渲染期间剪辑或优选素材已改变；不将旧版输出标记为当前成果");
+  const completed = run(
     `UPDATE assembly_renders
         SET status='succeeded', progress=1, output_path=?, width=?, height=?, duration_ms=?, error_json=NULL, finished_at=?
-      WHERE id=?`,
+      WHERE id=? AND status='running' AND started_at=?`,
     outputPath, outputProbe.width ?? assemblyRow.canvas_width, outputProbe.height ?? assemblyRow.canvas_height,
-    outputProbe.durationMs ?? null, nowIso(), renderId,
+    outputProbe.durationMs ?? null, nowIso(), renderId, startedAt,
   );
-  run("UPDATE assemblies SET status='rendered', updated_at=? WHERE id=?", nowIso(), assemblyId);
+  if (Number(completed.changes) !== 1) throw new Error("ASSEMBLY_ATTEMPT_CHANGED：渲染执行权已变化，不覆盖新一轮结果");
+  run("UPDATE assemblies SET status='rendered', updated_at=? WHERE id=? AND edl_json=?", nowIso(), assemblyId, assemblyRow.edl_json);
 }
 
 export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: string; status?: AssemblyRenderStatus }> {
@@ -1066,17 +1126,22 @@ export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: s
                created_at ASC LIMIT 1`,
   );
   if (!queued) return { did: false };
-  run("UPDATE assembly_renders SET status='running', progress=0, started_at=? WHERE id=?", nowIso(), queued.id);
+  const startedAt = nowIso();
+  const claimed = run("UPDATE assembly_renders SET status='running', progress=0, started_at=? WHERE id=? AND status='queued'", startedAt, queued.id);
+  if (Number(claimed.changes) !== 1) return { did: false };
   try {
-    await renderAssembly(queued.assembly_id, queued.id);
+    await withMediaWork("assembly-render", queued.assembly_id, queued.source_edl_hash,
+      async (progress) => { progress("渲染与完整解码校验"); await renderAssembly(queued.assembly_id, queued.id, startedAt); });
     return { did: true, renderId: queued.id, status: "succeeded" };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    run(
-      "UPDATE assembly_renders SET status='failed', error_json=?, finished_at=? WHERE id=?",
-      toJson({ code: "RENDER_FAILED", message }), nowIso(), queued.id,
+    const failed = run(
+      "UPDATE assembly_renders SET status='failed', error_json=?, finished_at=? WHERE id=? AND status='running' AND started_at=?",
+      toJson({ code: "RENDER_FAILED", message }), nowIso(), queued.id, startedAt,
     );
-    run("UPDATE assemblies SET status='failed', updated_at=? WHERE id=?", nowIso(), queued.assembly_id);
+    const current = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", queued.assembly_id);
+    if (Number(failed.changes) === 1 && current && createHash("sha256").update(current.edl_json).digest("hex") === queued.source_edl_hash)
+      run("UPDATE assemblies SET status='failed', updated_at=? WHERE id=?", nowIso(), queued.assembly_id);
     return { did: true, renderId: queued.id, status: "failed" };
   }
 }

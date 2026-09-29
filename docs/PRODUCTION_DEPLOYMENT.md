@@ -191,6 +191,19 @@ npm run distribution:audit -- --platform all
 
 ## 8. 回滚
 
+### 2026-09-29 自动化可靠性版本的额外验收
+
+本版本新增逐镜检查点、恢复问题、文本调用、账号等待队列与执行租约、进程身份、结果回执等持久表。启动时补齐；必须先生成一致性数据库备份。不得在同一数据库上并行运行新旧服务。
+
+- Codex 结果查询：`GET /shots/:id/write-prompt/codex/:jobId`、`GET /asset-items/:id/design-brief/:jobId`、`GET /episodes/:id/resplit/codex/:jobId`、`GET /episodes/:id/mount-assets/codex/:jobId` 改为只读。推进、自动修正、审核与批准使用同路径 `POST`；前后端和内部调用必须作为同一版本发布。
+- 启动时异步核对执行者的 PID 和系统启动时间；身份探测不确定时保守保留租约，不因超时直接重叠执行。无执行者的旧关键帧审核只标记技术中断、保留原候选。
+- 账号并发由图片/文本作业与直接审核共同仲裁；进入账号队列后按持久 FIFO 分配空槽。取消执行仍等待适配器退出才释放槽位。该并发数不是多剧数，不应为排队盲目调大。
+- 外置 `C:\Starforge\shared\jimeng-browser-automation\scripts\chrome-takeover.mjs` 要先备份，使用 `src/providers/jimeng-submission-guard-patch.ts` 的版本匹配补丁增加提交前重新核对。未知脚本版本必须停止补丁。上线前确认没有遗留接管进程，之后执行 `node --check`。回滚同时恢复该备份，且保留平台提交证据。
+- 对比升级前后的流水线、jobs、即梦任务及优选产物数量；确认任务中心可见审核与恢复、剧集页可见逐镜进度。不能通过批量续跑历史任务来验收。
+- 旧 `attention`、人工取消、关键帧分段确认不自动复活。只读重评估使用 `node scripts/audit-automation-recovery.mjs --db <生产数据库绝对路径>`，输出是建议处理方向，不代表已通过内容验收。
+
+发生回滚时优先关闭三个自动化开关、停服并保留失败现场。若需恢复数据库快照，应先保存新版本期间的所有平台提交/回收证据，不可让旧数据触发重复付费。
+
 1. 关闭发行自动化并停止服务；
 2. 将 `current` 切回上一 release；
 3. 重新启动并检查 `/api/health`；

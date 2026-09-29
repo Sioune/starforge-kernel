@@ -1,0 +1,77 @@
+import { spawn } from "node:child_process";
+
+export class ProcessWatchdogError extends Error {
+  code: "PROCESS_TIMEOUT" | "PROCESS_STALLED" | "PROCESS_CANCELLED";
+  constructor(code: ProcessWatchdogError["code"], message: string) {
+    super(message);
+    this.code = code;
+  }
+}
+
+/** Keep slow media work off the API event loop; only release its slot after the child exits. */
+export function runObservedProcess(executable: string, args: string[], options: {
+  timeoutMs: number;
+  idleTimeoutMs: number;
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  onOutput?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (options.signal?.aborted) { reject(new ProcessWatchdogError("PROCESS_CANCELLED", "媒体任务已取消")); return; }
+    const child = spawn(executable, args, { cwd: options.cwd, env: options.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    let lastOutputAt = Date.now();
+    let failure: Error | undefined;
+    const terminate = (code: ProcessWatchdogError["code"], message: string) => {
+      if (failure) return;
+      failure = new ProcessWatchdogError(code, message);
+      child.kill("SIGKILL");
+    };
+    const deadline = setTimeout(() => terminate("PROCESS_TIMEOUT", "本地媒体处理超过执行时限，已停止该进程并保留任务检查点"), options.timeoutMs);
+    const watchdog = setInterval(() => {
+      if (Date.now() - lastOutputAt >= options.idleTimeoutMs)
+        terminate("PROCESS_STALLED", "本地媒体处理持续没有进度，已停止该进程并保留任务检查点");
+    }, Math.min(1000, Math.max(10, options.idleTimeoutMs / 4)));
+    const aborted = () => terminate("PROCESS_CANCELLED", "媒体任务已取消，已停止本地处理进程");
+    options.signal?.addEventListener("abort", aborted, { once: true });
+    const cleanup = () => { clearTimeout(deadline); clearInterval(watchdog); options.signal?.removeEventListener("abort", aborted); };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      lastOutputAt = Date.now();
+      try { options.onOutput?.(chunk); }
+      catch (error) {
+        failure ??= error instanceof Error ? error : new Error(String(error));
+        child.kill("SIGKILL");
+      }
+    });
+    child.stderr.on("data", (chunk: string) => {
+      lastOutputAt = Date.now();
+      stderr = (stderr + chunk).slice(-8000);
+      try { options.onStderr?.(chunk); }
+      catch (error) {
+        failure ??= error instanceof Error ? error : new Error(String(error));
+        child.kill("SIGKILL");
+      }
+    });
+    child.once("error", (error) => { cleanup(); reject(error); });
+    child.once("close", (code) => {
+      cleanup();
+      if (failure) reject(failure);
+      else if (code === 0) resolve();
+      else reject(new Error(stderr.trim().split("\n").slice(-6).join(" ") || `媒体进程退出码 ${code}`));
+    });
+  });
+}
+
+export async function captureObservedProcess(executable: string, args: string[], options: {
+  timeoutMs: number; idleTimeoutMs?: number; cwd?: string; env?: NodeJS.ProcessEnv; signal?: AbortSignal; onActivity?: () => void;
+}): Promise<{ stdout: string; stderr: string }> {
+  let stdout = "", stderr = "";
+  await runObservedProcess(executable, args, { ...options, idleTimeoutMs: options.idleTimeoutMs ?? options.timeoutMs,
+    onOutput(chunk) { stdout = (stdout + chunk).slice(-1_000_000); options.onActivity?.(); },
+    onStderr(chunk) { stderr = (stderr + chunk).slice(-1_000_000); options.onActivity?.(); } });
+  return { stdout, stderr };
+}

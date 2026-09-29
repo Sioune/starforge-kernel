@@ -564,6 +564,7 @@ export async function planEpisodeMounting(
   const library = listAssetItems({ dramaId: episode.dramaId });
   const invoked = await invokeText({
     prompt: buildEpisodeMountingPrompt({ code: episode.code, title: episode.title }, shots, library),
+    scope: { dramaId: episode.dramaId, targetType: "episode", targetId: episode.id, taskRole: "asset-mount" },
     profileId: options.profileId,
     systemPromptOverride: MOUNTING_SYSTEM_PROMPT,
     // 推理模型会把推理算进输出预算，按集分析输出较长，给足余量
@@ -662,7 +663,7 @@ export function applyEpisodeMounting(plan: EpisodeMountPlan): {
         三级分类: entity.category,
         一致性: entity.consistency ?? "single-shot",
         一致性理由: entity.reason ?? "",
-        说明: "由挂载分析自动创建，仅补齐提示词，未触发生图。请人工复核视觉描述后再生成。",
+        provenance: { source: "shot-asset-mounting", createdAs: "draft" },
       }),
     });
     createdByKey.set(key, item.id);

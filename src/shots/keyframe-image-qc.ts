@@ -1,10 +1,10 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { ASSET_DIR, all, db, fromJson, get, newId, nowIso, run, toJson, requestMemo } from "../db.ts";
 import { getAsset, getEpisode, getShot, selectAsset, type Asset, type Shot } from "../domain.ts";
-import { getAssetItem, listRejections } from "../assets/asset-items.ts";
+import { getAssetItem, listAssetItems, listRejections } from "../assets/asset-items.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { assetContinuityLines } from "../assets/continuity-contract.ts";
 import { invokeText } from "../engine/invoke.ts";
@@ -13,6 +13,11 @@ import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { carriesAdjacentState } from "./scene-continuity.ts";
 import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { firstFramePlan, validateFirstFrameSnapshot, type FirstFrameSnapshot } from "./keyframe-first-frame.ts";
+import { getProfile } from "../providers/registry.ts";
+import { isProviderOwnerAlive, providerProcessToken } from "../engine/provider-account-lease.ts";
+import { confirmedPropObservations, PROP_PANELS, PROP_STATES, type PropVisualEvidence } from "./prop-state-evidence.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type KeyframeImageQcReport = {
   version: "keyframe-image-qc-v2" | "keyframe-image-qc-v3";
@@ -26,6 +31,7 @@ export type KeyframeImageQcReport = {
   referenceManifest: string;
   continuitySignature?: string;
   previousShot?: string | null;
+  propVisualEvidence?: PropVisualEvidence;
 };
 
 export type KeyframeImageQc = {
@@ -143,7 +149,7 @@ type JobRow = { input_json: string };
 const OUTPUT_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["overall", "score", "summary", "hardIssues", "warnings", "feedback"],
+  required: ["overall", "score", "summary", "hardIssues", "warnings", "feedback", "propStates"],
   properties: {
     overall: { type: "string", enum: ["pass", "warning", "fail"] },
     // 数值范围在落库前由代码收敛；schema 保持为 Codex 结构化输出支持最稳定的子集。
@@ -152,6 +158,17 @@ const OUTPUT_SCHEMA = {
     hardIssues: { type: "array", items: { type: "string" } },
     warnings: { type: "array", items: { type: "string" } },
     feedback: { type: "string" },
+    propStates: {
+      type: "array", items: {
+        type: "object", additionalProperties: false,
+        required: ["propName", "state", "holder", "panel", "note", "confidence"],
+        properties: {
+          propName: { type: "string" }, state: { type: "string", enum: PROP_STATES },
+          holder: { type: "string" }, panel: { type: "string", enum: PROP_PANELS },
+          note: { type: "string" }, confidence: { type: "string", enum: ["clear", "uncertain"] },
+        },
+      },
+    },
   },
 } as const;
 
@@ -261,7 +278,8 @@ function continuityContext(shot: Shot, asset: Asset) {
 }
 
 function publicQc(row: QcRow): KeyframeImageQc {
-  const report = fromJson<KeyframeImageQcReport | null>(row.report_json, null);
+  const parsedReport = fromJson<KeyframeImageQcReport & { _execution?: unknown } | null>(row.report_json, null);
+  const report = parsedReport?._execution ? null : parsedReport;
   const shot = getShot(row.shot_id);
   const asset = getAsset(row.asset_id);
   // A copied boundary may depend on a chain of prior shots. Evaluate each node once,
@@ -322,7 +340,7 @@ function extractJson(text: string): Record<string, unknown> {
   return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
 }
 
-function buildReferenceSheet(paths: string[], output: string): boolean {
+async function buildReferenceSheet(paths: string[], output: string): Promise<boolean> {
   if (paths.length === 0) return false;
   const columns = paths.length <= 2 ? paths.length : 3;
   const rows = Math.ceil(paths.length / columns);
@@ -332,12 +350,13 @@ function buildReferenceSheet(paths: string[], output: string): boolean {
   ).join(";");
   const layout = paths.map((_, index) => `${(index % columns) * 420}_${Math.floor(index / columns) * 560}`).join("|");
   const streams = paths.map((_, index) => `[v${index}]`).join("");
-  const result = spawnSync(FFMPEG_EXECUTABLE, [
+  await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", ...inputs,
-    "-filter_complex", `${prepared};${streams}xstack=inputs=${paths.length}:layout=${layout}:fill=#151515[out]`,
+    "-filter_complex", paths.length === 1 ? `${prepared};[v0]null[out]` : `${prepared};${streams}xstack=inputs=${paths.length}:layout=${layout}:fill=#151515[out]`,
     "-map", "[out]", "-frames:v", "1", "-q:v", "2", "-y", output,
-  ], { encoding: "utf8", windowsHide: true, timeout: 90_000 });
-  return result.status === 0 && existsSync(output) && rows > 0;
+  ], { timeoutMs: 90_000 });
+  if (!existsSync(output)) throw new Error("参考图拼板没有输出文件");
+  return rows > 0;
 }
 
 function generationEvidence(assetId: string): {
@@ -363,30 +382,99 @@ function generationEvidence(assetId: string): {
   return { references, manifest, prompt: request.prompt || "" };
 }
 
-export async function runKeyframeImageQc(
+type QcOptions = { profileId?: string; force?: boolean; timeoutMs?: number };
+type QcExecution = { owner: string; inputSignature: string; expiresAt: string; processId?: number; processToken?: string };
+const qcInFlight = new Map<string, Promise<KeyframeImageQc>>();
+
+function hasLiveForeignOwner(execution: QcExecution | undefined): boolean {
+  if (!execution || execution.processId === process.pid) return false; // Live local work is joined via qcInFlight.
+  if (!execution.processId) return Date.parse(execution.expiresAt) > Date.now();
+  // Legacy PID-only rows get a bounded lease: PID reuse must not strand an audit indefinitely.
+  if (!execution.processToken && Date.parse(execution.expiresAt) <= Date.now()) return false;
+  return isProviderOwnerAlive(execution.processId, execution.processToken);
+}
+
+/** Startup recovery changes only interrupted audits. Generated images and user choices are retained. */
+export function recoverInterruptedKeyframeImageQcs(): number {
+  let count = 0;
+  for (const row of all<QcRow>("SELECT * FROM keyframe_image_qc WHERE status='running'")) {
+    if (qcInFlight.has(row.asset_id)) continue;
+    const execution = fromJson<{ _execution?: QcExecution }>(row.report_json, {})._execution;
+    // Do not recover a different, still-live server process using this same database.
+    if (hasLiveForeignOwner(execution)) continue;
+    const at = nowIso();
+    const result = run(`UPDATE keyframe_image_qc SET status='error',error_json=?,updated_at=?,finished_at=?
+      WHERE asset_id=? AND status='running' AND report_json=?`,
+    toJson({ code: "KEYFRAME_IMAGE_QC_INTERRUPTED", message: "图片审核被服务中断；原候选已保留，继续时只重审原图。" }),
+    at, at, row.asset_id, row.report_json);
+    count += Number(result.changes);
+  }
+  return count;
+}
+
+/** Every caller, including force/review and background callers, joins the same candidate audit. */
+export function runKeyframeImageQc(
+  shotId: string, assetId: string, options: QcOptions = {},
+): Promise<KeyframeImageQc> {
+  const asset = getAsset(assetId);
+  if (!getShot(shotId) || !asset || asset.shotId !== shotId || asset.kind !== "image") {
+    return Promise.reject(new Error("关键帧 QC 的图片或分镜不存在"));
+  }
+  const pending = qcInFlight.get(assetId);
+  if (pending) {
+    return pending;
+  }
+  const owner = newId("kqo");
+  const promise = Promise.resolve().then(() => executeKeyframeImageQc(shotId, assetId, options, owner))
+    .catch((error) => {
+      const at = nowIso();
+      run(`UPDATE keyframe_image_qc SET status='error',error_json=?,updated_at=?,finished_at=?
+        WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
+      toJson({ code: "KEYFRAME_IMAGE_QC_ERROR", message: error instanceof Error ? error.message : String(error) }), at, at, assetId, owner);
+      const result = getKeyframeImageQc(assetId);
+      if (result) return result;
+      throw error;
+    }).finally(() => { if (qcInFlight.get(assetId) === promise) qcInFlight.delete(assetId); });
+  qcInFlight.set(assetId, promise);
+  return promise;
+}
+
+async function executeKeyframeImageQc(
   shotId: string,
   assetId: string,
-  options: { profileId?: string; force?: boolean; timeoutMs?: number } = {},
+  options: QcOptions,
+  owner: string,
 ): Promise<KeyframeImageQc> {
   const shot = getShot(shotId);
   const asset = getAsset(assetId);
   if (!shot || !asset || asset.shotId !== shot.id || asset.kind !== "image") throw new Error("关键帧 QC 的图片或分镜不存在");
   const existing = getKeyframeImageQc(assetId);
   if (existing && !options.force && (existing.manualReview?.valid || ["passed", "warning", "failed"].includes(existing.status))) return existing;
+  const previousRow = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
+  const previousExecution = fromJson<{ _execution?: QcExecution }>(previousRow?.report_json, {})._execution;
+  if (existing?.status === "running" && hasLiveForeignOwner(previousExecution)) return existing;
   const profileId = options.profileId ?? "text-codex-local";
   const evidence = generationEvidence(asset.id);
   const continuity = continuityContext(shot, asset);
   const startedAt = nowIso();
-  run(
+  const timeoutMs = options.timeoutMs ?? (Number(getProfile(profileId)?.config.timeoutMs) || 20 * 60_000);
+  const execution: QcExecution = { owner, inputSignature: continuity.signature, processId: process.pid, processToken: providerProcessToken(),
+    expiresAt: new Date(Date.now() + timeoutMs + 60_000).toISOString() };
+  const claim = run(
     `INSERT INTO keyframe_image_qc (asset_id,shot_id,status,report_json,error_json,references_json,profile_id,created_at,updated_at,finished_at)
-     VALUES (?,?,'running','{}',NULL,?,?,?, ?,NULL)
-     ON CONFLICT(asset_id) DO UPDATE SET status='running', report_json='{}', error_json=NULL, references_json=excluded.references_json,
-       profile_id=excluded.profile_id, updated_at=excluded.updated_at, finished_at=NULL`,
-    asset.id, shot.id, toJson(evidence.references), profileId, startedAt, startedAt,
+     VALUES (?,?,'running',?,NULL,?,?,?, ?,NULL)
+     ON CONFLICT(asset_id) DO UPDATE SET status='running', report_json=excluded.report_json, error_json=NULL, references_json=excluded.references_json,
+       profile_id=excluded.profile_id, updated_at=excluded.updated_at, finished_at=NULL
+       WHERE keyframe_image_qc.status<>'running' OR keyframe_image_qc.report_json=?`,
+    asset.id, shot.id, toJson({ _execution: execution }), toJson(evidence.references), profileId, startedAt, startedAt,
+    previousRow?.status === "running" ? previousRow.report_json : "",
   );
+  if (!Number(claim.changes)) return getKeyframeImageQc(assetId)!;
   const fail = (code: string, message: string) => {
     const at = nowIso();
-    run("UPDATE keyframe_image_qc SET status='error', error_json=?, updated_at=?, finished_at=? WHERE asset_id=?", toJson({ code, message }), at, at, asset.id);
+    run(`UPDATE keyframe_image_qc SET status='error', error_json=?, updated_at=?, finished_at=?
+      WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
+    toJson({ code, message }), at, at, asset.id, owner);
     return getKeyframeImageQc(asset.id)!;
   };
   if (!existsSync(asset.path)) return fail("KEYFRAME_FILE_MISSING", "关键帧图片文件不存在，无法执行 QC");
@@ -399,12 +487,30 @@ export async function runKeyframeImageQc(
     if (invalid) return fail("KEYFRAME_FIRST_FRAME_STALE", `请先免费替换首格生成新候选，再核验；不需要重新付费生图：${invalid}`);
   }
 
-  const directory = join(ASSET_DIR, "keyframe-image-qc", asset.id);
-  mkdirSync(directory, { recursive: true });
+  const directory = join(ASSET_DIR, "keyframe-image-qc", asset.id, owner);
+  await mkdir(directory, { recursive: true });
   const referenceSheet = join(directory, "generation-references.jpg");
-  const hasSheet = buildReferenceSheet(evidence.references.map((ref) => ref.path), referenceSheet);
+  let hasSheet: boolean;
+  try {
+    hasSheet = await withMediaWork("keyframe-qc-references", asset.id, owner, async (progress) => {
+      progress("合成关键帧审核参考联系表");
+      return buildReferenceSheet(evidence.references.map((ref) => ref.path), referenceSheet);
+    });
+  } catch (error) { return fail("KEYFRAME_QC_REFERENCE_PREPARATION_FAILED", error instanceof Error ? error.message : String(error)); }
+  const live = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
+  if (live?.status !== "running" || fromJson<{ _execution?: QcExecution }>(live.report_json, {})._execution?.owner !== owner) {
+    if (live) return publicQc(live);
+    throw new Error("审核候选已经移除，不继续提交审核");
+  }
+  if (keyframeContinuitySignature(shotId, assetId) !== continuity.signature)
+    return fail("KEYFRAME_IMAGE_QC_INPUT_CHANGED", "参考拼图期间图片、分镜或参考来源已变化；保留候选，只重审当前输入");
   const images = [asset.path, ...(hasSheet ? [referenceSheet] : []), ...continuity.anchors.map((anchor) => anchor.asset.path)];
   const firstAnchorImageNumber = hasSheet ? 3 : 2;
+  const declaredText = [shot.prompt, shot.keyframePrompt, ...shot.keyframePanels.map((panel) => panel.description)].join("\n");
+  const mountedNames = new Set(listShotAssetRefs(shot.id).filter((ref) => ref.item?.kind === "prop").map((ref) => ref.item!.entityName));
+  const propNames = [...new Set(listAssetItems({ dramaId: getEpisode(shot.episodeId)?.dramaId, kind: "prop" })
+    .filter((item) => item.status !== "archived" && (mountedNames.has(item.entityName) || declaredText.includes(item.entityName)))
+    .map((item) => item.entityName.trim()).filter(Boolean))];
   const prompt = [
     `审核分镜 ${shot.code}《${shot.title}》的关键帧总图。图1是候选图；${hasSheet ? "图2是本次生成实际传入的全部物理参考图联系表。" : "本次没有可读取的参考图联系表。"}`,
     "唯一合法版式：一张完整的 3:4 或项目指定比例画布，内部为固定 2×2 四宫格；左上 First、右上过渡1、左下过渡2、右下 Last。四格之间的细白线或细中性色分隔线是合法结构，不得把它误判为拼贴框或分屏。",
@@ -423,6 +529,8 @@ export async function runKeyframeImageQc(
     `关键帧提示词：${shot.keyframePrompt}`,
     `四格规划：${JSON.stringify(shot.keyframePanels)}`,
     `本次实际参考图清单：\n${evidence.manifest}`,
+    `另输出图1中以下已知道具的逐格可见状态 propStates：${propNames.length ? propNames.join("、") : "无，返回空数组"}。只依据候选图1，不得用提示词、参考图或前镜推断当前实际状态。`,
+    "每条记录 propName、panel(first/transition-1/transition-2/last)、state、holder、note、confidence(clear/uncertain)。state：worn佩戴、held持有、in-container在容器内、released已释放、airborne在空中飞散、falling正在下落、on-ground已在地上、visible仅可见无法判定归属、absent明确未出现。记录容器时 note 写清容器和位置；佩戴/持有必须指明 holder。模糊或看不清标 uncertain，不得凭预期补齐。仅记录真实可辨状态，空中到落地是合法状态变化，不要求前后格状态相同。",
     "只输出符合 schema 的 JSON。hardIssues 只能填写上述硬门禁；其余问题全部放入 warnings。",
   ].join("\n");
   const invoked = await invokeText({
@@ -431,15 +539,27 @@ export async function runKeyframeImageQc(
     localImagePaths: images,
     systemPromptOverride: "你是漫剧关键帧的生产门禁审核员。严格区分阻断性硬错误与可优化提醒，不把主观摄影偏好当作生成失败。",
     requestOptions: { codexOutputSchema: OUTPUT_SCHEMA, taskRole: "keyframe-image-qc" },
+    scope: { dramaId: getEpisode(shot.episodeId)?.dramaId, targetType: "shot", targetId: shot.id, taskRole: "keyframe-image-qc" },
     ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
   });
   if (!invoked.ok) return fail(invoked.error.code, invoked.error.message);
+  const current = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
+  if (current?.status !== "running" || fromJson<{ _execution?: QcExecution }>(current?.report_json, {})._execution?.owner !== owner) {
+    if (current) return publicQc(current);
+    throw new Error("审核候选已经移除，晚到结果不再写入");
+  }
+  if (keyframeContinuitySignature(shotId, assetId) !== continuity.signature) {
+    return fail("KEYFRAME_IMAGE_QC_INPUT_CHANGED", "审核期间图片、分镜或参考来源已变化；旧结论已丢弃，请只重审当前候选。不得据此重新生图。");
+  }
   try {
-    const parsed = extractJson(invoked.text) as unknown as Omit<KeyframeImageQcReport, "version" | "checkedAt" | "referenceManifest">;
+    const parsed = extractJson(invoked.text) as unknown as Omit<KeyframeImageQcReport, "version" | "checkedAt" | "referenceManifest"> & { propStates?: unknown };
     if (!["pass", "warning", "fail"].includes(parsed.overall) || !Array.isArray(parsed.hardIssues) || !Array.isArray(parsed.warnings)) {
       throw new Error("关键帧图片 QC 结构不完整");
     }
-    const overall: KeyframeImageQcReport["overall"] = parsed.hardIssues.length > 0
+    if (propNames.length && !Array.isArray(parsed.propStates)) {
+      throw new Error("关键帧图片 QC 缺少道具视觉状态数组；保留原图，只重审补齐结构化观察");
+    }
+    const overall: KeyframeImageQcReport["overall"] = parsed.hardIssues.length > 0 || parsed.overall === "fail"
       ? "fail"
       : parsed.warnings.length > 0 || parsed.overall === "warning"
         ? "warning"
@@ -454,9 +574,15 @@ export async function runKeyframeImageQc(
       referenceManifest: evidence.manifest,
       continuitySignature: continuity.signature,
       previousShot: continuity.prior ? `${continuity.previous!.episode_code} ${continuity.previous!.code}` : null,
+      propVisualEvidence: overall !== "fail" ? {
+        version: "prop-visual-evidence-v1", assetId: asset.id, assetSha256: asset.sha256,
+        inputSignature: continuity.signature, observations: confirmedPropObservations(parsed.propStates, propNames),
+      } : undefined,
     };
     const status: KeyframeImageQc["status"] = overall === "fail" ? "failed" : overall === "warning" ? "warning" : "passed";
-    run("UPDATE keyframe_image_qc SET status=?, report_json=?, error_json=NULL, updated_at=?, finished_at=? WHERE asset_id=?", status, toJson(report), report.checkedAt, report.checkedAt, asset.id);
+    run(`UPDATE keyframe_image_qc SET status=?, report_json=?, error_json=NULL, updated_at=?, finished_at=?
+      WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
+    status, toJson(report), report.checkedAt, report.checkedAt, asset.id, owner);
     return getKeyframeImageQc(asset.id)!;
   } catch (error) {
     return fail("KEYFRAME_IMAGE_QC_INVALID", error instanceof Error ? error.message : String(error));

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { createShotAsset, getAsset, getEpisode, getShot, updateShot, type Shot } from "../domain.ts";
@@ -9,6 +10,7 @@ import type { WorkerRequest } from "../providers/types.ts";
 import { composeKeyframeHandoff } from "./keyframe-refine.ts";
 import { sceneRelation } from "./scene-continuity.ts";
 import { panelsFromKeyframePrompt } from "./keyframe-panels.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type FirstFrameMode = "auto" | "reference-only" | "copy-last";
 export type FirstFramePlan = {
@@ -153,7 +155,7 @@ export function prepareFirstFrameRequest(shotId: string, request: WorkerRequest)
 }
 
 /** Local manual repair produces a NEW, unselected candidate; never pretends a new image has passed QC. */
-export function applyFirstFrameToCandidate(shotId: string, baseAssetId: string, expectedSignature: string) {
+export async function applyFirstFrameToCandidate(shotId: string, baseAssetId: string, expectedSignature: string) {
   const shot = getShot(shotId);
   const base = getAsset(baseAssetId);
   if (!shot || !base || base.shotId !== shotId || base.kind !== "image" || !existsSync(base.path)) throw new Error("本镜底图不存在或不属于本镜");
@@ -161,6 +163,7 @@ export function applyFirstFrameToCandidate(shotId: string, baseAssetId: string, 
   const snapshot = firstFrameSnapshot(shotId);
   if (!snapshot || snapshot.signature !== expectedSignature) throw new Error("承接计划已变化，请刷新来源后重试；尚未改动原图");
   const key = hash({ signature: snapshot.signature, base: [base.id, base.sha256, fileHash(base.path)] });
+  return withMediaWork("keyframe-first-frame", shotId, key, async (progress) => {
   const existing = get<{ id: string }>("SELECT a.id FROM assets a JOIN jobs j ON j.id=a.job_id WHERE a.shot_id=? AND json_extract(j.input_json,'$.options.firstFrameComposeKey')=?", shotId, key);
   if (existing && getAsset(existing.id)?.path && existsSync(getAsset(existing.id)!.path)) return { asset: getAsset(existing.id)!, reused: true };
   const episode = getEpisode(shot.episodeId)!, drama = getDrama(episode.dramaId)!;
@@ -170,11 +173,16 @@ export function applyFirstFrameToCandidate(shotId: string, baseAssetId: string, 
   const path = buildShotMediaPath({ assetDir: projectAssetDir(drama.id), dramaId: drama.id, dramaTitle: drama.title,
     seasonNo: episode.seasonNo, episodeCode: episode.code, shotCode: shot.code, assetType: "KF",
     createdAt: at, sha256: key, assetId, path: join(directory, `${assetId}.png`) });
-  const composed = composeKeyframeHandoff(snapshot.sourcePath, base.path, path);
+  progress("合成上一镜 Last 到本镜 First");
+  const composed = await composeKeyframeHandoff(snapshot.sourcePath, base.path, path);
   if (!composed.ok) throw new Error(composed.error);
+  const bytes = await readFile(path), sha256 = createHash("sha256").update(bytes).digest("hex");
   const invalid = validateFirstFrameSnapshot(shotId, snapshot);
   if (invalid) { rmSync(path, { force: true }); throw new Error(invalid); }
-  const bytes = readFileSync(path), sha256 = createHash("sha256").update(bytes).digest("hex");
+  if (busy(shotId) || getShot(shotId)?.updatedAt !== shot.updatedAt || !getAsset(base.id)
+    || hash({ signature: snapshot.signature, base: [base.id, base.sha256, fileHash(base.path)] }) !== key) {
+    rmSync(path, { force: true }); throw new Error("KEYFRAME_INPUT_CHANGED：合成期间分镜/底图已改变或自动化已启动，不写入旧候选");
+  }
   const evidence = { ...snapshot, baseAssetId: base.id, ...composed.handoff };
   try {
     db.exec("BEGIN IMMEDIATE");
@@ -190,4 +198,5 @@ export function applyFirstFrameToCandidate(shotId: string, baseAssetId: string, 
     db.exec("COMMIT");
     return { asset: { ...asset, jobId }, reused: false };
   } catch (error) { db.exec("ROLLBACK"); rmSync(path, { force: true }); throw error; }
+  });
 }

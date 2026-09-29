@@ -33,7 +33,7 @@ test("DeepSeek 全局优先级更高时，漏传/误传组合的 Codex 导演仍
     automationMode: "codex", "kernel.engine.assembly-director.text": "text-codex-director-test",
   } });
   const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "导演测试" });
-  const created = createAssemblyFromEpisode(episode.id);
+  const created = await createAssemblyFromEpisode(episode.id);
   assert.ok(created.ok);
   const codex = getAdapter("codex-agent")!;
   const deepseek = getAdapter("deepseek-chat")!;
@@ -75,7 +75,7 @@ test("DeepSeek 导演遵循项目组合的 32768 预算，不被固定 8192 覆�
     automationMode: "deepseek", "kernel.engine.assembly-director.text": "text-deepseek-test",
   } });
   const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "预算测试" });
-  const created = createAssemblyFromEpisode(episode.id);
+  const created = await createAssemblyFromEpisode(episode.id);
   assert.ok(created.ok);
   process.env.DIRECTOR_TEST_SECRET = "test-only";
   const adapter = getAdapter("deepseek-chat")!;

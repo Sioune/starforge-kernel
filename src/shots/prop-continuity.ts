@@ -1,14 +1,18 @@
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { fromJson, nowIso, run, toJson } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { getAssetItem, listAssetItems, referencingShots } from "../assets/asset-items.ts";
 import { listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
+import { getKeyframeImageQc } from "./keyframe-image-qc.ts";
+import { sceneRelation } from "./scene-continuity.ts";
+import { PROP_STATES, type PropState, type PropPanel } from "./prop-state-evidence.ts";
 
-export type PropState = "worn" | "held" | "visible" | "on-ground" | "absent";
-export type PropPanel = "first" | "transition-1" | "transition-2" | "last";
+export type { PropState, PropPanel } from "./prop-state-evidence.ts";
 export type PropStateEvidence = {
-  propName: string; state: PropState; holder: string; source: "preferred-frame" | "confirmed-shot";
+  propName: string; state: PropState; holder: string; source: "preferred-frame" | "confirmed-shot" | "visual-qc";
   assetId: string; panel: PropPanel; note: string; checkedAt: string;
+  assetSha256?: string; inputSignature?: string;
 };
 export type PropContinuityFinding = {
   id: string; shotId: string; shotCode: string; propName: string; kind: "fall-without-origin" | "ground-without-handoff";
@@ -25,14 +29,29 @@ export type PropContinuityLedger = {
 };
 
 function states(shot: Shot): PropStateEvidence[] {
-  return fromJson<{ propContinuity?: PropStateEvidence[] }>(shot.specJson, {}).propContinuity ?? [];
+  const manual = fromJson<{ propContinuity?: PropStateEvidence[] }>(shot.specJson, {}).propContinuity ?? [];
+  const selected = selectedAssets(shot.id, "image");
+  if (!selected?.path || !existsSync(selected.path)) return manual;
+  const qc = getKeyframeImageQc(selected.id);
+  const proof = qc?.report?.propVisualEvidence;
+  // Human acceptance of a failed report does not turn that AI report into visual evidence.
+  if (!qc || !["passed", "warning"].includes(qc.status) || qc.report?.overall === "fail"
+    || !Array.isArray(qc.report?.hardIssues) || qc.report.hardIssues.length || !proof
+    || proof.version !== "prop-visual-evidence-v1" || proof.assetId !== selected.id
+    || proof.assetSha256 !== selected.sha256 || proof.inputSignature !== qc.reviewSignature
+    || !Array.isArray(proof.observations)) return manual;
+  const overrides = new Set(manual.filter((entry) => entry.source === "preferred-frame" && entry.assetId === selected.id)
+    .map((entry) => `${entry.propName}:${entry.panel}`));
+  return [...manual, ...proof.observations.filter((entry) => !overrides.has(`${entry.propName}:${entry.panel}`))
+    .map((entry): PropStateEvidence => ({ ...entry, source: "visual-qc", assetId: selected.id,
+      assetSha256: selected.sha256, inputSignature: proof.inputSignature, checkedAt: qc.report!.checkedAt }))];
 }
 
 function verifiedState(shot: Shot, name: string, expected: PropState[], panels: PropPanel[]): boolean {
   const preferredId = selectedAssets(shot.id, "image")?.id;
   return Boolean(preferredId && states(shot).some((entry) => entry.propName === name
     && expected.includes(entry.state) && panels.includes(entry.panel)
-    && entry.source === "preferred-frame" && entry.assetId === preferredId));
+    && ["preferred-frame", "visual-qc"].includes(entry.source) && entry.assetId === preferredId));
 }
 
 function firstVideoSegment(prompt: string): string {
@@ -46,35 +65,56 @@ function firstVideoSegment(prompt: string): string {
   return body.split(/动作过程[：:]|结束画面[：:]|结尾[：:]|【(?:动作|过程|结尾|结束)[^】]*】/u, 1)[0] ?? "";
 }
 
-const FALL = /坠|掉|跌落|落地|滑落|滚落/u;
+const FALL = /坠|掉|跌落|下落|落地|滑落|滚落/u;
 const GROUND = /落在|落到|地上|地面|地板|脚边|身侧|坠地|落地|掉落|跌落/u;
+const STATE_MODIFIERS = "(?:已|正|仍|开始|突然|缓缓|缓慢|逐渐|直接|从[^，。；\\n]{1,12}?|随(?:身体)?(?:失衡|晃动|震动|惯性)|被){0,4}";
 
 function hasStateAction(text: string, name: string, action: RegExp): boolean {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // 同一短句里出现道具和“落”不等于道具在落：视线落在驾驶舱上、
   // 缓冲带旁的废船落地，都不能作为道具状态因果的硬证据。
-  const modifiers = "(?:已|正|仍|开始|突然|缓缓|缓慢|逐渐|直接|从[^，。；\\n]{1,12}?|随(?:身体)?(?:失衡|晃动|震动|惯性)|被){0,4}";
-  const fall = new RegExp(`${escaped}${modifiers}(?:坠(?:落|地|入|下)|掉(?:落|下)|跌落|落地|滑落|滚落)`, "u");
+  const modifiers = STATE_MODIFIERS;
+  const fall = new RegExp(`${escaped}${modifiers}(?:坠(?:落|地|入|下)|掉(?:落|下)|跌落|下落|落地|滑落|滚落)`, "u");
   const ground = new RegExp(`${escaped}${modifiers}(?:落在|落到|躺在|散落在|留在|放在|置于|摆在|位于|在)(?:[^，。；\\n]{0,12})(?:地上|地面|地板|地砖|脚边|身侧)|${escaped}${modifiers}(?:坠地|落地|掉落|跌落)|(?:地上|地面上|地板上)(?:有|放着|躺着|留着|散落着)${escaped}`, "u");
   return text.split(/[。；;，,\n]/u).some((clause) => clause.includes(name) && action.test(clause)
     && !/(?:不得|禁止|避免|不要|不应|去除|删除|不出现|不再)/u.test(clause)
     && (action === FALL ? fall : ground).test(clause));
 }
 
+function hasLandingAction(text: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const landing = new RegExp(`${escaped}${STATE_MODIFIERS}(?:落到|落在|散落到|散落在)`, "u");
+  return hasStateAction(text, name, FALL) || text.split(/[。；;，,\n]/u).some((clause) =>
+    !/(?:不得|禁止|避免|不要|不应|去除|删除|不出现|不再)/u.test(clause) && landing.test(clause));
+}
+
 function groundedDependents(shots: Shot[], sourceIndex: number, name: string): Shot[] {
   const dependents: Shot[] = [];
+  let previous = shots[sourceIndex];
   for (const shot of shots.slice(sourceIndex + 1)) {
-    if (!hasStateAction(shot.keyframePanels[0]?.description ?? "", name, GROUND)) break;
+    if (!previous || !inheritsPropTimeline(shot, previous)
+      || !hasStateAction(shot.keyframePanels[0]?.description ?? "", name, GROUND)) break;
     dependents.push(shot);
+    previous = shot;
   }
   return dependents;
 }
 
+/** Only a boundary at this shot's FIRST frame cuts inheritance; later flashbacks do not. */
+function inheritsPropTimeline(shot: Shot, previous: Shot): boolean {
+  const relation = sceneRelation(shot.id);
+  if (!relation || relation.previousShotId !== previous.id) return true;
+  return relation.mode !== "new-scene" && !(relation.mode === "same-location"
+    && relation.evidence.some((line) => /本镜 First 含明确时间跳跃或转场信号/u.test(line)));
+}
+
 function verifiedOrigin(shot: Shot | undefined, name: string, previous: boolean): boolean {
   if (!shot) return false;
-  // 提示词中出现并不能证明实际优选图里出现；必须由人对指定优选图留证。
-  // 可见不等于佩戴/持有；坠落必须能追溯到失去控制前的持有状态。
-  return verifiedState(shot, name, ["worn", "held"], previous
+  // Actual image evidence establishes an origin; mere visibility/prompt mentions do not.
+  // A prop already falling in this very candidate cannot prove where its fall started.
+  // Airborne states only carry an independently established previous Last into this shot.
+  return verifiedState(shot, name, previous ? ["worn", "held", "in-container", "released", "airborne", "falling"]
+    : ["worn", "held", "in-container"], previous
     ? ["last"] : ["first", "transition-1", "transition-2"]);
 }
 
@@ -85,7 +125,8 @@ export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: st
   if (!shot || !episode) return [];
   const shots = listShots(episode.id);
   const index = shots.findIndex((candidate) => candidate.id === shot.id);
-  const previous = index > 0 ? shots[index - 1] : undefined;
+  const adjacent = index > 0 ? shots[index - 1] : undefined;
+  const previous = adjacent && inheritsPropTimeline(shot, adjacent) ? adjacent : undefined;
   const names = [...new Set(listAssetItems({ dramaId: episode.dramaId, kind: "prop" })
     .filter((item) => item.status !== "archived")
     .map((item) => item.entityName.trim()).filter((name) => name.length >= 2))];
@@ -99,8 +140,10 @@ export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: st
     const ownOrigin = verifiedOrigin(shot, name, false);
     const previousOrigin = verifiedOrigin(previous, name, true);
     const previousGround = Boolean(previous && verifiedState(previous, name, ["on-ground"], ["last"]));
-    const previousLast = previous?.keyframePanels[3]?.description ?? "";
-    const previousHasFall = Boolean(previous && hasStateAction(previous.videoPrompt, name, FALL));
+    const previousFalling = Boolean(previous && verifiedState(previous, name, ["released", "airborne", "falling"], ["last"]));
+    // A shown container/hand may release a prop at the new first frame. Static ground placement
+    // alone does not establish that movement, while already falling props may naturally land.
+    const explicitLanding = hasLandingAction(firstPanel + "\n" + firstVideoSegment(draft?.videoPrompt ?? shot.videoPrompt), name);
     const scriptMention = episode.sourceScript.includes(name);
     const base = {
       shotId: shot.id, shotCode: shot.code, propName: name,
@@ -117,15 +160,39 @@ export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: st
     };
     if (fall && !ownOrigin && !previousOrigin) {
       results.push({ ...base, id: `${shot.id}:${name}:fall`, kind: "fall-without-origin",
-        reason: `「${name}」在视频提示词中坠落，但本镜或上一镜没有针对已优选画面的佩戴或持有状态确认；不能仅因剧本提及、道具可见或资产已入库就生成坠地动作。` });
+        reason: `「${name}」在视频提示词中坠落，但本镜或同一时空上一镜的优选画面没有有效的佩戴、持有、容器内或释放/下落状态证据；不能仅因剧本提及、道具可见或资产已入库就生成坠地动作。` });
     }
-    if (groundedFirst && previous && !previousGround
-      && !(previousHasFall && previousLast.includes(name) && previousOrigin)) {
+    if (groundedFirst && previous && !previousGround && !previousFalling && !(previousOrigin && explicitLanding)) {
       results.push({ ...base, id: `${shot.id}:${name}:handoff`, kind: "ground-without-handoff",
-        reason: `首格/首段把「${name}」放在地上，但上一镜的已优选尾格没有经确认的落地状态；后续时空切换后的同名道具不受此判断影响。` });
+        reason: `首格/首段把「${name}」放在地上，但同一时空上一镜的优选尾格缺少已落地或可自然转为落地的有效状态证据；新时空按独立出场核验。` });
     }
   }
   return results;
+}
+
+export type PropEvidenceAuditTarget = { shotId: string; assetId: string; inputSignature: string; propNames: string[] };
+
+/** Legacy accepted images have no structured observations. Re-audit their original files, never
+ * manufacture proof from the old prose or regenerate images. The scheduler owns retry budgets. */
+export function propEvidenceAuditTargets(shotId: string): PropEvidenceAuditTarget[] {
+  const targets = new Map<string, PropEvidenceAuditTarget>();
+  for (const finding of inspectPropContinuity(shotId)) {
+    const candidates = [finding.previousShotId,
+      ...(finding.kind === "fall-without-origin" ? [finding.shotId] : [])].filter((id): id is string => Boolean(id));
+    for (const candidateId of candidates) {
+      const asset = selectedAssets(candidateId, "image");
+      if (!asset) continue;
+      const qc = getKeyframeImageQc(asset.id);
+      // A completed current observation pass that found no origin is real missing evidence,
+      // not a reason to repeatedly ask the model until it invents an origin.
+      if (qc?.status === "failed" || (["passed", "warning"].includes(qc?.status ?? "") && qc?.report?.propVisualEvidence)) continue;
+      const existing = targets.get(asset.id);
+      if (existing) { if (!existing.propNames.includes(finding.propName)) existing.propNames.push(finding.propName); }
+      else targets.set(asset.id, { shotId: candidateId, assetId: asset.id,
+        inputSignature: qc?.reviewSignature ?? "", propNames: [finding.propName] });
+    }
+  }
+  return [...targets.values()];
 }
 
 /** 原剧本、确认分镜与优选图分别列证；提示词提及本身不会被误当作优选画面证据。 */
@@ -200,6 +267,7 @@ export function recordPreferredPropState(shotId: string, input: {
     .some((item) => item.entityName === input.propName)) return { ok: false, error: "道具不属于本剧资产库" };
   if (selectedAssets(shotId, "image")?.id !== input.assetId) return { ok: false, error: "所选优选图已经变化，请重新查看实际画面" };
   if (!["first", "transition-1", "transition-2", "last"].includes(input.panel)) return { ok: false, error: "请选择实际出现的四格位置" };
+  if (!PROP_STATES.includes(input.state)) return { ok: false, error: "请选择有效的道具状态" };
   if (["worn", "held"].includes(input.state) && !input.holder?.trim()) return { ok: false, error: "佩戴或持有状态必须记录人物" };
   if (!input.note.trim()) return { ok: false, error: "请记录画面证据和所在格，不能只点确认" };
   const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
@@ -207,7 +275,8 @@ export function recordPreferredPropState(shotId: string, input: {
     holder: input.holder?.trim() ?? "", source: "preferred-frame", assetId: input.assetId, panel: input.panel,
     note: input.note.trim(), checkedAt: nowIso() };
   // 一张 2×2 优选图可同时记录首格佩戴与尾格落地，不能互相覆盖。
-  spec.propContinuity = [...states(shot).filter((entry) =>
+  const manual = fromJson<{ propContinuity?: PropStateEvidence[] }>(shot.specJson, {}).propContinuity ?? [];
+  spec.propContinuity = [...manual.filter((entry) =>
     !(entry.propName === input.propName && entry.panel === input.panel && entry.assetId === input.assetId)), evidence];
   updateShot(shotId, { specJson: toJson(spec) });
   return { ok: true, evidence };

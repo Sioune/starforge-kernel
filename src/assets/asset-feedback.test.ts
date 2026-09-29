@@ -149,15 +149,15 @@ test("Codex 后台快照携带反馈，重复请求复用；反馈更新后创�
   assert.notEqual(next.id, first.id);
   assert.ok(getJobExecution(next.id)!.request.prompt.includes("钝圆剑尖"));
   complete(first.id);
-  const stale = await (await api.request(`/asset-items/${f.item.id}/design-brief/${first.id}`)).json() as any;
+  const stale = await (await api.request(`/asset-items/${f.item.id}/design-brief/${first.id}`, { method: "POST" })).json() as any;
   assert.equal(stale.status, "failed");
   assert.equal(stale.error.code, "ASSET_BRIEF_FEEDBACK_CHANGED");
   assert.equal(getAssetItem(f.item.id)?.prompt, f.item.prompt);
   complete(next.id);
-  const applied = await (await api.request(`/asset-items/${f.item.id}/design-brief/${next.id}`)).json() as any;
+  const applied = await (await api.request(`/asset-items/${f.item.id}/design-brief/${next.id}`, { method: "POST" })).json() as any;
   assert.equal(applied.status, "succeeded");
   assert.equal(getAssetItem(f.item.id)?.prompt, brief.prompt);
-  const repeat = await (await api.request(`/asset-items/${f.item.id}/design-brief/${next.id}`)).json() as any;
+  const repeat = await (await api.request(`/asset-items/${f.item.id}/design-brief/${next.id}`, { method: "POST" })).json() as any;
   assert.equal(repeat.status, "succeeded", "自身回写不改变反馈指纹，重复轮询保持幂等");
 });
 
@@ -166,7 +166,7 @@ test("后台格式修正保留反馈快照，不退回无反馈上下文", async
   unapproveAssetItem(f.item.id, reason);
   const first = await queue(f.item.id);
   complete(first.id, "格式不正确");
-  const result = await (await api.request(`/asset-items/${f.item.id}/design-brief/${first.id}`)).json() as any;
+  const result = await (await api.request(`/asset-items/${f.item.id}/design-brief/${first.id}`, { method: "POST" })).json() as any;
   assert.equal(result.status, "retrying");
   const retry = getJobExecution(result.job.id)!;
   assert.ok(retry.request.prompt.includes(reason));
@@ -180,9 +180,9 @@ test("无反馈的旧任务仍可回写，有撤下反馈的无指纹旧任务�
   delete request.options!.assetBriefFeedbackSignature;
   run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), job.id);
   complete(job.id);
-  assert.equal((await (await api.request(`/asset-items/${f.item.id}/design-brief/${job.id}`)).json() as any).status, "succeeded");
+  assert.equal((await (await api.request(`/asset-items/${f.item.id}/design-brief/${job.id}`, { method: "POST" })).json() as any).status, "succeeded");
   unapproveAssetItem(f.item.id, reason);
-  const stale = await (await api.request(`/asset-items/${f.item.id}/design-brief/${job.id}`)).json() as any;
+  const stale = await (await api.request(`/asset-items/${f.item.id}/design-brief/${job.id}`, { method: "POST" })).json() as any;
   assert.equal(stale.error.code, "ASSET_BRIEF_FEEDBACK_CHANGED");
 });
 

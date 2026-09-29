@@ -1,6 +1,7 @@
-import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { dirname, extname, join, resolve } from "node:path";
 import { composeAvoidBlock, listRejections, type Rejection } from "../assets/asset-items.ts";
 import { ROOT } from "../db.ts";
 import { getAsset, getDrama, getEpisode, getShot, listAssets, type Asset, type Shot } from "../domain.ts";
@@ -9,6 +10,8 @@ import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 import { resolveAutomationMode, workflowProfileForMode } from "../workflow/automation-mode.ts";
 import type { ReferencePackingPreview } from "./reference-packer.ts";
 import { buildImageReferenceContract, planShotReferences, type GenerationReference } from "./reference-plan.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 /**
  * 关键帧「带历史驳回档案精修」。
@@ -226,35 +229,39 @@ export function planKeyframeRefine(input: {
   };
 }
 
-function runPanelCompose(payload: Record<string, unknown>):
+async function runPanelCompose(payload: Record<string, unknown>): Promise<
   | { ok: true; outputPath: string; width?: number; height?: number; handoff?: Record<string, unknown> }
-  | { ok: false; error: string } {
+  | { ok: false; error: string }> {
   const outputPath = String(payload.outputPath);
-  const manifestPath = join(dirname(outputPath), `panel-refine-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
-  mkdirSync(dirname(manifestPath), { recursive: true });
-  writeFileSync(manifestPath, JSON.stringify(payload, null, 2), "utf8");
+  if ([payload.sourcePath, payload.basePath, payload.panelPath].some((input) => typeof input === "string"
+    && resolve(input).toLowerCase() === resolve(outputPath).toLowerCase())) return { ok: false, error: "禁止覆盖任何输入图片" };
+  try { return await withMediaWork("keyframe-panel-compose", outputPath, JSON.stringify(payload), async (progress) => {
+  const tag = randomUUID();
+  const manifestPath = join(dirname(outputPath), `panel-refine-${tag}.json`);
+  const temporary = join(dirname(outputPath), `${tag}${extname(outputPath) || ".png"}`);
+  await mkdir(dirname(manifestPath), { recursive: true });
+  await writeFile(manifestPath, JSON.stringify({ ...payload, outputPath: temporary }, null, 2), "utf8");
   try {
-    const result = spawnSync(PYTHON_EXECUTABLE, [join(ROOT, "scripts", "panel-refine-compose.py"), manifestPath], {
+    progress("裁图或原像素合成关键帧");
+    const result = await captureObservedProcess(PYTHON_EXECUTABLE, [join(ROOT, "scripts", "panel-refine-compose.py"), manifestPath], {
       cwd: ROOT,
-      encoding: "utf8",
       env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-      timeout: 120_000,
-      windowsHide: true,
+      timeoutMs: 120_000,
     });
     const stdout = (result.stdout || "").trim();
     const parsed = stdout
       ? JSON.parse(stdout.split("\n").pop()!) as { ok?: boolean; outputPath?: string; width?: number; height?: number; error?: string; handoff?: Record<string, unknown> }
       : {};
-    if (result.error || result.status !== 0 || !parsed.ok) {
-      const detail = parsed.error ?? (result.error ? String(result.error) : (result.stderr || stdout || "分格处理失败"));
-      return { ok: false, error: detail.slice(0, 400) };
+    if (!parsed.ok || !existsSync(temporary)) {
+      const detail = parsed.error ?? (result.stderr || stdout || "分格处理失败");
+      throw new Error(detail.slice(0, 400));
     }
-    return { ok: true, outputPath: parsed.outputPath ?? outputPath, width: parsed.width, height: parsed.height, handoff: parsed.handoff };
-  } catch (error) {
-    return { ok: false, error: String(error) };
+    await rename(temporary, outputPath);
+    return { ok: true as const, outputPath, width: parsed.width, height: parsed.height, handoff: parsed.handoff };
   } finally {
-    try { rmSync(manifestPath, { force: true }); } catch { /* 残留清单不影响结果 */ }
+    await Promise.all([rm(manifestPath, { force: true }), rm(temporary, { force: true })]);
   }
+  }); } catch (error) { return { ok: false, error: String(error) }; }
 }
 
 /** 把底图的某一格裁出来，作为单格精修输入。 */
@@ -365,14 +372,14 @@ export function buildPanelRefinePrompt(input: {
   ].filter(Boolean).join("\n");
 }
 
-export function createKeyframeRefineJob(input: {
+export async function createKeyframeRefineJob(input: {
   shotId: string;
   assetId?: string;
   profileId?: string;
   historyLimit?: number;
   /** auto = 按驳回理由自动判断单格；whole = 整图精修；也可直接指定某一格 */
   panel?: KeyframePanelChoice;
-}): KeyframeRefineResult {
+}): Promise<KeyframeRefineResult> {
   const shot = getShot(input.shotId);
   if (!shot) return { ok: false, status: 404, error: { code: "SHOT_NOT_FOUND", message: "分镜不存在" } };
 
@@ -426,10 +433,17 @@ export function createKeyframeRefineJob(input: {
     const cropDir = join(dirname(baseAsset.path), "panel-refine");
     mkdirSync(cropDir, { recursive: true });
     panelCropPath = join(cropDir, `${plan.baseAssetId}-${resolvedPanel}-${Date.now()}.png`);
-    const cropped = cropRefinePanel(baseAsset.path, rect, panelCropPath);
+    const cropped = await cropRefinePanel(baseAsset.path, rect, panelCropPath);
     if (!cropped.ok) {
       return { ok: false, status: 500, error: { code: "KEYFRAME_PANEL_CROP_FAILED", message: `裁切目标分格失败：${cropped.error}` } };
     }
+  }
+
+  if (getShot(shot.id)?.updatedAt !== shot.updatedAt || getAsset(baseAsset.id)?.sha256 !== baseAsset.sha256
+    || JSON.stringify(planShotReferences(shot.id, "image")) !== JSON.stringify(referencePlan)
+    || JSON.stringify(planKeyframeRefine({ shotId: shot.id, assetId: input.assetId, historyLimit: input.historyLimit })) !== JSON.stringify(planned)) {
+    if (panelCropPath) await rm(panelCropPath, { force: true });
+    return { ok: false, status: 409, error: { code: "KEYFRAME_REFINE_INPUT_CHANGED", message: "裁图期间分镜、参考资产或驳回理由已更新，尚未提交生图，请使用新版重新精修" } };
   }
 
   const historyReferences: GenerationReference[] = plan.history

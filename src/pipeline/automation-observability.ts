@@ -1,0 +1,61 @@
+import { all, db, get, run, toJson, fromJson } from "../db.ts";
+import type { RecoveryIssue } from "./recovery-policy.ts";
+
+db.exec(`CREATE TABLE IF NOT EXISTS automation_runtime_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, run_id TEXT NOT NULL,
+  target_id TEXT, kind TEXT NOT NULL, detail_json TEXT NOT NULL, created_at TEXT NOT NULL
+); CREATE INDEX IF NOT EXISTS idx_automation_events_run ON automation_runtime_events(run_id,created_at);`);
+
+export function recordAutomationEvent(input: { episodeId: string; runId: string; targetId?: string;
+  kind: "progress" | "recovery" | "manual-pause" | "manual-resume" | "manual-cancel" | "manual-start";
+  detail: Record<string, unknown> }): void {
+  run("INSERT INTO automation_runtime_events(episode_id,run_id,target_id,kind,detail_json,created_at) VALUES (?,?,?,?,?,?)",
+    input.episodeId, input.runId, input.targetId ?? null, input.kind, toJson(input.detail), new Date().toISOString());
+}
+
+/** Counters begin with this release, not estimates of historical intervention rates. */
+export function automationRuntimeSnapshot(dramaId?: string) {
+  const rows = all<{ episode_id: string; run_id: string; status: string; stage: string; state_json: string;
+    message: string; created_at: string; updated_at: string; drama_id: string; code: string; title: string }>(`
+    SELECT p.*,e.drama_id,e.code,d.title FROM episode_pipelines p JOIN episodes e ON e.id=p.episode_id
+    JOIN dramas d ON d.id=e.drama_id ${dramaId ? "WHERE e.drama_id=?" : ""} ORDER BY p.updated_at DESC LIMIT 200`, ...(dramaId ? [dramaId] : []));
+  const hasShotTable = Boolean(get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'"));
+  const shotCheckpoints = hasShotTable ? rows.flatMap(row => all<{ id: string; scope_shot_id: string; status: string;
+    stage: string; active_job_id: string | null; state_json: string; error_json: string | null; message: string; updated_at: string }>(`
+      SELECT c.* FROM episode_shot_pipelines c JOIN episode_pipelines p ON p.id=c.parent_pipeline_id
+      JOIN shots s ON s.id=c.scope_shot_id WHERE p.episode_id=? AND p.run_id=c.run_id ORDER BY s.ord`, row.episode_id)
+    .map(({ state_json, error_json, ...child }) => {
+      const state = fromJson<{ dependencyWait?: { shotId: string; reason: string }; recoveryIssues?: Record<string, RecoveryIssue> }>(state_json, {});
+      return { id: child.id, shotId: child.scope_shot_id,
+      shotCode: get<{ code: string }>("SELECT code FROM shots WHERE id=?", child.scope_shot_id)?.code ?? "",
+      episodeId: row.episode_id, runId: row.run_id, dramaTitle: row.title, episodeCode: row.code, parentStatus: row.status,
+      status: child.status, stage: child.stage, activeJobId: child.active_job_id, message: child.message, updatedAt: child.updated_at,
+      error: fromJson(error_json ?? "null", null),
+      dependencyWait: state.dependencyWait, recoveryIssues: state.recoveryIssues,
+    }; })) : [];
+  // Child issues are also mirrored into the parent for older consumers. Deduplicate
+  // those exact issues, but retain parent-only assembly / render / delivery failures.
+  const childIssueKeys = new Set(shotCheckpoints.flatMap(child => Object.values(child.recoveryIssues ?? {})
+    .map(issue => `${child.episodeId}:${issue.runId}:${issue.key}`)));
+  const issues = rows.flatMap(row => {
+    const state = fromJson<{ recoveryIssues?: Record<string, RecoveryIssue> }>(row.state_json, {});
+    return Object.values(state.recoveryIssues ?? {}).filter(issue => issue.runId === row.run_id && issue.status !== "resolved"
+      && !childIssueKeys.has(`${row.episode_id}:${issue.runId}:${issue.key}`))
+      .map(issue => ({ ...issue, episodeId: row.episode_id, dramaTitle: row.title, episodeCode: row.code,
+        pipelineStatus: row.status, stage: row.stage }));
+  }).concat(shotCheckpoints.flatMap(child => Object.values(child.recoveryIssues ?? {})
+    .filter(issue => issue.runId === child.runId && issue.status !== "resolved")
+    .map(issue => ({ ...issue, episodeId: child.episodeId, dramaTitle: child.dramaTitle, episodeCode: child.episodeCode,
+      pipelineStatus: child.parentStatus, stage: child.stage, shotId: child.shotId, shotCode: child.shotCode }))));
+  const events = all<{ kind: string; count: number }>(`SELECT x.kind,COUNT(*) count FROM automation_runtime_events x
+    JOIN episodes e ON e.id=x.episode_id ${dramaId ? "WHERE e.drama_id=?" : ""} GROUP BY x.kind`, ...(dramaId ? [dramaId] : []));
+  const recent = all<{ id: number; episode_id: string; run_id: string; target_id: string | null; kind: string; detail_json: string; created_at: string }>(`
+    SELECT x.* FROM automation_runtime_events x JOIN episodes e ON e.id=x.episode_id
+    ${dramaId ? "WHERE e.drama_id=?" : ""} ORDER BY x.id DESC LIMIT 30`, ...(dramaId ? [dramaId] : []));
+  return { observedAt: new Date().toISOString(), countersSince: get<{ at: string | null }>("SELECT MIN(created_at) at FROM automation_runtime_events")?.at,
+    counters: Object.fromEntries(events.map(event => [event.kind, event.count])), issues,
+    shotCheckpoints: shotCheckpoints.map(({ recoveryIssues, ...child }) => ({ ...child, recoveryIssues: Object.values(recoveryIssues ?? {}) })),
+    recentEvents: recent.map(({ detail_json, ...event }) => ({ ...event, detail: fromJson(detail_json, {}) })),
+    pipelines: rows.map(row => ({ episodeId: row.episode_id, runId: row.run_id, dramaTitle: row.title, episodeCode: row.code,
+      status: row.status, stage: row.stage, message: row.message, updatedAt: row.updated_at })) };
+}

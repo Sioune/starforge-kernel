@@ -1,6 +1,7 @@
 import { invokeText } from "../engine/invoke.ts";
 import { getDrama, getEpisode, getShot } from "../domain.ts";
 import { getProfile } from "../providers/registry.ts";
+import { assetVisualNotes, buildAssetReviewContract, cleanAssetWorkflowBoilerplate, type AssetReviewContext } from "./asset-review-contract.ts";
 import {
   assetBriefFeedbackIssue,
   composeAssetDesignFeedback,
@@ -69,11 +70,11 @@ export const ASSET_BRIEF_SYSTEM_PROMPT = `你是影视美术指导与 AI 资产�
 
 # 原则
 1. 只能依据给出的剧集、相关分镜、已有资产和视觉母系统补全，不得改变剧情事实或凭空增加关键身份。
-2. 视觉母系统存在时必须继承它的画风、材质、色彩和世界观；不存在时应在 warnings 明确提示，不要假装已经统一。
+2. 已确认的视觉母系统存在时必须继承它的画风、材质、色彩和世界观；不存在时依据项目制作策略与剧情形成可用设定，在 warnings 提示，不假装已继承母版，也不要求人工先批准不存在的母版。style-master 自身就是建立母系统的任务。
 3. 区分“稳定资产身份”和“单镜氛围”：人物与道具锚点使用中性、可复用的展示环境；场景资产可以写主氛围，但不要绑定只在单镜出现的短暂事件。
 4. prompt 必须是一段完整的中文生图提示词，明确主体、形体/空间、材质、配色、时代世界观、画风、构图和资产展示方式，不能出现“待补充”“自行发挥”等占位语。
 5. negativePrompt 只写需要排除的画面内容；不要与正向提示词互相矛盾。
-6. 不修改资产名称、分类和类型。输出只用于人工审核，不直接生图或写库。
+6. 不修改资产名称、分类和类型；必须遵守当前类型展示契约，面部身份锚点只写头肩而非全身造型。输出交给调用方审核与批准，不自行生图或写库，不新增必须先人工确认的流程前置条件；明确的人工造型约束仍须遵守。
 7. 道具的 consistencyRules 必须写出形体比例、持握/人体相对尺度、不可变部位和材质；来源无法确定绝对尺寸时不得编造厘米数，应在 warnings 提醒人工锁定尺寸。
 8. 必须吸收人工撤下和未解决驳回的具体造型反馈：将问题转成可执行的正向形体、比例、材质、配色和一致性约束，融入 prompt 与相关设定正文，并删除旧稿中冲突的描述；negativePrompt 排除明确错误，不得只把投诉附在 warnings 或末尾。历史要求冲突以最新反馈为准；仅操作性或含义不明的理由写入 warnings，不凭空改造型或剧情。
 
@@ -251,6 +252,23 @@ export function parseAssetBriefOutput(text: string, profileLabel?: string):
 }
 
 /** 同一份上下文供外部 API 与 Codex 使用，通道不参与业务规则。 */
+export function assetReviewContext(item: NonNullable<ReturnType<typeof getAssetItem>>): AssetReviewContext {
+  const drama = item.dramaId ? getDrama(item.dramaId) : undefined;
+  const styles = item.dramaId
+    ? listAssetItems({ dramaId: item.dramaId, kind: "visual-system" })
+    : listAssetItems({ kind: "visual-system" }).filter((candidate) => candidate.dramaId === null);
+  const policy = drama?.productionContract;
+  return {
+    projectTitle: drama?.title,
+    projectDescription: drama?.description,
+    projectPolicy: policy ? { visualLanguage: policy.visualLanguage, palette: policy.palette,
+      worldRules: policy.worldRules, characterRules: policy.characterRules, forbiddenContent: policy.forbiddenContent } : undefined,
+    visualSystems: styles.filter((style) => style.id !== item.id && style.status !== "archived").map((style) => ({
+      title: style.title, prompt: style.prompt, confirmed: style.status === "approved",
+    })),
+  };
+}
+
 export function prepareAssetBriefRequest(itemId: string):
   | { ok: true; request: { prompt: string; systemPrompt: string; outputSchema: unknown; feedbackSignature: string } }
   | { ok: false; error: { code: string; message: string } } {
@@ -258,14 +276,8 @@ export function prepareAssetBriefRequest(itemId: string):
   if (!item) return { ok: false, error: { code: "ITEM_NOT_FOUND", message: "资产条目不存在" } };
 
   const drama = item.dramaId ? getDrama(item.dramaId) : undefined;
-  const styleItems = item.dramaId
-    ? listAssetItems({ dramaId: item.dramaId, kind: "visual-system" })
-    : listAssetItems({ kind: "visual-system" }).filter((candidate) => candidate.dramaId === null);
-  const styleContext = styleItems.length
-    ? styleItems.map((style) =>
-      `- ${style.title}（${style.status}${style.approvedAssetId ? "，已有批准图" : ""}）：${style.prompt || "未填写视觉描述"}`
-    ).join("\n")
-    : "（尚未建立视觉母系统）";
+  const contract = buildAssetReviewContract(item, assetReviewContext(item));
+  const visualNotes = assetVisualNotes(item.specJson);
 
   const dependencyContext = listDependencies(item.id).map((dependency) => {
     const upstream = getAssetItem(dependency.dependsOnId);
@@ -294,12 +306,15 @@ export function prepareAssetBriefRequest(itemId: string):
     `条目标题：${item.title}`,
     `分类：${item.kind} / ${item.category} / ${item.itemType}`,
     `画幅：${item.aspectRatio}`,
-    `当前描述：${item.prompt || "（未填写）"}`,
+    `当前描述（旧稿，按下方类型契约与最新反馈修正）：${cleanAssetWorkflowBoilerplate(item.prompt) || "（未填写）"}`,
     item.negativePrompt ? `当前负向要求：${item.negativePrompt}` : "",
-    item.specJson && item.specJson !== "{}" ? `已有结构化备注：${item.specJson.slice(0, 1200)}` : "",
+    Object.keys(visualNotes).length ? `已有视觉设定（不含工作流状态）：${JSON.stringify(visualNotes).slice(0, 6000)}` : "",
+    "",
+    "# 当前资产类型与生成契约",
+    contract.generationRules,
     "",
     "# 视觉母系统",
-    styleContext,
+    contract.styleContext,
     "",
     "# 上游资产",
     dependencyContext,
@@ -340,9 +355,11 @@ export async function writeAssetBrief(itemId: string, profileId: string): Promis
   // 已经配置好的更大预算改小——deepseek-v4-pro 这类模型很容易写满 8192 而截断。
   const configured = Number(getProfile(profileId)?.config?.maxTokens ?? 0);
   const maxTokens = Number.isFinite(configured) && configured > 0 ? Math.max(configured, 8192) : 8192;
+  const item = getAssetItem(itemId)!;
   const attempt = (prompt: string) => invokeText({
     prompt,
     profileId,
+    scope: { dramaId: item.dramaId ?? undefined, targetType: "asset-item", targetId: item.id, taskRole: "asset-brief" },
     systemPromptOverride: prepared.request.systemPrompt,
     requestOptions: { codexOutputSchema: ASSET_BRIEF_OUTPUT_SCHEMA },
     configOverrides: { maxTokens },

@@ -1,13 +1,16 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { getAssetItem, listAssetsByItem } from "../assets/asset-items.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { ASSET_DIR, fromJson, get, nowIso, run, toJson } from "../db.ts";
-import { getAsset, getShot, selectedAssets } from "../domain.ts";
+import { getAsset, getEpisode, getShot, selectedAssets } from "../domain.ts";
 import { invokeText } from "../engine/invoke.ts";
 import { characterSemanticIdentities, type CharacterSemanticIdentity } from "./reference-plan.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type VideoIdentityQcCharacter = {
   name: string;
@@ -108,27 +111,27 @@ function sampleTimes(durationMs: number): number[] {
   return [0.05, 0.25, 0.5, 0.75, 0.95].map((ratio) => Math.min(safeEnd, Math.max(80, Math.round(durationMs * ratio))));
 }
 
-function extractFrame(source: string, timeMs: number, output: string, label: string): boolean {
+async function extractFrame(source: string, timeMs: number, output: string, label: string): Promise<void> {
   const fontFile = process.platform === "win32" ? "C\\:/Windows/Fonts/arial.ttf" : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
-  const result = spawnSync(FFMPEG_EXECUTABLE, [
+  await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", "-ss", (timeMs / 1000).toFixed(3), "-i", source,
     "-frames:v", "1", "-vf", `scale=720:-2,drawtext=fontfile='${fontFile}':text='${label} ${timeMs}ms':fontcolor=white:fontsize=28:box=1:boxcolor=black@0.72:boxborderw=8:x=12:y=12`,
     "-q:v", "2", "-y", output,
-  ], { encoding: "utf8", windowsHide: true, timeout: 45_000 });
-  return result.status === 0 && existsSync(output);
+  ], { timeoutMs: 45_000 });
+  if (!existsSync(output)) throw new Error(`无法提取身份 QC 样本帧 ${label}`);
 }
 
-function contactSheet(frames: string[], output: string): boolean {
+async function contactSheet(frames: string[], output: string): Promise<void> {
   const inputs = frames.flatMap((path) => ["-i", path]);
   const prepared = frames.map((_, index) => `[${index}:v]scale=360:480:force_original_aspect_ratio=decrease,pad=360:480:(ow-iw)/2:(oh-ih)/2:black[v${index}]`).join(";");
   const layout = frames.map((_, index) => `${(index % 3) * 360}_${Math.floor(index / 3) * 480}`).join("|");
   const streams = frames.map((_, index) => `[v${index}]`).join("");
-  const result = spawnSync(FFMPEG_EXECUTABLE, [
+  await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", ...inputs,
     "-filter_complex", `${prepared};${streams}xstack=inputs=${frames.length}:layout=${layout}:fill=black[out]`,
     "-map", "[out]", "-frames:v", "1", "-q:v", "2", "-y", output,
-  ], { encoding: "utf8", windowsHide: true, timeout: 60_000 });
-  return result.status === 0 && existsSync(output);
+  ], { timeoutMs: 60_000 });
+  if (!existsSync(output)) throw new Error("无法合成身份 QC 联系表");
 }
 
 function identityReferences(shotId: string): { name: string; path: string; uid: string }[] {
@@ -153,7 +156,21 @@ function identityLines(identities: CharacterSemanticIdentity[]): string {
   ].filter(Boolean).join("；")).join("\n");
 }
 
-export async function runVideoIdentityQc(
+const activeIdentityQc = new Map<string, Promise<VideoIdentityQc>>();
+export function runVideoIdentityQc(
+  shotId: string,
+  assetId: string,
+  options: { profileId?: string; force?: boolean } = {},
+): Promise<VideoIdentityQc> {
+  const active = activeIdentityQc.get(assetId);
+  if (active) return active;
+  const pending = runVideoIdentityQcAttempt(shotId, assetId, options);
+  activeIdentityQc.set(assetId, pending);
+  void pending.finally(() => { if (activeIdentityQc.get(assetId) === pending) activeIdentityQc.delete(assetId); }).catch(() => {});
+  return pending;
+}
+
+async function runVideoIdentityQcAttempt(
   shotId: string,
   assetId: string,
   options: { profileId?: string; force?: boolean } = {},
@@ -172,22 +189,31 @@ export async function runVideoIdentityQc(
   );
   const fail = (code: string, message: string) => {
     const at = nowIso();
-    run("UPDATE video_identity_qc SET status='error', error_json=?, updated_at=?, finished_at=? WHERE asset_id=?", toJson({ code, message }), at, at, asset.id);
+    run("UPDATE video_identity_qc SET status='error', error_json=?, updated_at=?, finished_at=? WHERE asset_id=? AND status='running' AND updated_at=?", toJson({ code, message }), at, at, asset.id, now);
     return getVideoIdentityQc(asset.id)!;
   };
   if (!existsSync(asset.path) || !asset.durationMs) return fail("VIDEO_UNREADABLE", "视频文件不存在或缺少时长，无法执行身份 QC");
 
-  const directory = join(ASSET_DIR, "video-identity-qc", asset.id);
-  mkdirSync(directory, { recursive: true });
+  const inputVersion = () => JSON.stringify([getShot(shotId)?.specJson, selectedAssets(shotId, "image")?.id, identityReferences(shotId)]);
+  const sourceVersion = inputVersion();
+  const directory = join(ASSET_DIR, "video-identity-qc", asset.id, randomUUID());
   const times = sampleTimes(asset.durationMs);
   const frames: string[] = [];
-  for (let index = 0; index < times.length; index += 1) {
-    const output = join(directory, `sample-${index + 1}-${times[index]}.jpg`);
-    if (!extractFrame(asset.path, times[index]!, output, `S${index + 1}`)) return fail("FRAME_EXTRACTION_FAILED", `无法提取身份 QC 样本帧 S${index + 1}`);
-    frames.push(output);
-  }
   const sheet = join(directory, "contact-sheet.jpg");
-  if (!contactSheet(frames, sheet)) return fail("CONTACT_SHEET_FAILED", "无法合成身份 QC 联系表");
+  try {
+    await withMediaWork("video-identity-evidence", asset.id, `${asset.sha256}:${now}`, async (progress) => {
+      await mkdir(directory, { recursive: true });
+      for (let index = 0; index < times.length; index += 1) {
+        progress(`抽取身份样本 S${index + 1}/${times.length}`, index / (times.length + 1));
+        const output = join(directory, `sample-${index + 1}-${times[index]}.jpg`);
+        await extractFrame(asset.path, times[index]!, output, `S${index + 1}`);
+        frames.push(output);
+      }
+      progress("合成身份联系表", 0.9);
+      await contactSheet(frames, sheet);
+    });
+  } catch (error) { return fail("IDENTITY_EVIDENCE_FAILED", error instanceof Error ? error.message : String(error)); }
+  if (inputVersion() !== sourceVersion) return fail("IDENTITY_INPUT_CHANGED", "抽帧期间分镜或正式身份参考已变化，请基于新版重新核验");
 
   const identities = characterSemanticIdentities(shot.id).filter((identity) => !/(?:众人|人群|队伍|成员|员工们)$/u.test(identity.name));
   if (identities.length === 0) {
@@ -195,7 +221,7 @@ export async function runVideoIdentityQc(
       version: "video-identity-qc-v1", overall: "pass", summary: "本镜没有需要做单人物身份审计的正式角色。",
       checkedAt: nowIso(), sampleTimesMs: times, characters: [],
     };
-    run("UPDATE video_identity_qc SET status='passed', report_json=?, updated_at=?, finished_at=? WHERE asset_id=?", toJson(report), report.checkedAt, report.checkedAt, asset.id);
+    run("UPDATE video_identity_qc SET status='passed', report_json=?, updated_at=?, finished_at=? WHERE asset_id=? AND status='running' AND updated_at=?", toJson(report), report.checkedAt, report.checkedAt, asset.id, now);
     return getVideoIdentityQc(asset.id)!;
   }
   const refs = identityReferences(shot.id);
@@ -216,12 +242,13 @@ export async function runVideoIdentityQc(
   const invoked = await invokeText({
     prompt,
     profileId: options.profileId ?? "text-codex-local",
+    scope: { dramaId: getEpisode(shot.episodeId)?.dramaId, targetType: "shot", targetId: shotId, taskRole: "video-identity-qc" },
     localImagePaths: images,
     systemPromptOverride: "你是严格的漫剧人物身份 QC 审核员。只根据附带的真实帧、正式关键帧和人物身份锚点判定，不猜测不可见内容。",
     requestOptions: { codexOutputSchema: OUTPUT_SCHEMA, taskRole: "video-identity-qc" },
-    timeoutMs: 10 * 60 * 1000,
   });
   if (!invoked.ok) return fail(invoked.error.code, invoked.error.message);
+  if (inputVersion() !== sourceVersion) return fail("IDENTITY_INPUT_CHANGED", "审核期间分镜或正式身份参考已变化，旧报告不写回新版");
   try {
     const parsed = extractJson(invoked.text) as unknown as Omit<VideoIdentityQcReport, "version" | "checkedAt" | "sampleTimesMs">;
     const overall = parsed.overall;
@@ -235,7 +262,7 @@ export async function runVideoIdentityQc(
     const status: VideoIdentityQc["status"] = !hasFailure && (overall === "pass" || hasVerifiedCharacter)
       ? "passed"
       : "failed";
-    run("UPDATE video_identity_qc SET status=?, report_json=?, error_json=NULL, updated_at=?, finished_at=? WHERE asset_id=?", status, toJson(report), report.checkedAt, report.checkedAt, asset.id);
+    run("UPDATE video_identity_qc SET status=?, report_json=?, error_json=NULL, updated_at=?, finished_at=? WHERE asset_id=? AND status='running' AND updated_at=?", status, toJson(report), report.checkedAt, report.checkedAt, asset.id, now);
     return getVideoIdentityQc(asset.id)!;
   } catch (error) {
     return fail("IDENTITY_QC_INVALID", error instanceof Error ? error.message : String(error));

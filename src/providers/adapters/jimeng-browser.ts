@@ -1,7 +1,7 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { spawnSync } from "node:child_process";
-import { dirname, extname, join, resolve } from "node:path";
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
 import type { AdapterContext, AdapterResult, ProviderAdapter, SyncOutput, WorkerRequest } from "../types.ts";
 import { ASSET_DIR } from "../../db.ts";
 import { assetPath, sha256Hex } from "./shared.ts";
@@ -9,6 +9,8 @@ import type { AutomationMode } from "../../shared/automation-mode.ts";
 import { isJimengAutoTakeoverEnabled, localKernelApiBaseUrl } from "../../runtime.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE, PYTHON_EXECUTABLE } from "../../system-tools.ts";
 import { FileTaskIndex } from "../../performance/file-task-index.ts";
+import { captureObservedProcess, ProcessWatchdogError } from "../../runtime/process-watchdog.ts";
+import { withMediaWork } from "../../runtime/media-work.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -660,31 +662,26 @@ function resetTaskUploadFolder(taskId: string): void {
  * 为原生文件选择器准备一个只包含本任务素材的目录。
  * 统一转为 JPEG 可绕开网页端对部分 PNG/WebP 解码不稳定的问题；文件名前缀保证多选后的顺序。
  */
-function prepareUploadReference(taskId: string, index: number, sourcePath: string): string | undefined {
+async function prepareUploadReference(taskId: string, index: number, sourcePath: string, signal?: AbortSignal): Promise<string> {
   const outputDir = join(TASK_DIR, `${taskId}-upload`);
   const outputPath = join(outputDir, `${String(index).padStart(2, "0")}-reference.jpg`);
+  const temporary = join(outputDir, `${String(index).padStart(2, "0")}-${randomBytes(8).toString("hex")}.jpg`);
   try {
-    mkdirSync(outputDir, { recursive: true });
+    await mkdir(outputDir, { recursive: true });
     if (existsSync(outputPath) && statSync(outputPath).size > 0) return outputPath;
-    const result = spawnSync(
+    await captureObservedProcess(
       FFMPEG_EXECUTABLE,
       [
         "-hide_banner", "-loglevel", "error", "-y", "-i", sourcePath,
         "-vf", "scale=1536:1536:force_original_aspect_ratio=decrease",
-        "-frames:v", "1", "-q:v", "4", outputPath,
+        "-frames:v", "1", "-q:v", "4", temporary,
       ],
-      { encoding: "utf8", windowsHide: true, timeout: 60_000 },
+      { timeoutMs: 60_000, signal },
     );
-    if (result.status === 0 && existsSync(outputPath) && statSync(outputPath).size > 0) return outputPath;
-
-    // 极少数 ffmpeg 无法解码的图片仍放入同一目录，文件选择器无需跨目录寻找。
-    const fallbackExtension = extname(sourcePath) || ".img";
-    const fallbackPath = join(outputDir, `${String(index).padStart(2, "0")}-reference${fallbackExtension}`);
-    copyFileSync(sourcePath, fallbackPath);
-    return statSync(fallbackPath).size > 0 ? fallbackPath : undefined;
-  } catch {
-    return undefined;
-  }
+    if (!(await stat(temporary)).size) throw new Error("即梦参考图转码未产生有效文件");
+    await rename(temporary, outputPath);
+    return outputPath;
+  } finally { await rm(temporary, { force: true }); }
 }
 
 /**
@@ -695,12 +692,12 @@ function prepareUploadReference(taskId: string, index: number, sourcePath: strin
  * 对任务上传副本做人脸局部井字预处理。只处理派生文件，不修改原始资产。
  * 没有检测到人脸的图片继续使用原上传副本。
  */
-function preprocessFaceGrid(taskId: string, references: JimengBrowserReference[]): JimengBrowserReference[] {
+async function preprocessFaceGrid(taskId: string, references: JimengBrowserReference[]): Promise<JimengBrowserReference[]> {
   if (references.length === 0) return references;
   const outputDir = join(TASK_DIR, `${taskId}-facegrid`);
-  mkdirSync(outputDir, { recursive: true });
+  await mkdir(outputDir, { recursive: true });
   const payloadPath = join(outputDir, "payload.json");
-  writeFileSync(payloadPath, JSON.stringify({
+  await writeFile(payloadPath, JSON.stringify({
     outputDir,
     references: references.map((reference, index) => ({
       index,
@@ -708,14 +705,11 @@ function preprocessFaceGrid(taskId: string, references: JimengBrowserReference[]
       itemType: reference.itemType || "",
     })),
   }, null, 2), "utf8");
-  const result = spawnSync(
+  const result = await captureObservedProcess(
     PYTHON_EXECUTABLE,
     [resolve("scripts", "face-grid-preprocess.py"), payloadPath],
-    { encoding: "utf8", windowsHide: true, timeout: 300_000 },
+    { timeoutMs: 300_000 },
   );
-  if (result.status !== 0) {
-    throw new Error(`人脸井字预处理失败：${result.stderr || result.stdout || "unknown error"}`);
-  }
   let parsed: { ok?: boolean; references?: { index?: number; processedPath?: string | null; faceCount?: number }[] };
   try {
     parsed = JSON.parse(result.stdout || "{}") as typeof parsed;
@@ -733,10 +727,13 @@ function preprocessFaceGrid(taskId: string, references: JimengBrowserReference[]
   });
 }
 
-function buildTaskReferences(
+async function buildTaskReferences(
   taskId: string,
   references: NonNullable<WorkerRequest["referenceImages"]>,
-): JimengBrowserReference[] {
+  signal?: AbortSignal,
+): Promise<JimengBrowserReference[]> {
+  return withMediaWork("jimeng-references", taskId, JSON.stringify(references), async (progress) => {
+  if (signal?.aborted) throw new ProcessWatchdogError("PROCESS_CANCELLED", "即梦任务准备已取消");
   // 文件选择器会在该目录内全选，因此每次重建任务包前先清空旧素材，避免夹带历史附件。
   resetTaskUploadFolder(taskId);
   const seen = new Set<string>();
@@ -746,7 +743,7 @@ function buildTaskReferences(
     const sourcePath = resolve(ref.path);
     let sourceSha256: string | undefined;
     try {
-      sourceSha256 = sha256Hex(readFileSync(sourcePath));
+      sourceSha256 = sha256Hex(await readFile(sourcePath));
     } catch {
       // 路径仍保留在任务包中，由浏览器接管时给出可读的素材错误。
     }
@@ -754,17 +751,49 @@ function buildTaskReferences(
     if (seen.has(fingerprint)) continue;
     seen.add(fingerprint);
     const index = unique.length + 1;
+    progress(`准备上传参考 ${index}/${references.length}`, (index - 1) / Math.max(1, references.length));
     unique.push({
       index,
       role: ref.role,
       path: sourcePath,
       title: ref.title || ref.uid || `参考图${index}`,
-      uploadPath: prepareUploadReference(taskId, index, sourcePath),
+      uploadPath: await prepareUploadReference(taskId, index, sourcePath, signal),
       itemType: ref.itemType,
       sha256: sourceSha256,
     });
   }
   return unique;
+  });
+}
+
+function existingUploadReference(taskId: string, index: number): string | undefined {
+  const path = join(TASK_DIR, `${taskId}-upload`, `${String(index).padStart(2, "0")}-reference.jpg`);
+  return existsSync(path) && statSync(path).size > 0 ? path : undefined;
+}
+
+/** Explicit claim preparation for legacy tasks. Reading a task never starts media work. */
+export async function prepareJimengBrowserTaskReferences(id: string, leaseToken: string): Promise<JimengBrowserTask> {
+  const current = getJimengBrowserTask(id);
+  if (!current || !verifyJimengLease(current, leaseToken)) throw new Error("即梦参考准备没有有效工作位租约");
+  // Submitted jobs are collection-only; do not touch their original upload directory.
+  if (current.submittedAt || ["submitted", "awaiting_collection", "collecting_result"].includes(current.state)
+    || current.referenceImages.every((ref) => ref.uploadPath && existsSync(ref.uploadPath))) return current;
+  return withMediaWork("jimeng-legacy-references", id, leaseToken, async (progress) => {
+    const references: JimengBrowserReference[] = [];
+    for (const ref of current.referenceImages) {
+      const live = getJimengBrowserTask(id);
+      if (!live || !verifyJimengLease(live, leaseToken) || live.state === "paused" || JIMENG_TERMINAL_STATES.includes(live.state))
+        throw new Error("JIMENG_INPUT_CHANGED：参考准备期间租约或任务状态已变化");
+      progress(`准备历史参考 ${ref.index}/${current.referenceImages.length}`, references.length / Math.max(1, current.referenceImages.length));
+      references.push({ ...ref, uploadPath: ref.uploadPath && existsSync(ref.uploadPath)
+        ? ref.uploadPath : await prepareUploadReference(id, ref.index, ref.path) });
+    }
+    const latest = getJimengBrowserTask(id);
+    if (!latest || !verifyJimengLease(latest, leaseToken) || latest.state === "paused" || JIMENG_TERMINAL_STATES.includes(latest.state)
+      || latest.submittedAt || JSON.stringify(latest.referenceImages.map(({ uploadPath, ...ref }) => ref)) !== JSON.stringify(current.referenceImages.map(({ uploadPath, ...ref }) => ref)))
+      throw new Error("JIMENG_INPUT_CHANGED：参考准备期间任务已变化，不覆盖新任务");
+    return saveTask({ ...latest, referenceImages: references, updatedAt: new Date().toISOString() });
+  });
 }
 
 export function getJimengBrowserTask(id: string): JimengBrowserTask | undefined {
@@ -786,7 +815,7 @@ export function getJimengBrowserTask(id: string): JimengBrowserTask | undefined 
       // 历史任务已经生成的 clipboardPath 本身也是同目录 JPG，可直接由文件选择器选取。
       uploadPath: reference.uploadPath
         ?? reference.clipboardPath
-        ?? prepareUploadReference(parsed.id, reference.index, reference.path),
+        ?? existingUploadReference(parsed.id, reference.index),
     }));
     const automation = parsed.automation ?? defaultAutomation({
       conversationTitle: parsed.conversationTitle ?? parsed.id,
@@ -963,11 +992,11 @@ export type JimengVideoValidation = {
 };
 
 /** 对实际落盘文件做最终质量闸门，防止播放器 360×480 预览流冒充 720P 原片。 */
-export function validateJimengVideoFile(
+export async function validateJimengVideoFile(
   filePath: string,
   options: Record<string, unknown>,
-): JimengVideoValidation {
-  const probed = probeVideo(filePath);
+): Promise<JimengVideoValidation> {
+  const probed = await probeVideo(filePath);
   if (!probed.width || !probed.height || !probed.durationMs) {
     return { ok: false, ...probed, error: "ffprobe 无法读取有效的视频尺寸或时长" };
   }
@@ -1006,19 +1035,23 @@ function resultDestination(id: string, dataDir = ASSET_DIR): string {
   const outputDir = join(dataDir, "jimeng-browser", "results", id);
   mkdirSync(outputDir, { recursive: true });
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  return join(outputDir, `${id}-${stamp}.mp4`);
+  return join(outputDir, `${id}-${stamp}-${randomBytes(6).toString("hex")}.mp4`);
 }
 
-function finishJimengDownloadedResult(
+async function finishJimengDownloadedResult(
   current: JimengBrowserTask,
   resultPath: string,
   remoteMediaUrl?: string,
-): JimengBrowserTask {
-  const validation = validateJimengVideoFile(resultPath, current.options);
+): Promise<JimengBrowserTask> {
+  const validation = await withMediaWork("jimeng-result-validation", current.id, resultPath,
+    async (progress) => { progress("核验落盘视频规格"); return validateJimengVideoFile(resultPath, current.options); });
   if (!validation.ok) {
     try { unlinkSync(resultPath); } catch { /* 失败文件不参与落档，清理失败不覆盖主错误 */ }
     throw new Error(validation.error ?? "即梦视频质量校验失败");
   }
+  const latest = getJimengBrowserTask(current.id);
+  if (!latest || latest.state !== "collecting_result" || latest.resultCollectionStartedAt !== current.resultCollectionStartedAt)
+    throw new Error("JIMENG_RESULT_SUPERSEDED：回收期间任务状态已变化，原文件已保留，不覆盖新状态");
   const completed = updateJimengBrowserTask(current.id, {
     state: "completed",
     resultPath,
@@ -1034,9 +1067,11 @@ function finishJimengDownloadedResult(
 
 /** 即梦页只回传媒体 URL；实际下载、校验与落盘全部由本机内核完成。 */
 export async function collectJimengBrowserResult(id: string, remoteMediaUrl: string): Promise<JimengBrowserTask> {
+  return withMediaWork("jimeng-result-collection", id, "existing-job-result", async (progress) => {
   const current = getJimengBrowserTask(id);
   if (!current) throw new Error("即梦网页任务不存在");
   if (current.state === "completed" && current.resultPath && existsSync(current.resultPath)) return current;
+  if (current.state === "cancelled" || current.state === "paused") throw new Error("即梦任务已取消或暂停，不在回收中改变状态");
   if (!isAllowedJimengMediaUrl(remoteMediaUrl)) throw new Error("即梦结果地址不在允许的视频域名内");
 
   const now = new Date().toISOString();
@@ -1048,6 +1083,7 @@ export async function collectJimengBrowserResult(id: string, remoteMediaUrl: str
     error: "",
   });
   try {
+    progress("下载原任务已有视频");
     const response = await fetch(remoteMediaUrl, { signal: AbortSignal.timeout(120_000) });
     if (!response.ok) throw new Error(`下载响应 ${response.status}`);
     const declaredBytes = Number(response.headers.get("content-length") ?? 0);
@@ -1056,26 +1092,30 @@ export async function collectJimengBrowserResult(id: string, remoteMediaUrl: str
     if (bytes.byteLength < 1_024) throw new Error("下载结果不是有效视频文件");
     if (bytes.byteLength > 250 * 1024 * 1024) throw new Error("视频文件超过 250MB 安全上限");
     const resultPath = resultDestination(id, current.dataDir);
-    writeFileSync(resultPath, bytes);
-    return finishJimengDownloadedResult(current, resultPath, remoteMediaUrl);
+    await writeFile(resultPath, bytes);
+    return await finishJimengDownloadedResult({ ...current, resultCollectionStartedAt: now }, resultPath, remoteMediaUrl);
   } catch (error) {
-    updateJimengBrowserTask(id, {
+    const latest = getJimengBrowserTask(id);
+    if (latest?.state === "collecting_result" && latest.resultCollectionStartedAt === now) updateJimengBrowserTask(id, {
       state: "awaiting_collection",
       remoteMediaUrl,
       error: `结果已出现但自动回收失败：${error instanceof Error ? error.message : String(error)}`,
     });
     throw error;
   }
+  });
 }
 
 /**
  * 浏览器点击即梦结果卡“下载”后，把下载管理器返回的本机原文件交给内核归档。
  * 源文件只读复制，不移动、不删除。
  */
-export function collectJimengBrowserResultFile(id: string, localPath: string): JimengBrowserTask {
+export async function collectJimengBrowserResultFile(id: string, localPath: string): Promise<JimengBrowserTask> {
+  return withMediaWork("jimeng-result-collection", id, "existing-job-result", async (progress) => {
   const current = getJimengBrowserTask(id);
   if (!current) throw new Error("即梦网页任务不存在");
   if (current.state === "completed" && current.resultPath && existsSync(current.resultPath)) return current;
+  if (current.state === "cancelled" || current.state === "paused") throw new Error("即梦任务已取消或暂停，不在回收中改变状态");
   const sourcePath = resolve(String(localPath ?? "").trim());
   if (!sourcePath || !existsSync(sourcePath)) throw new Error("即梦下载文件不存在");
   const source = statSync(sourcePath);
@@ -1094,15 +1134,18 @@ export function collectJimengBrowserResultFile(id: string, localPath: string): J
   });
   const resultPath = resultDestination(id, current.dataDir);
   try {
-    copyFileSync(sourcePath, resultPath);
-    return finishJimengDownloadedResult(current, resultPath);
+    progress("落档原任务已有视频");
+    await copyFile(sourcePath, resultPath);
+    return await finishJimengDownloadedResult({ ...current, resultCollectionStartedAt: now }, resultPath);
   } catch (error) {
-    updateJimengBrowserTask(id, {
+    const latest = getJimengBrowserTask(id);
+    if (latest?.state === "collecting_result" && latest.resultCollectionStartedAt === now) updateJimengBrowserTask(id, {
       state: "awaiting_collection",
       error: `原文件回收失败：${error instanceof Error ? error.message : String(error)}`,
     });
     throw error;
   }
+  });
 }
 
 function positiveCreditLimit(value: unknown): number {
@@ -1130,13 +1173,15 @@ export function evaluateJimengConfirmation(
   };
 }
 
-export function replaceJimengBrowserTaskReferences(
+export async function replaceJimengBrowserTaskReferences(
   id: string,
   references: NonNullable<WorkerRequest["referenceImages"]>,
-): JimengBrowserTask | undefined {
+): Promise<JimengBrowserTask | undefined> {
   const current = getJimengBrowserTask(id);
   if (!current) return undefined;
-  const referenceImages = buildTaskReferences(id, references);
+  const referenceImages = await buildTaskReferences(id, references);
+  const latest = getJimengBrowserTask(id);
+  if (!latest || latest.updatedAt !== current.updatedAt) throw new Error("JIMENG_INPUT_CHANGED：参考准备期间任务已更新，不覆盖新配置");
   return saveTask({
     ...current,
     referenceImages,
@@ -1146,12 +1191,12 @@ export function replaceJimengBrowserTaskReferences(
   });
 }
 
-function probeVideo(filePath: string): { durationMs?: number; width?: number; height?: number } {
+async function probeVideo(filePath: string): Promise<{ durationMs?: number; width?: number; height?: number }> {
   try {
-    const result = spawnSync(
+    const result = await captureObservedProcess(
       FFPROBE_EXECUTABLE,
       ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-show_entries", "format=duration", "-of", "json", filePath],
-      { encoding: "utf8", windowsHide: true, timeout: 20_000 },
+      { timeoutMs: 20_000 },
     );
     const parsed = JSON.parse(result.stdout || "{}") as { streams?: { width?: number; height?: number }[]; format?: { duration?: string } };
     const seconds = Number(parsed.format?.duration ?? 0);
@@ -1181,7 +1226,8 @@ async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<Adap
       },
     };
   }
-  const builtReferences = buildTaskReferences(ctx.jobId, request.referenceImages ?? []);
+  const builtReferences = await buildTaskReferences(ctx.jobId, request.referenceImages ?? [], ctx.signal);
+  if (ctx.signal.aborted) return { ok: false, error: { code: "JIMENG_PREPARATION_CANCELLED", message: "即梦任务准备已取消，未提交", retryable: false } };
   // 即梦网页通道始终使用原图/轻量上传副本，不做人脸井字遮盖。
   const referenceImages = builtReferences;
   const requestedConversationTitle = typeof request.options?.jimengConversationTitle === "string"
@@ -1296,11 +1342,16 @@ async function poll(ctx: AdapterContext, taskId: string): Promise<AdapterResult<
   if (!archivedPath || !existsSync(archivedPath)) {
     archivedPath = assetPath(task.dataDir || ctx.dataDir || ASSET_DIR, "jimeng-browser", ".mp4");
     mkdirSync(dirname(archivedPath), { recursive: true });
-    copyFileSync(source, archivedPath);
-    saveTask({ ...task, archivedPath, updatedAt: new Date().toISOString() });
+    await copyFile(source, archivedPath);
+    const latest = getJimengBrowserTask(taskId);
+    if (!latest || latest.state !== "completed" || latest.resultPath !== task.resultPath)
+      return { ok: false, error: { code: "JIMENG_RESULT_CHANGED", message: "归档期间任务已变化，未覆盖新状态", retryable: false } };
+    saveTask({ ...latest, archivedPath, updatedAt: new Date().toISOString() });
   }
-  const bytes = readFileSync(archivedPath);
-  const probed = probeVideo(archivedPath);
+  const bytes = await readFile(archivedPath);
+  const probed = await probeVideo(archivedPath);
+  if (getJimengBrowserTask(taskId)?.state !== "completed")
+    return { ok: false, error: { code: "JIMENG_RESULT_CHANGED", message: "读取产物期间任务已变化，未优选旧状态结果", retryable: false } };
   return {
     ok: true,
     output: {

@@ -1,5 +1,3 @@
-import { spawn } from "node:child_process";
-
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { all, DATA_DIR, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
@@ -9,6 +7,7 @@ import { BGM_DIR, assemblyBgmPath } from "./feature-bgm.ts";
 import { recapTemplate, type RecapTemplate, type RecapTemplateId } from "../shared/recap-template.ts";
 import { dramaRecapTemplate } from "./recap-template.ts";
 import { recapPackagingFilters } from "./recap-template-render.ts";
+import { ProcessWatchdogError, runObservedProcess } from "../runtime/process-watchdog.ts";
 export { BGM_DIR, resolveFeatureBgm } from "./feature-bgm.ts";
 
 /** 片头片尾类型：前情回顾 / 下集预告。 */
@@ -297,17 +296,22 @@ export function clearRecapSegment(episodeId: string, kind: RecapKind) {
   return { ok: true as const };
 }
 
-function runFfmpeg(args: string[]): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const child = spawn(FFMPEG_EXECUTABLE, args, { windowsHide: true });
-    let stderr = "";
-    child.stderr.on("data", (chunk) => { stderr += String(chunk); });
-    child.on("error", reject);
-    child.on("close", (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(stderr.trim().split("\n").slice(-6).join(" ") || `ffmpeg 退出码 ${code}`));
-    });
-  });
+const activeRecapIds = new Set<string>();
+
+/** Called at service startup. These rows no longer have an owning render promise. */
+export function recoverInterruptedRecapRenders(): number {
+  let recovered = 0;
+  for (const row of all<RecapRow>("SELECT * FROM assembly_recaps WHERE status='running'")) {
+    if (activeRecapIds.has(row.id)) continue;
+    recovered += Number(run(`UPDATE assembly_recaps SET status='queued', progress=0, started_at=NULL,
+      finished_at=NULL, error_json=NULL, updated_at=? WHERE id=? AND status='running'`, nowIso(), row.id).changes);
+  }
+  return recovered;
+}
+
+function recapTimeout(key: string, fallback: number): number {
+  const value = Number(process.env[key]);
+  return Number.isFinite(value) && value >= 1000 ? Math.min(value, 60 * 60_000) : fallback;
 }
 
 async function renderRecap(row: RecapRow): Promise<void> {
@@ -371,17 +375,34 @@ async function renderRecap(row: RecapRow): Promise<void> {
   }
   args.push(
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", String(fps),
-    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", outputPath,
+    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", outputPath,
   );
-  await runFfmpeg(args);
+  let lastProgressAt = 0;
+  let progressBuffer = "";
+  await runObservedProcess(FFMPEG_EXECUTABLE, args, {
+    timeoutMs: recapTimeout("KERNEL_RECAP_RENDER_TIMEOUT_MS", 15 * 60_000),
+    idleTimeoutMs: recapTimeout("KERNEL_RECAP_RENDER_IDLE_TIMEOUT_MS", 2 * 60_000),
+    onOutput(chunk) {
+      progressBuffer += chunk;
+      const lines = progressBuffer.split(/\r?\n/u);
+      progressBuffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const match = /^out_time_us=(\d+)$/u.exec(line);
+        if (!match || Date.now() - lastProgressAt < 1000) continue;
+        lastProgressAt = Date.now();
+        run("UPDATE assembly_recaps SET progress=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",
+          Math.min(0.99, Number(match[1]) / 1_000_000 / Math.max(0.1, totalSec)), nowIso(), row.id, row.started_at);
+      }
+    },
+  });
   const current = recapPlan(row.episode_id,row.kind);
   if (!current.ok || JSON.stringify(planManifest(current)) !== JSON.stringify(planManifest(plan))) {
     throw new Error("生成期间源剧集素材已变化，请重新生成；旧输出不会加入成片");
   }
   run(
     `UPDATE assembly_recaps SET status='succeeded', progress=1, output_path=?, source_manifest_json=?,duration_ms=?,error_json=NULL,
-            updated_at=?, finished_at=? WHERE id=?`,
-    outputPath, toJson(planManifest(plan)), Math.round(totalSec*1000), nowIso(), nowIso(), row.id,
+            updated_at=?, finished_at=? WHERE id=? AND status='running' AND started_at=?`,
+    outputPath, toJson(planManifest(plan)), Math.round(totalSec*1000), nowIso(), nowIso(), row.id, row.started_at,
   );
 }
 
@@ -390,17 +411,22 @@ export async function tickRecapRender(): Promise<{ did: boolean; id?: string; st
   if (active) return { did: false };
   const queued = get<RecapRow>("SELECT * FROM assembly_recaps WHERE status='queued' ORDER BY updated_at ASC LIMIT 1");
   if (!queued) return { did: false };
-  run("UPDATE assembly_recaps SET status='running', progress=0.15, started_at=?, updated_at=? WHERE id=?", nowIso(), nowIso(), queued.id);
+  const startedAt = nowIso();
+  const claimed = run("UPDATE assembly_recaps SET status='running', progress=0.15, started_at=?, updated_at=? WHERE id=? AND status='queued'", startedAt, startedAt, queued.id);
+  if (Number(claimed.changes) !== 1) return { did: false };
+  activeRecapIds.add(queued.id);
   try {
-    await renderRecap(queued);
+    await renderRecap({ ...queued, status: "running", started_at: startedAt });
     return { did: true, id: queued.id, status: "succeeded" };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     run(
-      "UPDATE assembly_recaps SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=?",
-      toJson({ code: "RECAP_RENDER_FAILED", message }), nowIso(), nowIso(), queued.id,
+      "UPDATE assembly_recaps SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=? AND status='running' AND started_at=?",
+      toJson({ code: error instanceof ProcessWatchdogError ? `RECAP_${error.code}` : "RECAP_RENDER_FAILED", message }), nowIso(), nowIso(), queued.id, startedAt,
     );
     return { did: true, id: queued.id, status: "failed" };
+  } finally {
+    activeRecapIds.delete(queued.id);
   }
 }
 

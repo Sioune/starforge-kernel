@@ -1,15 +1,13 @@
 import { getAdapter } from "../providers/adapters/index.ts";
-import { resolveProfile, resolveSecretValue } from "../providers/registry.ts";
-import { ASSET_DIR } from "../db.ts";
-import type { AdapterContext, ProviderProfile, WorkerRequest } from "../providers/types.ts";
+import { resolveProfile } from "../providers/registry.ts";
+import type { ProviderProfile, WorkerRequest } from "../providers/types.ts";
+import { invokeDurableText, type DurableInvokeScope, type DurableInvokeResult } from "./durable-invoke.ts";
 
-export type InvokeResult =
-  | { ok: true; text: string; profileLabel: string }
-  | { ok: false; error: { code: string; message: string; retryable?: boolean } };
+export type InvokeResult = DurableInvokeResult;
 
 /**
- * 同步调用一次文本能力，用于"拆镜"这类需要立刻拿到结果的交互。
- * 与任务队列共用同一套组合与选型逻辑，因此换模型不用改调用方。
+ * 持久文本调用的 await 兼容入口；记录/账号租约与执行独立于 HTTP 等待者。
+ * 不是常规 jobs 队列：旧调用缺少业务目标，由 durable-invoke 保留与恢复。
  */
 export async function invokeText(input: {
   prompt: string;
@@ -22,6 +20,12 @@ export async function invokeText(input: {
   /** 临时覆盖组合配置（例如把 maxTokens 调大），不写回数据库 */
   configOverrides?: Record<string, unknown>;
   timeoutMs?: number;
+  /** 排队时限与实际模型执行时限分开计算。 */
+  queueTimeoutMs?: number;
+  /** 业务标识用于可见性与重启后重接；有显式幂等键时也可取回已完成结果。 */
+  scope?: DurableInvokeScope;
+  /** 中断等待，不取消其他等待者共用的持久执行。 */
+  signal?: AbortSignal;
 }): Promise<InvokeResult> {
   const selection = resolveProfile({ capability: "text", profileId: input.profileId });
   if (!selection.ok) {
@@ -42,43 +46,19 @@ export async function invokeText(input: {
   // 文本调用不能死守 3 分钟：推理模型处理整集拆镜时，思考 + 长 JSON 输出
   // 很容易超过 180 秒。优先级：调用方显式值 > 组合配置 > 20 分钟默认值。
   const configuredTimeout = Number(profile.config.timeoutMs ?? 0);
-  const timeoutMs = input.timeoutMs ?? (
+  const timeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs! > 0 ? input.timeoutMs! : (
     Number.isFinite(configuredTimeout) && configuredTimeout > 0
       ? configuredTimeout
       : 20 * 60 * 1000
   );
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  timer.unref?.();
-  const ctx: AdapterContext = {
-    profile,
-    secret: resolveSecretValue(profile),
-    dataDir: ASSET_DIR,
-    fetch,
-    signal: controller.signal,
-    log: () => {},
-  };
   const request: WorkerRequest = {
     prompt: input.prompt,
-    options: input.requestOptions,
+    options: { ...input.requestOptions, ...(input.systemPromptOverride ? { codexSystemPrompt: input.systemPromptOverride } : {}) },
     referenceImages: input.localImagePaths?.map((path, index) => ({
       role: "visual-evidence",
       path,
       title: `视觉证据 ${index + 1}`,
     })),
   };
-  try {
-    const result = await adapter.run(ctx, request);
-    if (!result.ok) {
-      return { ok: false, error: { code: result.error.code, message: result.error.message, retryable: result.error.retryable } };
-    }
-    if (result.output.kind !== "text" || !result.output.text) {
-      return { ok: false, error: { code: "NOT_TEXT", message: "该组合没有返回文本" } };
-    }
-    return { ok: true, text: result.output.text, profileLabel: profile.label };
-  } catch (error) {
-    return { ok: false, error: { code: "INVOKE_FAILED", message: String(error) } };
-  } finally {
-    clearTimeout(timer);
-  }
+  return invokeDurableText({ profile, request, timeoutMs, queueTimeoutMs: input.queueTimeoutMs, scope: input.scope, signal: input.signal });
 }

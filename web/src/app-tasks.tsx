@@ -2,6 +2,7 @@ import { type TaskCenterStatus, DISTRIBUTION_STATUS_LABEL, distributionPlatformL
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask } from "./api.ts";
 import { createProgressiveFeed, feedTask } from "./progressive-feed.ts";
+import { RuntimeWorkPanel } from "./runtime-work.tsx";
 import { collapseLogicalJobs, jobResultLabel, jobTargetHref, completedJobAction, queuePriorityCompare, Crumbs } from "./app-shared.tsx";
 
 export type TaskCenterCategory = "planning" | "assets" | "prompts" | "keyframes" | "video" | "assembly" | "distribution" | "other";
@@ -459,6 +460,7 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
         </section>
       )}
 
+      <RuntimeWorkPanel dramaId={dramaId} />
       <section className="task-center-console">
         <div className="task-center-main-tabs" role="tablist" aria-label="任务状态">
           <button type="button" role="tab" aria-selected={tab === "active"} className={tab === "active" ? "active" : ""} onClick={() => { setTab("active"); setCategory("all"); }}>

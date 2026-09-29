@@ -1,4 +1,5 @@
-import { spawnSync } from "node:child_process";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import type {
   AdapterContext,
   AdapterResult,
@@ -7,8 +8,10 @@ import type {
   WorkerRequest,
 } from "../types.ts";
 import { prepareReferenceImage } from "../../reference-host.ts";
-import { assetPath, cfg, joinUrl, saveBytes, sha256Hex } from "./shared.ts";
+import { assetPath, cfg, joinUrl, sha256Hex } from "./shared.ts";
 import { FFPROBE_EXECUTABLE } from "../../system-tools.ts";
+import { captureObservedProcess } from "../../runtime/process-watchdog.ts";
+import { withMediaWork } from "../../runtime/media-work.ts";
 
 const DEFAULT_BASE = "https://api.vidu.com/ent/v2";
 const DEFAULT_MODEL = "viduq3-turbo";
@@ -134,6 +137,7 @@ async function referenceValues(
   request: WorkerRequest,
   mode: ViduMode,
   log: AdapterContext["log"],
+  signal?: AbortSignal,
 ): Promise<AdapterResult<string[]>> {
   const references = mode === "first-frame"
     ? (request.referenceImages ?? []).slice(0, 1)
@@ -145,7 +149,7 @@ async function referenceValues(
   for (const reference of references) {
     // 本机路径优先，避免旧临时 URL 已过期或当前穿透服务离线。
     if (reference.path) {
-      const prepared = await prepareReferenceImage(reference.path, log);
+      const prepared = await prepareReferenceImage(reference.path, log, signal);
       if (!prepared.ok) return { ok: false, error: prepared.error };
       if (prepared.bytes.byteLength > 10 * 1024 * 1024) {
         return {
@@ -181,16 +185,16 @@ function promptForMode(request: WorkerRequest, mode: ViduMode): string {
   return request.negativePrompt ? `${prompt}\n避免出现：${request.negativePrompt}` : prompt;
 }
 
-function probeVideo(filePath: string): { durationMs?: number; width?: number; height?: number } {
+async function probeVideo(filePath: string, signal?: AbortSignal): Promise<{ durationMs?: number; width?: number; height?: number }> {
   try {
-    const result = spawnSync(FFPROBE_EXECUTABLE, [
+    const result = await captureObservedProcess(FFPROBE_EXECUTABLE, [
       "-v", "error",
       "-select_streams", "v:0",
       "-show_entries", "stream=width,height",
       "-show_entries", "format=duration",
       "-of", "json",
       filePath,
-    ], { encoding: "utf8", windowsHide: true, timeout: 20_000 });
+    ], { timeoutMs: 20_000, signal });
     const parsed = JSON.parse(result.stdout || "{}") as {
       streams?: { width?: number; height?: number }[];
       format?: { duration?: string };
@@ -234,7 +238,8 @@ async function submit(
   if (mode === "multi-reference" && (referenceCount < 1 || referenceCount > 7)) {
     return { ok: false, error: { code: "VIDU_REFERENCE_COUNT", message: `Vidu 多参考图模式需要 1–7 张参考图，当前为 ${referenceCount} 张` } };
   }
-  const resolvedReferences = await referenceValues(request, mode, ctx.log);
+  const resolvedReferences = await referenceValues(request, mode, ctx.log, ctx.signal);
+  if (ctx.signal.aborted) return { ok: false, error: { code: "VIDU_CANCELLED", message: "视频任务已取消，未提交", retryable: false } };
   if (!resolvedReferences.ok) return resolvedReferences;
   const images = resolvedReferences.output;
   const body: Record<string, unknown> = {
@@ -358,8 +363,19 @@ async function poll(
   if (bytes.byteLength === 0) {
     return { ok: false, error: { code: "EMPTY_VIDEO", message: "Vidu 返回了空视频文件" } };
   }
-  const path = saveBytes(assetPath(ctx.dataDir, ctx.jobId ?? ctx.profile.id, ".mp4"), bytes);
-  const probed = probeVideo(path);
+  const path = assetPath(ctx.dataDir, ctx.jobId ?? ctx.profile.id, ".mp4");
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, bytes);
+  const probed = await withMediaWork("video-download-probe", ctx.jobId ?? taskId, path,
+    async (progress) => {
+      progress("核验 Vidu 原文件尺寸时长");
+      const media = await probeVideo(path, ctx.signal);
+      if (!media.width || !media.height || !media.durationMs) throw new Error("原文件没有有效视频元信息");
+      return media;
+    }).catch(() => ({} as Awaited<ReturnType<typeof probeVideo>>));
+  if (ctx.signal.aborted) return { ok: false, error: { code: "VIDU_CANCELLED", message: "视频任务已取消，原文件保留但不写入成果", retryable: false } };
+  if (!probed.width || !probed.height || !probed.durationMs)
+    return { ok: false, error: { code: "VIDEO_METADATA_FAILED", message: "Vidu 原文件无法读取有效视频尺寸/时长，请回收原任务，不得重新付费提交", retryable: true } };
   const credits = typeof parsed?.credits === "number" ? parsed.credits : undefined;
   ctx.log("Vidu 视频已下载回项目", { path, bytes: bytes.byteLength, credits, ...probed });
   return {

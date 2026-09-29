@@ -10,6 +10,7 @@ import { REF_DIR, cleanupSelfHostedRefs } from "./reference-host.ts";
 import { api } from "./api.ts";
 import {
   getJob,
+  configureWorkerLaneCapacity,
   pruneQueuedDuplicateAutoRetries,
   recoverInterruptedLocalJobs,
   tick,
@@ -19,7 +20,14 @@ import {
 } from "./engine/runner.ts";
 import { recoverInterruptedAssemblyRenders, tickAssemblyRender } from "./assembly/assembly.ts";
 import { recoverInterruptedSubtitleRenders, tickAssemblySubtitleRender } from "./assembly/subtitles.ts";
-import { tickRecapRender } from "./assembly/recap.ts";
+import { recoverInterruptedRecapRenders, tickRecapRender } from "./assembly/recap.ts";
+import { recoverInterruptedKeyframeImageQcs } from "./shots/keyframe-image-qc.ts";
+import { recoverInterruptedTextInvocations } from "./engine/durable-invoke.ts";
+import { refreshProviderOwnerIdentities } from "./engine/provider-account-lease.ts";
+import { reserveJimengTakeover, bindJimengTakeoverProcess, finishJimengTakeover,
+  validateJimengTakeoverWorkers, recordJimengWorkerHealth } from "./providers/takeover-owner.ts";
+import { fileURLToPath } from "node:url";
+import { createFairWorkPump } from "./runtime/fair-work-pump.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
 import { listPendingRejectionRemediationReviews } from "./shots/rejection-remediation.ts";
 import { tickRejectionAssetRecoveries } from "./shots/rejection-asset-recovery.ts";
@@ -250,6 +258,7 @@ const laneLimits: Record<WorkerLane, number> = {
   external: readConcurrency("KERNEL_EXTERNAL_CONCURRENCY", 2),
 };
 const laneActive = new Map<WorkerLane, number>(WORKER_LANES.map((lane) => [lane, 0]));
+configureWorkerLaneCapacity(laneLimits);
 
 const JIMENG_AUTO_TAKEOVER = isJimengAutoTakeoverEnabled();
 if (backgroundAutomationEnabled && !JIMENG_AUTO_TAKEOVER) {
@@ -267,33 +276,6 @@ const JIMENG_WORKERS: { slot: JimengWorkerSlot; cdpPort: number; profileDir: str
   { slot: "A" as const, cdpPort: JIMENG_TAKEOVER_CDP_PORT, profileDir: process.env.KERNEL_JIMENG_PROFILE_A ?? "chrome-profile" },
   { slot: "B" as const, cdpPort: JIMENG_TAKEOVER_CDP_PORT + 1, profileDir: process.env.KERNEL_JIMENG_PROFILE_B ?? "chrome-profile-2" },
 ].slice(0, JIMENG_WORKER_COUNT);
-const JIMENG_TAKEOVER_LOCK_DIR = join(DATA_DIR, "jimeng-takeover");
-const JIMENG_TAKEOVER_BASE_COOLDOWN_MS = 5 * 60_000;
-
-function takeoverLockPath(jobId: string): string {
-  return join(JIMENG_TAKEOVER_LOCK_DIR, `${jobId.replace(/[^A-Za-z0-9_-]/g, "_")}.json`);
-}
-
-function readTakeoverLock(jobId: string): { attempts: number; lastAt: string } | null {
-  try {
-    const value = JSON.parse(readFileSync(takeoverLockPath(jobId), "utf8")) as { attempts?: unknown; lastAt?: unknown };
-    const attempts = Number(value.attempts ?? 0);
-    const lastAt = String(value.lastAt ?? "");
-    return Number.isFinite(attempts) && lastAt ? { attempts, lastAt } : null;
-  } catch {
-    return null;
-  }
-}
-
-function writeTakeoverLock(jobId: string, attempts: number): void {
-  mkdirSync(JIMENG_TAKEOVER_LOCK_DIR, { recursive: true });
-  writeFileSync(takeoverLockPath(jobId), JSON.stringify({ attempts, lastAt: new Date().toISOString() }, null, 2));
-}
-
-function clearTakeoverLock(jobId: string): void {
-  try { rmSync(takeoverLockPath(jobId), { force: true }); } catch { /* 锁文件清理失败不影响任务 */ }
-}
-
 function jimengController(task: JimengBrowserTask): JimengTakeoverController {
   if (task.controller) return task.controller;
   // 兼容升级前已经落盘的在途任务；新任务全部在创建时固化 controller。
@@ -322,10 +304,10 @@ function jimengTakeoverEligible(task: JimengBrowserTask): boolean {
  * Codex 模式使用 Codex 智能体，DeepSeek 模式使用已验证的确定性 CDP/Playwright 流程，
  * 后者不调用 Codex，从而继续遵守项目大模式的边界。
  */
-function startJimengTakeover(
+async function startJimengTakeover(
   task: JimengBrowserTask,
   worker: { slot: JimengWorkerSlot; cdpPort: number; profileDir: string },
-): void {
+): Promise<void> {
   const jobId = task.id;
   const projectDir = JIMENG_AUTOMATION_PROJECT;
   const script = join(projectDir, "scripts", "start-takeover.ps1");
@@ -333,11 +315,16 @@ function startJimengTakeover(
     console.error("[即梦接管] 找不到接管脚本", { script, projectDir });
     return;
   }
+  const reserved = await reserveJimengTakeover(task, worker);
+  if (!reserved.ok) return;
+  const reservation = reserved.reservation;
   const controller = jimengController(task);
   const args = [
     "-NoProfile",
     "-ExecutionPolicy", "Bypass",
-    "-File", script,
+    "-File", fileURLToPath(new URL("../scripts/jimeng-takeover-owned.ps1", import.meta.url)),
+    "-AttemptId", reservation.attemptId,
+    "-TakeoverScript", script,
     "-JobId", jobId,
     "-ControllerMode", controller.kind === "codex-agent" ? "Codex" : "DeepSeekCompatible",
     ...(controller.kind === "codex-agent" ? ["-Model", JIMENG_CODEX_TAKEOVER_MODEL] : []),
@@ -350,17 +337,30 @@ function startJimengTakeover(
   const child = spawn(powershell, args, {
     cwd: projectDir,
     windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: ["pipe", "pipe", "pipe"],
   });
   const prefix = `[即梦工作位 ${worker.slot} ${jobId}]`;
   child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
   child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
-  child.on("error", (error) => console.error(`${prefix} 启动失败`, error));
-  child.on("exit", (code) => {
-    console.log(`${prefix} 启动进程退出`, { code });
-    // 成功完成一个检查点后立即允许下一阶段接管；失败则保留退避锁，避免页面异常时死循环。
-    if (code === 0) clearTakeoverLock(jobId);
+  child.on("error", (error) => {
+    finishJimengTakeover(reservation, { exitCode: null, error: error.message });
+    console.error(`${prefix} 启动失败`, error);
   });
+  child.on("close", (code) => {
+    console.log(`${prefix} 启动进程退出`, { code });
+    const finished = finishJimengTakeover(reservation, { exitCode: code });
+    if (finished) recordJimengWorkerHealth(worker, { status: code === 0 ? "ready" : "unknown",
+      detail: code === 0 ? "当前接管检查点完成" : `接管进程退出 ${code}；仅当前工作位退避，另一工作位继续`, retryAfterMs: 60_000 });
+  });
+  child.stdin.on("error", () => {}); // child may exit before the startup handshake completes
+  const binding = child.pid ? await bindJimengTakeoverProcess(reservation, child.pid) : null;
+  if (!binding?.ok) {
+    child.stdin.end();
+    child.kill(); // only this unstarted wrapper; never Chrome or an existing owner
+    finishJimengTakeover(reservation, { exitCode: null, error: binding && !binding.ok ? binding.reason : "没有取得子进程 ID" });
+    return;
+  }
+  child.stdin.end(binding.startupLine + "\n");
   console.log(`${prefix} 已启动本机浏览器接管线程`, {
     controller: controller.label,
     model: controller.kind === "codex-agent" ? JIMENG_CODEX_TAKEOVER_MODEL : "deterministic-cdp",
@@ -370,8 +370,13 @@ function startJimengTakeover(
   });
 }
 
-function pumpJimengTakeovers(): void {
-  if (!JIMENG_AUTO_TAKEOVER) return;
+let jimengPumpBusy = false;
+async function pumpJimengTakeovers(): Promise<void> {
+  if (!JIMENG_AUTO_TAKEOVER || jimengPumpBusy) return;
+  const configurationIssue = validateJimengTakeoverWorkers(JIMENG_WORKERS);
+  if (configurationIssue) { console.error("[即梦工作位]", configurationIssue); return; }
+  jimengPumpBusy = true;
+  try {
   const active = listJimengBrowserTasks()
     .filter((task) => !["completed", "failed", "cancelled", "awaiting_manual", "paused"].includes(task.state))
     .filter((task) => !(task.state === "awaiting_confirmation" && task.confirmationDecision === "manual_required"))
@@ -396,24 +401,20 @@ function pumpJimengTakeovers(): void {
     if (persisted) assigned.set(worker.slot, persisted);
   }
 
-  for (const worker of JIMENG_WORKERS) {
+  await Promise.all(JIMENG_WORKERS.map(async (worker) => {
     const task = assigned.get(worker.slot);
-    if (!task || !jimengTakeoverEligible(task)) continue;
-    const lock = readTakeoverLock(task.id);
-    if (lock) {
-      const elapsed = Date.now() - Date.parse(lock.lastAt);
-      const cooldown = Math.min(30 * 60_000, JIMENG_TAKEOVER_BASE_COOLDOWN_MS * 2 ** Math.max(0, lock.attempts - 1));
-      if (Number.isFinite(elapsed) && elapsed < cooldown) continue;
-    }
-    const attempts = (lock?.attempts ?? 0) + 1;
-    writeTakeoverLock(task.id, attempts);
-    startJimengTakeover(task, worker);
-  }
+    if (!task || !jimengTakeoverEligible(task)) return;
+    await startJimengTakeover(task, worker);
+  }));
+  } catch (error) { console.error("[即梦接管] 调度失败", error); }
+  finally { jimengPumpBusy = false; }
 }
-// 同步型本地任务没有可在重启后继续等待的远端任务号。无论 worker 是否启用，
-// 都要先把被进程重启打断的 running 任务恢复为 queued，避免界面永久显示
-// “执行中”。worker 关闭时只修正状态，不会实际推进任务。
+// 先异步核对 OS 进程出生时间，避免 PID 被复用时把失联 owner 当成仍在执行。
+// 核对失败时保守保留租约；各业务恢复器再按原任务证据处理，不批量重新付费提交。
+await refreshProviderOwnerIdentities();
 const recoveredJobs = recoverInterruptedLocalJobs();
+const recoveredInvocations = recoverInterruptedTextInvocations();
+if (recoveredInvocations > 0) console.log(`[文本执行] 已标记 ${recoveredInvocations} 个中断审核，等待原业务重接；不批量重做`);
 if (recoveredJobs > 0) {
   console.log(
     backgroundAutomationEnabled
@@ -422,6 +423,10 @@ if (recoveredJobs > 0) {
   );
 }
 const recoveredManualEdits = recoverInterruptedManualVideoEdits();
+const recoveredImageQcs = recoverInterruptedKeyframeImageQcs();
+if (recoveredImageQcs > 0) console.log(`[关键帧审核] 已标记 ${recoveredImageQcs} 个失联审核，原图保留待原工作流重审`);
+const recoveredRecaps = recoverInterruptedRecapRenders();
+if (recoveredRecaps > 0) console.log(`[回顾/预告] 已恢复 ${recoveredRecaps} 个中断渲染`);
 if (recoveredManualEdits > 0) console.log(`[人工精剪] 已恢复 ${recoveredManualEdits} 个中断的本地合成任务`);
 
 // 人工提交的本地 FFmpeg 合成与 AI 自动流水线无关；关闭后台自动化时仍可手工精剪。
@@ -590,23 +595,18 @@ if (distributionAutomationEnabled) {
 }
 
 // 提示词写作任务完成后，即使页面已关闭也要自动执行驳回吸收审计与一次定向返工。
-let remediationReviewBusy = false;
-if (backgroundAutomationEnabled) setInterval(async () => {
-  if (remediationReviewBusy) return;
-  remediationReviewBusy = true;
-  try {
-    const pending = listPendingRejectionRemediationReviews(2);
-    for (const item of pending) {
+const remediationReviews = createFairWorkPump<ReturnType<typeof listPendingRejectionRemediationReviews>[number]>({
+  limit: 4, key: item => item.jobId, project: item => getJob(item.jobId)?.dramaId ?? item.shotId,
+  work: async item => {
       const response = await fetch(
         `${internalApiBaseUrl}/api/shots/${encodeURIComponent(item.shotId)}/write-prompt/codex/${encodeURIComponent(item.jobId)}`,
+        { method: "POST", signal: AbortSignal.timeout(30 * 60_000) },
       );
-      if (!response.ok) console.error("[驳回修复] 自动审计请求失败", item, response.status);
-    }
-  } catch (error) {
-    console.error("[驳回修复] 自动审计出错", error);
-  } finally {
-    remediationReviewBusy = false;
-  }
+      if (!response.ok) throw new Error(`自动审计请求失败 ${response.status}`);
+  }, onError: (error, item) => console.error("[驳回修复] 自动审计出错", item.jobId, error),
+});
+if (backgroundAutomationEnabled) setInterval(() => {
+  remediationReviews.tick(listPendingRejectionRemediationReviews(20));
 }, tickMs);
 
 // 驳回审计在后期发现新资产时，独立补齐并质检；不依赖页面打开或主流水线当前阶段。
@@ -615,7 +615,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   if (remediationAssetsBusy) return;
   remediationAssetsBusy = true;
   try {
-    await tickRejectionAssetRecoveries(internalApiBaseUrl);
+    await tickRejectionAssetRecoveries(internalApiBaseUrl, { wait: false });
   } catch (error) {
     console.error("[驳回修复] 资产缺口恢复出错，下轮继续", error);
   } finally {

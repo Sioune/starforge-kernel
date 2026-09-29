@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { resolve, join, sep } from "node:path";
@@ -7,7 +6,9 @@ import { getDrama, getShot, type Shot } from "../domain.ts";
 import { invokeText } from "../engine/invoke.ts";
 import { getProfile } from "../providers/registry.ts";
 import { assertWorkflowProfileAllowed, automationModeForDramaId, profileAllowedForMode, workflowProfileForMode } from "../workflow/automation-mode.ts";
-import { getAssembly, saveAssembly, type AssemblyClip } from "./assembly.ts";
+import { getAssembly, saveAssemblySnapshot, type AssemblyClip } from "./assembly.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 
 export type AssemblyAdvice = {
@@ -209,22 +210,22 @@ function sampleTimes(startMs: number, endMs: number, count: number): number[] {
   );
 }
 
-function extractFrame(sourcePath: string, sourceTimeMs: number, outputPath: string, label: string): boolean {
+async function extractFrame(sourcePath: string, sourceTimeMs: number, outputPath: string, label: string): Promise<boolean> {
   // Windows 下 FFmpeg 的 fontconfig 可能没有默认配置；显式指定系统字体可避免
   // drawtext 直接崩溃（0xC0000005），同时保证每格都有可核对的源时间标签。
   const fontFile = process.platform === "win32"
     ? "C\\:/Windows/Fonts/arial.ttf"
     : "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
-  const result = spawnSync(FFMPEG_EXECUTABLE, [
+  await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", "-ss", (sourceTimeMs / 1000).toFixed(3),
     "-i", sourcePath, "-frames:v", "1",
     "-vf", `scale=720:-2,drawtext=fontfile='${fontFile}':text='${label} ${sourceTimeMs}ms':fontcolor=white:fontsize=30:box=1:boxcolor=black@0.72:boxborderw=8:x=12:y=12`,
     "-q:v", "2", "-y", outputPath,
-  ], { encoding: "utf8", windowsHide: true, timeout: 45_000 });
-  return result.status === 0 && existsSync(outputPath);
+  ], { timeoutMs: 45_000 });
+  return existsSync(outputPath);
 }
 
-function composeContactSheet(framePaths: string[], outputPath: string): boolean {
+async function composeContactSheet(framePaths: string[], outputPath: string): Promise<boolean> {
   if (framePaths.length === 0) return false;
   const columns = Math.min(4, framePaths.length);
   const inputs = framePaths.flatMap((path) => ["-i", path]);
@@ -233,23 +234,23 @@ function composeContactSheet(framePaths: string[], outputPath: string): boolean 
   ).join(";");
   const layout = framePaths.map((_, index) => `${(index % columns) * 360}_${Math.floor(index / columns) * 240}`).join("|");
   const streams = framePaths.map((_, index) => `[v${index}]`).join("");
-  const result = spawnSync(FFMPEG_EXECUTABLE, [
+  await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-hide_banner", "-loglevel", "error", ...inputs,
     "-filter_complex", `${prepared};${streams}xstack=inputs=${framePaths.length}:layout=${layout}:fill=black[out]`,
     "-map", "[out]", "-frames:v", "1", "-q:v", "2", "-y", outputPath,
-  ], { encoding: "utf8", windowsHide: true, timeout: 60_000 });
-  return result.status === 0 && existsSync(outputPath);
+  ], { timeoutMs: 60_000 });
+  return existsSync(outputPath);
 }
 
-function buildSheet(sourcePath: string, times: number[], directory: string, prefix: string): { sheetPath: string; framePaths: string[] } | null {
+async function buildSheet(sourcePath: string, times: number[], directory: string, prefix: string): Promise<{ sheetPath: string; framePaths: string[] } | null> {
   const framePaths: string[] = [];
   for (let index = 0; index < times.length; index += 1) {
     const path = join(directory, `${prefix}-${String(index + 1).padStart(2, "0")}-${times[index]}.jpg`);
-    if (!extractFrame(sourcePath, times[index]!, path, `F${String(index + 1).padStart(2, "0")}`)) return null;
+    if (!await extractFrame(sourcePath, times[index]!, path, `F${String(index + 1).padStart(2, "0")}`)) return null;
     framePaths.push(path);
   }
   const sheetPath = join(directory, `${prefix}-contact-sheet.jpg`);
-  if (!composeContactSheet(framePaths, sheetPath)) return null;
+  if (!await composeContactSheet(framePaths, sheetPath)) return null;
   return { sheetPath, framePaths };
 }
 
@@ -299,7 +300,7 @@ async function locateRemoveRange(
   const directory = join(ASSET_DIR, "assembly-director", assemblyId, analysisId);
   mkdirSync(directory, { recursive: true });
   const coarseTimes = sampleTimes(clip.sourceInMs, clip.sourceOutMs, 12);
-  const coarse = buildSheet(clip.assetPath, coarseTimes, directory, "coarse");
+  const coarse = await buildSheet(clip.assetPath, coarseTimes, directory, "coarse");
   if (!coarse) return fail("无法从源视频提取粗采样帧");
   const visualSystemPrompt = [
     "你是视频剪辑的视觉定位员。必须实际查看附带的联系表，不能仅凭文字剧情猜测时间。",
@@ -318,6 +319,7 @@ async function locateRemoveRange(
   });
   const coarseInvoked = await invokeText({
     profileId: profile.id,
+    scope: { dramaId: assembly?.dramaId, targetType: "assembly", targetId: assemblyId, taskRole: "assembly-visual-range-coarse" },
     prompt: coarsePrompt,
     systemPromptOverride: visualSystemPrompt,
     localImagePaths: [coarse.sheetPath],
@@ -333,7 +335,7 @@ async function locateRemoveRange(
     ...[-700, -450, -250, 0, 250, 450, 700].map((delta) => coarseResult.endSourceMs + delta),
   ].map((value) => Math.max(clip.sourceInMs + 80, Math.min(clip.sourceOutMs - 300, Math.round(value))));
   const fineTimes = [...new Set(fineCandidates)].sort((a, b) => a - b);
-  const fine = buildSheet(clip.assetPath, fineTimes, directory, "fine");
+  const fine = await buildSheet(clip.assetPath, fineTimes, directory, "fine");
   if (!fine) return fail("无法提取边界细采样帧");
   const finePrompt = JSON.stringify({
     phase: "fine-boundary",
@@ -345,6 +347,7 @@ async function locateRemoveRange(
   });
   const fineInvoked = await invokeText({
     profileId: profile.id,
+    scope: { dramaId: assembly?.dramaId, targetType: "assembly", targetId: assemblyId, taskRole: "assembly-visual-range-fine" },
     prompt: finePrompt,
     systemPromptOverride: visualSystemPrompt,
     localImagePaths: [fine.sheetPath],
@@ -367,15 +370,15 @@ async function locateRemoveRange(
     Math.min(clip.sourceOutMs, endSourceMs + 200),
   ];
   const evidenceLabels = ["切除前保留", "切除段开始", "切除段结束", "切除后保留"];
-  const evidence = evidenceTimes.flatMap((sourceTimeMs, index) => {
+  const evidence = (await Promise.all(evidenceTimes.map(async (sourceTimeMs, index) => {
     const fileName = `evidence-${index + 1}-${sourceTimeMs}.jpg`;
     const path = join(directory, fileName);
-    return extractFrame(clip.assetPath!, sourceTimeMs, path, `E${index + 1}`) ? [{
+    return await extractFrame(clip.assetPath!, sourceTimeMs, path, `E${index + 1}`) ? [{
       label: evidenceLabels[index],
       sourceTimeMs,
       url: evidenceUrl(assemblyId, analysisId, fileName),
     }] : [];
-  });
+  }))).flat();
   const confidence = Math.min(coarseResult.confidence, located.confidence);
   return {
     ...advice,
@@ -574,6 +577,7 @@ export async function askAssemblyAdvisor(
     const invoked = await invokeText({
       prompt: userPrompt,
       profileId,
+      scope: { dramaId: assembly.dramaId, targetType: "assembly", targetId: assembly.id, taskRole: "assembly-director" },
       localImagePaths: options.localImagePaths,
       systemPromptOverride: systemPrompt,
     });
@@ -693,15 +697,17 @@ export function directorReorderTargetIndex(clipIds: string[], currentIndex: numb
   return Number.isInteger(targetIndex) ? targetIndex : -1;
 }
 
-function buildSafeDirectorOverview(
+async function buildSafeDirectorOverview(
   assembly: NonNullable<ReturnType<typeof getAssembly>>,
   runKey: string,
-): { sheetPath: string; evidenceNote: string } | null {
+): Promise<{ sheetPath: string; evidenceNote: string } | null> {
+  return withMediaWork("director-contact-sheet", assembly.id, JSON.stringify(assembly.clips), async (progress) => {
   const analysisId = createHash("sha1").update(runKey).digest("hex").slice(0, 12);
   const directory = join(ASSET_DIR, "assembly-director", assembly.id, `auto-${analysisId}`);
   mkdirSync(directory, { recursive: true });
   const frames: string[] = [];
   for (const clip of assembly.clips) {
+    progress(`抽帧 ${clip.shotCode}`, assembly.clips.indexOf(clip) / Math.max(1, assembly.clips.length));
     if (!clip.assetPath || !clip.assetExists) continue;
     // 五点采样同时保留每镜首尾和内部节奏证据；三点采样无法可靠判断
     // “动作早已完成但镜头仍停留”以及相邻两镜表达同一信息的问题。
@@ -709,16 +715,18 @@ function buildSafeDirectorOverview(
     for (let index = 0; index < times.length; index += 1) {
       const time = Math.max(0, times[index]!);
       const path = join(directory, `${clip.shotCode}-${index + 1}-${time}.jpg`);
-      if (extractFrame(clip.assetPath, time, path, `${clip.shotCode} ${["首", "前中", "中", "后中", "尾"][index]}`)) frames.push(path);
+      if (await extractFrame(clip.assetPath, time, path, `${clip.shotCode} ${["首", "前中", "中", "后中", "尾"][index]}`)) frames.push(path);
     }
   }
   if (frames.length === 0) return null;
   const sheetPath = join(directory, "episode-contact-sheet.jpg");
-  if (!composeContactSheet(frames, sheetPath)) return null;
+  progress("合成导演联系表", 0.95);
+  if (!await composeContactSheet(frames, sheetPath)) return null;
   return {
     sheetPath,
     evidenceNote: `已附带全剧集实际视频联系表：每个分镜按顺序抽取首/前中/中/后中/尾五帧，帧上标有 SH 编号与源时间。必须逐一检查全部相邻切点的首尾连续性，并同时判断镜内拖沓、跨镜动作重复和精神重复。`,
   };
+  });
 }
 
 /**
@@ -745,6 +753,7 @@ export async function runSafeAssemblyDirector(
   }
   const assembly = getAssembly(assemblyId);
   if (!assembly) return { ok: false, error: "总装不存在" };
+  const sourceEdl = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", assemblyId)!.edl_json;
   const now = nowIso();
   if (existing) {
     run(
@@ -760,7 +769,14 @@ export async function runSafeAssemblyDirector(
     );
   }
 
-  const overview = buildSafeDirectorOverview(assembly, runKey);
+  let overview: Awaited<ReturnType<typeof buildSafeDirectorOverview>>;
+  try { overview = await buildSafeDirectorOverview(assembly, runKey); }
+  catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    run("UPDATE assembly_automation_runs SET status='failed',error_json=?,updated_at=?,finished_at=? WHERE run_key=?",
+      toJson({ code: "DIRECTOR_EVIDENCE_FAILED", message }), nowIso(), nowIso(), runKey);
+    return { ok: false, error: message };
+  }
   if (!overview) {
     const error = "无法从总装片段提取首/中/尾视觉证据，安全模式拒绝仅凭文字审片";
     run(
@@ -970,8 +986,10 @@ export async function runSafeAssemblyDirector(
   };
   run("BEGIN IMMEDIATE");
   try {
+    if (get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", assemblyId)?.edl_json !== sourceEdl)
+      throw new Error("ASSEMBLY_INPUT_CHANGED：导演分析期间总装已修改，旧建议不覆盖新版人工剪辑");
     if (JSON.stringify(next) !== JSON.stringify(safeClipCopy(assembly.clips))) {
-      const saved = saveAssembly(assemblyId, { clips: next, historyReason: `安全自动总装导演 · ${runKey}` });
+      const saved = saveAssemblySnapshot(assemblyId, { clips: next, historyReason: `安全自动总装导演 · ${runKey}` });
       if (!saved.ok) throw new Error(saved.error);
     }
     const completedAt = nowIso();

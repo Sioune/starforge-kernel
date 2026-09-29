@@ -122,6 +122,8 @@ export type AdapterContext = {
   profile: ProviderProfile;
   /** 当前任务 id，供本机桥接适配器生成可恢复的任务包。 */
   jobId?: string;
+  /** Exact execution attempt, used for durable local output receipts and stale-result fences. */
+  jobAttempt?: number;
   /** 已解析出的密钥（来自 secretRef），无则 undefined */
   secret?: string;
   /** 工作目录，供落盘产物使用 */

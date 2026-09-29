@@ -1,4 +1,4 @@
-import { ASSET_DIR, ROOT, all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { ASSET_DIR, ROOT, all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { getAdapter } from "../providers/adapters/index.ts";
 import { resolveProfile, resolveSecretValue } from "../providers/registry.ts";
 import { publishReferenceImage } from "../reference-host.ts";
@@ -17,20 +17,27 @@ import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
 import { approveAssetDesignBrief, approveAssetItem, assetBriefFeedbackIssue, composeAssetDesignFeedback, getAssetItem } from "../assets/asset-items.ts";
 import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
 import { applyShotPromptResult } from "../shots/prompt-writer.ts";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync } from "node:fs";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
-import { packReferenceBundle, type ReferencePackingPreview } from "../shots/reference-packer.ts";
+import { packReferenceBundle, validateReferencePackingPlan, type ReferencePackingPreview } from "../shots/reference-packer.ts";
 import { pasteRefinePanel, composeKeyframeHandoff } from "../shots/keyframe-refine.ts";
 import { prepareFirstFrameRequest, validateFirstFrameSnapshot, type FirstFrameSnapshot } from "../shots/keyframe-first-frame.ts";
 import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 import { jobListQuery, JOB_LIST_PROJECTION, normalizeListRow } from "./job-list.ts";
+import { tryAcquireProviderLease, releaseProviderLease, renewProviderLease, withProviderLeaseContext,
+  recoverDeadProviderLeases, listProviderLeases, listProviderLeaseRequests, cancelProviderLeaseRequest, providerAccountKey, type ProviderLease } from "./provider-account-lease.ts";
+import { FairScheduler } from "./fair-scheduler.ts";
+import { recoverCodexImageOutput } from "./codex-image-receipt.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
+import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
 /**
  * 任务按用途进入独立的执行通道。每条 Codex 通道都会由适配器创建自己的 Thread，
- * 不同类型互不占用名额；外部 API 仍保留原有适配器机制。
+ * 通道分别唤醒，但同一供应商账号共享并发名额与按剧公平调度。
  */
 export type WorkerLane =
   | "codex-keyframe-image"
@@ -361,6 +368,22 @@ function findReusableJob(input: CreateJobInput): JobRecord | undefined {
 
 /** 建任务：先选型，再把选中的组合快照进任务，保证历史可复现 */
 export function createJob(input: CreateJobInput): CreateJobResult {
+  db.exec("SAVEPOINT create_job_business_owner");
+  try {
+    const owner = currentJobBusinessOwner();
+    const result = owner && jobBusinessOwnerDisposition(owner) !== "runnable"
+      ? { ok: false as const, error: { code: "PIPELINE_JOB_CANCELLED", message: "创建任务前父流水线已暂停、取消或更换代次，未建立生成任务。" } }
+      : createOwnedJob(input);
+    db.exec("RELEASE SAVEPOINT create_job_business_owner");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK TO SAVEPOINT create_job_business_owner");
+    db.exec("RELEASE SAVEPOINT create_job_business_owner");
+    throw error;
+  }
+}
+
+function createOwnedJob(input: CreateJobInput): CreateJobResult {
   // createJob 全程同步；查重与 INSERT 之间不会被同一 Node 进程中的另一轮询请求插入。
   const reusable = findReusableJob(input);
   if (reusable) return { ok: true, job: publicJob(reusable) };
@@ -391,6 +414,7 @@ export function createJob(input: CreateJobInput): CreateJobResult {
       ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
       ...(input.activeTaskKey ? { activeTaskKey: input.activeTaskKey } : {}),
       ...(input.retryOfJobId ? { retryOfJobId: input.retryOfJobId } : {}),
+      ...(currentJobBusinessOwner() ? { pipelineOwner: currentJobBusinessOwner() } : {}),
     },
   };
   const dramaId = (() => {
@@ -410,10 +434,9 @@ export function createJob(input: CreateJobInput): CreateJobResult {
   }
   let referencePacking: ReferencePackingPreview | undefined;
   if ((input.capability === "image" || input.capability === "video") && (request.referenceImages?.length ?? 0) > 0) {
-    const packed = packReferenceBundle(request, profile, projectAssetDir(dramaId));
-    referencePacking = packed.preview;
-    if (!packed.ok) return { ok: false, error: packed.error };
-    request = packed.request;
+    const validated = validateReferencePackingPlan(request, profile);
+    if (!validated.ok) return { ok: false, error: validated.error };
+    referencePacking = validated.plan;
   }
   const estimate = adapter?.estimate?.(profile, request);
   const id = newId("job");
@@ -476,10 +499,30 @@ function archiveShotImage(
   }
 }
 
-function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, meta?: Record<string, unknown>) {
-  const now = nowIso();
-  let assetId: string | null = null;
-  let storage: { path: string; originalPath?: string; error?: string } | undefined;
+/** Hold a write transaction through synchronous business writes: cancellation/new attempts cannot race the check. */
+function withCurrentAttempt(job: JobRecord, operation: () => void): boolean {
+  db.exec("SAVEPOINT runner_attempt_finish");
+  try {
+    const claimed = run("UPDATE jobs SET status='running' WHERE id=? AND status=? AND attempt=? AND input_json=? AND error_json IS ?",
+      job.id, job.status, job.attempt, job.input_json, job.error_json);
+    if (Number(claimed.changes) === 1) operation();
+    db.exec("RELEASE SAVEPOINT runner_attempt_finish");
+    return Number(claimed.changes) === 1;
+  } catch (error) {
+    db.exec("ROLLBACK TO SAVEPOINT runner_attempt_finish");
+    db.exec("RELEASE SAVEPOINT runner_attempt_finish");
+    throw error;
+  }
+}
+
+async function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, meta?: Record<string, unknown>): Promise<boolean> {
+  const stillCurrent = () => {
+    const current = get<JobRecord>("SELECT * FROM jobs WHERE id=?", job.id);
+    return current?.status === job.status && current.attempt === job.attempt && current.input_json === job.input_json && current.error_json === job.error_json;
+  };
+  if (!["running", "failed"].includes(job.status) || !stillCurrent()) return false;
+  // Never hold a SQLite write transaction across local media work or file IO.
+  output = { ...output, ...(output.raw ? { raw: { ...output.raw } } : {}) };
   let firstFrameError: string | null = null;
   if (output.kind === "file" && output.path) {
     // 单格精修：模型只重画了目标格，这里把它原位贴回底图，得到「只有该格变化」的整版总图。
@@ -497,10 +540,10 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
     if (job.capability === "image" && panelRefine?.basePath && panelRefine.rect) {
       const panelPath = output.path;
       const compositePath = join(dirname(panelPath), `${basename(panelPath, extname(panelPath))}-composite.png`);
-      const composed = pasteRefinePanel(panelRefine.basePath, panelPath, compositePath, panelRefine.rect);
+      const composed = await pasteRefinePanel(panelRefine.basePath, panelPath, compositePath, panelRefine.rect);
+      if (!stillCurrent()) return false;
       if (!composed.ok) {
-        failJob(job, "PANEL_REFINE_COMPOSE_FAILED", `单格精修回贴失败：${composed.error}`);
-        return;
+        return withCurrentAttempt(job, () => failJob({ ...job, status: "running" }, "PANEL_REFINE_COMPOSE_FAILED", `单格精修回贴失败：${composed.error}`));
       }
       output.path = compositePath;
       output.width = panelRefine.outputWidth ?? output.width;
@@ -517,9 +560,11 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
         if (!firstFrameError) {
           const originalPath = output.path;
           const compositePath = join(dirname(originalPath), `${basename(originalPath, extname(originalPath))}-handoff-${job.id}.png`);
-          const composed = composeKeyframeHandoff(handoff.sourcePath, originalPath, compositePath);
+          const composed = await composeKeyframeHandoff(handoff.sourcePath, originalPath, compositePath);
+          if (!stillCurrent()) return false;
+          firstFrameError = validateFirstFrameSnapshot(job.target_id, handoff);
           if (!composed.ok) firstFrameError = composed.error;
-          else {
+          else if (!firstFrameError) {
             output.path = composed.outputPath; output.mime = "image/png";
             output.width = composed.width; output.height = composed.height;
             output.raw = { ...(output.raw ?? {}), keyframeFirstFrameReuse: { ...handoff, ...composed.handoff, generatedOriginalPath: originalPath } };
@@ -529,13 +574,22 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
       if (firstFrameError) output.raw = { ...(output.raw ?? {}), firstFrameReuseError: firstFrameError };
       // Still archive the paid output as an unselected candidate; local repair can reuse it without another draw.
     }
-    const bytes = (() => {
-      try {
-        return readFileSync(output.path);
-      } catch {
-        return Buffer.alloc(0);
-      }
-    })();
+  }
+  const bytes = output.kind === "file" && output.path ? await readFile(output.path).catch(() => Buffer.alloc(0)) : Buffer.alloc(0);
+  if (!stillCurrent()) return false;
+  if (output.kind === "file" && (!output.path || bytes.byteLength === 0)) {
+    return withCurrentAttempt(job, () => failJob({ ...job, status: "running" }, "OUTPUT_FILE_UNAVAILABLE", "供应商产物文件缺失或为空；没有将空文件登记为成功成果。"));
+  }
+  return withCurrentAttempt(job, () => finishCurrentSuccess({ ...job, status: "running" }, output, bytes, costMicros, meta, firstFrameError));
+}
+
+function finishCurrentSuccess(job: JobRecord, output: SyncOutput, bytes: Buffer, costMicros: number,
+  meta?: Record<string, unknown>, firstFrameError: string | null = null) {
+  const now = nowIso();
+  let assetId: string | null = null;
+  let storage: { path: string; originalPath?: string; error?: string } | undefined;
+  const mayApply = businessOwnerDisposition(job) === "runnable";
+  if (output.kind === "file" && output.path) {
     assetId = newId("ast");
     storage = archiveShotImage(job, output, bytes, assetId);
     const storedPath = storage.path || output.path;
@@ -565,7 +619,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
     if (isAssetItem) {
       const request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
       const autoApprove = (request.options as { autoApprove?: unknown } | undefined)?.autoApprove === true;
-      if (autoApprove && assetId) {
+      if (autoApprove && assetId && mayApply) {
         approveAssetItem(job.target_id, assetId, { reason: "自动化流程批准", actor: "automation" });
       } else {
         run(
@@ -593,6 +647,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
     const options = request.options as {
       assetBriefTask?: unknown;
       assetBriefFeedbackSignature?: unknown;
+      assetBriefDeferredApproval?: boolean;
     } | undefined;
     if (options?.assetBriefTask === true) {
       const issue = assetBriefFeedbackIssue(job.target_id, options.assetBriefFeedbackSignature, request.prompt);
@@ -612,7 +667,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
         features: {},
       });
       const parsed = parseAssetBriefOutput(output.text ?? "", snapshot.label);
-      if (parsed.ok) {
+      if (parsed.ok && !options.assetBriefDeferredApproval && mayApply) {
         approveAssetDesignBrief(job.target_id, parsed.result, {
           approvedBy: "daily-workflow",
           approvalJobId: job.id,
@@ -633,7 +688,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
       videoSourceSignature?: unknown;
     } | undefined;
     const promptTarget = options?.promptTarget === "video" ? "video" : options?.promptTarget === "keyframe" ? "keyframe" : null;
-    if (options?.autoApplyPrompt === true && promptTarget) {
+    if (options?.autoApplyPrompt === true && promptTarget && mayApply) {
       const snapshot = fromJson<ProviderProfile>(job.profile_snapshot_json, {
         id: job.profile_id,
         label: job.profile_id,
@@ -656,22 +711,25 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
     }
   }
   run(
-    "UPDATE jobs SET status='succeeded', output_json=?, error_json=NULL, cost_micros=?, finished_at=?, progress=1 WHERE id=?",
+    "UPDATE jobs SET status='succeeded', output_json=?, error_json=NULL, cost_micros=?, finished_at=?, progress=1 WHERE id=? AND status='running' AND attempt=?",
     toJson({ ...outputForHistory, assetId, meta: meta ?? null }),
     costMicros,
     now,
     job.id,
+    job.attempt,
   );
 }
 
 function failJob(job: JobRecord, code: string, message: string) {
   const now = nowIso();
-  run(
-    "UPDATE jobs SET status='failed', error_json=?, finished_at=? WHERE id=?",
+  const changed = run(
+    "UPDATE jobs SET status='failed', error_json=?, finished_at=? WHERE id=? AND status='running' AND attempt=?",
     toJson({ code, message }),
     now,
     job.id,
+    job.attempt,
   );
+  if (!Number(changed.changes)) return;
   // 资产生成失败退回草稿；过期文字结果不改变目标状态，避免打断后续新生图。
   if (job.target_type === "asset-item" && code !== "ASSET_BRIEF_FEEDBACK_CHANGED") {
     run(
@@ -685,6 +743,7 @@ function failJob(job: JobRecord, code: string, message: string) {
 function makeContext(
   profile: ProviderProfile,
   jobId: string,
+  jobAttempt: number,
   dramaId: string,
   log: (m: string, e?: unknown) => void,
 ): { context: AdapterContext; dispose: () => void } {
@@ -696,6 +755,7 @@ function makeContext(
     context: {
       profile,
       jobId,
+      jobAttempt,
       secret: resolveSecretValue(profile),
       dataDir: projectAssetDir(dramaId),
       fetch,
@@ -716,6 +776,7 @@ async function prepareRequest(
   adapter: { referenceDelivery?: string },
   request: WorkerRequest,
   log: (message: string, extra?: unknown) => void,
+  signal?: AbortSignal,
 ): Promise<
   { ok: true; request: WorkerRequest } | { ok: false; error: { code: string; message: string } }
 > {
@@ -735,7 +796,7 @@ async function prepareRequest(
         error: { code: "REFERENCE_SOURCE_MISSING", message: "参考图既没有本地文件路径，也没有公网 URL" },
       };
     }
-    const published = await publishReferenceImage(ref.path, log);
+    const published = await publishReferenceImage(ref.path, log, signal);
     if (!published.ok) {
       return {
         ok: false,
@@ -751,15 +812,16 @@ async function prepareRequest(
   return { ok: true, request: { ...request, referenceImages: resolved } };
 }
 
-function applyFaceGridPreprocess(
+async function applyFaceGridPreprocess(
   job: JobRecord,
   request: WorkerRequest,
   log: (message: string, extra?: unknown) => void,
-): { ok: true; request: WorkerRequest } | { ok: false; error: { code: string; message: string } } {
+  signal?: AbortSignal,
+): Promise<{ ok: true; request: WorkerRequest } | { ok: false; error: { code: string; message: string } }> {
   const references = request.referenceImages ?? [];
   if (references.length === 0) return { ok: true, request };
   const outputDir = join(projectAssetDir(job.drama_id!), "face-grid-preprocess", job.id);
-  mkdirSync(outputDir, { recursive: true });
+  await mkdir(outputDir, { recursive: true });
   const payloadPath = join(outputDir, "request.json");
   const payload = {
     outputDir,
@@ -770,29 +832,17 @@ function applyFaceGridPreprocess(
       itemType: (ref as { itemType?: string }).itemType ?? "",
     })),
   };
-  writeFileSync(payloadPath, JSON.stringify(payload), "utf8");
-  const result = spawnSync(
-    PYTHON_EXECUTABLE,
-    [join(ROOT, "scripts", "face-grid-preprocess.py"), payloadPath],
-    {
-      cwd: ROOT,
-      encoding: "utf8",
-      env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-      timeout: 180_000,
-      windowsHide: true,
-    },
-  );
-  if (result.error) {
-    return { ok: false, error: { code: "FACE_GRID_PROCESS_FAILED", message: String(result.error) } };
-  }
-  if (result.status !== 0) {
-    return {
-      ok: false,
-      error: {
-        code: "FACE_GRID_PROCESS_FAILED",
-        message: (result.stderr || result.stdout || "人脸井字预处理失败").slice(0, 800),
-      },
-    };
+  let result: { stdout: string; stderr: string };
+  try {
+    result = await withMediaWork("face-grid-preprocess", job.id, `${job.attempt}:${JSON.stringify(payload)}`, async (progress) => {
+      progress("处理视频参考图人脸", 0.1);
+      await writeFile(payloadPath, JSON.stringify(payload), "utf8");
+      return captureObservedProcess(PYTHON_EXECUTABLE, [join(ROOT, "scripts", "face-grid-preprocess.py"), payloadPath],
+        { cwd: ROOT, env: { ...process.env, PYTHONIOENCODING: "utf-8" }, timeoutMs: 180_000, signal,
+          onActivity: () => progress("处理视频参考图人脸") });
+    });
+  } catch (error) {
+    return { ok: false, error: { code: "FACE_GRID_PROCESS_FAILED", message: String(error).slice(0, 800) } };
   }
   let parsed: { ok?: boolean; references?: { index: number; processedPath?: string | null; faceCount?: number }[] };
   try {
@@ -814,65 +864,164 @@ export type TickResult =
   | { did: false; reason: string }
   | { did: true; jobId: string; status: JobStatus; detail?: string };
 
+function currentAttempt(job: JobRecord): boolean {
+  const current = get<{ status: string; attempt: number }>("SELECT status,attempt FROM jobs WHERE id=?", job.id);
+  return current?.status === "running" && current.attempt === job.attempt;
+}
+
+function businessOwnerDisposition(job: JobRecord) {
+  return jobBusinessOwnerDisposition(fromJson<WorkerRequest>(job.input_json, { prompt: "" }).options?.pipelineOwner,
+    { type: job.target_type, id: job.target_id });
+}
+
+function queuedBusinessOwnerReady(job: JobRecord): boolean {
+  const disposition = businessOwnerDisposition(job);
+  if (disposition !== "runnable") cancelProviderLeaseRequest(job.id);
+  if (disposition === "cancelled") run(`UPDATE jobs SET status='cancelled',finished_at=?,error_json=? WHERE id=? AND status='queued'`,
+    nowIso(), toJson({ code: "PIPELINE_JOB_CANCELLED", message: "原业务流水线已取消或更换代次，未执行排队生成。" }), job.id);
+  return disposition === "runnable";
+}
+
+/** Packing can outlive a pause/cancel; check again immediately before the provider side effect. */
+function canSubmitForBusinessOwner(job: JobRecord): boolean {
+  const disposition = businessOwnerDisposition(job);
+  if (disposition === "runnable") return true;
+  if (disposition === "waiting") run(`UPDATE jobs SET status='queued',attempt=MAX(0,attempt-1),started_at=NULL
+    WHERE id=? AND status='running' AND attempt=?`, job.id, job.attempt);
+  else run(`UPDATE jobs SET status='cancelled',finished_at=?,error_json=? WHERE id=? AND status='running' AND attempt=?`,
+    nowIso(), toJson({ code: "PIPELINE_JOB_CANCELLED", message: "准备期间父流水线已取消或更换代次，未提交供应商。" }), job.id, job.attempt);
+  return false;
+}
+
+function tickStatus(job: JobRecord, detail?: string): TickResult {
+  const current = get<{ status: JobStatus; attempt: number; error_json: string | null }>("SELECT status,attempt,error_json FROM jobs WHERE id=?", job.id);
+  return { did: true, jobId: job.id, status: current?.status ?? "cancelled",
+    detail: current?.attempt !== job.attempt ? "旧轮次执行已结束；未覆盖当前轮次状态或产物。"
+      : current?.status === "cancelled" ? "任务已取消；晚到结果未写回业务产物。"
+        : fromJson<{ message?: string } | null>(current?.error_json, null)?.message ?? detail };
+}
+
 const inFlightJobIds = new Set<string>();
+const inFlightLanes = new Map<string, WorkerLane>();
+let configuredLaneCapacity: Partial<Record<WorkerLane, number>> = {};
+/** Server supplies its actual lane limits so a busy fair head doesn't leave other lanes idle. */
+export function configureWorkerLaneCapacity(limits: Partial<Record<WorkerLane, number>>): void {
+  configuredLaneCapacity = { ...limits };
+}
+function laneHasCapacity(lane: WorkerLane): boolean {
+  const limit = configuredLaneCapacity[lane];
+  if (limit === undefined) return true;
+  return [...inFlightLanes.values()].filter((active) => active === lane).length < limit;
+}
 // 异步任务可能长期等待网页或远端结果。记录本进程内最近轮询时间，采用轮转顺序，
 // 避免最早的一条人工阻塞任务被每个 tick 反复选中、饿死同通道后续任务。
 const asyncPollAt = new Map<string, number>();
+const fairScheduler = new FairScheduler();
 
-type ReservedJob = { job: JobRecord; startedNow: boolean };
+export type CodexImageReconcileResult = { status: "recovered" | "pending" | "blocked" | "stale"; jobId: string;
+  code?: string; message?: string };
+/** Collection-only recovery: never invokes an adapter/CLI, enqueues a job, or increases a generation attempt. */
+export async function reconcileOriginalCodexImageJob(jobId: string): Promise<CodexImageReconcileResult> {
+  const job = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
+  if (!job) return { status: "blocked", jobId, code: "JOB_NOT_FOUND" };
+  if (job.status === "succeeded") return { status: "recovered", jobId };
+  if (job.status === "cancelled" || job.status === "queued") return { status: "stale", jobId, code: "JOB_NOT_COLLECTIBLE" };
+  const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
+  if (profile?.adapter !== "codex-image-agent" || job.capability !== "image" || !job.drama_id || job.attempt < 1) {
+    return { status: "blocked", jobId, code: "JOB_NOT_CODEX_IMAGE" };
+  }
+  const error = fromJson<{ code?: string }>(job.error_json, {});
+  if (job.status === "failed" && !["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(error.code ?? "")) {
+    return { status: "blocked", jobId, code: error.code ?? "JOB_NOT_COLLECTION_PENDING" };
+  }
+  recoverDeadProviderLeases();
+  if (inFlightJobIds.has(jobId) || listProviderLeases().some((lease) => lease.task_id === jobId)) {
+    return { status: "pending", jobId, code: "ORIGINAL_EXECUTION_ACTIVE" };
+  }
+  let request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+  if (request.referenceImages?.length) {
+    const packed = await packReferenceBundle(request, profile, projectAssetDir(job.drama_id));
+    if (!packed.ok) return { status: "blocked", jobId, ...packed.error };
+    request = packed.request;
+  }
+  const recovered = await recoverCodexImageOutput({ profile, jobId, jobAttempt: job.attempt,
+    dataDir: projectAssetDir(job.drama_id), signal: new AbortController().signal,
+    fetch: async () => { throw new Error("Collection-only recovery cannot make network requests"); }, log: () => {} }, request);
+  if (!recovered) return { status: "blocked", jobId, code: "CODEX_IMAGE_RECOVERY_UNCERTAIN",
+    message: "缺少可核验的原任务回执，未重新生成。" };
+  if (!recovered.ok) return { status: ["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(recovered.error.code)
+    ? "pending" : "blocked", jobId, ...recovered.error };
+  const applied = await finishSuccess(job, recovered.output, job.cost_micros, recovered.meta);
+  const latest = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
+  return { status: !applied ? "stale" : latest?.status === "succeeded" ? "recovered" : "blocked", jobId,
+    ...(!applied ? { code: "JOB_CHANGED_DURING_COLLECTION" } : fromJson<{ code?: string; message?: string }>(latest?.error_json, {})) };
+}
+
+type ReservedJob = { job: JobRecord; startedNow: boolean; lease?: ProviderLease };
 
 /**
  * 同步完成任务占用，必须发生在第一个 await 之前。SQLite 的条件 UPDATE 让多个通道
  * 即使同时唤醒，也只有一个能把 queued 改成 running。
  */
 function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
-  // 先让至少一个新任务完成“提交/任务包落盘”，再轮询已经提交的异步任务。
-  // 旧逻辑永久优先 running：只要即梦存在一个等待网页处理的任务，每次 tick
-  // 都会重复轮询它，后续 queued Job 永远无法进入 adapter.submit，前端因此一直
-  // 停在“正在创建即梦任务包”。浏览器接管层自身已有 FIFO 与租约，提前落盘多个
-  // 任务包不会并发操作即梦工作页，反而能让队列状态真实、可见、可取消。
-  const queued = all<JobRecord>(
-    `SELECT * FROM jobs WHERE status='queued'
-      ORDER BY priority DESC,
-               CASE WHEN priority > 0 THEN prioritized_at END DESC,
-               created_at ASC`,
-  );
-  for (const candidate of queued) {
-    if (inFlightJobIds.has(candidate.id)) continue;
-    if (lane && workerLaneForJob(candidate) !== lane) continue;
-    const startedAt = nowIso();
-    const claimed = run(
-      "UPDATE jobs SET status='running', started_at=?, finished_at=NULL, progress=NULL, attempt=attempt+1 WHERE id=? AND status='queued'",
-      startedAt,
-      candidate.id,
-    );
-    if (Number(claimed.changes) !== 1) continue;
-    const claimedJob = get<JobRecord>("SELECT * FROM jobs WHERE id=?", candidate.id);
-    if (!claimedJob) continue;
-    inFlightJobIds.add(candidate.id);
-    return { job: claimedJob, startedNow: true };
+  const laneKey = lane ?? "all";
+  // Requests for full local lanes cannot keep otherwise usable account seats reserved.
+  const requests = listProviderLeaseRequests();
+  for (const request of requests) {
+    if (request.task_kind !== "job" || request.process_id !== process.pid) continue;
+    const waitingJob = get<JobRecord>("SELECT * FROM jobs WHERE id=?", request.task_id);
+    if (waitingJob && !laneHasCapacity(workerLaneForJob(waitingJob))) cancelProviderLeaseRequest(request.task_id);
   }
-
-  const running = all<JobRecord>(
-    "SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at ASC",
-  );
-  const runningIds = new Set(running.map((candidate) => candidate.id));
-  for (const id of asyncPollAt.keys()) {
-    if (!runningIds.has(id)) asyncPollAt.delete(id);
-  }
-  running.sort((left, right) => {
-    const lastPollDelta = (asyncPollAt.get(left.id) ?? 0) - (asyncPollAt.get(right.id) ?? 0);
-    if (lastPollDelta !== 0) return lastPollDelta;
-    return Date.parse(left.started_at ?? left.created_at) - Date.parse(right.started_at ?? right.created_at);
-  });
-  for (const candidate of running) {
-    if (inFlightJobIds.has(candidate.id)) continue;
-    if (lane && workerLaneForJob(candidate) !== lane) continue;
-    inFlightJobIds.add(candidate.id);
-    asyncPollAt.set(candidate.id, Date.now());
-    return { job: candidate, startedNow: false };
-  }
-  return undefined;
+  const leaseSequence = new Map(listProviderLeaseRequests().map((request) => [request.task_id, request.sequence]));
+  const reserveQueued = (): ReservedJob | undefined => {
+    const candidates = all<JobRecord>("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at,id")
+      .filter((job) => !inFlightJobIds.has(job.id) && queuedBusinessOwnerReady(job) && laneHasCapacity(workerLaneForJob(job))).map((job) => {
+        const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
+        const workerLane = workerLaneForJob(job);
+        const needsLease = !!profile && !!getAdapter(profile.adapter);
+        return { id: job.id, group: needsLease ? providerAccountKey(profile!) : `lane:${workerLane}`,
+          dramaId: job.drama_id, priority: job.priority ?? 0, prioritizedAt: job.prioritized_at,
+          createdAt: job.created_at, leaseSequence: leaseSequence.get(job.id), job, profile, needsLease, workerLane };
+      });
+    // Compare ALL queued lanes within a shared account. Otherwise the first server timer
+    // could refill its own lane every time and starve another drama's text/image work.
+    for (const candidate of fairScheduler.heads(candidates)) {
+      if (lane && candidate.workerLane !== lane) continue;
+      const lease = candidate.needsLease
+        ? tryAcquireProviderLease(candidate.profile!, { ownerId: `worker:${process.pid}`, taskId: candidate.id, taskKind: "job" }) : undefined;
+      if (candidate.needsLease && !lease) continue;
+      const claimed = run("UPDATE jobs SET status='running',started_at=?,finished_at=NULL,progress=NULL,attempt=attempt+1 WHERE id=? AND status='queued'",
+        nowIso(), candidate.id);
+      if (Number(claimed.changes) !== 1) { if (lease) releaseProviderLease(lease); continue; }
+      const claimedJob = get<JobRecord>("SELECT * FROM jobs WHERE id=?", candidate.id);
+      if (!claimedJob) { if (lease) releaseProviderLease(lease); continue; }
+      inFlightJobIds.add(candidate.id); inFlightLanes.set(candidate.id, candidate.workerLane);
+      fairScheduler.dispatched(candidate); fairScheduler.noteKind(laneKey, "queued");
+      return { job: claimedJob, startedNow: true, lease: lease ?? undefined };
+    }
+    return undefined;
+  };
+  const reservePoll = (): ReservedJob | undefined => {
+    const running = all<JobRecord>("SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at,id");
+    const runningIds = new Set(running.map((job) => job.id));
+    for (const id of asyncPollAt.keys()) if (!runningIds.has(id)) asyncPollAt.delete(id);
+    const candidates = running.filter((job) => !inFlightJobIds.has(job.id) && laneHasCapacity(workerLaneForJob(job)) && (!lane || workerLaneForJob(job) === lane))
+      .map((job) => ({ id: job.id, group: `poll:${workerLaneForJob(job)}`, dramaId: job.drama_id,
+        priority: 0, prioritizedAt: null, leaseSequence: leaseSequence.get(job.id),
+        createdAt: asyncPollAt.has(job.id) ? new Date(asyncPollAt.get(job.id)!).toISOString() : job.started_at ?? job.created_at, job }));
+    for (const candidate of fairScheduler.heads(candidates)) {
+      const profile = fromJson<ProviderProfile | null>(candidate.job.profile_snapshot_json, null);
+      const lease = profile ? tryAcquireProviderLease(profile, { ownerId: `worker:${process.pid}`, taskId: candidate.id, taskKind: "job" }) : undefined;
+      if (profile && !lease) continue;
+      inFlightJobIds.add(candidate.id); inFlightLanes.set(candidate.id, workerLaneForJob(candidate.job)); asyncPollAt.set(candidate.id, Date.now());
+      fairScheduler.dispatched(candidate); fairScheduler.noteKind(laneKey, "poll");
+      return { job: candidate.job, startedNow: false, lease: lease ?? undefined };
+    }
+    return undefined;
+  };
+  // Alternate admission and collection while both have work. Neither an endless queue
+  // nor a long-running remote task may permanently block the other half.
+  return fairScheduler.prefersPoll(laneKey) ? reservePoll() ?? reserveQueued() : reserveQueued() ?? reservePoll();
 }
 
 /**
@@ -880,10 +1029,14 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
  * remote_task_id 的外部异步任务则保留 running，继续轮询而不是重复提交。
  */
 export function recoverInterruptedLocalJobs(): number {
-  const recovered = run(
-    "UPDATE jobs SET status='queued', started_at=NULL, progress=NULL WHERE status='running' AND remote_task_id IS NULL",
-  );
-  return Number(recovered.changes);
+  recoverDeadProviderLeases();
+  const owned = new Set(listProviderLeases().map((lease) => lease.task_id));
+  let recovered = 0;
+  for (const job of all<{ id: string }>("SELECT id FROM jobs WHERE status='running' AND remote_task_id IS NULL")) {
+    if (owned.has(job.id) || inFlightJobIds.has(job.id)) continue;
+    recovered += Number(run("UPDATE jobs SET status='queued', started_at=NULL, progress=NULL WHERE id=? AND status='running' AND remote_task_id IS NULL", job.id).changes);
+  }
+  return recovered;
 }
 
 function isAutomaticBusinessRetry(request: WorkerRequest): boolean {
@@ -924,7 +1077,9 @@ export async function tick(
   const reserved = reserveJob(lane);
   if (!reserved) return { did: false, reason: lane ? `${WORKER_LANE_LABELS[lane]}没有待推进的任务` : "没有待推进的任务" };
 
-  const { job, startedNow } = reserved;
+  const { job, startedNow, lease } = reserved;
+  const heartbeat = lease ? setInterval(() => renewProviderLease(lease), 5_000) : undefined;
+  heartbeat?.unref();
   let disposeContext = () => {};
   try {
     const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
@@ -953,24 +1108,33 @@ export async function tick(
         return { did: true, jobId: job.id, status: "failed", detail: issue.message };
       }
     }
-    const contextHandle = makeContext(profile, job.id, job.drama_id!, log);
+    const contextHandle = makeContext(profile, job.id, job.attempt, job.drama_id!, log);
     const ctx = contextHandle.context;
     disposeContext = contextHandle.dispose;
     if (startedNow) {
+      if (!currentAttempt(job)) return tickStatus(job);
+      if ((profile.capability === "image" || profile.capability === "video") && (request.referenceImages?.length ?? 0) > 0) {
+        const packed = await packReferenceBundle(request, profile, projectAssetDir(job.drama_id!));
+        if (!currentAttempt(job)) return tickStatus(job);
+        if (!packed.ok) { failJob(job, packed.error.code, packed.error.message); return tickStatus(job); }
+        request = packed.request;
+      }
       if (
         profile.capability === "video"
         && request.options?.faceGridPreprocess === true
         && profile.adapter !== "jimeng-browser"
         && profile.config.faceGridPreprocess !== false
       ) {
-        const preprocessed = applyFaceGridPreprocess(job, request, log);
+        const preprocessed = await applyFaceGridPreprocess(job, request, log, ctx.signal);
+        if (!currentAttempt(job)) return tickStatus(job);
         if (!preprocessed.ok) {
           failJob(job, preprocessed.error.code, preprocessed.error.message);
           return { did: true, jobId: job.id, status: "failed", detail: preprocessed.error.message };
         }
         request = preprocessed.request;
       }
-      const prepared = await prepareRequest(adapter, request, log);
+      const prepared = await prepareRequest(adapter, request, log, ctx.signal);
+      if (!currentAttempt(job)) return tickStatus(job);
       if (!prepared.ok) {
         failJob(job, prepared.error.code, prepared.error.message);
         return { did: true, jobId: job.id, status: "failed", detail: prepared.error.message };
@@ -980,31 +1144,34 @@ export async function tick(
     const estimated = adapter.estimate?.(profile, request)?.micros ?? job.cost_micros;
 
     if (startedNow) {
+      if (!canSubmitForBusinessOwner(job)) return tickStatus(job);
       if (adapter.execution === "sync" && adapter.run) {
-        const result = await adapter.run(ctx, request);
+        const result = await (lease ? withProviderLeaseContext(lease, () => adapter.run!(ctx, request)) : adapter.run(ctx, request));
         if (result.ok) {
-          finishSuccess(job, result.output, estimated, result.meta);
-          const completed = getJob(job.id);
-          if (completed?.status === "failed") return { did: true, jobId: job.id, status: "failed", detail: completed.error?.message };
-          log(`任务完成 ${job.id}`, { profile: profile.id });
-          return { did: true, jobId: job.id, status: "succeeded" };
+          await finishSuccess(job, result.output, estimated, result.meta);
+          const completed = tickStatus(job);
+          if (completed.did && completed.status === "succeeded") log(`任务完成 ${job.id}`, { profile: profile.id });
+          return completed;
         }
         failJob(job, result.error.code, result.error.message);
-        return { did: true, jobId: job.id, status: "failed", detail: result.error.message };
+        return tickStatus(job, result.error.message);
       }
 
       if (adapter.execution === "async-poll" && adapter.submit) {
-        const submitted = await adapter.submit(ctx, request);
+        const submitted = await (lease ? withProviderLeaseContext(lease, () => adapter.submit!(ctx, request)) : adapter.submit(ctx, request));
         if (!submitted.ok) {
           failJob(job, submitted.error.code, submitted.error.message);
-          return { did: true, jobId: job.id, status: "failed", detail: submitted.error.message };
+          return tickStatus(job, submitted.error.message);
         }
+        // A submit accepted just before cancellation must retain its receipt, without
+        // resurrecting the cancelled job. A late previous attempt cannot replace a newer receipt.
         run(
-          "UPDATE jobs SET remote_task_id=?, progress=0 WHERE id=?",
+          "UPDATE jobs SET remote_task_id=?, progress=CASE WHEN status='running' THEN 0 ELSE progress END WHERE id=? AND attempt=? AND remote_task_id IS NULL",
           submitted.output.taskId,
           job.id,
+          job.attempt,
         );
-        return { did: true, jobId: job.id, status: "running", detail: `已提交 ${submitted.output.taskId}` };
+        return tickStatus(job, `已提交 ${submitted.output.taskId}`);
       }
 
       failJob(job, "UNSUPPORTED_EXECUTION", `适配器 ${adapter.id} 不支持 ${adapter.execution}`);
@@ -1013,31 +1180,33 @@ export async function tick(
 
     // running + 异步：轮询
     if (adapter.execution === "async-poll" && adapter.poll && job.remote_task_id) {
-      const polled = await adapter.poll(ctx, job.remote_task_id);
+      const polled = await (lease ? withProviderLeaseContext(lease, () => adapter.poll!(ctx, job.remote_task_id!)) : adapter.poll(ctx, job.remote_task_id));
       if (!polled.ok) {
         failJob(job, polled.error.code, polled.error.message);
-        return { did: true, jobId: job.id, status: "failed", detail: polled.error.message };
+        return tickStatus(job, polled.error.message);
       }
       if (!polled.output.done) {
-        run("UPDATE jobs SET progress=? WHERE id=?", polled.output.progress ?? job.progress ?? 0, job.id);
-        return { did: true, jobId: job.id, status: "running", detail: "仍在生成中" };
+        run("UPDATE jobs SET progress=? WHERE id=? AND status='running' AND attempt=?", polled.output.progress ?? job.progress ?? 0, job.id, job.attempt);
+        return tickStatus(job, "仍在生成中");
       }
       const out = polled.output.output!;
-      finishSuccess(job, out, estimated, { ...polled.meta, ...(polled.output.raw ? {} : {}) });
-      const completed = getJob(job.id);
-      if (completed?.status === "failed") return { did: true, jobId: job.id, status: "failed", detail: completed.error?.message };
-      log(`任务完成 ${job.id}`, { profile: profile.id });
-      return { did: true, jobId: job.id, status: "succeeded" };
+      await finishSuccess(job, out, estimated, { ...polled.meta, ...(polled.output.raw ? {} : {}) });
+      const completed = tickStatus(job);
+      if (completed.did && completed.status === "succeeded") log(`任务完成 ${job.id}`, { profile: profile.id });
+      return completed;
     }
 
     failJob(job, "UNSUPPORTED_EXECUTION", `适配器 ${adapter.id} 无法继续推进`);
     return { did: true, jobId: job.id, status: "failed", detail: "执行形态不受支持" };
   } catch (error) {
     failJob(job, "RUNNER_ERROR", String(error));
-    return { did: true, jobId: job.id, status: "failed", detail: String(error) };
+    return tickStatus(job, String(error));
   } finally {
+    if (heartbeat) clearInterval(heartbeat);
+    if (lease) releaseProviderLease(lease);
     disposeContext();
     inFlightJobIds.delete(job.id);
+    inFlightLanes.delete(job.id);
   }
 }
 
@@ -1186,6 +1355,7 @@ export function cancelQueuedJob(id: string): CancelQueuedJobResult {
   const after = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
   if (!after) return { ok: false, reason: "not_found" };
   if (Number(result.changes) !== 1) return { ok: false, reason: "not_queued", job: publicJob(after) };
+  cancelProviderLeaseRequest(id);
   return { ok: true, job: publicJob(after) };
 }
 
@@ -1208,6 +1378,7 @@ export function cancelReservedJimengJob(id: string): CancelQueuedJobResult {
   const after = get<JobRecord>("SELECT * FROM jobs WHERE id=?", id);
   if (!after) return { ok: false, reason: "not_found" };
   if (Number(result.changes) !== 1) return { ok: false, reason: "not_queued", job: publicJob(after) };
+  cancelProviderLeaseRequest(id);
   return { ok: true, job: publicJob(after) };
 }
 

@@ -1,7 +1,8 @@
-import { Codex, type ModelReasoningEffort, type UserInput } from "@openai/codex-sdk";
+import { Codex, type ModelReasoningEffort, type UserInput, type Usage } from "@openai/codex-sdk";
 import { isSelfHarmExecutionImageRefusal, missingCodexImageError } from "../image-safety-refusal.ts";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
+import { readFile, rename, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
 import { ROOT } from "../../db.ts";
@@ -14,6 +15,10 @@ import type {
   WorkerRequest,
 } from "../types.ts";
 import { PYTHON_EXECUTABLE } from "../../system-tools.ts";
+import { captureObservedProcess } from "../../runtime/process-watchdog.ts";
+import { withMediaWork } from "../../runtime/media-work.ts";
+import { beginCodexImageReceipt, recoverCodexImageOutput, recordCodexImageEvent,
+  recordCodexImageRefusal, recordCodexImageOutput, codexImageReceiptBlock, type CodexImageReceiptHandle } from "../../engine/codex-image-receipt.ts";
 
 const EFFORTS = new Set<ModelReasoningEffort>([
   "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
@@ -55,10 +60,10 @@ type CodexImageAttachment = {
   guide: string;
 };
 
-function normalizeLocalReferences(
+async function normalizeLocalReferences(
   ctx: AdapterContext,
   references: LocalReference[],
-): { ok: true; references: LocalReference[] } | { ok: false; error: { code: string; message: string } } {
+): Promise<{ ok: true; references: LocalReference[] } | { ok: false; error: { code: string; message: string } }> {
   const cacheDirectory = join(ctx.dataDir, "codex-reference-cache");
   mkdirSync(cacheDirectory, { recursive: true });
   const normalized: LocalReference[] = [];
@@ -66,7 +71,7 @@ function normalizeLocalReferences(
   for (const [index, reference] of references.entries()) {
     let sourceBytes: Uint8Array;
     try {
-      sourceBytes = readFileSync(reference.path);
+      sourceBytes = await readFile(reference.path);
     } catch (error) {
       return {
         ok: false,
@@ -78,21 +83,27 @@ function normalizeLocalReferences(
     }
     const outputPath = join(cacheDirectory, `v2-${sha256Hex(sourceBytes)}.jpg`);
     if (!existsSync(outputPath) || statSync(outputPath).size === 0) {
-      const converted = spawnSync(
+      try {
+      await withMediaWork("codex-reference-normalize", reference.path, outputPath, async (progress) => {
+      progress(`重新编码参考图 ${index + 1}/${references.length}`);
+      const partialPath = `${outputPath}.${randomUUID()}.jpg`;
+      try {
+      await captureObservedProcess(
         PYTHON_EXECUTABLE,
-        [join(ROOT, "scripts", "normalize-codex-reference.py"), reference.path, outputPath],
+        [join(ROOT, "scripts", "normalize-codex-reference.py"), reference.path, partialPath],
         {
           cwd: ROOT,
-          encoding: "utf8",
           env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-          timeout: 180_000,
-          windowsHide: true,
+          timeoutMs: 180_000,
+          signal: ctx.signal,
         },
       );
-      if (converted.error || converted.status !== 0) {
-        const detail = converted.error
-          ? String(converted.error)
-          : (converted.stdout || converted.stderr || "图片重新编码失败").trim();
+      if (!existsSync(partialPath) || !statSync(partialPath).size) throw new Error("图片重新编码后没有有效输出");
+      await rename(partialPath, outputPath);
+      } finally { await rm(partialPath, { force: true }).catch(() => undefined); }
+      });
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
         return {
           ok: false,
           error: {
@@ -116,10 +127,10 @@ function normalizeLocalReferences(
  * image_gen 单次最多接收 5 张图。保留前 4 张高优先级引用，把其余引用合成第 5 张
  * 编号资产板；因此不会因为附件上限静默丢弃人物、场景或道具。
  */
-function packReferenceAttachments(
+async function packReferenceAttachments(
   ctx: AdapterContext,
   references: LocalReference[],
-): { ok: true; attachments: CodexImageAttachment[] } | { ok: false; error: { code: string; message: string } } {
+): Promise<{ ok: true; attachments: CodexImageAttachment[] } | { ok: false; error: { code: string; message: string } }> {
   const describe = (reference: LocalReference, index: number) =>
     `图 ${index + 1}：${reference.role}${reference.title ? `「${reference.title}」` : ""}${reference.uid ? `（${reference.uid}）` : ""}`;
   if (references.length <= MAX_CODEX_IMAGE_ATTACHMENTS) {
@@ -138,26 +149,32 @@ function packReferenceAttachments(
   const boardKey = sha256Hex(boardReferences.map((reference) => reference.path).join("\n"));
   const boardPath = join(ctx.dataDir, "codex-reference-cache", `board-v2-${boardKey}.jpg`);
   if (!existsSync(boardPath) || statSync(boardPath).size === 0) {
-    const composed = spawnSync(
+    try {
+    await withMediaWork("codex-reference-board", boardPath, boardKey, async (progress) => {
+    progress("合成 Codex 引用资产板");
+    const partialPath = `${boardPath}.${randomUUID()}.jpg`;
+    try {
+    await captureObservedProcess(
       PYTHON_EXECUTABLE,
       [
         join(ROOT, "scripts", "compose-codex-reference-board.py"),
-        boardPath,
+        partialPath,
         String(standaloneCount + 1),
         ...boardReferences.map((reference) => reference.path),
       ],
       {
         cwd: ROOT,
-        encoding: "utf8",
         env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-        timeout: 180_000,
-        windowsHide: true,
+        timeoutMs: 180_000,
+        signal: ctx.signal,
       },
     );
-    if (composed.error || composed.status !== 0) {
-      const detail = composed.error
-        ? String(composed.error)
-        : (composed.stdout || composed.stderr || "参考资产板生成失败").trim();
+    if (!existsSync(partialPath) || !statSync(partialPath).size) throw new Error("参考资产板生成后没有有效输出");
+    await rename(partialPath, boardPath);
+    } finally { await rm(partialPath, { force: true }).catch(() => undefined); }
+    });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
       return {
         ok: false,
         error: {
@@ -195,6 +212,9 @@ function packReferenceAttachments(
  * 不使用 OpenAI API Key，也不把内置生图伪装成文本结果。
  */
 async function run(ctx: AdapterContext, request: WorkerRequest): Promise<AdapterResult<SyncOutput>> {
+  if (ctx.signal.aborted) return { ok: false, error: { code: "CODEX_IMAGE_CANCELLED", message: "生图任务已取消，不继续准备或提交", retryable: false } };
+  const recovered = await recoverCodexImageOutput(ctx, request);
+  if (recovered) return recovered;
   const model = configText(ctx, "model");
   const rawEffort = configText(ctx, "reasoningEffort");
   const effort = EFFORTS.has(rawEffort as ModelReasoningEffort)
@@ -206,11 +226,12 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
   const assetTitle = String(request.options?.assetTitle ?? "").trim();
   const sourceReferences = (request.referenceImages ?? [])
     .filter((reference): reference is typeof reference & { path: string } => Boolean(reference.path && existsSync(reference.path)));
-  const normalizedReferences = normalizeLocalReferences(ctx, sourceReferences);
+  const normalizedReferences = await normalizeLocalReferences(ctx, sourceReferences);
   if (!normalizedReferences.ok) return { ok: false, error: normalizedReferences.error };
   const localReferences = normalizedReferences.references;
-  const packedReferences = packReferenceAttachments(ctx, localReferences);
+  const packedReferences = await packReferenceAttachments(ctx, localReferences);
   if (!packedReferences.ok) return { ok: false, error: packedReferences.error };
+  if (ctx.signal.aborted) return { ok: false, error: { code: "CODEX_IMAGE_CANCELLED", message: "生图任务已取消，不继续提交", retryable: false } };
   const referenceAttachments = packedReferences.attachments;
   const referenceGuide = referenceAttachments.length
     ? referenceAttachments.map((attachment) => attachment.guide).join("\n")
@@ -243,7 +264,9 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
     ...referenceAttachments.map((attachment) => ({ type: "local_image" as const, path: attachment.path })),
   ];
 
+  let receipt: CodexImageReceiptHandle | null = null;
   try {
+    receipt = beginCodexImageReceipt(ctx, request);
     const codex = new Codex({ config: { features: { image_generation: true } } });
     const thread = codex.startThread({
       ...(model ? { model } : {}),
@@ -255,27 +278,38 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
       webSearchMode: "disabled",
       skipGitRepoCheck: true,
     });
-    const turn = await thread.run(input, { signal: ctx.signal });
+    const streamed = await thread.runStreamed(input, { signal: ctx.signal });
+    let finalResponse = "", usage: Usage | null = null;
+    for await (const event of streamed.events) {
+      recordCodexImageEvent(receipt, event);
+      if (event.type === "item.completed" && event.item.type === "agent_message") finalResponse = event.item.text;
+      if (event.type === "turn.completed") usage = event.usage;
+      if (event.type === "turn.failed") throw new Error(event.error.message);
+      if (event.type === "error") throw new Error(event.message);
+    }
+    const blocked = codexImageReceiptBlock(receipt);
+    if (blocked) return blocked;
     const threadId = thread.id;
     if (!threadId) {
       return { ok: false, error: { code: "CODEX_IMAGE_THREAD_MISSING", message: "Codex 生图任务没有返回线程 ID" } };
     }
     // A partial/stale file is not a successful result if the provider explicitly refused.
-    if (isSelfHarmExecutionImageRefusal(turn.finalResponse ?? "")) {
-      return { ok: false, error: missingCodexImageError(threadId, turn.finalResponse ?? "") };
+    if (isSelfHarmExecutionImageRefusal(finalResponse)) {
+      recordCodexImageRefusal(receipt, finalResponse);
+      return { ok: false, error: missingCodexImageError(threadId, finalResponse) };
     }
     const generatedPath = newestGeneratedImage(threadId);
     if (!generatedPath) {
       return {
         ok: false,
-        error: missingCodexImageError(threadId, turn.finalResponse ?? ""),
+        error: missingCodexImageError(threadId, finalResponse),
       };
     }
-    const bytes = readFileSync(generatedPath);
+    const bytes = await readFile(generatedPath);
     const extension = extname(generatedPath).toLowerCase() || ".png";
     const path = saveBytes(assetPath(ctx.dataDir, `codex-image-${threadId}`, extension), bytes);
     const dimensions = imageSize(bytes);
-    return {
+    const result: AdapterResult<SyncOutput> = {
       ok: true,
       output: {
         kind: "file",
@@ -287,17 +321,26 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
       },
       meta: {
         codexThreadId: threadId,
-        usage: turn.usage,
+        usage,
         generatedBy: "codex-built-in-image-gen",
         referenceCount: localReferences.length,
         attachmentCount: referenceAttachments.length,
         referenceBoardUsed: localReferences.length > MAX_CODEX_IMAGE_ATTACHMENTS,
       },
     };
+    recordCodexImageOutput(receipt, result.output, result.meta ?? {}, sha256Hex(bytes));
+    return result;
   } catch (error) {
     const timedOut = ctx.signal.aborted;
     if (!timedOut && isSelfHarmExecutionImageRefusal(String(error))) {
+      recordCodexImageRefusal(receipt, String(error));
       return { ok: false, error: missingCodexImageError("", String(error)) };
+    }
+    // If image_gen finished before a later CLI/transport failure, reclaim that exact
+    // receipt's output now. A started-but-unproven call remains collection-only.
+    if (receipt) {
+      const original = await recoverCodexImageOutput(ctx, request);
+      if (original) return original;
     }
     return {
       ok: false,

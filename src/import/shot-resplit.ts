@@ -1,4 +1,5 @@
 import { invokeText } from "../engine/invoke.ts";
+import type { DurableInvokeScope } from "../engine/durable-invoke.ts";
 import {
   shotCognitionPromptBlock,
   type CharacterCognitionBrief,
@@ -24,6 +25,8 @@ export type ResplitOptions = {
   maxSeconds: number;
   targetSeconds?: number;
   profileId?: string;
+  /** 原文分析本身不含数据库 ID；API 调用方显式提供归属，不能按标题猜项目。 */
+  invokeScope?: DurableInvokeScope;
   /** 正式叙事规则：对白优先补足叙事，旁白仅承担角色无法自然说出的信息。 */
   narrativeEnhancement?: boolean;
   /** 仅在剧集显式启用人物认知计划时注入；未启用时完全沿用历史拆镜行为。 */
@@ -905,6 +908,7 @@ export async function resplitEpisode(
     const invoked = await invokeText({
       prompt,
       profileId: options.profileId,
+      scope: { ...options.invokeScope, taskRole: "episode-resplit" },
       systemPromptOverride: systemPrompt,
       // 推理模型会把推理 token 也算进 max_tokens，且详细分镜字段比以前长得多。
       // 64k 预算用于避免“正文被截断后仍然看起来像成功”的情况。

@@ -1,10 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { ASSET_DIR, ROOT } from "../db.ts";
 import { sha256Hex } from "../providers/adapters/shared.ts";
 import type { ProviderProfile, WorkerRequest } from "../providers/types.ts";
 import { PYTHON_EXECUTABLE } from "../system-tools.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type ReferenceImage = NonNullable<WorkerRequest["referenceImages"]>[number];
 
@@ -583,16 +586,16 @@ function regularCells(slot: PlannedSlot) {
   };
 }
 
-function composeBoard(slot: PlannedSlot, assetDir = ASSET_DIR): { path: string; members: ReferencePackingMember[] } {
+async function composeBoard(slot: PlannedSlot, assetDir = ASSET_DIR): Promise<{ path: string; members: ReferencePackingMember[] }> {
   const layout = slot.boardKind === "character" ? characterCells(slot) : regularCells(slot);
   const digestParts = [BOARD_VERSION, slot.key, String(layout.columns)];
   for (const cell of layout.cells) {
     digestParts.push(cell.label);
-    if (cell.path) digestParts.push(sha256Hex(readFileSync(cell.path)));
+    if (cell.path) digestParts.push(sha256Hex(await readFile(cell.path)));
   }
   const hash = sha256Hex(digestParts.join("\n"));
   const directory = join(assetDir, "reference-packs");
-  mkdirSync(directory, { recursive: true });
+  await mkdir(directory, { recursive: true });
   const outputPath = join(directory, `${slot.key}-${hash}.jpg`);
   const manifestPath = join(directory, `${slot.key}-${hash}.json`);
   const manifest = {
@@ -610,24 +613,27 @@ function composeBoard(slot: PlannedSlot, assetDir = ASSET_DIR): { path: string; 
       title: cell.reference ? refTitle(cell.reference) : "",
     })),
   };
-  writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+  await withMediaWork("reference-board", outputPath, hash, async (progress) => {
+  progress(`生成${slot.label}`, 0.1);
   if (!existsSync(outputPath) || statSync(outputPath).size === 0) {
-    const result = spawnSync(
+    const partialPath = `${outputPath}.${randomUUID()}.jpg`;
+    try {
+    await writeFile(manifestPath, JSON.stringify({ ...manifest, outputPath: partialPath }, null, 2), "utf8");
+    await captureObservedProcess(
       PYTHON_EXECUTABLE,
       [join(ROOT, "scripts", "compose-semantic-reference-board.py"), manifestPath],
       {
         cwd: ROOT,
-        encoding: "utf8",
         env: { ...process.env, PYTHONIOENCODING: "utf-8" },
-        timeout: 180_000,
-        windowsHide: true,
+        timeoutMs: 180_000,
       },
     );
-    if (result.error || result.status !== 0) {
-      const detail = result.error ? String(result.error) : (result.stderr || result.stdout || "机械拼版失败").trim();
-      throw new Error(`${slot.label}生成失败：${detail.slice(0, 800)}`);
-    }
+    if (!existsSync(partialPath) || statSync(partialPath).size === 0) throw new Error(`${slot.label}生成后未找到有效文件`);
+    await rename(partialPath, outputPath);
+    } finally { await rm(partialPath, { force: true }).catch(() => undefined); }
   }
+  await writeFile(manifestPath, JSON.stringify(manifest, null, 2), "utf8");
+  });
   const members = layout.cells.flatMap((cell) => cell.reference
     ? [member(cell.reference, slot.references.indexOf(cell.reference), cell.label)]
     : []);
@@ -731,12 +737,12 @@ function validateKeyframeCharacterPacking(plan: PackingPlan, request: WorkerRequ
   return undefined;
 }
 
-export function packReferenceBundle(request: WorkerRequest, profile: ProviderProfile, assetDir = ASSET_DIR): PackReferenceResult {
+export function validateReferencePackingPlan(request: WorkerRequest, profile: ProviderProfile) {
   const plan = planReferencePacking(request, profile);
   const characterPackingError = validateKeyframeCharacterPacking(plan, request);
   if (characterPackingError) {
     return {
-      ok: false,
+      ok: false as const,
       error: { code: "KEYFRAME_CHARACTER_PACKING_INVALID", message: characterPackingError },
       preview: plan,
     };
@@ -744,7 +750,7 @@ export function packReferenceBundle(request: WorkerRequest, profile: ProviderPro
   if (plan.physicalCount > plan.maxReferences) {
     const keyframeLocked = requiresKeyframePackingPolicy(request);
     return {
-      ok: false,
+      ok: false as const,
       error: {
         code: "REFERENCE_BUDGET_EXCEEDED",
         message: keyframeLocked
@@ -754,13 +760,20 @@ export function packReferenceBundle(request: WorkerRequest, profile: ProviderPro
       preview: plan,
     };
   }
+  return { ok: true as const, plan };
+}
+
+export async function packReferenceBundle(request: WorkerRequest, profile: ProviderProfile, assetDir = ASSET_DIR): Promise<PackReferenceResult> {
+  const validated = validateReferencePackingPlan(request, profile);
+  if (!validated.ok) return validated;
+  const plan = validated.plan;
 
   try {
     const packedReferences: NonNullable<WorkerRequest["referenceImages"]> = [];
     const packedSlots: ReferencePackingSlot[] = [];
     for (const slot of plan.plannedSlots) {
       if (slot.kind === "board") {
-        const composed = composeBoard(slot, assetDir);
+        const composed = await composeBoard(slot, assetDir);
         packedReferences.push({
           role: slot.role,
           path: composed.path,

@@ -1,4 +1,3 @@
-import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { basename, dirname, extname, join } from "node:path";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
@@ -7,6 +6,8 @@ import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
 import type { AssemblyClip } from "./assembly.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
+import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 import { resolveMergeInputs } from "./recap.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 
@@ -387,10 +388,10 @@ function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle): s
   return wrapSubtitle(`${prefix}${cue.text}`, style.maxCharsPerLine);
 }
 
-function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: AssemblySubtitleStyle): { srtPath: string; assPath: string } {
+function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: AssemblySubtitleStyle, attemptId?: string): { srtPath: string; assPath: string } {
   const episode = getEpisode(assembly.episode_id);
   if (!episode) throw new Error("字幕所属剧集不存在");
-  const directory = join(projectAssetDir(episode.dramaId), "assembly", assembly.id, "subtitles", row.id);
+  const directory = join(projectAssetDir(episode.dramaId), "assembly", assembly.id, "subtitles", attemptId ? `${row.id}-${attemptId}` : row.id);
   mkdirSync(directory, { recursive: true });
   const srtPath = join(directory, "subtitles.srt");
   const assPath = join(directory, "subtitles.ass");
@@ -692,10 +693,11 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   }
   const cues = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
   const style = normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height);
-  const paths = writeSidecars(row, assembly, cues, style);
+  const attemptId = newId("burn");
+  const paths = writeSidecars(row, assembly, cues, style, attemptId);
   const outputExt = extname(source.output_path) || ".mp4";
   const stem = basename(source.output_path, outputExt);
-  const outputPath = join(dirname(source.output_path), `${stem}_字幕版_${row.id}${outputExt}`);
+  const outputPath = join(dirname(source.output_path), `${stem}_字幕版_${row.id}_${attemptId}${outputExt}`);
   const totalDurationMs = Math.max(1000, source.duration_ms ?? cues.reduce((max, cue) => Math.max(max, cue.endMs), 0));
   // 片头 / 片尾 / 正片 BGM 与字幕在【同一次 ffmpeg】里合成：
   // 只有一个子进程，避免多次 spawn 在 Windows 上互相干扰。
@@ -743,36 +745,28 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   }
   filters.push(`${audioSegs.join("")}concat=n=${audioSegs.length}:v=0:a=1[acat]`);
   const args = [
-    "-hide_banner", "-y", ...inputs,
+    "-hide_banner", "-nostdin", "-y", ...inputs,
     "-filter_complex", filters.join(";"),
     "-map", "[vcat]", "-map", `[${audioLabel}]`,
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats", outputPath,
   ];
-  const child = spawn(FFMPEG_EXECUTABLE, args, { cwd: dirname(paths.assPath), windowsHide: true });
-  let stderr = "";
   let lastUpdate = 0;
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
+  await runObservedProcess(FFMPEG_EXECUTABLE, args, { cwd: dirname(paths.assPath), timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000,
+  onOutput(chunk) {
     for (const line of chunk.split(/\r?\n/)) {
       const match = /^out_time_us=(\d+)/.exec(line.trim());
       if (!match || Date.now() - lastUpdate < 900) continue;
       lastUpdate = Date.now();
-      run("UPDATE assembly_subtitle_tracks SET progress=?, updated_at=? WHERE id=?", Math.min(0.99, Number(match[1]) / 1000 / outputDurationMs), nowIso(), row.id);
+      run("UPDATE assembly_subtitle_tracks SET progress=?, updated_at=? WHERE id=? AND status='running' AND started_at=?", Math.min(0.94, Number(match[1]) / 1000 / outputDurationMs * 0.94), nowIso(), row.id, row.started_at);
     }
-  });
-  child.stderr.setEncoding("utf8");
-  child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-10_000); });
-  await new Promise<void>((resolve, reject) => {
-    child.once("error", reject);
-    child.once("close", (code) => code === 0 ? resolve() : reject(new Error(stderr || `ffmpeg 退出码 ${code}`)));
+  },
   });
   if (!existsSync(outputPath) || statSync(outputPath).size < 1024) throw new Error("字幕版成片输出为空");
-  const probe = spawnSync(FFPROBE_EXECUTABLE, [
+  const probe = await captureObservedProcess(FFPROBE_EXECUTABLE, [
     "-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath,
-  ], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
-  if (probe.status !== 0) throw new Error(`字幕版成片无法解码：${(probe.stderr || "ffprobe 失败").trim()}`);
+  ], { timeoutMs: 30_000 });
   const metadata = JSON.parse(probe.stdout || "{}") as {
     streams?: { codec_type?: string; width?: number; height?: number }[];
     format?: { duration?: string };
@@ -790,17 +784,25 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     throw new Error(`成片时长 ${durationMs}ms 与预期 ${outputDurationMs}ms（母版 + 片头片尾）不一致`);
   }
   if (!audio) throw new Error("字幕版成片缺少音轨");
-  const decoded = spawnSync(FFMPEG_EXECUTABLE, [
+  run("UPDATE assembly_subtitle_tracks SET progress=0.96,updated_at=? WHERE id=? AND status='running' AND started_at=?", nowIso(), row.id, row.started_at);
+  await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
-  ], { encoding: "utf8", windowsHide: true, timeout: 240_000 });
-  if (decoded.status !== 0) throw new Error(`字幕版成片完整解码校验失败：${(decoded.stderr || "ffmpeg 失败").trim()}`);
-  run(
+  ], { timeoutMs: 240_000 });
+  const currentAssembly = get<AssemblyRow>("SELECT id,episode_id,edl_json,canvas_width,canvas_height FROM assemblies WHERE id=?", row.assembly_id);
+  const currentTrack = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", row.id);
+  if (currentAssembly?.edl_json !== assembly.edl_json || currentAssembly.canvas_width !== assembly.canvas_width
+    || currentAssembly.canvas_height !== assembly.canvas_height || currentTrack?.cues_json !== row.cues_json
+    || currentTrack.style_json !== row.style_json || currentTrack.source_render_id !== row.source_render_id
+    || JSON.stringify(resolveMergeInputs(assembly.id, assembly.episode_id, episodeOrd)) !== JSON.stringify(merge))
+    throw new Error("ASSEMBLY_INPUT_CHANGED：字幕合成期间剪辑、字幕或包装配置已变化；不覆盖新版人工成果");
+  const completed = run(
     `UPDATE assembly_subtitle_tracks
         SET status='succeeded', progress=1, srt_path=?, ass_path=?, output_path=?, error_json=NULL, updated_at=?, finished_at=?
-      WHERE id=?`,
-    paths.srtPath, paths.assPath, outputPath, nowIso(), nowIso(), row.id,
+      WHERE id=? AND status='running' AND started_at=?`,
+    paths.srtPath, paths.assPath, outputPath, nowIso(), nowIso(), row.id, row.started_at,
   );
+  if (Number(completed.changes) !== 1) throw new Error("SUBTITLE_ATTEMPT_CHANGED：字幕执行权已变化，不覆盖新一轮结果");
 }
 
 export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trackId?: string; status?: AssemblySubtitleStatus }> {
@@ -813,15 +815,18 @@ export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trac
                updated_at ASC LIMIT 1`,
   );
   if (!queued) return { did: false };
-  run("UPDATE assembly_subtitle_tracks SET status='running', progress=0, started_at=?, updated_at=? WHERE id=?", nowIso(), nowIso(), queued.id);
+  const startedAt = nowIso();
+  const claimed = run("UPDATE assembly_subtitle_tracks SET status='running', progress=0, started_at=?, updated_at=? WHERE id=? AND status='queued'", startedAt, nowIso(), queued.id);
+  if (Number(claimed.changes) !== 1) return { did: false };
   try {
-    await burnSubtitleTrack(queued);
+    await withMediaWork("subtitle-render", queued.assembly_id, queued.source_edl_hash,
+      async (progress) => { progress("字幕合成与完整解码校验"); await burnSubtitleTrack({ ...queued, started_at: startedAt }); });
     return { did: true, trackId: queued.id, status: "succeeded" };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     run(
-      "UPDATE assembly_subtitle_tracks SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=?",
-      toJson({ code: "SUBTITLE_RENDER_FAILED", message }), nowIso(), nowIso(), queued.id,
+      "UPDATE assembly_subtitle_tracks SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE id=? AND status='running' AND started_at=?",
+      toJson({ code: "SUBTITLE_RENDER_FAILED", message }), nowIso(), nowIso(), queued.id, startedAt,
     );
     return { did: true, trackId: queued.id, status: "failed" };
   }

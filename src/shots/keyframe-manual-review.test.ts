@@ -374,6 +374,11 @@ test("自动审核等待期间人工选另一张失败图，晚到 AI 失败不�
   }) as typeof fetch;
   try {
     await tick();
+    // The persistent text runner resolves on its completion poll, independently of this tick.
+    const deadline = Date.now() + 2_000;
+    while (getEpisodePipeline(f.episode.id)!.activeJobId && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     assert.equal(calls, 1);
     assert.equal(getEpisodePipeline(f.episode.id)!.status, "running");
     assert.equal(getEpisodePipeline(f.episode.id)!.activeJobId, null);

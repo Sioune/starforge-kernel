@@ -145,16 +145,16 @@ test("来源换版使合成候选QC过期；旧依赖不能继续生成；视频
   assert.equal((await post(`/shots/${f.current.id}/assets/${f.base.id}/copy-first-frame`, { expectedSignature: snapshot.signature })).status, 409);
 });
 
-test("宽高不同可明确重采样，画幅不兼容拒绝拉伸；不得覆盖任何输入", () => {
+test("宽高不同可明确重采样，画幅不兼容拒绝拉伸；不得覆盖任何输入", async () => {
   const f = fixture();
   const small = asset(f.drama.id, f.current, undefined, 450, 600);
-  const resized = composeKeyframeHandoff(f.source.path, small.path, join(dir, newId("scaled") + ".png"));
+  const resized = await composeKeyframeHandoff(f.source.path, small.path, join(dir, newId("scaled") + ".png"));
   assert.equal(resized.ok, true);
   if (resized.ok) assert.equal(resized.handoff?.resampled, true);
   const wide = asset(f.drama.id, f.current, undefined, 800, 600);
-  const wrong = composeKeyframeHandoff(f.source.path, wide.path, join(dir, newId("bad") + ".png"));
+  const wrong = await composeKeyframeHandoff(f.source.path, wide.path, join(dir, newId("bad") + ".png"));
   assert.equal(wrong.ok, false);
-  const overwrite = composeKeyframeHandoff(f.source.path, f.base.path, f.source.path);
+  const overwrite = await composeKeyframeHandoff(f.source.path, f.base.path, f.source.path);
   assert.equal(overwrite.ok, false);
 });
 
@@ -287,15 +287,24 @@ test("流水线遇到本地承接失败不会重新付费生图、重写或跳�
     created.job.id, toJson({ activeAction: "keyframe-image", activeTargetId: f.current.id }), f.episode.id);
   const original = globalThis.fetch;
   globalThis.fetch = async (input, init) => {
-    assert.equal(init?.method ?? "GET", "GET", "本地失败不得重投生成/文字任务");
-    return api.request(new URL(String(input)).pathname.replace(/^\/api/, ""), init);
+    const path = new URL(String(input)).pathname;
+    if ((init?.method ?? "GET") !== "GET") {
+      assert.equal(path.includes(f.current.id), false, "本地失败镜头不得重投生成/文字任务");
+      // The independent predecessor may continue its own video prompt. This test
+      // never invokes an actual model, and only the failed local candidate is blocked.
+      return new Response('{"ok":true,"job":{"id":"job_independent_stub"}}', { headers: { "content-type": "application/json" } });
+    }
+    return api.request(path.replace(/^\/api/, ""), init);
   };
   try {
     await tickEpisodePipelines("http://127.0.0.1:1");
     await new Promise((resolve) => setTimeout(resolve, 50));
-    const stopped = getEpisodePipeline(f.episode.id)!;
+    const pipeline = getEpisodePipeline(f.episode.id)!;
+    const stopped = pipeline.shotCheckpoints.find((node) => node.shotId === f.current.id)!;
     assert.equal(stopped.status, "attention");
     assert.equal(stopped.error?.code, "KEYFRAME_FIRST_FRAME_COMPOSE_FAILED");
+    assert.equal(stopped.activeJobId, created.job.id, "keep the original image job for free local repair");
+    assert.equal(pipeline.status, "running", "unrelated predecessor work is not stopped by this local compose failure");
     assert.deepEqual(JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", f.episode.id)!.state_json).skippedTasks ?? {}, {});
     assert.equal(get<{ n: number }>("SELECT COUNT(*) AS n FROM jobs WHERE target_id=?", f.current.id)?.n, 1);
   } finally { globalThis.fetch = original; pauseEpisodePipeline(f.episode.id); }

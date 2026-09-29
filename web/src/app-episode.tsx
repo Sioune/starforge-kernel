@@ -3,6 +3,7 @@ import { type AssetListItem } from "./api.ts";
 import { api, type AssetItem, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode } from "../../src/shared/automation-mode.ts";
 import { PIPELINE_EXECUTION_MODE_LABELS, type PipelineExecutionMode } from "../../src/shared/pipeline-mode.ts";
+import { PROP_STATES, PROP_STATE_LABELS, type PropState } from "../../src/shots/prop-state-evidence.ts";
 import { stripClientReferenceManifests, ErrorLine, useEnginePreference, ProjectScopeContext, useAsync, profilesForMode, engineProfileLabel, JIMENG_VIDEO_MODELS, Crumbs, categoryLabel, ITEM_TYPE_LABEL, STATUS_LABEL, KIND_LABEL, categoryOptionsFor, ASSET_CATEGORY_META } from "./app-shared.tsx";
 
 export function ScriptBody({ text }: { text: string }) {
@@ -572,7 +573,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
     if (forceResplit && !window.confirm("将忽略并重建现有分镜。旧分镜会从本集制作链中移除；已有图片或视频文件会保留为脱离分镜的归档，但不再计入本集成果。是否继续？")) return;
     setBusy("start"); setError("");
     try {
-      await api.startEpisodePipeline(episodeId, {
+      const config = {
         textProfileId: textProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.text"],
         imageProfileId: imageProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.image"],
         videoProfileId: videoProfileId || "video-jimeng-browser",
@@ -580,12 +581,17 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
         minSeconds: 10,
         maxSeconds: 15,
         targetSeconds: 90,
-        resplitPolicy: forceResplit ? "rebuild" : "continue",
         executionMode: chosenExecutionMode,
-        finishTarget: "subtitled-final",
-        assemblyMode: "safe-auto",
-        autoSubtitles: true,
-      });
+        finishTarget: "subtitled-final" as const,
+        assemblyMode: "safe-auto" as const,
+        autoSubtitles: true as const,
+      };
+      if (forceResplit && pipeline) {
+        await api.resetEpisodePipeline(episodeId, { mode: "from-script", config,
+          reason: "用户勾选忽略现有分镜并确认从剧本重新拆分" });
+      } else {
+        await api.startEpisodePipeline(episodeId, { ...config, resplitPolicy: forceResplit ? "rebuild" : "continue" });
+      }
       pipelineResult.reload();
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(""); }
@@ -730,6 +736,18 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
             <span className="mono">{Math.round(pipeline.progress * 100)}%</span>
           </div>
           <p>{pipeline.message}</p>
+          {Boolean(pipeline.shotCheckpoints?.length) && <details className="pipeline-resume-audit">
+            <summary>逐镜推进 · {pipeline.shotCheckpoints!.length} 镜（无依赖镜头独立继续）</summary>
+            {pipeline.shotCheckpoints!.map(node => <div key={node.id} className="pipeline-lane-card">
+              <a href={`#/shot/${node.shotId}`}>{node.shotCode}</a>
+              <strong>{node.stageLabel} · {node.status === "attention" ? "需要处理" : node.status === "completed" ? "已完成" : node.status === "paused" ? "已暂停" : node.status === "cancelled" ? "已取消" : "推进中"}</strong>
+              <p>{node.message}</p>
+              {node.dependencyWait && <small>等待前置镜头：{node.dependencyWait.reason}</small>}
+              {node.recoveryIssues.map(issue => <small key={issue.key}>{issue.message}
+                {issue.nextCheckAt && ` · 下次检查 ${new Date(issue.nextCheckAt).toLocaleTimeString("zh-CN")}`}</small>)}
+              {node.error && <p>{node.error.message}</p>}
+            </div>)}
+          </details>}
           {pipeline.sceneContinuity && <div className="pipeline-resume-audit">
             <strong>整集场景承接预检 · 随分镜首尾描述实时更新</strong>
             <span>无缝承接 {pipeline.sceneContinuity.continuous} · 同地点非无缝 {pipeline.sceneContinuity.sameLocation} · 新场景 {pipeline.sceneContinuity.newScene} · 证据不足 {pipeline.sceneContinuity.autoReview}</span>
@@ -1772,11 +1790,12 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState("");
   const [evidenceNote, setEvidenceNote] = useState("");
-  const [evidenceState, setEvidenceState] = useState<"worn" | "held">("worn");
+  const [evidenceState, setEvidenceState] = useState<PropState>("worn");
+  const [groundEvidenceState, setGroundEvidenceState] = useState<PropState>("on-ground");
   const [evidencePanel, setEvidencePanel] = useState<"first" | "transition-1" | "transition-2">("first");
   const [evidenceHolder, setEvidenceHolder] = useState("");
   const [ledgerProp, setLedgerProp] = useState("");
-  const [ledgerState, setLedgerState] = useState<"worn" | "held" | "visible" | "on-ground" | "absent">("visible");
+  const [ledgerState, setLedgerState] = useState<PropState>("visible");
   const [ledgerPanel, setLedgerPanel] = useState<"first" | "transition-1" | "transition-2" | "last">("first");
   const [ledgerHolder, setLedgerHolder] = useState("");
   const [ledgerNote, setLedgerNote] = useState("");
@@ -1804,8 +1823,8 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
     setBusy(true); setLocalError("");
     try {
       await api.verifyPropState(targetId, { propName: finding.propName,
-        state: finding.kind === "ground-without-handoff" ? "on-ground" : evidenceState,
-        holder: finding.kind === "ground-without-handoff" ? undefined : evidenceHolder,
+        state: finding.kind === "ground-without-handoff" ? groundEvidenceState : evidenceState,
+        holder: evidenceHolder,
         panel: usePrevious ? "last" : evidencePanel, assetId, note: evidenceNote });
       setEvidenceNote(""); onChanged(); reload();
     } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
@@ -1834,7 +1853,7 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
         {prop.entries.map((entry) => <p className="hint" key={entry.shotId}>
           <a href={`#/shot/${entry.shotId}`}>{entry.shotCode}</a>：确认分镜{entry.confirmedShotMentioned ? "有" : "无"}；
           关键帧提示词{entry.keyframePromptMentioned ? "有" : "无"}；视频提示词{entry.videoPromptMentioned ? "有" : "无"}；
-          {entry.states.length ? entry.states.map((state) => `${state.active ? "已核对" : "旧优选已失效"} ${state.panel} ${state.state}${state.holder ? `（${state.holder}）` : ""}：${state.note}`).join("；")
+          {entry.states.length ? entry.states.map((state) => `${state.active ? "已核对" : "旧优选已失效"} ${state.panel} ${PROP_STATE_LABELS[state.state] ?? state.state}${state.holder ? `（${state.holder}）` : ""}：${state.note}`).join("；")
             : "无优选画面状态记录"}
         </p>)}
       </div>)}
@@ -1843,8 +1862,7 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
           {ledger.map((prop) => <option key={prop.propName} value={prop.propName}>{prop.propName}</option>)}
         </select>
         <select value={ledgerState} onChange={(e) => setLedgerState(e.target.value as typeof ledgerState)}>
-          <option value="visible">可见</option><option value="worn">佩戴</option><option value="held">持有</option>
-          <option value="on-ground">已落地</option><option value="absent">离开画面</option>
+          {PROP_STATES.map((state) => <option key={state} value={state}>{PROP_STATE_LABELS[state]}</option>)}
         </select>
         <select value={ledgerPanel} onChange={(e) => setLedgerPanel(e.target.value as typeof ledgerPanel)}>
           <option value="first">首格</option><option value="transition-1">右上过渡格</option>
@@ -1868,18 +1886,20 @@ export function PropContinuityCard({ shotId, version, selectedImageAssetId, onCh
       <div className="row" style={{ marginTop: 8, flexWrap: "wrap" }}>
         <button disabled={busy} onClick={() => void inspectRemoval(finding.propName)}>预览删去无来由道具的逐镜差异</button>
         {(finding.currentPreferredAssetId || finding.previousPreferredAssetId) && <>
-          {finding.kind === "ground-without-handoff" ? <span className="hint">核对上一镜优选图尾格：已落地</span>
+          <select value={finding.kind === "ground-without-handoff" ? groundEvidenceState : evidenceState}
+            onChange={(e) => (finding.kind === "ground-without-handoff" ? setGroundEvidenceState : setEvidenceState)(e.target.value as PropState)}>
+            {PROP_STATES.map((state) => <option key={state} value={state}>{PROP_STATE_LABELS[state]}</option>)}
+          </select>
+          {finding.kind === "ground-without-handoff" ? <span className="hint">核对上一镜优选图尾格的实际状态；空中/下落中可承接本镜落地</span>
             : <>
-              <select value={evidenceState} onChange={(e) => setEvidenceState(e.target.value as typeof evidenceState)}>
-                <option value="worn">佩戴</option><option value="held">持有</option>
-              </select>
               {finding.currentPreferredAssetId ? <select value={evidencePanel} onChange={(e) => setEvidencePanel(e.target.value as typeof evidencePanel)}>
                 <option value="first">首格</option><option value="transition-1">右上过渡格</option><option value="transition-2">左下过渡格</option>
               </select> : <span className="hint">上一镜尾格</span>}
-              <input value={evidenceHolder} onChange={(e) => setEvidenceHolder(e.target.value)} placeholder="佩戴或持有人物" />
             </>}
+          {["worn", "held"].includes(finding.kind === "ground-without-handoff" ? groundEvidenceState : evidenceState)
+            && <input value={evidenceHolder} onChange={(e) => setEvidenceHolder(e.target.value)} placeholder="佩戴或持有人物" />}
           <input value={evidenceNote} onChange={(e) => setEvidenceNote(e.target.value)} placeholder="填写优选图格位及可见证据" />
-          <button disabled={busy || !evidenceNote.trim() || (finding.kind === "fall-without-origin" && !evidenceHolder.trim())}
+          <button disabled={busy || !evidenceNote.trim() || (["worn", "held"].includes(finding.kind === "ground-without-handoff" ? groundEvidenceState : evidenceState) && !evidenceHolder.trim())}
             onClick={() => void verify(finding)}>记录人工画面核对</button>
         </>}
       </div>

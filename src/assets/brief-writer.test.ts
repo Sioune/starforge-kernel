@@ -13,8 +13,12 @@ const {
   ASSET_BRIEF_OUTPUT_CONTRACT,
   ASSET_BRIEF_OUTPUT_SCHEMA,
   parseAssetBriefOutput,
+  prepareAssetBriefRequest,
+  assetReviewContext,
 } = await import("./brief-writer.ts");
 const { db } = await import("../db.ts");
+const { createDrama } = await import("../domain.ts");
+const { createAssetItem } = await import("./asset-items.ts");
 
 after(() => {
   db.close();
@@ -122,4 +126,35 @@ test("output contract spells out every schema key for non-schema providers", () 
     assert.ok(ASSET_BRIEF_OUTPUT_CONTRACT.includes(`"${key}"`), `输出契约缺少字段 ${key}`);
   }
   assert.ok(ASSET_BRIEF_OUTPUT_CONTRACT.includes("不要自造同义键"));
+});
+
+test("车夫面部完善使用头肩契约，旧工作流说明不污染设计输入", () => {
+  const drama = createDrama({ title: "凤阙九死", description: "古装真人电视剧" });
+  const item = createAssetItem({ dramaId: drama.id, kind: "character", entityCode: "COACHMAN", entityName: "车夫",
+    itemType: "identity-face", title: "车夫面部身份锚点", prompt: "五十岁男性，黑褐短须，左颊浅疤。",
+    specJson: JSON.stringify({ 说明: "由挂载分析自动创建，仅补齐提示词，未触发生图。请人工复核视觉描述后再生成。",
+      continuity: { locks: ["左颊浅疤，不得移到右颊"] }, assetPreparationWorkflow: { status: "brief-required" },
+      autoReview: { brief: { feedback: "必须先人工批准母系统" } } }) });
+  const result = prepareAssetBriefRequest(item.id);
+  assert.ok(result.ok);
+  assert.match(result.request.prompt, /这是面部身份锚点，只展示头部至肩部/);
+  assert.match(result.request.prompt, /缺少母系统仅记为提醒/);
+  assert.match(result.request.prompt, /左颊浅疤，不得移到右颊/);
+  assert.match(result.request.prompt, /项目制作策略/);
+  assert.doesNotMatch(result.request.prompt, /请人工复核视觉描述后再生成/);
+  assert.doesNotMatch(result.request.prompt, /必须先人工批准母系统/);
+  assert.doesNotMatch(result.request.systemPrompt, /输出只用于人工审核/);
+});
+
+test("审核上下文不跨剧，不把未确认草稿或自身当成正式母版", () => {
+  const current = createDrama({ title: "当前古装剧" }), other = createDrama({ title: "另一部科幻剧" });
+  const ownStyle = createAssetItem({ dramaId: current.id, kind: "visual-system", entityCode: "STYLE", entityName: "风格", itemType: "style-master", title: "待建立古风母系统", prompt: "古风" });
+  createAssetItem({ dramaId: other.id, kind: "visual-system", entityCode: "STYLE", entityName: "风格", itemType: "style-master", title: "不应泄漏科幻风格", prompt: "赛博科幻" });
+  assert.deepEqual(assetReviewContext(ownStyle).visualSystems, []);
+  const face = createAssetItem({ dramaId: current.id, kind: "character", entityCode: "FACE", entityName: "车夫", itemType: "identity-face", title: "面部", prompt: "短须" });
+  const context = assetReviewContext(face);
+  assert.equal(context.visualSystems?.length, 1);
+  assert.equal(context.visualSystems?.[0].confirmed, false);
+  assert.equal(context.visualSystems?.[0].title, "待建立古风母系统");
+  assert.equal(context.projectTitle, "当前古装剧");
 });

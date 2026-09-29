@@ -1,10 +1,13 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { ASSET_DIR, fromJson, get, toJson } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Asset, type Shot } from "../domain.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { getKeyframeImageQc, keyframeQcAccepted } from "./keyframe-image-qc.ts";
+import { captureObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type SceneRelationMode = "continuous" | "same-location" | "new-scene" | "review";
 export type SceneRelation = {
@@ -166,16 +169,30 @@ export function setSceneRelation(shotId: string, mode: SceneRelationMode | "auto
   return sceneRelation(shotId);
 }
 
-export function lastPanelReference(asset: Asset): string {
+/** Read-only previews must never start ffmpeg or manufacture a reference file. */
+export function existingLastPanelReference(asset: Asset): string | undefined {
+  const output = join(ASSET_DIR, "scene-handoff", `${asset.sha256 || asset.id}-last.jpg`);
+  return existsSync(output) ? output : undefined;
+}
+
+/** Explicit generation preparation; publish the cache only after ffmpeg has completed. */
+export async function lastPanelReference(asset: Asset): Promise<string> {
   if (!asset.path || !existsSync(asset.path)) throw new Error("上一镜优选关键帧文件不存在");
   const directory = join(ASSET_DIR, "scene-handoff");
-  mkdirSync(directory, { recursive: true });
   const output = join(directory, `${asset.sha256 || asset.id}-last.jpg`);
   if (existsSync(output)) return output;
-  const result = spawnSync(FFMPEG_EXECUTABLE, [
-    "-hide_banner", "-loglevel", "error", "-i", asset.path,
-    "-vf", "crop=iw/2:ih/2:iw/2:ih/2", "-frames:v", "1", "-q:v", "2", "-y", output,
-  ], { encoding: "utf8", windowsHide: true, timeout: 90_000 });
-  if (result.status !== 0 || !existsSync(output)) throw new Error(`无法提取上一镜 Last：${result.stderr || "FFmpeg 失败"}`);
-  return output;
+  return withMediaWork("scene-handoff", asset.id, output, async (progress) => {
+    await mkdir(directory, { recursive: true });
+    const temporary = join(directory, `${randomUUID()}.jpg`);
+    try {
+      progress("裁取上一镜 Last");
+      await captureObservedProcess(FFMPEG_EXECUTABLE, [
+        "-hide_banner", "-loglevel", "error", "-i", asset.path,
+        "-vf", "crop=iw/2:ih/2:iw/2:ih/2", "-frames:v", "1", "-q:v", "2", "-y", temporary,
+      ], { timeoutMs: 90_000 });
+      if (!existsSync(temporary)) throw new Error("无法提取上一镜 Last：FFmpeg 没有输出图片");
+      await rename(temporary, output);
+      return output;
+    } finally { await rm(temporary, { force: true }); }
+  });
 }

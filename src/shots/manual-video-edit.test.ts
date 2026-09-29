@@ -33,11 +33,11 @@ test("人工精剪只接受本镜视频，并阻止重复在途提交", async ()
   writeFileSync(path, "video-placeholder");
   const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
     path, bytes: 17, width: 320, height: 240, durationMs: 2000, sha256: "source-1" });
-  assert.throws(() => queueManualVideoEdit(other.id, [{ assetId: asset.id, startMs: 0, endMs: 1000 }]), /不属于当前分镜/);
-  assert.throws(() => queueManualVideoEdit(shot.id, [{ assetId: asset.id, startMs: 1000, endMs: 1000 }]), /至少保留/);
-  const edit = queueManualVideoEdit(shot.id, [{ assetId: asset.id, startMs: 100, endMs: 900 }]);
+  await assert.rejects(queueManualVideoEdit(other.id, [{ assetId: asset.id, startMs: 0, endMs: 1000 }]), /不属于当前分镜/);
+  await assert.rejects(queueManualVideoEdit(shot.id, [{ assetId: asset.id, startMs: 1000, endMs: 1000 }]), /至少保留/);
+  const edit = await queueManualVideoEdit(shot.id, [{ assetId: asset.id, startMs: 100, endMs: 900 }]);
   assert.equal(edit.status, "queued");
-  assert.throws(() => queueManualVideoEdit(shot.id, [{ assetId: asset.id, startMs: 0, endMs: 1000 }]), /已有精剪/);
+  await assert.rejects(queueManualVideoEdit(shot.id, [{ assetId: asset.id, startMs: 0, endMs: 1000 }]), /已有精剪/);
   const response = await api.request(`/shots/${shot.id}/manual-video-edits/${edit.id}`);
   assert.equal(response.status, 200);
   assert.equal((await response.json() as { edit: { id: string } }).edit.id, edit.id);
@@ -73,7 +73,7 @@ test("多条候选按人工区间合成，兼容无声与异画幅，结果不�
     { assetId: second.id, startMs: 300, endMs: 1100 },
     { assetId: first.id, startMs: 1000, endMs: 1600 },
   ];
-  const edit = queueManualVideoEdit(shot.id, plan);
+  const edit = await queueManualVideoEdit(shot.id, plan);
   assert.equal(await tickManualVideoEdits(), true);
   const done = getManualVideoEdit(edit.id)!;
   assert.equal(done.status, "succeeded", done.errorText);

@@ -1,4 +1,5 @@
 import type { RecapTemplate, RecapTemplateId } from "../../src/shared/recap-template.ts";
+import type { PropState } from "../../src/shots/prop-state-evidence.ts";
 const base = "";
 
 const getCache = new Map<string, { expiresAt: number; value: unknown }>();
@@ -139,6 +140,13 @@ export type EpisodePipeline = {
   message: string;
   error: { code: string; message: string } | null;
   activeJobId: string | null;
+  shotCheckpoints?: Array<{
+    id: string; shotId: string; shotCode: string; status: string; stage: string; stageLabel: string;
+    activeJobId: string | null; message: string; progress: number;
+    error: { code: string; message: string } | null;
+    dependencyWait: { shotId: string; reason: string } | null;
+    recoveryIssues: Array<{ key: string; status: string; message: string; nextCheckAt?: string }>;
+  }>;
   skippedTasks: Array<{
     targetId: string;
     label: string;
@@ -258,7 +266,7 @@ export type PropContinuityLedger = {
   propName: string; sourceScriptMentioned: boolean;
   entries: Array<{ shotId: string; shotCode: string; confirmedShotMentioned: boolean;
     keyframePromptMentioned: boolean; videoPromptMentioned: boolean; preferredAssetId: string | null;
-    states: Array<{ propName: string; state: "worn" | "held" | "visible" | "on-ground" | "absent";
+    states: Array<{ propName: string; state: PropState;
       holder: string; panel: "first" | "transition-1" | "transition-2" | "last";
       note: string; checkedAt: string; active: boolean }> }>;
 };
@@ -709,7 +717,7 @@ export type ResplitPlan = {
   };
 };
 export type CodexResplitTask = {
-  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  status: "queued" | "running" | "retrying" | "succeeded" | "failed" | "cancelled" | "pending";
   job: Job;
   plan?: ResplitPlan;
   options?: { minSeconds: number; maxSeconds: number; targetSeconds: number; narrativeEnhancement?: boolean };
@@ -717,7 +725,7 @@ export type CodexResplitTask = {
   error?: { code: string; message: string; detail?: string[] } | null;
 };
 export type CodexMountTask = {
-  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  status: "queued" | "running" | "retrying" | "succeeded" | "failed" | "cancelled" | "pending";
   job: Job;
   plan?: EpisodeMountPlan;
   note?: string;
@@ -1083,7 +1091,7 @@ export const api = {
   propContinuity: (shotId: string) => call<{ findings: PropContinuityFinding[]; ledger: PropContinuityLedger[] }>("GET", `/api/shots/${shotId}/prop-continuity`),
   propRemovalPreview: (shotId: string, propName: string) => call<{ plan: PropRemovalPlan }>("GET", `/api/shots/${shotId}/prop-continuity/removal?propName=${encodeURIComponent(propName)}`),
   applyPropRemoval: (shotId: string, propName: string, fingerprint: string) => call<{ plan: PropRemovalPlan }>("POST", `/api/shots/${shotId}/prop-continuity/removal`, { propName, fingerprint }),
-  verifyPropState: (shotId: string, input: { propName: string; state: "worn" | "held" | "visible" | "on-ground" | "absent";
+  verifyPropState: (shotId: string, input: { propName: string; state: PropState;
     holder?: string; assetId: string; panel: "first" | "transition-1" | "transition-2" | "last"; note: string }) =>
     call<{ evidence: unknown }>("POST", `/api/shots/${shotId}/prop-continuity/verify`, input),
   mountPreview: (episodeId: string, body: { profileId?: string } = {}) =>
@@ -1091,7 +1099,7 @@ export const api = {
   queueCodexMount: (episodeId: string, body: { profileId?: string }) =>
     call<{ job: Job }>("POST", `/api/episodes/${episodeId}/mount-assets/codex`, body),
   codexMountTask: (episodeId: string, jobId: string) =>
-    call<CodexMountTask>("GET", `/api/episodes/${episodeId}/mount-assets/codex/${jobId}`),
+    call<CodexMountTask>("POST", `/api/episodes/${episodeId}/mount-assets/codex/${jobId}`),
   mountApply: (episodeId: string, plan: EpisodeMountPlan) =>
     call<{ result: { createdItems: number; addedRefs: number; createdUids: string[]; skipped: { shotCode: string; name: string; reason: string }[] } }>(
       "POST", `/api/episodes/${episodeId}/mount-assets/apply`, { plan },
@@ -1103,7 +1111,7 @@ export const api = {
   queueCodexPrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
     call<{ job: Job }>("POST", `/api/shots/${shotId}/write-prompt/codex`, { target, profileId, videoModel, videoProfileId }),
   codexPromptTask: (shotId: string, jobId: string) =>
-    call<CodexPromptTask>("GET", `/api/shots/${shotId}/write-prompt/codex/${jobId}`),
+    call<CodexPromptTask>("POST", `/api/shots/${shotId}/write-prompt/codex/${jobId}`),
   retryVideoPromptAudit: (shotId: string, jobId: string) =>
     call<{ job: Job; note?: string }>("POST", `/api/shots/${shotId}/write-prompt/codex/${jobId}/retry-audit`),
   addShotAssetRef: (shotId: string, body: { itemId: string; role: string }) =>
@@ -1266,7 +1274,7 @@ export const api = {
   queueCodexResplit: (episodeId: string, body: { minSeconds: number; maxSeconds: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
     call<{ job: Job }>("POST", `/api/episodes/${episodeId}/resplit/codex`, body),
   codexResplitTask: (episodeId: string, jobId: string) =>
-    call<CodexResplitTask>("GET", `/api/episodes/${episodeId}/resplit/codex/${jobId}`),
+    call<CodexResplitTask>("POST", `/api/episodes/${episodeId}/resplit/codex/${jobId}`),
   resplitApply: (episodeId: string, body: {
     minSeconds: number; maxSeconds: number; targetSeconds?: number;
     profileId?: string; narrativeEnhancement?: boolean; plan?: ResplitPlan; force?: boolean;
@@ -1324,7 +1332,7 @@ export const api = {
       | { mode: "background"; job: Job }
     >("POST", `/api/asset-items/${id}/design-brief`, { profileId, autoApprove: true }),
   assetBriefTask: (id: string, jobId: string) =>
-    call<AssetBriefTask>("GET", `/api/asset-items/${id}/design-brief/${jobId}`),
+    call<AssetBriefTask>("POST", `/api/asset-items/${id}/design-brief/${jobId}`),
   approveAssetItem: (id: string, assetId: string) =>
     call<{ item: AssetItem }>("POST", `/api/asset-items/${id}/approve`, { assetId }),
   unapproveAssetItem: (id: string, reason: string) =>

@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { spawn, spawnSync } from "node:child_process";
 import { createReadStream, existsSync } from "node:fs";
 import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
@@ -7,6 +6,8 @@ import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
 import { all, ensureProjectDirectories, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { createShotAsset, getAsset, getDrama, getEpisode, getShot, listAssets, type Asset } from "../domain.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
+import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
+import { withMediaWork } from "../runtime/media-work.ts";
 
 export type ManualVideoSegment = { assetId: string; startMs: number; endMs: number };
 export type ManualVideoEditStatus = "queued" | "running" | "succeeded" | "failed";
@@ -61,14 +62,11 @@ export function listManualVideoEdits(shotId: string, limit = 20): ManualVideoEdi
   ).map(toEdit);
 }
 
-function probeVideo(path: string): { width: number; height: number; durationMs: number; hasAudio: boolean } {
-  const result = spawnSync(FFPROBE_EXECUTABLE, [
-    "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration", "-of", "json", path,
-  ], { encoding: "utf8", windowsHide: true, timeout: 30_000 });
-  if (result.error || result.status !== 0) {
-    throw new ManualVideoEditError("VIDEO_PROBE_FAILED", `无法读取视频：${result.error?.message || result.stderr?.trim() || path}`, 422);
-  }
+async function probeVideo(path: string): Promise<{ width: number; height: number; durationMs: number; hasAudio: boolean }> {
   try {
+  const result = await captureObservedProcess(FFPROBE_EXECUTABLE, [
+    "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration", "-of", "json", path,
+  ], { timeoutMs: 30_000 });
     const parsed = JSON.parse(result.stdout || "{}") as {
       streams?: { codec_type?: string; width?: number; height?: number }[];
       format?: { duration?: string };
@@ -79,18 +77,19 @@ function probeVideo(path: string): { width: number; height: number; durationMs: 
     const durationMs = Math.round(Number(parsed.format?.duration ?? 0) * 1000);
     if (!(width > 0 && height > 0 && durationMs > 0)) throw new Error("缺少有效画面或时长");
     return { width, height, durationMs, hasAudio: Boolean(parsed.streams?.some((stream) => stream.codec_type === "audio")) };
-  } catch {
-    throw new ManualVideoEditError("VIDEO_PROBE_FAILED", "视频媒体信息无效，无法精剪", 422);
+  } catch (error) {
+    throw new ManualVideoEditError("VIDEO_PROBE_FAILED", `视频媒体信息无效，无法精剪：${error instanceof Error ? error.message : String(error)}`, 422);
   }
 }
 
-function validateSegments(shotId: string, input: unknown): ManualVideoSegment[] {
+async function validateSegments(shotId: string, input: unknown): Promise<ManualVideoSegment[]> {
   if (!Array.isArray(input) || input.length < 1 || input.length > 12) {
     throw new ManualVideoEditError("SEGMENTS_INVALID", "请选择 1–12 段保留区间");
   }
   const candidates = new Map(listAssets(shotId).filter((asset) => asset.kind === "video").map((asset) => [asset.id, asset]));
   let totalMs = 0;
-  const segments = input.map((value, index) => {
+  const segments: ManualVideoSegment[] = [];
+  for (const [index, value] of input.entries()) {
     const raw = value as Partial<ManualVideoSegment> | null;
     const assetId = typeof raw?.assetId === "string" ? raw.assetId : "";
     const startMs = Number(raw?.startMs);
@@ -102,21 +101,21 @@ function validateSegments(shotId: string, input: unknown): ManualVideoSegment[] 
     if (!Number.isInteger(startMs) || !Number.isInteger(endMs) || startMs < 0 || endMs - startMs < 200) {
       throw new ManualVideoEditError("SEGMENT_RANGE_INVALID", `第 ${index + 1} 段须至少保留 0.2 秒，起止时间以毫秒计`);
     }
-    const durationMs = asset.durationMs ?? probeVideo(asset.path).durationMs;
+    const durationMs = asset.durationMs ?? (await probeVideo(asset.path)).durationMs;
     if (endMs > durationMs + 100) {
       throw new ManualVideoEditError("SEGMENT_OUT_OF_BOUNDS", `第 ${index + 1} 段终点超过源视频时长`, 422);
     }
     totalMs += endMs - startMs;
-    return { assetId, startMs, endMs };
-  });
+    segments.push({ assetId, startMs, endMs });
+  }
   if (totalMs > 120_000) throw new ManualVideoEditError("EDIT_TOO_LONG", "合成时长最多 120 秒");
   return segments;
 }
 
-export function queueManualVideoEdit(shotId: string, input: unknown): ManualVideoEdit {
+export async function queueManualVideoEdit(shotId: string, input: unknown): Promise<ManualVideoEdit> {
   const shot = getShot(shotId);
   if (!shot) throw new ManualVideoEditError("SHOT_NOT_FOUND", "分镜不存在", 404);
-  const segments = validateSegments(shotId, input);
+  const segments = await validateSegments(shotId, input);
   const active = get<{ id: string }>(
     "SELECT id FROM shot_video_edits WHERE shot_id=? AND status IN ('queued','running') LIMIT 1", shotId,
   );
@@ -147,25 +146,8 @@ function safeWorkDir(dramaId: string, editId: string): string {
 }
 
 function ffmpeg(args: string[], timeoutMs = 180_000): Promise<void> {
-  return new Promise((resolveDone, rejectDone) => {
-    const child = spawn(FFMPEG_EXECUTABLE, ["-hide_banner", "-nostdin", "-loglevel", "error", "-y", ...args], {
-      windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
-    });
-    let stderr = "";
-    let finished = false;
-    const timer = setTimeout(() => child.kill(), timeoutMs);
-    child.stderr?.on("data", (chunk) => { stderr = (stderr + String(chunk)).slice(-8000); });
-    child.on("error", (error) => {
-      if (finished) return;
-      finished = true; clearTimeout(timer); rejectDone(error);
-    });
-    child.on("close", (code) => {
-      if (finished) return;
-      finished = true; clearTimeout(timer);
-      if (code === 0) resolveDone();
-      else rejectDone(new Error(`FFmpeg 退出码 ${code ?? "未知"}：${stderr.trim() || "转换失败或超时"}`));
-    });
-  });
+  return runObservedProcess(FFMPEG_EXECUTABLE, ["-hide_banner", "-nostdin", "-loglevel", "error", "-progress", "pipe:1", "-y", ...args],
+    { timeoutMs, idleTimeoutMs: 60_000 });
 }
 
 async function fileSha256(path: string): Promise<string> {
@@ -187,16 +169,17 @@ async function renderEdit(edit: ManualVideoEdit): Promise<Asset> {
   const existing = getAsset(edit.outputAssetId);
   if (existing && existing.shotId === shot.id && existing.kind === "video" && existsSync(existing.path)) return existing;
 
-  const segments = validateSegments(shot.id, edit.segments);
-  const sources = segments.map((segment) => {
+  const segments = await validateSegments(shot.id, edit.segments);
+  const sources: { asset: Asset; media: Awaited<ReturnType<typeof probeVideo>> }[] = [];
+  for (const segment of segments) {
     const asset = getAsset(segment.assetId)!;
-    return { asset, media: probeVideo(asset.path) };
-  });
+    sources.push({ asset, media: await probeVideo(asset.path) });
+  }
   const first = sources[0]!.media;
   const scale = Math.min(1, 1920 / Math.max(first.width, first.height));
   const width = Math.max(2, Math.round(first.width * scale / 2) * 2);
   const height = Math.max(2, Math.round(first.height * scale / 2) * 2);
-  const workDir = safeWorkDir(drama.id, edit.id);
+  const workDir = safeWorkDir(drama.id, `${edit.id}_${newId("attempt")}`);
   await mkdir(workDir, { recursive: true });
   try {
     const list: string[] = [];
@@ -226,7 +209,7 @@ async function renderEdit(edit: ManualVideoEdit): Promise<Asset> {
     await writeFile(listPath, list.join("\n") + "\n", "utf8");
     progress(edit.id, "合并片段并校验成片");
     await ffmpeg(["-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", tempOutput], 120_000);
-    const media = probeVideo(tempOutput);
+    const media = await probeVideo(tempOutput);
     const expectedMs = segments.reduce((sum, segment) => sum + segment.endMs - segment.startMs, 0);
     if (Math.abs(media.durationMs - expectedMs) > Math.max(1200, segments.length * 180)) {
       throw new Error(`成片时长 ${media.durationMs}ms 与计划 ${expectedMs}ms 偏差过大`);
@@ -242,6 +225,10 @@ async function renderEdit(edit: ManualVideoEdit): Promise<Asset> {
     await mkdir(dirname(destination), { recursive: true });
     await rename(tempOutput, destination);
     try {
+      const current = getManualVideoEdit(edit.id);
+      if (current?.status !== "running" || current.startedAt !== edit.startedAt || JSON.stringify(current.segments) !== JSON.stringify(edit.segments)
+        || !getShot(shot.id) || sources.some(({ asset }) => getAsset(asset.id)?.path !== asset.path))
+        throw new Error("MANUAL_EDIT_INPUT_CHANGED：精剪期间任务或素材已变化，旧结果不会回写");
       return createShotAsset({
         id: edit.outputAssetId, dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
         path: destination, bytes, width: media.width, height: media.height, durationMs: media.durationMs, sha256: digest,
@@ -259,18 +246,20 @@ async function renderEdit(edit: ManualVideoEdit): Promise<Asset> {
 export async function tickManualVideoEdits(): Promise<boolean> {
   const row = get<EditRow>("SELECT * FROM shot_video_edits WHERE status='queued' ORDER BY created_at ASC LIMIT 1");
   if (!row) return false;
+  const startedAt = nowIso();
   const claimed = run(
     "UPDATE shot_video_edits SET status='running', progress_text='准备片段', started_at=?, updated_at=? WHERE id=? AND status='queued'",
-    nowIso(), nowIso(), row.id,
+    startedAt, nowIso(), row.id,
   );
   if (!claimed.changes) return false;
   try {
-    const asset = await renderEdit(toEdit(row));
+    const asset = await withMediaWork("manual-video-edit", row.shot_id ?? row.id, row.segments_json,
+      async (mark) => { mark("按人工清单精剪与合并"); return renderEdit(toEdit({ ...row, status: "running", started_at: startedAt })); });
     run(`UPDATE shot_video_edits SET status='succeeded', output_asset_id=?, progress_text='已生成候选，等待人工预览和优选',
-      error_text='', finished_at=?, updated_at=? WHERE id=?`, asset.id, nowIso(), nowIso(), row.id);
+      error_text='', finished_at=?, updated_at=? WHERE id=? AND status='running' AND started_at=?`, asset.id, nowIso(), nowIso(), row.id, startedAt);
   } catch (error) {
-    run(`UPDATE shot_video_edits SET status='failed', error_text=?, progress_text='精剪失败', finished_at=?, updated_at=? WHERE id=?`,
-      error instanceof Error ? error.message.slice(0, 2000) : String(error).slice(0, 2000), nowIso(), nowIso(), row.id);
+    run(`UPDATE shot_video_edits SET status='failed', error_text=?, progress_text='精剪失败', finished_at=?, updated_at=? WHERE id=? AND status='running' AND started_at=?`,
+      error instanceof Error ? error.message.slice(0, 2000) : String(error).slice(0, 2000), nowIso(), nowIso(), row.id, startedAt);
   }
   return true;
 }

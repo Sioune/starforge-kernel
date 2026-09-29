@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, afterEach, test } from "node:test";
 
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-pipeline-mode-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
@@ -17,7 +17,16 @@ const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import(
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
-const { getEpisodePipeline, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, submittedJimengJobWithoutVideo, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, getPipelineExecutionSnapshot, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, submittedJimengJobWithoutVideo, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+
+afterEach(async () => {
+  // Media work now yields to other lanes. Never close the shared fixture database
+  // or let the next test dispatch old fixtures while a previous tick is unwinding.
+  run("UPDATE episode_pipelines SET status='paused' WHERE status='running'");
+  for (let attempt = 0; attempt < 500 && getPipelineExecutionSnapshot().lanes.some((lane) => lane.active); attempt++)
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(getPipelineExecutionSnapshot().lanes.every((lane) => !lane.active), "all local pipeline ticks must settle before test teardown");
+});
 
 after(() => {
   db.close();
@@ -481,7 +490,7 @@ test("独立总装按最新优选视频反复启动，并锁定为 assembly scop
   assert.throws(() => startAssemblyAutomation(episode.id), /仍有自动化在运行/);
 });
 
-test("导演未执行建议必须逐项决定，否则不能进入总装 QC；决定后安全续跑", () => {
+test("导演未执行建议必须逐项决定，否则不能进入总装 QC；决定后安全续跑", async () => {
   const { drama, episode, shot } = fixture("总装导演待处理闸门测试");
   const path = join(testDataDir, "director-gate.mp4");
   writeFileSync(path, "video");
@@ -489,7 +498,7 @@ test("导演未执行建议必须逐项决定，否则不能进入总装 QC；�
     path, bytes: 5, durationMs: 10_000, sha256: "director-gate" });
   selectAsset(shot.id, asset.id);
   startAssemblyAutomation(episode.id);
-  const created = createAssemblyFromEpisode(episode.id);
+  const created = await createAssemblyFromEpisode(episode.id);
   assert.equal(created.ok, true);
   if (!created.ok) return;
   const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", created.assembly.id)!.edl_json;
@@ -507,7 +516,7 @@ test("导演未执行建议必须逐项决定，否则不能进入总装 QC；�
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });
 
-test("人工修改总装后旧导演决策失效并重新审片", () => {
+test("人工修改总装后旧导演决策失效并重新审片", async () => {
   const { drama, episode, shot } = fixture("总装导演修改重审测试");
   const path = join(testDataDir, "director-recheck.mp4");
   writeFileSync(path, "video");
@@ -515,7 +524,7 @@ test("人工修改总装后旧导演决策失效并重新审片", () => {
     path, bytes: 5, durationMs: 10_000, sha256: "director-recheck" });
   selectAsset(shot.id, asset.id);
   startAssemblyAutomation(episode.id);
-  const created = createAssemblyFromEpisode(episode.id);
+  const created = await createAssemblyFromEpisode(episode.id);
   assert.equal(created.ok, true);
   if (!created.ok) return;
   const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", created.assembly.id)!.edl_json;
@@ -527,7 +536,7 @@ test("人工修改总装后旧导演决策失效并重新审片", () => {
   const clips = created.assembly.clips.map((clip) => ({ id: clip.id, shotId: clip.shotId, assetId: clip.assetId,
     sourceInMs: clip.sourceInMs, sourceOutMs: clip.sourceOutMs, transitionIn: clip.transitionIn,
     audioEnabled: clip.audioEnabled, speed: clip.speed + 0.05 }));
-  assert.equal(saveAssembly(created.assembly.id, { clips }).ok, true);
+  assert.equal((await saveAssembly(created.assembly.id, { clips })).ok, true);
   const resumed = resumeEpisodePipeline(episode.id);
   assert.equal(resumed?.stage, "director-review");
   assert.equal(resumed?.directorReview, null);
@@ -543,7 +552,7 @@ test("自动导演返工缺关键帧时保留原视频并继续总装，明确�
     path, bytes: 5, durationMs: 10_000, sha256: "director-regeneration-original" });
   selectAsset(shot.id, original.id);
   startAssemblyAutomation(episode.id);
-  const created = createAssemblyFromEpisode(episode.id);
+  const created = await createAssemblyFromEpisode(episode.id);
   assert.equal(created.ok, true);
   if (!created.ok) return;
   run("UPDATE episode_pipelines SET status='running',stage='director-review',state_json=? WHERE episode_id=?",
@@ -580,7 +589,7 @@ test("自动导演返工成功后优选新视频并写入总装，保留原片�
   selectAsset(shot.id, original.id);
   selectAsset(shot.id, keyframe.id);
   startAssemblyAutomation(episode.id);
-  const created = createAssemblyFromEpisode(episode.id);
+  const created = await createAssemblyFromEpisode(episode.id);
   assert.equal(created.ok, true);
   if (!created.ok) return;
   run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
@@ -604,7 +613,7 @@ test("自动导演返工成功后优选新视频并写入总装，保留原片�
     const resumed = resumeEpisodePipeline(episode.id);
     assert.equal(resumed?.stage, "director-review");
     assert.equal(resumed?.activeJobId, "job_director_mock");
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 100 && getEpisodePipeline(episode.id)?.stage === "director-review"; attempt++) {
       await tickEpisodePipelines("http://127.0.0.1:0");
       await new Promise((resolve) => setTimeout(resolve, 20));
     }

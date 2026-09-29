@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync } from "node:fs";
-import { spawnSync } from "node:child_process";
-import { basename, join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import type {
   AdapterContext,
   AdapterResult,
@@ -9,8 +9,10 @@ import type {
   WorkerRequest,
 } from "../types.ts";
 import { ASSET_DIR, ROOT } from "../../db.ts";
-import { assetPath, cfg, cfgNumber, downloadBytesWithRetry, fetchOpenAiModelList, joinUrl, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
+import { assetPath, cfg, cfgNumber, downloadBytesWithRetry, fetchOpenAiModelList, joinUrl, mimeForPath, sha256Hex } from "./shared.ts";
 import { FFPROBE_EXECUTABLE, PYTHON_EXECUTABLE } from "../../system-tools.ts";
+import { captureObservedProcess } from "../../runtime/process-watchdog.ts";
+import { withMediaWork } from "../../runtime/media-work.ts";
 
 const DEFAULT_BASE = "https://ark.cn-beijing.volces.com/api/v3";
 
@@ -18,9 +20,9 @@ const DEFAULT_BASE = "https://ark.cn-beijing.volces.com/api/v3";
  * 读取真实视频时长，而不是用配置里猜一个默认值。
  * 分镜本身有规划时长，但供应商实际产出多少要量了才算数。
  */
-function probeVideo(filePath: string): { durationMs?: number; width?: number; height?: number } {
+async function probeVideo(filePath: string, signal?: AbortSignal): Promise<{ durationMs?: number; width?: number; height?: number }> {
   try {
-    const result = spawnSync(
+    const result = await captureObservedProcess(
       FFPROBE_EXECUTABLE,
       [
         "-v", "error",
@@ -30,7 +32,7 @@ function probeVideo(filePath: string): { durationMs?: number; width?: number; he
         "-of", "json",
         filePath,
       ],
-      { encoding: "utf8", windowsHide: true, timeout: 20000 },
+      { timeoutMs: 20_000, signal },
     );
     const parsed = JSON.parse(result.stdout ?? "{}") as {
       streams?: { width?: number; height?: number }[];
@@ -157,16 +159,17 @@ function privacyContentIndexes(text: string): number[] {
   return [...new Set(indexes)];
 }
 
-function buildEnhancedPrivacyImage(sourcePath: string, level: number, dataDir = ASSET_DIR): { ok: true; path: string } | { ok: false; error: string } {
+async function buildEnhancedPrivacyImage(sourcePath: string, level: number, dataDir = ASSET_DIR, signal?: AbortSignal): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
   const outputDir = join(dataDir, "privacy-fallback");
   mkdirSync(outputDir, { recursive: true });
   const outputPath = join(outputDir, `${Date.now()}-${basename(sourcePath)}`);
   const script = join(ROOT, "scripts", "privacy-mask-enhanced.py");
-  const result = spawnSync(
+  let result: { stdout: string; stderr: string };
+  try { result = await captureObservedProcess(
     PYTHON_EXECUTABLE,
     [script, sourcePath, outputPath, "--level", String(level)],
-    { cwd: ROOT, encoding: "utf8", timeout: 60_000, windowsHide: true },
-  );
+    { cwd: ROOT, timeoutMs: 60_000, signal },
+  ); } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
   const lastLine = (result.stdout ?? "").trim().split(/\r?\n/).filter(Boolean).pop() ?? "";
   let parsed: { ok?: boolean; error?: string; variant?: string; remainingFaces?: number } = {};
   try {
@@ -174,7 +177,7 @@ function buildEnhancedPrivacyImage(sourcePath: string, level: number, dataDir = 
   } catch {
     return { ok: false, error: (result.stderr || result.stdout || "增强遮罩没有返回合法结果").trim() };
   }
-  if (result.status !== 0 || parsed.ok !== true) {
+  if (parsed.ok !== true) {
     return { ok: false, error: parsed.error || (result.stderr || "增强遮罩失败").trim() };
   }
   return { ok: true, path: outputPath };
@@ -247,7 +250,9 @@ async function submit(
       const previousAttempt = enhancementAttempts.get(item.refIndex);
       const originalPath = previousAttempt?.originalPath ?? flagged.path;
       const nextLevel = (previousAttempt?.level ?? 0) + 1;
-      const enhanced = buildEnhancedPrivacyImage(originalPath, nextLevel, ctx.dataDir);
+      const enhanced = await withMediaWork("ark-reference-preparation", ctx.jobId ?? originalPath, `${originalPath}:${nextLevel}`,
+        async (progress) => { progress("处理通道参考图副本"); return buildEnhancedPrivacyImage(originalPath, nextLevel, ctx.dataDir, ctx.signal); });
+      if (ctx.signal.aborted) return { ok: false, error: { code: "ARK_CANCELLED", message: "任务已取消，未继续提交", retryable: false } };
       if (!enhanced.ok) {
         ctx.log("方舟隐私审核拦截后的增强遮罩失败", { contentIndex: item.contentIndex, error: enhanced.error });
         continue;
@@ -370,9 +375,20 @@ async function poll(
     };
   }
   const bytes = downloaded.bytes;
-  const path2 = saveBytes(assetPath(ctx.dataDir, ctx.profile.id, ".mp4"), bytes);
+  const path2 = assetPath(ctx.dataDir, ctx.jobId ?? ctx.profile.id, ".mp4");
+  await mkdir(dirname(path2), { recursive: true });
+  await writeFile(path2, bytes);
   // 时长与分辨率都以实际文件为准，不用请求参数猜
-  const probed = probeVideo(path2);
+  const probed = await withMediaWork("video-download-probe", ctx.jobId ?? taskId, path2,
+    async (progress) => {
+      progress("核验方舟原文件尺寸时长");
+      const media = await probeVideo(path2, ctx.signal);
+      if (!media.width || !media.height || !media.durationMs) throw new Error("原文件没有有效视频元信息");
+      return media;
+    }).catch(() => ({} as Awaited<ReturnType<typeof probeVideo>>));
+  if (ctx.signal.aborted) return { ok: false, error: { code: "ARK_CANCELLED", message: "任务已取消，原文件保留但不写入成果", retryable: false } };
+  if (!probed.width || !probed.height || !probed.durationMs)
+    return { ok: false, error: { code: "VIDEO_METADATA_FAILED", message: "方舟原文件无法读取有效视频尺寸/时长，请回收原任务，不得重新付费提交", retryable: true } };
   ctx.log("视频已落盘", { path: path2, bytes: bytes.byteLength, ...probed });
   return {
     ok: true,

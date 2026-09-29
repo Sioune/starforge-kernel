@@ -175,12 +175,13 @@ test("优选接口失败只重试原片，保留指针与产物，不能泛化�
   const pipeline = getEpisodePipeline(f.episode.id)!;
   assert.equal(pipeline.status, "running");
   assert.match(pipeline.message, /原视频保留/);
-  const state = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", f.episode.id)!.state_json);
+  const node = getEpisodePipeline(f.episode.id)!.shotCheckpoints.find((item) => item.shotId === f.shot.id)!;
+  const state = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_shot_pipelines WHERE id=?", node.id)!.state_json);
   assert.equal(state.pendingVideoIdentityQcAssetId, f.asset.id);
   assert.equal(state.skippedTasks, undefined);
   assert.equal(state.retryAttempts[`generate-videos:video:${f.shot.id}`].attempts, 1);
   state.videoSelectionRetryAt = new Date(0).toISOString();
-  run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson(state), f.episode.id);
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(state), node.id);
   await withSelectionOnly(async () => { await pipelineTick(); });
   assert.equal(selectedAssets(f.shot.id, "video")?.id, f.asset.id);
   stop(f.episode.id);

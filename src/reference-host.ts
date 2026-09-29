@@ -1,11 +1,12 @@
-import { mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import { fromJson, get, nowIso, run, toJson } from "./db.ts";
 import { DATA_DIR, ROOT } from "./db.ts";
 import { mimeForPath } from "./providers/adapters/shared.ts";
 import { PYTHON_EXECUTABLE } from "./system-tools.ts";
+import { captureObservedProcess, ProcessWatchdogError } from "./runtime/process-watchdog.ts";
+import { withMediaWork } from "./runtime/media-work.ts";
 
 /**
  * 参考图外链（图床）
@@ -143,7 +144,9 @@ async function prepareUploadCopy(
   originalMime: string,
   originalFilename: string,
   log: Logger,
+  signal?: AbortSignal,
 ): Promise<{ bytes: Buffer; filename: string; mime: string; optimized: boolean }> {
+  if (signal?.aborted) throw new ProcessWatchdogError("PROCESS_CANCELLED", "参考图准备已取消");
   const ext = extname(filePath).toLowerCase();
   const alreadySmallJpeg = (ext === ".jpg" || ext === ".jpeg") && originalBytes.length <= UPLOAD_OPTIMIZE_THRESHOLD;
   if (alreadySmallJpeg) {
@@ -167,24 +170,29 @@ async function prepareUploadCopy(
   }
 
   try {
+    await withMediaWork("reference-upload-copy", outputPath, digest, async (progress) => {
     await mkdir(UPLOAD_CACHE_DIR, { recursive: true });
-    const python = PYTHON_EXECUTABLE;
-    const result = spawnSync(
-      python,
+    const temporary = join(UPLOAD_CACHE_DIR, `${digest}-${randomBytes(8).toString("hex")}.jpg`);
+    try {
+    progress("生成轻量上传副本");
+    await captureObservedProcess(
+      PYTHON_EXECUTABLE,
       [
         join(ROOT, "scripts", "prepare-reference-upload.py"),
         filePath,
-        outputPath,
+        temporary,
         "--max-dim",
         String(UPLOAD_MAX_DIM),
         "--quality",
         String(UPLOAD_JPEG_QUALITY),
       ],
-      { cwd: ROOT, encoding: "utf8", timeout: 60_000, windowsHide: true },
+      { cwd: ROOT, timeoutMs: 60_000, signal },
     );
-    if (result.status !== 0) {
-      throw new Error((result.stderr || result.stdout || "图片压缩脚本执行失败").trim());
-    }
+    if (!(await stat(temporary)).size) throw new Error("图片压缩结果为空");
+    await rename(temporary, outputPath);
+    } finally { await rm(temporary, { force: true }); }
+    });
+    if (signal?.aborted) throw new ProcessWatchdogError("PROCESS_CANCELLED", "参考图准备已取消");
     const optimizedBytes = await readFile(outputPath);
     if (optimizedBytes.length === 0) throw new Error("图片压缩结果为空");
     // 极端情况下压缩反而更大，此时保留原图更稳妥。
@@ -199,6 +207,7 @@ async function prepareUploadCopy(
     });
     return { bytes: optimizedBytes, filename: `${digest}.jpg`, mime: "image/jpeg", optimized: true };
   } catch (error) {
+    if (error instanceof ProcessWatchdogError) throw error;
     log("参考图轻量副本生成失败，将回退原图上传", { error: String(error) });
     return { bytes: originalBytes, filename: originalFilename, mime: originalMime, optimized: false };
   }
@@ -215,14 +224,16 @@ export type PreparedReferenceImage =
 export async function prepareReferenceImage(
   filePath: string,
   log: Logger = () => {},
+  signal?: AbortSignal,
 ): Promise<PreparedReferenceImage> {
   try {
     const originalBytes = await readFile(filePath);
     const originalMime = mimeForPath(filePath, "image/png");
     const originalFilename = basename(filePath) || "reference.png";
-    const prepared = await prepareUploadCopy(filePath, originalBytes, originalMime, originalFilename, log);
+    const prepared = await prepareUploadCopy(filePath, originalBytes, originalMime, originalFilename, log, signal);
     return { ok: true, ...prepared };
   } catch (error) {
+    if (error instanceof ProcessWatchdogError) return { ok: false, error: { code: error.code, message: error.message } };
     return { ok: false, error: { code: "FILE_UNREADABLE", message: `读不到参考图：${String(error)}` } };
   }
 }
@@ -525,7 +536,9 @@ function referenceHostOrder(config: ReferenceHostConfig): ReferenceHostConfig["a
 export async function publishReferenceImage(
   filePath: string,
   log: Logger = () => {},
+  signal?: AbortSignal,
 ): Promise<PublishResult> {
+  if (signal?.aborted) return { ok: false, error: { code: "REFERENCE_CANCELLED", message: "参考图发布已取消" } };
   const cached = cachedPublicUrl(filePath);
   if (cached) return { ok: true, url: cached, provider: "cache" };
 
@@ -537,7 +550,7 @@ export async function publishReferenceImage(
     };
   }
 
-  const prepared = await prepareReferenceImage(filePath, log);
+  const prepared = await prepareReferenceImage(filePath, log, signal);
   if (!prepared.ok) return prepared;
   const { bytes, mime, filename } = prepared;
 
@@ -549,10 +562,12 @@ export async function publishReferenceImage(
 
   for (const adapter of order) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (signal?.aborted) return { ok: false, error: { code: "REFERENCE_CANCELLED", message: "参考图发布已取消" } };
       if (attempt > 0) {
         const waitMs = 700 * 2 ** (attempt - 1) + Math.floor(Math.random() * 350);
         await new Promise((resolve) => setTimeout(resolve, waitMs));
       }
+      if (signal?.aborted) return { ok: false, error: { code: "REFERENCE_CANCELLED", message: "参考图发布已取消" } };
       last =
         adapter === "self" ? await uploadSelfHosted(bytes, filename, mime, log)
         : adapter === "custom" ? await uploadCustom(config, bytes, filename, mime, log)
@@ -568,6 +583,7 @@ export async function publishReferenceImage(
   }
 
   if (last.ok) {
+    if (signal?.aborted) return { ok: false, error: { code: "REFERENCE_CANCELLED", message: "参考图发布已取消" } };
     publishCache.set(filePath, { url: last.url, expiresAt: last.expiresAt, provider: last.provider });
     saveStoredPublicUrl(filePath, last.url, last.expiresAt);
     return last;

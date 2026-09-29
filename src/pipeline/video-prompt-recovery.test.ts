@@ -50,11 +50,16 @@ function writers(shotId: string) {
 function auditId(parent: string) {
   return (getJobExecution(parent)?.job.output as any)?.meta?.videoPromptAudit?.jobId as string;
 }
+function checkpointTable(episodeId: string): string {
+  return get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'")
+    && get("SELECT id FROM episode_shot_pipelines WHERE episode_id=?", episodeId) ? "episode_shot_pipelines" : "episode_pipelines";
+}
 function expireBackoff(episodeId: string) {
-  const row = get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", episodeId)!;
+  const row = get<{ state_json: string }>(`SELECT state_json FROM ${checkpointTable(episodeId)} WHERE episode_id=?`, episodeId)!;
   const state = JSON.parse(row.state_json);
   if (state.videoPromptTransportRetry) state.videoPromptTransportRetry.retryAt = "2000-01-01T00:00:00.000Z";
-  run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson(state), episodeId);
+  for (const issue of Object.values(state.recoveryIssues ?? {}) as any[]) if (issue.nextCheckAt) issue.nextCheckAt = "2000-01-01T00:00:00.000Z";
+  run(`UPDATE ${checkpointTable(episodeId)} SET state_json=? WHERE episode_id=?`, toJson(state), episodeId);
 }
 async function tick() { await tickEpisodePipelines("http://fixture.local"); await new Promise((resolve) => setTimeout(resolve, 40)); }
 async function localFetch(input: string | URL | Request, init?: RequestInit) {
@@ -93,15 +98,15 @@ for (const mode of ["codex", "deepseek"] as const) test(`${mode}：POST已创建
     assert.equal(writers(f.shot.id).length, 1);
     assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
     const jobId = writers(f.shot.id)[0].id;
-    assert.match(getEpisodePipeline(f.episode.id)!.message, /不会重写或跳过/u);
-    const state = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", f.episode.id)!.state_json);
+    assert.match(getEpisodePipeline(f.episode.id)!.message, /不重复付费生成/u);
+    const state = JSON.parse(get<{ state_json: string }>(`SELECT state_json FROM ${checkpointTable(f.episode.id)} WHERE episode_id=?`, f.episode.id)!.state_json);
     assert.equal(state.videoPromptRepairs, undefined);
-    assert.equal(state.skippedTasks, undefined);
+    assert.equal(Object.keys(state.skippedTasks ?? {}).length, 0);
     completeWriter(jobId); expireBackoff(f.episode.id); await tick();
     const audit = auditId(jobId); assert.ok(audit);
     assert.equal(getEpisodePipeline(f.episode.id)?.activeJobId, jobId);
     // 模拟旧catch遗失父任务，同时保留实际审核子任务。
-    run("UPDATE episode_pipelines SET active_job_id=NULL,state_json='{}' WHERE episode_id=?", f.episode.id);
+    run(`UPDATE ${checkpointTable(f.episode.id)} SET active_job_id=NULL,state_json='{}' WHERE episode_id=?`, f.episode.id);
     await tick(); await tick();
     assert.equal(getEpisodePipeline(f.episode.id)?.activeJobId, jobId);
     assert.equal(auditId(jobId), audit);
@@ -131,10 +136,13 @@ test("审核等待的连续连接错误保持原父子ID，退避耗尽也不跳
     fail = true;
     for (let i = 0; i < 8; i++) { expireBackoff(f.episode.id); await tick(); }
     const stopped = getEpisodePipeline(f.episode.id)!;
-    assert.equal(stopped.status, "attention"); assert.equal(stopped.activeJobId, writer);
+    assert.equal(stopped.status, "running"); assert.equal(stopped.activeJobId, writer);
     assert.equal(stopped.skippedTasks.length, 0); assert.equal(writers(f.shot.id).length, 1);
     assert.equal(auditId(writer), audit);
-    assert.match(stopped.error!.message, /GET.*write-prompt.*ECONNRESET/u);
+    assert.match(stopped.message, /POST.*write-prompt.*ECONNRESET/u);
+    const state = JSON.parse(get<{ state_json: string }>(`SELECT state_json FROM ${checkpointTable(f.episode.id)} WHERE episode_id=?`, f.episode.id)!.state_json);
+    assert.equal(state.recoveryIssues[state.activeRecoveryKey].status, "waiting_provider");
+    assert.equal(state.recoveryIssues[state.activeRecoveryKey].attempts.paid, 0);
   } finally { globalThis.fetch = original; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id); }
 });
 
@@ -152,22 +160,22 @@ test("审核通过后PATCH响应丢失只补保存；清理E33旧跳过而保留
     await tick();
     assert.equal(getEpisodePipeline(f.episode.id)?.activeJobId, writer);
     assert.equal(videoPromptReadiness(getShot(f.shot.id)!).ready, true);
-    const row = get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", f.episode.id)!;
+    const row = get<{ state_json: string }>(`SELECT state_json FROM ${checkpointTable(f.episode.id)} WHERE episode_id=?`, f.episode.id)!;
     const state = JSON.parse(row.state_json);
     state.skippedTasks = { [f.shot.id]: { targetId: f.shot.id, label: "SH002", stage: "write-video-prompts", code: "PIPELINE_ERROR", message: "fetch failed" },
       other: { targetId: "other", label: "另一镜", stage: "generate-keyframes", code: "QUALITY_FAILED" } };
     state.retryAttempts = { old: { stage: "write-video-prompts", targetId: f.shot.id }, other: { stage: "generate-keyframes", targetId: "other" } };
     state.partialCompletion = true;
-    run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson(state), f.episode.id);
+    run(`UPDATE ${checkpointTable(f.episode.id)} SET state_json=? WHERE episode_id=?`, toJson(state), f.episode.id);
     expireBackoff(f.episode.id); await tick();
     assert.equal(writers(f.shot.id).length, 1); assert.equal(auditId(writer), audit);
     assert.equal(getEpisodePipeline(f.episode.id)?.activeJobId, null);
-    const cleaned = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", f.episode.id)!.state_json);
+    const cleaned = JSON.parse(get<{ state_json: string }>(`SELECT state_json FROM ${checkpointTable(f.episode.id)} WHERE episode_id=?`, f.episode.id)!.state_json);
     assert.equal(cleaned.skippedTasks[f.shot.id], undefined); assert.equal(cleaned.retryAttempts.old, undefined);
     assert.ok(cleaned.skippedTasks.other); assert.ok(cleaned.retryAttempts.other); assert.equal(cleaned.partialCompletion, true);
     delete cleaned.skippedTasks.other; delete cleaned.retryAttempts.other;
     cleaned.skippedTasks[f.shot.id] = state.skippedTasks[f.shot.id];
-    run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson(cleaned), f.episode.id);
+    run(`UPDATE ${checkpointTable(f.episode.id)} SET state_json=? WHERE episode_id=?`, toJson(cleaned), f.episode.id);
     await tick();
     assert.equal(getEpisodePipeline(f.episode.id)?.partialCompletion, false);
     // 真实生产E33已停在另一镜人工驳回：清理SH002误跳过不能复活整集。
@@ -193,11 +201,11 @@ test("旧失败审核因正文边界升级重审同一候选，不再制造内�
     version: 2, key: "old-style", attempt: 0, round: 0, prompt, profileId: f.profileId,
     review: { status: "fail", score: 76, issues: ["人物运动具有残句"], feedback: "删除风格段" },
   } } }), response.job.id);
-  const result = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex/${response.job.id}`)).json() as any;
+  const result = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex/${response.job.id}`, { method: "POST" })).json() as any;
   assert.equal(result.status, "queued"); assert.equal(result.job.id, response.job.id);
   assert.match(getJobExecution(result.auditJob.id)!.request.prompt, /feedback也必须遵守原起幅、机位和切换/u);
   completeAudit(result.auditJob.id);
-  const passed = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex/${response.job.id}`)).json() as any;
+  const passed = await (await api.request(`/shots/${f.shot.id}/write-prompt/codex/${response.job.id}`, { method: "POST" })).json() as any;
   assert.equal(passed.status, "succeeded"); assert.equal(writers(f.shot.id).length, 1);
 });
 
@@ -210,7 +218,7 @@ test("发布前遗失指针的流水线接回同源候选；人工写作、别�
     delete options.videoPromptReviewFeedback; delete options.idempotencyKey;
     run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...execution.request, options }), writer);
     completeWriter(writer);
-    run("UPDATE episode_pipelines SET active_job_id=NULL,state_json='{}' WHERE episode_id=?", f.episode.id);
+    run(`UPDATE ${checkpointTable(f.episode.id)} SET active_job_id=NULL,state_json='{}' WHERE episode_id=?`, f.episode.id);
     await tick(); assert.equal(getEpisodePipeline(f.episode.id)?.activeJobId, writer);
     assert.equal(writers(f.shot.id).length, 1); assert.ok(auditId(writer));
     const parent = getJobExecution(writer)!;

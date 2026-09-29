@@ -9,7 +9,7 @@ process.env.KERNEL_DATA_DIR = testDataDir;
 process.env.KERNEL_DISTRIBUTION_POSTERS_DIR = join(testDataDir, "assets", "posters");
 
 const { db } = await import("../db.ts");
-const { listRecapSegments, queueRecapRender, recapPlan, resolveMergeInputs } = await import("./recap.ts");
+const { listRecapSegments, queueRecapRender, recapPlan, recoverInterruptedRecapRenders, resolveMergeInputs } = await import("./recap.ts");
 
 const now = new Date().toISOString();
 db.exec(`
@@ -71,4 +71,21 @@ test("总装不存在时也安全返回空输入，不抛异常", () => {
   const inputs = resolveMergeInputs('asm_missing', 'ep_missing', 2);
   assert.equal(inputs.lead, null);
   assert.equal(inputs.tail, null);
+});
+
+test("重启遗留的回顾/预告running恢复为原任务排队，配置与成功产物保留", () => {
+  const row = db.prepare("SELECT * FROM assembly_recaps WHERE episode_id='ep_rc1'").get()!;
+  const id = String(row.id);
+  db.prepare("UPDATE assembly_recaps SET status='running',progress=0.3,started_at=?,output_path=? WHERE id=?")
+    .run(now, "preserved-old-output.mp4", id);
+  assert.equal(recoverInterruptedRecapRenders(), 1);
+  const recovered = db.prepare("SELECT * FROM assembly_recaps WHERE id=?").get(id)!;
+  assert.equal(recovered.status, "queued");
+  assert.equal(recovered.started_at, null);
+  assert.equal(recovered.config_json, row.config_json);
+  assert.equal(recovered.output_path, "preserved-old-output.mp4");
+  assert.equal(recoverInterruptedRecapRenders(), 0, "重复恢复不能新建任务");
+  db.prepare("UPDATE assembly_recaps SET status='succeeded' WHERE id=?").run(id);
+  assert.equal(recoverInterruptedRecapRenders(), 0);
+  assert.equal(db.prepare("SELECT output_path FROM assembly_recaps WHERE id=?").get(id)?.output_path, "preserved-old-output.mp4");
 });

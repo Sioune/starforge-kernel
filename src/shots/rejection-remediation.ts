@@ -67,7 +67,14 @@ export type RejectionAudit = {
   promptSha256?: string;
   checkedAt: string;
   assetCooperation?: RejectionAssetCooperation;
-  assetRecovery?: { itemId?: string; phase?: "brief" | "image"; jobId?: string; wave: number };
+  assetRecovery?: {
+    itemId?: string; phase?: "brief" | "image" | "review"; jobId?: string; wave: number;
+    nextCheckAt?: string; lastCheckedAt?: string;
+    technicalAttempts?: number; briefRetryAttempt?: number; qualityAttempts?: number; rejectedAssetIds?: string[];
+    pendingRejection?: { assetId: string; reason: string };
+    action?: "wait-original" | "retry-review" | "rewrite-design" | "generate-candidate" | "manual";
+    lastError?: { code: string; message: string; kind: "technical" | "quality" | "input" };
+  };
 };
 
 export type PromptRemediationStatus =
@@ -213,8 +220,10 @@ export function listPendingRejectionRemediationReviews(limit = 4): { cycleId: st
 
 export function listPendingRejectionAssetRecoveries(limit = 4): PromptRemediationCycle[] {
   return all<PromptRemediationRow>(
-    `SELECT * FROM prompt_remediation_cycles WHERE status='assets_pending' ORDER BY updated_at ASC LIMIT ?`,
-    Math.max(1, Math.min(20, Math.floor(limit))),
+    `SELECT * FROM prompt_remediation_cycles WHERE status='assets_pending'
+       AND COALESCE(json_extract(audit_json,'$.assetRecovery.nextCheckAt'),'')<=?
+     ORDER BY COALESCE(json_extract(audit_json,'$.assetRecovery.lastCheckedAt'),updated_at) ASC, id ASC LIMIT ?`,
+    nowIso(), Math.max(1, Math.min(100, Math.floor(limit))),
   ).map(rowToCycle);
 }
 
@@ -289,6 +298,20 @@ export function updateRejectionAssetRecovery(
       assetRecovery: patch.recovery ?? cycle.audit.assetRecovery,
     },
   });
+}
+
+/** Explicitly retry the saved recovery step, preserving paid job IDs and the quality budget. */
+export function resumeRejectionAssetRecovery(cycleId: string): PromptRemediationCycle | undefined {
+  const cycle = getRejectionRemediationCycle(cycleId);
+  const recovery = cycle?.audit.assetRecovery;
+  if (!cycle || cycle.status !== "audit_failed" || !recovery || rejectionRemediationSuperseded(cycle)) return undefined;
+  // A quality failure needs changed input or an explicitly approved replacement, not another identical draw.
+  if (recovery.lastError?.kind === "quality" && !(cycle.audit.assetCooperation?.mounted ?? [])
+    .every(({ itemId }) => remediationAssetReady(itemId))) return undefined;
+  return setCycle(cycle.id, { status: "assets_pending", audit: { ...cycle.audit,
+    summary: "已恢复原资产补齐检查点；保留原任务编号与质量修复记录。",
+    assetRecovery: { ...recovery, technicalAttempts: 0, nextCheckAt: undefined, lastError: undefined,
+      action: recovery.phase === "review" ? "retry-review" : "wait-original" } } });
 }
 
 export function getRejectionRemediationCycle(id: string): PromptRemediationCycle | undefined {
@@ -685,12 +708,29 @@ function mergeAssetCooperation(...results: (RejectionAssetCooperation | undefine
   };
 }
 
-export async function auditKeyframeRemediation(
+type RemediationAuditResult = { ok: true; audit: RejectionAudit }
+  | { ok: false; error: { code: string; message: string }; audit?: RejectionAudit };
+const remediationAudits = new Map<string, Promise<RemediationAuditResult>>();
+
+export function auditKeyframeRemediation(
   cycleId: string,
   prompt: string,
   panels: PromptPanel[],
   assetCooperation?: RejectionAssetCooperation,
-): Promise<{ ok: true; audit: RejectionAudit } | { ok: false; error: { code: string; message: string }; audit?: RejectionAudit }> {
+): Promise<RemediationAuditResult> {
+  // The background worker and an open page can observe the same candidate concurrently.
+  const key = hashPrompt(toJson({ cycleId, prompt, panels, assetCooperation }));
+  const existing = remediationAudits.get(key);
+  if (existing) return existing;
+  const work = performKeyframeRemediationAudit(cycleId, prompt, panels, assetCooperation)
+    .finally(() => remediationAudits.delete(key));
+  remediationAudits.set(key, work);
+  return work;
+}
+
+async function performKeyframeRemediationAudit(
+  cycleId: string, prompt: string, panels: PromptPanel[], assetCooperation?: RejectionAssetCooperation,
+): Promise<RemediationAuditResult> {
   const cycle = getRejectionRemediationCycle(cycleId);
   if (!cycle) return { ok: false, error: { code: "REMEDIATION_NOT_FOUND", message: "驳回修复周期不存在" } };
   if (!cycle.profileId) {
@@ -718,8 +758,12 @@ export async function auditKeyframeRemediation(
         "新资产如尚未批准，会阻止实际生图，但不影响本轮提示词审计；审计只需判断资产缺口是否已被发现、创建或挂载。",
       ].join("\n")
     : "# 自动资产配合结果\n（本轮没有资产缺口）";
+  const profileId = resolveAutoPromptProfileId(cycle.profileId, automationModeForShotId(cycle.shotId));
+  const auditShot = getShot(cycle.shotId);
   const invoked = await invokeText({
-    profileId: cycle.profileId,
+    profileId,
+    scope: { dramaId: auditShot ? getEpisode(auditShot.episodeId)?.dramaId : undefined,
+      targetType: "shot", targetId: cycle.shotId, taskRole: "rejection-remediation-audit" },
     systemPromptOverride: [
       "你是漫剧生产线的独立质量审计员。",
       "你只判断驳回原因是否已经被新关键帧提示词转写成明确、可执行、可检查的画面约束。",
@@ -757,8 +801,6 @@ export async function auditKeyframeRemediation(
       "输出结构：{\"covered\":true|false,\"summary\":\"总体结论\",\"checks\":[{\"rejectionId\":\"...\",\"covered\":true|false,\"evidence\":\"提示词中的具体证据\",\"missingInstruction\":\"如果未覆盖，指出需要补写的可执行指令\"}],\"assetGaps\":[{\"kind\":\"character|location|prop\",\"name\":\"...\",\"visual\":\"可直接入库的设定\",\"matchedItemId\":\"没有匹配项就输出空字符串\",\"reason\":\"为什么必须补\"}]}",
     ].join("\n"),
     requestOptions: { codexOutputSchema: AUDIT_OUTPUT_SCHEMA },
-    configOverrides: { maxTokens: 8192 },
-    timeoutMs: 5 * 60_000,
   });
   if (!invoked.ok) return { ok: false, error: invoked.error };
 
