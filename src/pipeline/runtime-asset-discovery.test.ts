@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
+import { codexOutputSchemaIssues } from "../providers/codex-output-schema.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "starforge-runtime-discovery-"));
 process.env.KERNEL_DATA_DIR = directory;
@@ -10,7 +11,14 @@ const { db, get, all, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot } = await import("../domain.ts");
 const { createAssetItem, listAssetItems, getAssetItem } = await import("../assets/asset-items.ts");
 const { listShotAssetRefs, addShotAssetRef } = await import("../assets/shot-refs.ts");
-const { assetDiscoveryInput, parseAssetDiscovery, assetDiscoveryPlan, assetDiscoveryRequest } = await import("../assets/runtime-asset-discovery.ts");
+const { assetDiscoveryInput, parseAssetDiscovery, assetDiscoveryPlan, assetDiscoveryRequest, assetDiscoveryRetryRequest } = await import("../assets/runtime-asset-discovery.ts");
+test("asset discovery request uses a Codex-valid strict output schema including corrections", () => {
+  const request = assetDiscoveryRequest({ shotId: "schema-test", episodeId: "schema-test", inputSignature: "v1",
+    episodeSignature: "v1", confirmed: "空景", trigger: "完整清点", library: [], purpose: "inventory" });
+  assert.deepEqual(codexOutputSchemaIssues(request.options?.codexOutputSchema), []);
+  const schema = request.options!.codexOutputSchema as { required: readonly string[] };
+  assert.ok(schema.required.includes("corrections"));
+});
 const { applyEpisodeMounting, planEpisodeMountingFromOutput } = await import("../assets/asset-mounting.ts");
 const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { createJob } = await import("../engine/runner.ts");
@@ -451,6 +459,34 @@ test("报告必须引用确认分镜；未知道具坠落在创建资产之前�
   assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 0);
   assert.equal(listShotAssetRefs(f.shot.id).length, 0);
   assert.ok(assetDiscoveryRequest(input).prompt.includes("衍生提示词"));
+});
+
+test("历史 invalid_json_schema 续跑修正已知旧格式，不修改旧回执或重复生图", async () => {
+  const f = fixture("小满", true); await step();
+  let row = checkpoint(f.episode.id);
+  const originalId = row.active_job_id;
+  const old = JSON.parse(get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", originalId)!.input_json);
+  old.options.codexOutputSchema.required = ["decision", "reason", "entities"];
+  const historicalJson = toJson(old);
+  run("UPDATE jobs SET input_json=?,status='failed',error_json=? WHERE id=?", historicalJson,
+    toJson({ code: "CODEX_RUN_FAILED", message: "invalid_json_schema Missing corrections" }), originalId);
+  await step();
+  row = checkpoint(f.episode.id);
+  assert.notEqual(row.active_job_id, originalId);
+  const fresh = JSON.parse(get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id)!.input_json);
+  assert.deepEqual(codexOutputSchemaIssues(fresh.options.codexOutputSchema), []);
+  assert.equal(fresh.prompt, old.prompt);
+  assert.deepEqual(fresh.referenceImages, old.referenceImages);
+  assert.equal(get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", originalId)!.input_json, historicalJson);
+  assert.equal(count(f.shot.id), 2);
+  assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(count(f.shot.id, "video"), 0);
+  const wrongRole = { ...old, options: { ...old.options, taskRole: "another-workflow" } };
+  assert.equal(assetDiscoveryRetryRequest(wrongRole), wrongRole);
+  const unknown = structuredClone(old); unknown.options.codexOutputSchema.properties.extra = { type: "string" };
+  assert.equal(assetDiscoveryRetryRequest(unknown), unknown);
+  finish(row.active_job_id, report(f.name, f.prompt)); await step();
+  assert.equal(checkpoint(f.episode.id).stage, "prepare-assets");
 });
 
 test("资产发现连续技术失败与截断累计退避，只重试原分析；暂停和改稿不应用旧结果", async () => {

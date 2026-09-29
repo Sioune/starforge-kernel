@@ -57,7 +57,7 @@ import { keyframeRepairEvidence, requiresAssetCorrection, requiresShotReplan, st
 import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
-import { assetDiscoveryInput, assetDiscoveryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
+import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
 import { parseStrategyAudit, strategyAuditRequest, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
@@ -1919,6 +1919,20 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   const execution = row.active_job_id ? getJobExecution(row.active_job_id) : undefined;
   if (!execution) throw new PipelineApiError("ASSET_DISCOVERY_JOB_MISSING", "缺口分析任务不存在，保留检查点等待核对", false);
   if (execution.job.status === "queued" || execution.job.status === "running") return;
+  // Old runner receipts may omit retryable. This exact, known schema defect is
+  // repairable even then; only a running checkpoint may dispatch its replacement.
+  const correctedRequest = assetDiscoveryRetryRequest(execution.request);
+  if (execution.job.status === "failed" && correctedRequest !== execution.request
+    && execution.job.capability === "text" && execution.job.targetType === "shot" && execution.job.targetId === shot.id
+    && /invalid_json_schema/iu.test(execution.job.error?.message ?? "")) {
+    const retry = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
+      profileId: execution.job.profileId, request: correctedRequest, retryOfJobId: execution.job.id,
+      idempotencyKey: `asset-discovery-schema-v2:${execution.job.id}` });
+    if (!retry.ok) throw new PipelineApiError(retry.error.code, retry.error.message);
+    updatePipeline(row, { activeJobId: retry.job.id, error: null,
+      message: "已修复原资产分析请求的输出格式，保留原内容重新执行文本步骤，不重复生图或生视频" });
+    return;
+  }
   if (execution.job.status !== "succeeded") throw new PipelineApiError(execution.job.error?.code ?? "ASSET_DISCOVERY_FAILED",
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
   const expectedRequest = pending.proposal
@@ -1934,7 +1948,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     const issue = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
     if (!issue || !recoveryDue(issue, row.run_id)) return;
     const retry = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
-      profileId: execution.job.profileId, request: execution.request, retryOfJobId: execution.job.id,
+      profileId: execution.job.profileId, request: assetDiscoveryRetryRequest(execution.request), retryOfJobId: execution.job.id,
       idempotencyKey: `asset-discovery-retry:${row.run_id}:${execution.job.id}:${issue.attempts.technical}` });
     if (!retry.ok) throw new PipelineApiError(retry.error.code, retry.error.message);
     // Leave the issue unresolved, but release the old backoff pointer so a
@@ -4371,7 +4385,7 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow): Promise<
         && recovery.retryJobId !== original.job.id
         && ["shot", "episode", "asset-item"].includes(original.job.targetType)) {
         const retried = createJob({ capability: "text", targetType: original.job.targetType as "shot" | "episode" | "asset-item",
-          targetId: original.job.targetId, profileId: original.job.profileId, request: original.request,
+          targetId: original.job.targetId, profileId: original.job.profileId, request: assetDiscoveryRetryRequest(original.request),
           idempotencyKey: `technical:${row.run_id}:${original.job.id}:${recovery.attempts.technical}`,
           retryOfJobId: original.job.id });
         if (retried.ok) {

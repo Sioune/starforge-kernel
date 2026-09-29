@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { getEpisode, getShot, listShots } from "../domain.ts";
 import { listAssetItems } from "./asset-items.ts";
 import { listShotAssetRefs } from "./shot-refs.ts";
@@ -18,7 +19,7 @@ export type AssetDiscoveryInput = { shotId: string; episodeId: string; inputSign
 type DiscoveryEntity = { kind: "character" | "location" | "prop"; name: string; visual: string; quote: string; reason: string };
 export type AssetDiscoveryReport = { decision: "mount" | "covered" | "rewrite-prompt" | "needs-decision" | "correct-asset";
   reason: string; entities: DiscoveryEntity[]; corrections?: FormalCorrection[] };
-export const ASSET_DISCOVERY_SCHEMA = { type: "object", additionalProperties: false, required: ["decision", "reason", "entities"], properties: {
+export const ASSET_DISCOVERY_SCHEMA = { type: "object", additionalProperties: false, required: ["decision", "reason", "entities", "corrections"], properties: {
   decision: { type: "string", enum: ["mount", "covered", "rewrite-prompt", "needs-decision", "correct-asset"] }, reason: { type: "string" },
   corrections: FORMAL_CORRECTIONS_SCHEMA,
   entities: { type: "array", items: { type: "object", additionalProperties: false,
@@ -27,6 +28,15 @@ export const ASSET_DISCOVERY_SCHEMA = { type: "object", additionalProperties: fa
       quote: { type: "string" }, reason: { type: "string" },
     } } },
 } } as const;
+
+/** Only migrate the known pre-fix schema on a new retry. Keep the historical
+ * receipt, prompt, references and all unrelated/unknown schemas untouched. */
+export function assetDiscoveryRetryRequest(request: WorkerRequest): WorkerRequest {
+  if (request.options?.taskRole !== "runtime-asset-discovery") return request;
+  const legacy = { ...ASSET_DISCOVERY_SCHEMA, required: ["decision", "reason", "entities"] };
+  if (!isDeepStrictEqual(request.options.codexOutputSchema, legacy)) return request;
+  return { ...request, options: { ...request.options, codexOutputSchema: ASSET_DISCOVERY_SCHEMA } };
+}
 
 export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "repair" | "inventory" = "repair",
   candidateAssetId?: string, visualAvailable = false): AssetDiscoveryInput {

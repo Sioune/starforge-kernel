@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, readdirSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import ts from "typescript";
+import { codexOutputSchemaIssues, codexRunError } from "./codex-output-schema.ts";
+import { Codex } from "@openai/codex-sdk";
+import type { AdapterContext } from "./types.ts";
+
+test("adapter rejects invalid schema before starting Codex and preserves valid structured requests", async (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "starforge-codex-schema-"));
+  process.env.KERNEL_DATA_DIR = directory;
+  const { codexAgentAdapter } = await import("./adapters/codex-agent.ts");
+  t.after(async () => { (await import("../db.ts")).db.close(); rmSync(directory, { recursive: true, force: true }); });
+  let sentSchema: unknown;
+  const start = t.mock.method(Codex.prototype, "startThread", () => ({ id: "test-thread", run: async (_input: unknown, options: { outputSchema?: unknown }) => {
+    sentSchema = options.outputSchema;
+    return { finalResponse: '{"corrections":[]}', usage: null };
+  } }));
+  const context: AdapterContext = { profile: { id: "test", label: "test", capability: "text", adapter: "codex-agent",
+    enabled: true, priority: 1, config: {}, transfer: { dataClasses: ["prompt"], payloadShape: "json-inline" }, features: {} },
+    dataDir: "unused", fetch, signal: new AbortController().signal, log() {} };
+  const schema = { type: "object", additionalProperties: false, required: [] as string[],
+    properties: { corrections: { type: "array", items: { type: "string" } } } };
+  const rejected = await codexAgentAdapter.run!(context, { prompt: "test", options: { codexOutputSchema: schema } });
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.equal(rejected.error.code, "CODEX_INVALID_OUTPUT_SCHEMA");
+    assert.equal(rejected.error.retryable, false);
+  }
+  assert.equal(start.mock.callCount(), 0);
+  schema.required.push("corrections");
+  const accepted = await codexAgentAdapter.run!(context, { prompt: "test", options: { codexOutputSchema: schema } });
+  assert.equal(accepted.ok, true);
+  assert.equal(start.mock.callCount(), 1);
+  assert.equal(sentSchema, schema);
+});
+
+test("strict schema catches missing corrections without changing the request", () => {
+  const schema = { type: "object", additionalProperties: false, required: ["decision"],
+    properties: { decision: { type: "string" }, corrections: { type: "array", items: { type: "string" } } } };
+  const original = JSON.stringify(schema);
+  assert.deepEqual(codexOutputSchemaIssues(schema), ["$: required 缺少 corrections"]);
+  assert.equal(JSON.stringify(schema), original);
+  schema.required.push("corrections");
+  assert.deepEqual(codexOutputSchemaIssues(schema), []);
+});
+
+test("strict schema walks nested arrays, unions and definitions; nullable fields stay required", () => {
+  const broken = { type: "object", properties: { note: { type: ["string", "null"] } } };
+  for (const schema of [{ type: "array", items: broken }, { anyOf: [broken] }, { $defs: { nested: broken } }]) {
+    const issues = codexOutputSchemaIssues(schema);
+    assert.equal(issues.length, 2);
+    assert.ok(issues.some(issue => issue.includes("required")));
+    assert.ok(issues.some(issue => issue.includes("additionalProperties")));
+  }
+  assert.deepEqual(codexOutputSchemaIssues({ ...broken, required: ["note"], additionalProperties: false }), []);
+});
+
+test("invalid schema is non-retryable; timeouts and transient execution errors retain their policy", () => {
+  const failure = codexRunError(new Error('{ "code": "invalid_json_schema", "status": 400 }'), false);
+  assert.equal(failure.code, "CODEX_INVALID_OUTPUT_SCHEMA");
+  assert.equal(failure.retryable, false);
+  assert.equal(codexRunError("offline", false).retryable, true);
+  assert.equal(codexRunError("aborted", true).code, "CODEX_TIMEOUT");
+});
+
+// Validate every literal object-schema declaration, including non-exported
+// schemas. Mock model responses alone cannot catch rejected request formats.
+test("all source object schemas declare every property in required", () => {
+  const failures: string[] = [];
+  let inspected = 0;
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { walk(path); continue; }
+      if (!path.endsWith(".ts") || path.endsWith(".test.ts")) continue;
+      const source = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true);
+      const visit = (node: ts.Node) => {
+        if (ts.isObjectLiteralExpression(node)) {
+          const fields = new Map(node.properties.filter(ts.isPropertyAssignment).map(p => [p.name.getText(source).replace(/^["']|["']$/g, ""), p.initializer]));
+          const type = fields.get("type"), properties = fields.get("properties"), required = fields.get("required");
+          if (type && ts.isStringLiteral(type) && type.text === "object" && properties && ts.isObjectLiteralExpression(properties)) {
+            inspected++;
+            const keys = properties.properties.filter(ts.isPropertyAssignment).map(p => p.name.getText(source).replace(/^["']|["']$/g, ""));
+            const names = required && ts.isArrayLiteralExpression(required)
+              ? required.elements.filter(ts.isStringLiteral).map(p => p.text) : [];
+            const missing = keys.filter(key => !names.includes(key));
+            if (missing.length) failures.push(`${path}:${source.getLineAndCharacterOfPosition(node.getStart()).line + 1} missing ${missing.join(", ")}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+    }
+  };
+  walk(join(import.meta.dirname, ".."));
+  assert.ok(inspected > 20, `only ${inspected} schemas inspected`);
+  assert.deepEqual(failures, []);
+});

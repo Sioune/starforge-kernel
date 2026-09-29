@@ -97,6 +97,7 @@ run(process.execPath, [
   "src/providers/adapters/mock-media-runtime.test.ts",
   "src/providers/takeover-owner.test.ts",
   "src/providers/adapters/deepseek-chat.test.ts",
+  "src/providers/codex-output-schema.test.ts",
   "src/distribution/douyin-reconcile-window.test.ts",
   "src/assets/brief-writer.test.ts",
   "src/assets/asset-feedback.test.ts",

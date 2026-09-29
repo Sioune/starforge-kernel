@@ -1,5 +1,6 @@
 import { Codex, type ModelReasoningEffort, type UserInput } from "@openai/codex-sdk";
 import { ROOT } from "../../db.ts";
+import { codexOutputSchemaIssues, codexRunError } from "../codex-output-schema.ts";
 import type {
   AdapterContext,
   AdapterResult,
@@ -30,6 +31,13 @@ function configText(ctx: AdapterContext, key: string): string {
  */
 async function run(ctx: AdapterContext, request: WorkerRequest): Promise<AdapterResult<SyncOutput>> {
   const options = (request.options ?? {}) as CodexRequestOptions;
+  if (options.codexOutputSchema !== undefined) {
+    const issues = codexOutputSchemaIssues(options.codexOutputSchema);
+    if (issues.length) return { ok: false, error: {
+      code: "CODEX_INVALID_OUTPUT_SCHEMA", retryable: false,
+      message: `Codex 输出格式定义无效（程序配置错误，尚未调用模型）：${issues.join("；")}`,
+    } };
+  }
   const profileSystemPrompt = configText(ctx, "systemPrompt");
   const systemPrompt = options.codexSystemPrompt?.trim() || profileSystemPrompt;
   const model = configText(ctx, "model");
@@ -79,17 +87,9 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
       },
     };
   } catch (error) {
-    const message = String(error);
-    const timedOut = ctx.signal.aborted;
     return {
       ok: false,
-      error: {
-        code: timedOut ? "CODEX_TIMEOUT" : "CODEX_RUN_FAILED",
-        message: timedOut
-          ? "Codex 任务超过本机等待时限，已停止。可在供应商组合中调大等待超时。"
-          : `Codex 任务未能启动或执行：${message}`,
-        retryable: true,
-      },
+      error: codexRunError(error, ctx.signal.aborted),
     };
   }
 }
