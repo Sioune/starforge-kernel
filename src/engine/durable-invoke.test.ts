@@ -86,16 +86,18 @@ test("排队不消耗模型超时；runner 可通过同一账号租约限制即�
   assert.ok(lease);
   let calls = 0;
   adapter.run = async () => { calls++; await delay(15); return { ok: true, output: { kind: "text", text: "ok" } }; };
-  const pending = invokeText({ prompt: "排队测试", profileId: profile.id, timeoutMs: 60, queueTimeoutMs: 1000 });
-  await delay(150);
+  // Keep queue wait longer than the execution budget without a 60ms real-time
+  // budget that spuriously expires while the full media suite competes for CPU.
+  const pending = invokeText({ prompt: "排队测试", profileId: profile.id, timeoutMs: 1000, queueTimeoutMs: 10000 });
+  await delay(1200);
   assert.equal(calls, 0);
   assert.equal(listDurableTextInvocations()[0].status, "queued");
   releaseProviderLease(lease);
   const result = await pending;
   assert.equal(result.ok, true);
   const record = listDurableTextInvocations()[0];
-  assert.ok(record.startedAt! - record.createdAt >= 150);
-  assert.equal(record.executionDeadlineAt! - record.startedAt!, 60);
+  assert.ok(record.startedAt! - record.createdAt >= 1200);
+  assert.equal(record.executionDeadlineAt! - record.startedAt!, 1000);
 });
 
 test("有界排队超时不会调用模型", async () => {
