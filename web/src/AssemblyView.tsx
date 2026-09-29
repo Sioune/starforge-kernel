@@ -1732,9 +1732,9 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
             </select>
           </label>
           <div className="hint">{recapTemplateBusy ? "正在保存全剧设置…" : recapTemplate(recapTemplateId).description} 一次选择，整部剧生效；不影响其他剧。</div>
-          {recapTemplateId !== "original" && <div className={`assembly-recap-style-samples is-${recapTemplateId}`} aria-label="包装样式示意">
-            <div><span>前情回顾</span><strong>本集正片</strong><small>回顾全程角标 → 分隔转场 → 正片</small></div>
-            <div><span>下集预告</span><strong>下集预告</strong><small>正片 → 分隔转场 → 预告全程角标</small></div>
+          {recapTemplateId !== "original" && <div className="assembly-recap-style-samples" aria-label="实际转场截帧">
+            <div><img loading="lazy" src={`/recap-templates/${recapTemplateId}-recap-v2.webp`} alt="本集正片转场实际截帧" /><small>回顾全程角标 → 分隔转场 → 正片</small></div>
+            <div><img loading="lazy" src={`/recap-templates/${recapTemplateId}-preview-v2.webp`} alt="下集预告转场实际截帧" /><small>正片 → 分隔转场 → 预告全程角标</small></div>
           </div>}
           <small className="hint">切换后旧片头片尾标记为需重新生成，不会自动改写已经交付的成片。</small>
         </div>

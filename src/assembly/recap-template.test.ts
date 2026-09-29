@@ -16,6 +16,7 @@ const { api } = await import("../api.ts");
 const { updateDrama } = await import("../domain.ts");
 const { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } = await import("../system-tools.ts");
 const { dramaRecapTemplate, setDramaRecapTemplate } = await import("./recap-template.ts");
+const { BGM_DIR } = await import("./feature-bgm.ts");
 const { recapPlan, queueRecapRender, getRecapSegment, tickRecapRender, resolveMergeInputs } = await import("./recap.ts");
 const { queueAssemblySubtitleRender, tickAssemblySubtitleRender } = await import("./subtitles.ts");
 const stamp = nowIso();
@@ -76,6 +77,9 @@ test("非法模板、空请求、未知剧拒绝；单集请求不能偷偷覆�
 });
 
 test("科幻 / 古风真实渲染：全程角标、回顾末尾与预告开头分隔、固定时长和音轨", async () => {
+  // 包装底纹新增视频输入后，真实 BGM 的索引也必须跟随移动；预告保留无 BGM 分支。
+  mkdirSync(BGM_DIR, { recursive: true });
+  ffmpeg(["-f", "lavfi", "-i", "sine=frequency=220:sample_rate=48000:duration=0.5", join(BGM_DIR, "recap.wav")]);
   for (const id of ["scifi", "ancient"] as const) {
     setDramaRecapTemplate("dra_tpl", id);
     const demoSource = process.env[id === "scifi" ? "KERNEL_RECAP_DEMO_SCIFI" : "KERNEL_RECAP_DEMO_ANCIENT"];
@@ -92,9 +96,12 @@ test("科幻 / 古风真实渲染：全程角标、回顾末尾与预告开头�
       assert.ok(Math.abs(Number(media.format.duration) * 1000 - segment.durationMs) < 60, "视频时长与字幕拼接偏移必须一致");
       assert.ok(media.streams.some(stream => stream.codec_type === "audio"));
       assert.ok(media.streams.some(stream => stream.width === 480 && stream.height === 640));
-      const plan = recapPlan("ep_tpl2", kind); assert.ok(plan.ok); if (plan.ok) assert.equal(plan.source.drama_id, "dra_tpl");
+      const plan = recapPlan("ep_tpl2", kind); assert.ok(plan.ok); if (plan.ok) {
+        assert.equal(plan.source.drama_id, "dra_tpl");
+        assert.equal(Boolean(plan.bgmPath), kind === "recap");
+      }
       const manifest = JSON.parse(get<{ source_manifest_json: string }>("SELECT source_manifest_json FROM assembly_recaps WHERE episode_id='ep_tpl2' AND kind=?", kind)!.source_manifest_json);
-      assert.equal(manifest.template.id, id); assert.equal(manifest.template.version, 1);
+      assert.equal(manifest.template.id, id); assert.equal(manifest.template.version, recapTemplate(id).version);
       const filters = recapPackagingFilters(recapTemplate(id), kind, { width: 480, height: 640, fps: 24 })!;
       assert.match(filters.badge, new RegExp(kind === "recap" ? "前情回顾" : "下集预告"));
       assert.match(filters.card, new RegExp(kind === "recap" ? "本集正片" : "下集预告"));
@@ -122,6 +129,19 @@ test("切换全剧模板让旧段落失效，拦截旧文件预览和混用；�
   setDramaRecapTemplate("dra_tpl", "ancient");
   assert.equal(getRecapSegment("ep_tpl2", "recap")?.exists, true, "切回完全相同模板与素材时可重用旧输出");
   assert.equal(setDramaRecapTemplate("dra_tpl", "ancient").affectedSegments, 0);
+});
+test("同一模板升级版本也让旧包装失效，不混入新交付且保留历史 MP4", () => {
+  const row = get<{ source_manifest_json: string }>("SELECT source_manifest_json FROM assembly_recaps WHERE episode_id='ep_tpl2' AND kind='recap'")!;
+  const manifest = JSON.parse(row.source_manifest_json);
+  manifest.template.version = 1;
+  run("UPDATE assembly_recaps SET source_manifest_json=? WHERE episode_id='ep_tpl2' AND kind='recap'", toJson(manifest));
+  try {
+    assert.equal(getRecapSegment("ep_tpl2", "recap")?.stale, true);
+    assert.throws(() => resolveMergeInputs("asm_ep_tpl2", "ep_tpl2", 2), /全剧包装/);
+    assert.ok(existsSync(pathFor("recap")));
+  } finally {
+    run("UPDATE assembly_recaps SET source_manifest_json=? WHERE episode_id='ep_tpl2' AND kind='recap'", row.source_manifest_json);
+  }
 });
 test("交付 / 自动总装在途保护；其他剧的工作不应阻止切换", async () => {
   run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,status,created_at,updated_at) VALUES('str_tpl_busy','asm_ep_tpl1','running',?,?)", stamp, stamp);

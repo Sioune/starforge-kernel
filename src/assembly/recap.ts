@@ -329,9 +329,8 @@ async function renderRecap(row: RecapRow): Promise<void> {
 
   const inputs: string[] = [];
   const filters: string[] = [];
-  if (packaging) filters.push("[0:v]split=2[source0][backdrop]");
   let index = 0;
-  const sourceLabel = (i: number) => i === 0 && packaging ? "[source0]" : `[${i}:v]`;
+  const sourceLabel = (i: number) => `[${i}:v]`;
   const template = (inLabel: string, outLabel: string, extra = "") =>
     `${inLabel}scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p${extra}${outLabel}`;
 
@@ -351,10 +350,9 @@ async function renderRecap(row: RecapRow): Promise<void> {
   const totalSec = contentSec + (packaging?.seconds ?? 0);
   if (packaging) {
     filters.push(`[content]${packaging.badge},fade=t=in:st=0:d=0.08,fade=t=out:st=${Math.max(0, contentSec - 0.08).toFixed(3)}:d=0.08[marked]`);
-    // 分隔背景只用当前来源集素材：淡化、虚化后叠加光 / 绢纹，不引入其他剧画面。
-    filters.push(`[backdrop]scale=${width}:${height}:force_original_aspect_ratio=increase,crop=${width}:${height},setsar=1,fps=${fps},format=yuv420p,gblur=sigma=12,eq=saturation=0.3:brightness=-0.1,colorchannelmixer=rr=0.32:gg=0.32:bb=0.32,tpad=stop_mode=clone:stop_duration=${packaging.seconds},trim=duration=${packaging.seconds},setpts=PTS-STARTPTS[dimmed]`);
-    filters.push(`${packaging.background}[texture]`);
-    filters.push(`[dimmed][texture]blend=all_mode=screen:shortest=1,${packaging.card}[boundary]`);
+    // 独立的无字装饰底纹随代码发布，不含其他剧的场景、封面或剧情资产。
+    inputs.push("-loop", "1", "-t", packaging.seconds.toFixed(3), "-i", packaging.backgroundPath);
+    filters.push(`[${index}:v]${packaging.background},${packaging.card}[boundary]`);
     filters.push(`${row.kind === "recap" ? "[marked][boundary]" : "[boundary][marked]"}concat=n=2:v=1:a=0[vout]`);
   } else filters.push("[content]null[vout]");
 
@@ -364,14 +362,15 @@ async function renderRecap(row: RecapRow): Promise<void> {
   const outputPath = join(outputDir, `${plan.source.code}_${row.kind}_${stamp}_${newId("pkg")}.mp4`);
 
   const bgmPath = plan.bgmPath;
+  const audioIndex = index + (packaging ? 1 : 0);
   const args = ["-hide_banner", "-nostdin", "-y", "-filter_complex_threads", "2", ...inputs];
   if (bgmPath) args.push("-stream_loop", "-1", "-i", bgmPath);
   else args.push("-f","lavfi","-i","anullsrc=r=48000:cl=stereo");
   args.push("-filter_complex", filters.join(";"), "-map", "[vout]");
   if (bgmPath) {
-    args.push("-map", `${index}:a`, "-t", totalSec.toFixed(3), "-af", `afade=t=out:st=${Math.max(0, totalSec - 0.5).toFixed(3)}:d=0.5`);
+    args.push("-map", `${audioIndex}:a`, "-t", totalSec.toFixed(3), "-af", `afade=t=out:st=${Math.max(0, totalSec - 0.5).toFixed(3)}:d=0.5`);
   } else {
-    args.push("-map", `${index}:a`, "-t", totalSec.toFixed(3));
+    args.push("-map", `${audioIndex}:a`, "-t", totalSec.toFixed(3));
   }
   args.push(
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", String(fps),
