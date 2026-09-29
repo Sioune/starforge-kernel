@@ -1527,7 +1527,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
             <span className="hint">{continuity.data.continuity.sceneRelation.reason}</span>
           </div>
           <div className="hint" style={{ marginTop: 6 }}>判断依据：{continuity.data.continuity.sceneRelation.evidence.join("；")}</div>
-          <div className="hint">仅“无缝承接”会把上一镜已优选、质检通过的 Last 裁切图作为本镜生图的第一张参考；未就绪时阻止生成。自动判断证据不足时按独立镜头生成，由可用质检或人工质量闸门对照公共实体，不逐镜卡住；人工标记“待复核”仍会暂停。</div>
+          <div className="hint">“无缝承接”使用上一镜优选图的 Last。人工确认无缝承接或直接复制末格后，以人工决定为准，不要求上一镜通过 AI 质检；自动判断仍检查来源质量。来源文件缺失时无法复制；人工标记“待复核”仍会暂停。</div>
           {continuity.data.continuity.firstFrame && (
             <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
               <h3 style={{ margin: "0 0 8px" }}>首帧承接 · 上一镜右下 → 本镜左上</h3>

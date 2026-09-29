@@ -95,15 +95,14 @@ export function firstFramePlan(shotId: string): FirstFramePlan | null {
 }
 
 function busy(shotId: string): boolean {
-  const shot = getShot(shotId)!;
-  return Boolean(get("SELECT id FROM jobs WHERE target_id=? AND capability IN ('image','video') AND status IN ('queued','running') LIMIT 1", shotId)
-    || get("SELECT id FROM episode_pipelines WHERE episode_id=? AND status='running'", shot.episodeId));
+  // Independent shots may keep producing. Only this shot's in-flight media can race a manual edit.
+  return Boolean(get("SELECT id FROM jobs WHERE target_id=? AND capability IN ('image','video') AND status IN ('queued','running') LIMIT 1", shotId));
 }
 
 export function setFirstFrameMode(shotId: string, mode: FirstFrameMode): FirstFramePlan {
   const shot = getShot(shotId);
   if (!shot) throw new Error("分镜不存在");
-  if (busy(shotId)) throw new Error("本镜生成或本集流水线正在执行，请完成或暂停后调整承接方式");
+  if (busy(shotId)) throw new Error("本镜生成正在执行，请完成后调整承接方式；其他镜头执行不受影响");
   const relation = sceneRelation(shotId)!;
   if (mode === "copy-last" && (relation.mode !== "continuous" || !relation.previousShotId
     || getShot(relation.previousShotId)?.episodeId !== shot.episodeId)) throw new Error("请先确认本集紧邻镜头为无缝承接，不能跨集或跨场景强贴");
@@ -159,7 +158,7 @@ export async function applyFirstFrameToCandidate(shotId: string, baseAssetId: st
   const shot = getShot(shotId);
   const base = getAsset(baseAssetId);
   if (!shot || !base || base.shotId !== shotId || base.kind !== "image" || !existsSync(base.path)) throw new Error("本镜底图不存在或不属于本镜");
-  if (busy(shotId)) throw new Error("请完成或暂停本镜在途生成和本集流水线，再进行本地首格替换");
+  if (busy(shotId)) throw new Error("请完成本镜在途生成，再进行本地首格替换；无需暂停整集流水线");
   const snapshot = firstFrameSnapshot(shotId);
   if (!snapshot || snapshot.signature !== expectedSignature) throw new Error("承接计划已变化，请刷新来源后重试；尚未改动原图");
   const key = hash({ signature: snapshot.signature, base: [base.id, base.sha256, fileHash(base.path)] });

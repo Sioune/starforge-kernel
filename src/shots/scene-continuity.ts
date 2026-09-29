@@ -122,16 +122,23 @@ export function sceneRelation(shotId: string): SceneRelation | null {
   const validOverride = override?.previousShotId === previous.id && ["continuous", "same-location", "new-scene", "review"].includes(override.mode ?? "");
   const mode = validOverride ? override!.mode! : inferred.mode;
   const asset = mode === "continuous" ? selectedAssets(previous.id, "image") : undefined;
-  const qc = asset ? getKeyframeImageQc(asset.id) : null;
-  const ready = mode !== "continuous" || Boolean(asset?.path && existsSync(asset.path)
-    && (qc?.manualReview?.valid || (qc?.report?.version === "keyframe-image-qc-v3" && keyframeQcAccepted(qc))));
+  const firstFrameOverride = spec.keyframeFirstFrame as { mode?: string; previousShotId?: string } | undefined;
+  // Explicit human use of this predecessor is not conditional on an AI approval.
+  // Bind the choice to the same predecessor; a reordered shot cannot silently inherit it.
+  const humanConfirmed = mode === "continuous" && (validOverride || (firstFrameOverride?.mode === "copy-last"
+    && firstFrameOverride.previousShotId === previous.id && previous.episodeId === shot.episodeId));
+  const qc = asset && !humanConfirmed ? getKeyframeImageQc(asset.id) : null;
+  const qualityReady = Boolean(qc?.manualReview?.valid
+    || (qc?.report?.version === "keyframe-image-qc-v3" && keyframeQcAccepted(qc)));
+  const ready = mode !== "continuous" || Boolean(asset?.path && existsSync(asset.path) && (humanConfirmed || qualityReady));
   const reason = mode === "review"
     ? validOverride
       ? "人工标记待复核；确认镜头关系前暂停生成"
       : "自动判断证据不足：按独立镜头生成，不注入上一镜 Last；公共人物和道具仍交由可用质检或人工质量闸门对照"
     : mode !== "continuous" ? "不要求上一镜 Last 生图参考"
     : !asset ? "上一镜尚未优选关键帧" : !asset.path || !existsSync(asset.path) ? "上一镜优选图文件缺失"
-      : !qc || !keyframeQcAccepted(qc) ? "上一镜优选图尚未通过有效质检或人工复核" : "上一镜 Last 已可作为生图参考";
+      : humanConfirmed ? "人工确认已生效：使用上一镜当前优选图，不要求 AI 质检通过"
+        : !qualityReady ? "上一镜优选图尚未通过有效质检或人工复核" : "上一镜 Last 已可作为生图参考";
   return {
     mode, source: validOverride ? "manual" : "inferred", previousShotId: previous.id, previousShotCode: previous.code,
     evidence: validOverride ? [override!.note?.trim() || "人工指定", ...inferred.evidence] : inferred.evidence,

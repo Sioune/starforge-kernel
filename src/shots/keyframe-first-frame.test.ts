@@ -14,7 +14,7 @@ const { PYTHON_EXECUTABLE } = await import("../system-tools.ts");
 const { firstFramePlan, firstFrameSnapshot, setFirstFrameMode, validateFirstFrameSnapshot, exactBoundaryEvidence, prepareFirstFrameRequest } = await import("./keyframe-first-frame.ts");
 const { composeKeyframeHandoff } = await import("./keyframe-refine.ts");
 const { getKeyframeImageQc, keyframeContinuitySignature, reviewKeyframeManually, runKeyframeImageQc } = await import("./keyframe-image-qc.ts");
-const { setSceneRelation } = await import("./scene-continuity.ts");
+const { sceneRelation, setSceneRelation } = await import("./scene-continuity.ts");
 const { createJob, getJob, tick } = await import("../engine/runner.ts");
 const { getAdapter } = await import("../providers/adapters/index.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
@@ -126,6 +126,67 @@ test("失败/未就绪来源不采纳；有效人工复核可作为来源，撤�
   reviewKeyframeManually(f.previous.id, f.source.id, { decision: "revoke", reason: "撤销人工检查", confirmed: true,
     expectedSignature: getKeyframeImageQc(f.source.id)!.reviewSignature });
   assert.ok(validateFirstFrameSnapshot(f.current.id, snapshot));
+});
+
+test("无 AI 质检的来源经人工确认后可真实免费贴图，接口与计划一致，不伪造优选/QC", async () => {
+  const f = fixture();
+  run("DELETE FROM keyframe_image_qc WHERE asset_id=?", f.source.id);
+  assert.equal(firstFramePlan(f.current.id)?.action, "blocked");
+  const relation = await api.request(`/shots/${f.current.id}/scene-continuity`, { method: "PATCH",
+    headers: { "Content-Type": "application/json" }, body: '{"mode":"continuous"}' });
+  assert.equal(relation.status, 200); assert.equal((await relation.json() as any).relation.ready, true);
+  const confirm = await api.request(`/shots/${f.current.id}/first-frame`, { method: "PATCH",
+    headers: { "Content-Type": "application/json" }, body: '{"mode":"copy-last"}' });
+  assert.equal(confirm.status, 200);
+  const preview = await (await api.request(`/shots/${f.current.id}/continuity`)).json() as any;
+  assert.equal(preview.continuity.firstFrame.action, "copy");
+  const repaired = await post(`/shots/${f.current.id}/assets/${f.base.id}/copy-first-frame`,
+    { expectedSignature: preview.continuity.firstFrame.signature });
+  assert.equal(repaired.status, 200, await repaired.clone().text());
+  const saved = getAsset((await repaired.json() as any).asset.id)!;
+  const pixel = python("from PIL import Image; import sys,json; a=Image.open(sys.argv[1]); b=Image.open(sys.argv[2]); print(json.dumps(a.getpixel((400,600))==b.getpixel((100,100))))", [f.source.path, saved.path]);
+  assert.equal(pixel, true); assert.equal(saved.selected, false);
+  assert.equal(selectedAssets(f.current.id, "image")?.id, f.base.id);
+  assert.equal(getKeyframeImageQc(f.source.id), null); assert.equal(getKeyframeImageQc(saved.id), null);
+  assert.equal(getJob(saved.jobId!)!.costMicros, 0);
+});
+
+test("人工复制优先于失败/过期质检；恢复自动后再检查质量，缺文件仍明确不可复制", () => {
+  const f = fixture();
+  for (const status of ["failed", "stale"]) {
+    recordQc(f.previous, f.source, status);
+    assert.equal(sceneRelation(f.current.id)?.ready, false);
+    setFirstFrameMode(f.current.id, "copy-last");
+    assert.equal(sceneRelation(f.current.id)?.ready, true);
+    assert.equal(firstFramePlan(f.current.id)?.action, "copy");
+    assert.equal(getKeyframeImageQc(f.source.id)?.status, status);
+    setFirstFrameMode(f.current.id, "auto");
+    assert.equal(firstFramePlan(f.current.id)?.action, "blocked");
+  }
+  setSceneRelation(f.current.id, "continuous");
+  assert.equal(sceneRelation(f.current.id)?.ready, true);
+  setFirstFrameMode(f.current.id, "copy-last");
+  rmSync(f.source.path);
+  assert.equal(firstFramePlan(f.current.id)?.action, "blocked");
+  assert.match(sceneRelation(f.current.id)!.reason, /文件缺失/);
+});
+
+test("其他镜头的流水线在运行不阻拦本镜人工贴图；优选来源换镜后必须重新确认", async () => {
+  const f = fixture();
+  startEpisodePipeline(f.episode.id, { executionMode: "end-to-end", resplitPolicy: "continue" });
+  try {
+    setSceneRelation(f.current.id, "continuous");
+    setFirstFrameMode(f.current.id, "copy-last");
+    const response = await post(`/shots/${f.current.id}/assets/${f.base.id}/copy-first-frame`,
+      { expectedSignature: firstFramePlan(f.current.id)!.signature });
+    assert.equal(response.status, 200, await response.clone().text());
+    const inserted = createShot({ episodeId: f.episode.id, code: "SH003", title: "新前镜", keyframePanels: f.previous.keyframePanels,
+      specJson: f.previous.specJson });
+    run("UPDATE shots SET ord=? WHERE id=?", getShot(f.current.id)!.ord, inserted.id);
+    run("UPDATE shots SET ord=ord+1 WHERE id=?", f.current.id);
+    assert.equal(firstFramePlan(f.current.id)?.action, "blocked");
+    assert.match(firstFramePlan(f.current.id)!.reason, /顺序已变化/);
+  } finally { pauseEpisodePipeline(f.episode.id); }
 });
 
 test("来源换版使合成候选QC过期；旧依赖不能继续生成；视频提示词等无关变动不破坏承接", async () => {
