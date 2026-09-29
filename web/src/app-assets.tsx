@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { startPolling } from "./polling.ts";
 import { type AssetListItem } from "./api.ts";
 import { api, type AssetCandidate, type AssetCategory, type AssetItem, type Job, type AssetEvent, type Rejection } from "./api.ts";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -302,8 +303,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   const hasActiveJob = data?.candidates.some(() => false) ?? false;
   useEffect(() => {
     if (item?.status === "generating" || hasActiveJob) {
-      const timer = setInterval(reload, 2000);
-      return () => clearInterval(timer);
+      return startPolling(reload, 2000, false);
     }
   }, [item?.status, hasActiveJob, reload]);
 
@@ -391,9 +391,8 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
         setLocalError(e instanceof Error ? e.message : String(e));
       }
     };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
-    return () => { active = false; window.clearInterval(timer); };
+    const stop = startPolling(poll, 2000);
+    return () => { active = false; stop(); };
   }, [briefJob, itemId, acceptBriefResult]);
 
   // 兼容历史“去审核”深链接：读取旧任务时后端会补做自动批准，

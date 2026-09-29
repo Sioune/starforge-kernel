@@ -26,19 +26,19 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
   const requestId = useRef(0);
   const loadRef = useRef(load);
   loadRef.current = load;
-  const activeRead = useRef<{ controller: AbortController; key: number } | null>(null);
+  const activeRead = useRef<{ controller: AbortController; key: number; promise?: Promise<void> } | null>(null);
   const scopeKey = useRef(0);
   const queuedReload = useRef(false);
-  const reloadRef = useRef<() => void>(() => {});
+  const reloadRef = useRef<() => Promise<void>>(() => Promise.resolve());
 
   const reload = useCallback(() => {
-    if (activeRead.current?.key === scopeKey.current) { queuedReload.current = true; return; }
+    if (activeRead.current?.key === scopeKey.current) { queuedReload.current = true; return activeRead.current.promise ?? Promise.resolve(); }
     const controller = new AbortController();
     const key = scopeKey.current;
     activeRead.current = { controller, key };
     const id = ++requestId.current;
     setLoading(true);
-    withPageReads(controller.signal, () => loadRef.current())
+    const promise = withPageReads(controller.signal, () => loadRef.current())
       .then((value) => {
         if (id !== requestId.current) return;
         setData(value);
@@ -53,6 +53,8 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
           if (queuedReload.current) { queuedReload.current=false; reloadRef.current(); }
         }
       });
+    activeRead.current.promise = promise;
+    return promise;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
   reloadRef.current = reload;

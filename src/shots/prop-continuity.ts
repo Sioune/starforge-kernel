@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { fromJson, nowIso, run, toJson } from "../db.ts";
+import { fromJson, nowIso, run, toJson, withReadContext, requestMemo } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { getAssetItem, listAssetItems, referencingShots } from "../assets/asset-items.ts";
 import { listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
@@ -29,6 +29,7 @@ export type PropContinuityLedger = {
 };
 
 function states(shot: Shot): PropStateEvidence[] {
+  return requestMemo(`propStates:${shot.id}`, () => {
   const manual = fromJson<{ propContinuity?: PropStateEvidence[] }>(shot.specJson, {}).propContinuity ?? [];
   const selected = selectedAssets(shot.id, "image");
   if (!selected?.path || !existsSync(selected.path)) return manual;
@@ -45,6 +46,7 @@ function states(shot: Shot): PropStateEvidence[] {
   return [...manual, ...proof.observations.filter((entry) => !overrides.has(`${entry.propName}:${entry.panel}`))
     .map((entry): PropStateEvidence => ({ ...entry, source: "visual-qc", assetId: selected.id,
       assetSha256: selected.sha256, inputSignature: proof.inputSignature, checkedAt: qc.report!.checkedAt }))];
+  });
 }
 
 function verifiedState(shot: Shot, name: string, expected: PropState[], panels: PropPanel[]): boolean {
@@ -120,30 +122,46 @@ function verifiedOrigin(shot: Shot | undefined, name: string, previous: boolean)
 
 /** 只对具有明确状态因果的道具做硬判断；来源剧本提及不等于视觉上已经建立。 */
 export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string }): PropContinuityFinding[] {
+  return withReadContext(() => inspectPropContinuityRead(shotId, draft));
+}
+
+function inspectPropContinuityRead(shotId: string, draft?: { imagePrompt?: string; videoPrompt?: string }): PropContinuityFinding[] {
   const shot = getShot(shotId);
   const episode = shot ? getEpisode(shot.episodeId) : undefined;
   if (!shot || !episode) return [];
   const shots = listShots(episode.id);
   const index = shots.findIndex((candidate) => candidate.id === shot.id);
   const adjacent = index > 0 ? shots[index - 1] : undefined;
-  const previous = adjacent && inheritsPropTimeline(shot, adjacent) ? adjacent : undefined;
   const names = [...new Set(listAssetItems({ dramaId: episode.dramaId, kind: "prop" })
     .filter((item) => item.status !== "archived")
     .map((item) => item.entityName.trim()).filter((name) => name.length >= 2))];
   const results: PropContinuityFinding[] = [];
+  const video = draft?.videoPrompt ?? shot.videoPrompt;
+  const firstSegment = firstVideoSegment(video);
+  let previous: Shot | undefined;
+  let previousResolved = false;
   for (const name of names) {
-    const fall = hasStateAction(draft?.videoPrompt ?? shot.videoPrompt, name, FALL);
+    const fall = hasStateAction(video, name, FALL);
     const firstPanel = shot.keyframePanels[0]?.description ?? "";
     const groundedFirst = hasStateAction(firstPanel, name, GROUND)
-      || hasStateAction(firstVideoSegment(draft?.videoPrompt ?? shot.videoPrompt), name, GROUND)
+      || hasStateAction(firstSegment, name, GROUND)
       || (draft?.imagePrompt ? hasStateAction(draft.imagePrompt.split(/右上（|右上\(/u)[0] ?? "", name, GROUND) : false);
-    const ownOrigin = verifiedOrigin(shot, name, false);
-    const previousOrigin = verifiedOrigin(previous, name, true);
-    const previousGround = Boolean(previous && verifiedState(previous, name, ["on-ground"], ["last"]));
-    const previousFalling = Boolean(previous && verifiedState(previous, name, ["released", "airborne", "falling"], ["last"]));
+    // No state transition for this prop: no image/QC/dependency traversal is needed.
+    if (!fall && !groundedFirst) continue;
+    if (!previousResolved) {
+      previous = adjacent && inheritsPropTimeline(shot, adjacent) ? adjacent : undefined;
+      previousResolved = true;
+    }
+    const ownOrigin = fall && verifiedOrigin(shot, name, false);
+    const previousOrigin = (fall || groundedFirst) && verifiedOrigin(previous, name, true);
+    const previousGround = Boolean(groundedFirst && previous && verifiedState(previous, name, ["on-ground"], ["last"]));
+    const previousFalling = Boolean(groundedFirst && previous && verifiedState(previous, name, ["released", "airborne", "falling"], ["last"]));
     // A shown container/hand may release a prop at the new first frame. Static ground placement
     // alone does not establish that movement, while already falling props may naturally land.
-    const explicitLanding = hasLandingAction(firstPanel + "\n" + firstVideoSegment(draft?.videoPrompt ?? shot.videoPrompt), name);
+    const explicitLanding = groundedFirst && hasLandingAction(firstPanel + "\n" + firstSegment, name);
+    const missingOrigin = fall && !ownOrigin && !previousOrigin;
+    const missingHandoff = groundedFirst && previous && !previousGround && !previousFalling && !(previousOrigin && explicitLanding);
+    if (!missingOrigin && !missingHandoff) continue;
     const scriptMention = episode.sourceScript.includes(name);
     const base = {
       shotId: shot.id, shotCode: shot.code, propName: name,
@@ -158,11 +176,11 @@ export function inspectPropContinuity(shotId: string, draft?: { imagePrompt?: st
       recommendation: !shot.prompt.includes(name) || (groundedFirst && previous && !previous.prompt.includes(name))
         ? "remove" as const : "establish-or-remove" as const,
     };
-    if (fall && !ownOrigin && !previousOrigin) {
+    if (missingOrigin) {
       results.push({ ...base, id: `${shot.id}:${name}:fall`, kind: "fall-without-origin",
         reason: `「${name}」在视频提示词中坠落，但本镜或同一时空上一镜的优选画面没有有效的佩戴、持有、容器内或释放/下落状态证据；不能仅因剧本提及、道具可见或资产已入库就生成坠地动作。` });
     }
-    if (groundedFirst && previous && !previousGround && !previousFalling && !(previousOrigin && explicitLanding)) {
+    if (missingHandoff) {
       results.push({ ...base, id: `${shot.id}:${name}:handoff`, kind: "ground-without-handoff",
         reason: `首格/首段把「${name}」放在地上，但同一时空上一镜的优选尾格缺少已落地或可自然转为落地的有效状态证据；新时空按独立出场核验。` });
     }

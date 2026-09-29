@@ -1,4 +1,5 @@
-import { all, run, toJson } from "../db.ts";
+import { all, run, toJson, withReadContext } from "../db.ts";
+import { PENDING_VIDEO_AUDIT_PREDICATE } from "../performance/input-revision.ts";
 import { sha256Hex } from "../providers/adapters/shared.ts";
 import { getShot } from "../domain.ts";
 import { createJob, getJobExecution, type PublicJob } from "../engine/runner.ts";
@@ -111,9 +112,9 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
 
 /** 页面关闭后也收敛审核状态并进行有限的技术重试；内容返工仍由原工作流处理。 */
 export function tickVideoPromptAudits(): void {
-  const rows = all<{ id: string; target_id: string }>(`SELECT id,target_id FROM jobs
-    WHERE status='succeeded' AND json_extract(output_json,'$.meta.videoPromptAudit.version')=?
-      AND json_extract(output_json,'$.meta.videoPromptAudit.review') IS NULL`, AUDIT_VERSION);
+  withReadContext(() => {
+  const rows = all<{ id: string; target_id: string }>(`SELECT id,target_id FROM jobs INDEXED BY idx_jobs_pending_video_audit
+    WHERE ${PENDING_VIDEO_AUDIT_PREDICATE}`);
   for (const row of rows) {
     const parent = getJobExecution(row.id)!;
     const state = stateOf(parent.job);
@@ -124,4 +125,5 @@ export function tickVideoPromptAudits(): void {
       videoSourceSignature(shot, original.videoPromptModel, original.videoReferenceManifest))) continue;
     videoPromptAuditTask(row.id, row.target_id, state.prompt, state.profileId);
   }
+  });
 }

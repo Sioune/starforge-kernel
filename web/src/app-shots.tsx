@@ -1,4 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { startPolling } from "./polling.ts";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -281,8 +282,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const hasActive = data?.jobs.some((j) => j.status === "queued" || j.status === "running") ?? false;
   useEffect(() => {
     if (!hasActive) return;
-    const timer = setInterval(reload, 1500);
-    return () => clearInterval(timer);
+    return startPolling(reload, 1500, false);
   }, [hasActive, reload]);
 
   // “写关键帧提示词”和“生成关键帧总图”是两个独立 Job。生图开始后，
@@ -341,12 +341,11 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         setJimengTaskError(e instanceof Error ? e.message : String(e));
       }
     };
-    void load();
-    if (!activeJimengJob) return () => { active = false; };
-    const timer = window.setInterval(() => void load(), 1500);
+    if (!activeJimengJob) { void load(); return () => { active = false; }; }
+    const stop = startPolling(load, 1500);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [latestJimengJob?.id, activeJimengJob?.id]);
 
@@ -525,11 +524,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         inFlight = false;
       }
     };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
+    const stop = startPolling(poll, 2000);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [codexPromptJob, shotId]);
 
@@ -588,11 +586,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       setKeyframeWriteNote("缺失资产已生成并通过自动批准，关键帧生成已解锁。");
       return;
     }
-    const timer = window.setInterval(() => {
-      reload();
-      imagePacking.reload();
-    }, 2000);
-    return () => window.clearInterval(timer);
+    return startPolling(() => Promise.all([reload(), imagePacking.reload()]), 2000, false);
   }, [remediationAssetsPending, imagePacking.data?.blocked.length, imagePacking.reload, reload]);
 
   const saveKeyframePrompt = async () => {

@@ -55,6 +55,7 @@ import {
 } from "./runtime.ts";
 import { inspectSystemTools, powershellExecutable } from "./system-tools.ts";
 import { mediaResponse } from "./media/serve.ts";
+import { measureBackground } from "./performance/metrics.ts";
 import {
   listPendingDistributionTasks,
   migrateXiaohongshuTasksToAssisted,
@@ -492,7 +493,8 @@ function pumpLane(lane: WorkerLane) {
 }
 
 function pumpAllLanes() {
-  tickVideoPromptAudits();
+  void measureBackground("video-prompt-audits", tickVideoPromptAudits)
+    .catch((error) => console.error("[视频提示词审核] 推进出错，下轮继续", error));
   for (const lane of WORKER_LANES) pumpLane(lane);
 }
 

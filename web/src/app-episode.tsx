@@ -1,4 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { startPolling } from "./polling.ts";
 import { type AssetListItem } from "./api.ts";
 import { api, type AssetItem, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -263,11 +264,10 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
         setError(e instanceof Error ? e.message : String(e));
       }
     };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
+    const stop = startPolling(poll, 2000);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [codexJobId, episodeId]);
 
@@ -562,11 +562,10 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
 
   useEffect(() => {
     if (!pipeline || (pipeline.status !== "running" && pipeline.status !== "attention")) return;
-    const timer = window.setInterval(() => {
-      pipelineResult.reload();
+    return startPolling(async () => {
+      await pipelineResult.reload();
       onChanged();
-    }, showDiagnostics ? 15_000 : 2000);
-    return () => window.clearInterval(timer);
+    }, showDiagnostics ? 15_000 : 2000, false);
   }, [pipeline?.id, pipeline?.status, pipelineResult.reload, onChanged, showDiagnostics]);
 
   const start = async () => {
@@ -1391,11 +1390,10 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
         setError(e instanceof Error ? e.message : String(e));
       }
     };
-    void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
+    const stop = startPolling(poll, 2000);
     return () => {
       active = false;
-      window.clearInterval(timer);
+      stop();
     };
   }, [codexJobId, episodeId]);
 

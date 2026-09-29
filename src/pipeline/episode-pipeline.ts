@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
-import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
+import { all, fromJson, get, newId, nowIso, run, toJson, withReadContext } from "../db.ts";
+import { schedulingRead, schedulingYield } from "./scheduling-reads.ts";
+import { measureBackground } from "../performance/metrics.ts";
 import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { cancelQueuedJob } from "../engine/runner.ts";
 import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../engine/runner.ts";
@@ -52,7 +54,7 @@ import { autoReviewAllowsProgress, skippedAutoReview, runAutoReview, type AutoRe
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { recoverVideoPromptJob, videoPromptTransportFailure, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
 import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue, type RecoveryIssue } from "./recovery-policy.ts";
-import { fairShotOrder, shotDependencyWait, shotWorkFrontier } from "./shot-scheduler.ts";
+import { fairShotOrder, shotDependencyWait } from "./shot-scheduler.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
@@ -396,7 +398,9 @@ function pipelineState(row: PipelineRow): PipelineState {
   return fromJson<PipelineState>(row.state_json, {});
 }
 
+let shotPipelineTableReady = false;
 function ensureShotPipelineTable(): void {
+  if (shotPipelineTableReady) return;
   run(`CREATE TABLE IF NOT EXISTS episode_shot_pipelines (
     id TEXT PRIMARY KEY, parent_pipeline_id TEXT NOT NULL, scope_shot_id TEXT NOT NULL,
     episode_id TEXT NOT NULL, run_id TEXT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL,
@@ -407,6 +411,7 @@ function ensureShotPipelineTable(): void {
     FOREIGN KEY(parent_pipeline_id) REFERENCES episode_pipelines(id) ON DELETE CASCADE
   )`);
   run("CREATE INDEX IF NOT EXISTS idx_shot_pipeline_parent_run ON episode_shot_pipelines(parent_pipeline_id,run_id,status)");
+  shotPipelineTableReady = true;
 }
 
 function shotRows(parent: PipelineRow): PipelineRow[] {
@@ -427,6 +432,7 @@ function pipelineShots(row: PipelineRow): Shot[] {
 }
 
 function shotCheckpointSignature(shot: Shot): string {
+  return schedulingRead(`checkpoint:${shot.id}`, () => {
   const image = selectedAssets(shot.id, "image");
   const video = selectedAssets(shot.id, "video");
   const qc = image ? getKeyframeImageQc(image.id) : null;
@@ -438,6 +444,7 @@ function shotCheckpointSignature(shot: Shot): string {
     mediaJobs: all<{ id: string; status: string; assetId: string | null }>(`SELECT id,status,json_extract(output_json,'$.assetId') AS assetId
       FROM jobs WHERE target_type='shot' AND target_id=? AND capability IN ('image','video') ORDER BY created_at DESC,rowid DESC LIMIT 2`, shot.id),
   })).digest("hex");
+  });
 }
 
 function keyframeGateSignature(episodeId: string): string {
@@ -451,14 +458,18 @@ const SHOT_WORK_STAGES = new Set<EpisodePipelineStage>(["prepare-assets", "write
   "keyframe-review", "write-video-prompts", "generate-videos"]);
 
 function shotFrontier(parent: PipelineRow, shot: Shot, state: PipelineState): EpisodePipelineStage {
+  // Selected videos are a cheap physical fact, including file removal outside the DB.
+  if (usableSelectedAsset(shot.id, "video")) return "create-assembly";
   const config = pipelineConfig(parent);
-  return shotWorkFrontier({ hasVideo: Boolean(usableSelectedAsset(shot.id, "video")),
-    hasKeyframe: Boolean(usableSelectedAsset(shot.id, "image")), hasCandidate: Boolean(usableKeyframeCandidate(state, shot.id)),
-    assetsReady: uniqueReferencedItems(parent.episode_id, new Set([shot.id])).every(approvedAssetItemReady),
-    keyframePromptReady: Boolean(shot.keyframePrompt.trim() && keyframePanelsReady(shot)),
-    videoPromptReady: Boolean(shot.videoPrompt.trim() && videoPromptReadiness(shot).ready),
-    requiresGate: shouldStopAtKeyframeGate(config.executionMode!, config.runScope!),
-    gateApproved: pipelineState(parent).keyframeGateSignature === keyframeGateSignature(parent.episode_id),
+  return schedulingRead(`frontier:${parent.run_id}:${shot.id}:${parent.config_json}:${state.keyframeCandidates?.[shot.id] ?? ""}:${pipelineState(parent).keyframeGateSignature ?? ""}`, () => {
+    const requiresGate = shouldStopAtKeyframeGate(config.executionMode!, config.runScope!);
+    if (!usableSelectedAsset(shot.id, "image")) {
+      if (requiresGate && usableKeyframeCandidate(state, shot.id)) return "keyframe-review";
+      if (!uniqueReferencedItems(parent.episode_id, new Set([shot.id])).every(approvedAssetItemReady)) return "prepare-assets";
+      return shot.keyframePrompt.trim() && keyframePanelsReady(shot) ? "generate-keyframes" : "write-keyframe-prompts";
+    }
+    if (requiresGate && pipelineState(parent).keyframeGateSignature !== schedulingRead(`gate:${parent.episode_id}`, () => keyframeGateSignature(parent.episode_id))) return "keyframe-review";
+    return shot.videoPrompt.trim() && videoPromptReadiness(shot).ready ? "generate-videos" : "write-video-prompts";
   });
 }
 
@@ -568,7 +579,8 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
       activeJobId: null, progress: BASE_PROGRESS["keyframe-review"], error: null, finishedAt: nowIso(),
       message: `阶段一完成：${shots.length} 镜关键帧成果已备齐；请人工确认全部优选后继续，尚未开始新的生视频。` });
   } else {
-    const hasIndependentWork = active.some((child) => !shotDependencyWait(child.stage, sceneRelation(child.scope_shot_id!), Boolean(child.active_job_id)));
+    const hasIndependentWork = active.some((child) => child.stage !== "generate-keyframes" || Boolean(child.active_job_id)
+      || !shotDependencyWait(child.stage, withReadContext(() => sceneRelation(child.scope_shot_id!)), false));
     const allBlocked = blocked.length > 0 && !hasIndependentWork;
     const stage = incomplete.map((child) => child.stage).sort((a, b) => BASE_PROGRESS[a] - BASE_PROGRESS[b])[0];
     const firstError = blocked[0] ? fromJson<{ code: string; message: string } | null>(blocked[0].error_json, null) : null;
@@ -606,6 +618,12 @@ function updatePipeline(row: PipelineRow, patch: {
     }
   }
   const table = row.scope_shot_id ? "episode_shot_pipelines" : "episode_pipelines";
+  if ((patch.status ?? row.status) === row.status && (patch.stage ?? row.stage) === row.stage
+    && toJson(state) === row.state_json
+    && (patch.activeJobId === undefined ? row.active_job_id : patch.activeJobId) === row.active_job_id
+    && (patch.progress ?? row.progress) === row.progress && (patch.message ?? row.message) === row.message
+    && (patch.error === undefined ? row.error_json : patch.error ? toJson(patch.error) : null) === row.error_json
+    && (patch.finishedAt === undefined ? row.finished_at : patch.finishedAt) === row.finished_at) return;
   const written = run(
     `UPDATE ${table}
         SET status=?, stage=?, state_json=?, active_job_id=?, progress=?, message=?, error_json=?,
@@ -4169,7 +4187,7 @@ function reconcileCompletedVideoPromptState(row: PipelineRow): PipelineRow {
     if (completed.has(id)) return completed.get(id)!;
     const shot = getShot(id);
     const spec = shot ? fromJson<{ autoReview?: { video?: { status?: string } } }>(shot.specJson, {}) : {};
-    const readiness = shot ? videoPromptReadiness(shot) : undefined;
+    const readiness = shot ? schedulingRead(`video-ready:${shot.id}`, () => videoPromptReadiness(shot)) : undefined;
     const valid = Boolean(shot?.videoPrompt.trim() && readiness?.ready && !readiness.legacy
       && (spec.autoReview?.video?.status === "pass" || pipelineConfig(row).autoReviewEnabled === false));
     completed.set(id, valid);
@@ -4190,12 +4208,18 @@ function reconcileCompletedVideoPromptState(row: PipelineRow): PipelineRow {
 }
 
 export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+  return measureBackground("episode-pipeline", () => tickEpisodePipelinesWork(baseUrl));
+}
+
+async function tickEpisodePipelinesWork(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   ensureShotPipelineTable();
+  const yieldIfBusy = schedulingYield();
   // 发布前已转入待处理/暂停的流水线也可清理已完成正文的旧误跳过。
   // 只修正可验证的状态，不改变运行状态，不复活取消任务或人工驳回视频。
   for (const row of all<PipelineRow>(`SELECT * FROM episode_pipelines
     WHERE status IN ('running','attention','paused') AND state_json LIKE '%write-video-prompts%'`)) {
     reconcileCompletedVideoPromptState(row);
+    await yieldIfBusy();
   }
   recoverVideoAttention();
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
@@ -4205,13 +4229,16 @@ export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: bool
       return child.status === "attention" && shot && pipelineState(child).blockedInputSignature !== shotCheckpointSignature(shot);
     });
     if (repaired) updatePipeline(parent, { status: "running", error: null, message: "检测到隔离镜头的真实输入/原产物已变化，自动复核依赖，不增加盲重试预算" });
+    await yieldIfBusy();
   }
   const rows = all<PipelineRow>(
     "SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC",
   );
   const candidates: PipelineRow[] = [];
   for (const snapshot of rows) {
-    const parent = reconcileCompletedVideoPromptState(snapshot);
+    const latest = reloadPipeline(snapshot);
+    if (!latest || latest.status !== "running" || latest.run_id !== snapshot.run_id) continue;
+    const parent = reconcileCompletedVideoPromptState(latest);
     if (pipelineConfig(parent).runScope !== "assembly" && SHOT_WORK_STAGES.has(parent.stage)) {
       synchronizeShotPipelines(parent);
       const fresh = aggregateShotPipelines(parent.id);
@@ -4219,6 +4246,7 @@ export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: bool
       if (!SHOT_WORK_STAGES.has(fresh.stage)) candidates.push(fresh);
       else candidates.push(...shotRows(fresh).filter((child) => child.status === "running"));
     } else candidates.push(parent);
+    await yieldIfBusy();
   }
   const scheduled = fairShotOrder(candidates.map((row) => ({ ...row, dramaId: getEpisode(row.episode_id)?.dramaId ?? "",
     episodeId: row.episode_id, updatedAt: row.updated_at })));
@@ -4233,19 +4261,23 @@ export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: bool
   }
   const started: string[] = [];
   for (const snapshot of scheduled) {
-    const row = reconcileCompletedVideoPromptState(snapshot);
+    await yieldIfBusy();
+    const latest = reloadPipeline(snapshot);
+    if (!latest || latest.status !== "running" || latest.run_id !== snapshot.run_id) continue;
+    const row = reconcileCompletedVideoPromptState(latest);
     if (pipelineLaneById.has(row.id)) continue;
     if (row.scope_shot_id) {
-      const dependency = shotDependencyWait(row.stage, sceneRelation(row.scope_shot_id), Boolean(row.active_job_id));
       const state = pipelineState(row);
+      const recovery = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
+      if (recovery && !recoveryDue(recovery, row.run_id)) continue;
+      const dependency = row.stage === "generate-keyframes" && !row.active_job_id
+        ? shotDependencyWait(row.stage, withReadContext(() => sceneRelation(row.scope_shot_id!)), false) : undefined;
       if (dependency) {
         if (JSON.stringify(state.dependencyWait) !== JSON.stringify(dependency)) updatePipeline(row, {
           state: { ...state, dependencyWait: dependency }, message: `等待前镜 Last：${dependency.reason}；本镜未失败，不占用生成通道` });
         continue;
       }
       if (state.dependencyWait) { delete state.dependencyWait; updatePipeline(row, { state }); }
-      const recovery = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
-      if (recovery && !recoveryDue(recovery, row.run_id)) continue;
     }
     const lane = pipelineLaneForStage(row.stage);
     const active = pipelineLaneActive.get(lane) ?? 0;
@@ -4263,20 +4295,20 @@ export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: bool
     pipelineLaneActive.set(lane, active + 1);
     pipelineLaneById.set(row.id, lane);
     started.push(row.id);
-    void tickOnePipeline(baseUrl, row);
+    void measureBackground("shot-checkpoint", () => withReadContext(() => tickOnePipeline(baseUrl, row)));
   }
 
   // 提示词修正恢复独立执行，不能阻塞其它剧集的调度。
   if (!promptRecoveryInFlight) {
     promptRecoveryInFlight = true;
-    void recoverPromptAttention(baseUrl).then((recovered) => {
+    void measureBackground("prompt-recovery", () => withReadContext(() => recoverPromptAttention(baseUrl))).then((recovered) => {
       if (!recovered || pipelineLaneById.has(recovered.id)) return;
       const lane = pipelineLaneForStage(recovered.stage);
       const active = pipelineLaneActive.get(lane) ?? 0;
       if (active >= pipelineLaneLimit(lane)) return;
       pipelineLaneActive.set(lane, active + 1);
       pipelineLaneById.set(recovered.id, lane);
-      void tickOnePipeline(baseUrl, recovered);
+      void measureBackground("shot-checkpoint", () => withReadContext(() => tickOnePipeline(baseUrl, recovered)));
     }).catch(() => {}).finally(() => {
       promptRecoveryInFlight = false;
     });

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { startPolling } from "./polling.ts";
 import { api, type Asset, type ManualVideoEdit, type ManualVideoSegment } from "./api.ts";
 
 type DraftSegment = ManualVideoSegment & { key: string };
@@ -59,9 +60,8 @@ export function ShotVideoClipEditor({ shotId, assets, onCreated }: {
         refreshing = false;
       }
     };
-    void refresh();
-    const timer = window.setInterval(() => void refresh(), 2500);
-    return () => { cancelled = true; window.clearInterval(timer); };
+    const stop = startPolling(refresh, 2500);
+    return () => { cancelled = true; stop(); };
   }, [shotId]);
 
   useEffect(() => {

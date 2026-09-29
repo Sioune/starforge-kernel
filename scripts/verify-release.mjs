@@ -34,8 +34,10 @@ if (!existsSync(npmCli)) throw new Error(`npm CLI not found: ${npmCli}`);
 run(process.execPath, [npmCli, "run", "typecheck"]);
 run(process.execPath, [
   "--test",
+  "--test-concurrency=2",
   "src/db.test.ts",
   "src/performance/performance-stages.test.ts",
+  "src/performance/background-scheduling.test.ts",
   "src/engine/job-list.test.ts",
   "src/engine/durable-invoke.test.ts",
   "src/engine/runner-reliability.test.ts",
@@ -48,6 +50,7 @@ run(process.execPath, [
   "src/workflow/auto-review.test.ts",
   "web/src/progressive-feed.test.ts",
   "web/src/read-request.test.ts",
+  "web/src/polling.test.ts",
   "src/shared/automation-mode.test.ts",
   "src/shared/pipeline-mode.test.ts",
   "src/shots/style-guard.test.ts",

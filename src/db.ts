@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { measuredSql, memoHit } from "./performance/metrics.ts";
+import { installInputRevision, installPendingAuditIndex } from "./performance/input-revision.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -372,6 +373,9 @@ ensureColumn("distribution_tasks", "prioritized_at", "prioritized_at TEXT");
 ensureColumn("distribution_tasks", "cover_landscape_path", "cover_landscape_path TEXT");
 ensureColumn("distribution_tasks", "platform_options_json", "platform_options_json TEXT NOT NULL DEFAULT '{}'");
 
+installInputRevision(db);
+installPendingAuditIndex(db);
+
 export function nowIso(): string {
   return new Date().toISOString();
 }
@@ -396,9 +400,13 @@ export function fromJson<T>(text: string | null | undefined, fallback: T): T {
 
 /** 查询多行 */
 const readScope = new AsyncLocalStorage<Map<string, { version: string; value: unknown }>>();
-/** Only an HTTP read owns this scope. No QC result is cached between requests. */
+/** A fresh read unit. SQL writes (including other connections) invalidate its entries. */
 export function withRequestReads<T>(work: () => T): T {
   return readScope.run(new Map(), work);
+}
+/** Join the current read unit, or give a synchronous background check its own unit. */
+export function withReadContext<T>(work: () => T): T {
+  return readScope.getStore() ? work() : withRequestReads(work);
 }
 export function requestMemo<T>(key: string, work: () => T): T {
   const scope = readScope.getStore();
