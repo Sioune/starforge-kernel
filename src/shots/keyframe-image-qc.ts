@@ -12,6 +12,7 @@ import type { WorkerRequest } from "../providers/types.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { carriesAdjacentState } from "./scene-continuity.ts";
 import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
+import { firstFramePlan, validateFirstFrameSnapshot, type FirstFrameSnapshot } from "./keyframe-first-frame.ts";
 
 export type KeyframeImageQcReport = {
   version: "keyframe-image-qc-v2" | "keyframe-image-qc-v3";
@@ -58,6 +59,10 @@ export function listKeyframeManualReviews(assetId: string): KeyframeManualReview
   const asset = getAsset(assetId);
   const shot = asset?.shotId ? getShot(asset.shotId) : undefined;
   const signature = asset && shot ? continuityContext(shot, asset).signature : "";
+  return manualReviewsWithSignature(assetId, asset, shot, signature);
+}
+
+function manualReviewsWithSignature(assetId: string, asset: Asset | undefined, shot: Shot | undefined, signature: string): KeyframeManualReview[] {
   const rejected = shot && listRejections("shot", shot.id).some((r) => !r.resolved && r.assetId === assetId);
   return all<ManualReviewRow>("SELECT * FROM keyframe_manual_reviews WHERE asset_id=? ORDER BY created_at DESC,rowid DESC", assetId)
     .map((row, index) => ({
@@ -229,13 +234,24 @@ function continuityContext(shot: Shot, asset: Asset) {
   const items = listShotAssetRefs(shot.id).map((ref) => getAssetItem(ref.itemId))
     .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
   const locks = assetContinuityLines(items);
+  const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+  const origin = asset.jobId ? get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", asset.jobId) : null;
+  const handoff = fromJson<WorkerRequest>(origin?.input_json ?? "{}", { prompt: "" }).options?.keyframeFirstFrameReuse as
+    { sourceShotId?: string; sourceAssetId?: string; sourceFileSha256?: string } | undefined;
+  const currentSource = handoff?.sourceShotId ? get<{ id: string; sha256: string }>(
+    "SELECT id,sha256 FROM assets WHERE shot_id=? AND kind='image' AND selected=1", handoff.sourceShotId) : undefined;
+  const liveHandoff = handoff ? firstFramePlan(shot.id) : null;
   const signature = createHash("sha256").update(JSON.stringify({
     version: 3, asset: [asset.id, asset.sha256], previous: anchors.map((anchor) => [
       anchor.asset.id, anchor.asset.sha256, anchor.shot.id, anchor.shot.prompt,
       anchor.shot.keyframe_prompt, anchor.entities, anchor.adjacent,
     ]),
     shotContract: [shot.prompt, shot.keyframePrompt, shot.keyframePanels],
-    sceneContinuity: fromJson<Record<string, unknown>>(shot.specJson, {}).sceneContinuity,
+    sceneContinuity: spec.sceneContinuity,
+    // Omit new fields for legacy candidates, so installing the feature does not invalidate existing QC.
+    ...(spec.keyframeFirstFrame ? { firstFrameMode: spec.keyframeFirstFrame } : {}),
+    ...(handoff ? { copiedFirstFrame: [handoff.sourceShotId, handoff.sourceAssetId, handoff.sourceFileSha256,
+      currentSource?.id, currentSource?.sha256, liveHandoff?.signature, liveHandoff?.action] } : {}),
     previousShot: previous && shared.length > 0 ? [previous.id, previous.prompt, previous.keyframe_prompt] : null,
     shared, locks, adjacent,
     references: listShotAssetRefs(shot.id).map((ref) => [ref.itemId, ref.resolvedAssetId]),
@@ -248,8 +264,11 @@ function publicQc(row: QcRow): KeyframeImageQc {
   const report = fromJson<KeyframeImageQcReport | null>(row.report_json, null);
   const shot = getShot(row.shot_id);
   const asset = getAsset(row.asset_id);
+  // A copied boundary may depend on a chain of prior shots. Evaluate each node once,
+  // instead of recursively computing the same context for stale/signature/manual fields.
+  const signature = shot && asset ? continuityContext(shot, asset).signature : "";
   const stale = report?.version === "keyframe-image-qc-v3" && shot && asset && ["passed", "warning", "failed"].includes(row.status)
-    && report.continuitySignature !== continuityContext(shot, asset).signature;
+    && report.continuitySignature !== signature;
   return {
     assetId: row.asset_id,
     shotId: row.shot_id,
@@ -262,8 +281,8 @@ function publicQc(row: QcRow): KeyframeImageQc {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     finishedAt: row.finished_at,
-    reviewSignature: shot && asset ? continuityContext(shot, asset).signature : "",
-    manualReview: listKeyframeManualReviews(row.asset_id)[0] ?? null,
+    reviewSignature: signature,
+    manualReview: manualReviewsWithSignature(row.asset_id, asset, shot, signature)[0] ?? null,
   };
 }
 
@@ -371,6 +390,14 @@ export async function runKeyframeImageQc(
     return getKeyframeImageQc(asset.id)!;
   };
   if (!existsSync(asset.path)) return fail("KEYFRAME_FILE_MISSING", "关键帧图片文件不存在，无法执行 QC");
+  const origin = asset.jobId ? get<{ output_json: string; input_json: string }>("SELECT output_json,input_json FROM jobs WHERE id=?", asset.jobId) : null;
+  const handoffError = fromJson<{ raw?: { firstFrameReuseError?: string } }>(origin?.output_json ?? "{}", {}).raw?.firstFrameReuseError;
+  if (handoffError) return fail("KEYFRAME_FIRST_FRAME_COMPOSE_FAILED", `本地首格承接未完成，请修复现有候选再核验：${handoffError}`);
+  const snapshot = fromJson<WorkerRequest>(origin?.input_json ?? "{}", { prompt: "" }).options?.keyframeFirstFrameReuse as FirstFrameSnapshot | undefined;
+  if (snapshot) {
+    const invalid = validateFirstFrameSnapshot(shotId, snapshot);
+    if (invalid) return fail("KEYFRAME_FIRST_FRAME_STALE", `请先免费替换首格生成新候选，再核验；不需要重新付费生图：${invalid}`);
+  }
 
   const directory = join(ASSET_DIR, "keyframe-image-qc", asset.id);
   mkdirSync(directory, { recursive: true });

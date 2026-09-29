@@ -227,7 +227,7 @@ export function planKeyframeRefine(input: {
 }
 
 function runPanelCompose(payload: Record<string, unknown>):
-  | { ok: true; outputPath: string; width?: number; height?: number }
+  | { ok: true; outputPath: string; width?: number; height?: number; handoff?: Record<string, unknown> }
   | { ok: false; error: string } {
   const outputPath = String(payload.outputPath);
   const manifestPath = join(dirname(outputPath), `panel-refine-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`);
@@ -243,13 +243,13 @@ function runPanelCompose(payload: Record<string, unknown>):
     });
     const stdout = (result.stdout || "").trim();
     const parsed = stdout
-      ? JSON.parse(stdout.split("\n").pop()!) as { ok?: boolean; outputPath?: string; width?: number; height?: number; error?: string }
+      ? JSON.parse(stdout.split("\n").pop()!) as { ok?: boolean; outputPath?: string; width?: number; height?: number; error?: string; handoff?: Record<string, unknown> }
       : {};
     if (result.error || result.status !== 0 || !parsed.ok) {
       const detail = parsed.error ?? (result.error ? String(result.error) : (result.stderr || stdout || "分格处理失败"));
       return { ok: false, error: detail.slice(0, 400) };
     }
-    return { ok: true, outputPath: parsed.outputPath ?? outputPath, width: parsed.width, height: parsed.height };
+    return { ok: true, outputPath: parsed.outputPath ?? outputPath, width: parsed.width, height: parsed.height, handoff: parsed.handoff };
   } catch (error) {
     return { ok: false, error: String(error) };
   } finally {
@@ -265,6 +265,11 @@ export function cropRefinePanel(basePath: string, rect: PanelRect, outputPath: s
 /** 把精修后的分格原位贴回底图，得到「只有目标格变化」的新总图。 */
 export function pasteRefinePanel(basePath: string, panelPath: string, outputPath: string, rect: PanelRect) {
   return runPanelCompose({ mode: "paste", basePath, panelPath, outputPath, rect });
+}
+
+/** 上一镜 Last 原像素直接贴到本镜 First，不调用模型，不覆盖两张原图。 */
+export function composeKeyframeHandoff(sourcePath: string, basePath: string, outputPath: string) {
+  return runPanelCompose({ mode: "handoff", sourcePath, basePath, outputPath });
 }
 
 function historyLines(plan: KeyframeRefinePlan): string[] {

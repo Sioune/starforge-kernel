@@ -11,6 +11,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const continuity = useAsync(() => api.shotContinuity(shotId), [shotId]);
   const [sceneBusy, setSceneBusy] = useState(false);
   const [sceneError, setSceneError] = useState("");
+  const [firstFrameBusy, setFirstFrameBusy] = useState(false);
+  const [firstFrameBaseId, setFirstFrameBaseId] = useState("");
+  const [firstFrameNote, setFirstFrameNote] = useState("");
+  useEffect(() => { setFirstFrameBaseId(""); setFirstFrameNote(""); setSceneError(""); }, [shotId]);
   const [prompt, setPrompt] = useState("");
   const [saving, setSaving] = useState(false);
   const [busyKind, setBusyKind] = useState("");
@@ -1530,6 +1534,52 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           </div>
           <div className="hint" style={{ marginTop: 6 }}>判断依据：{continuity.data.continuity.sceneRelation.evidence.join("；")}</div>
           <div className="hint">仅“无缝承接”会把上一镜已优选、质检通过的 Last 裁切图作为本镜生图的第一张参考；未就绪时阻止生成。自动判断证据不足时按独立镜头生成，由可用质检或人工质量闸门对照公共实体，不逐镜卡住；人工标记“待复核”仍会暂停。</div>
+          {continuity.data.continuity.firstFrame && (
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+              <h3 style={{ margin: "0 0 8px" }}>首帧承接 · 上一镜右下 → 本镜左上</h3>
+              <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                <select value={continuity.data.continuity.firstFrame.mode} disabled={firstFrameBusy || sceneBusy}
+                  aria-label="首帧承接方式" onChange={(event) => {
+                    setFirstFrameBusy(true); setSceneError(""); setFirstFrameNote("");
+                    void api.setFirstFrameMode(shotId, event.target.value as "auto" | "reference-only" | "copy-last")
+                      .then(() => { continuity.reload(); reload(); })
+                      .catch((err) => { setSceneError(err instanceof Error ? err.message : String(err)); continuity.reload(); })
+                      .finally(() => setFirstFrameBusy(false));
+                  }}>
+                  <option value="auto">智能：明确同机位承接时直接贴图</option>
+                  <option value="reference-only">只作参考：允许重新构图，不替换首格</option>
+                  <option value="copy-last">人工确认：直接复制上一镜末格</option>
+                </select>
+                <span className="hint">{continuity.data.continuity.firstFrame.action === "copy" ? "像素锁定已开启" : continuity.data.continuity.firstFrame.action === "blocked" ? "承接尚未就绪" : "不强制复制"} · {continuity.data.continuity.firstFrame.reason}</span>
+              </div>
+              <p className="hint">开启后，新生图和精修结果会在落档前自动贴回承接帧，再走原有自检与优选流程。仅复制首格；其他三格推进本镜剧情。原图保留，不代表最终视频已保证无缝。</p>
+              {grouped.image.length > 0 && <div className="row" style={{ gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                <label>本地替换底图：<select value={firstFrameBaseId} disabled={firstFrameBusy}
+                  onChange={(event) => setFirstFrameBaseId(event.target.value)}>
+                  <option value="">当前优选（没有则用最新候选）</option>
+                  {grouped.image.map((asset) => <option key={asset.id} value={asset.id}>{asset.createdAt} · {asset.width}×{asset.height}{asset.selected ? " · 已优选" : ""}</option>)}
+                </select></label>
+                <button className="primary" disabled={firstFrameBusy || busyKind !== "" || continuity.data.continuity.firstFrame.action !== "copy"}
+                  onClick={() => {
+                    const plan = continuity.data?.continuity.firstFrame;
+                    const base = firstFrameBaseId || preferredKeyframe?.id || grouped.image[0]?.id;
+                    if (!plan || !base) return;
+                    setFirstFrameBusy(true); setSceneError(""); setFirstFrameNote("");
+                    void api.copyFirstFrame(shotId, base, plan.signature).then((result) => {
+                      setFirstFrameNote(result.note); reload(); continuity.reload();
+                    }).catch((err) => setSceneError(err instanceof Error ? err.message : String(err)))
+                      .finally(() => setFirstFrameBusy(false));
+                  }}>{firstFrameBusy ? "处理中…" : "免费替换首格，生成新候选"}</button>
+                <span className="hint">不调用AI；不自动替换优选。复核新候选后再优选。</span>
+              </div>}
+              {firstFrameNote && <p className="hint" role="status">{firstFrameNote}</p>}
+              {continuity.data.continuity.firstFrame.sourceAssetId && <details style={{ marginTop: 10 }}>
+                <summary>查看来源：{continuity.data.continuity.firstFrame.previousShotCode} 优选总图的右下 Last</summary>
+                <img style={{ display: "block", maxWidth: 300, width: "100%", marginTop: 8 }}
+                  src={`/api/assets/${continuity.data.continuity.firstFrame.sourceAssetId}/file`} alt="承接来源：取右下格" />
+              </details>}
+            </div>
+          )}
           <ErrorLine text={sceneError} />
           {(continuity.data?.continuity.comparisons.length ?? 0) > 0 && (
             <>

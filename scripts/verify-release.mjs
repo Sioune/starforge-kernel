@@ -45,6 +45,7 @@ run(process.execPath, [
   "src/shots/scene-continuity.test.ts",
   "src/shots/keyframe-readiness.test.ts",
   "src/shots/keyframe-panels.test.ts",
+  "src/shots/keyframe-first-frame.test.ts",
   "src/shots/keyframe-manual-review.test.ts",
   "src/shots/prompt-writer-qc.test.ts",
   "src/shots/video-prompt-contract.test.ts",

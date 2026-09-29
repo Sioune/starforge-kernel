@@ -739,6 +739,12 @@ export type SceneRelation = {
   ready: boolean;
   reason: string;
 };
+export type FirstFramePlan = {
+  mode: "auto" | "reference-only" | "copy-last";
+  action: "copy" | "reference" | "blocked";
+  previousShotId: string | null; previousShotCode: string | null;
+  sourceAssetId: string | null; signature: string; reason: string;
+};
 export type AssemblyTransition = { type: "hard-cut" | "fade"; durationMs: number };
 export type AssemblyClip = {
   id: string; shotId: string; assetId: string; sourceInMs: number; sourceOutMs: number;
@@ -1160,10 +1166,14 @@ export const api = {
   shotContinuity: (shotId: string) =>
     call<{ continuity: { previousShot: string | null; previousAssetId: string | null; adjacent: boolean; sharedEntities: string[];
       comparisons: { shot: string; assetId: string; entities: string[]; adjacent: boolean }[]; locks: string[];
-      sceneRelation: SceneRelation } }>(
+      sceneRelation: SceneRelation; firstFrame: FirstFramePlan } }>(
       "GET", `/api/shots/${shotId}/continuity`),
   setShotSceneContinuity: (shotId: string, mode: SceneRelation["mode"] | "auto", note = "") =>
     call<{ relation: SceneRelation }>("PATCH", `/api/shots/${shotId}/scene-continuity`, { mode, note }),
+  setFirstFrameMode: (shotId: string, mode: FirstFramePlan["mode"]) =>
+    call<{ plan: FirstFramePlan }>("PATCH", `/api/shots/${shotId}/first-frame`, { mode }),
+  copyFirstFrame: (shotId: string, assetId: string, expectedSignature: string) =>
+    call<{ asset: Asset; reused: boolean; note: string }>("POST", `/api/shots/${shotId}/assets/${assetId}/copy-first-frame`, { expectedSignature }),
   rejectShotAsset: (shotId: string, assetId: string, reason: string, profileId?: string, repairScope?: "motion" | "reference" | "story" | "technical") =>
     call<{ rejection: Rejection; remediation: RejectionRemediationResult | null; remediationSkipped?: string | null }>(
       "POST", `/api/shots/${shotId}/assets/${assetId}/reject`, { reason, profileId, repairScope },

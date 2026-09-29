@@ -104,6 +104,7 @@ import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, Keyf
   listKeyframeManualReviews, reviewKeyframeManually, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
 import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetPreparationIssue, propContinuityLedger, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
 import { lastPanelReference, sceneRelation, setSceneRelation, type SceneRelationMode } from "./shots/scene-continuity.ts";
+import { applyFirstFrameToCandidate, firstFramePlan, setFirstFrameMode, type FirstFrameMode } from "./shots/keyframe-first-frame.ts";
 import {
   automationModeForAssetItemId, automationModeForDramaId, automationModeForEpisodeId, automationModeForShotId,
   normalizeAutomationPreferences, patchAutomationPreferences, resolveAutomationMode, switchAutomationPreferences,
@@ -2037,7 +2038,23 @@ api.delete("/shots/:id", (c) => {
 api.get("/shots/:id/continuity", (c) => {
   const preview = keyframeContinuityPreview(c.req.param("id"));
   if (!preview) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
-  return c.json({ ok: true, continuity: { ...preview, sceneRelation: sceneRelation(c.req.param("id")) } });
+  return c.json({ ok: true, continuity: { ...preview, sceneRelation: sceneRelation(c.req.param("id")), firstFrame: firstFramePlan(c.req.param("id")) } });
+});
+
+api.patch("/shots/:id/first-frame", async (c) => {
+  if (!getShot(c.req.param("id"))) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const body = await c.req.json().catch(() => ({})) as { mode?: FirstFrameMode };
+  if (!body.mode || !["auto", "reference-only", "copy-last"].includes(body.mode)) return fail(c as never, 400, "FIRST_FRAME_MODE_INVALID", "请选择智能承接、仅参考或直接贴图");
+  try { return c.json({ ok: true, plan: setFirstFrameMode(c.req.param("id"), body.mode) }); }
+  catch (error) { return fail(c as never, 409, "FIRST_FRAME_MODE_BLOCKED", error instanceof Error ? error.message : String(error)); }
+});
+
+api.post("/shots/:id/assets/:assetId/copy-first-frame", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { expectedSignature?: string };
+  if (!body.expectedSignature) return fail(c as never, 400, "FIRST_FRAME_SIGNATURE_REQUIRED", "请刷新并确认当前承接来源");
+  try { return c.json({ ok: true, ...applyFirstFrameToCandidate(c.req.param("id"), c.req.param("assetId"), body.expectedSignature),
+    note: "已生成新候选：上一镜右下替换本镜左上，其余三格原像素保留。原图与当前优选未改动，请自检或人工复核后优选。" }); }
+  catch (error) { return fail(c as never, 409, "FIRST_FRAME_COMPOSE_BLOCKED", error instanceof Error ? error.message : String(error)); }
 });
 
 api.get("/shots/:id/prop-continuity", (c) => {
@@ -4376,7 +4393,7 @@ api.post("/shots/:id/generate", async (c) => {
       ? basePrompt + buildKeyframeLayoutNote(dramaAspect) +
         buildImageReferenceContract(allRefs) + continuityBlock +
         (readiness?.visualContract ? `\n${readiness.visualContract}` : "") +
-        (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。可改变机位和景别，不得复制上一镜画面或跳过动作。` : "") +
+        (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。仅参考模式按确认分镜机位作画；若另有首帧像素锁定，以该约束为准，系统会直接复制承接帧。不得跳过本镜后续动作。` : "") +
         (relation?.mode === "review" && relation.source === "inferred" ? `\n【场景承接未证实】${relation.previousShotCode} 与本镜是否同场景尚无可靠证据。本镜按独立镜头设计，不复制上一镜的构图、站位或临时服装状态；同一人物及道具的稳定身份、形制与固定属性仍必须一致。` : "") + avoidBlock + "\n" + safetyPresentationGuard(shot)
       : capability === "video"
         ? promptWithoutManualManifest + videoCharacterCountContract

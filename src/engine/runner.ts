@@ -21,7 +21,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { packReferenceBundle, type ReferencePackingPreview } from "../shots/reference-packer.ts";
-import { pasteRefinePanel } from "../shots/keyframe-refine.ts";
+import { pasteRefinePanel, composeKeyframeHandoff } from "../shots/keyframe-refine.ts";
+import { prepareFirstFrameRequest, validateFirstFrameSnapshot, type FirstFrameSnapshot } from "../shots/keyframe-first-frame.ts";
 import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 import { jobListQuery, JOB_LIST_PROJECTION, normalizeListRow } from "./job-list.ts";
 
@@ -403,6 +404,10 @@ export function createJob(input: CreateJobInput): CreateJobResult {
   if (!dramaId) {
     return { ok: false, error: { code: "PROJECT_SCOPE_REQUIRED", message: "任务目标没有归属漫剧，已阻止创建以避免跨项目串用" } };
   }
+  if (input.targetType === "shot" && input.capability === "image") {
+    try { request = prepareFirstFrameRequest(input.targetId, request); }
+    catch (error) { return { ok: false, error: { code: "KEYFRAME_FIRST_FRAME_BLOCKED", message: error instanceof Error ? error.message : String(error) } }; }
+  }
   let referencePacking: ReferencePackingPreview | undefined;
   if ((input.capability === "image" || input.capability === "video") && (request.referenceImages?.length ?? 0) > 0) {
     const packed = packReferenceBundle(request, profile, projectAssetDir(dramaId));
@@ -475,6 +480,7 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
   const now = nowIso();
   let assetId: string | null = null;
   let storage: { path: string; originalPath?: string; error?: string } | undefined;
+  let firstFrameError: string | null = null;
   if (output.kind === "file" && output.path) {
     // 单格精修：模型只重画了目标格，这里把它原位贴回底图，得到「只有该格变化」的整版总图。
     const panelRefine = (fromJson<WorkerRequest>(job.input_json, { prompt: "" }).options?.panelRefine ?? null) as
@@ -503,6 +509,25 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
         ...(output.raw ?? {}),
         panelRefine: { panel: panelRefine.panel, label: panelRefine.label, panelPath },
       };
+    }
+    const handoff = fromJson<WorkerRequest>(job.input_json, { prompt: "" }).options?.keyframeFirstFrameReuse as FirstFrameSnapshot | undefined;
+    if (job.capability === "image" && job.target_type === "shot" && handoff) {
+      try {
+        firstFrameError = validateFirstFrameSnapshot(job.target_id, handoff);
+        if (!firstFrameError) {
+          const originalPath = output.path;
+          const compositePath = join(dirname(originalPath), `${basename(originalPath, extname(originalPath))}-handoff-${job.id}.png`);
+          const composed = composeKeyframeHandoff(handoff.sourcePath, originalPath, compositePath);
+          if (!composed.ok) firstFrameError = composed.error;
+          else {
+            output.path = composed.outputPath; output.mime = "image/png";
+            output.width = composed.width; output.height = composed.height;
+            output.raw = { ...(output.raw ?? {}), keyframeFirstFrameReuse: { ...handoff, ...composed.handoff, generatedOriginalPath: originalPath } };
+          }
+        }
+      } catch (error) { firstFrameError = error instanceof Error ? error.message : String(error); }
+      if (firstFrameError) output.raw = { ...(output.raw ?? {}), firstFrameReuseError: firstFrameError };
+      // Still archive the paid output as an unselected candidate; local repair can reuse it without another draw.
     }
     const bytes = (() => {
       try {
@@ -555,6 +580,11 @@ function finishSuccess(job: JobRecord, output: SyncOutput, costMicros: number, m
   const outputForHistory = storage
     ? { ...output, path: storage.path, originalPath: storage.originalPath, namingError: storage.error }
     : output;
+  if (firstFrameError) {
+    run("UPDATE jobs SET output_json=?, cost_micros=? WHERE id=?", toJson({ ...outputForHistory, assetId, meta: meta ?? null }), costMicros, job.id);
+    failJob(job, "KEYFRAME_FIRST_FRAME_COMPOSE_FAILED", `首帧承接未完成；原生成图已保留为未优选候选，可本地修复，不必重新生图：${firstFrameError}`);
+    return;
+  }
 
   // 日常资产设定任务在完成瞬间就默认审批落库，不依赖用户是否仍停留在资产页、
   // 是否点开任务通知。结果接口仍会再次校验，但 approvalJobId 保证重复读取幂等。
