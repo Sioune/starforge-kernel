@@ -16,7 +16,7 @@ export function measuredSql<T>(work: () => T): T {
   const start=performance.now();
   try { return work(); } finally { sample.sql++; sample.sqlMs+=performance.now()-start; }
 }
-export function memoHit() { const sample=scope.getStore(); if (sample) sample.memoHits++; }
+export function memoHit() { const sample=scope.getStore(); if (sample && !sample.finished) sample.memoHits++; }
 export function countMediaBytes(bytes: number) { mediaBytes += bytes; }
 export function recordWorker(kind: string, ms: number) {
   const list=workers.get(kind) ?? []; list.push(ms); if (list.length>200) list.shift(); workers.set(kind,list);

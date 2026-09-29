@@ -72,7 +72,10 @@ test("原 job 低频回收从 pending 到产物落档；不进 paid 队列、不
   assert.equal(getJob(f.id)?.status, "failed"); assert.equal(getJob(f.id)?.attempt, 1);
   generated(f.thread);
   const [a, b] = await Promise.all([reconcileOriginalCodexImageJob(f.id), reconcileOriginalCodexImageJob(f.id)]);
-  assert.equal(a.status, "recovered"); assert.ok(["stale", "recovered"].includes(b.status));
+  // Filesystem recovery can finish in either order. At least one caller must win;
+  // the loser may observe that the original job has already been collected.
+  assert.ok([a, b].some((result) => result.status === "recovered"));
+  assert.ok([a, b].every((result) => ["stale", "recovered"].includes(result.status)));
   const assets = all<{ selected: number }>("SELECT selected FROM assets WHERE job_id=?", f.id);
   assert.equal(assets.length, 1); assert.equal(assets[0].selected, 0); assert.equal(getJob(f.id)?.attempt, 1);
 });
