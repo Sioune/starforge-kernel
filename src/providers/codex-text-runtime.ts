@@ -10,7 +10,13 @@ export function codexTextRuntimeOptions(config: Record<string, unknown>, env = p
   let file = false;
   try { file = statSync(configured).isFile(); } catch { /* report configuration, never fall back */ }
   if (!isAbsolute(configured) || !file) throw Object.assign(
-    new Error(`Codex 文本运行时路径无效：${configured}。请配置已验证的 CLI 绝对路径；不会退回旧运行时或更换模型。`),
+    new Error(`Codex 运行时路径无效：${configured}。请配置已验证的 CLI 绝对路径；不会退回旧运行时或更换模型。`),
     { code: "CODEX_RUNTIME_UNAVAILABLE" });
   return { codexPathOverride: configured };
+}
+
+/** Image execution has its own explicitly validated runtime; never silently borrow
+ * a text executable or change the selected model/account. */
+export function codexImageRuntimeOptions(config: Record<string, unknown>, env = process.env): { codexPathOverride?: string } {
+  return codexTextRuntimeOptions(config, { ...env, KERNEL_CODEX_TEXT_EXECUTABLE: env.KERNEL_CODEX_IMAGE_EXECUTABLE });
 }

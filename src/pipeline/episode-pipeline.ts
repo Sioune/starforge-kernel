@@ -49,6 +49,7 @@ import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { buildCompositeKeyframePrompt, keyframeSubtitleInstructionIssue, KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
 import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
 import { codexConfigurationError } from "../providers/codex-output-schema.ts";
+import type { CodexThreadProbe } from "../engine/codex-image-receipt.ts";
 import { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATEGORY, MAX_IMAGE_SAFETY_ADAPTATIONS,
   parseSafetyAdaptation, SAFETY_ADAPTATION_SCHEMA, safetyAdaptationInstructions, safetyAdaptationPatch,
   safetyPresentationGuard } from "../shots/image-safety-adaptation.ts";
@@ -4372,12 +4373,13 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
   return { lanes, pipelines };
 }
 
-async function tickOnePipeline(baseUrl: string, row: PipelineRow): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+type PipelineTickOptions = { originalImageThreadProbe?: CodexThreadProbe };
+async function tickOnePipeline(baseUrl: string, row: PipelineRow, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   return pipelineOperationContext.run(row, () => withJobBusinessOwner({ pipelineId: row.parent_pipeline_id ?? row.id,
-    runId: row.run_id, ...(row.scope_shot_id ? { shotNodeId: row.id } : {}) }, () => tickOnePipelineOwned(baseUrl, row)));
+    runId: row.run_id, ...(row.scope_shot_id ? { shotNodeId: row.id } : {}) }, () => tickOnePipelineOwned(baseUrl, row, options)));
 }
 
-async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   try {
     const config = pipelineConfig(row);
     const state = pipelineState(row);
@@ -4386,9 +4388,19 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow): Promise<
     if (recovery?.category === "technical" && recovery.action === "poll-original" && row.active_job_id) {
       const original = getJobExecution(row.active_job_id);
       if (original?.job.capability === "image" && ["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(recovery.code)) {
-        const collected = await reconcileOriginalCodexImageJob(original.job.id);
+        if (["queued", "running"].includes(original.job.status)) return { did: false, pipelineId: row.id,
+          detail: "original image retry queued/running; no result yet" };
+        const collected = await reconcileOriginalCodexImageJob(original.job.id, { allowUnsubmittedRetry: true, probe: options.originalImageThreadProbe });
         const current = reloadPipeline(row);
         if (!current || current.status !== "running") return { did: false, detail: "parent paused/cancelled" };
+        if (collected.status === "requeued") {
+          const fresh = pipelineState(current);
+          updatePipeline(current, { state: { ...fresh,
+            recoveryIssues: { ...fresh.recoveryIssues, [recovery.key]: { ...recovery, status: "retry_at",
+              retryJobId: original.job.id, nextCheckAt: nowIso() } } }, error: null,
+            message: collected.message });
+          return { did: true, pipelineId: current.id, detail: collected.code };
+        }
         if (collected.status !== "recovered") throw new PipelineApiError(collected.code ?? "CODEX_IMAGE_RECOVERY_UNCERTAIN",
           collected.message ?? "原生图执行尚无可核对产物；不重新提交");
         const fresh = pipelineState(current);
@@ -4461,6 +4473,13 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow): Promise<
       updatePipeline(latest, { status: "attention", error: { code, message },
         message: `${label} 运行配置不可用；原任务、资产候选和检查点保留。修复运行时后从此处继续，不改资产设计、不重复生图：${message}` });
       return { did: true, pipelineId: latest.id, detail: `configuration unavailable: ${code}` };
+    }
+    if (failedJob?.job.capability === "image" && ["CODEX_IMAGE_ORIGINAL_FAILED", "CODEX_IMAGE_ORIGINAL_INTERRUPTED",
+      "CODEX_IMAGE_RECOVERY_UNCERTAIN", "CODEX_IMAGE_RECOVERY_AMBIGUOUS", "CODEX_IMAGE_RECOVERY_REFUSED",
+      "CODEX_IMAGE_RECOVERY_INPUT_CHANGED"].includes(code)) {
+      updatePipeline(latest, { status: "attention", error: { code, message },
+        message: `${label} 原图像调用不能自动认领；保留原任务和检查点，不进入通用重画或跳过：${message}` });
+      return { did: true, pipelineId: latest.id, detail: `original image needs evidence: ${code}` };
     }
     const replayableTechnical = isTransientTechnicalFailure(code, retryable)
       && (!failedJob || failedJob.job.status !== "failed" || failedJob.job.capability === "text");
@@ -4725,11 +4744,11 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
   }
 }
 
-export async function tickEpisodePipelines(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
-  return measureBackground("episode-pipeline", () => tickEpisodePipelinesWork(baseUrl));
+export async function tickEpisodePipelines(baseUrl: string, options: PipelineTickOptions = {}): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+  return measureBackground("episode-pipeline", () => tickEpisodePipelinesWork(baseUrl, options));
 }
 
-async function tickEpisodePipelinesWork(baseUrl: string): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
+async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   ensureShotPipelineTable();
   const yieldIfBusy = schedulingYield();
   // 发布前已转入待处理/暂停的流水线也可清理已完成正文的旧误跳过。
@@ -4820,7 +4839,7 @@ async function tickEpisodePipelinesWork(baseUrl: string): Promise<{ did: boolean
     pipelineLaneActive.set(lane, active + 1);
     pipelineLaneById.set(row.id, lane);
     started.push(row.id);
-    void measureBackground("shot-checkpoint", () => withReadContext(() => tickOnePipeline(baseUrl, row)));
+    void measureBackground("shot-checkpoint", () => withReadContext(() => tickOnePipeline(baseUrl, row, options)));
   }
 
   // 提示词修正恢复独立执行，不能阻塞其它剧集的调度。
@@ -4833,7 +4852,7 @@ async function tickEpisodePipelinesWork(baseUrl: string): Promise<{ did: boolean
       if (active >= pipelineLaneLimit(lane)) return;
       pipelineLaneActive.set(lane, active + 1);
       pipelineLaneById.set(recovered.id, lane);
-      void measureBackground("shot-checkpoint", () => withReadContext(() => tickOnePipeline(baseUrl, recovered)));
+      void measureBackground("shot-checkpoint", () => withReadContext(() => tickOnePipeline(baseUrl, recovered, options)));
     }).catch(() => {}).finally(() => {
       promptRecoveryInFlight = false;
     });

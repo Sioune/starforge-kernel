@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
 import { codexOutputSchemaIssues, codexRunError } from "./codex-output-schema.ts";
-import { codexTextRuntimeOptions } from "./codex-text-runtime.ts";
+import { codexTextRuntimeOptions, codexImageRuntimeOptions } from "./codex-text-runtime.ts";
 import { Codex } from "@openai/codex-sdk";
 import type { AdapterContext } from "./types.ts";
 
@@ -83,6 +83,13 @@ test("runtime path is explicit and cannot silently fall back when invalid", () =
     assert.throws(() => codexTextRuntimeOptions({ codexExecutable: path }, { KERNEL_CODEX_TEXT_EXECUTABLE: process.execPath }),
       (error: unknown) => codexRunError(error, false).code === 'CODEX_RUNTIME_UNAVAILABLE');
   }
+});
+
+test("image runtime is explicitly configured, never inherited from a text-only override", () => {
+  assert.deepEqual(codexImageRuntimeOptions({}, { KERNEL_CODEX_TEXT_EXECUTABLE: process.execPath }), {});
+  assert.deepEqual(codexImageRuntimeOptions({}, { KERNEL_CODEX_IMAGE_EXECUTABLE: process.execPath }), { codexPathOverride: process.execPath });
+  assert.throws(() => codexImageRuntimeOptions({}, { KERNEL_CODEX_IMAGE_EXECUTABLE: 'relative.exe', KERNEL_CODEX_TEXT_EXECUTABLE: process.execPath }),
+    (error: unknown) => codexRunError(error, false).code === 'CODEX_RUNTIME_UNAVAILABLE');
 });
 
 // Validate every literal object-schema declaration, including non-exported

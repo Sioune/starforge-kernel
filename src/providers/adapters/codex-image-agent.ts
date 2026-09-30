@@ -1,5 +1,8 @@
 import { Codex, type ModelReasoningEffort, type UserInput, type Usage } from "@openai/codex-sdk";
 import { isSelfHarmExecutionImageRefusal, missingCodexImageError } from "../image-safety-refusal.ts";
+import { codexRunError } from "../codex-output-schema.ts";
+import { codexImageRuntimeOptions } from "../codex-text-runtime.ts";
+import { probeOriginalCodexThread } from "../codex-thread-read.ts";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
 import { readFile, rename, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -18,7 +21,8 @@ import { PYTHON_EXECUTABLE } from "../../system-tools.ts";
 import { captureObservedProcess } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
 import { beginCodexImageReceipt, recoverCodexImageOutput, recordCodexImageEvent,
-  recordCodexImageRefusal, recordCodexImageOutput, codexImageReceiptBlock, type CodexImageReceiptHandle } from "../../engine/codex-image-receipt.ts";
+  recordCodexImageRefusal, recordCodexImageOutput, codexImageReceiptBlock, codexImageUnsubmittedRetry,
+  type CodexImageReceiptHandle, type CodexThreadProbe } from "../../engine/codex-image-receipt.ts";
 
 const EFFORTS = new Set<ModelReasoningEffort>([
   "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
@@ -211,11 +215,21 @@ async function packReferenceAttachments(
  * 用当前 Codex 登录态调用桌面/CLI 内置 image_gen，再把默认生成目录里的文件复制进项目资产目录。
  * 不使用 OpenAI API Key，也不把内置生图伪装成文本结果。
  */
-async function run(ctx: AdapterContext, request: WorkerRequest): Promise<AdapterResult<SyncOutput>> {
+export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerRequest,
+  probe: CodexThreadProbe = probeOriginalCodexThread): Promise<AdapterResult<SyncOutput>> {
   if (ctx.signal.aborted) return { ok: false, error: { code: "CODEX_IMAGE_CANCELLED", message: "生图任务已取消，不继续准备或提交", retryable: false } };
-  const recovered = await recoverCodexImageOutput(ctx, request);
-  if (recovered) return recovered;
-  const model = configText(ctx, "model");
+  const recovered = await recoverCodexImageOutput(ctx, request, probe);
+  let retry: Awaited<ReturnType<typeof codexImageUnsubmittedRetry>> = null;
+  let runtime: ReturnType<typeof codexImageRuntimeOptions>;
+  try {
+    if (recovered) {
+      if (recovered.ok || !["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(recovered.error.code)) return recovered;
+      retry = await codexImageUnsubmittedRetry(ctx, request, probe);
+      if (!retry || !ctx.jobAttempt || ctx.jobAttempt <= retry.receiptAttempt) return recovered;
+    }
+    runtime = codexImageRuntimeOptions(ctx.profile.config);
+  } catch (error) { return { ok: false, error: codexRunError(error, false) }; }
+  const model = retry?.model || configText(ctx, "model");
   const rawEffort = configText(ctx, "reasoningEffort");
   const effort = EFFORTS.has(rawEffort as ModelReasoningEffort)
     ? rawEffort as ModelReasoningEffort
@@ -266,8 +280,8 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
 
   let receipt: CodexImageReceiptHandle | null = null;
   try {
-    receipt = beginCodexImageReceipt(ctx, request);
-    const codex = new Codex({ config: { features: { image_generation: true } } });
+    receipt = beginCodexImageReceipt(ctx, request, model);
+    const codex = new Codex({ ...runtime, config: { features: { image_generation: true } } });
     const thread = codex.startThread({
       ...(model ? { model } : {}),
       ...(effort ? { modelReasoningEffort: effort } : {}),
@@ -321,6 +335,8 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
       },
       meta: {
         codexThreadId: threadId,
+        ...(runtime.codexPathOverride ? { codexExecutable: runtime.codexPathOverride } : {}),
+        ...(retry ? { unsubmittedRetryOfAttempt: retry.receiptAttempt, preservedModel: model } : {}),
         usage,
         generatedBy: "codex-built-in-image-gen",
         referenceCount: localReferences.length,
@@ -339,7 +355,7 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
     // If image_gen finished before a later CLI/transport failure, reclaim that exact
     // receipt's output now. A started-but-unproven call remains collection-only.
     if (receipt) {
-      const original = await recoverCodexImageOutput(ctx, request);
+      const original = await recoverCodexImageOutput(ctx, request, probe);
       if (original) return original;
     }
     return {
@@ -368,8 +384,9 @@ export const codexImageAgentAdapter: ProviderAdapter = {
   modelSuggestions: ["gpt-5.6-sol", "gpt-6-astra", "gpt-5.6-terra"],
   configFields: [
     { key: "model", label: "Codex 主智能体模型", placeholder: "留空则使用 Codex 默认模型" },
+    { key: "codexExecutable", label: "Codex 图像 CLI 绝对路径", help: "仅填写已验证同账号、同模型生图的运行时；留空使用图像运行时环境配置，不继承文本组合。" },
     { key: "reasoningEffort", label: "推理强度", placeholder: "low / medium / high" },
     { key: "timeoutMs", label: "生图等待超时（毫秒）", kind: "number", help: "建议至少 600000（10 分钟）" },
   ],
-  run,
+  run: runCodexImageAgent,
 };

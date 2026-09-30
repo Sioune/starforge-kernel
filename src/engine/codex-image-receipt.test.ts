@@ -11,15 +11,22 @@ process.env.KERNEL_DATA_DIR = directory;
 const previousCodexHome = process.env.CODEX_HOME;
 process.env.CODEX_HOME = join(directory, "codex-home");
 const { db, get, all, run, projectAssetDir } = await import("../db.ts");
-const { createDrama } = await import("../domain.ts");
+const { createDrama, createEpisode, createShot } = await import("../domain.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { createJob, getJob, tick, recoverInterruptedLocalJobs, reconcileOriginalCodexImageJob } = await import("./runner.ts");
-const { beginCodexImageReceipt, recordCodexImageEvent, recordCodexImageRefusal, recoverCodexImageOutput } = await import("./codex-image-receipt.ts");
-const { codexImageAgentAdapter } = await import("../providers/adapters/codex-image-agent.ts");
+const { beginCodexImageReceipt, recordCodexImageEvent, recordCodexImageRefusal, recoverCodexImageOutput, codexImageUnsubmittedRetry } = await import("./codex-image-receipt.ts");
+const { codexImageAgentAdapter, runCodexImageAgent } = await import("../providers/adapters/codex-image-agent.ts");
+const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot } = await import("../pipeline/episode-pipeline.ts");
+const { planRecoveryIssue } = await import("../pipeline/recovery-policy.ts");
+const { addShotAssetRef } = await import("../assets/shot-refs.ts");
+const previousImageRuntime = process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+const previousTextRuntime = process.env.KERNEL_CODEX_TEXT_EXECUTABLE;
+delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE; delete process.env.KERNEL_CODEX_TEXT_EXECUTABLE;
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII=", "base64");
 const profile = upsertProfile({ id: "receipt-image", label: "回执测试", capability: "image", adapter: "codex-image-agent", config: { timeoutMs: 5000 } });
 const originalStart = Codex.prototype.startThread;
+const originalFetch = globalThis.fetch;
 let serial = 0;
 function fixture() {
   const drama = createDrama({ title: `图像回执${++serial}`, enginePreferences: { automationMode: "codex" } });
@@ -45,8 +52,12 @@ function evidence(f: ReturnType<typeof fixture>, completed = true) {
   return handle;
 }
 function forbidGeneration() { Codex.prototype.startThread = () => { throw new Error("RECOVERY_MUST_NOT_START_MODEL"); }; }
-afterEach(() => { Codex.prototype.startThread = originalStart; run("UPDATE jobs SET status='cancelled' WHERE status IN ('queued','running')"); });
-after(() => { if (previousCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previousCodexHome; db.close(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { Codex.prototype.startThread = originalStart; globalThis.fetch = originalFetch; delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+  run("UPDATE jobs SET status='cancelled' WHERE status IN ('queued','running')"); run("UPDATE episode_pipelines SET status='paused'"); });
+after(() => { if (previousCodexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = previousCodexHome;
+  if (previousImageRuntime === undefined) delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE; else process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = previousImageRuntime;
+  if (previousTextRuntime === undefined) delete process.env.KERNEL_CODEX_TEXT_EXECUTABLE; else process.env.KERNEL_CODEX_TEXT_EXECUTABLE = previousTextRuntime;
+  db.close(); rmSync(directory, { recursive: true, force: true }); });
 
 test("重启后真实 runner 精确回收 job 线程中的原图，不调用模型、不自动越过图片QC", async () => {
   const f = fixture(); evidence(f); generated(f.thread); generated("different-job-thread");
@@ -148,4 +159,170 @@ test("工具明确失败的 stream 不把残留文件登记成功", async () => 
   })() }) } as unknown as ReturnType<typeof originalStart>);
   const result = await codexImageAgentAdapter.run!(f.context, f.request);
   assert.equal(result.ok, false); if (!result.ok) assert.equal(result.error.code, "CODEX_IMAGE_RECOVERY_REFUSED");
+});
+
+const modelError = "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.";
+const failedProbe = async (_ctx: AdapterContext, threadId: string) => ({ threadId, status: "failed" as const,
+  error: modelError, toolStarted: false, imageToolCompleted: false });
+
+test("turn.failed 模型配置错误不被回收覆盖为永久 pending；同运行时不重试", async () => {
+  const f = fixture(); let submissions = 0;
+  Codex.prototype.startThread = () => { submissions++; return { id: f.thread, runStreamed: async () => ({ events: (async function* () {
+    yield { type: "thread.started", thread_id: f.thread } as ThreadEvent;
+    yield { type: "turn.failed", error: { message: modelError } } as ThreadEvent;
+  })() }) } as unknown as ReturnType<typeof originalStart>; };
+  const result = await runCodexImageAgent(f.context, f.request, failedProbe);
+  assert.equal(result.ok, false); if (!result.ok) assert.equal(result.error.code, "CODEX_MODEL_UNAVAILABLE");
+  const retry = await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request, failedProbe);
+  assert.equal(retry.ok, false); assert.equal(submissions, 1);
+  assert.equal(get<{ turn_status: string }>("SELECT turn_status FROM codex_image_receipts WHERE job_id=?", f.id)?.turn_status, "failed");
+});
+
+test("旧 pending 按只读原线程终态纠正错误；3 类中断/观察失败不当作新提交许可", async () => {
+  for (const status of ["failed", "interrupted", "unknown"] as const) {
+    const f = fixture(); evidence(f, false); forbidGeneration();
+    run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", JSON.stringify({ code: "CODEX_IMAGE_RECOVERY_PENDING" }), f.id);
+    const probe = status === "unknown" ? async () => null : async (_ctx: AdapterContext, threadId: string) => ({
+      threadId, status, error: status === "failed" ? modelError : undefined, toolStarted: false, imageToolCompleted: false });
+    const result = await reconcileOriginalCodexImageJob(f.id, { probe });
+    assert.equal(result.code, status === "failed" ? "CODEX_MODEL_UNAVAILABLE" : status === "interrupted"
+      ? "CODEX_IMAGE_ORIGINAL_INTERRUPTED" : "CODEX_IMAGE_RECOVERY_PENDING");
+    assert.equal(getJob(f.id)?.status, "failed"); assert.equal(getJob(f.id)?.attempt, 1);
+    assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+  }
+});
+
+test("兼容运行时只允许有新鲜无工具失败证据的原输入重试，并固定原默认模型", async () => {
+  const f = fixture(); evidence(f, false); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+  let submissions = 0;
+  Codex.prototype.startThread = options => { submissions++; assert.equal(options?.model, "gpt-6.1-sol");
+    return { id: `${f.thread}-retry`, runStreamed: async () => ({ events: (async function* () {
+      yield { type: "thread.started", thread_id: `${f.thread}-retry` } as ThreadEvent;
+      generated(`${f.thread}-retry`); yield completedTool(); yield { type: "turn.completed", usage: { input_tokens: 0, cached_input_tokens: 0, output_tokens: 0 } } as ThreadEvent;
+    })() }) } as unknown as ReturnType<typeof originalStart>; };
+  const result = await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request, failedProbe);
+  assert.ok(result.ok); assert.equal(submissions, 1); assert.equal(result.meta?.preservedModel, "gpt-6.1-sol");
+  assert.equal(all("SELECT attempt FROM codex_image_receipts WHERE job_id=?", f.id).length, 2);
+});
+
+test("工具已启动、中断、错线程、证据不足、改稿及同运行时均拒绝自动重投", async () => {
+  for (const mode of ["tool", "interrupt", "wrong", "missing", "changed", "same-runtime"] as const) {
+    const f = fixture();
+    if (mode === "same-runtime") process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+    const handle = evidence(f, false); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+    if (mode === "tool") recordCodexImageEvent(handle, { type: "item.started", item: { id: "exec", type: "command_execution", command: "image tool may run", aggregated_output: "", status: "in_progress" } });
+    const probe = mode === "missing" ? async () => null : async (ctx: AdapterContext, threadId: string) => ({ ...await failedProbe(ctx, threadId),
+      ...(mode === "interrupt" ? { status: "interrupted" as const } : {}), ...(mode === "wrong" ? { threadId: "other" } : {}) });
+    assert.equal(await codexImageUnsubmittedRetry(f.context, mode === "changed" ? { ...f.request, prompt: "新稿" } : f.request, probe), null);
+    delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+  }
+});
+
+async function activeFixture() {
+  const f = fixture(); const episode = createEpisode({ dramaId: f.drama.id, code: "E01", title: "原回执" });
+  const shot = createShot({ episodeId: episode.id, code: "SH001", title: "原回执", prompt: "空景" });
+  assert.ok(addShotAssetRef({ shotId: shot.id, itemId: f.item.id }).ok);
+  (await import("../providers/seed.ts")).seedProfilesIfEmpty();
+  startEpisodePipeline(episode.id, { executionMode: "end-to-end", textProfileId: "text-codex-local", imageProfileId: profile.id });
+  const parent = get<{ id: string; run_id: string; config_json: string }>("SELECT * FROM episode_pipelines WHERE episode_id=?", episode.id)!;
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", JSON.stringify({ shotSchedulerVersion: 1 }), parent.id);
+  getEpisodePipeline(episode.id, true); // Initialize the actual per-shot schema, without ticking or submitting work.
+  run(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,created_at,updated_at)
+    VALUES (?,?,?,?,?,'running','prepare-assets',?,?,?,0,'test',?,?)`, `child-${serial}`, parent.id, shot.id, episode.id, parent.run_id,
+    parent.config_json, JSON.stringify({ activeTargetId: f.item.id }), f.id, new Date().toISOString(), new Date().toISOString());
+  evidence(f, false); run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", JSON.stringify({ code: "CODEX_IMAGE_RECOVERY_PENDING" }), f.id);
+  return { ...f, parent, episode, shot, childId: `child-${serial}` };
+}
+
+test("自动流水线只重排当前运行镜的未提交任务；原 job/输入/供应商不变，不复活历史手工任务", async () => {
+  const f = await activeFixture(); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath; forbidGeneration();
+  const before = get<{ input_json: string; profile_snapshot_json: string }>("SELECT input_json,profile_snapshot_json FROM jobs WHERE id=?", f.id)!;
+  const result = await reconcileOriginalCodexImageJob(f.id, { probe: failedProbe, allowUnsubmittedRetry: true });
+  assert.equal(result.status, "requeued"); assert.equal(getJob(f.id)?.status, "queued"); assert.equal(getJob(f.id)?.attempt, 1);
+  assert.deepEqual(get("SELECT input_json,profile_snapshot_json FROM jobs WHERE id=?", f.id), before);
+  assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+  delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+  const manual = fixture(); evidence(manual, false); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+  run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", JSON.stringify({ code: "CODEX_IMAGE_RECOVERY_PENDING" }), manual.id);
+  assert.equal((await reconcileOriginalCodexImageJob(manual.id, { probe: failedProbe, allowUnsubmittedRetry: true })).status, "blocked");
+  assert.equal(getJob(manual.id)?.status, "failed");
+});
+
+test("读取原线程期间暂停或取消时，不能重排原任务", async () => {
+  for (const status of ["paused", "cancelled"] as const) {
+    const f = await activeFixture(); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath; forbidGeneration();
+    const result = await reconcileOriginalCodexImageJob(f.id, { allowUnsubmittedRetry: true,
+      probe: async (ctx, threadId) => { run("UPDATE episode_pipelines SET status=? WHERE id=?", status, f.parent.id); return failedProbe(ctx, threadId); } });
+    assert.equal(result.status, "blocked"); assert.equal(getJob(f.id)?.status, "failed"); assert.equal(getJob(f.id)?.attempt, 1);
+    delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+  }
+});
+
+test("配置修复也不能由默认只回收入口重投；原线程探测中换稿/运行时/轮次或取消均不获许可", async () => {
+  const owner = await activeFixture(); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath; forbidGeneration();
+  assert.equal((await reconcileOriginalCodexImageJob(owner.id, { probe: failedProbe })).status, "blocked");
+  assert.equal(getJob(owner.id)?.status, "failed");
+  delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+  for (const mode of ["input", "runtime", "attempt", "abort"] as const) {
+    const f = fixture(); evidence(f, false); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+    const controller = new AbortController();
+    const result = await codexImageUnsubmittedRetry({ ...f.context, signal: controller.signal }, f.request,
+      async (ctx, threadId) => {
+        if (mode === "input") f.request.prompt = "已修改稿件";
+        if (mode === "runtime") delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+        if (mode === "attempt") beginCodexImageReceipt({ ...f.context, jobAttempt: 2 }, f.request);
+        if (mode === "abort") controller.abort();
+        return failedProbe(ctx, threadId);
+      });
+    assert.equal(result, null, mode);
+    delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+  }
+});
+
+function recovering(f: Awaited<ReturnType<typeof activeFixture>>) {
+  const issue = planRecoveryIssue({ key: "original-image", runId: f.parent.run_id, inputVersion: f.id,
+    code: "CODEX_IMAGE_RECOVERY_PENDING", message: "原调用待核对" }, undefined, 0);
+  run("UPDATE episode_pipelines SET stage='prepare-assets' WHERE id=?", f.parent.id);
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", JSON.stringify({ activeTargetId: f.item.id,
+    activeAction: "prepare-asset", activeRecoveryKey: issue.key, recoveryIssues: { [issue.key]: issue } }), f.childId);
+}
+async function pipelineStep(probe: typeof failedProbe) {
+  await tickEpisodePipelines("http://no-image-submit.invalid", { originalImageThreadProbe: probe });
+  const deadline = Date.now() + 5000;
+  while (getPipelineExecutionSnapshot().lanes.some(lane => lane.active) && Date.now() < deadline)
+    await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(getPipelineExecutionSnapshot().lanes.every(lane => !lane.active), "fixture checkpoint settled");
+}
+
+test("真实流水线重排不是恢复成功，queued/running 不误入通用重试，也不提交或跳过", async () => {
+  const f = await activeFixture(); recovering(f); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath; forbidGeneration();
+  let apiCalls = 0; globalThis.fetch = async () => { apiCalls++; throw new Error("NO_NEW_SUBMISSION"); };
+  await pipelineStep(failedProbe);
+  assert.equal(getJob(f.id)?.status, "queued");
+  for (const status of ["queued", "running"] as const) {
+    run("UPDATE jobs SET status=? WHERE id=?", status, f.id);
+    await pipelineStep(failedProbe);
+    const child = get<{ status: string; state_json: string }>("SELECT status,state_json FROM episode_shot_pipelines WHERE id=?", f.childId)!;
+    const state = JSON.parse(child.state_json), issue = state.recoveryIssues["original-image"];
+    assert.equal(child.status, "running"); assert.equal(state.activeRecoveryKey, "original-image");
+    assert.equal(issue.status, "retry_at"); assert.equal(issue.resolutionEvidence, undefined); assert.equal(issue.resolvedAt, undefined);
+    assert.equal(Object.keys(state.skippedTasks ?? {}).length, 0);
+  }
+  assert.equal(apiCalls, 0); assert.equal(getJob(f.id)?.attempt, 1);
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=?", f.item.id).length, 1);
+  assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM automation_recovery_observations WHERE run_id=? AND resolved_at IS NOT NULL", f.parent.run_id)!.n, 0);
+});
+
+test("真实流水线遇到已中断原图像保留检查点与证据，不进入四轮重画/跳过", async () => {
+  const f = await activeFixture(); recovering(f); forbidGeneration();
+  globalThis.fetch = async () => { throw new Error("NO_NEW_SUBMISSION"); };
+  run("UPDATE codex_image_receipts SET turn_status='interrupted',tool_started=1 WHERE job_id=?", f.id);
+  await pipelineStep(failedProbe);
+  const child = get<{ status: string; state_json: string; active_job_id: string; error_json: string }>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.childId)!;
+  assert.equal(child.status, "attention"); assert.equal(child.active_job_id, f.id);
+  assert.equal(JSON.parse(child.error_json).code, "CODEX_IMAGE_ORIGINAL_INTERRUPTED");
+  assert.equal(Object.keys(JSON.parse(child.state_json).skippedTasks ?? {}).length, 0);
+  assert.equal(getJob(f.id)?.attempt, 1); assert.equal(getJob(f.id)?.status, "failed");
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=?", f.item.id).length, 1);
 });

@@ -28,7 +28,7 @@ import { jobListQuery, JOB_LIST_PROJECTION, normalizeListRow } from "./job-list.
 import { tryAcquireProviderLease, releaseProviderLease, renewProviderLease, withProviderLeaseContext,
   recoverDeadProviderLeases, listProviderLeases, listProviderLeaseRequests, cancelProviderLeaseRequest, providerAccountKey, type ProviderLease } from "./provider-account-lease.ts";
 import { FairScheduler } from "./fair-scheduler.ts";
-import { recoverCodexImageOutput } from "./codex-image-receipt.ts";
+import { recoverCodexImageOutput, codexImageUnsubmittedRetry, type CodexThreadProbe } from "./codex-image-receipt.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
@@ -918,10 +918,12 @@ function laneHasCapacity(lane: WorkerLane): boolean {
 const asyncPollAt = new Map<string, number>();
 const fairScheduler = new FairScheduler();
 
-export type CodexImageReconcileResult = { status: "recovered" | "pending" | "blocked" | "stale"; jobId: string;
+export type CodexImageReconcileResult = { status: "recovered" | "requeued" | "pending" | "blocked" | "stale"; jobId: string;
   code?: string; message?: string };
-/** Collection-only recovery: never invokes an adapter/CLI, enqueues a job, or increases a generation attempt. */
-export async function reconcileOriginalCodexImageJob(jobId: string): Promise<CodexImageReconcileResult> {
+/** Default is collection-only: no generation adapter or requeue. The running
+ * pipeline may explicitly allow a proven pre-tool failure through a corrected
+ * runtime, preserving the same job/model/input and its normal worker ownership. */
+export async function reconcileOriginalCodexImageJob(jobId: string, options: { probe?: CodexThreadProbe; allowUnsubmittedRetry?: boolean } = {}): Promise<CodexImageReconcileResult> {
   const job = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
   if (!job) return { status: "blocked", jobId, code: "JOB_NOT_FOUND" };
   if (job.status === "succeeded") return { status: "recovered", jobId };
@@ -931,7 +933,8 @@ export async function reconcileOriginalCodexImageJob(jobId: string): Promise<Cod
     return { status: "blocked", jobId, code: "JOB_NOT_CODEX_IMAGE" };
   }
   const error = fromJson<{ code?: string }>(job.error_json, {});
-  if (job.status === "failed" && !["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(error.code ?? "")) {
+  if (job.status === "failed" && !["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE",
+    "CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(error.code ?? "")) {
     return { status: "blocked", jobId, code: error.code ?? "JOB_NOT_COLLECTION_PENDING" };
   }
   recoverDeadProviderLeases();
@@ -944,13 +947,37 @@ export async function reconcileOriginalCodexImageJob(jobId: string): Promise<Cod
     if (!packed.ok) return { status: "blocked", jobId, ...packed.error };
     request = packed.request;
   }
-  const recovered = await recoverCodexImageOutput({ profile, jobId, jobAttempt: job.attempt,
+  const context: AdapterContext = { profile, jobId, jobAttempt: job.attempt,
     dataDir: projectAssetDir(job.drama_id), signal: new AbortController().signal,
-    fetch: async () => { throw new Error("Collection-only recovery cannot make network requests"); }, log: () => {} }, request);
+    fetch: async () => { throw new Error("Collection-only recovery cannot make network requests"); }, log: () => {} };
+  const recovered = await recoverCodexImageOutput(context, request, options.probe);
   if (!recovered) return { status: "blocked", jobId, code: "CODEX_IMAGE_RECOVERY_UNCERTAIN",
     message: "缺少可核验的原任务回执，未重新生成。" };
-  if (!recovered.ok) return { status: ["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(recovered.error.code)
-    ? "pending" : "blocked", jobId, ...recovered.error };
+  if (!recovered.ok) {
+    const activeOwner = () => Boolean(get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'"))
+      && Boolean(get(`SELECT c.id FROM episode_shot_pipelines c
+      JOIN episode_pipelines p ON p.id=c.parent_pipeline_id
+      WHERE c.active_job_id=? AND c.status='running' AND p.status='running' AND c.run_id=p.run_id
+      AND (json_extract(c.state_json,'$.activeTargetId') IS NULL OR json_extract(c.state_json,'$.activeTargetId')=?)`, jobId, job.target_id))
+      && businessOwnerDisposition(job) === "runnable";
+    if (options.allowUnsubmittedRetry && activeOwner()
+      && ["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(recovered.error.code)) {
+      const retry = await codexImageUnsubmittedRetry(context, request, options.probe);
+      if (retry && activeOwner() && !inFlightJobIds.has(jobId) && !listProviderLeases().some(lease => lease.task_id === jobId)) {
+        const queued = run(`UPDATE jobs SET status='queued',error_json=NULL,finished_at=NULL,progress=NULL
+          WHERE id=? AND status='failed' AND attempt=? AND input_json=? AND profile_snapshot_json=?`,
+          jobId, job.attempt, job.input_json, job.profile_snapshot_json);
+        if (Number(queued.changes) === 1) return { status: "requeued", jobId, code: "CODEX_IMAGE_UNSUBMITTED_RUNTIME_RETRY",
+          message: "原线程已确认在任何工具执行前失败；原任务已按明确配置的新运行时重新排队，保留原模型与输入。尚未取得图片，未记为恢复成功。" };
+      }
+    }
+    // Keep the actual terminal cause visible instead of looping on an obsolete
+    // pending label. CAS fences cancel/attempt changes during the read-only probe.
+    run("UPDATE jobs SET error_json=? WHERE id=? AND status='failed' AND attempt=? AND error_json IS ?",
+      toJson(recovered.error), jobId, job.attempt, job.error_json);
+    return { status: ["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(recovered.error.code)
+      ? "pending" : "blocked", jobId, ...recovered.error };
+  }
   const applied = await finishSuccess(job, recovered.output, job.cost_micros, recovered.meta);
   const latest = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
   return { status: !applied ? "stale" : latest?.status === "succeeded" ? "recovered" : "blocked", jobId,
