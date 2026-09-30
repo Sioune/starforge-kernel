@@ -69,6 +69,7 @@ run(process.execPath, [
   "web/src/project-write-fence.test.ts",
   "src/shared/automation-mode.test.ts",
   "src/shared/pipeline-mode.test.ts",
+  "src/shared/assembly-advice.test.ts",
   "src/shots/style-guard.test.ts",
   "src/shots/scene-continuity.test.ts",
   "src/shots/keyframe-readiness.test.ts",

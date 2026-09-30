@@ -10,6 +10,7 @@ import { getAssembly, saveAssemblySnapshot, type AssemblyClip } from "./assembly
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
+import { resolveAssemblyAdviceClip, resolveAssemblyAdviceTrim } from "../shared/assembly-advice.ts";
 
 export type AssemblyAdvice = {
   clipId?: string;
@@ -605,12 +606,11 @@ export async function askAssemblyAdvisor(
       suggestions.push(suggestion);
       continue;
     }
-    const clip = assembly.clips.find((item) =>
-      item.id === suggestion.clipId || item.shotId === suggestion.shotId || item.shotCode === suggestion.shotCode
-    );
+    const target = resolveAssemblyAdviceClip(assembly.clips, suggestion);
+    const clip = target.ok ? target.clip : undefined;
     suggestions.push(clip ? await locateRemoveRange(assemblyId, clip, suggestion) : {
       ...suggestion,
-      parameters: { ...(suggestion.parameters ?? {}), visualStatus: "needs-manual", visualError: "找不到建议对应的源片段" },
+      parameters: { ...(suggestion.parameters ?? {}), visualStatus: "needs-manual", visualError: target.ok ? "找不到建议对应的源片段" : target.reason },
     });
   }
   const answer: AssemblyAdvisorAnswer = { ...parsedAnswer, suggestions };
@@ -741,8 +741,8 @@ export async function runSafeAssemblyDirector(
   runKey: string,
   options: { profileId?: string; allowRisky?: boolean } = {},
 ): Promise<{ ok: true; assembly: NonNullable<ReturnType<typeof getAssembly>>; summary: SafeDirectorRunSummary } | AssemblyAdvisorFailure> {
-  const existing = get<{ status: string; result_json: string }>(
-    "SELECT status, result_json FROM assembly_automation_runs WHERE run_key=? AND assembly_id=?",
+  const existing = get<{ status: string; result_json: string; error_json: string | null }>(
+    "SELECT status, result_json, error_json FROM assembly_automation_runs WHERE run_key=? AND assembly_id=?",
     runKey, assemblyId,
   );
   if (existing?.status === "succeeded") {
@@ -800,6 +800,9 @@ export async function runSafeAssemblyDirector(
       : "重排只允许相邻且无对白/旁白的两个片段，必须提供 targetIndex 或 beforeClipId、confidence≥0.95 及 causalityPreserved=true；不能证明顺序合理就保留原顺序。",
     "硬切为默认；溶解只用于明确的时空转换，时长 80–400ms。",
     "所有 trim/remove-range 建议必须在 parameters 中提供 0–1 的 confidence；时间码无法定位时用 regenerate，不要编造数值。",
+    "同一分镜可能被拆为多个片段：每项建议必须使用当前 EDL 中精确的 clipId；不能只按 SH 编号匹配第一段。trim 使用源毫秒入出点，至少保留400ms；自动化可补回误删区间，但不得越过源时长或与同源其他片段新增重叠。",
+    existing?.error_json && fromJson<{ code?: string }>(existing.error_json, {}).code === "DIRECTOR_ADVICE_INVALID"
+      ? `上轮结构参数未能执行，原EDL未修改。请修正这些具体错误后重新给出建议：${fromJson<{ message?: string }>(existing.error_json, {}).message}` : "",
     "不要为了强行达到目标时长而加速、重复或删除剧情。",
   ].join("\n"), {
     localImagePaths: [overview.sheetPath],
@@ -837,6 +840,7 @@ export async function runSafeAssemblyDirector(
   const applied: SafeDirectorRunSummary["applied"] = [];
   const skipped: SafeDirectorRunSummary["skipped"] = [];
   const reviewWarnings: NonNullable<SafeDirectorRunSummary["reviewWarnings"]> = [];
+  const invalidAdvice: string[] = [];
   const skip = (advice: AssemblyAdvice, shotCode: string, reason: string) => skipped.push({
     action: advice.action, shotCode, instruction: advice.instruction, reason,
   });
@@ -845,18 +849,16 @@ export async function runSafeAssemblyDirector(
   });
 
   for (const advice of reviewed.answer.suggestions) {
-    const index = next.findIndex((clip) =>
-      clip.id === advice.clipId
-      || clip.shotId === advice.shotId
-      || assembly.clips.find((item) => item.id === clip.id)?.shotCode === advice.shotCode
-    );
-    const original = assembly.clips.find((candidate) =>
-      candidate.id === advice.clipId || candidate.shotId === advice.shotId || candidate.shotCode === advice.shotCode
-    );
-    const clip = next[index];
+    const targets = next.map(clip => ({ ...clip,
+      shotCode: assembly.clips.find(item => item.id === clip.id)?.shotCode ?? getShot(clip.shotId)?.code,
+      sourceDurationMs: assembly.clips.find(item => item.id === clip.id)?.sourceDurationMs }));
+    const target = resolveAssemblyAdviceClip(targets, advice);
+    const index = target.ok ? target.index : -1;
+    const original = target.ok ? target.clip : undefined;
+    const clip = index >= 0 ? next[index] : undefined;
     const shotCode = original?.shotCode ?? advice.shotCode ?? "未知分镜";
     if (!clip || !original) {
-      skip(advice, shotCode, "找不到建议对应的片段");
+      invalidAdvice.push(`${shotCode} ${advice.action}：${target.ok ? "找不到建议对应的片段" : target.reason}`);
       continue;
     }
     const parameters = advice.parameters ?? {};
@@ -871,22 +873,20 @@ export async function runSafeAssemblyDirector(
 
     if (advice.action === "trim") {
       const confidence = Number(parameters.confidence ?? 0);
-      const sourceDuration = original.sourceDurationMs ?? original.sourceOutMs;
-      const sourceInMs = Math.max(original.sourceInMs, Math.min(Math.round(Number(parameters.sourceInMs)), sourceDuration - 400));
-      const sourceOutMs = Math.min(original.sourceOutMs, Math.max(sourceInMs + 400, Math.round(Number(parameters.sourceOutMs))));
-      const removedMs = (sourceInMs - original.sourceInMs) + (original.sourceOutMs - sourceOutMs);
+      const bounds = resolveAssemblyAdviceTrim(original, parameters, targets, { allowExpansion: Boolean(options.allowRisky) });
+      if (!bounds.ok) { invalidAdvice.push(`${shotCode} trim：${bounds.reason}`); continue; }
+      const { sourceInMs, sourceOutMs, removedMs, restoredMs } = bounds;
       const shot = getShot(original.shotId);
       const conflicts = shot ? [
         ...speechOverlaps(shot, original.sourceInMs, sourceInMs),
         ...speechOverlaps(shot, sourceOutMs, original.sourceOutMs),
       ] : [];
-      if (!Number.isFinite(sourceInMs) || !Number.isFinite(sourceOutMs) || removedMs < 0
-        || (!options.allowRisky && (confidence < 0.88 || removedMs > 1500 || conflicts.length > 0))) {
+      if (!options.allowRisky && (confidence < 0.88 || removedMs > 1500 || conflicts.length > 0)) {
         skip(advice, shotCode, "修剪置信度不足、删除超过 1500ms，或覆盖了对白/旁白");
         continue;
       }
-      if (options.allowRisky && (confidence < 0.88 || removedMs > 1500 || conflicts.length > 0))
-        warn(advice, shotCode, `已自动修剪；置信度 ${Math.round(confidence * 100)}%，删除 ${removedMs}ms，覆盖对白/旁白 ${conflicts.length} 段，请人工对照原片验收`);
+      if (options.allowRisky && (restoredMs > 0 || confidence < 0.88 || removedMs > 1500 || conflicts.length > 0))
+        warn(advice, shotCode, `已自动调整；置信度 ${Math.round(confidence * 100)}%，删除 ${removedMs}ms，恢复原片 ${restoredMs}ms，覆盖对白/旁白 ${conflicts.length} 段，请人工对照原片验收`);
       clip.sourceInMs = sourceInMs;
       clip.sourceOutMs = sourceOutMs;
       applied.push({ action: advice.action, shotCode, instruction: advice.instruction });
@@ -978,6 +978,12 @@ export async function runSafeAssemblyDirector(
     }
   }
 
+  if (invalidAdvice.length) {
+    const message = `导演建议结构参数未能执行，保持原剪辑并自动重审，不发起视频重生成：${invalidAdvice.join("；")}`;
+    run("UPDATE assembly_automation_runs SET status='failed',error_json=?,updated_at=?,finished_at=? WHERE run_key=?",
+      toJson({ code: "DIRECTOR_ADVICE_INVALID", message, retryable: true }), nowIso(), nowIso(), runKey);
+    return { ok: false, error: message, code: "DIRECTOR_ADVICE_INVALID", retryable: true };
+  }
   const summary: SafeDirectorRunSummary = {
     runKey,
     reply: reviewed.answer.reply,

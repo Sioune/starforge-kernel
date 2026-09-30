@@ -4,6 +4,7 @@ import { useLatestRead } from "./use-latest-read.ts";
 import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 import { hasAssemblyQcReport } from "../../src/shared/assembly-qc.ts";
+import { resolveAssemblyAdviceClip, resolveAssemblyAdviceTrim } from "../../src/shared/assembly-advice.ts";
 import { RECAP_TEMPLATES, recapTemplate, type RecapTemplateId } from "../../src/shared/recap-template.ts";
 
 function statusLabel(status: string): string {
@@ -735,22 +736,21 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   };
 
   const applyAdvice = async (advice: AssemblyAdvice, adviceKey: string) => {
-    const clipIndex = clips.findIndex((item) => item.id === advice.clipId || item.shotId === advice.shotId || item.shotCode === advice.shotCode);
-    if (clipIndex < 0) {
-      setError(`找不到建议对应的片段：${advice.shotCode ?? advice.clipId ?? "未知"}`);
+    const target = resolveAssemblyAdviceClip(clips, advice);
+    if (!target.ok) {
+      setError(target.reason);
       return;
     }
+    const clipIndex = target.index;
     const clip = clips[clipIndex];
     const parameters = advice.parameters ?? {};
     const previous = clips;
     const next = clips.map((item) => ({ ...item, transitionIn: { ...item.transitionIn } }));
 
     if (advice.action === "trim") {
-      const sourceDuration = clip.sourceDurationMs ?? clip.sourceOutMs;
-      const requestedIn = Number(parameters.sourceInMs ?? clip.sourceInMs);
-      const requestedOut = Number(parameters.sourceOutMs ?? clip.sourceOutMs);
-      const sourceInMs = Math.max(0, Math.min(requestedIn, sourceDuration - 400));
-      const sourceOutMs = Math.max(sourceInMs + 400, Math.min(requestedOut, sourceDuration));
+      const bounds = resolveAssemblyAdviceTrim(clip, parameters, clips, { allowExpansion: true, allowOverlap: true });
+      if (!bounds.ok) { setError(bounds.reason); return; }
+      const { sourceInMs, sourceOutMs } = bounds;
       next[clipIndex] = { ...next[clipIndex], sourceInMs, sourceOutMs };
     } else if (advice.action === "remove-range") {
       const startSourceMs = Math.round(Number(parameters.sourceStartMs));
@@ -1628,7 +1628,8 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
                 </div>
               )}
               {message.role === "assistant" && message.payload?.suggestions?.map((advice, index) => {
-                const target = clips.find((clip) => clip.id === advice.clipId || clip.shotId === advice.shotId || clip.shotCode === advice.shotCode);
+                const resolved = resolveAssemblyAdviceClip(clips, advice);
+                const target = resolved.ok ? resolved.clip : undefined;
                 const parameters = advice.parameters ?? {};
                 const canApply = advice.action === "trim" || advice.action === "transition" || advice.action === "speed"
                   || (advice.action === "reorder" && parameters.targetIndex !== undefined)
