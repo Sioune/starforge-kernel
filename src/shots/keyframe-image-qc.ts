@@ -18,7 +18,7 @@ import { isProviderOwnerAlive, providerProcessToken } from "../engine/provider-a
 import { confirmedPropObservations, PROP_PANELS, PROP_STATES, type PropVisualEvidence } from "./prop-state-evidence.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
-import { REVIEW_CONTRACT_VERSION, REVIEW_FINDINGS_SCHEMA, parseReviewFindings, reviewFindingSummary,
+import { REVIEW_CONTRACT_VERSION, reviewFindingsSchema, reviewOutputCorrectionContext, parseReviewFindings, reviewFindingSummary,
   assertEvidenceResolved, ReviewEvidenceRequired, needsEvidenceReview, evidenceReviewContext, REVIEW_EVIDENCE_REQUIRED,
   structuredReviewInstructions, type ReviewFinding } from "../workflow/review-rules.ts";
 
@@ -44,7 +44,7 @@ export type KeyframeImageQc = {
   shotId: string;
   status: "pending" | "running" | "passed" | "warning" | "failed" | "error" | "stale";
   report: KeyframeImageQcReport | null;
-  error: { code: string; message: string; retryable?: boolean; findings?: ReviewFinding[]; inputSignature?: string } | null;
+  error: { code: string; message: string; retryable?: boolean; findings?: ReviewFinding[]; inputSignature?: string; outputCorrection?: string } | null;
   references: Array<{ index: number; title: string; role: string; path: string }>;
   profileId: string;
   createdAt: string;
@@ -163,7 +163,7 @@ const OUTPUT_SCHEMA = {
     hardIssues: { type: "array", items: { type: "string" } },
     warnings: { type: "array", items: { type: "string" } },
     feedback: { type: "string" },
-    findings: REVIEW_FINDINGS_SCHEMA,
+    findings: reviewFindingsSchema("keyframe-image"),
     propStates: {
       type: "array", items: {
         type: "object", additionalProperties: false,
@@ -406,7 +406,7 @@ function generationEvidence(assetId: string): {
 
 type QcOptions = { profileId?: string; force?: boolean; timeoutMs?: number };
 type QcExecution = { owner: string; inputSignature: string; expiresAt: string; processId?: number; processToken?: string;
-  evidenceFollowup?: ReviewFinding[] };
+  evidenceFollowup?: ReviewFinding[]; outputCorrection?: string };
 const qcInFlight = new Map<string, Promise<KeyframeImageQc>>();
 
 function hasLiveForeignOwner(execution: QcExecution | undefined): boolean {
@@ -483,10 +483,13 @@ async function executeKeyframeImageQc(
   const evidenceFollowup = existing?.error?.inputSignature === continuity.signature ? existing.error.findings
     : existing?.report?.continuitySignature === continuity.signature && needsEvidenceReview(existing.report.findings) ? existing.report.findings
     : previousExecution?.inputSignature === continuity.signature ? previousExecution.evidenceFollowup : undefined;
+  const sameInput = existing?.error?.inputSignature === continuity.signature || previousExecution?.inputSignature === continuity.signature;
+  const outputCorrection = sameInput ? existing?.error?.code === "KEYFRAME_IMAGE_QC_INVALID" ? existing.error.message
+    : existing?.error?.outputCorrection ?? previousExecution?.outputCorrection : undefined;
   const startedAt = nowIso();
   const timeoutMs = options.timeoutMs ?? (Number(getProfile(profileId)?.config.timeoutMs) || 20 * 60_000);
   const execution: QcExecution = { owner, inputSignature: continuity.signature, processId: process.pid, processToken: providerProcessToken(),
-    evidenceFollowup,
+    evidenceFollowup, outputCorrection,
     expiresAt: new Date(Date.now() + timeoutMs + 60_000).toISOString() };
   const claim = run(
     `INSERT INTO keyframe_image_qc (asset_id,shot_id,status,report_json,error_json,references_json,profile_id,created_at,updated_at,finished_at)
@@ -502,7 +505,9 @@ async function executeKeyframeImageQc(
     const at = nowIso();
     run(`UPDATE keyframe_image_qc SET status='error', error_json=?, updated_at=?, finished_at=?
       WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
-    toJson({ code, message, retryable, ...(findings ? { findings, inputSignature: continuity.signature } : {}) }), at, at, asset.id, owner);
+    toJson({ code, message, retryable, inputSignature: continuity.signature, ...(findings ? { findings } : {}),
+      ...(code === "KEYFRAME_IMAGE_QC_INVALID" || outputCorrection
+        ? { outputCorrection: (code === "KEYFRAME_IMAGE_QC_INVALID" ? message : outputCorrection)!.slice(0, 2000) } : {}) }), at, at, asset.id, owner);
     return getKeyframeImageQc(asset.id)!;
   };
   if (!existsSync(asset.path)) return fail("KEYFRAME_FILE_MISSING", "关键帧图片文件不存在，无法执行 QC");
@@ -543,6 +548,7 @@ async function executeKeyframeImageQc(
     `审核分镜 ${shot.code}《${shot.title}》的关键帧总图。图1是候选图；${hasSheet ? "图2是本次生成实际传入的全部物理参考图联系表。" : "本次没有可读取的参考图联系表。"}`,
     structuredReviewInstructions("keyframe-image", images.length, "hardIssues"),
     evidenceReviewContext(evidenceFollowup),
+    reviewOutputCorrectionContext(outputCorrection),
     "每项硬错误必须包含 image:1 的候选图具体格位与实际观察；仅提示词、规则或参考图不能证明候选画面错误。overall 必须与 findings 一致：有 error 才 fail，只有 warning 则 warning，无 error/warning 则 pass。",
     "唯一合法版式：一张完整的 3:4 或项目指定比例画布，内部为固定 2×2 四宫格；左上 First、右上过渡1、左下过渡2、右下 Last。四格之间的细白线或细中性色分隔线是合法结构，不得把它误判为拼贴框或分屏。",
     "硬门禁仅包括：不是单张2×2四宫格；出现剧情无关文字/字幕/面板标签/水印；核心人物数量或身份明显错误、同一人物分身；关键剧情状态明显缺失；与实际参考图中的核心资产发生明确冲突；与紧邻上一镜公共实体的服装、配饰、道具尺寸或状态发生清晰且无剧情依据的跳变；与同实体上次出现镜头的稳定身份、道具形制、材质或相对尺寸发生明确冲突。",

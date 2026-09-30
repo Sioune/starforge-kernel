@@ -31,6 +31,8 @@ export const REPAIR_ACTIONS = ["rewrite-prompt", "replan-shot", "correct-asset",
 export const REVIEW_EVIDENCE_REQUIRED = "REVIEW_EVIDENCE_REQUIRED";
 export type ReviewFinding = {
   ruleId: string; applicability: "applicable" | "uncertain" | "not-applicable";
+  /** Backend-only trace for a recognized legacy non-blocking rule spelling. */
+  sourceRuleId?: string;
   condition: string; severity: "error" | "warning" | "info"; message: string;
   evidence: Array<{ sourceId: string; location: string; observation: string }>;
   expected: string; repair: { action: typeof REPAIR_ACTIONS[number]; instruction: string };
@@ -83,16 +85,40 @@ export const REVIEW_FINDINGS_SCHEMA = {
   },
 } as const;
 
-export function productionReviewRules(kind: ReviewKind): string {
+function applicableRules(kind: ReviewKind, only?: readonly string[]): readonly Rule[] {
+  const rules = REVIEW_RULES.filter(rule => rule.kinds.includes(kind));
+  if (only && (!only.length || only.some(id => !rules.some(rule => rule.id === id))))
+    throw new Error("审核专项范围包含不适用的规则");
+  return only ? rules.filter(rule => only.includes(rule.id)) : rules;
+}
+
+/** The schema, prompt and parser must agree; specialized audits may narrow further. */
+export function reviewFindingsSchema(kind: ReviewKind, only?: readonly string[]) {
+  return { ...REVIEW_FINDINGS_SCHEMA, items: { ...REVIEW_FINDINGS_SCHEMA.items,
+    properties: { ...REVIEW_FINDINGS_SCHEMA.items.properties,
+      ruleId: { type: "string", enum: applicableRules(kind, only).map(rule => rule.id) } } } };
+}
+
+export function reviewOutputCorrectionContext(message?: string): string {
+  if (!message?.trim()) return "";
+  return ["上轮原产物审核有输出格式/规则校验错误；以下是系统校验诊断，不是剧情、修图或重生成要求。",
+    message.trim().slice(0, 2000),
+    "本轮仍只核验当前原产物和实际证据，修正返回结构及规则编号；不得照抄旧判定、删掉真实硬问题或为了通过而降低严重性。",
+  ].join("\n");
+}
+
+export function productionReviewRules(kind: ReviewKind, only?: readonly string[]): string {
   return ["# 生成与审核共用规则（" + REVIEW_CONTRACT_VERSION + "）",
     "只执行适用于本产物、已有确认依据的条目；具体条目范围和确认分镜优先，不能由审核建议新增剧情或前置条件。规则编号供审核追溯，不要抄进生成提示词正文。",
-    ...REVIEW_RULES.filter(rule => rule.kinds.includes(kind)).map(rule =>
+    ...applicableRules(kind, only).map(rule =>
       `[${rule.id}] ${rule.severity === "warning" ? "仅提醒" : "有明确证据才阻断"}；适用条件：${rule.condition}；${rule.requirement}`),
   ].join("\n");
 }
 export function structuredReviewInstructions(kind: ReviewKind, imageCount: number, issueField = "issues"): string {
   return [productionReviewRules(kind),
     "findings 为逐项发现数组，无问题返回 []；每项必须填写规则编号、applicability、适用依据 condition、severity、message、evidence、expected 和 repair。",
+    `本次 findings.ruleId 仅可使用：${applicableRules(kind).map(rule => rule.id).join("、")}。`,
+    kind === "keyframe-image" ? "图片中轻微机位、景别或构图优化只能使用 PRESENTATION 提醒；CAMERA_PLAN 是提示词规则，不在图片审核范围。" : "",
     "error 必须 applicable 且有产物证据、期望状态和具体修复指令；uncertain 只能 warning/info；not-applicable 只能 info；PRESENTATION 不能升格为 error。",
     "repair.action 的 review-evidence 仅用于要求重新核对证据，不是内容修复；若 error 仍需此动作，系统仅重审原产物，不会改稿或重新生成。已确认缺陷应明确选择 rewrite-prompt/replan-shot/correct-asset。缺少非必需观察只能提醒。",
     `证据 sourceId 仅可用 artifact（待审核文字）、rubric（本次给定规则）${imageCount ? `、${Array.from({ length: imageCount }, (_, i) => `image:${i + 1}`).join("、")}（实际图片顺序）` : "；本次没有图像，不得编造像素证据"}。location 写具体段落/四格位置/采样时刻，observation 写实际观察。`,
@@ -106,7 +132,14 @@ export function parseReviewFindings(value: unknown, context: { kind: ReviewKind;
   const sources = new Set(["artifact", "rubric", ...Array.from({ length: context.imageCount }, (_, i) => `image:${i + 1}`)]);
   return value.map((raw: unknown) => {
     if (!raw || typeof raw !== "object") throw new Error("审核发现不是结构化对象");
-    const f = raw as ReviewFinding, rule = REVIEW_RULES.find(rule => rule.id === f.ruleId);
+    const original = raw as ReviewFinding;
+    // Old strict schemas offered CAMERA_PLAN for images despite the policy explicitly
+    // making camera preferences non-blocking. Preserve the complete warning and trace;
+    // never normalize an error, unknown rule, missing evidence or another scoped rule.
+    const legacyCameraWarning = context.kind === "keyframe-image" && original.ruleId === "CAMERA_PLAN"
+      && ["warning", "info"].includes(original.severity);
+    const f = legacyCameraWarning ? { ...original, ruleId: "PRESENTATION" } : original;
+    const rule = REVIEW_RULES.find(rule => rule.id === f.ruleId);
     if (!rule || !rule.kinds.includes(context.kind)) throw new Error(`审核规则不存在或不适用于当前产物：${f.ruleId}`);
     if (!["applicable", "uncertain", "not-applicable"].includes(f.applicability) || !["error", "warning", "info"].includes(f.severity)
       || !nonempty(f.condition) || !nonempty(f.message) || !nonempty(f.expected)
@@ -120,6 +153,7 @@ export function parseReviewFindings(value: unknown, context: { kind: ReviewKind;
       throw new Error("审核把提醒、适用性不确定或没有产物证据的问题升为硬门禁");
     if (f.applicability === "not-applicable" && f.severity !== "info") throw new Error("不适用规则不能成为审核问题");
     return { ruleId: f.ruleId, applicability: f.applicability, condition: f.condition.trim(), severity: f.severity,
+      ...(legacyCameraWarning ? { sourceRuleId: original.ruleId } : {}),
       message: f.message.trim(), evidence: f.evidence.map(e => ({ sourceId: e.sourceId, location: e.location.trim(), observation: e.observation.trim() })),
       expected: f.expected.trim(), repair: { action: f.repair.action, instruction: f.repair.instruction.trim() } };
   });

@@ -75,6 +75,16 @@ test("通用提示明确证据与硬软分界，非 schema 通道也获得 warni
   assert.match(request.prompt, /warnings 为非阻断提醒字符串数组/);
 });
 
+test("各产物审核发送的规则枚举与实际解析范围一致，不把图片和台词规则灌入资产设定", async () => {
+  const { REVIEW_RULES } = await import("./review-rules.ts");
+  for (const kind of ["asset-brief", "asset-image", "keyframe-prompt", "keyframe-image", "video-prompt"] as const) {
+    const request = autoReviewRequest({ kind, profileId: "review-codex", content: "原产物", rubric: "确认要求" });
+    const schema = request.options!.codexOutputSchema as any;
+    assert.deepEqual(schema.properties.findings.items.properties.ruleId.enum,
+      REVIEW_RULES.filter(rule => rule.kinds.includes(kind)).map(rule => rule.id), kind);
+  }
+});
+
 test("缺失审核配置和缺失图片是技术/配置失败；DeepSeek 看图不可执行单独归类", async () => {
   const input = { kind: "asset-image" as const, content: "车夫面部", rubric: "只审头肩", imagePaths: ["test.png"] };
   const missing = await runAutoReview({ ...input, profileId: "does-not-exist" });

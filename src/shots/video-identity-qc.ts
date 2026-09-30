@@ -11,7 +11,7 @@ import { characterSemanticIdentities, type CharacterSemanticIdentity } from "./r
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
-import { REVIEW_CONTRACT_VERSION, REVIEW_FINDINGS_SCHEMA, productionReviewRules, type ReviewFinding } from "../workflow/review-rules.ts";
+import { REVIEW_CONTRACT_VERSION, reviewFindingsSchema, reviewOutputCorrectionContext, productionReviewRules, type ReviewFinding } from "../workflow/review-rules.ts";
 import { ReviewEvidenceRequired, needsEvidenceReview, evidenceReviewContext, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { parseVideoIdentityReview } from "./video-identity-review.ts";
 
@@ -43,7 +43,7 @@ export type VideoIdentityQc = {
   shotId: string;
   status: "pending" | "running" | "passed" | "failed" | "error";
   report: VideoIdentityQcReport | null;
-  error: { code: string; message: string; retryable?: boolean; findings?: ReviewFinding[]; inputSignature?: string } | null;
+  error: { code: string; message: string; retryable?: boolean; findings?: ReviewFinding[]; inputSignature?: string; outputCorrection?: string } | null;
   profileId: string;
   createdAt: string;
   updatedAt: string;
@@ -78,7 +78,7 @@ const OUTPUT_SCHEMA = {
           duplicateFree: { type: ["boolean", "null"] },
           evidence: { type: "string" },
           issues: { type: "array", items: { type: "string" } },
-          findings: REVIEW_FINDINGS_SCHEMA,
+          findings: reviewFindingsSchema("video-image", ["IDENTITY"]),
         },
       },
     },
@@ -194,20 +194,25 @@ async function runVideoIdentityQcAttempt(
   const inputVersion = () => JSON.stringify([getAsset(assetId)?.sha256, getShot(shotId)?.specJson, selectedAssets(shotId, "image")?.id, identityReferences(shotId)]);
   const sourceVersion = inputVersion();
   const priorRow = get<{ report_json: string }>("SELECT report_json FROM video_identity_qc WHERE asset_id=?", assetId);
-  const priorContext = fromJson<{ _reviewContext?: { inputSignature: string; findings?: ReviewFinding[] } }>(priorRow?.report_json, {})._reviewContext;
+  const priorContext = fromJson<{ _reviewContext?: { inputSignature: string; findings?: ReviewFinding[]; outputCorrection?: string } }>(priorRow?.report_json, {})._reviewContext;
   const evidenceFollowup = existing?.error?.inputSignature === sourceVersion ? existing.error.findings
     : priorContext?.inputSignature === sourceVersion ? priorContext.findings : undefined;
+  const sameInput = existing?.error?.inputSignature === sourceVersion || priorContext?.inputSignature === sourceVersion;
+  const outputCorrection = sameInput ? existing?.error?.code === "IDENTITY_QC_INVALID" ? existing.error.message
+    : existing?.error?.outputCorrection ?? priorContext?.outputCorrection : undefined;
   const now = nowIso();
   run(
     `INSERT INTO video_identity_qc (asset_id,shot_id,status,report_json,error_json,profile_id,created_at,updated_at,finished_at)
      VALUES (?,?,'running',?,NULL,?,?,?,NULL)
      ON CONFLICT(asset_id) DO UPDATE SET status='running', report_json=excluded.report_json, error_json=NULL, profile_id=excluded.profile_id, updated_at=excluded.updated_at, finished_at=NULL`,
-    asset.id, shot.id, toJson({ _reviewContext: { inputSignature: sourceVersion, findings: evidenceFollowup } }), options.profileId ?? "text-codex-local", now, now,
+    asset.id, shot.id, toJson({ _reviewContext: { inputSignature: sourceVersion, findings: evidenceFollowup, outputCorrection } }), options.profileId ?? "text-codex-local", now, now,
   );
   const fail = (code: string, message: string, retryable?: boolean, findings = evidenceFollowup) => {
     const at = nowIso();
     run("UPDATE video_identity_qc SET status='error', error_json=?, updated_at=?, finished_at=? WHERE asset_id=? AND status='running' AND updated_at=?",
-      toJson({ code, message, retryable, ...(findings ? { findings, inputSignature: sourceVersion } : {}) }), at, at, asset.id, now);
+      toJson({ code, message, retryable, inputSignature: sourceVersion, ...(findings ? { findings } : {}),
+        ...(code === "IDENTITY_QC_INVALID" || outputCorrection
+          ? { outputCorrection: (code === "IDENTITY_QC_INVALID" ? message : outputCorrection)!.slice(0, 2000) } : {}) }), at, at, asset.id, now);
     return getVideoIdentityQc(asset.id)!;
   };
   if (!existsSync(asset.path) || !asset.durationMs) return fail("VIDEO_UNREADABLE", "视频文件不存在或缺少时长，无法执行身份 QC");
@@ -245,9 +250,10 @@ async function runVideoIdentityQcAttempt(
   const images = [sheet, ...(keyframe?.path && existsSync(keyframe.path) ? [keyframe.path] : []), ...refs.map((ref) => ref.path)];
   const prompt = [
     evidenceReviewContext(evidenceFollowup),
+    reviewOutputCorrectionContext(outputCorrection),
     "review-evidence 表示仍需核对证据，不能作为已确认内容缺陷要求重新生成；明确缺陷应给出实际内容修复动作。非必需细节不可见只记提醒。",
     `审核分镜 ${shot.code}《${shot.title}》生成视频的人物身份一致性。`,
-    productionReviewRules("video-image"),
+    productionReviewRules("video-image", ["IDENTITY"]),
     "本次是人物身份专项审核，仅使用 IDENTITY 规则，其他规则不在本次范围，不得新增质量门禁。",
     "每名正式角色恰好输出一次。每名角色 findings 记录规则 ruleId=IDENTITY、applicability、适用依据 condition、severity、message、evidence、expected、repair。无问题返回 []。",
     `证据 sourceId 只允许 artifact（人物语义）、rubric（审核规则）及 ${images.map((_, i) => `image:${i + 1}`).join("、")}。image:1 是当前视频抽帧，${times.map((time, i) => `S${i + 1}=${time}ms`).join("，")}。`,

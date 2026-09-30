@@ -4,7 +4,7 @@ import { getProfile } from "../providers/registry.ts";
 import type { ProviderProfile, WorkerRequest } from "../providers/types.ts";
 import { autoReviewInputSignature, claimReviewContext, settleReviewContext, reviewContextKey } from "./review-context.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "../engine/job-business-owner.ts";
-import { REVIEW_CONTRACT_VERSION, REVIEW_FINDINGS_SCHEMA, parseReviewFindings, reviewFindingSummary, structuredReviewInstructions,
+import { REVIEW_CONTRACT_VERSION, reviewFindingsSchema, reviewOutputCorrectionContext, parseReviewFindings, reviewFindingSummary, structuredReviewInstructions,
   assertEvidenceResolved, ReviewEvidenceRequired, evidenceReviewContext,
   type ReviewFinding, type ReviewKind } from "./review-rules.ts";
 
@@ -58,6 +58,7 @@ export type AutoReviewInput = {
   timeoutMs?: number;
   scope?: DurableInvokeScope;
   evidenceFollowup?: ReviewFinding[];
+  outputCorrection?: string;
 };
 
 const AUTO_REVIEW_SCHEMA = {
@@ -69,7 +70,7 @@ const AUTO_REVIEW_SCHEMA = {
     issues: { type: "array", items: { type: "string" } },
     feedback: { type: "string" },
     warnings: { type: "array", items: { type: "string" } },
-    findings: REVIEW_FINDINGS_SCHEMA,
+    findings: {}, // Filled per artifact by autoReviewRequest, not a global all-rule enum.
   },
 } as const;
 
@@ -86,13 +87,14 @@ export function autoReviewRequest(input: AutoReviewInput): WorkerRequest {
       structuredReviewInstructions(input.kind, input.imagePaths?.length ?? 0),
       evidenceReviewContext(input.evidenceFollowup),
       "", "审核类型：" + labels[input.kind], "", "审核规则：", input.rubric,
-      "", "待审核产物：", input.content, "",
+      "", "待审核产物：", input.content, "", reviewOutputCorrectionContext(input.outputCorrection),
       input.kind === "video-prompt"
         ? "只输出 JSON：status=pass/fail，score=0-100，issues 为明确硬性问题字符串数组，warnings 为非阻断提醒字符串数组，feedback 为针对硬性问题可融入正文改写的中文动态修正指令；不得追加旧生图修正或投诉，无硬性问题时 feedback 为空字符串。"
         : "只输出 JSON：status=pass/fail，score=0-100，issues 为明确硬性问题字符串数组，warnings 为非阻断提醒字符串数组，feedback 为针对硬性问题可融入生成提示词正文的中文修正要求；无硬性问题时 feedback 为空字符串。",
     ].join("\n"),
     referenceImages: input.imagePaths?.map((path, index) => ({ role: "visual-evidence", path, title: `视觉证据 ${index + 1}` })),
-    options: { codexOutputSchema: AUTO_REVIEW_SCHEMA, taskRole: "workflow-auto-review", reviewContractVersion: REVIEW_CONTRACT_VERSION,
+    options: { codexOutputSchema: { ...AUTO_REVIEW_SCHEMA, properties: { ...AUTO_REVIEW_SCHEMA.properties,
+      findings: reviewFindingsSchema(input.kind) } }, taskRole: "workflow-auto-review", reviewContractVersion: REVIEW_CONTRACT_VERSION,
       codexSystemPrompt: "你是漫剧生产工作流中的自动质量审核员。输出必须严格符合 schema，不得输出 Markdown。" },
   };
 }
@@ -166,7 +168,8 @@ async function executeAutoReview(input: AutoReviewInput, profile: ProviderProfil
   if (jobBusinessOwnerDisposition(currentJobBusinessOwner()) !== "runnable")
     return skippedAutoReview("technical", "所属流水线已暂停或结束，不发起审核", { errorCode: "AUTO_REVIEW_OWNER_INACTIVE", retryable: false });
   const checkpoint = claimReviewContext(input, inputSignature);
-  const request = autoReviewRequest({ ...input, evidenceFollowup: checkpoint.findings ?? input.evidenceFollowup });
+  const request = autoReviewRequest({ ...input, evidenceFollowup: checkpoint.findings ?? input.evidenceFollowup,
+    outputCorrection: checkpoint.outputCorrection });
   const invoked = await invokeText({
     prompt: request.prompt, profileId: input.profileId, localImagePaths: input.imagePaths,
     scope: { ...input.scope, taskRole: input.scope?.taskRole ?? `auto-review:${input.kind}` },
@@ -179,7 +182,8 @@ async function executeAutoReview(input: AutoReviewInput, profile: ProviderProfil
     issues: [invoked.error.message], errorCode: invoked.error.code, retryable: invoked.error.retryable, profileLabel: profile.label })
     : parseAutoReview(invoked.text, invoked.profileLabel, { kind: input.kind, imageCount: input.imagePaths?.length ?? 0 });
   if (await autoReviewInputSignature(input, getProfile(input.profileId)) !== inputSignature
-    || !settleReviewContext(checkpoint, review.findings, review.status === "skipped"))
+    || !settleReviewContext(checkpoint, review.findings, review.status === "skipped",
+      review.errorCode === "AUTO_REVIEW_INVALID_OUTPUT" ? review.issues.join("；") : undefined))
     return skippedAutoReview("technical", "审核期间输入、组合或所属执行权变化，旧结论未采纳", {
       errorCode: "AUTO_REVIEW_INPUT_CHANGED", retryable: true, profileLabel: profile.label });
   return review;

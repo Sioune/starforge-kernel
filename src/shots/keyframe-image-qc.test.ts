@@ -89,6 +89,47 @@ function mock(value: ReturnType<typeof answer>, wait?: Promise<void>) {
   adapter.run = async () => { calls++; if (wait) await wait; return { ok: true, output: { kind: "text", text: JSON.stringify(value) } }; };
   return () => calls;
 }
+
+test("关键帧图片 schema 不包含提示词规则；旧机位 warning 可继续且不丢弃道具证据", async () => {
+  const f = fixture(); let calls = 0;
+  const camera = { ...finding("warning"), ruleId: "CAMERA_PLAN" };
+  adapter.run = async (_ctx, request) => {
+    calls++;
+    const rules = (request.options!.codexOutputSchema as any).properties.findings.items.properties.ruleId.enum;
+    assert.ok(!rules.includes("CAMERA_PLAN"));
+    assert.ok(!rules.includes("DIALOGUE_TIMING"));
+    assert.ok(!rules.includes("ASSET_SCOPE"));
+    return { ok: true, output: { kind: "text", text: toJson(answer([observation()], { findings: [camera] })) } };
+  };
+  const qc = await runKeyframeImageQc(f.first.id, f.asset.id);
+  assert.equal(qc.status, "warning");
+  assert.equal(qc.report?.findings?.[0].ruleId, "PRESENTATION");
+  assert.equal(qc.report?.findings?.[0].sourceRuleId, "CAMERA_PLAN");
+  assert.equal(qc.report?.propVisualEvidence?.observations.length, 1);
+  assert.equal(calls, 1);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
+});
+
+test("原图格式错误的诊断跨超时保留，输入换版后清除；不重画、不删除证据", async () => {
+  const f = fixture(); let calls = 0;
+  adapter.run = async (_ctx, request) => {
+    calls++;
+    if (calls === 1 || calls === 4) assert.doesNotMatch(request.prompt, /上轮原产物审核有输出格式/);
+    else {
+      assert.match(request.prompt, /上轮原产物审核有输出格式/);
+      assert.match(request.prompt, /关键帧审核结论与结构化规则/);
+    }
+    if (calls === 1) return { ok: true, output: { kind: "text", text: toJson(answer([], { overall: "fail" })) } };
+    if (calls === 2) return { ok: false, error: { code: "CODEX_TIMEOUT", message: "原图重审超时", retryable: true } };
+    return { ok: true, output: { kind: "text", text: toJson(answer()) } };
+  };
+  assert.equal((await runKeyframeImageQc(f.first.id, f.asset.id)).error?.code, "KEYFRAME_IMAGE_QC_INVALID");
+  assert.equal((await runKeyframeImageQc(f.first.id, f.asset.id)).error?.code, "CODEX_TIMEOUT");
+  assert.equal((await runKeyframeImageQc(f.first.id, f.asset.id)).status, "warning");
+  updateShot(f.first.id, { keyframePrompt: "新版票已落到脚边" });
+  assert.equal((await runKeyframeImageQc(f.first.id, f.asset.id)).status, "warning");
+  assert.equal(calls, 4); assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
+});
 function deferred() { let resolve!: () => void; const promise = new Promise<void>((done) => { resolve = done; }); return { promise, resolve }; }
 const started = () => new Promise<void>((done) => setImmediate(done));
 async function until(predicate: () => boolean) {

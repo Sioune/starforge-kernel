@@ -56,6 +56,44 @@ test("同业务同输入并发复核共享一次调用，不互相判作过期",
   assert.ok(results.every(result => result.status === "pass")); assert.equal(calls, 1);
 });
 
+test("格式诊断持久传入原产物下一轮，跨超时保留，通过清除且不转为改稿反馈", async () => {
+  const f = input(); let calls = 0;
+  adapter.run = async (_ctx, request) => {
+    calls++;
+    if (calls === 1 || calls === 4) assert.doesNotMatch(request.prompt, /上轮原产物审核有输出格式/);
+    else {
+      assert.match(request.prompt, /上轮原产物审核有输出格式/);
+      assert.match(request.prompt, /审核规则不存在或不适用于当前产物：CAMERA_PLAN/);
+      assert.match(request.prompt, /不是剧情、修图或重生成要求/);
+    }
+    if (calls === 1) return reply({ ...pass, warnings: ["机位可改善"], findings: [{ ...finding,
+      ruleId: "CAMERA_PLAN", severity: "warning", message: "机位可改善" }] });
+    if (calls === 2) return { ok: false, error: { code: "CODEX_TIMEOUT", message: "测试超时", retryable: true } };
+    return reply(pass);
+  };
+  assert.equal((await runAutoReview(f)).errorCode, "AUTO_REVIEW_INVALID_OUTPUT");
+  assert.equal((await runAutoReview(f)).errorCode, "CODEX_TIMEOUT");
+  const recovered = await runAutoReview(f);
+  assert.equal(recovered.status, "pass"); assert.equal(recovered.feedback, "");
+  assert.equal((await runAutoReview(f)).status, "pass"); assert.equal(calls, 4);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
+});
+
+test("格式诊断在换输入或迟到旧执行后不能污染新版；兼容原数组待核上下文", async () => {
+  const f = input(), sig = await autoReviewInputSignature(f, getProfile(f.profileId));
+  const old = claimReviewContext(f, sig);
+  assert.equal(settleReviewContext(old, [finding], true, "旧结构诊断"), true);
+  const restored = claimReviewContext(f, sig);
+  assert.equal(restored.outputCorrection, "旧结构诊断");
+  assert.deepEqual(restored.findings, [finding]);
+  const revised = { ...f, content: "确认新身份" };
+  const fresh = claimReviewContext(revised, await autoReviewInputSignature(revised, getProfile(f.profileId)));
+  assert.equal(fresh.outputCorrection, undefined); assert.equal(fresh.findings, undefined);
+  assert.equal(settleReviewContext(restored, [finding], true, "迟到诊断"), false);
+  assert.equal(settleReviewContext(fresh, undefined, false), true);
+  assert.equal(claimReviewContext(revised, fresh.inputSignature).outputCorrection, undefined);
+});
+
 test("同目标换输入或组合不灌旧事项，不同目标不串用；图片原地换版亦失效", async () => {
   for (const change of ["content", "profile", "target", "file"] as const) {
     const f = input(), path = join(directory, `${f.scope!.targetId}.png`);
@@ -128,5 +166,28 @@ test("独立审核进程 exit(77) 后待核事项仍存，原输入接回重审�
   assert.equal(exit, 77, output); assert.match(output, /review-followup-restored/);
   adapter.run = async (_ctx, request) => { assert.match(request.prompt, /核对耳侧固定银饰/); return reply(pass); };
   assert.equal((await runAutoReview(f)).status, "pass");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
+});
+
+test("独立审核进程崩溃后格式诊断与待核证据同时接回，成功后清除且不生图", async () => {
+  const f = input(), signature = await autoReviewInputSignature(f, getProfile(f.profileId));
+  const claim = claimReviewContext(f, signature);
+  assert.equal(settleReviewContext(claim, [finding], true, "格式错误诊断：不能使用 CAMERA_PLAN"), true);
+  const child = spawn(process.execPath, [fileURLToPath(new URL("./fixtures/review-context-crash.mjs", import.meta.url)),
+    JSON.stringify({ ...f, expectedInstruction: "格式错误诊断：不能使用 CAMERA_PLAN" })],
+    { env: process.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+  let output = ""; child.stdout.on("data", chunk => { output += chunk; }); child.stderr.on("data", chunk => { output += chunk; });
+  const timer = setTimeout(() => child.kill(), 15_000);
+  const exit = await new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); }).finally(() => clearTimeout(timer));
+  assert.equal(exit, 77, output); assert.match(output, /review-followup-restored/);
+  adapter.run = async (_ctx, request) => {
+    assert.match(request.prompt, /格式错误诊断：不能使用 CAMERA_PLAN/);
+    assert.match(request.prompt, /核对耳侧固定银饰/);
+    assert.match(request.prompt, /不是剧情、修图或重生成要求/);
+    return reply(pass);
+  };
+  assert.equal((await runAutoReview(f)).status, "pass");
+  const restored = claimReviewContext(f, signature);
+  assert.equal(restored.findings, undefined); assert.equal(restored.outputCorrection, undefined);
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
 });

@@ -16,7 +16,7 @@ export async function autoReviewInputSignature(input: AutoReviewInput, profile: 
     profile, images });
 }
 
-export type ReviewContextClaim = { scopeKey: string; inputSignature: string; token: string; findings?: ReviewFinding[] };
+export type ReviewContextClaim = { scopeKey: string; inputSignature: string; token: string; findings?: ReviewFinding[]; outputCorrection?: string };
 
 /** Explicit audit action only. A new input discards old instructions; a resumed identical
  * audit retains them even if the server died between claim and response. */
@@ -36,15 +36,22 @@ export function claimReviewContext(input: AutoReviewInput, inputSignature: strin
       input_signature=excluded.input_signature,claim_token=excluded.claim_token,updated_at=excluded.updated_at`,
     scopeKey, inputSignature, token, nowIso());
   const row = get<{ findings_json: string | null }>("SELECT findings_json FROM workflow_review_contexts WHERE scope_key=?", scopeKey)!;
-  return { scopeKey, inputSignature, token, findings: fromJson<ReviewFinding[] | undefined>(row.findings_json, undefined) };
+  const stored = fromJson<ReviewFinding[] | { findings?: ReviewFinding[]; outputCorrection?: string } | undefined>(row.findings_json, undefined);
+  return { scopeKey, inputSignature, token,
+    findings: Array.isArray(stored) ? stored : stored?.findings,
+    outputCorrection: !Array.isArray(stored) && typeof stored?.outputCorrection === "string" ? stored.outputCorrection : undefined };
 }
 
 export function settleReviewContext(claim: ReviewContextClaim, findings: ReviewFinding[] | undefined,
-  preserve: boolean): boolean {
+  preserve: boolean, outputError?: string): boolean {
   if (jobBusinessOwnerDisposition(currentJobBusinessOwner()) !== "runnable") return false;
   // Keep a tombstone on success so a late older failure cannot recreate pending findings.
+  const pendingFindings = needsEvidenceReview(findings) ? findings : preserve ? claim.findings : undefined;
+  const outputCorrection = outputError?.trim().slice(0, 2000) || (preserve ? claim.outputCorrection : undefined);
+  const pending = outputCorrection ? toJson({ findings: pendingFindings, outputCorrection })
+    : pendingFindings ? toJson(pendingFindings) : null;
   return Number(run(`UPDATE workflow_review_contexts SET findings_json=?,updated_at=?
     WHERE scope_key=? AND input_signature=? AND claim_token=?`,
-    needsEvidenceReview(findings) ? toJson(findings) : preserve && claim.findings ? toJson(claim.findings) : null,
+    pending,
     nowIso(), claim.scopeKey, claim.inputSignature, claim.token).changes) === 1;
 }

@@ -111,6 +111,10 @@ test("真实视频抽帧后的矛盾审核只重审原视频，不优选、不�
     calls++;
     assert.equal(request.options?.reviewContractVersion, "production-review-v1");
     assert.ok(request.referenceImages?.length);
+    assert.deepEqual((request.options!.codexOutputSchema as any).properties.characters.items.properties.findings.items.properties.ruleId.enum,
+      ["IDENTITY"]);
+    assert.doesNotMatch(request.prompt, /\[STORY_STATE\]|\[ASSET_FORM\]|\[PRESENTATION\]/);
+    if (calls === 2) assert.match(request.prompt, /上轮原产物审核有输出格式/);
     return { ok: true, output: { kind: "text", text: JSON.stringify({ overall: calls === 1 ? "fail" : "pass", summary: "核验抽帧身份",
       characters: [{ name: "苏昭宁", status: "pass", visibleSamples: ["S3"], genderConsistent: true, identityConsistent: true,
         duplicateFree: true, evidence: "S3 身份一致且没有分身", issues: [], findings: [] }] }) } };
