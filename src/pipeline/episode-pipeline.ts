@@ -72,6 +72,7 @@ import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssu
 import { fairShotOrder, shotDependencyWait } from "./shot-scheduler.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
+import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
   generateAssemblySubtitles,
@@ -3850,6 +3851,7 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
     error: null,
     finishedAt,
   });
+  reconcileDeliveredShotCheckpoints(row.id, id => pipelineLaneById.has(id) && id !== row.id);
 }
 
 export function startEpisodePipeline(
@@ -5174,6 +5176,7 @@ export async function tickEpisodePipelines(baseUrl: string, options: PipelineTic
 async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   ensureShotPipelineTable();
   const yieldIfBusy = schedulingYield();
+  reconcileDeliveredPipelineBatch(id => pipelineLaneById.has(id));
   // 发布前已转入待处理/暂停的流水线也可清理已完成正文的旧误跳过。
   // 只修正可验证的状态，不改变运行状态，不复活取消任务或人工驳回视频。
   for (const row of all<PipelineRow>(`SELECT * FROM episode_pipelines
