@@ -393,9 +393,9 @@ test("mounted evidence proposals reject dialogue-only, absent quotes, missing mo
   ]) assert.throws(() => parseAssetDiscovery(toJson(proposal), changed, true), /逐字出场依据/);
 });
 
-async function scenePipelineFixture() {
+async function scenePipelineFixture(shortSource = false) {
   const f = fixture("空地");
-  const first = "人群让出的空地位于客舱中，林见星面朝段魁，石砾在她侧前半步处。";
+  const first = `${shortSource ? "空地" : "人群让出的空地"}位于客舱中，林见星面朝段魁，石砾在她侧前半步处。`;
   const current = "空地位于客舱中，林见星面朝段魁，石砾在她侧前半步处。";
   const previous = createShot({ episodeId: f.episode.id, ord: 0, code: "SH000", title: "邻镜建立", prompt: first,
     specJson: toJson({ firstFrame: first, lastFrame: first }) });
@@ -411,14 +411,25 @@ async function scenePipelineFixture() {
   const proposal = { decision: "mount", reason: "本镜简称指向邻镜已确认位置", corrections: [],
     bindings: [{ kind: "location", mention: "空地", itemIds: [item.id], sourceQuote: first, reason: "同一对峙站位中的场景简称" }],
     entities: [{ kind: "location", name: "空地", quote: current, visual: "沿用原空间", reason: "本镜可见" }] };
-  finish(row.active_job_id, proposal); await step();
+  finish(row.active_job_id, proposal);
+  if (shortSource) {
+    const key = `generate-keyframes:asset-discovery:${f.shot.id}`;
+    const { planRecoveryIssue } = await import("./recovery-policy.ts");
+    const issue = planRecoveryIssue({ key, runId: row.run_id, inputVersion: row.state.assetDiscovery.input.inputSignature,
+      code: "ASSET_DISCOVERY_INVALID", message: "邻镜引文未建立该实体的出场", retryable: true });
+    issue.attempts.technical = 6; issue.nextCheckAt = "2099-01-01T00:00:00Z";
+    row.state.assetDiscovery.invalidJobId = row.active_job_id;
+    row.state.activeRecoveryKey = key; row.state.recoveryIssues = { [key]: issue };
+    run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  }
+  await step();
   const pending = own(); assert.ok(pending.state.assetDiscovery.proposalJobId);
   const auditRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", pending.active_job_id).input_json);
   assert.equal(auditRequest.options.taskRole, "scene-asset-binding-audit");
   assert.equal(auditRequest.prompt, sceneBindingAuditRequest(pending.state.assetDiscovery.input.scene, proposal.bindings as any).prompt);
   const audit = (approved = true) => ({ approved, reason: approved ? "两镜实际位置关系一致" : "无法确定是否另一处空地",
     checks: [{ kind: "location", mention: "空地", valid: approved, evidence: "均在客舱中，林见星面对段魁、石砾在她侧前半步，位置关系未改变。" }] });
-  return { ...f, previous, item, own, proposal, pending, audit };
+  return { ...f, previous, item, own, proposal, pending, audit, sourceJobId: row.active_job_id };
 }
 test("流水线局部绑定审核超时接回同一提案，通过后原 ID 挂载并进入准备，不重复造资产", async () => {
   const f = await scenePipelineFixture();
@@ -433,6 +444,21 @@ test("流水线局部绑定审核超时接回同一提案，通过后原 ID 挂�
   assert.equal(listShotAssetRefs(f.shot.id)[0]!.itemId, f.item.id);
   assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1); assert.equal(count(f.shot.id, "image"), 0);
   assert.equal(assetCoverageBasis(f.shot.id), "current");
+});
+
+for (const approved of [true, false]) test(`旧短称语义等待接回原成功提案进入独立审核，不重复同文分析：${approved}`, async () => {
+  const f = await scenePipelineFixture(true);
+  assert.equal(f.pending.state.assetDiscovery.proposalJobId, f.sourceJobId);
+  assert.equal(count(f.shot.id), 2, "仅原分析和独立审核，不再重提同文分析");
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  const key = `generate-keyframes:asset-discovery:${f.shot.id}`;
+  assert.equal(f.pending.state.recoveryIssues[key].attempts.technical, 6, "旧记录留存，不清空预算");
+  finish(f.pending.active_job_id, f.audit(approved)); await step(); const row = f.own();
+  assert.equal(row.status, approved ? "running" : "attention");
+  assert.equal(listShotAssetRefs(f.shot.id).length, approved ? 1 : 0);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
+  assert.equal(getAssetItem(f.item.id)!.status, "draft");
+  assert.equal(count(f.shot.id), 2); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
 });
 test("局部绑定复核否决不会偷偷补建替代场景或批准草稿", async () => {
   const f = await scenePipelineFixture(); finish(f.pending.active_job_id, f.audit(false)); await step();

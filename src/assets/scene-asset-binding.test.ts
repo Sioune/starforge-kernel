@@ -62,6 +62,75 @@ test("同场景短称以逐字来源和稳定 ID 提案；两个严格 schema �
   assert.equal(result.ok, false); if (!result.ok) assert.equal(result.code, "SCENE_BINDING_AUDIT_REQUIRED");
   assert.equal(listShotAssetRefs(f.shot.id).length, 0); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
 });
+
+function shortSourceFixture() {
+  const f = fixture("prop");
+  const previous = "太监站在殿中，双手托着封闭匣子。";
+  const current = "太监仍托着匣子站在殿中，随后将匣子放在御前案面。";
+  updateShot(f.previous.id, { prompt: previous, specJson: toJson({ firstFrame: previous, lastFrame: previous }) });
+  updateShot(f.shot.id, { prompt: current, specJson: toJson({ firstFrame: current, lastFrame: current,
+    sceneContinuity: { mode: "continuous", previousShotId: f.previous.id } }) });
+  run("UPDATE asset_items SET entity_name='证物匣' WHERE id=?", f.items[0]!.id);
+  const input = assetDiscoveryInput(f.shot.id, "全量清点", "inventory"); assert.ok(input.scene);
+  const bindings = [{ kind: "prop" as const, mention: "匣子", itemIds: [f.items[0]!.id], sourceQuote: previous,
+    reason: "同一殿中太监托持的封闭容器，提案仍需独立核验" }];
+  const report = { decision: "mount", reason: "局部短称提案", corrections: [], bindings,
+    entities: [{ kind: "prop", name: "匣子", quote: current, visual: "沿用原容器", reason: "太监继续托持" }] };
+  return { ...f, first: previous, current, name: "证物匣", mention: "匣子", input, bindings, report };
+}
+
+test("E06 匣子/证物匣：两镜逐字短称仅能进入独立审核，不要求引文先登记全名", () => {
+  const f = shortSourceFixture();
+  assert.equal(f.first.includes(f.name), false);
+  const parsed = parseAssetDiscovery(toJson(f.report), f.input);
+  assert.equal(parsed.bindings![0]!.sourceQuote, f.first, "不改写真实引文");
+  const unaudited = assetDiscoveryPlan(f.input, parsed);
+  assert.equal(unaudited.ok, false); if (!unaudited.ok) assert.equal(unaudited.code, "SCENE_BINDING_AUDIT_REQUIRED");
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  const id = receipt(f), applied = applyEpisodeMounting(plan(f, id));
+  assert.equal(applied.createdItems, 0); assert.equal(listShotAssetRefs(f.shot.id)[0]!.itemId, f.items[0]!.id);
+  assert.deepEqual(localSceneAliases(f.shot.id, f.items[0]!.id), ["匣子"]);
+  assert.equal(getAssetItem(f.items[0]!.id)!.status, "draft");
+  assert.equal(getAssetItem(f.items[0]!.id)!.specJson.includes('"aliases"'), false);
+});
+
+test("短称来源独立否决、错回执及邻镜改稿不能挂载或登记全剧别名", () => {
+  const f = shortSourceFixture();
+  const denied = receipt(f, false);
+  assert.throws(() => assertSceneBindingApproval({ context: f.input.scene!, bindings: f.bindings, auditJobId: denied }), /未通过/);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  const id = receipt(f), p = plan(f, id);
+  updateShot(f.previous.id, { prompt: "太监换了另一个匣子。" });
+  assert.throws(() => applyEpisodeMounting(p), /变化|来源/);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
+});
+
+test("短称来源不能借台词、梗概、衍生提示词、另一物件引文或泛指绕过独立审核入口", () => {
+  const f = shortSourceFixture(), context = f.input.scene!;
+  for (const key of ["dialogue", "logline", "videoPrompt", "description"] as const) {
+    const story = toJson({ narrative: { firstFrame: "殿中空景", [key]: f.first }, description: key === "description" ? f.first : "空景" });
+    assert.throws(() => validateSceneBindings({ ...context, previous: story }, f.bindings), /未建立/);
+    assert.throws(() => validateSceneBindings({ ...context, current: story }, f.bindings), /未建立/);
+  }
+  const unrelated = "苏昭宁停在殿侧前沿。";
+  assert.throws(() => validateSceneBindings({ ...context, previous: toJson({ narrative: { firstFrame: unrelated } }) },
+    [{ ...f.bindings[0]!, sourceQuote: unrelated }]), /未建立/);
+  const vague = "太监托着东西站在殿中。";
+  assert.throws(() => validateSceneBindings({ ...context, previous: toJson({ narrative: { firstFrame: vague } }),
+    current: toJson({ narrative: { firstFrame: vague } }) }, [{ ...f.bindings[0]!, mention: "东西", sourceQuote: vague }]), /未建立/);
+});
+
+test("短称来源仍拒绝不同身份、跨剧 ID、多造型及人工 distinctFrom", () => {
+  const f = shortSourceFixture(), other = fixture("prop");
+  assert.throws(() => validateSceneBindings(f.input.scene, [{ ...f.bindings[0]!, itemIds: [other.items[0]!.id] }]), /实际挂载/);
+  const variant = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "ONE", entityName: "证物匣",
+    itemType: "prop-master", variant: "B", title: "另一版本" });
+  addShotAssetRef({ shotId: f.previous.id, itemId: variant.id });
+  assert.throws(() => validateSceneBindings(sceneAssetContext(f.shot.id), f.bindings), /多个造型/);
+  removeShotAssetRef(f.previous.id, listShotAssetRefs(f.previous.id).find(ref => ref.itemId === variant.id)!.id);
+  run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { distinctFrom: ["匣子"] } }), f.items[0]!.id);
+  assert.throws(() => validateSceneBindings(sceneAssetContext(f.shot.id), f.bindings), /不同实体/);
+});
 test("真实 E34 引文形态：后段短称引用可回到本镜 First 的确切全名，保留原文，不靠同义猜测放行", () => {
   const f = fixture("prop");
   const shortBeat = "林见星转回头重新面向段魁，脚前密报位置未动";

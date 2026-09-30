@@ -63,6 +63,25 @@ export const SCENE_BINDINGS_SCHEMA = { type: "array", items: { type: "object", a
     itemIds: { type: "array", items: { type: "string" } }, sourceQuote: { type: "string" }, reason: { type: "string" },
   } } } as const;
 
+/** A short source name is a proposal, not an alias approval. Require actual
+ * visible narrative on both sides; dialogue/loglines/generated prompts cannot
+ * establish a source. The independent audit still proves the proposed ID. */
+function shortNameVisibleSource(context: SceneAssetContext, binding: SceneAssetBinding): boolean {
+  if (binding.mention.trim().length < 2 || /^(它|他们|她们|物件|道具|东西|人物|场景|这里|那里)$/u.test(binding.mention.trim())) return false;
+  const visible = (story: string): string[] => {
+    try {
+      const narrative = (JSON.parse(story) as { narrative?: { firstFrame?: unknown; lastFrame?: unknown; beats?: unknown } }).narrative;
+      const beats = Array.isArray(narrative?.beats) ? narrative.beats : [];
+      return [narrative?.firstFrame, narrative?.lastFrame,
+        ...beats.map(beat => typeof beat === "object" && beat ? (beat as { action?: unknown }).action : undefined)]
+        .filter((text): text is string => typeof text === "string");
+    } catch { return []; }
+  };
+  return binding.sourceQuote.includes(binding.mention)
+    && visible(context.previous).some(text => text.includes(binding.sourceQuote))
+    && visible(context.current).some(text => text.includes(binding.mention));
+}
+
 export function validateSceneBindings(context: SceneAssetContext | undefined, bindings: SceneAssetBinding[]): void {
   if (!Array.isArray(bindings) || bindings.length > 30) invalid("清单结构错误");
   if (!bindings.length) return;
@@ -82,7 +101,8 @@ export function validateSceneBindings(context: SceneAssetContext | undefined, bi
     if (items.some(item => !item)) invalid("引用不是同场景邻镜实际挂载的资产");
     const identity = items[0]!;
     if (items.some(item => item!.name !== identity.name || item!.entityCode !== identity.entityCode)) invalid("不能绑定不同身份的条目");
-    if (!items.every(item => [item!.name, ...item!.aliases].some(name => binding.sourceQuote.includes(name)))) invalid("邻镜引文未建立该实体的出场");
+    if (!items.every(item => [item!.name, ...item!.aliases].some(name => binding.sourceQuote.includes(name)))
+      && !shortNameVisibleSource(context!, binding)) invalid("邻镜引文未建立该实体的出场");
     if (items.some(item => item!.distinctFrom.includes(binding.mention))) invalid("称呼被人工明确登记为不同实体");
     const types = binding.kind === "character" ? ["identity-face", "stage-outfit"] : [binding.kind === "prop" ? "prop-master" : "location-master"];
     if (items.length !== types.length || !types.every(type => items.some(item => item!.itemType === type))) invalid("引用类型或人物配对不完整");
