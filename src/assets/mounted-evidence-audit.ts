@@ -4,9 +4,28 @@ import { parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryRepor
 /** Separate text receipt for current-shot canonical names quoted as short mentions.
  * No aliases or story edits are applied. Only already mounted inventory is eligible. */
 export function needsMountedEvidenceAudit(input: AssetDiscoveryInput, report: AssetDiscoveryReport): boolean {
-  return report.entities.some(entity => ![entity.name, ...input.library.filter(item => item.kind === entity.kind
-    && (item.name === entity.name || item.aliases.includes(entity.name))).flatMap(item => [item.name, ...item.aliases])]
-    .some(name => entity.quote.includes(name)));
+  let visible: string[] = [];
+  try {
+    const story = JSON.parse(input.confirmed) as { description?: unknown; narrative?: {
+      firstFrame?: unknown; lastFrame?: unknown; beats?: unknown } };
+    const narrative = story.narrative;
+    const structured = narrative && [narrative.firstFrame, narrative.lastFrame, narrative.beats].some(value => value !== undefined);
+    const beats = Array.isArray(narrative?.beats) ? narrative.beats : [];
+    visible = (structured ? [narrative?.firstFrame, narrative?.lastFrame,
+      ...beats.map(beat => typeof beat === "object" && beat ? (beat as { action?: unknown }).action : undefined)]
+      : [story.description]).filter((value): value is string => typeof value === "string");
+  } catch { /* Without visible source data, an inventory cannot establish a prop introduction. */ }
+  return report.entities.some(entity => {
+    const names = [entity.name, ...input.library.filter(item => item.kind === entity.kind
+      && (item.name === entity.name || item.aliases.includes(entity.name))).flatMap(item => [item.name, ...item.aliases])];
+    if (!names.some(name => entity.quote.includes(name))) return true;
+    // A canonical name in logline/dialogue is not a visible introduction. The
+    // full inventory may identify the on-screen "thick ledger" from context,
+    // but that mapping still needs an independent receipt before preparation.
+    // Otherwise covered is repeatedly reconsumed while the prop gate rejects it.
+    return input.purpose === "inventory" && report.decision === "covered" && entity.kind === "prop"
+      && !visible.some(text => names.some(name => text.includes(name)));
+  });
 }
 const schema = { type: "object", additionalProperties: false, required: ["approved", "reason", "checks"], properties: {
   approved: { type: "boolean" }, reason: { type: "string" }, checks: { type: "array", items: { type: "object",

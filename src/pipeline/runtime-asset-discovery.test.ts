@@ -25,6 +25,7 @@ const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts")
 const { propAssetPreparationIssue } = await import("../shots/prop-continuity.ts");
 const { inspectPropContinuity } = await import("../shots/prop-continuity.ts");
 const { mountedPropIntroductionApproved } = await import("../assets/mounted-story-evidence.ts");
+const { needsMountedEvidenceAudit } = await import("../assets/mounted-evidence-audit.ts");
 const { createJob } = await import("../engine/runner.ts");
 const { getProfile, upsertProfile } = await import("../providers/registry.ts");
 const { jobBusinessOwnerDisposition } = await import("../engine/job-business-owner.ts");
@@ -206,6 +207,101 @@ test("旧请求快照修复不唤醒暂停的镜头", async () => {
   await step();
   assert.deepEqual(get(`SELECT * FROM ${row.table} WHERE id=?`, row.id), before);
   assert.equal(assetCoverageBasis(f.shot.id), "unknown"); assert.equal(count(f.shot.id), 1);
+});
+
+function loglinePropFixture() {
+  const f = fixture("空景");
+  const first = "太监将匣子放上案面，打开匣盖；一册厚账显露。";
+  const action = "太监取出厚账并展开第一页，手指沿账目移动。";
+  const logline = "匣中的书信变成东宫军饷账本，朝堂矛头转向东宫。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first + action,
+    toJson({ firstFrame: first, lastFrame: "厚账摊开在案面。", beats: [{ startSec: 0, endSec: 10, action }], logline }), f.shot.id);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "LEDGER", entityName: "东宫军饷账本",
+    itemType: "prop-master", title: "东宫军饷账本形制锚点" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  const proposal = { decision: "covered" as const, reason: "厚账已以账本资产挂载，图片准备由后续步骤完成", corrections: [],
+    entities: [{ kind: "prop" as const, name: item.entityName, quote: logline, visual: "匣内厚账被取出展开", reason: "本镜账目反转" }] };
+  return { ...f, item, proposal };
+}
+
+for (const approved of [true, false]) test(`梗概全名与实际厚账的对应独立核验 ${approved}，不重复清点或直接批准草稿`, async () => {
+  const f = loglinePropFixture();
+  assert.ok(propAssetPreparationIssue(f.item.id, new Set([f.shot.id])));
+  const itemBefore = get<any>("SELECT * FROM asset_items WHERE id=?", f.item.id);
+  await step(); let row = checkpoint(f.episode.id);
+  const originalId = row.active_job_id;
+  finish(originalId, f.proposal);
+  const original = get<any>("SELECT * FROM jobs WHERE id=?", originalId);
+  const attempts = { [f.shot.id]: { inputSignature: "existing-content-input", attempts: 2, lastError: "原图片错误" } };
+  row.state.keyframeRemediationAttempts = attempts;
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.notEqual(row.active_job_id, originalId);
+  assert.equal(row.state.assetDiscovery.proposalJobId, originalId);
+  const auditId = row.active_job_id;
+  const request = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", auditId).input_json);
+  assert.equal(request.options.taskRole, "mounted-asset-evidence-audit");
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  await step(); assert.equal(checkpoint(f.episode.id).active_job_id, auditId);
+  assert.equal(count(f.shot.id), 2, "未完成独立核验时不重复提清点或审核");
+  finish(auditId, { approved, reason: approved ? "已核对可见厚账的同一实体" : "仅梗概提及，画面实体不足以证明对应", checks: [
+    { kind: "prop", name: f.item.entityName, valid: approved, evidence: "逐项对照开匣取出厚账、展开第一页及对应已挂载账本的用途" }] });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, approved ? "running" : "attention");
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), approved);
+  assert.equal(Boolean(propAssetPreparationIssue(f.item.id, new Set([f.shot.id]))), !approved);
+  assert.equal(assetCoverageBasis(f.shot.id), approved ? "current" : "unknown");
+  if (approved) {
+    await step(); row = checkpoint(f.episode.id);
+    assert.equal(row.stage, "prepare-assets");
+    assert.equal(row.state.assetRepair.returnStage, "generate-keyframes");
+    assert.deepEqual(row.state.assetRepair.itemIds, [f.item.id]);
+  }
+  assert.deepEqual(row.state.keyframeRemediationAttempts, attempts);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", originalId), original);
+  assert.deepEqual(get("SELECT * FROM asset_items WHERE id=?", f.item.id), itemBefore);
+  assert.equal(count(f.shot.id), 2); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
+for (const source of ["firstFrame", "lastFrame", "beats", "registered-alias", "legacy-description"] as const)
+test(`道具全名或登记别名已经在 ${source} 出场时不追加同一文字核验`, () => {
+  const f = loglinePropFixture();
+  let spec: any = { firstFrame: "厚账摊开", lastFrame: "厚账仍在桌上", beats: [], logline: f.proposal.entities[0]!.quote };
+  if (source === "firstFrame" || source === "lastFrame") spec[source] = "东宫军饷账本摊开在桌上";
+  if (source === "beats") spec.beats = [{ action: "取出东宫军饷账本并打开" }];
+  if (source === "registered-alias") run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { aliases: ["厚账"] } }), f.item.id);
+  if (source === "legacy-description") spec = {};
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", source === "legacy-description" ? "东宫军饷账本摊开在桌上" : "厚账摊开", toJson(spec), f.shot.id);
+  const input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  assert.equal(needsMountedEvidenceAudit(input, f.proposal), false);
+});
+
+test("道具全名仅在梗概、台词或说明拼接中出现不能代替结构化可见出场", () => {
+  const f = loglinePropFixture();
+  for (const spec of [
+    { firstFrame: "桌上只有空匣", lastFrame: "空匣仍然封闭", logline: f.proposal.entities[0]!.quote },
+    { firstFrame: "桌上只有空匣", dialogue: [{ speaker: "太监", line: "东宫军饷账本不在此处" }] },
+    { firstFrame: "", lastFrame: "", beats: [], logline: f.proposal.entities[0]!.quote },
+  ]) {
+    run("UPDATE shots SET prompt='东宫军饷账本只是说明中提及',spec_json=? WHERE id=?", toJson(spec), f.shot.id);
+    assert.equal(needsMountedEvidenceAudit(assetDiscoveryInput(f.shot.id, "完整清点", "inventory"), f.proposal), true);
+  }
+});
+
+test("梗概名称核验期间人工改稿使原结果失效，不进入资产准备", async () => {
+  const f = loglinePropFixture(); await step();
+  finish(checkpoint(f.episode.id).active_job_id, f.proposal); await step();
+  const row = checkpoint(f.episode.id), auditId = row.active_job_id;
+  finish(auditId, { approved: true, reason: "旧版看得到厚账", checks: [
+    { kind: "prop", name: f.item.entityName, valid: true, evidence: "旧版开匣后确有同一厚账" }] });
+  run("UPDATE shots SET prompt='匣子保持封闭，没有账本',spec_json=? WHERE id=?", toJson({ firstFrame: "匣子保持封闭" }), f.shot.id);
+  await step(); const latest = checkpoint(f.episode.id);
+  assert.equal(latest.state.assetDiscovery, undefined);
+  assert.equal(latest.state.assetRepair, undefined);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), false);
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  assert.equal(getAssetItem(f.item.id)!.status, "draft");
+  assert.equal(count(f.shot.id), 2); assert.equal(count(f.shot.id, "image"), 0);
 });
 
 for (const approved of [true, false]) test(`current-shot short names require an independent mounted evidence receipt: ${approved}`, async () => {
