@@ -3,6 +3,7 @@ import { startPolling } from "./polling.ts";
 import { useLatestRead } from "./use-latest-read.ts";
 import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
+import { hasAssemblyQcReport } from "../../src/shared/assembly-qc.ts";
 import { RECAP_TEMPLATES, recapTemplate, type RecapTemplateId } from "../../src/shared/recap-template.ts";
 
 function statusLabel(status: string): string {
@@ -1178,7 +1179,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
   if (!assembly) return <><h1>总装</h1>{error && <div className="err-box">{error}</div>}</>;
 
-  const qc = assembly.qc;
+  const qc = hasAssemblyQcReport(assembly.qc) ? assembly.qc : null;
   const durationMs = timelineDuration(clips);
 
   return (
@@ -1212,6 +1213,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         <span><b>6</b> 生成并校对字幕</span>
         <span><b>7</b> 导出成片</span>
       </div>
+      {!qc && <div className="hint">当前剪辑尚无有效 QC 报告，请运行 QC 检查。</div>}
       {qc && !qc.ok && (
         <div className="err-box">
           <strong>QC 未通过</strong>

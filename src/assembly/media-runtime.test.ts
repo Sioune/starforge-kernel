@@ -30,6 +30,22 @@ function fixture() {
 }
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
+test("未审核和保存后清空的 QC 读为 null，不丢失剪辑或伪造通过", async () => {
+  const f = fixture();
+  assert.equal(getAssembly(f.id)?.qc, null);
+  const report = await runQc(f.id);
+  assert.equal(report?.ok, true);
+  assert.deepEqual(getAssembly(f.id)?.qc, report);
+  assert.ok(saveAssemblySnapshot(f.id, { clips: [{ ...f.clips[0], sourceOutMs: 1500 }] }).ok);
+  assert.equal(getAssembly(f.id)?.qc, null);
+  assert.equal(getAssembly(f.id)?.clips[0].sourceOutMs, 1500);
+  for (const incomplete of [{}, { ok: false }, { ok: true, issues: [] }]) {
+    run("UPDATE assemblies SET qc_json=? WHERE id=?", toJson(incomplete), f.id);
+    assert.equal(getAssembly(f.id)?.qc, null);
+    assert.equal(get<{ qc_json: string }>("SELECT qc_json FROM assemblies WHERE id=?", f.id)?.qc_json, toJson(incomplete));
+  }
+});
+
 test("实际 QC 与完整渲染解码不阻塞事件循环，运行目标/阶段可见", async () => {
   const f = fixture();
   let ticks = 0;

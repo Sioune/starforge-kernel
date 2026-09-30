@@ -10,6 +10,7 @@ import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
+import { hasAssemblyQcReport } from "../shared/assembly-qc.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -259,7 +260,8 @@ export function getAssembly(id: string) {
       effectiveDurationMs: effectiveClipDurationMs(clip),
     };
   });
-  const qc = fromJson<AssemblyQcReport | null>(row.qc_json, null);
+  const storedQc = fromJson<AssemblyQcReport | null>(row.qc_json, null);
+  const qc = hasAssemblyQcReport(storedQc) ? storedQc : null;
   const episodeShots = episode ? listShots(episode.id) : [];
   const excludedShots = (edl.excludedShotIds ?? []).flatMap((shotId) => {
     const shot = episodeShots.find((item) => item.id === shotId);
