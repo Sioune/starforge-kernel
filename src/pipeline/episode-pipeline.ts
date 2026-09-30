@@ -3399,12 +3399,18 @@ async function tickAssemblyQc(row: PipelineRow): Promise<void> {
 let assemblyQcScanAfterId = "";
 export function reconcileAssemblyQcAttention(): number {
   let reconnected = 0;
-  const batch = () => all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
+  const batch = (after: string, limit: number, through?: string) => all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
     AND stage='assembly-qc' AND active_job_id IS NULL AND json_valid(error_json)
-    AND json_extract(error_json,'$.code')='ASSEMBLY_QC_FAILED' AND id>? ORDER BY id LIMIT 32`, assemblyQcScanAfterId);
-  let rows = batch();
-  if (!rows.length && assemblyQcScanAfterId) { assemblyQcScanAfterId = ""; rows = batch(); }
-  if (rows.length) assemblyQcScanAfterId = rows.at(-1)!.id;
+    AND json_extract(error_json,'$.code')='ASSEMBLY_QC_FAILED' AND id>?
+    ${through === undefined ? "" : "AND id<=?"} ORDER BY id LIMIT ?`,
+    ...(through === undefined ? [after, limit] : [after, through, limit]));
+  const cursor = assemblyQcScanAfterId;
+  const rows = batch(cursor, 32);
+  // Fill a short suffix with the prefix in the same bounded round. New ready
+  // records before the cursor must not be hidden by an unready record after it.
+  // The prefix stops at the original cursor, so no row is scanned twice.
+  if (rows.length < 32 && cursor) rows.push(...batch("", 32 - rows.length, cursor));
+  assemblyQcScanAfterId = rows.at(-1)?.id ?? "";
   for (const row of rows) {
     if (pipelineLaneById.has(row.id)) continue;
     const state = pipelineState(row);

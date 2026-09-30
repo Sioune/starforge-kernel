@@ -167,6 +167,29 @@ test("QC 异步期间暂停或换运行代次，旧检查不得推进和解除�
   assert.equal(all("SELECT id FROM jobs").length, 0);
 });
 
+test("小队列跨游标的一轮扫描仍检查就绪原片；缺媒体任务不能让它多等一轮", async () => {
+  run("UPDATE episode_pipelines SET status='paused' WHERE status='attention'");
+  const cursor = await fixture("只有旧失败游标");
+  run("UPDATE episode_pipelines SET id='mmm-qc-cursor',state_json=? WHERE episode_id=?",
+    toJson({ assemblyId: cursor.assembly.id, assemblyQcRecovery: {
+      inputVersion: assemblyQcInputState(cursor.assembly.id)!.version, status: "failed", checks: 1,
+      checkedAt: new Date().toISOString() } }), cursor.episode.id);
+  assert.equal(reconcileAssemblyQcAttention(), 0);
+  const ready = await fixture("游标之前但原片已齐");
+  run("UPDATE episode_pipelines SET id='aaa-qc-ready' WHERE episode_id=?", ready.episode.id);
+  const missing = await fixture("游标之后但原片缺失");
+  run("UPDATE episode_pipelines SET id='zzz-qc-missing' WHERE episode_id=?", missing.episode.id);
+  run("UPDATE assets SET path=? WHERE id=?", join(directory, "cursor-missing.mp4"), missing.asset.id);
+  const originalRun = ready.row().run_id;
+  assert.equal(reconcileAssemblyQcAttention(), 1, "bounded scan must wrap before exhausting a small queue");
+  assert.equal(ready.row().status, "running");
+  assert.equal(missing.row().status, "attention");
+  await tickEpisodePipelines("http://fixture.invalid"); await settle();
+  assert.equal(ready.row().stage, "assembly-package");
+  assert.equal(ready.row().run_id, originalRun);
+  assert.equal(get<any>("SELECT COUNT(*) n FROM jobs").n, 0);
+});
+
 test("待处理历史按每批32条轮转，队首不可恢复记录不会饿死后方可恢复任务", async () => {
   const f = await fixture("有界轮转的后方真实原片");
   for (let i = 0; i < 33; i++) {
