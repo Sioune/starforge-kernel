@@ -130,6 +130,7 @@ run(process.execPath, [
   "src/pipeline/shot-scheduler.test.ts",
   "src/pipeline/assembly-delivery-runtime.test.ts",
   "src/pipeline/assembly-qc-recovery.test.ts",
+  "src/pipeline/director-checkpoint-recovery.test.ts",
   "src/pipeline/video-result-recovery.test.ts",
   "src/episodes/episode-management.test.ts",
   "src/assembly/subtitles.test.ts",

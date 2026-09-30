@@ -39,7 +39,7 @@ import {
   runQc,
   saveAssemblySnapshot,
 } from "../assembly/assembly.ts";
-import { runSafeAssemblyDirector } from "../assembly/advisor.ts";
+import { assemblyDirectorInputVersion, runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
 import { getKeyframeImageQc, keyframeQcAccepted, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
@@ -3268,13 +3268,18 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
     advance(row, "assembly-qc", "DeepSeek 模式不启用需要视觉证据的 Codex 总装导演；已跳过 AI 审片并继续总装 QC。", state);
     return;
   }
-  if (!state.directorRunKey || !state.directorRunKey.includes(":auto-director-v3:")) {
-    // started_at 每次“重新启动整条流水线”都会更新；同一运行中断恢复时保持不变，
-    // 因而既不会重复应用同一轮剪辑，也不会错误复用上一次生产运行的导演结果。
-    const edlJson = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", state.assemblyId)?.edl_json;
-    if (!edlJson) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装 EDL 不存在，无法建立导演审片任务");
-    const edlHash = createHash("sha256").update(edlJson).digest("hex").slice(0, 12);
-    state = { ...state, directorRunKey: `${row.id}:auto-director-v3:${row.started_at ?? row.created_at}:${edlHash}` };
+  const inputVersion = assemblyDirectorInputVersion(state.assemblyId);
+  if (!inputVersion) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装不存在，无法建立导演审片任务");
+  const expectedKey = `${row.id}:auto-director-v4:${row.run_id ?? row.started_at ?? row.created_at}:${inputVersion}`;
+  const previous = state.directorRunKey ? get<{ status: string; result_json: string }>(
+    "SELECT status,result_json FROM assembly_automation_runs WHERE run_key=? AND assembly_id=?", state.directorRunKey, state.assemblyId) : undefined;
+  const ownResultCurrent = state.directorRunKey?.startsWith(`${row.id}:auto-director-v4:${row.run_id ?? row.started_at ?? row.created_at}:`)
+    && previous?.status === "succeeded"
+    && fromJson<{ resultVersion?: string }>(previous.result_json, {}).resultVersion === inputVersion;
+  if (!state.directorRunKey || (state.directorRunKey !== expectedKey && !ownResultCurrent)) {
+    // A changed manual edit/story/original file requires fresh evidence. A successful
+    // run's own applied edit keeps its old key, so a crash cannot apply it twice.
+    state = { ...state, directorRunKey: expectedKey };
     updatePipeline(row, { state, message: "已建立幂等导演审片任务，等待 Codex 安全分析" });
     return;
   }
@@ -4132,6 +4137,17 @@ export function resumeEpisodePipeline(
       activeJobId: null, progress: BASE_PROGRESS["assembly-qc"],
       message: `导演建议已逐项确认：自动应用 ${state.directorApplied ?? 0} 项，明确保留 ${review.pending.length} 项；继续总装 QC。`,
       error: null, finishedAt: null });
+    return getEpisodePipeline(episodeId);
+  }
+  if (["attention", "paused"].includes(row.status) && row.stage === "director-review") {
+    // Complete videos or a manually rendered master do not prove a failed director
+    // review succeeded. Preserve this original checkpoint and its content budgets;
+    // only real missing upstream media can move it back before director-review.
+    const scanned = auditEpisodeProgress(episodeId, "continue");
+    const stage = BASE_PROGRESS[scanned.stage] < BASE_PROGRESS["director-review"] ? scanned.stage : "director-review";
+    updatePipeline(row, { status: "running", stage, state: { ...state, resumeAudit: scanned.audit },
+      activeJobId: null, progress: BASE_PROGRESS[stage], error: null, finishedAt: null,
+      message: "保留原导演失败检查点，按当前剪辑与原素材重新审片；不以已有母版或字幕跳过审片。" });
     return getEpisodePipeline(episodeId);
   }
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，

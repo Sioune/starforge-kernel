@@ -6,7 +6,7 @@ import { getDrama, getShot, type Shot } from "../domain.ts";
 import { invokeText } from "../engine/invoke.ts";
 import { getProfile } from "../providers/registry.ts";
 import { assertWorkflowProfileAllowed, automationModeForDramaId, profileAllowedForMode, workflowProfileForMode } from "../workflow/automation-mode.ts";
-import { getAssembly, saveAssemblySnapshot, type AssemblyClip } from "./assembly.ts";
+import { assemblyQcInputState, getAssembly, saveAssemblySnapshot, type AssemblyClip } from "./assembly.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
@@ -623,6 +623,8 @@ export async function askAssemblyAdvisor(
 
 export type SafeDirectorRunSummary = {
   runKey: string;
+  inputVersion?: string;
+  resultVersion?: string;
   reply: string;
   severity: AssemblyAdvisorAnswer["severity"];
   reviewCoverage?: AssemblyAdvisorAnswer["reviewCoverage"];
@@ -630,6 +632,20 @@ export type SafeDirectorRunSummary = {
   skipped: { action: AssemblyAdvice["action"]; shotCode: string; instruction: string; reason: string }[];
   reviewWarnings?: { action: AssemblyAdvice["action"]; shotCode: string; instruction: string; reason: string }[];
 };
+
+/** Bind a review to its actual original media, current edit and confirmed story.
+ * QC timestamps and render status are not inputs: our own applied edit is recorded
+ * separately so restarting after a successful apply never applies it twice. */
+export function assemblyDirectorInputVersion(assemblyId: string): string | undefined {
+  const dependencies = assemblyQcInputState(assemblyId);
+  const assembly = getAssembly(assemblyId);
+  if (!dependencies || !assembly) return undefined;
+  const story = [...new Set(assembly.clips.map(clip => clip.shotId))].map(id => {
+    const shot = getShot(id);
+    return shot ? shotContext(shot) : { shotId: id, missing: true };
+  });
+  return createHash("sha256").update(JSON.stringify([dependencies.version, story])).digest("hex");
+}
 
 function markLatestAdviceApplication(
   assemblyId: string,
@@ -741,21 +757,21 @@ export async function runSafeAssemblyDirector(
   runKey: string,
   options: { profileId?: string; allowRisky?: boolean } = {},
 ): Promise<{ ok: true; assembly: NonNullable<ReturnType<typeof getAssembly>>; summary: SafeDirectorRunSummary } | AssemblyAdvisorFailure> {
+  const assembly = getAssembly(assemblyId);
+  const inputVersion = assemblyDirectorInputVersion(assemblyId);
+  if (!assembly || !inputVersion) return { ok: false, error: "总装不存在" };
   const existing = get<{ status: string; result_json: string; error_json: string | null }>(
     "SELECT status, result_json, error_json FROM assembly_automation_runs WHERE run_key=? AND assembly_id=?",
     runKey, assemblyId,
   );
-  if (existing?.status === "succeeded") {
+  const previous = fromJson<SafeDirectorRunSummary | null>(existing?.result_json ?? "null", null);
+  if (existing?.status === "succeeded" && previous?.resultVersion === inputVersion) {
     return {
       ok: true,
-      assembly: getAssembly(assemblyId)!,
-      summary: fromJson<SafeDirectorRunSummary>(existing.result_json, {
-        runKey, reply: "安全自动导演检查已完成", severity: "info", applied: [], skipped: [],
-      }),
+      assembly,
+      summary: previous,
     };
   }
-  const assembly = getAssembly(assemblyId);
-  if (!assembly) return { ok: false, error: "总装不存在" };
   const sourceEdl = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", assemblyId)!.edl_json;
   const now = nowIso();
   if (existing) {
@@ -789,6 +805,7 @@ export async function runSafeAssemblyDirector(
     return { ok: false, error };
   }
   const reviewed = await askAssemblyAdvisor(assemblyId, [
+    `本轮审片输入版本 ${inputVersion}。当前 EDL、已确认剧情和本次联系表是唯一现状依据；历史对话中的旧片段 ID、旧剪辑和旧建议不得直接沿用，也不能当作当前问题已解决或仍存在的证据。`,
     "请执行一次全剧集自动总装审片。优先给出可直接执行的结构化 EDL 调整；仅在确实缺少证据或涉及剧情取舍时使用 manual。",
     "必须完成并结构化报告两个审查项：①逐一检查所有分镜及相邻切点是否连贯；②找出镜内节奏拖沓以及跨镜精神重复。两项缺一不可。",
     "对能通过剪辑解决的问题，给出具体片段、时间码/目标位置、置信度和因果依据；不得把可执行的修剪或变速笼统写成 manual。",
@@ -986,6 +1003,7 @@ export async function runSafeAssemblyDirector(
   }
   const summary: SafeDirectorRunSummary = {
     runKey,
+    inputVersion,
     reply: reviewed.answer.reply,
     severity: reviewed.answer.severity,
     reviewCoverage: reviewed.answer.reviewCoverage,
@@ -995,13 +1013,15 @@ export async function runSafeAssemblyDirector(
   };
   run("BEGIN IMMEDIATE");
   try {
-    if (get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", assemblyId)?.edl_json !== sourceEdl)
+    if (get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", assemblyId)?.edl_json !== sourceEdl
+      || assemblyDirectorInputVersion(assemblyId) !== inputVersion)
       throw new Error("ASSEMBLY_INPUT_CHANGED：导演分析期间总装已修改，旧建议不覆盖新版人工剪辑");
     if (JSON.stringify(next) !== JSON.stringify(safeClipCopy(assembly.clips))) {
       const saved = saveAssemblySnapshot(assemblyId, { clips: next, historyReason: `安全自动总装导演 · ${runKey}` });
       if (!saved.ok) throw new Error(saved.error);
     }
     const completedAt = nowIso();
+    summary.resultVersion = assemblyDirectorInputVersion(assemblyId);
     run(
       `UPDATE assembly_automation_runs
           SET status='succeeded', result_json=?, error_json=NULL, updated_at=?, finished_at=?
@@ -1013,11 +1033,12 @@ export async function runSafeAssemblyDirector(
   } catch (error) {
     run("ROLLBACK");
     const message = error instanceof Error ? error.message : String(error);
+    const inputChanged = message.startsWith("ASSEMBLY_INPUT_CHANGED");
     run(
       "UPDATE assembly_automation_runs SET status='failed', error_json=?, updated_at=?, finished_at=? WHERE run_key=?",
-      toJson({ code: "DIRECTOR_APPLY_FAILED", message }), nowIso(), nowIso(), runKey,
+      toJson({ code: inputChanged ? "ASSEMBLY_INPUT_CHANGED" : "DIRECTOR_APPLY_FAILED", message, retryable: inputChanged }), nowIso(), nowIso(), runKey,
     );
-    return { ok: false, error: message };
+    return { ok: false, error: message, ...(inputChanged ? { code: "ASSEMBLY_INPUT_CHANGED", retryable: true } : {}) };
   }
   return { ok: true, assembly: getAssembly(assemblyId)!, summary };
 }

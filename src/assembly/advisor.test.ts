@@ -182,3 +182,53 @@ test("无效导演区间保留原EDL，原runKey重审携带具体错误，不�
     assert.ok(getAssembly(fixture.assemblyId)!.clips.every(c => c.speed === 1.3));
   } finally { adapter.run = original; }
 });
+
+test("导演成功记录仅复用本轮落档结果：人工改剪、剧情或原媒体变化必须重新审片", async () => {
+  const f = await splitFixture("director-version-bound");
+  const adapter = getAdapter("codex-agent")!, original = adapter.run;
+  let calls = 0;
+  adapter.run = async () => { calls++; return { ok: true, output: { kind: "text", text: JSON.stringify(review(calls === 1 ? [
+    { clipId: f.second.id, shotId: f.shot.id, shotCode: "SH006", action: "trim", instruction: "恢复后段",
+      parameters: { sourceInMs: 400, sourceOutMs: 15072, confidence: 0.99 } },
+  ] : [])) } }; };
+  try {
+    assert.ok((await runSafeAssemblyDirector(f.assemblyId, "version-bound", { allowRisky: true })).ok);
+    assert.ok((await runSafeAssemblyDirector(f.assemblyId, "version-bound", { allowRisky: true })).ok);
+    assert.equal(calls, 1, "own applied EDL must not cause repeated review");
+    const current = getAssembly(f.assemblyId)!;
+    saveAssemblySnapshot(f.assemblyId, { clips: current.clips.map(c => ({ ...c, speed: 1.1 })) });
+    const edited = await runSafeAssemblyDirector(f.assemblyId, "version-bound", { allowRisky: true });
+    assert.ok(edited.ok); assert.equal(calls, 2); assert.equal(edited.summary.applied.length, 0);
+    run("UPDATE shots SET spec_json=? WHERE id=?", JSON.stringify({ firstFrame: "新的确认剧情起幅" }), f.shot.id);
+    assert.ok((await runSafeAssemblyDirector(f.assemblyId, "version-bound", { allowRisky: true })).ok);
+    assert.equal(calls, 3, "unchanged EDL is not unchanged story evidence");
+    const assetId = getAssembly(f.assemblyId)!.clips[0]!.assetId;
+    run("UPDATE assets SET sha256='new-original-content' WHERE id=?", assetId);
+    assert.ok((await runSafeAssemblyDirector(f.assemblyId, "version-bound", { allowRisky: true })).ok);
+    assert.equal(calls, 4, "same asset ID cannot reuse changed source evidence");
+  } finally { adapter.run = original; }
+});
+
+test("无版本旧导演成功记录只作历史，不冒充当前审片；分析期间剧情改变不落档旧建议", async () => {
+  const f = await splitFixture("director-legacy-and-story-fence");
+  const adapter = getAdapter("codex-agent")!, original = adapter.run;
+  let calls = 0;
+  const stamp = new Date().toISOString();
+  run(`INSERT INTO assembly_automation_runs(run_key,assembly_id,kind,status,result_json,created_at,updated_at)
+    VALUES('legacy-success',?,'safe-director-v2','succeeded',?,?,?)`, f.assemblyId,
+    JSON.stringify({ runKey: "legacy-success", reply: "旧剪辑已经通过", severity: "info", applied: [], skipped: [] }), stamp, stamp);
+  adapter.run = async () => { calls++; return { ok: true, output: { kind: "text", text: JSON.stringify(review([])) } }; };
+  try {
+    assert.ok((await runSafeAssemblyDirector(f.assemblyId, "legacy-success")).ok);
+    assert.equal(calls, 1);
+    const initial = get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assemblyId).edl_json;
+    adapter.run = async () => {
+      run("UPDATE shots SET spec_json=? WHERE id=?", JSON.stringify({ lastFrame: "人工刚修改的落幅" }), f.shot.id);
+      return { ok: true, output: { kind: "text", text: JSON.stringify(review([])) } };
+    };
+    const stale = await runSafeAssemblyDirector(f.assemblyId, "in-flight-story-change");
+    assert.equal(stale.ok, false);
+    if (!stale.ok) { assert.equal(stale.code, "ASSEMBLY_INPUT_CHANGED"); assert.equal(stale.retryable, true); }
+    assert.equal(get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assemblyId).edl_json, initial);
+  } finally { adapter.run = original; }
+});
