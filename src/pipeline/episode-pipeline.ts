@@ -60,6 +60,7 @@ import { keyframeRepairEvidence, requiresAssetCorrection, requiresShotReplan, st
 import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
+import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts";
 import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
 import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scene-asset-binding.ts";
@@ -2060,6 +2061,10 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     return;
   }
   if (report.decision === "covered") {
+    if (pending.proposal && needsMountedEvidenceAudit(currentInput, report))
+      // Approval progress may change currentInput's readiness/library status,
+      // but the independent receipt belongs to its immutable original request.
+      recordMountedStoryEvidence(pending.input, report, execution.job.id);
     recordAssetCoverageBasis(shot.id, `inventory:${execution.job.id}`);
     updatePipeline(row, { activeJobId: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined,
       assetDiscoveryReports: reports }, message: `${shot.code} 已按最新确认剧情清点，必要实体均已挂载；下一步仍核对实际资产就绪，不重复分析同一版输入` });
@@ -2717,6 +2722,35 @@ async function tickGenerationStage(
     return;
   }
   if (capability === "image" && !row.active_job_id) {
+    // A dependency block is not a rejected image. Reconnect the real mounted
+    // drafts, or independently resolve their narrative names before preparation.
+    const dependencyBlock = Object.values(keyframeBlocks).find(block => block.category === "资产覆盖" && !block.repairEvidence);
+    const dependencyShot = dependencyBlock && shots.find(candidate => candidate.id === dependencyBlock.shotId);
+    if (dependencyShot && !propContinuityBlocks[dependencyShot.id]) {
+      const original = get<{ id: string }>(`SELECT id FROM jobs WHERE target_type='shot' AND target_id=?
+        AND capability='image' AND status IN ('queued','running') ORDER BY created_at LIMIT 1`, dependencyShot.id);
+      if (original) {
+        updatePipeline(row, { message: `${dependencyShot.code} 原生图任务 ${original.id} 尚在途，等待原任务终态；不补图、不覆盖原任务` }); return;
+      }
+      const missing = listShotAssetRefs(dependencyShot.id).filter(ref => !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath));
+      const repairable = repairableMountedAssets(dependencyShot);
+      if (repairable.length) { returnToAssetPreparation(row, dependencyShot, repairable); return; }
+      const episode = getEpisode(dependencyShot.episodeId);
+      if (missing.some(ref => { const item = getAssetItem(ref.itemId);
+        return !item || item.status === "archived" || (item.dramaId && item.dramaId !== episode?.dramaId); }))
+        throw new PipelineApiError("ASSET_REFERENCE_UNAVAILABLE", "本镜挂载含已作废、已删除或跨剧资产；请修正引用，不重写画面或恢复作废资产", false);
+      if (missing.some(ref => propAssetPreparationIssue(ref.itemId, new Set([dependencyShot.id])))) {
+        startRuntimeAssetDiscovery(row, config, dependencyShot, dependencyBlock!.reason, "inventory"); return;
+      }
+      if (assetCoverageBasis(dependencyShot.id) !== "current") {
+        startRuntimeAssetDiscovery(row, config, dependencyShot, dependencyBlock!.reason, "inventory"); return;
+      }
+      const coverageIssue = keyframeAssetCoverageIssue(dependencyShot);
+      if (coverageIssue) { startRuntimeAssetDiscovery(row, config, dependencyShot, coverageIssue); return; }
+      const nextBlocks = { ...keyframeBlocks }; delete nextBlocks[dependencyShot.id];
+      updatePipeline(row, { state: { ...state, keyframeBlocks: nextBlocks },
+        message: `${dependencyShot.code} 当前挂载和就绪已实际核对，解除旧资产覆盖拦截；内容审核与原修复预算不变` }); return;
+    }
     const assetBlock = Object.values(keyframeBlocks).find(block => requiresAssetCorrection(block.repairEvidence));
     const blockedShot = assetBlock && shots.find(candidate => candidate.id === assetBlock.shotId);
     if (assetBlock && blockedShot) {

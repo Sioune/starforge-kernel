@@ -22,6 +22,9 @@ test("asset discovery request uses a Codex-valid strict output schema including 
 const { sceneBindingAuditRequest } = await import("../assets/scene-asset-binding.ts");
 const { applyEpisodeMounting, planEpisodeMountingFromOutput } = await import("../assets/asset-mounting.ts");
 const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
+const { propAssetPreparationIssue } = await import("../shots/prop-continuity.ts");
+const { inspectPropContinuity } = await import("../shots/prop-continuity.ts");
+const { mountedPropIntroductionApproved } = await import("../assets/mounted-story-evidence.ts");
 const { createJob } = await import("../engine/runner.ts");
 const { getProfile, upsertProfile } = await import("../providers/registry.ts");
 const { jobBusinessOwnerDisposition } = await import("../engine/job-business-owner.ts");
@@ -111,6 +114,135 @@ for (const approved of [true, false]) test(`current-shot short names require an 
   assert.equal(count(f.shot.id, "image"), 0); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
   assert.equal(getAssetItem(item.id)!.specJson, originalItemSpec, "no global aliases or contracts changed");
   assert.equal(row.state.recoveryIssues[key].attempts.technical, 13);
+  assert.equal(Boolean(propAssetPreparationIssue(item.id, new Set([f.shot.id]))), !approved,
+    "独立核验通过的本镜短称须能被资产准备消费；不登记全剧别名或伪造画面状态");
+});
+
+test("旧资产覆盖拦截在合法挂载草稿出现后返回准备，不进入画面重规划", async () => {
+  const f = fixture("清禾", true); await step();
+  let row = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='cancelled' WHERE id=?", row.active_job_id);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  const block = { shotId: f.shot.id, shotCode: f.shot.code, category: "资产覆盖", reason: "已挂载资产尚未就绪",
+    inputSignature: keyframeInputSignature(getShot(f.shot.id)!), blockedAt: new Date().toISOString() };
+  const attempts = { [f.shot.id]: { inputSignature: block.inputSignature, attempts: 2, lastError: "旧资产覆盖拦截" } };
+  run(`UPDATE ${row.table} SET active_job_id=NULL,state_json=? WHERE id=?`,
+    toJson({ keyframeBlocks: { [f.shot.id]: block }, keyframeRemediationAttempts: attempts }), row.id);
+  const before = count(f.shot.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.stage, "prepare-assets"); assert.equal(row.state.assetRepair.returnStage, "generate-keyframes");
+  assert.equal(count(f.shot.id), before); assert.equal(count(f.shot.id, "image"), 0);
+  assert.deepEqual(row.state.keyframeRemediationAttempts, attempts, "资产准备不消耗或清空内容预算");
+});
+
+test("旧资产覆盖拦截遇到名称待核草稿先完整清点，而不是重写四格或付费生图", async () => {
+  const f = fixture("空景"); await step(); let row = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='cancelled' WHERE id=?", row.active_job_id);
+  const first = "苏靖坐在桌案后，将来信压在手下。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "LETTER", entityName: "东宫消息纸页", itemType: "prop-master", title: "东宫消息纸页" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  assert.ok(propAssetPreparationIssue(item.id, new Set([f.shot.id])));
+  const block = { shotId: f.shot.id, shotCode: f.shot.code, category: "资产覆盖", reason: "已挂载资产尚未就绪：东宫消息纸页",
+    inputSignature: keyframeInputSignature(getShot(f.shot.id)!), blockedAt: new Date().toISOString() };
+  run(`UPDATE ${row.table} SET active_job_id=NULL,state_json=? WHERE id=?`, toJson({ keyframeBlocks: { [f.shot.id]: block } }), row.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.state.activeAction, "asset-discovery"); assert.equal(row.state.assetDiscovery.input.purpose, "inventory");
+  assert.equal(row.state.keyframeRemediationJob, undefined); assert.equal(count(f.shot.id, "image"), 0);
+});
+
+for (const inFlight of [true, false]) test(`旧覆盖拦截${inFlight ? "遇原生图仍在途只等待" : "遇人工作废资产只保留阻断"}，不重规划或补建`, async () => {
+  const f = fixture("清禾", true); await step(); let row = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='cancelled' WHERE id=?", row.active_job_id);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  if (inFlight) {
+    const job = createJob({ capability: "image", targetType: "shot", targetId: f.shot.id,
+      profileId: "image-codex-local", request: { prompt: "原已提交关键帧" } });
+    assert.ok(job.ok); run("UPDATE jobs SET status='running' WHERE id=?", job.job.id);
+  } else run("UPDATE asset_items SET status='archived' WHERE id=?", listAssetItems({ dramaId: f.drama.id })[0]!.id);
+  const block = { shotId: f.shot.id, shotCode: f.shot.code, category: "资产覆盖", reason: "资产缺依赖",
+    inputSignature: keyframeInputSignature(getShot(f.shot.id)!), blockedAt: new Date().toISOString() };
+  run(`UPDATE ${row.table} SET active_job_id=NULL,state_json=? WHERE id=?`, toJson({ keyframeBlocks: { [f.shot.id]: block } }), row.id);
+  const before = count(f.shot.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.stage, "generate-keyframes"); assert.equal(count(f.shot.id), before);
+  assert.equal(row.state.assetDiscovery, undefined); assert.equal(row.state.assetRepair, undefined);
+  assert.equal(row.state.keyframeRemediationJob, undefined);
+  if (inFlight) assert.match(row.message, /等待原任务终态/);
+  else assert.equal(JSON.parse(row.error_json).code, "ASSET_REFERENCE_UNAVAILABLE");
+});
+
+async function mountedPropFixture(pauseBeforeReceipt = false, preparationProgress = false) {
+  const f = fixture("空景");
+  const first = "钥匙已经插入锁孔。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "KEY", entityName: "木匣钥匙", itemType: "prop-master", title: "木匣钥匙" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, { decision: "covered", reason: "钥匙已经挂载，需独立核验短称", corrections: [],
+    entities: [{ kind: "prop", name: item.entityName, quote: first, visual: "钥匙位于木匣锁孔", reason: "本镜开锁" }] });
+  await step(); row = checkpoint(f.episode.id);
+  const auditJobId = row.active_job_id;
+  assert.equal(row.state.assetDiscovery.proposalJobId !== auditJobId, true);
+  if (pauseBeforeReceipt) pauseEpisodePipeline(f.episode.id);
+  if (preparationProgress) run("UPDATE asset_items SET status='approved' WHERE id=?", item.id);
+  finish(auditJobId, { approved: true, reason: "锁孔内实际钥匙与本镜挂载实体一致", checks: [
+    { kind: "prop", name: item.entityName, valid: true, evidence: "本镜唯一木匣锁孔中的钥匙承接同一开锁用途" }] });
+  await step();
+  return { ...f, item, auditJobId };
+}
+
+test("共享资产准备进度不能把原独立核验回执误判成另一个请求", async () => {
+  const f = await mountedPropFixture(false, true);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), true);
+  assert.equal(checkpoint(f.episode.id).state.assetDiscovery, undefined);
+  assert.equal(count(f.shot.id), 2, "仍只有原分析和独立核验两个文本请求");
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("本镜短称出场核验随实际资产准备保留，不扩散到另一镜，也不证明坠落状态", async () => {
+  const f = await mountedPropFixture();
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), true);
+  const other = createShot({ episodeId: f.episode.id, code: "SH002", title: "另一镜", prompt: "钥匙摆在桌上" });
+  addShotAssetRef({ shotId: other.id, itemId: f.item.id });
+  assert.ok(propAssetPreparationIssue(f.item.id, new Set([other.id])));
+  run("UPDATE asset_items SET status='approved',approved_asset_id='prepared-file' WHERE id=?", f.item.id);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), true, "准备进度不使已经成立的出场证明失效");
+  run("UPDATE shots SET keyframe_prompt='本镜新增可见构图',video_prompt='木匣钥匙坠地' WHERE id=?", f.shot.id);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), true, "衍生改写不污染确认剧情来源");
+  assert.equal(inspectPropContinuity(f.shot.id).length, 1, "核验名称不是持有或释放的画面证据");
+  assert.ok(propAssetPreparationIssue(f.item.id, new Set([f.shot.id])));
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
+for (const change of ["story", "identity", "variant", "receipt", "drama"] as const)
+test(`旧本镜出场核验在 ${change} 变化后立即失效，不批准草稿`, async () => {
+  const f = await mountedPropFixture(); assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), true);
+  const { schedulingRead } = await import("./scheduling-reads.ts");
+  const { shotSchedulingDependencies } = await import("./scheduling-dependencies.ts");
+  const read = () => schedulingRead(`mounted-proof-test:${f.shot.id}`, () => mountedPropIntroductionApproved(f.shot.id, f.item.id),
+    () => shotSchedulingDependencies(f.shot.id));
+  assert.equal(read(), true);
+  if (change === "story") run("UPDATE shots SET prompt='无人房间空无一物' WHERE id=?", f.shot.id);
+  if (change === "identity") run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { distinctFrom: ["钥匙"] } }), f.item.id);
+  if (change === "variant") {
+    const variant = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "KEY", entityName: "木匣钥匙", variant: "B", itemType: "prop-master", title: "另一版本" });
+    addShotAssetRef({ shotId: f.shot.id, itemId: variant.id });
+  }
+  if (change === "receipt") run("UPDATE jobs SET status='failed' WHERE id=?", f.auditJobId);
+  if (change === "drama") {
+    const drama = createDrama({ title: "不同作品" });
+    run("UPDATE episodes SET drama_id=? WHERE id=?", drama.id, f.episode.id);
+  }
+  assert.equal(read(), false, "缓存也须订阅实际核验回执和来源");
+  assert.equal(getAssetItem(f.item.id)!.status, "draft"); assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("独立出场核验成功迟到不能越过人工暂停写入", async () => {
+  const f = await mountedPropFixture(true);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), false);
+  assert.equal(get<any>("SELECT status FROM episode_pipelines WHERE episode_id=?", f.episode.id)!.status, "paused");
+  assert.equal(getAssetItem(f.item.id)!.status, "draft"); assert.equal(count(f.shot.id, "image"), 0);
 });
 
 test("mounted evidence proposals reject dialogue-only, absent quotes, missing mounts and variants", () => {

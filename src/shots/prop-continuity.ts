@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { mountedPropIntroductionApproved } from "../assets/mounted-story-evidence.ts";
 import { existsSync } from "node:fs";
 import { fromJson, get, newId, nowIso, run, toJson, withReadContext, requestMemo } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot } from "../domain.ts";
@@ -310,6 +311,7 @@ export function propAssetStoryIssue(itemId: string): { shotIds: string[]; shotCo
   const unsupported = referencingShots(itemId).filter((ref) => {
     const shot = getShot(ref.shotId);
     if (!shot || propContinuityApproval(shot.id).approved) return false;
+    if (mountedPropIntroductionApproved(shot.id, itemId)) return false;
     return ![...names, ...localSceneAliases(shot.id, itemId)].some(name => shot.prompt.includes(name)
       || shot.keyframePrompt.includes(name)
       || shot.keyframePanels.some((panel) => panel.description.includes(name)))
