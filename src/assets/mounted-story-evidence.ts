@@ -3,7 +3,7 @@ import { all, fromJson, get, requestMemo, withReadContext } from "../db.ts";
 import { getEpisode, getShot, updateShot } from "../domain.ts";
 import { readAssetContinuity } from "./continuity-contract.ts";
 import { confirmedAssetStory } from "./scene-asset-binding.ts";
-import { mountedEvidenceAuditRequest, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
+import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
 import { assetDiscoveryInput, type AssetDiscoveryInput, type AssetDiscoveryReport } from "./runtime-asset-discovery.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 
@@ -25,12 +25,10 @@ function sourceSignature(shotId: string): string {
 function approvedItemIds(shotId: string, approval: Approval): Set<string> {
   const job = get<{ capability: string; target_type: string; target_id: string; status: string; input_json: string; output_json: string }>(
     "SELECT capability,target_type,target_id,status,input_json,output_json FROM jobs WHERE id=?", approval.auditJobId);
-  const expected = mountedEvidenceAuditRequest(approval.input, approval.proposal);
   const request = fromJson<WorkerRequest>(job?.input_json ?? "{}", { prompt: "" });
   const output = fromJson<{ kind?: string; text?: string }>(job?.output_json ?? "{}", {});
   if (!job || job.capability !== "text" || job.target_type !== "shot" || job.target_id !== shotId || job.status !== "succeeded"
-    || request.prompt !== expected.prompt || request.options?.taskRole !== expected.options?.taskRole
-    || JSON.stringify(request.referenceImages ?? []) !== JSON.stringify(expected.referenceImages ?? [])
+    || !mountedEvidenceAuditReceiptMatches(request, approval.input, approval.proposal)
     || output.kind !== "text" || !parseMountedEvidenceAudit(output.text ?? "", approval.input, approval.proposal).approved)
     throw new Error("本镜实体出场没有匹配的独立成功核验回执");
   return new Set(approval.proposal.entities.filter(entity => entity.kind === "prop")

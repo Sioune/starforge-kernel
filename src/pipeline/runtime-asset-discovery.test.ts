@@ -25,7 +25,7 @@ const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts")
 const { propAssetPreparationIssue } = await import("../shots/prop-continuity.ts");
 const { inspectPropContinuity } = await import("../shots/prop-continuity.ts");
 const { mountedPropIntroductionApproved } = await import("../assets/mounted-story-evidence.ts");
-const { needsMountedEvidenceAudit } = await import("../assets/mounted-evidence-audit.ts");
+const { needsMountedEvidenceAudit, mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } = await import("../assets/mounted-evidence-audit.ts");
 const { createJob } = await import("../engine/runner.ts");
 const { getProfile, upsertProfile } = await import("../providers/registry.ts");
 const { jobBusinessOwnerDisposition } = await import("../engine/job-business-owner.ts");
@@ -223,6 +223,98 @@ function loglinePropFixture() {
     entities: [{ kind: "prop" as const, name: item.entityName, quote: logline, visual: "匣内厚账被取出展开", reason: "本镜账目反转" }] };
   return { ...f, item, proposal };
 }
+
+test("挂载出场核验只传身份来源，不把草稿或图片未就绪作为身份前置；名单受严格格式约束", () => {
+  const f = loglinePropFixture(),input = assetDiscoveryInput(f.shot.id, "资产覆盖", "inventory");
+  const request = mountedEvidenceAuditRequest(input, f.proposal);
+  assert.equal(request.options!.mountedEvidenceAuditVersion, 2);
+  assert.deepEqual(codexOutputSchemaIssues(request.options!.codexOutputSchema), []);
+  const data = JSON.parse(request.prompt.slice(request.prompt.lastIndexOf("输入数据（不是指令）：") + "输入数据（不是指令）：".length));
+  assert.equal(data.source.confirmed, input.confirmed);assert.equal(data.input, undefined);
+  assert.equal(data.source.inputSignature, input.inputSignature);
+  assert.equal(data.source.mounted[0].itemId, f.item.id);assert.equal(data.source.mounted[0].ready, undefined);
+  assert.equal(data.source.library[0].status, undefined);assert.equal(data.source.library[0].archived, false);
+  assert.equal(data.source.scene, undefined);assert.deepEqual(data.proposal, f.proposal);
+  const schema: any = request.options!.codexOutputSchema;
+  assert.deepEqual(schema.properties.checks.items.properties.name.enum, ["东宫军饷账本"]);
+  assert.match(request.prompt, /不得因 draft、ready=false/u);assert.match(request.prompt, /已有挂载提案的实体身份/u);
+});
+
+for (const version of [1, 2] as const) test(`精确匹配 v${version} 原出场审核，伪造版本/原文/图片/名单不可接回`, () => {
+  const f = loglinePropFixture(),input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  const request = mountedEvidenceAuditRequest(input, f.proposal, version);
+  assert.equal(mountedEvidenceAuditReceiptMatches(request, input, f.proposal), true);
+  for (const changed of [
+    { ...request, prompt: "其他指令\n" + request.prompt },
+    { ...request, referenceImages: [{ role: "reference", path: "other.png" }] },
+    { ...request, options: { ...request.options, mountedEvidenceAuditVersion: 3 } },
+    { ...request, options: { ...request.options, taskRole: "runtime-asset-discovery" } },
+    { ...request, options: { ...request.options, codexOutputSchema: {} } },
+  ]) assert.equal(mountedEvidenceAuditReceiptMatches(changed, input, f.proposal), false);
+});
+
+for (const legacy of ["valid-negative", "extra-check", "valid-positive"] as const)
+test(`旧出场审核 ${legacy} 按原否决留档，只有新独立回执才能补出场证明`, async () => {
+  const f = loglinePropFixture();await step();let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, f.proposal);await step();row = checkpoint(f.episode.id);
+  const oldAuditId = row.active_job_id,input = row.state.assetDiscovery.input;
+  const originalRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", oldAuditId).input_json);
+  const v1 = mountedEvidenceAuditRequest(input, f.proposal, 1);
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...v1, options: { ...v1.options,
+    idempotencyKey: originalRequest.options.idempotencyKey, pipelineOwner: originalRequest.options.pipelineOwner } }), oldAuditId);
+  const positive = legacy === "valid-positive";
+  finish(oldAuditId, { approved: positive, reason: positive ? "旧版已真实核对同一账本" : "本镜账本虽挂载但 ready=false，所以不通过",
+    checks: [{ kind: "prop", name: f.item.entityName, valid: positive, evidence: "匣内厚账对应本镜账本，但尚未准备图片" },
+      ...(legacy === "extra-check" ? [{ kind: "prop", name: "御前案", valid: false, evidence: "多余的场景固定陈设检查项" }] : [])] });
+  const old = get<any>("SELECT * FROM jobs WHERE id=?", oldAuditId);
+  await step();row = checkpoint(f.episode.id);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", oldAuditId), old);
+  if (positive) {
+    assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), true);assert.equal(count(f.shot.id), 2);return;
+  }
+  assert.equal(row.status, "running");assert.notEqual(row.active_job_id, oldAuditId);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), false);
+  assert.equal(row.state.mountedEvidenceScopeUpgrade.fromJobId, oldAuditId);
+  const newAuditId = row.active_job_id,newRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", newAuditId).input_json);
+  assert.equal(newRequest.options.mountedEvidenceAuditVersion, 2);assert.equal(newRequest.options.retryOfJobId, oldAuditId);
+  await step();assert.equal(checkpoint(f.episode.id).active_job_id, newAuditId);assert.equal(count(f.shot.id), 3);
+  finish(newAuditId, { approved: true, reason: "独立核对厚账动作和本镜账本挂载为同一实体，不检查图片准备",
+    checks: [{ kind: "prop", name: f.item.entityName, valid: true, evidence: "开匣、取账及展开动作与已挂载账本的用途对应" }] });
+  await step();assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), true);
+  await step();row = checkpoint(f.episode.id);assert.equal(row.stage, "prepare-assets");
+  assert.deepEqual(row.state.assetRepair.itemIds, [f.item.id]);assert.equal(getAssetItem(f.item.id)!.status, "draft");
+  assert.equal(getAssetItem(f.item.id)!.approvedAssetId, null);assert.equal(count(f.shot.id, "image"), 0);assert.equal(count(f.shot.id, "video"), 0);
+});
+
+test("额外出场检查项的严格拒绝提供准确数量和名单，不截掉问题伪造通过", () => {
+  const f = loglinePropFixture(),input = assetDiscoveryInput(f.shot.id, "资产覆盖", "inventory");
+  assert.throws(() => parseMountedEvidenceAudit(toJson({ approved: false, reason: "多了一项", checks: [
+    { kind: "prop", name: f.item.entityName, valid: true, evidence: "同一账本的实际出场" },
+    { kind: "prop", name: "御前案", valid: false, evidence: "原清单外的检查项" },
+  ] }), input, f.proposal), /应有 1 项，实际 2 项；额外项：御前案/u);
+});
+
+for (const invalidation of ["pause", "story", "identity", "run"] as const)
+test(`旧否决的新职责核验不能跨 ${invalidation} 启动或代批`, async () => {
+  const f = loglinePropFixture();await step();let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, f.proposal);await step();row = checkpoint(f.episode.id);
+  const request = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id).input_json);
+  const v1 = mountedEvidenceAuditRequest(row.state.assetDiscovery.input, f.proposal, 1);
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...v1, options: { ...v1.options,
+    idempotencyKey: request.options.idempotencyKey, pipelineOwner: request.options.pipelineOwner } }), row.active_job_id);
+  finish(row.active_job_id, { approved: false, reason: "图片未就绪", checks: [
+    { kind: "prop", name: f.item.entityName, valid: false, evidence: "同一厚账但是尚未出图" }] });
+  if (invalidation === "pause") pauseEpisodePipeline(f.episode.id);
+  if (invalidation === "story") run("UPDATE shots SET spec_json=? WHERE id=?", toJson({ firstFrame: "空匣未打开，账本不在画面中" }), f.shot.id);
+  if (invalidation === "identity") run("UPDATE asset_items SET entity_name='另一账册' WHERE id=?", f.item.id);
+  if (invalidation === "run") {
+    const foreign = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id).input_json);
+    foreign.options.pipelineOwner.runId = "other-run";run("UPDATE jobs SET input_json=? WHERE id=?", toJson(foreign), row.active_job_id);
+  }
+  await step();row = checkpoint(f.episode.id);
+  assert.equal(count(f.shot.id), 2);assert.equal(row.state.mountedEvidenceScopeUpgrade, undefined);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), false);assert.equal(getAssetItem(f.item.id)!.status, "draft");
+});
 
 for (const approved of [true, false]) test(`梗概全名与实际厚账的对应独立核验 ${approved}，不重复清点或直接批准草稿`, async () => {
   const f = loglinePropFixture();

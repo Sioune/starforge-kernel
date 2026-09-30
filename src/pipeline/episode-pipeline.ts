@@ -65,7 +65,7 @@ import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts"
 import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
 import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scene-asset-binding.ts";
-import { mountedEvidenceAuditRequest, needsMountedEvidenceAudit, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
+import { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, needsMountedEvidenceAudit, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
 import { parseStrategyAudit, strategyAuditRequest, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { recoverVideoPromptJob, videoPromptTransportFailure, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
@@ -250,6 +250,7 @@ type PipelineState = {
     originalError: { code: string; message: string; retryable?: boolean }; originalBlockedIssue?: RecoveryIssue }>;
   keyframeStrategyAudits?: Record<string, { proposalJobId: string; auditJobId: string; report: StrategyAuditReport }>;
   assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string };
+  mountedEvidenceScopeUpgrade?: { fromJobId: string; toJobId: string; upgradedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
   keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
@@ -1994,9 +1995,28 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     : assetDiscoveryRequest(pending.input);
   if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
     || execution.request.options?.taskRole !== expectedRequest.options?.taskRole
-    || execution.request.prompt !== expectedRequest.prompt
+    || (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
+      ? !mountedEvidenceAuditReceiptMatches(execution.request, pending.input, pending.proposal)
+      : execution.request.prompt !== expectedRequest.prompt)
     || toJson(execution.request.referenceImages ?? []) !== toJson(expectedRequest.referenceImages ?? []))
     throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
+  if (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
+    && execution.request.options?.mountedEvidenceAuditVersion !== 2) {
+    let legacyApproved = false;
+    try { legacyApproved = parseMountedEvidenceAudit(execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "",
+      pending.input, pending.proposal).approved; } catch { /* New exact schema/scope, never fabricate an approval. */ }
+    if (!legacyApproved) {
+      const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+        request: mountedEvidenceAuditRequest(pending.input, pending.proposal), retryOfJobId: execution.job.id,
+        idempotencyKey: `mounted-evidence-scope-v2:${row.run_id}:${pending.proposalJobId}` });
+      if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+      updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state, activeRecoveryKey: undefined,
+        mountedEvidenceScopeUpgrade: { fromJobId: execution.job.id, toJobId: created.job.id, upgradedAt: nowIso() },
+        assetDiscovery: { ...pending, invalidJobId: undefined } },
+        message: `${shot.code} 原出场审核与图片准备职责已分离，正在按原剧情重新独立核验；原否决保留，尚未批准资产` });
+      return;
+    }
+  }
   if (pending.invalidJobId === execution.job.id) {
     // A syntactically invalid success is retried as text, without falsifying the job's status.
     const issue = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
