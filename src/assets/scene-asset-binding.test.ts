@@ -75,7 +75,7 @@ function shortSourceFixture() {
   const bindings = [{ kind: "prop" as const, mention: "匣子", itemIds: [f.items[0]!.id], sourceQuote: previous,
     reason: "同一殿中太监托持的封闭容器，提案仍需独立核验" }];
   const report = { decision: "mount", reason: "局部短称提案", corrections: [], bindings,
-    entities: [{ kind: "prop", name: "匣子", quote: current, visual: "沿用原容器", reason: "太监继续托持" }] };
+    entities: [{ kind: "prop" as const, name: "匣子", quote: current, visual: "沿用原容器", reason: "太监继续托持" }] };
   return { ...f, first: previous, current, name: "证物匣", mention: "匣子", input, bindings, report };
 }
 
