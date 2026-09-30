@@ -149,6 +149,81 @@ test("stream 首个 thread.started 即持久关联；工具完成后的连接中
   assert.ok(reattached.ok); assert.equal(reattached.output.path, result.output.path);
 });
 
+test("新内置图像工具完成后连接中断，真实 adapter 回收原文件且不再次生成", async () => {
+  const f = fixture(); let submissions = 0;
+  Codex.prototype.startThread = function () {
+    submissions++;
+    return { id: f.thread, runStreamed: async () => ({ events: (async function* () {
+      yield { type: "thread.started", thread_id: f.thread } as ThreadEvent;
+      generated(f.thread);
+      yield { type: "item.completed", item: { id: "native-image", type: "image_generation", status: "completed",
+        result: "image-bytes", failure: null, saved_path: "ignored-external-path.png" } } as unknown as ThreadEvent;
+      throw new Error("connection lost after native image finished");
+    })() }) } as unknown as ReturnType<typeof originalStart>;
+  };
+  const result = await runCodexImageAgent(f.context, f.request);
+  assert.ok(result.ok); assert.equal(submissions, 1); assert.equal(result.meta?.recoveredFromJobReceipt, true);
+  assert.match(result.output.path ?? "", new RegExp(f.thread));
+  assert.equal(get<{ tool_completed: number }>("SELECT tool_completed FROM codex_image_receipts WHERE job_id=?", f.id)?.tool_completed, 1);
+  forbidGeneration();
+  const again = await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request);
+  assert.ok(again.ok); assert.equal(again.output.path, result.output.path);
+});
+
+test("新图像失败回执在 stream 中持久拦截，完成 turn 和部分文件不登记成果", async () => {
+  for (const failure of [{ message: "图像工具明确失败" }, { message: "请求因涉及自伤与行刑画面，被图像安全系统拦截" }]) {
+    const f = fixture(); let submissions = 0;
+    Codex.prototype.startThread = function () {
+      submissions++;
+      return { id: f.thread, runStreamed: async () => ({ events: (async function* () {
+        yield { type: "thread.started", thread_id: f.thread } as ThreadEvent;
+        generated(f.thread);
+        yield { type: "item.completed", item: { id: "failed-native-image", type: "image_generation",
+          status: "completed", result: "partial", failure } } as unknown as ThreadEvent;
+        yield { type: "turn.completed", usage: { input_tokens: 0, output_tokens: 0 } } as ThreadEvent;
+      })() }) } as unknown as ReturnType<typeof originalStart>;
+    };
+    const result = await runCodexImageAgent(f.context, f.request);
+    assert.equal(result.ok, false); if (!result.ok) assert.match(result.error.code, /IMAGE_SAFETY_REFUSED|CODEX_IMAGE_RECOVERY_REFUSED/);
+    assert.equal(submissions, 1); assert.equal(get<{ tool_completed: number }>("SELECT tool_completed FROM codex_image_receipts WHERE job_id=?", f.id)?.tool_completed, 0);
+    forbidGeneration();
+    assert.equal((await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request)).ok, false);
+    assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+  }
+});
+
+test("原线程只读探针识别新图像完成后 runner 原编号回收，不跳过图片审核", async () => {
+  const f = fixture(); evidence(f, false); generated(f.thread); forbidGeneration();
+  run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", JSON.stringify({ code: "CODEX_IMAGE_RECOVERY_PENDING" }), f.id);
+  const { originalThreadEvidence } = await import("../providers/codex-thread-read.ts");
+  const probe = async () => originalThreadEvidence({ thread: { id: f.thread, model: "gpt-5.6-sol", status: { type: "notLoaded" },
+    turns: [{ status: "interrupted", itemsView: "full", items: [{ type: "imageGeneration", status: "completed", result: "original-image", failure: null }] }] } }, f.thread);
+  const result = await reconcileOriginalCodexImageJob(f.id, { probe });
+  assert.equal(result.status, "recovered"); assert.equal(getJob(f.id)?.attempt, 1);
+  assert.deepEqual(all<{ selected: number }>("SELECT selected FROM assets WHERE job_id=?", f.id).map(row => row.selected), [0]);
+});
+
+test("原线程新图像失败被 runner 显示为原始失败，不收回部分文件或重新提交", async () => {
+  const f = fixture(); evidence(f, false); generated(f.thread); forbidGeneration();
+  run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", JSON.stringify({ code: "CODEX_IMAGE_RECOVERY_PENDING" }), f.id);
+  const { originalThreadEvidence } = await import("../providers/codex-thread-read.ts");
+  const probe = async () => originalThreadEvidence({ thread: { id: f.thread, status: { type: "notLoaded" }, turns: [{ status: "completed", itemsView: "full",
+    items: [{ type: "imageGeneration", status: "failed", failure: { message: "原图像生成失败" } }] }] } }, f.thread);
+  const result = await reconcileOriginalCodexImageJob(f.id, { probe });
+  assert.equal(result.status, "blocked"); assert.equal(result.code, "CODEX_IMAGE_RECOVERY_REFUSED");
+  assert.equal(getJob(f.id)?.attempt, 1); assert.equal(getJob(f.id)?.status, "failed");
+  assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+});
+
+test("新图像失败更新未等到 item.completed 也持久保留，不被随后 turn 完成覆盖", async () => {
+  const f = fixture(), handle = evidence(f, false); generated(f.thread); forbidGeneration();
+  recordCodexImageEvent(handle, { type: "item.updated", item: { type: "image_generation", id: "failed-image",
+    status: "failed", failure: { message: "原生图工具失败更新" } } } as unknown as ThreadEvent);
+  recordCodexImageEvent(handle, { type: "turn.completed", usage: { input_tokens: 0, output_tokens: 0 } } as ThreadEvent);
+  const result = await recoverCodexImageOutput({ ...f.context, jobAttempt: 2 }, f.request);
+  assert.equal(result?.ok, false); if (result && !result.ok) assert.equal(result.error.code, "CODEX_IMAGE_RECOVERY_REFUSED");
+});
+
 test("工具明确失败的 stream 不把残留文件登记成功", async () => {
   const f = fixture();
   Codex.prototype.startThread = () => ({ id: f.thread, runStreamed: async () => ({ events: (async function* () {
@@ -216,6 +291,14 @@ test("工具已启动、中断、错线程、证据不足、改稿及同运行�
     assert.equal(await codexImageUnsubmittedRetry(f.context, mode === "changed" ? { ...f.request, prompt: "新稿" } : f.request, probe), null);
     delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
   }
+});
+
+test("原线程模型与不可变任务证据矛盾时，修正运行时也不能静默切模型重投", async () => {
+  const f = fixture(); evidence(f, false); process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+  const result = await codexImageUnsubmittedRetry(f.context, f.request, async (ctx, threadId) => ({
+    ...await failedProbe(ctx, threadId), model: "gpt-5.6-sol",
+  }));
+  assert.equal(result, null);
 });
 
 async function activeFixture() {

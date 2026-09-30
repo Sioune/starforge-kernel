@@ -9,6 +9,7 @@ import type { AdapterContext, AdapterResult, SyncOutput, WorkerRequest } from ".
 import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
 import { codexConfigurationError } from "../providers/codex-output-schema.ts";
 import { codexImageRuntimeOptions } from "../providers/codex-text-runtime.ts";
+import { nativeCodexImageEvidence } from "../providers/codex-native-image-evidence.ts";
 import { probeOriginalCodexThread, type OriginalThreadEvidence } from "../providers/codex-thread-read.ts";
 import { assetPath, imageSize, mimeForPath, saveBytes, sha256Hex } from "../providers/adapters/shared.ts";
 
@@ -87,9 +88,16 @@ export function recordCodexImageEvent(handle: CodexImageReceiptHandle | null, ev
     && !["agent_message", "reasoning", "todo_list"].includes(event.item.type)) {
     run("UPDATE codex_image_receipts SET tool_started=1,updated_at=? WHERE job_id=? AND attempt=?",
       Date.now(), handle.jobId, handle.attempt);
+    const nativeFailure = nativeCodexImageEvidence(event.item)?.blockedReason;
+    if (nativeFailure) recordCodexImageRefusal(handle, nativeFailure);
   }
   if (event.type === "item.completed") {
     const item = event.item;
+    // Older SDK declarations lack the native image item even though its JSON
+    // stream emits it. The shared projection also handles app-server evidence.
+    const nativeImage = nativeCodexImageEvidence(item);
+    if (nativeImage?.completed) run("UPDATE codex_image_receipts SET tool_completed=1,updated_at=? WHERE job_id=? AND attempt=?",
+      Date.now(), handle.jobId, handle.attempt);
     if (item.type === "agent_message" && isSelfHarmExecutionImageRefusal(item.text)) recordCodexImageRefusal(handle, item.text);
     if (item.type === "mcp_tool_call" && /image_?gen/iu.test(`${item.server} ${item.tool}`)) {
       const text = (item.result?.content ?? []).filter((part) => part.type === "text").map((part) => part.type === "text" ? part.text : "").join("\n");
@@ -168,7 +176,7 @@ export async function codexImageUnsubmittedRetry(ctx: AdapterContext, request: W
   const model = row.requested_model || configuredModel || errorModel;
   // A default-model task with no identifiable original model cannot be replayed
   // through an unrelated new default. Explicit profiles must match the receipt.
-  if (!model || (configuredModel && configuredModel !== model)) return null;
+  if (!model || (configuredModel && configuredModel !== model) || (evidence.model && evidence.model !== model)) return null;
   return { receiptAttempt: row.attempt, model };
 }
 

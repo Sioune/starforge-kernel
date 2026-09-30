@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import type { AdapterContext } from "./types.ts";
 import { codexImageRuntimeOptions, codexTextRuntimeOptions } from "./codex-text-runtime.ts";
 import { isSelfHarmExecutionImageRefusal } from "./image-safety-refusal.ts";
+import { nativeCodexImageEvidence } from "./codex-native-image-evidence.ts";
 
 export type OriginalThreadEvidence = {
   threadId: string;
@@ -9,6 +10,7 @@ export type OriginalThreadEvidence = {
   error?: string;
   toolStarted: boolean;
   imageToolCompleted: boolean;
+  model?: string;
   blockedReason?: string;
 };
 
@@ -21,7 +23,7 @@ export function originalThreadEvidence(value: unknown, threadId: string): Origin
   const thread = record(record(value).thread);
   if (thread.id !== threadId || !Array.isArray(thread.turns) || thread.turns.length !== 1) return null;
   const turn = record(thread.turns[0]);
-  if (!Array.isArray(turn.items)) return null;
+  if (!Array.isArray(turn.items) || (turn.itemsView !== undefined && turn.itemsView !== "full")) return null;
   const items = turn.items.map(record);
   const safeText = new Set(["userMessage", "agentMessage", "reasoning", "plan"]);
   const toolStarted = items.some(item => !safeText.has(String(item.type)));
@@ -31,17 +33,22 @@ export function originalThreadEvidence(value: unknown, threadId: string): Origin
   };
   const imageToolCompleted = items.some(item => item.type === "mcpToolCall"
     && /image_?gen/iu.test(`${item.server} ${item.tool}`) && item.status === "completed" && !item.error
-    && !isSelfHarmExecutionImageRefusal(toolText(item)));
+    && !isSelfHarmExecutionImageRefusal(toolText(item)))
+    || items.some(item => nativeCodexImageEvidence(item)?.completed);
   const status = record(thread.status).type === "active" ? "active" : ["completed", "failed", "interrupted"].includes(String(turn.status))
     ? turn.status as "completed" | "failed" | "interrupted" : turn.status === "inProgress" ? "active" : "unknown";
   const error = record(turn.error).message;
   const failedImage = items.find(item => item.type === "mcpToolCall"
     && /image_?gen/iu.test(`${item.server} ${item.tool}`) && (item.status === "failed" || item.error || isSelfHarmExecutionImageRefusal(toolText(item))));
   const refused = items.find(item => item.type === "agentMessage" && isSelfHarmExecutionImageRefusal(String(item.text ?? "")));
-  const blockedReason = refused ? String(refused.text) : failedImage
-    ? String(record(failedImage.error).message ?? (toolText(failedImage) || "原图像工具明确失败，不能把部分图片当成功成果")) : undefined;
+  const nativeFailure = items.map(nativeCodexImageEvidence).find(item => item?.blockedReason)?.blockedReason;
+  const blockedReason = refused ? String(refused.text) : nativeFailure ?? (failedImage
+    ? String(record(failedImage.error).message ?? (toolText(failedImage) || "原图像工具明确失败，不能把部分图片当成功成果")) : undefined);
+  // A model from this one-turn original thread is provenance, not permission to
+  // change the job's snapshot or replay an interrupted call through a new model.
+  const model = typeof thread.model === "string" && /^[\w.:/-]{1,200}$/u.test(thread.model) ? thread.model : undefined;
   return { threadId, status, toolStarted, imageToolCompleted, ...(typeof error === "string" ? { error } : {}),
-    ...(blockedReason ? { blockedReason } : {}) };
+    ...(blockedReason ? { blockedReason } : {}), ...(model ? { model } : {}) };
 }
 
 /** Collection-only official app-server protocol. No start/resume/steer request or
