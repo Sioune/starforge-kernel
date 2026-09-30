@@ -155,6 +155,8 @@ export type EpisodePipelineConfig = {
 export type EpisodePipelineResumeOptions = Partial<Pick<EpisodePipelineConfig,
   "executionMode" | "textProfileId" | "imageProfileId" | "videoProfileId" | "jimengModel">>;
 
+export type ShotCheckpointResumeOptions = { runId: string; checkpointId: string; checkpointUpdatedAt: string };
+
 type AssetPhase = "brief" | "image" | "done";
 type PipelineResumeAudit = {
   scannedAt: string;
@@ -175,6 +177,7 @@ type PipelineResumeAudit = {
 };
 type PipelineState = {
   shotSchedulerVersion?: 1;
+  shotCheckpointResume?: ShotCheckpointResumeOptions & { resumedAt: string; previousError: { code: string; message: string } | null };
   keyframeGateSignature?: string;
   /** The signature that actually failed, not a new attempt budget on every scheduler tick. */
   blockedInputSignature?: string;
@@ -4335,6 +4338,50 @@ function restoreLegacyReplanForResume(row: PipelineRow, state: PipelineState, pr
     };
   }
   return state;
+}
+
+/** Explicitly resume one current attention checkpoint. No episode rescan,
+ * configuration replacement, budget reset, selection or task creation. */
+export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions) {
+  if (!options || [options.runId, options.checkpointId, options.checkpointUpdatedAt].some(value =>
+    typeof value !== "string" || !value.trim() || value.length > 100))
+    throw new PipelineApiError("SHOT_CHECKPOINT_RESUME_INVALID", "请重新加载逐镜进度后，仅继续当前镜头");
+  const parent = rowForEpisode(episodeId);
+  if (!parent) throw new PipelineApiError("PIPELINE_NOT_FOUND", "这集还没有流水线记录");
+  if (parent.run_id !== options.runId)
+    throw new PipelineApiError("SHOT_CHECKPOINT_CHANGED", "流水线轮次已改变，旧页面不能继续新任务");
+  if (!["attention", "running"].includes(parent.status) || pipelineState(parent).shotSchedulerVersion !== 1
+    || !SHOT_WORK_STAGES.has(parent.stage) || parent.stage === "keyframe-review" || pipelineConfig(parent).runScope === "assembly")
+    throw new PipelineApiError("SHOT_CHECKPOINT_RESUME_UNAVAILABLE", "当前不是可恢复的逐镜生产检查点；整集暂停、取消或关键帧人工确认不会被自动解除");
+  const shot = getShot(shotId);
+  const child = shotRows(parent).find(item => item.scope_shot_id === shotId && item.id === options.checkpointId);
+  if (!shot || shot.episodeId !== episodeId || !child)
+    throw new PipelineApiError("SHOT_CHECKPOINT_NOT_FOUND", "该镜头不属于当前剧集的这一轮检查点");
+  const state = pipelineState(child), previous = state.shotCheckpointResume;
+  if (child.status === "running" && previous?.runId === options.runId && previous.checkpointId === options.checkpointId
+    && previous.checkpointUpdatedAt === options.checkpointUpdatedAt) return getEpisodePipeline(episodeId);
+  if (child.updated_at !== options.checkpointUpdatedAt)
+    throw new PipelineApiError("SHOT_CHECKPOINT_CHANGED", "本镜检查点已更新，请重新加载后再确认继续");
+  if (child.status !== "attention" || !SHOT_WORK_STAGES.has(child.stage) || child.stage === "keyframe-review")
+    throw new PipelineApiError("SHOT_CHECKPOINT_RESUME_UNAVAILABLE", "仅可恢复待处理镜头；人工暂停、关键帧验收、取消及完成状态保持不变");
+  if (pipelineLaneById.has(parent.id) || pipelineLaneById.has(child.id))
+    throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY", "本镜检查点正在更新，请稍后再继续；其他镜头不受影响");
+  // Do not aggregate here: the child must get a normal tick before old errors
+  // can make the parent attention again. Other running lanes are not interrupted.
+  db.exec("SAVEPOINT single_shot_resume");
+  try {
+    if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
+      message: `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` });
+    updatePipeline(child, { status: "running", finishedAt: null, error: null,
+      state: { ...state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
+        previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
+      message: "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
+    const written = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
+    if (written?.run_id !== parent.run_id || written.status !== "running")
+      throw new PipelineApiError("SHOT_CHECKPOINT_CHANGED", "检查点在操作期间变化，未恢复其他任务");
+    db.exec("RELEASE single_shot_resume");
+  } catch (error) { db.exec("ROLLBACK TO single_shot_resume; RELEASE single_shot_resume"); throw error; }
+  return getEpisodePipeline(episodeId);
 }
 
 export function resumeEpisodePipeline(

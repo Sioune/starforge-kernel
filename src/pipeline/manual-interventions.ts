@@ -13,6 +13,8 @@ export function manualMutationTarget(method: string, path: string, body: Record<
   if (domain === "reference-host" && id === "probe") return;
   if (domain === "jobs" && id === "tick") return;
   if (domain === "episodes" && action === "pipeline" && ["start", "start-assembly"].includes(parts[3] ?? "")) return;
+  if (domain === "episodes" && action === "pipeline" && parts[3] === "shots" && parts[4] && parts[5] === "resume" && parts.length === 6)
+    return { type: "shot", id: parts[4] };
   // Completion polling may use POST for reconciliation, but the initiating
   // manual write was already recorded. Do not count every result poll again.
   if ((parts.includes("codex") && parts.indexOf("codex") < parts.length - 1 && parts.at(-1) !== "retry-audit")

@@ -1,0 +1,128 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, afterEach, test } from "node:test";
+
+const dir = mkdtempSync(join(tmpdir(), "starforge-single-shot-"));
+process.env.KERNEL_DATA_DIR = dir;
+const { db, all, get, run, toJson, newId } = await import("../db.ts");
+const { createDrama, createEpisode, createShot } = await import("../domain.ts");
+const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
+const { startEpisodePipeline, getEpisodePipeline, resumeEpisodeShotPipeline } = await import("./episode-pipeline.ts");
+const { api } = await import("../api.ts");
+seedProfilesIfEmpty();
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async () => { assert.fail("单镜续跑本身不能访问供应商、平台或提交生成"); };
+afterEach(() => { run("UPDATE episode_pipelines SET status='paused'"); });
+after(() => { globalThis.fetch = originalFetch; db.close(); rmSync(dir, { recursive: true, force: true }); });
+type Row = { id: string; run_id: string; status: string; stage: string; updated_at: string; active_job_id: string | null; state_json: string; config_json: string; error_json: string | null };
+
+function fixture(parentStatus = "attention", childStatus = "attention", activeStatus?: string) {
+  const drama = createDrama({ title: "精确单镜恢复" });
+  const ep = createEpisode({ dramaId: drama.id, code: "E01", title: "不唤醒其他镜头" });
+  const shots = Array.from({ length: 8 }, (_, i) => createShot({ episodeId: ep.id, code: `SH00${i + 1}`, title: "空景", prompt: "空景" }));
+  const parent = startEpisodePipeline(ep.id, { autoReviewEnabled: false, executionMode: "keyframe-gated" })!;
+  const stamp = "2026-10-01T00:00:00.000Z";
+  run("UPDATE episode_pipelines SET status=?,stage='generate-keyframes',state_json=? WHERE id=?", parentStatus,
+    toJson({ shotSchedulerVersion: 1, marker: "原父级" }), parent.id);
+  getEpisodePipeline(ep.id, true); // create the normal scheduler table without ticking.
+  let jobId: string | null = null;
+  if (activeStatus) {
+    jobId = newId("job");
+    run(`INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+      VALUES(?,?,'text','text-codex-local','{}','shot',?,'{}',?,?)`, jobId, drama.id, shots[2].id, activeStatus, stamp);
+  }
+  shots.forEach((shot, i) => run(`INSERT INTO episode_shot_pipelines
+    (id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,error_json,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,0.4,'原检查点',?,?,?)`, newId("spipe"), parent.id, shot.id, ep.id, parent.runId,
+    i === 2 ? childStatus : ["paused", "attention", "running", "cancelled", "completed", "paused", "running", "attention"][i],
+    i === 0 || i === 5 ? "keyframe-review" : "generate-keyframes", toJson(parent.config),
+    toJson({ marker: shot.code, retryAttempts: { original: 2 }, keyframeRemediationAttempts: { [shot.id]: { attempts: 2 } },
+      assetDiscovery: { jobId, input: { immutable: true } }, completionTarget: "keyframes" }), i === 2 ? jobId : null,
+    toJson({ code: "ORIGINAL_BLOCK", message: `原错误 ${shot.code}` }), stamp, stamp));
+  const child = get<Row>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", shots[2].id)!;
+  const request = { runId: parent.runId, checkpointId: child.id, checkpointUpdatedAt: child.updated_at };
+  return { drama, ep, parent, shots, child, request, jobId };
+}
+function rows(table: string) { return all<Record<string, unknown>>(`SELECT * FROM ${table} ORDER BY id`); }
+function unchangedChildren(f: ReturnType<typeof fixture>) {
+  return all<Record<string, unknown>>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND id!=? ORDER BY id", f.parent.id, f.child.id);
+}
+function parentRow(f: ReturnType<typeof fixture>) { return get<Row>("SELECT * FROM episode_pipelines WHERE id=?", f.parent.id)!; }
+
+for (const parentStatus of ["attention", "running"]) for (const activeStatus of [undefined, "queued", "running", "failed", "succeeded"]) {
+  test(`仅恢复指定 SH003，原任务/预算与另外七镜不变：${parentStatus}/${activeStatus ?? "无任务"}`, () => {
+    const f = fixture(parentStatus, "attention", activeStatus), before = unchangedChildren(f), jobs = rows("jobs"), oldParent = parentRow(f);
+    const result = resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request)!;
+    const child = get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.child.id)!;
+    assert.equal(result.status, "running"); assert.equal(result.runId, f.parent.runId);
+    assert.equal(child.status, "running"); assert.equal(child.stage, f.child.stage);
+    assert.equal(child.active_job_id, f.jobId); assert.equal(child.config_json, f.child.config_json);
+    const state = JSON.parse(child.state_json), old = JSON.parse(f.child.state_json);
+    assert.deepEqual(state.shotCheckpointResume.previousError, JSON.parse(f.child.error_json!));
+    delete state.shotCheckpointResume; assert.deepEqual(state, old);
+    assert.deepEqual(unchangedChildren(f), before); assert.deepEqual(rows("jobs"), jobs);
+    assert.equal(parentRow(f).state_json, oldParent.state_json); assert.equal(parentRow(f).config_json, oldParent.config_json);
+    if (parentStatus === "running") assert.deepEqual(parentRow(f), oldParent);
+    assert.equal(result.shotCheckpoints.find(node => node.id === child.id)!.updatedAt, child.updated_at);
+    const accepted = rows("episode_shot_pipelines"), acceptedParent = rows("episode_pipelines");
+    resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
+    assert.deepEqual(rows("episode_shot_pipelines"), accepted); assert.deepEqual(rows("episode_pipelines"), acceptedParent);
+  });
+}
+
+for (const parentStatus of ["paused", "cancelled", "completed"]) test(`整集 ${parentStatus} 不由单镜入口解除`, () => {
+  const f = fixture(parentStatus), before = rows("episode_shot_pipelines"), parent = parentRow(f);
+  assert.throws(() => resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request), { code: "SHOT_CHECKPOINT_RESUME_UNAVAILABLE" });
+  assert.deepEqual(rows("episode_shot_pipelines"), before); assert.deepEqual(parentRow(f), parent);
+});
+for (const childStatus of ["paused", "cancelled", "completed", "running"]) test(`本镜 ${childStatus} 不冒充待处理恢复`, () => {
+  const f = fixture("attention", childStatus), parent = parentRow(f);
+  assert.throws(() => resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request), { code: "SHOT_CHECKPOINT_RESUME_UNAVAILABLE" });
+  assert.deepEqual(parentRow(f), parent);
+});
+for (const change of ["run", "checkpoint", "time", "foreign-shot", "keyframe-gate", "parent-assembly", "legacy-scheduler"]) {
+  test(`拒绝旧/不适用入口，原检查点全部不变：${change}`, () => {
+    const f = fixture(), request = { ...f.request }; let shotId = f.shots[2].id;
+    if (change === "run") request.runId = "prun_other";
+    if (change === "checkpoint") request.checkpointId = "spipe_other";
+    if (change === "time") request.checkpointUpdatedAt = "2020-01-01T00:00:00.000Z";
+    if (change === "foreign-shot") shotId = fixture().shots[2].id;
+    if (change === "keyframe-gate") run("UPDATE episode_shot_pipelines SET stage='keyframe-review' WHERE id=?", f.child.id);
+    if (change === "parent-assembly") run("UPDATE episode_pipelines SET stage='director-review' WHERE id=?", f.parent.id);
+    if (change === "legacy-scheduler") run("UPDATE episode_pipelines SET state_json='{}' WHERE id=?", f.parent.id);
+    const before = rows("episode_shot_pipelines"), parent = parentRow(f), jobs = rows("jobs");
+    assert.throws(() => resumeEpisodeShotPipeline(f.ep.id, shotId, request));
+    assert.deepEqual(rows("episode_shot_pipelines"), before); assert.deepEqual(parentRow(f), parent); assert.deepEqual(rows("jobs"), jobs);
+  });
+}
+test("单镜写入失败，父级唤醒和检查点一起回滚", () => {
+  const f = fixture(), parent = parentRow(f), before = rows("episode_shot_pipelines");
+  db.exec(`CREATE TRIGGER fail_single_resume BEFORE UPDATE ON episode_shot_pipelines WHEN NEW.id='${f.child.id}'
+    BEGIN SELECT RAISE(ABORT,'fixture write failure'); END`);
+  try { assert.throws(() => resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request), /fixture write failure/u); }
+  finally { db.exec("DROP TRIGGER fail_single_resume"); }
+  assert.deepEqual(parentRow(f), parent); assert.deepEqual(rows("episode_shot_pipelines"), before);
+});
+test("单镜 HTTP 入口正确记录原轮次人工介入，不创建任务且不代批", async () => {
+  const f = fixture(), before = unchangedChildren(f), jobs = rows("jobs");
+  const response = await api.request(`/episodes/${f.ep.id}/pipeline/shots/${f.shots[2].id}/resume`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: toJson(f.request),
+  });
+  assert.equal(response.status, 202); assert.equal((await response.json()).pipeline.runId, f.parent.runId);
+  assert.deepEqual(unchangedChildren(f), before); assert.deepEqual(rows("jobs"), jobs);
+  const intervention = get<{ run_id: string; outcome: string; target_type: string; target_id: string }>("SELECT * FROM automation_manual_interventions WHERE run_id=? ORDER BY created_at DESC LIMIT 1", f.parent.runId)!;
+  assert.equal(intervention.outcome, "accepted"); assert.equal(intervention.run_id, f.parent.runId);
+  assert.equal(intervention.target_type, "shot"); assert.equal(intervention.target_id, f.shots[2].id);
+});
+for (const invalid of [null, [], {}, { runId: "old" }, { runId: "r", checkpointId: "c", checkpointUpdatedAt: "t", approved: true }]) {
+  test(`HTTP 拒绝缺失版本和越权特批字段：${JSON.stringify(invalid)}`, async () => {
+    const f = fixture(), before = rows("episode_shot_pipelines"), parent = parentRow(f);
+    const response = await api.request(`/episodes/${f.ep.id}/pipeline/shots/${f.shots[2].id}/resume`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: toJson(invalid),
+    });
+    assert.equal(response.status, 400); assert.equal((await response.json()).error.code, "SHOT_CHECKPOINT_RESUME_INVALID");
+    assert.deepEqual(rows("episode_shot_pipelines"), before); assert.deepEqual(parentRow(f), parent);
+  });
+}

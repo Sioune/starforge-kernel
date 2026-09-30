@@ -16,6 +16,18 @@ test("续跑请求携带当前通道及样片模型，不只传执行方式", as
   finally { globalThis.fetch = original; }
 });
 
+test("仅继续此镜携带原轮次和检查点版本，不误调用整集续跑或传通道特批", async () => {
+  const original = globalThis.fetch;
+  const checkpoint = { runId: "prun_original", checkpointId: "spipe_original", checkpointUpdatedAt: "2026-10-01T00:00:00.000Z" };
+  globalThis.fetch = async (input, init) => {
+    assert.equal(String(input), "/api/episodes/eps_original/pipeline/shots/sht_original/resume");
+    assert.equal(init?.method, "POST"); assert.deepEqual(JSON.parse(String(init?.body)), checkpoint);
+    return Response.json({ ok: true, pipeline: { runId: checkpoint.runId } });
+  };
+  try { assert.equal((await api.resumeEpisodeShotPipeline("eps_original", "sht_original", checkpoint)).pipeline.runId, checkpoint.runId); }
+  finally { globalThis.fetch = original; }
+});
+
 test("同一路由 GET 合并，页面拥有的请求离页可取消且不影响全局读取",async()=>{
   const original=globalThis.fetch;
   const requests:Array<{signal:AbortSignal|undefined;resolve:(r:Response)=>void}>=[];

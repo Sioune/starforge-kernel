@@ -128,6 +128,7 @@ run(process.execPath, [
   "src/pipeline/review-technical-recovery.test.ts",
   "src/pipeline/reliability-stage-a.test.ts",
   "src/pipeline/shot-scheduler.test.ts",
+  "src/pipeline/shot-checkpoint-resume.test.ts",
   "src/pipeline/assembly-delivery-runtime.test.ts",
   "src/pipeline/master-render-version-recovery.test.ts",
   "src/pipeline/delivery-checkpoint-closure.test.ts",
@@ -163,6 +164,7 @@ for (const script of [
   "scripts/start-production.mjs",
   "scripts/verify-project-preferences-browser.mjs",
   "scripts/verify-media-metrics-browser.mjs",
+  "scripts/verify-shot-checkpoint-resume-browser.mjs",
 ]) {
   run(process.execPath, ["--check", script]);
 }

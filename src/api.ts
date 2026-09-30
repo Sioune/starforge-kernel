@@ -177,7 +177,7 @@ import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHea
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline,
-  keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
@@ -887,6 +887,25 @@ api.post("/episodes/:id/pipeline/resume", async (c) => {
       || coded.code === "DIRECTOR_ADVICE_PENDING" || coded.code === "PIPELINE_CHECKPOINT_BUSY"
       || coded.code === "PIPELINE_UPSTREAM_CHANGED_WITH_ACTIVE_JOB";
     return fail(c as never, conflict ? 409 : 400, coded.code ?? "PIPELINE_RESUME_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/pipeline/shots/:shotId/resume", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)
+    || ["runId", "checkpointId", "checkpointUpdatedAt"].some(key => typeof body[key] !== "string")
+    || Object.keys(body).some(key => !["runId", "checkpointId", "checkpointUpdatedAt"].includes(key)))
+    return fail(c as never, 400, "SHOT_CHECKPOINT_RESUME_INVALID", "单镜续跑须携带当前检查点，不支持修改全剧配置或人工特批");
+  try {
+    return c.json({ ok: true, pipeline: resumeEpisodeShotPipeline(episode.id, c.req.param("shotId"), {
+      runId: body.runId as string, checkpointId: body.checkpointId as string, checkpointUpdatedAt: body.checkpointUpdatedAt as string,
+    }) }, 202);
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, ["PIPELINE_NOT_FOUND", "SHOT_CHECKPOINT_NOT_FOUND"].includes(coded.code ?? "") ? 404 : 409,
+      coded.code ?? "SHOT_CHECKPOINT_RESUME_FAILED", coded.message || String(error));
   }
 });
 

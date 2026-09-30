@@ -639,6 +639,18 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
     finally { setBusy(""); }
   };
 
+  const resumeShot = async (node: NonNullable<EpisodePipeline["shotCheckpoints"]>[number]) => {
+    if (!pipeline) return;
+    setBusy(`resume-shot:${node.id}`); setError("");
+    try {
+      await api.resumeEpisodeShotPipeline(episodeId, node.shotId, {
+        runId: pipeline.runId, checkpointId: node.id, checkpointUpdatedAt: node.updatedAt,
+      });
+      pipelineResult.reload();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); pipelineResult.reload(); }
+    finally { setBusy(""); }
+  };
+
   const resetAutomation = async (mode: "current-shots" | "from-script") => {
     const fromCurrent = mode === "current-shots";
     const warning = fromCurrent
@@ -741,6 +753,11 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
               {node.recoveryIssues.map(issue => <small key={issue.key}>{issue.message}
                 {issue.nextCheckAt && ` · 下次检查 ${new Date(issue.nextCheckAt).toLocaleTimeString("zh-CN")}`}</small>)}
               {node.error && <p>{node.error.message}</p>}
+              {node.status === "attention" && ["running", "attention"].includes(pipeline.status)
+                && ["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "write-video-prompts", "generate-videos"].includes(pipeline.stage)
+                && <><button className="sm" disabled={busy !== ""} onClick={() => void resumeShot(node)}>
+                  {busy === `resume-shot:${node.id}` ? "正在接回…" : "仅继续此镜"}</button>
+                <small>保留原任务和当前流水线通道；不解除其他镜头的暂停，不代替人工特批。</small></>}
             </div>)}
           </details>}
           {pipeline.sceneContinuity && <div className="pipeline-resume-audit">

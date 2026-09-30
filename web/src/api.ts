@@ -142,6 +142,7 @@ export type EpisodePipeline = {
   activeJobId: string | null;
   shotCheckpoints?: Array<{
     id: string; shotId: string; shotCode: string; status: string; stage: string; stageLabel: string;
+    updatedAt: string;
     activeJobId: string | null; message: string; progress: number;
     error: { code: string; message: string } | null;
     dependencyWait: { shotId: string; reason: string } | null;
@@ -1068,6 +1069,8 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/pause`),
   cancelEpisodePipeline: (id: string) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/cancel`),
+  resumeEpisodeShotPipeline: (id: string, shotId: string, checkpoint: { runId: string; checkpointId: string; checkpointUpdatedAt: string }) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/resume`, checkpoint),
   resumeEpisodePipeline: (id: string, config: Partial<Pick<EpisodePipeline["config"],
     "executionMode" | "textProfileId" | "imageProfileId" | "videoProfileId" | "jimengModel">> = {}) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, config),
