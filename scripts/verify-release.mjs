@@ -52,6 +52,7 @@ run(process.execPath, [
   "src/engine/result-receipts.test.ts",
   "src/runtime/process-watchdog.test.ts",
   "src/runtime/media-work.test.ts",
+  "src/runtime/media-process-metrics.test.ts",
   "src/runtime/machine-media-resources.test.ts",
   "src/runtime/media-queue-runtime.test.ts",
   "src/runtime/fair-work-pump.test.ts",
@@ -155,6 +156,7 @@ for (const script of [
   "scripts/relocate-data-paths.mjs",
   "scripts/start-production.mjs",
   "scripts/verify-project-preferences-browser.mjs",
+  "scripts/verify-media-metrics-browser.mjs",
 ]) {
   run(process.execPath, ["--check", script]);
 }

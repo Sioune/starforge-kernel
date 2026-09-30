@@ -3,6 +3,7 @@ import { all, get, run, toJson } from "../db.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "../engine/job-business-owner.ts";
 import { birthMatches, readProcessBirth } from "../engine/process-identity.ts";
 import { mediaExecutionContext } from "./media-context.ts";
+import { beginMediaProcessTiming, interruptMediaProcessTimings } from "./media-process-metrics.ts";
 
 export type MediaWorkStatus = {
   id: string; kind: string; targetId: string; inputVersion: string;
@@ -49,9 +50,11 @@ async function interruptIfDead(row: Row): Promise<boolean> {
     catch (e) { if ((e as NodeJS.ErrnoException).code === "ESRCH") continue; return false; }
     if (birthMatches(null, child.registeredAt, await readProcessBirth(child.pid)) !== false) return false;
   }
-  return Number(run(`UPDATE media_work_runs SET status='interrupted',finished_at=?,error=?
+  const changed = Number(run(`UPDATE media_work_runs SET status='interrupted',finished_at=?,error=?
     WHERE id=? AND owner_token=? AND status='running' AND heartbeat_at=?`, new Date().toISOString(),
     "本地执行进程已结束；保留记录，由原业务检查点重接，不自动提交外部生成", row.id, row.owner_token, row.heartbeat_at).changes) > 0;
+  if (changed) interruptMediaProcessTimings(row.id, row.heartbeat_at);
+  return changed;
 }
 export async function recoverInterruptedMediaWork(): Promise<number> {
   let count = 0;
@@ -131,7 +134,8 @@ export function withMediaWork<T>(kind: string, targetId: string, inputVersion: s
     }, 500);
     heartbeat.unref();
     try {
-      const result = await mediaExecutionContext.run({ signal, assertCurrent, phase: phase => progress(phase), childStarted }, () => work(progress));
+      const result = await mediaExecutionContext.run({ signal, assertCurrent, phase: phase => progress(phase), childStarted,
+        beginProcess: (executable, units) => beginMediaProcessTiming(id, ownerToken, executable, units) }, () => work(progress));
       assertCurrent();
       run("UPDATE media_work_runs SET status='succeeded',progress=1,finished_at=?,heartbeat_at=? WHERE id=? AND owner_token=? AND status='running'",
         new Date().toISOString(), new Date().toISOString(), id, ownerToken);
@@ -142,7 +146,11 @@ export function withMediaWork<T>(kind: string, targetId: string, inputVersion: s
       run("UPDATE media_work_runs SET status=?,error=?,finished_at=?,heartbeat_at=? WHERE id=? AND owner_token=? AND status='running'",
         status, e instanceof Error ? e.message : String(e), new Date().toISOString(), new Date().toISOString(), id, ownerToken);
       throw e;
-    } finally { clearInterval(heartbeat); }
+    } finally {
+      clearInterval(heartbeat);
+      const receipt = get<{ heartbeat_at: string }>("SELECT heartbeat_at FROM media_work_runs WHERE id=? AND owner_token=?", id, ownerToken);
+      if (receipt) interruptMediaProcessTimings(id, receipt.heartbeat_at);
+    }
   })().finally(() => { active.delete(key); });
   active.set(key, promise); return promise;
 }

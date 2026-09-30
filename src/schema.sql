@@ -685,6 +685,29 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_media_work_live ON media_work_runs(work_ke
 CREATE UNIQUE INDEX IF NOT EXISTS idx_media_work_target_live ON media_work_runs(kind,target_id)
   WHERE status='running';
 CREATE INDEX IF NOT EXISTS idx_media_work_recent ON media_work_runs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_media_work_business_run ON media_work_runs
+  (CASE WHEN json_valid(business_owner_json) THEN json_extract(business_owner_json,'$.runId') END);
+
+-- One receipt per actual local process. Logical/nested media parents do not
+-- duplicate process time; old works without these receipts remain unmeasured.
+CREATE TABLE IF NOT EXISTS media_process_observations (
+  id TEXT PRIMARY KEY,
+  work_id TEXT NOT NULL REFERENCES media_work_runs(id) ON DELETE CASCADE,
+  owner_token TEXT NOT NULL,
+  run_id TEXT,
+  executable_kind TEXT NOT NULL,
+  resource_units INTEGER NOT NULL,
+  phase TEXT NOT NULL,
+  queued_at_ms INTEGER NOT NULL,
+  acquired_at_ms INTEGER,
+  started_at_ms INTEGER,
+  finished_at_ms INTEGER,
+  timing_quality TEXT NOT NULL DEFAULT 'observed'
+);
+CREATE INDEX IF NOT EXISTS idx_media_process_run ON media_process_observations(run_id,work_id);
+CREATE INDEX IF NOT EXISTS idx_media_process_work ON media_process_observations(work_id,phase);
+CREATE INDEX IF NOT EXISTS idx_media_process_active ON media_process_observations(phase,work_id)
+  WHERE finished_at_ms IS NULL;
 
 -- A full semantic asset inventory's confirmed story/reference basis, not a quality pass.
 CREATE TABLE IF NOT EXISTS shot_asset_coverage (

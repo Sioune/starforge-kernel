@@ -14,6 +14,8 @@ type ExecutionMetrics = {
   observedAt: string; unattendedCompletionRate: number | null;
   completion: { eligible: number; unattended: number; assisted: number; notDelivered: number };
   interventions: Array<{ action: string; outcome: string; count: number }>;
+  mediaProcessTime?: { processes: number; boundedProcesses: number; unmeasuredWorks: number;
+    resourceWaitMs: number; startupMs: number; executionMs: number };
 };
 
 /** Historical aggregation is an explicit read, never part of the five-second
@@ -48,6 +50,12 @@ function ExecutionMetricsPanel({ dramaId }: { dramaId?: string }) {
         <p>无人介入完成率：{metrics.unattendedCompletionRate === null ? "暂无完整样本" : `${(metrics.unattendedCompletionRate * 100).toFixed(1)}%`}
           {` · 无人介入交付 ${metrics.completion.unattended} / 已结束完整运行 ${metrics.completion.eligible}`}</p>
         <p>介入后交付 {metrics.completion.assisted} · 尚未交付的结束运行 {metrics.completion.notDelivered}</p>
+        {metrics.mediaProcessTime && <>
+          <p>本地媒体进程：{metrics.mediaProcessTime.processes} 次 · 整机资源排队 {(metrics.mediaProcessTime.resourceWaitMs / 1000).toFixed(1)} 秒
+            {` · 启动准备 ${(metrics.mediaProcessTime.startupMs / 1000).toFixed(1)} 秒 · 实际进程执行 ${(metrics.mediaProcessTime.executionMs / 1000).toFixed(1)} 秒`}</p>
+          <small>仅统计本范围自动化归属的进程回执；并发进程时间累计，不是整集耗时或 CPU 时间。
+            {` ${metrics.mediaProcessTime.boundedProcesses} 次为中断/心跳过期后的已观察下界；${metrics.mediaProcessTime.unmeasuredWorks} 项没有进程测量证据，不补算历史耗时。`}</small>
+        </>}
         <small>仅统计新口径完整记录的一站到底运行；失败、取消计入分母。旧记录、分段模式、单独总装和进行中运行不混算。
           首次启动不算介入；中途改稿、换素材、特批、改配置、暂停或续跑等 API 处理尝试计入，拒绝和未结案也保留。
           不覆盖直接改库等未接入记录的操作。</small>

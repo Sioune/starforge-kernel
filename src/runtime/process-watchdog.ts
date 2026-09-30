@@ -26,10 +26,13 @@ export async function runObservedProcess(executable: string, args: string[], opt
   const units = options.resourceUnits ?? mediaProcessUnits(executable);
   context?.assertCurrent();
   if (units) context?.phase("waiting_resource");
-  const release = await acquireMediaResources(units, signal);
+  const timing = context?.beginProcess?.(executable, units);
+  let release: Awaited<ReturnType<typeof acquireMediaResources>> | undefined;
   try {
+    release = await acquireMediaResources(units, signal);
+    timing?.acquired();
     context?.assertCurrent();
-    if (units) context?.phase("processing");
+    context?.phase("starting_process");
     options = { ...options, signal };
     await release.beginSpawn();
     context?.assertCurrent();
@@ -40,7 +43,7 @@ export async function runObservedProcess(executable: string, args: string[], opt
     let lastOutputAt = Date.now();
     let failure: Error | undefined;
     let releaseChild = () => {};
-    try { if (child.pid) { release.childStarted(child.pid); if (context) releaseChild = context.childStarted(child.pid); } }
+    try { if (child.pid) { release!.childStarted(child.pid); timing?.started(); if (context) releaseChild = context.childStarted(child.pid); context?.phase("processing"); } }
     catch (e) { failure = e instanceof Error ? e : new Error(String(e)); child.kill("SIGKILL"); }
     const terminate = (code: ProcessWatchdogError["code"], message: string) => {
       if (failure) return;
@@ -79,15 +82,22 @@ export async function runObservedProcess(executable: string, args: string[], opt
     child.once("error", (error) => { failure ??= error; });
     child.once("close", (code) => {
       cleanup();
-      release.childExited();
+      release!.childExited();
       releaseChild();
+      try {
+        timing?.finished(failure && /CANCELLED|PAUSED|SUPERSEDED/u.test((failure as { code?: string }).code ?? "")
+          ? "cancelled" : failure || code !== 0 ? "failed" : "succeeded");
+      } catch (error) { failure ??= error instanceof Error ? error : new Error(String(error)); }
       if (failure) reject(failure);
       else if (code === 0) resolve();
       else reject(new Error(stderr.trim().split("\n").slice(-6).join(" ") || `媒体进程退出码 ${code}`));
     });
     });
     context?.assertCurrent();
-  } finally { release(); }
+  } catch (error) {
+    timing?.finished(signal?.aborted || /CANCELLED|PAUSED|SUPERSEDED/u.test((error as { code?: string }).code ?? "") ? "cancelled" : "failed");
+    throw error;
+  } finally { release?.(); }
 }
 
 export async function captureObservedProcess(executable: string, args: string[], options: {

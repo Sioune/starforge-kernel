@@ -1,5 +1,6 @@
 import { all, db, fromJson, get, run, toJson } from "../db.ts";
 import type { RecoveryIssue } from "./recovery-policy.ts";
+import { mediaProcessTimingSnapshot } from "../runtime/media-process-metrics.ts";
 
 export type ObservedPipeline = {
   id: string; episode_id: string; run_id: string; status: string; stage: string;
@@ -11,7 +12,7 @@ type State = { dependencyWait?: unknown; activeRecoveryKey?: string; recoveryIss
   deliveryQc?: { masterReady?: boolean; subtitleReady?: boolean; subtitleStale?: boolean } };
 export type WaitCategory = "executing" | "scheduler" | "job-queue" | "provider" | "platform-result" | "dependency"
   | "technical-recovery" | "content-repair" | "manual-decision" | "manual-pause" | "quality-checkpoint"
-  | "local-render-queue" | "local-render" | "child-work" | "closed";
+  | "local-render-queue" | "media-resource-queue" | "media-process-startup" | "local-render" | "child-work" | "closed";
 type WaitRow = { run_id: string; target_key: string; level: string; category: WaitCategory; since_at: string; totals_json: string };
 const stateOf = (row: ObservedPipeline) => fromJson<State>(row.state_json, {});
 const terminal = (status: string) => ["completed", "cancelled", "failed", "superseded"].includes(status);
@@ -29,6 +30,21 @@ function waitCategory(row: ObservedPipeline, state: State, hint?: WaitCategory):
     if (issue.category === "submitted-result") return "platform-result";
     if (issue.category === "content") return "content-repair";
   }
+  const processes = get<{ executing: number; waiting: number; starting: number }>(`
+    SELECT COALESCE(SUM(p.phase='executing'),0) executing,
+      COALESCE(SUM(p.phase='waiting-resource'),0) waiting,
+      COALESCE(SUM(p.phase='starting-process'),0) starting
+    FROM media_process_observations p JOIN media_work_runs w ON w.id=p.work_id
+    WHERE p.run_id=? AND p.finished_at_ms IS NULL AND w.status='running'
+      AND p.owner_token=w.owner_token
+      AND CASE WHEN json_valid(w.business_owner_json) THEN json_extract(w.business_owner_json,'$.pipelineId') END=?
+      AND CASE WHEN json_valid(w.business_owner_json) THEN json_extract(w.business_owner_json,'$.shotNodeId') END IS ?`,
+    row.run_id, row.parent_pipeline_id ?? row.id, row.scope_shot_id ? row.id : null)!;
+  // Actual process receipts take precedence over a logical task marked running.
+  // A child process is not also charged to its parent episode's target interval.
+  if (processes.executing) return "local-render";
+  if (processes.waiting) return "media-resource-queue";
+  if (processes.starting) return "media-process-startup";
   if (row.active_job_id) {
     const job = get<{ status: string; capability: string; remote_task_id: string | null }>(
       "SELECT status,capability,remote_task_id FROM jobs WHERE id=?", row.active_job_id);
@@ -138,14 +154,24 @@ export function executionMetricsSnapshot(dramaId?: string, now = Date.now()) {
       COALESCE(SUM(delivered=0),0) notDelivered
     FROM automation_run_observations r WHERE coverage='from-start' AND observation_version>=2
       AND run_scope='production' AND execution_mode='end-to-end' AND finished_at IS NOT NULL ${dramaId ? "AND r.drama_id=?" : ""}`, ...args)!;
-  for (const row of all<WaitRow>(`SELECT x.* FROM automation_wait_observations x
-    JOIN automation_run_observations r ON r.run_id=x.run_id ${filter}`, ...args)) {
-    const total = waits[row.level] ??= {};
-    for (const [key, ms] of Object.entries(fromJson<Record<string, number>>(row.totals_json, {}))) total[key] = (total[key] ?? 0) + ms;
-    if (row.category !== "closed") total[row.category] = (total[row.category] ?? 0) + Math.max(0, now - Date.parse(row.since_at));
+  // SQL returns one aggregate per level/category, not every historical target and
+  // JSON payload to the API event loop. The run_id/drama indexes scope the joins.
+  for (const row of all<{ level: string; category: string; ms: number }>(`
+    SELECT x.level,t.key category,SUM(MAX(0,t.value)) ms
+    FROM automation_run_observations r JOIN automation_wait_observations x ON x.run_id=r.run_id
+    JOIN json_each(CASE WHEN json_valid(x.totals_json) THEN x.totals_json ELSE '{}' END) t
+    WHERE t.type IN ('integer','real') ${dramaId ? "AND r.drama_id=?" : ""} GROUP BY x.level,t.key`, ...args)) {
+    (waits[row.level] ??= {})[row.category] = row.ms;
+  }
+  for (const row of all<{ level: string; category: string; ms: number }>(`
+    SELECT x.level,x.category,SUM(MAX(0,?-COALESCE(CAST(unixepoch(x.since_at,'subsec')*1000 AS INTEGER),?))) ms
+    FROM automation_run_observations r JOIN automation_wait_observations x ON x.run_id=r.run_id
+    WHERE x.category<>'closed' ${dramaId ? "AND r.drama_id=?" : ""} GROUP BY x.level,x.category`, now, now, ...args)) {
+    const total = waits[row.level] ??= {}; total[row.category] = (total[row.category] ?? 0) + row.ms;
   }
   return { version: 2, observedAt: new Date(now).toISOString(), runs, recoveries, manualControls, interventions, targetTimeMs: waits,
     completion, unattendedCompletionRate: completion.eligible ? completion.unattended / completion.eligible : null,
+    mediaProcessTime: mediaProcessTimingSnapshot(dramaId, now),
     coverage: "Version 2 from-start, ended end-to-end production runs only. Initial start excluded; human API handling attempts (including rejected/pending), not passive reads/callbacks, disqualify unattended delivery. Direct database edits and external uninstrumented writers are not covered. Historical/partial/staged/assembly-only/in-progress runs excluded.",
     timeBasis: "Observed category intervals, including service downtime. Shot times are summed target-time, not episode wall-time; episode and shot levels must not be added." };
 }
