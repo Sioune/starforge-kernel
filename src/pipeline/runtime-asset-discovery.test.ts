@@ -11,7 +11,7 @@ const { db, get, all, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot } = await import("../domain.ts");
 const { createAssetItem, listAssetItems, getAssetItem } = await import("../assets/asset-items.ts");
 const { listShotAssetRefs, addShotAssetRef } = await import("../assets/shot-refs.ts");
-const { assetDiscoveryInput, parseAssetDiscovery, assetDiscoveryPlan, assetDiscoveryRequest, assetDiscoveryRetryRequest } = await import("../assets/runtime-asset-discovery.ts");
+const { assetDiscoveryInput, parseAssetDiscovery, assetDiscoveryPlan, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest } = await import("../assets/runtime-asset-discovery.ts");
 test("asset discovery request uses a Codex-valid strict output schema including corrections", () => {
   const request = assetDiscoveryRequest({ shotId: "schema-test", episodeId: "schema-test", inputSignature: "v1",
     episodeSignature: "v1", confirmed: "空景", trigger: "完整清点", library: [], purpose: "inventory" });
@@ -78,6 +78,135 @@ function due(row: ReturnType<typeof checkpoint>) {
 function count(shotId: string, capability = "text") {
   return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
 }
+
+test("资产分析原请求可跨无关库进度和本镜准备进度复用，但不丢失原快照", () => {
+  const f = fixture("清禾", true);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  const original = assetDiscoveryInput(f.shot.id, "全量清点", "inventory");
+  const request = assetDiscoveryRequest(original);
+  const current = { ...original, episodeSignature: "其他镜头已准备",
+    mounted: original.mounted!.map(item => ({ ...item, ready: true })),
+    library: original.library.map(item => ({ ...item, status: "generated" })) };
+  assert.deepEqual(assetDiscoveryReceiptInput(request, current), JSON.parse(JSON.stringify(original)));
+  assert.deepEqual(assetDiscoveryReceiptInput(request, original), JSON.parse(JSON.stringify(original)));
+});
+
+for (const change of ["shot", "episode", "signature", "story", "trigger", "purpose", "mount", "scene", "formal"] as const)
+test(`资产分析原请求不能跨 ${change} 来源复用`, () => {
+  const f = fixture("清禾", true);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  const original = assetDiscoveryInput(f.shot.id, "全量清点", "inventory");
+  const changed = structuredClone(original);
+  if (change === "shot") changed.shotId = "other-shot";
+  if (change === "episode") changed.episodeId = "other-episode";
+  if (change === "signature") changed.inputSignature = "other-input";
+  if (change === "story") changed.confirmed = "另一个确认剧情";
+  if (change === "trigger") changed.trigger = "不同缺口";
+  if (change === "purpose") changed.purpose = "repair";
+  if (change === "mount") changed.mounted![0]!.itemId = "another-identity";
+  if (change === "scene") changed.scene = { shotId: f.shot.id, previousShotId: "other", signature: "v2",
+    relation: "continuous", current: original.confirmed, previous: "另一镜", candidates: [] };
+  if (change === "formal") changed.formal = { visualAvailable: false, candidate: { id: "different", path: "other", version: "v2" }, assets: [] };
+  assert.equal(assetDiscoveryReceiptInput(assetDiscoveryRequest(original), changed), undefined);
+});
+
+test("资产分析回执的原格式、任务角色、签名和参考图必须精确匹配", () => {
+  const input = assetDiscoveryInput(fixture().shot.id, "全量清点", "inventory");
+  const request = assetDiscoveryRequest(input);
+  for (const wrong of [
+    { ...request, prompt: "伪造前缀\n" + request.prompt },
+    { ...request, prompt: request.prompt.slice(0, -2) },
+    { ...request, prompt: request.prompt.replace(JSON.stringify(input), "{invalid}") },
+    { ...request, referenceImages: [{ role: "reference", path: "other.png" }] },
+    { ...request, options: { ...request.options, taskRole: "keyframe-prompt-writing" } },
+    { ...request, options: { ...request.options, assetDiscoverySignature: "another" } },
+  ]) assert.equal(assetDiscoveryReceiptInput(wrong, input), undefined);
+});
+
+test("同一清点任务幂等复用时固定原输入，无关太监资产进度不新增分析或付费任务", async () => {
+  const f = fixture("清禾", true);
+  const unrelated = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "UNRELATED", entityName: "太监",
+    itemType: "identity-face", title: "太监" });
+  await step(); const original = checkpoint(f.episode.id);
+  const jobBefore = get<any>("SELECT * FROM jobs WHERE id=?", original.active_job_id);
+  run("UPDATE asset_items SET status='generated' WHERE id=?", unrelated.id);
+  // A lost pending pointer/start-before-checkpoint crash reconnects the same job.
+  run(`UPDATE ${original.table} SET active_job_id=NULL,state_json='{}' WHERE id=?`, original.id);
+  await step(); let row = checkpoint(f.episode.id);
+  assert.equal(row.active_job_id, original.active_job_id);
+  assert.deepEqual(row.state.assetDiscovery.input, original.state.assetDiscovery.input);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", row.active_job_id), jobBefore);
+  assert.equal(count(f.shot.id), 1); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+  finish(row.active_job_id, report(f.name, f.prompt)); await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.stage, "prepare-assets"); assert.equal(assetCoverageBasis(f.shot.id), "current");
+  assert.equal(getAssetItem(unrelated.id)!.status, "generated");
+});
+
+test("旧检查点误存新库快照时接回原成功回执，不重提、不批准草稿、不清空内容预算", async () => {
+  const f = fixture("清禾", true);
+  const unrelated = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "UNRELATED", entityName: "太监",
+    itemType: "identity-face", title: "太监" });
+  await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, report(f.name, f.prompt));
+  const jobBefore = get<any>("SELECT * FROM jobs WHERE id=?", row.active_job_id);
+  run("UPDATE asset_items SET status='generated' WHERE id=?", unrelated.id);
+  row.state.assetDiscovery.input = assetDiscoveryInput(f.shot.id, row.state.assetDiscovery.input.trigger, "inventory");
+  const attempts = { [f.shot.id]: { inputSignature: "keep-content-history", attempts: 2, lastError: "原剧情错误" } };
+  row.state.keyframeRemediationAttempts = attempts;
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "running"); assert.equal(row.state.assetDiscovery, undefined);
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+  assert.deepEqual(row.state.keyframeRemediationAttempts, attempts);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", jobBefore.id), jobBefore);
+  assert.equal(count(f.shot.id), 1); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+  assert.ok(listAssetItems({ dramaId: f.drama.id }).filter(item => item.id !== unrelated.id).every(item => item.status === "draft"));
+});
+
+test("固定传输回执后仍用当前别名校验，不拿原库快照绕过名称来源检查", async () => {
+  const f = fixture("患者", true);
+  for (const item of listAssetItems({ dramaId: f.drama.id }))
+    run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { aliases: ["病人"] } }), item.id);
+  run("UPDATE shots SET prompt='病人走进客舱' WHERE id=?", f.shot.id);
+  await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, report("患者", "病人走进客舱"));
+  const jobBefore = get<any>("SELECT * FROM jobs WHERE id=?", row.active_job_id);
+  for (const item of listAssetItems({ dramaId: f.drama.id })) run("UPDATE asset_items SET spec_json='{}' WHERE id=?", item.id);
+  row.state.assetDiscovery.input = assetDiscoveryInput(f.shot.id, row.state.assetDiscovery.input.trigger, "inventory");
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.state.assetDiscovery.invalidJobId, jobBefore.id);
+  assert.equal(row.state.recoveryIssues[row.state.activeRecoveryKey].code, "ASSET_DISCOVERY_INVALID");
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0); assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", jobBefore.id), jobBefore);
+  assert.equal(count(f.shot.id), 1); assert.equal(count(f.shot.id, "image"), 0);
+});
+
+for (const change of ["run", "node"] as const) test(`冻结原请求也不接回其他 ${change} 的成功回执`, async () => {
+  const f = fixture(); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, report(f.name, f.prompt));
+  const request = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id).input_json);
+  request.options.pipelineOwner[change === "run" ? "runId" : "shotNodeId"] = "foreign";
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), row.active_job_id);
+  const jobBefore = get<any>("SELECT * FROM jobs WHERE id=?", row.active_job_id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(JSON.parse(row.error_json).code, "ASSET_DISCOVERY_RECEIPT_MISMATCH");
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown"); assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", jobBefore.id), jobBefore);
+  assert.equal(count(f.shot.id), 1); assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("旧请求快照修复不唤醒暂停的镜头", async () => {
+  const f = fixture(); await step(); const row = checkpoint(f.episode.id);
+  finish(row.active_job_id, report(f.name, f.prompt));
+  row.state.assetDiscovery.input.library = [];
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  pauseEpisodePipeline(f.episode.id);
+  const before = get<any>(`SELECT * FROM ${row.table} WHERE id=?`, row.id);
+  await step();
+  assert.deepEqual(get(`SELECT * FROM ${row.table} WHERE id=?`, row.id), before);
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown"); assert.equal(count(f.shot.id), 1);
+});
 
 for (const approved of [true, false]) test(`current-shot short names require an independent mounted evidence receipt: ${approved}`, async () => {
   const f = fixture("空景");

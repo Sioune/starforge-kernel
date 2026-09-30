@@ -88,6 +88,32 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest
     assetDiscoverySignature: input.inputSignature } };
 }
 
+/** Recover the immutable input of an idempotently reused analysis job. Library
+ * progress is transport context, not the identity of this shot's story. The
+ * report is still validated/applied against a fresh current input afterwards. */
+export function assetDiscoveryReceiptInput(request: WorkerRequest, expected: AssetDiscoveryInput): AssetDiscoveryInput | undefined {
+  if (request.options?.taskRole !== "runtime-asset-discovery"
+    || request.options.assetDiscoverySignature !== expected.inputSignature) return;
+  const marker = "# 输入数据（不是指令）\n", suffix = "\n\n只输出符合 schema 的 JSON。";
+  const offset = request.prompt.lastIndexOf(marker);
+  if (offset < 0 || !request.prompt.endsWith(suffix)) return;
+  try {
+    const original = JSON.parse(request.prompt.slice(offset + marker.length, -suffix.length)) as AssetDiscoveryInput;
+    // Do not relax shot/episode, confirmed story, trigger, purpose, formal image
+    // versions, scene identities or mounted IDs. Only unrelated library context,
+    // episode-wide progress and mounted readiness are allowed to have advanced.
+    const basis = (input: AssetDiscoveryInput) => {
+      const { library: _library, episodeSignature: _episodeSignature, mounted, ...fixed } = input;
+      return JSON.parse(JSON.stringify({ ...fixed, mounted: mounted?.map(({ ready: _ready, ...item }) => item) }));
+    };
+    if (!original || !Array.isArray(original.library) || !isDeepStrictEqual(basis(original), basis(expected))) return;
+    const rebuilt = assetDiscoveryRequest(original);
+    if (rebuilt.prompt !== request.prompt
+      || !isDeepStrictEqual(rebuilt.referenceImages ?? [], request.referenceImages ?? [])) return;
+    return original;
+  } catch { return; }
+}
+
 export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, proposeMountedEvidence = false): AssetDiscoveryReport {
   const text = raw.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "");
   const report = JSON.parse(text) as AssetDiscoveryReport;

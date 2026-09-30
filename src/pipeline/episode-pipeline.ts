@@ -62,7 +62,7 @@ import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/r
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
 import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts";
-import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
+import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
 import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scene-asset-binding.ts";
 import { mountedEvidenceAuditRequest, needsMountedEvidenceAudit, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
@@ -1922,14 +1922,17 @@ function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineCon
   const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: config.textProfileId,
     request: assetDiscoveryRequest(input), idempotencyKey: `${lineage}${input.inputSignature}:${config.textProfileId}:${invalidated}` });
   if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+  const execution = getJobExecution(created.job.id);
+  const originalInput = execution && assetDiscoveryReceiptInput(execution.request, input);
+  if (!originalInput) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产清点原请求与当前确认分镜不匹配；没有重复提交或套用其他结果", false);
   updatePipeline(row, { activeJobId: created.job.id, state: { ...clearActiveState(row, pipelineState(row)),
-    activeAction: "asset-discovery", activeTargetId: shot.id, assetDiscovery: { input } },
+    activeAction: "asset-discovery", activeTargetId: shot.id, assetDiscovery: { input: originalInput } },
     message: `${shot.code} 正在按确认剧情重新发现缺失实体并核对已有草稿；先核验来源，不提交分镜付费生成` });
 }
 
 function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   let state = pipelineState(row);
-  const pending = state.assetDiscovery;
+  let pending = state.assetDiscovery;
   if (!pending) return;
   const shot = getShot(pending.input.shotId);
   const selected = shot && usableSelectedAsset(shot.id, "image");
@@ -1947,6 +1950,11 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   }
   const execution = row.active_job_id ? getJobExecution(row.active_job_id) : undefined;
   if (!execution) throw new PipelineApiError("ASSET_DISCOVERY_JOB_MISSING", "缺口分析任务不存在，保留检查点等待核对", false);
+  const owner = execution.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
+    || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
+    || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined))
+    throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执不属于本镜当前流水线代次；保留检查点，不套用其他任务结果", false);
   if (execution.job.status === "queued" || execution.job.status === "running") return;
   // Old runner receipts may omit retryable. This exact, known schema defect is
   // repairable even then; only a running checkpoint may dispatch its replacement.
@@ -1964,6 +1972,19 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   }
   if (execution.job.status !== "succeeded") throw new PipelineApiError(execution.job.error?.code ?? "ASSET_DISCOVERY_FAILED",
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
+  if (!pending.proposal) {
+    const originalInput = assetDiscoveryReceiptInput(execution.request, currentInput);
+    if (!originalInput) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
+    if (toJson(originalInput) !== toJson(pending.input)) {
+      // Older checkpoints reconstructed mutable library state after createJob
+      // returned an existing job. Repair only the transport snapshot; no job,
+      // plot, budget, asset approval or quality result is changed here.
+      pending = { ...pending, input: originalInput };
+      state = { ...state, assetDiscovery: pending };
+      updatePipeline(row, { state });
+      row = reloadPipeline(row)!;
+    }
+  }
   const expectedRequest = pending.proposal
     ? pending.proposal.decision === "correct-asset"
       ? formalCorrectionAuditRequest(pending.input.formal!, pending.proposal.corrections!)
@@ -2050,7 +2071,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       idempotencyKey: `scene-asset-binding-audit:${row.run_id}:${execution.job.id}` });
     if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
     updatePipeline(row, { activeJobId: created.job.id, state: { ...state,
-      assetDiscovery: { ...pending, proposal: report, proposalJobId: execution.job.id } },
+      assetDiscovery: { ...pending, input: currentInput, proposal: report, proposalJobId: execution.job.id } },
       message: `${shot.code} 正在独立核验邻镜实体 ID 与本镜称呼；只做局部复用，不合并全剧别名，不重复生图` }); return;
   }
   if (report.decision === "correct-asset") {
@@ -2060,7 +2081,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
         idempotencyKey: `formal-asset-audit:${row.run_id}:${execution.job.id}` });
       if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
       updatePipeline(row, { activeJobId: created.job.id, state: { ...state,
-        assetDiscovery: { ...pending, proposal: report, proposalJobId: execution.job.id } },
+        assetDiscovery: { ...pending, input: currentInput, proposal: report, proposalJobId: execution.job.id } },
         message: `${shot.code} 已提出正式资产纠形，正在对照原图独立复核；尚未新建或生成资产` }); return;
     }
     // Variant creation, scoped mounts and the return checkpoint commit together.
