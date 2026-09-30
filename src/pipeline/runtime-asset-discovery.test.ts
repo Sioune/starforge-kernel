@@ -19,6 +19,7 @@ test("asset discovery request uses a Codex-valid strict output schema including 
   const schema = request.options!.codexOutputSchema as { required: readonly string[] };
   assert.ok(schema.required.includes("corrections"));
 });
+const { sceneBindingAuditRequest } = await import("../assets/scene-asset-binding.ts");
 const { applyEpisodeMounting, planEpisodeMountingFromOutput } = await import("../assets/asset-mounting.ts");
 const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { createJob } = await import("../engine/runner.ts");
@@ -74,6 +75,62 @@ function due(row: ReturnType<typeof checkpoint>) {
 function count(shotId: string, capability = "text") {
   return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
 }
+
+async function scenePipelineFixture() {
+  const f = fixture("空地");
+  const first = "人群让出的空地位于客舱中，林见星面朝段魁，石砾在她侧前半步处。";
+  const current = "空地位于客舱中，林见星面朝段魁，石砾在她侧前半步处。";
+  const previous = createShot({ episodeId: f.episode.id, ord: 0, code: "SH000", title: "邻镜建立", prompt: first,
+    specJson: toJson({ firstFrame: first, lastFrame: first }) });
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", current, toJson({ firstFrame: current, lastFrame: current }), f.shot.id);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "location", entityCode: "SPACE", entityName: "人群让出的空地",
+    itemType: "location-master", title: "人群让出的空地" });
+  addShotAssetRef({ shotId: previous.id, itemId: item.id });
+  const own = () => { const row = get<any>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", f.shot.id)!;
+    return { ...row, table: "episode_shot_pipelines", state: JSON.parse(row.state_json) }; };
+  for (let i = 0; i < 5; i++) { await step(); run("UPDATE episode_shot_pipelines SET status='paused' WHERE scope_shot_id=?", previous.id);
+    if (get<any>("SELECT active_job_id FROM episode_shot_pipelines WHERE scope_shot_id=?", f.shot.id)?.active_job_id) break; }
+  const row = own(); assert.ok(row.state.assetDiscovery.input.scene);
+  const proposal = { decision: "mount", reason: "本镜简称指向邻镜已确认位置", corrections: [],
+    bindings: [{ kind: "location", mention: "空地", itemIds: [item.id], sourceQuote: first, reason: "同一对峙站位中的场景简称" }],
+    entities: [{ kind: "location", name: "空地", quote: current, visual: "沿用原空间", reason: "本镜可见" }] };
+  finish(row.active_job_id, proposal); await step();
+  const pending = own(); assert.ok(pending.state.assetDiscovery.proposalJobId);
+  const auditRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", pending.active_job_id).input_json);
+  assert.equal(auditRequest.options.taskRole, "scene-asset-binding-audit");
+  assert.equal(auditRequest.prompt, sceneBindingAuditRequest(pending.state.assetDiscovery.input.scene, proposal.bindings as any).prompt);
+  const audit = (approved = true) => ({ approved, reason: approved ? "两镜实际位置关系一致" : "无法确定是否另一处空地",
+    checks: [{ kind: "location", mention: "空地", valid: approved, evidence: "均在客舱中，林见星面对段魁、石砾在她侧前半步，位置关系未改变。" }] });
+  return { ...f, previous, item, own, proposal, pending, audit };
+}
+test("流水线局部绑定审核超时接回同一提案，通过后原 ID 挂载并进入准备，不重复造资产", async () => {
+  const f = await scenePipelineFixture();
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", retryable: true, message: "原独立复核超时" }), f.pending.active_job_id);
+  await step(); let row = f.own(); due(row); await step(); row = f.own();
+  assert.notEqual(row.active_job_id, f.pending.active_job_id);
+  assert.deepEqual(row.state.assetDiscovery.proposal, f.proposal);
+  assert.equal(row.state.assetDiscovery.proposalJobId, f.pending.state.assetDiscovery.proposalJobId);
+  finish(row.active_job_id, f.audit()); await step(); row = f.own();
+  assert.equal(row.stage, "prepare-assets"); assert.equal(row.state.assetDiscovery, undefined);
+  assert.equal(listShotAssetRefs(f.shot.id)[0]!.itemId, f.item.id);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1); assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(assetCoverageBasis(f.shot.id), "current");
+});
+test("局部绑定复核否决不会偷偷补建替代场景或批准草稿", async () => {
+  const f = await scenePipelineFixture(); finish(f.pending.active_job_id, f.audit(false)); await step();
+  const row = f.own(); assert.equal(row.status, "attention"); assert.equal(JSON.parse(row.error_json).code, "ASSET_DISCOVERY_DECISION");
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
+  assert.equal(getAssetItem(f.item.id)!.status, "draft"); assert.equal(count(f.shot.id, "image"), 0);
+});
+test("绑定独立复核暂停不写回，恢复后邻镜改稿隔离迟到结论", async () => {
+  const f = await scenePipelineFixture(); run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+  finish(f.pending.active_job_id, f.audit()); await step(); assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  run("UPDATE shots SET prompt='新时空另一个客舱' WHERE id=?", f.previous.id);
+  run("UPDATE episode_pipelines SET status='running' WHERE episode_id=?", f.episode.id); await step();
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0); assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(f.own().state.assetDiscovery, undefined);
+});
 
 test("旧模型不支持错误保留资产分析原检查点，不误报准备耗尽、不扣内容预算", async () => {
   const f = fixture("小满", true); await step();

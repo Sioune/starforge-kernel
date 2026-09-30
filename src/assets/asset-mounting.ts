@@ -6,7 +6,8 @@ import {
   type AssetCategory, type AssetItem, type AssetItemType, type AssetKind,
 } from "./asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs } from "./shot-refs.ts";
-import { getEpisode, getShot, listShots, type Shot } from "../domain.ts";
+import { getEpisode, getShot, listShots, updateShot, type Shot } from "../domain.ts";
+import { assertSceneBindingApproval, type SceneBindingApproval } from "./scene-asset-binding.ts";
 import { readAssetContinuity, resolveRegisteredEntityName, unresolvedPossibleRoleAlias } from "./continuity-contract.ts";
 import { recordAssetCoverageBasis } from "./asset-coverage-basis.ts";
 
@@ -86,6 +87,7 @@ export type EpisodeMountPlan = {
   episodeId: string;
   /** Runtime delta repairs are not a complete semantic inventory. */
   coverageScope?: "complete" | "delta";
+  sceneBindingApproval?: SceneBindingApproval;
   inputSignature?: string;
   episodeCode: string;
   episodeTitle: string;
@@ -644,6 +646,14 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
       mountingFailure("MOUNTING_SHOT_MISMATCH", "方案包含不属于本集的分镜；没有写入任何资产。");
     }
   }
+  if (plan.sceneBindingApproval) {
+    assertSceneBindingApproval(plan.sceneBindingApproval);
+    if (plan.shots.length !== 1 || plan.shots[0]!.shotId !== plan.sceneBindingApproval.context.shotId)
+      mountingFailure("SCENE_BINDING_SCOPE_MISMATCH", "局部实体绑定只能应用于原分镜。");
+    for (const binding of plan.sceneBindingApproval.bindings) for (const id of binding.itemIds)
+      if (!plan.shots[0]!.entities.some(e => e.kind === binding.kind && e.matchedItemId === id && !e.needsCreate))
+        mountingFailure("SCENE_BINDING_PLAN_MISMATCH", "绑定与实际挂载方案不一致。");
+  }
   const currentLibrary = listAssetItems({ dramaId: episode.dramaId });
   const normalize = (value: string) => value.replace(/\s+/g, "").trim();
   for (const entity of plan.shots.flatMap(shot => shot.entities)) {
@@ -765,6 +775,11 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
     }
   }
 
+  if (plan.sceneBindingApproval && !skipped.length) {
+    const shot = getShot(plan.sceneBindingApproval.context.shotId)!;
+    const spec = JSON.parse(shot.specJson || "{}");
+    updateShot(shot.id, { specJson: JSON.stringify({ ...spec, sceneAssetBinding: plan.sceneBindingApproval }) });
+  }
   if (plan.coverageScope !== "delta" && !skipped.length)
     for (const shot of plan.shots) recordAssetCoverageBasis(shot.shotId, "mounting-plan");
   return { createdItems: createdByKey.size, addedRefs, createdUids, skipped };

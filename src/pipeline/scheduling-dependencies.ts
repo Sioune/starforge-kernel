@@ -5,6 +5,7 @@ import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { keyframeQcEvidenceDependencies } from "../shots/keyframe-image-qc.ts";
 import { sceneRelation } from "../shots/scene-continuity.ts";
 import { propCheckpointEvidenceSource } from "../shots/prop-continuity.ts";
+import { sceneBindingDependencies } from "../assets/scene-asset-binding.ts";
 
 /** Only selected media, actual entity anchors and actual predecessor evidence. Collection
  * tokens cover new anchors and reordering; unrelated same-drama progress is not a dependency. */
@@ -36,6 +37,7 @@ function continuityGraph() {
     const shot = getShot(shotId);
     if (!shot) return undefined;
     keys.add(`row:episodes:${shot.episodeId}`);
+    add(sceneBindingDependencies(shotId));
     for (const ref of listShotAssetRefs(shot.id)) {
       keys.add(`item:${ref.itemId}`);
       if (ref.resolvedAssetId) keys.add(`row:assets:${ref.resolvedAssetId}`);

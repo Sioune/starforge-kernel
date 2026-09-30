@@ -27,6 +27,24 @@ export function installInputRevision(db: DatabaseSync): void {
       AFTER ${event} ON jobs WHEN ${relevant} ${changed}
       BEGIN UPDATE scheduling_input_revision SET version=version+1 WHERE id=1; END;`);
   }
+  // Scene-local aliases depend on an exact independent text receipt, unlike
+  // ordinary text work. Revoke/replace/delete that proof immediately, without
+  // subscribing every shot to all text jobs or their queue heartbeats.
+  for (const event of ["INSERT", "UPDATE", "DELETE"]) {
+    const rows = event === "UPDATE" ? ["OLD", "NEW"] : [event === "DELETE" ? "OLD" : "NEW"];
+    const proof = rows.map(row => `(${row}.capability='text' AND CASE WHEN json_valid(${row}.input_json)
+      THEN json_extract(${row}.input_json,'$.options.taskRole')='scene-asset-binding-audit' ELSE 0 END)`).join(" OR ");
+    const changed = event === "UPDATE" ? ` AND (${["id", "status", "input_json", "output_json", "target_type", "target_id", "capability"]
+      .map(field => `NEW.${field} IS NOT OLD.${field}`).join(" OR ")})` : "";
+    db.exec(`CREATE TRIGGER IF NOT EXISTS scene_binding_audit_revision_v1_${event.toLowerCase()}
+      AFTER ${event} ON jobs WHEN (${proof})${changed} BEGIN
+        INSERT INTO scheduling_scope_revision(scope,version)
+        SELECT DISTINCT scope,1 FROM (${rows.map(row => `SELECT 'row:jobs:' || ${row}.id AS scope`).join(" UNION ALL ")})
+        WHERE scope IS NOT NULL
+        ON CONFLICT(scope) DO UPDATE SET version=version+1;
+        UPDATE scheduling_input_revision SET version=version+1 WHERE id=1;
+      END;`);
+  }
 }
 
 // Literal predicate shared by the partial index and query, including malformed legacy JSON.

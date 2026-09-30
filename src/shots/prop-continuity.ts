@@ -5,6 +5,7 @@ import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot }
 import { getAssetItem, listAssetItems, referencingShots } from "../assets/asset-items.ts";
 import { listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
 import { readAssetContinuity } from "../assets/continuity-contract.ts";
+import { localSceneAliases } from "../assets/scene-asset-binding.ts";
 import { getKeyframeImageQc } from "./keyframe-image-qc.ts";
 import { sceneRelation } from "./scene-continuity.ts";
 import { PROP_STATES, type PropState, type PropPanel } from "./prop-state-evidence.ts";
@@ -173,7 +174,7 @@ export function propCheckpointEvidenceSource(shotId: string): { catalogDramaId?:
   const needsEvidence = listAssetItems({ dramaId: episode.dramaId, kind: "prop" }).some(item => {
     const name = item.entityName.trim();
     if (item.status === "archived" || name.length < 2) return false;
-    const needs = propStateNeeds(shot, name, undefined, readAssetContinuity(item.specJson).aliases);
+    const needs = propStateNeeds(shot, name, undefined, [...readAssetContinuity(item.specJson).aliases, ...localSceneAliases(shot.id, item.id)]);
     return needs.fall || needs.groundedFirst;
   });
   if (!needsEvidence) return { catalogDramaId: episode.dramaId };
@@ -199,7 +200,8 @@ function inspectPropContinuityRead(shotId: string, draft?: { imagePrompt?: strin
   let previous: Shot | undefined;
   let previousResolved = false;
   for (const name of names) {
-    const aliases = items.filter(item => item.entityName.trim() === name).flatMap(item => readAssetContinuity(item.specJson).aliases);
+    const aliases = items.filter(item => item.entityName.trim() === name)
+      .flatMap(item => [...readAssetContinuity(item.specJson).aliases, ...localSceneAliases(shot.id, item.id)]);
     const { fall, groundedFirst } = propStateNeeds(shot, name, draft, aliases);
     const firstPanel = shot.keyframePanels[0]?.description ?? "";
     // No state transition for this prop: no image/QC/dependency traversal is needed.
@@ -308,7 +310,7 @@ export function propAssetStoryIssue(itemId: string): { shotIds: string[]; shotCo
   const unsupported = referencingShots(itemId).filter((ref) => {
     const shot = getShot(ref.shotId);
     if (!shot || propContinuityApproval(shot.id).approved) return false;
-    return !names.some(name => shot.prompt.includes(name)
+    return ![...names, ...localSceneAliases(shot.id, itemId)].some(name => shot.prompt.includes(name)
       || shot.keyframePrompt.includes(name)
       || shot.keyframePanels.some((panel) => panel.description.includes(name)))
       && !states(shot).some((entry) => entry.propName === item.entityName

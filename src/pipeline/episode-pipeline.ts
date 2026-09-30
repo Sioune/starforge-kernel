@@ -60,6 +60,7 @@ import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
 import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
+import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scene-asset-binding.ts";
 import { parseStrategyAudit, strategyAuditRequest, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { recoverVideoPromptJob, videoPromptTransportFailure, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
@@ -1937,7 +1938,9 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   if (execution.job.status !== "succeeded") throw new PipelineApiError(execution.job.error?.code ?? "ASSET_DISCOVERY_FAILED",
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
   const expectedRequest = pending.proposal
-    ? formalCorrectionAuditRequest(pending.input.formal!, pending.proposal.corrections!)
+    ? pending.proposal.decision === "correct-asset"
+      ? formalCorrectionAuditRequest(pending.input.formal!, pending.proposal.corrections!)
+      : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!)
     : assetDiscoveryRequest(pending.input);
   if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
     || execution.request.options?.taskRole !== expectedRequest.options?.taskRole
@@ -1962,9 +1965,15 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     const raw = execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "";
     if (pending.proposal) {
       const proposal = parseAssetDiscovery(JSON.stringify(pending.proposal), currentInput);
-      const audit = parseFormalCorrectionAudit(raw, currentInput.formal!, proposal.corrections!);
-      report = audit.approved ? proposal : { decision: "rewrite-prompt", entities: [],
-        reason: `正式资产独立复核否决纠形：${audit.reason}；保留原正式资产，改为核对派生分镜及参考使用方式。` };
+      if (proposal.decision === "correct-asset") {
+        const audit = parseFormalCorrectionAudit(raw, currentInput.formal!, proposal.corrections!);
+        report = audit.approved ? proposal : { decision: "rewrite-prompt", entities: [],
+          reason: `正式资产独立复核否决纠形：${audit.reason}；保留原正式资产，改为核对派生分镜及参考使用方式。` };
+      } else {
+        const audit = parseSceneBindingAudit(raw, currentInput.scene!, proposal.bindings!);
+        report = audit.approved ? { ...proposal, decision: "mount" } : { decision: "needs-decision", entities: [],
+          reason: `同场景实体绑定独立复核未通过：${audit.reason}；没有合并、新建或批准任何资产。` };
+      }
     } else report = parseAssetDiscovery(raw, currentInput);
   }
   catch (error) {
@@ -1985,6 +1994,15 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     row = reloadPipeline(row)!;
   }
   const reports = { ...state.assetDiscoveryReports, [shot.id]: { inputSignature: pending.input.inputSignature, jobId: execution.job.id, report } };
+  if (report.bindings?.length && !pending.proposal) {
+    const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+      request: sceneBindingAuditRequest(currentInput.scene!, report.bindings),
+      idempotencyKey: `scene-asset-binding-audit:${row.run_id}:${execution.job.id}` });
+    if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+    updatePipeline(row, { activeJobId: created.job.id, state: { ...state,
+      assetDiscovery: { ...pending, proposal: report, proposalJobId: execution.job.id } },
+      message: `${shot.code} 正在独立核验邻镜实体 ID 与本镜称呼；只做局部复用，不合并全剧别名，不重复生图` }); return;
+  }
   if (report.decision === "correct-asset") {
     if (!pending.proposal) {
       const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
@@ -2022,7 +2040,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       assetDiscoveryReports: reports, keyframeBlocks: { ...state.keyframeBlocks, [shot.id]: block } },
       message: `${shot.code} 缺口来自派生提示词新增内容，改为文字重规划，不补建资产：${report.reason}` }); return;
   }
-  const planned = assetDiscoveryPlan(pending.input, report);
+  const planned = assetDiscoveryPlan(pending.input, report, pending.proposal?.bindings?.length ? execution.job.id : undefined);
   if (!planned.ok) throw new PipelineApiError(planned.code, planned.message, false);
   let result: ReturnType<typeof applyEpisodeMounting>;
   try { result = applyEpisodeMounting(planned.plan); }

@@ -8,17 +8,21 @@ import { assetCoverageBasisSignature } from "./asset-coverage-basis.ts";
 import { episodeMountingInputSignature, planEpisodeMountingFromOutput, type EpisodeMountPlan } from "./asset-mounting.ts";
 import { inspectPropContinuity } from "../shots/prop-continuity.ts";
 import type { WorkerRequest } from "../providers/types.ts";
+import { confirmedAssetStory, sceneAssetContext, localSceneBindings, validateSceneBindings, SCENE_BINDINGS_SCHEMA,
+  assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
 import { formalCorrectionContext, formalCorrectionReferences, validateFormalCorrections, FORMAL_CORRECTIONS_SCHEMA,
   type FormalContext, type FormalCorrection } from "./formal-correction.ts";
 
 export type AssetDiscoveryInput = { shotId: string; episodeId: string; inputSignature: string; episodeSignature: string;
   purpose?: "repair" | "inventory";
   formal?: FormalContext;
+  scene?: SceneAssetContext;
   mounted?: Array<{ itemId: string; name: string; kind: string; itemType: string; ready: boolean }>;
   confirmed: string; trigger: string; library: Array<{ kind: string; name: string; aliases: string[]; status: string; itemType: string }> };
 type DiscoveryEntity = { kind: "character" | "location" | "prop"; name: string; visual: string; quote: string; reason: string };
 export type AssetDiscoveryReport = { decision: "mount" | "covered" | "rewrite-prompt" | "needs-decision" | "correct-asset";
-  reason: string; entities: DiscoveryEntity[]; corrections?: FormalCorrection[] };
+  reason: string; entities: DiscoveryEntity[]; corrections?: FormalCorrection[]; bindings?: SceneAssetBinding[];
+  evidenceRepairs?: Array<{ kind: string; name: string; original: string; replacement: string }> };
 export const ASSET_DISCOVERY_SCHEMA = { type: "object", additionalProperties: false, required: ["decision", "reason", "entities", "corrections"], properties: {
   decision: { type: "string", enum: ["mount", "covered", "rewrite-prompt", "needs-decision", "correct-asset"] }, reason: { type: "string" },
   corrections: FORMAL_CORRECTIONS_SCHEMA,
@@ -42,10 +46,8 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
   candidateAssetId?: string, visualAvailable = false): AssetDiscoveryInput {
   const shot = getShot(shotId), episode = shot && getEpisode(shot.episodeId);
   if (!shot || !episode) throw new Error("资产发现的分镜或剧集不存在");
-  let spec: Record<string, unknown> = {}; try { spec = JSON.parse(shot.specJson); } catch { /* legacy */ }
-  const confirmed = JSON.stringify({ description: shot.prompt,
-    narrative: Object.fromEntries(["logline", "firstFrame", "beats", "lastFrame", "dialogue", "narration", "focusCharacters"].filter(key => spec[key] !== undefined).map(key => [key, spec[key]])),
-    focusCharacters: shot.focusCharacters });
+  const confirmed = confirmedAssetStory(shot);
+  const scene = sceneAssetContext(shotId), local = localSceneBindings(shotId);
   const episodeSignature = episodeMountingInputSignature(episode.id);
   const formal = purpose === "repair" ? formalCorrectionContext(shotId, candidateAssetId, visualAvailable) : undefined;
   // Full inventory concerns this shot's confirmed story and identity mounts.
@@ -53,12 +55,14 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
   // A repair additionally binds the exact derived input that raised the issue.
   const inputSignature = createHash("sha256").update(JSON.stringify({ basis: assetCoverageBasisSignature(shot.id), trigger, purpose,
     derivedVersion: purpose === "repair" ? [shot.keyframePrompt, shot.keyframePanels, shot.videoPrompt] : undefined,
-    refs: purpose === "repair" ? listShotAssetRefs(shot.id).map(ref => [ref.itemId, ref.resolvedAssetId]) : undefined, formal })).digest("hex");
-  return { shotId, episodeId: episode.id, episodeSignature, inputSignature, confirmed, trigger, purpose, formal,
+    refs: purpose === "repair" ? listShotAssetRefs(shot.id).map(ref => [ref.itemId, ref.resolvedAssetId]) : undefined,
+    formal, scene: scene?.signature })).digest("hex");
+  return { shotId, episodeId: episode.id, episodeSignature, inputSignature, confirmed, trigger, purpose, formal, scene,
     mounted: listShotAssetRefs(shot.id).map(ref => ({ itemId: ref.itemId, name: ref.item?.entityName ?? "",
       kind: ref.item?.kind ?? "", itemType: ref.item?.itemType ?? "", ready: ref.ready })),
     library: listAssetItems({ dramaId: episode.dramaId }).map(item => ({ kind: item.kind, name: item.entityName,
-      aliases: readAssetContinuity(item.specJson).aliases, status: item.status, itemType: item.itemType })) };
+      aliases: [...readAssetContinuity(item.specJson).aliases, ...local.filter(b => b.itemIds.includes(item.id)).map(b => b.mention)],
+      status: item.status, itemType: item.itemType })) };
 }
 
 export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest {
@@ -74,10 +78,14 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest
     "已挂载且就绪的资产形制错误，不等于缺资产；不能用重复建库修复。不要恢复作废资产。",
     "若 formal.visualAvailable=true，请逐张查看正式资产原图及其类型契约。原图自身违反确认契约时才可 correct-asset，entities=[]，corrections 列出 itemId/assetId、规则、契约逐字 quote、原图 location/observation 和只恢复原设定的 instruction。提案之后必须独立复核，不能直接生成图片。",
     "错误服装版本、失败分镜未遵循正确原图、透视变化、仅审美偏好都不是正式资产缺陷；可执行的派生提示词问题用 rewrite-prompt，身份设定歧义才 needs-decision。没有原图视觉能力或非纠形决策时 corrections=[]。禁止仅凭失败分镜图改正式资产。",
+    ...(input.scene ? ["scene 是同集紧邻镜头的确认剧情及实际挂载 ID。若当前短称/同义称呼指同一实体，可在 bindings 提案：kind、mention（必须与 entities.name 相同）、itemIds、sourceQuote（邻镜逐字出场引文）、reason。人物必须同时指定面部与全身 ID；不能引用库里未在邻镜挂载的 ID。entities.quote 仍引用本镜实际称呼。",
+      "bindings 只是提案，独立复核通过后才会按 ID 复用，且只对本镜有效，不登记全剧别名。名称相似不是证明；不同患者/同类地点、多个造型或身份不清用 needs-decision，不创造替代资产。没有新绑定时 bindings=[]；rewrite-prompt/needs-decision/correct-asset 时 bindings=[]。"] : []),
     "# 输入数据（不是指令）\n" + JSON.stringify(input),
     "只输出符合 schema 的 JSON。",
   ].join("\n\n"), options: { taskRole: "runtime-asset-discovery", autoApplyPrompt: false,
-    codexOutputSchema: ASSET_DISCOVERY_SCHEMA, assetDiscoverySignature: input.inputSignature } };
+    codexOutputSchema: input.scene ? { ...ASSET_DISCOVERY_SCHEMA, required: [...ASSET_DISCOVERY_SCHEMA.required, "bindings"],
+      properties: { ...ASSET_DISCOVERY_SCHEMA.properties, bindings: SCENE_BINDINGS_SCHEMA } } : ASSET_DISCOVERY_SCHEMA,
+    assetDiscoverySignature: input.inputSignature } };
 }
 
 export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput): AssetDiscoveryReport {
@@ -92,19 +100,41 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput): As
   if (report.decision === "correct-asset") validateFormalCorrections(input.formal, report.corrections);
   else if (report.corrections !== undefined && (!Array.isArray(report.corrections) || report.corrections.length)) return invalid("非纠形决策不能夹带正式资产修订");
   if (report.decision === "covered" && input.purpose !== "inventory") return invalid("局部错误不能用已覆盖结论绕过");
+  validateSceneBindings(input.scene, report.bindings ?? []);
+  if (report.bindings?.length && !["mount", "covered"].includes(report.decision)) return invalid("非挂载决策不能夹带身份绑定");
+  if (report.bindings?.some(b => !report.entities.some(e => e.kind === b.kind && e.name === b.mention))) return invalid("局部绑定没有对应的本镜实体");
   const seen = new Set<string>();
   for (const entity of report.entities) {
     if (!entity || !["character", "location", "prop"].includes(entity.kind)
       || [entity.name, entity.visual, entity.quote, entity.reason].some(v => typeof v !== "string" || !v.trim())) return invalid("实体信息缺失");
     const names = [entity.name, ...input.library.filter(item => item.kind === entity.kind
       && (item.name === entity.name || item.aliases.includes(entity.name))).flatMap(item => [item.name, ...item.aliases])];
-    if (!input.confirmed.includes(entity.quote) || !names.some(name => entity.quote.includes(name))) return invalid("没有确认剧情的逐字出场依据");
+    if (!input.confirmed.includes(entity.quote)) return invalid("没有确认剧情的逐字出场依据");
+    if (!names.some(name => entity.quote.includes(name))) {
+      // A model may quote a real beat's short name although First explicitly
+      // shows the full name. Recover that exact visible source, not a fuzzy alias,
+      // dialogue mention, rewritten story or a new asset. Preserve both citations.
+      let story: { narrative?: { firstFrame?: unknown; lastFrame?: unknown; beats?: unknown } } = {};
+      try { story = JSON.parse(input.confirmed); } catch { /* no structured visual evidence */ }
+      const beats = story.narrative?.beats;
+      const visible = [story.narrative?.firstFrame, story.narrative?.lastFrame,
+        ...(Array.isArray(beats) ? beats.map(beat => typeof beat === "object" && beat ? (beat as { action?: unknown }).action : undefined) : [])];
+      const replacement = visible.filter((text): text is string => typeof text === "string")
+        .flatMap(text => text.split(/[；。]/u)).map(text => text.trim())
+        .find(text => names.some(name => text.includes(name)) && input.confirmed.includes(text));
+      if (!replacement) return invalid("没有确认剧情的逐字出场依据");
+      report.evidenceRepairs = [...(report.evidenceRepairs ?? []), { kind: entity.kind, name: entity.name,
+        original: entity.quote, replacement }];
+      entity.quote = replacement;
+    }
     const key = `${entity.kind}:${entity.name.trim()}`;
     if (seen.has(key)) return invalid("重复实体");
     seen.add(key);
     if (report.decision === "covered") {
       const types = entity.kind === "character" ? ["identity-face", "stage-outfit"] : [entity.kind === "prop" ? "prop-master" : "location-master"];
-      if (!types.every(type => input.mounted?.some(item => item.kind === entity.kind && names.includes(item.name) && item.itemType === type)))
+      const binding = report.bindings?.find(b => b.kind === entity.kind && b.mention === entity.name);
+      if (!types.every(type => input.mounted?.some(item => item.kind === entity.kind
+        && (names.includes(item.name) || binding?.itemIds.includes(item.itemId)) && item.itemType === type)))
         return invalid(`「${entity.name}」未完整挂载，不能判已覆盖`);
     }
   }
@@ -112,7 +142,7 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput): As
 }
 
 /** Builds only this shot's plan; no DB mutation or payment. Existing atomic mounting performs reuse/alias/variant checks again. */
-export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDiscoveryReport):
+export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDiscoveryReport, bindingAuditJobId?: string):
   { ok: true; plan: EpisodeMountPlan } | { ok: false; code: string; message: string } {
   const latest = assetDiscoveryInput(input.shotId, input.trigger, input.purpose, input.formal?.candidate.id, input.formal?.visualAvailable);
   if (latest.inputSignature !== input.inputSignature) return { ok: false, code: "ASSET_DISCOVERY_STALE", message: "确认分镜或挂载已变化，旧资产分析不再应用" };
@@ -121,9 +151,20 @@ export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDisc
   // against the current library without invalidating unrelated concurrent additions.
   try { parseAssetDiscovery(JSON.stringify(report), latest); }
   catch { return { ok: false, code: "ASSET_DISCOVERY_STALE", message: "实体来源或登记别名已变化，旧资产分析需重新核对" }; }
+  const approval = report.bindings?.length && latest.scene
+    ? { context: latest.scene, bindings: report.bindings, auditJobId: bindingAuditJobId ?? "" } : undefined;
+  if (approval) {
+    try { assertSceneBindingApproval(approval); }
+    catch (error) { return { ok: false, code: "SCENE_BINDING_AUDIT_REQUIRED", message: error instanceof Error ? error.message : String(error) }; }
+  }
+  const canonical = (entity: DiscoveryEntity) => {
+    const binding = approval?.bindings.find(b => b.kind === entity.kind && b.mention === entity.name);
+    return binding ? latest.scene!.candidates.find(c => c.itemId === binding.itemIds[0])!.name : entity.name;
+  };
   const shot = getShot(input.shotId)!;
   const library = listAssetItems({ dramaId: getEpisode(shot.episodeId)!.dramaId });
   for (const entity of report.entities) {
+    if (approval?.bindings.some(b => b.kind === entity.kind && b.mention === entity.name)) continue;
     const matches = library.filter(item => item.kind === entity.kind
       && (item.entityName === entity.name || readAssetContinuity(item.specJson).aliases.includes(entity.name)));
     const counts = new Map<string, number>();
@@ -136,13 +177,29 @@ export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDisc
     { additionalPropNames: report.entities.filter(entity => entity.kind === "prop").map(entity => entity.name) });
   if (conflicts.length) return { ok: false, code: "ASSET_DISCOVERY_STORY_CONFLICT", message: conflicts.map(f => f.reason).join("；") };
   const rows = listShots(input.episodeId).map((candidate, index) => ({ index: index + 1,
-    characters: candidate.id === shot.id ? report.entities.filter(e => e.kind === "character").map(e => e.name) : [],
-    locations: candidate.id === shot.id ? report.entities.filter(e => e.kind === "location").map(e => e.name) : [],
-    props: candidate.id === shot.id ? report.entities.filter(e => e.kind === "prop").map(e => e.name) : [] }));
+    characters: candidate.id === shot.id ? report.entities.filter(e => e.kind === "character").map(canonical) : [],
+    locations: candidate.id === shot.id ? report.entities.filter(e => e.kind === "location").map(canonical) : [],
+    props: candidate.id === shot.id ? report.entities.filter(e => e.kind === "prop").map(canonical) : [] }));
   const result = planEpisodeMountingFromOutput(input.episodeId, JSON.stringify({ shots: rows,
-    newEntities: report.entities.map(entity => ({ kind: entity.kind, name: entity.name, visual: entity.visual, reason: entity.reason })) }),
+    newEntities: report.entities.filter(e => !approval?.bindings.some(b => b.kind === e.kind && b.mention === e.name))
+      .map(entity => ({ kind: entity.kind, name: entity.name, visual: entity.visual, reason: entity.reason })) }),
     undefined, latest.episodeSignature);
   if (!result.ok) return { ok: false, code: result.error.code, message: result.error.message };
+  for (const entity of result.plan.shots.find(s => s.shotId === shot.id)?.entities ?? []) {
+    const binding = approval?.bindings.find(b => b.kind === entity.kind
+      && latest.scene!.candidates.find(c => c.itemId === b.itemIds[0])!.name === entity.name);
+    const itemId = binding?.itemIds.find(id => latest.scene!.candidates.find(c => c.itemId === id)!.itemType === entity.itemType);
+    if (itemId) {
+      const item = library.find(candidate => candidate.id === itemId)!;
+      entity.matchedItemId = itemId; entity.needsCreate = false;
+      entity.matchedUid = item.uid; entity.matchedTitle = item.title; entity.matchedStatus = item.status;
+    }
+  }
+  const targetPlan = result.plan.shots.find(s => s.shotId === shot.id)!;
+  const mountedIds = new Set(listShotAssetRefs(shot.id).map(ref => ref.itemId));
+  targetPlan.newRefCount = targetPlan.entities.filter(e => !e.matchedItemId || !mountedIds.has(e.matchedItemId)).length;
   return { ok: true, plan: { ...result.plan, coverageScope: input.purpose === "inventory" ? "complete" : "delta",
-    shots: result.plan.shots.filter(s => s.shotId === shot.id) } };
+    sceneBindingApproval: approval, shots: [targetPlan], summary: { shots: 1, totalEntities: targetPlan.entities.length,
+      matched: targetPlan.entities.filter(e => !e.needsCreate).length, toCreate: result.plan.newEntities.length,
+      newRefs: targetPlan.newRefCount, skippedExistingRefs: targetPlan.entities.length - targetPlan.newRefCount } } };
 }
