@@ -26,13 +26,16 @@ export async function runObservedProcess(executable: string, args: string[], opt
   const units = options.resourceUnits ?? mediaProcessUnits(executable);
   context?.assertCurrent();
   if (units) context?.phase("waiting_resource");
-  const timing = context?.beginProcess?.(executable, units);
+  // OS identity probes also use this watchdog and can run inside an allocator's
+  // async context. They are control work, not budgeted media: keep child fencing
+  // but never overwrite the waiting renderer's phase or count a second process.
+  const timing = units ? context?.beginProcess?.(executable, units) : undefined;
   let release: Awaited<ReturnType<typeof acquireMediaResources>> | undefined;
   try {
     release = await acquireMediaResources(units, signal);
     timing?.acquired();
     context?.assertCurrent();
-    context?.phase("starting_process");
+    if (units) context?.phase("starting_process");
     options = { ...options, signal };
     await release.beginSpawn();
     context?.assertCurrent();
@@ -43,7 +46,7 @@ export async function runObservedProcess(executable: string, args: string[], opt
     let lastOutputAt = Date.now();
     let failure: Error | undefined;
     let releaseChild = () => {};
-    try { if (child.pid) { release!.childStarted(child.pid); timing?.started(); if (context) releaseChild = context.childStarted(child.pid); context?.phase("processing"); } }
+    try { if (child.pid) { release!.childStarted(child.pid); timing?.started(); if (context) releaseChild = context.childStarted(child.pid); if (units) context?.phase("processing"); } }
     catch (e) { failure = e instanceof Error ? e : new Error(String(e)); child.kill("SIGKILL"); }
     const terminate = (code: ProcessWatchdogError["code"], message: string) => {
       if (failure) return;

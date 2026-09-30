@@ -105,6 +105,31 @@ test("等待中取消没有执行时间；启动失败没有伪造子进程时�
   assert.equal(value.phases.filter(p => p.phase === "failed").reduce((n, p) => n + p.count, 0), 2);
 });
 
+test("零额度身份辅助进程不覆盖排队阶段、不计媒体耗时，但仍登记并释放子进程执行权", async () => {
+  const f = fixture();
+  await withJobBusinessOwner(f.owner, () => withMediaWork("timing-control-probe", f.episode.id, "v1", async progress => {
+    progress("waiting_resource");
+    const pending = runObservedProcess(process.execPath, ["-e", "setTimeout(()=>process.exit(0),250)"],
+      { timeoutMs: 5000, idleTimeoutMs: 5000, resourceUnits: 0 });
+    try {
+      await until(() => {
+        const row = get<{ child_processes_json: string }>(
+          "SELECT child_processes_json FROM media_work_runs WHERE kind='timing-control-probe' AND status='running'");
+        return Boolean(row && JSON.parse(row.child_processes_json).length > 0);
+      });
+      const current = get<{ phase: string; child_processes_json: string }>(
+        "SELECT phase,child_processes_json FROM media_work_runs WHERE kind='timing-control-probe' AND status='running'")!;
+      assert.equal(current.phase, "waiting_resource", "control probe cannot make the blocked media task appear executing");
+      assert.equal(JSON.parse(current.child_processes_json).length, 1, "control process remains fenced until its actual exit");
+      assert.equal(mediaProcessTimingSnapshot(f.drama.id).processes, 0, "OS probes are not budgeted media processes");
+    } finally { await pending; }
+    const closed = get<{ phase: string; child_processes_json: string }>(
+      "SELECT phase,child_processes_json FROM media_work_runs WHERE kind='timing-control-probe' AND status='running'")!;
+    assert.equal(closed.phase, "waiting_resource"); assert.equal(closed.child_processes_json, "[]");
+  }));
+  assert.equal(mediaProcessTimingSnapshot(f.drama.id).processes, 0);
+});
+
 test("确定进程死亡后按最后心跳截断；过期心跳/坏日期不把离线时间冒充实际执行", async () => {
   const f = fixture(), child = spawn(process.execPath, ["-e", "process.exit(0)"], { windowsHide: true, stdio: "ignore" });
   const pid = child.pid!; await new Promise<void>((resolve, reject) => { child.once("error", reject); child.once("close", () => resolve()); });
