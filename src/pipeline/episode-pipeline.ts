@@ -3635,6 +3635,23 @@ async function tickAssemblyPackage(row: PipelineRow): Promise<void> {
   advance(row, "render-master", `总装包装准备完成（${included}）；开始渲染最新无字幕母版`, state);
 }
 
+function masterRenderVersionMatches(assemblyId: string, render: ReturnType<typeof getAssemblyRender>): boolean {
+  const source = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", assemblyId);
+  return Boolean(source && render?.assemblyId === assemblyId && render.sourceEdlHash
+    && render.sourceEdlHash === createHash("sha256").update(source.edl_json).digest("hex"));
+}
+
+function currentMasterReady(state: PipelineState): boolean {
+  const render = state.masterRenderId ? getAssemblyRender(state.masterRenderId) : null;
+  return Boolean(state.assemblyId && masterRenderVersionMatches(state.assemblyId, render)
+    && render?.status === "succeeded" && render.outputPath && existsSync(render.outputPath));
+}
+
+function returnToCurrentMaster(row: PipelineRow, state: PipelineState): void {
+  advance(row, "render-master", "剪辑或母版已更新，接回当前版本母版渲染；保留旧成片，不重新生成分镜视频",
+    { ...state, subtitleTrackId: undefined, deliveryQc: undefined });
+}
+
 async function tickRenderMaster(row: PipelineRow): Promise<void> {
   reconcileMediaQueueOwners("assembly-render", row.id);
   let state = pipelineState(row);
@@ -3650,6 +3667,17 @@ async function tickRenderMaster(row: PipelineRow): Promise<void> {
   if (!render) throw new PipelineApiError("ASSEMBLY_RENDER_MISSING", "无字幕母版渲染任务不存在");
   if (["paused", "cancelled"].includes(render.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
     "母版任务仍受原流水线暂停/取消约束，未消费失败重试次数；请核对原任务所属运行");
+  // A director repair or manual edit can change the EDL while an old successful
+  // master ID remains in the checkpoint. An active old render must settle first.
+  if (!["queued", "running"].includes(render.status) && (!masterRenderVersionMatches(state.assemblyId, render)
+    || (render.status === "succeeded" && (!render.outputPath || !existsSync(render.outputPath))))) {
+    const queued = await queueAssemblyRender(state.assemblyId);
+    if (!queued.ok) throw new PipelineApiError("ASSEMBLY_RENDER_BLOCKED", queued.error);
+    updatePipeline(row, { state: { ...state, masterRenderId: queued.render.id, subtitleTrackId: undefined,
+      deliveryQc: undefined, renderAttempts: { ...state.renderAttempts, "render-master": 0 } },
+      message: `原母版不属于当前剪辑或文件缺失，接回新版无字幕母版：${queued.render.id}；旧成片保留` });
+    return;
+  }
   if (render.status === "failed") {
     const attempts = state.renderAttempts?.["render-master"] ?? 0;
     if (attempts >= MAX_TARGET_RETRIES) throw new PipelineApiError("RENDER_RETRY_EXHAUSTED",
@@ -3679,6 +3707,7 @@ async function tickGenerateSubtitles(row: PipelineRow): Promise<void> {
     throw new PipelineApiError("ASSEMBLY_OUTPUT_MISSING", "生成字幕前缺少总装或母版编号");
   }
   const assemblyId = state.assemblyId;
+  if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   const existing = getAssemblySubtitleTrack(assemblyId);
   if (existing && existing.sourceRenderId === state.masterRenderId && !existing.stale) {
     state = { ...state, subtitleTrackId: existing.id };
@@ -3702,6 +3731,7 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
   if (!state.assemblyId || !state.subtitleTrackId) {
     throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "流水线缺少字幕轨编号");
   }
+  if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   let track = getAssemblySubtitleTrack(state.assemblyId);
   if (!track || track.id !== state.subtitleTrackId) throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "字幕轨不存在");
   if (["paused", "cancelled"].includes(track.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
@@ -3743,6 +3773,7 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   const assembly = getAssembly(state.assemblyId);
   const master = getAssemblyRender(state.masterRenderId);
   const subtitle = getAssemblySubtitleTrack(state.assemblyId);
+  if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   const masterReady = master?.status === "succeeded" && Boolean(master.outputPath);
   const subtitleReady = subtitle?.id === state.subtitleTrackId && subtitle.status === "succeeded" && subtitle.files.video;
   const subtitleStale = subtitle?.stale ?? true;
