@@ -3652,10 +3652,25 @@ function returnToCurrentMaster(row: PipelineRow, state: PipelineState): void {
     { ...state, subtitleTrackId: undefined, deliveryQc: undefined });
 }
 
+function subtitleRecoveryBlocked(row: PipelineRow, state: PipelineState): boolean {
+  if (!state.assemblyId) return false;
+  reconcileMediaQueueOwners("subtitle-render", row.id);
+  const track = getAssemblySubtitleTrack(state.assemblyId);
+  if (track && ["paused", "cancelled"].includes(track.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
+    "原字幕任务仍受暂停/取消约束，剪辑换版不会自动解除或覆盖；请核对原任务所属运行");
+  if (track && ["queued", "running"].includes(track.status)
+    && (!currentMasterReady(state) || track.stale || track.sourceRenderId !== state.masterRenderId)) {
+    updatePipeline(row, { message: "原字幕任务仍在执行或排队，先接回原任务终态再重建当前母版；不覆盖在途字幕轨" });
+    return true;
+  }
+  return false;
+}
+
 async function tickRenderMaster(row: PipelineRow): Promise<void> {
   reconcileMediaQueueOwners("assembly-render", row.id);
   let state = pipelineState(row);
   if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
+  if (subtitleRecoveryBlocked(row, state)) return;
   if (!state.masterRenderId) {
     const queued = await queueAssemblyRender(state.assemblyId);
     if (!queued.ok) throw new PipelineApiError("ASSEMBLY_RENDER_BLOCKED", queued.error);
@@ -3707,6 +3722,7 @@ async function tickGenerateSubtitles(row: PipelineRow): Promise<void> {
     throw new PipelineApiError("ASSEMBLY_OUTPUT_MISSING", "生成字幕前缺少总装或母版编号");
   }
   const assemblyId = state.assemblyId;
+  if (subtitleRecoveryBlocked(row, state)) return;
   if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   const existing = getAssemblySubtitleTrack(assemblyId);
   if (existing && existing.sourceRenderId === state.masterRenderId && !existing.stale) {
@@ -3731,6 +3747,7 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
   if (!state.assemblyId || !state.subtitleTrackId) {
     throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "流水线缺少字幕轨编号");
   }
+  if (subtitleRecoveryBlocked(row, state)) return;
   if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   let track = getAssemblySubtitleTrack(state.assemblyId);
   if (!track || track.id !== state.subtitleTrackId) throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "字幕轨不存在");
@@ -3770,6 +3787,7 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   if (!state.assemblyId || !state.masterRenderId || !state.subtitleTrackId) {
     throw new PipelineApiError("DELIVERY_OUTPUT_MISSING", "交付终检缺少总装、母版或字幕成片编号");
   }
+  if (subtitleRecoveryBlocked(row, state)) return;
   const assembly = getAssembly(state.assemblyId);
   const master = getAssemblyRender(state.masterRenderId);
   const subtitle = getAssemblySubtitleTrack(state.assemblyId);

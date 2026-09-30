@@ -119,3 +119,27 @@ test("人工暂停或取消的旧母版不得因剪辑换版被自动替换复�
     assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM assembly_renders WHERE assembly_id=?", f.assemblyId)?.n, 1);
   }
 });
+test("剪辑换版不能绕过已暂停或取消的字幕任务，四个后期检查点均保留原状态", async () => {
+  for (const stage of ["render-master", "generate-subtitles", "render-subtitles", "delivery-qc"]) {
+    for (const status of ["paused", "cancelled"]) {
+      const f = await fixture(stage), trackId = JSON.parse(f.row().state_json).subtitleTrackId;
+      run("UPDATE assembly_subtitle_tracks SET status=? WHERE id=?", status, trackId);
+      await step();
+      assert.equal(f.row().status, "attention");
+      assert.equal(JSON.parse(f.row().error_json).code, "MEDIA_QUEUE_OWNER_BLOCKED");
+      assert.equal(get<{ status: string }>("SELECT status FROM assembly_subtitle_tracks WHERE id=?", trackId)?.status, status);
+      assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM assembly_renders WHERE assembly_id=?", f.assemblyId)?.n, 1);
+    }
+  }
+});
+test("旧字幕在途而输入已换版时不覆盖字幕轨，等待原任务终态再重建母版", async () => {
+  const f = await fixture("generate-subtitles"), trackId = JSON.parse(f.row().state_json).subtitleTrackId;
+  run("UPDATE assembly_subtitle_tracks SET status='running' WHERE id=?", trackId);
+  await step();
+  assert.equal(f.row().status, "running"); assert.equal(f.row().stage, "generate-subtitles");
+  assert.equal(JSON.parse(f.row().state_json).subtitleTrackId, trackId);
+  assert.equal(get<{ status: string }>("SELECT status FROM assembly_subtitle_tracks WHERE id=?", trackId)?.status, "running");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM assembly_renders WHERE assembly_id=?", f.assemblyId)?.n, 1);
+  run("UPDATE assembly_subtitle_tracks SET status='failed' WHERE id=?", trackId);
+  await step(); assert.equal(f.row().stage, "render-master");
+});
