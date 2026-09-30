@@ -2130,6 +2130,19 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     recordAssetCoverageBasis(shot.id, `inventory:${execution.job.id}`);
     updatePipeline(row, { activeJobId: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined,
       assetDiscoveryReports: reports }, message: `${shot.code} 已按最新确认剧情清点，必要实体均已挂载；下一步仍核对实际资产就绪，不重复分析同一版输入` });
+    // A full inventory can cover the visible story yet leave unrelated/ambiguous
+    // drafts mounted. Reconsuming that same successful receipt cannot prove their
+    // use and was an endless running loop. Do not invent aliases or approve them.
+    const unresolved = listShotAssetRefs(shot.id).filter(ref =>
+      !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath))
+      .flatMap(ref => {
+        const issue = propAssetPreparationIssue(ref.itemId, new Set([shot.id]));
+        return issue ? [{ itemId: ref.itemId, title: ref.item?.title ?? ref.itemId, reason: issue.reason }] : [];
+      });
+    if (unresolved.length) throw new PipelineApiError("ASSET_DISCOVERY_DEPENDENCY_DECISION",
+      `${shot.code} 原完整清点已成功，但这些挂载草稿的出场或状态仍未确认：`
+      + unresolved.map(item => `${item.title}（${item.itemId}）：${item.reason}`).join("；")
+      + "。已保留原清点结果，不重复分析、生成或批准资产。请在本镜人工特批当前方案，或撤下误挂/登记确认过的同实体别名后，仅继续此镜。", false);
     return;
   }
   if (report.decision === "rewrite-prompt") {

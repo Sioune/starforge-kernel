@@ -452,6 +452,43 @@ test("旧资产覆盖拦截在合法挂载草稿出现后返回准备，不进�
   assert.deepEqual(row.state.keyframeRemediationAttempts, attempts, "资产准备不消耗或清空内容预算");
 });
 
+test("完整清点覆盖实际实体但仍有未确认的挂载草稿时明确隔离，不反复接回同一清点", async () => {
+  const f = fixture("空景");
+  const first = "苏昭宁将刚写完的纸放在桌案上。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const paper = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "PAPER", entityName: "刚写完的纸", itemType: "prop-master", title: "刚写完的纸" });
+  const unknown = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "OLDPAPER", entityName: "新写纸页", itemType: "prop-master", title: "新写纸页" });
+  for (const item of [paper, unknown]) addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  await step(); let row = checkpoint(f.episode.id);
+  const block = { shotId: f.shot.id, shotCode: f.shot.code, category: "资产覆盖", reason: "已挂载资产尚未就绪",
+    inputSignature: keyframeInputSignature(getShot(f.shot.id)!), blockedAt: new Date().toISOString() };
+  run(`UPDATE ${row.table} SET active_job_id=NULL,state_json=? WHERE id=?`, toJson({
+    keyframeBlocks: { [f.shot.id]: block }, keyframeRemediationAttempts: { [f.shot.id]: { attempts: 2 } }
+  }), row.id);
+  await step(); row = checkpoint(f.episode.id);
+  const original = row.active_job_id;
+  assert.ok(original);assert.equal(row.state.activeAction, "asset-discovery");
+  finish(original, { decision: "covered", reason: "实际出场纸已挂载，另一草稿是否同一实体尚需确认", corrections: [],
+    entities: [{ kind: "prop", name: paper.entityName, quote: first, visual: "一张现场写完的纸", reason: "本镜可见" }] });
+  const originalJob = get<any>("SELECT * FROM jobs WHERE id=?", original);
+  const items = listAssetItems({ dramaId: f.drama.id }), refs = listShotAssetRefs(f.shot.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "attention");
+  const error = JSON.parse(row.error_json);
+  assert.equal(error.code, "ASSET_DISCOVERY_DEPENDENCY_DECISION");
+  assert.match(error.message, /新写纸页/);assert.match(error.message, new RegExp(unknown.id));
+  assert.equal(row.active_job_id, null);assert.equal(row.state.assetDiscovery, undefined);
+  assert.equal(row.state.assetDiscoveryReports[f.shot.id].jobId, original);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 2);
+  const jobs = all("SELECT * FROM jobs ORDER BY id");
+  for (let i = 0; i < 4; i++) await step();
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", original), originalJob);
+  assert.deepEqual(listAssetItems({ dramaId: f.drama.id }), items);
+  assert.deepEqual(listShotAssetRefs(f.shot.id), refs);
+  assert.equal(count(f.shot.id, "image"), 0);assert.equal(count(f.shot.id, "video"), 0);
+});
+
 test("旧资产覆盖拦截遇到名称待核草稿先完整清点，而不是重写四格或付费生图", async () => {
   const f = fixture("空景"); await step(); let row = checkpoint(f.episode.id);
   run("UPDATE jobs SET status='cancelled' WHERE id=?", row.active_job_id);
