@@ -76,6 +76,62 @@ function count(shotId: string, capability = "text") {
   return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
 }
 
+for (const approved of [true, false]) test(`current-shot short names require an independent mounted evidence receipt: ${approved}`, async () => {
+  const f = fixture("空景");
+  const first = "钥匙已经插入锁孔。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "KEY", entityName: "木匣钥匙", itemType: "prop-master", title: "木匣钥匙" });
+  const originalItemSpec = getAssetItem(item.id)!.specJson;
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  await step(); let row = checkpoint(f.episode.id);
+  const proposal = { decision: "covered", reason: "钥匙已挂载", corrections: [], entities: [
+    { kind: "prop", name: "木匣钥匙", quote: "钥匙已经插入锁孔", visual: "钥匙插入木匣", reason: "开锁动作" }] };
+  assert.throws(() => parseAssetDiscovery(toJson(proposal), row.state.assetDiscovery.input), /逐字出场依据/);
+  finish(row.active_job_id, proposal);
+  // Reproduce the persisted invalid-success/future-backoff checkpoint.
+  const key = `generate-keyframes:asset-discovery:${f.shot.id}`;
+  const { planRecoveryIssue } = await import("./recovery-policy.ts");
+  const issue = planRecoveryIssue({ key, runId: row.run_id, inputVersion: row.state.assetDiscovery.input.inputSignature,
+    code: "ASSET_DISCOVERY_INVALID", message: "short quote", retryable: true });
+  issue.nextCheckAt = "2099-01-01T00:00:00Z"; issue.attempts.technical = 13;
+  row.state.assetDiscovery.invalidJobId = row.active_job_id;
+  row.state.activeRecoveryKey = key; row.state.recoveryIssues = { [key]: issue };
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(count(f.shot.id), 2); assert.equal(count(f.shot.id, "image"), 0);
+  const request = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id).input_json);
+  assert.equal(request.options.taskRole, "mounted-asset-evidence-audit");
+  assert.deepEqual(codexOutputSchemaIssues(request.options.codexOutputSchema), []);
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown", "a proposal is not coverage approval");
+  finish(row.active_job_id, { approved, reason: approved ? "本镜开匣上下文确认同一钥匙" : "物件身份不明确", checks: [
+    { kind: "prop", name: "木匣钥匙", valid: approved, evidence: "引文中的钥匙位于木匣锁孔，支持实际开锁动作" }] });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(assetCoverageBasis(f.shot.id), approved ? "current" : "unknown");
+  assert.equal(row.status, approved ? "running" : "attention");
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
+  assert.equal(getAssetItem(item.id)!.specJson, originalItemSpec, "no global aliases or contracts changed");
+  assert.equal(row.state.recoveryIssues[key].attempts.technical, 13);
+});
+
+test("mounted evidence proposals reject dialogue-only, absent quotes, missing mounts and variants", () => {
+  const f = fixture("空景");
+  const action = "钥匙已经插入锁孔";
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "KEY", entityName: "木匣钥匙", itemType: "prop-master", title: "木匣钥匙" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", action, toJson({ firstFrame: action }), f.shot.id);
+  const input = assetDiscoveryInput(f.shot.id, "全量清点", "inventory");
+  const proposal = { decision: "covered", reason: "需独立核验", entities: [
+    { kind: "prop", name: "木匣钥匙", quote: action, visual: "钥匙插入锁孔", reason: "开锁" }] };
+  assert.equal(parseAssetDiscovery(toJson(proposal), input, true).decision, "covered");
+  for (const changed of [
+    { ...input, confirmed: JSON.stringify({ narrative: { firstFrame: "空景", dialogue: [action] } }) },
+    { ...input, confirmed: JSON.stringify({ narrative: { firstFrame: "空景" } }) },
+    { ...input, mounted: [] },
+    { ...input, mounted: [...input.mounted!, { ...input.mounted![0]!, itemId: "different-version" }] },
+    { ...input, library: input.library.map(entry => ({ ...entry, distinctFrom: ["钥匙"] })) },
+  ]) assert.throws(() => parseAssetDiscovery(toJson(proposal), changed, true), /逐字出场依据/);
+});
+
 async function scenePipelineFixture() {
   const f = fixture("空地");
   const first = "人群让出的空地位于客舱中，林见星面朝段魁，石砾在她侧前半步处。";

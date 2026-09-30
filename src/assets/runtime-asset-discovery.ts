@@ -18,7 +18,7 @@ export type AssetDiscoveryInput = { shotId: string; episodeId: string; inputSign
   formal?: FormalContext;
   scene?: SceneAssetContext;
   mounted?: Array<{ itemId: string; name: string; kind: string; itemType: string; ready: boolean }>;
-  confirmed: string; trigger: string; library: Array<{ kind: string; name: string; aliases: string[]; status: string; itemType: string }> };
+  confirmed: string; trigger: string; library: Array<{ kind: string; name: string; aliases: string[]; status: string; itemType: string; distinctFrom?: string[] }> };
 type DiscoveryEntity = { kind: "character" | "location" | "prop"; name: string; visual: string; quote: string; reason: string };
 export type AssetDiscoveryReport = { decision: "mount" | "covered" | "rewrite-prompt" | "needs-decision" | "correct-asset";
   reason: string; entities: DiscoveryEntity[]; corrections?: FormalCorrection[]; bindings?: SceneAssetBinding[];
@@ -62,7 +62,7 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
       kind: ref.item?.kind ?? "", itemType: ref.item?.itemType ?? "", ready: ref.ready })),
     library: listAssetItems({ dramaId: episode.dramaId }).map(item => ({ kind: item.kind, name: item.entityName,
       aliases: [...readAssetContinuity(item.specJson).aliases, ...local.filter(b => b.itemIds.includes(item.id)).map(b => b.mention)],
-      status: item.status, itemType: item.itemType })) };
+      status: item.status, itemType: item.itemType, distinctFrom: readAssetContinuity(item.specJson).distinctFrom })) };
 }
 
 export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest {
@@ -88,7 +88,7 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest
     assetDiscoverySignature: input.inputSignature } };
 }
 
-export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput): AssetDiscoveryReport {
+export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, proposeMountedEvidence = false): AssetDiscoveryReport {
   const text = raw.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "");
   const report = JSON.parse(text) as AssetDiscoveryReport;
   const invalid = (message: string): never => { throw new Error("资产发现报告无效：" + message); };
@@ -122,10 +122,28 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput): As
       const replacement = visible.filter((text): text is string => typeof text === "string")
         .flatMap(text => text.split(/[；。]/u)).map(text => text.trim())
         .find(text => names.some(name => text.includes(name)) && input.confirmed.includes(text));
-      if (!replacement) return invalid("没有确认剧情的逐字出场依据");
-      report.evidenceRepairs = [...(report.evidenceRepairs ?? []), { kind: entity.kind, name: entity.name,
-        original: entity.quote, replacement }];
-      entity.quote = replacement;
+      if (!replacement) {
+        // A canonical mounted name may be longer than the visible short mention.
+        // This path only proposes a coverage audit; it never approves an identity,
+        // mounts an asset, or creates a global alias on its own.
+        const types = entity.kind === "character" ? ["identity-face", "stage-outfit"]
+          : [entity.kind === "prop" ? "prop-master" : "location-master"];
+        if (!proposeMountedEvidence || input.purpose !== "inventory" || report.decision !== "covered"
+          || report.bindings?.length
+          || input.library.some(item => item.kind === entity.kind && names.includes(item.name)
+            && item.distinctFrom?.some(name => entity.quote.includes(name)))
+          || !entity.quote.split(/；/u).every(part => {
+            const fragment = part.replace(/^\d+(?:\.\d+)?-\d+(?:\.\d+)?秒\s*/u, "").trim();
+            return fragment.length >= 2 && visible.some(text => typeof text === "string" && text.includes(fragment));
+          })
+          || !types.every(type => input.mounted?.filter(item => item.kind === entity.kind
+            && names.includes(item.name) && item.itemType === type).length === 1))
+          return invalid("没有确认剧情的逐字出场依据");
+      } else {
+        report.evidenceRepairs = [...(report.evidenceRepairs ?? []), { kind: entity.kind, name: entity.name,
+          original: entity.quote, replacement }];
+        entity.quote = replacement;
+      }
     }
     const key = `${entity.kind}:${entity.name.trim()}`;
     if (seen.has(key)) return invalid("重复实体");

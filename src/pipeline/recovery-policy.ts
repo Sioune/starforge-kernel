@@ -7,7 +7,8 @@ export type RecoveryIssue = {
   status: "retry_at" | "waiting_provider" | "waiting_dependency" | "repairing" | "needs_decision" | "resolved";
   attempts: { technical: number; content: number; paid: number };
   firstSeenAt: string; updatedAt: string; nextCheckAt?: string; resolvedAt?: string;
-  resolutionEvidence?: "stage-advanced" | "original-result-recovered" | "original-review-passed" | "original-analysis-recovered";
+  resolutionEvidence?: "stage-advanced" | "original-result-recovered" | "original-review-passed" | "original-analysis-recovered"
+    | "approved-asset-present" | "current-candidate-reconnected";
   /** The actual validated text receipt, not the dispatch of a retry. */
   resolutionJobId?: string;
   /** A dispatched replay is not a new failure until that attempt reports one. */

@@ -62,6 +62,7 @@ import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-co
 import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
 import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scene-asset-binding.ts";
+import { mountedEvidenceAuditRequest, needsMountedEvidenceAudit, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
 import { parseStrategyAudit, strategyAuditRequest, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { recoverVideoPromptJob, videoPromptTransportFailure, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
@@ -1941,6 +1942,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   const expectedRequest = pending.proposal
     ? pending.proposal.decision === "correct-asset"
       ? formalCorrectionAuditRequest(pending.input.formal!, pending.proposal.corrections!)
+      : needsMountedEvidenceAudit(pending.input, pending.proposal)
+        ? mountedEvidenceAuditRequest(pending.input, pending.proposal)
       : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!)
     : assetDiscoveryRequest(pending.input);
   if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
@@ -1951,31 +1954,43 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   if (pending.invalidJobId === execution.job.id) {
     // A syntactically invalid success is retried as text, without falsifying the job's status.
     const issue = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
-    if (!issue || !recoveryDue(issue, row.run_id)) return;
-    const retry = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
-      profileId: execution.job.profileId, request: assetDiscoveryRetryRequest(execution.request), retryOfJobId: execution.job.id,
-      idempotencyKey: `asset-discovery-retry:${row.run_id}:${execution.job.id}:${issue.attempts.technical}` });
-    if (!retry.ok) throw new PipelineApiError(retry.error.code, retry.error.message);
-    // Leave the issue unresolved, but release the old backoff pointer so a
-    // failure of this new attempt is observed once rather than replayed silently.
-    updatePipeline(row, { activeJobId: retry.job.id, state: { ...state, activeRecoveryKey: undefined,
-      assetDiscovery: { ...pending, invalidJobId: undefined } }, message: "原资产缺口分析进入文字技术重试，不新增资产或付费生图" }); return;
+    // Reparse old successful text with the current validator first. A newly
+    // supported short-name proposal still needs its own independent audit.
+    let recoverable = false;
+    if (!pending.proposal && execution.job.output?.kind === "text") {
+      try { parseAssetDiscovery(execution.job.output.text ?? "", currentInput, true); recoverable = true; } catch { /* retry below */ }
+    }
+    if (!recoverable) {
+      if (!issue || !recoveryDue(issue, row.run_id)) return;
+      const retry = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
+        profileId: execution.job.profileId, request: assetDiscoveryRetryRequest(execution.request), retryOfJobId: execution.job.id,
+        idempotencyKey: `asset-discovery-retry:${row.run_id}:${execution.job.id}:${issue.attempts.technical}` });
+      if (!retry.ok) throw new PipelineApiError(retry.error.code, retry.error.message);
+      // Leave the issue unresolved, but release the old backoff pointer so a
+      // failure of this new attempt is observed once rather than replayed silently.
+      updatePipeline(row, { activeJobId: retry.job.id, state: { ...state, activeRecoveryKey: undefined,
+        assetDiscovery: { ...pending, invalidJobId: undefined } }, message: "原资产缺口分析进入文字技术重试，不新增资产或付费生图" }); return;
+    }
   }
   let report: AssetDiscoveryReport;
   try {
     const raw = execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "";
     if (pending.proposal) {
-      const proposal = parseAssetDiscovery(JSON.stringify(pending.proposal), currentInput);
+      const proposal = parseAssetDiscovery(JSON.stringify(pending.proposal), currentInput, true);
       if (proposal.decision === "correct-asset") {
         const audit = parseFormalCorrectionAudit(raw, currentInput.formal!, proposal.corrections!);
         report = audit.approved ? proposal : { decision: "rewrite-prompt", entities: [],
           reason: `正式资产独立复核否决纠形：${audit.reason}；保留原正式资产，改为核对派生分镜及参考使用方式。` };
+      } else if (needsMountedEvidenceAudit(currentInput, proposal)) {
+        const audit = parseMountedEvidenceAudit(raw, currentInput, proposal);
+        report = audit.approved ? proposal : { decision: "needs-decision", entities: [],
+          reason: `本镜已挂载实体独立核验未通过：${audit.reason}；没有合并、新建或批准任何资产。` };
       } else {
         const audit = parseSceneBindingAudit(raw, currentInput.scene!, proposal.bindings!);
         report = audit.approved ? { ...proposal, decision: "mount" } : { decision: "needs-decision", entities: [],
           reason: `同场景实体绑定独立复核未通过：${audit.reason}；没有合并、新建或批准任何资产。` };
       }
-    } else report = parseAssetDiscovery(raw, currentInput);
+    } else report = parseAssetDiscovery(raw, currentInput, true);
   }
   catch (error) {
     updatePipeline(row, { state: { ...state, assetDiscovery: { ...pending, invalidJobId: execution.job.id } } });
@@ -1995,6 +2010,15 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     row = reloadPipeline(row)!;
   }
   const reports = { ...state.assetDiscoveryReports, [shot.id]: { inputSignature: pending.input.inputSignature, jobId: execution.job.id, report } };
+  if (needsMountedEvidenceAudit(currentInput, report) && !pending.proposal) {
+    const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+      request: mountedEvidenceAuditRequest(currentInput, report),
+      idempotencyKey: `mounted-evidence-audit:${row.run_id}:${execution.job.id}` });
+    if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+    updatePipeline(row, { activeJobId: created.job.id, state: { ...state,
+      assetDiscovery: { ...pending, input: currentInput, invalidJobId: undefined, proposal: report, proposalJobId: execution.job.id } },
+      message: `${shot.code} 正在独立核验剧情短称与本镜已挂载资产；没有新增资产或重复生图` }); return;
+  }
   if (report.bindings?.length && !pending.proposal) {
     const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
       request: sceneBindingAuditRequest(currentInput.scene!, report.bindings),
@@ -4373,6 +4397,76 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
   return { lanes, pipelines };
 }
 
+/** Reconcile concrete results before a provider backoff. Never detach live work,
+ * approve QC, reset budgets or submit a replacement generation here. */
+function reconcileAvailableCheckpointEvidence(row: PipelineRow): PipelineRow {
+  if (row.status !== "running") return row;
+  const state = pipelineState(row);
+  const recovery = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
+  const active = row.active_job_id ? getJobExecution(row.active_job_id) : undefined;
+  if (row.active_job_id && (!active || ["queued", "running", "cancelled"].includes(active.job.status))) return row;
+  if (row.stage === "prepare-assets" && recovery?.category === "technical" && state.activeTargetId) {
+    const target = getAssetItem(state.activeTargetId);
+    if (target && active?.job.targetType === "asset-item" && active.job.targetId === target.id
+      && pipelineShots(row).some(shot => listShotAssetRefs(shot.id).some(ref => ref.itemId === target.id))
+      && approvedAssetItemReady(target)) {
+      const next = clearActiveState(row, state);
+      next.recoveryIssues![recovery.key] = { ...next.recoveryIssues![recovery.key]!,
+        resolutionEvidence: "approved-asset-present" };
+      next.assetPhases = { ...next.assetPhases, [target.id]: "done" };
+      updatePipeline(row, { activeJobId: null, state: next, error: null,
+        message: `「${target.title}」已有有效批准产物，解除旧技术等待；不重复生图` });
+      return reloadPipeline(row) ?? row;
+    }
+  }
+  if (state.assetDiscovery && !state.assetDiscovery.proposal && recovery?.code === "ASSET_DISCOVERY_INVALID"
+    && active?.job.status === "succeeded" && active.job.output?.kind === "text") {
+    const pending = state.assetDiscovery;
+    const current = assetDiscoveryInput(pending.input.shotId, pending.input.trigger, pending.input.purpose,
+      pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable);
+    if (current.inputSignature === pending.input.inputSignature) {
+      try {
+        parseAssetDiscovery(active.job.output.text ?? "", current, true);
+        // Validation is not approval. Keep the issue unresolved until the stage
+        // verifies the exact original receipt and, where needed, audits names.
+        if (recovery.nextCheckAt !== undefined) {
+          updatePipeline(row, { state: { ...state, recoveryIssues: { ...state.recoveryIssues,
+            [recovery.key]: { ...recovery, nextCheckAt: nowIso() } } } });
+          return reloadPipeline(row) ?? row;
+        }
+      } catch { /* Invalid evidence remains under its original backoff. */ }
+    }
+    return row;
+  }
+  if (row.stage !== "generate-keyframes" || state.assetDiscovery || state.assetRepair || state.keyframeRemediationJob
+    || (row.active_job_id && (!recovery || recovery.category !== "technical" || active?.job.capability !== "image"))) return row;
+  for (const shot of pipelineShots(row)) {
+    if (row.active_job_id && (active?.job.targetType !== "shot" || active.job.targetId !== shot.id || state.activeTargetId !== shot.id)) continue;
+    if (usableSelectedAsset(shot.id, "image") || usableSelectedAsset(shot.id, "video")
+      || state.keyframeBlocks?.[shot.id] || state.keyframeHardFailure?.shotId === shot.id
+      || Object.values(state.skippedTasks ?? {}).some(task => task.targetId === shot.id)) continue;
+    const job = get<{ id: string; status: string; input_json: string; output_json: string }>(
+      "SELECT id,status,input_json,output_json FROM jobs WHERE target_type='shot' AND target_id=? AND capability='image' ORDER BY created_at DESC,rowid DESC LIMIT 1", shot.id);
+    if (!job || job.id === row.active_job_id || job.status !== "succeeded") continue;
+    const input = fromJson<Parameters<typeof keyframeGenerationInputStale>[0]>(job.input_json, {});
+    const asset = getAsset(fromJson<{ assetId?: string }>(job.output_json, {}).assetId ?? "");
+    if (!input.options?.keyframeSourceSignature || keyframeGenerationInputStale(input, keyframeInputSignature(shot),
+      listShotAssetRefs(shot.id).map(ref => ref.itemId)) || !asset || asset.jobId !== job.id || asset.shotId !== shot.id
+      || asset.kind !== "image" || !existsSync(asset.path)
+      || listRejections("shot", shot.id).some(rejection => !rejection.resolved && rejection.assetId === asset.id)) continue;
+    const qc = getKeyframeImageQc(asset.id);
+    if (qc?.manualReview?.valid || (qc?.manualReview?.decision === "revoke" && qc.manualReview.signature === qc.reviewSignature)) continue;
+    const next = clearActiveState(row, state);
+    if (recovery && next.recoveryIssues?.[recovery.key]) next.recoveryIssues[recovery.key] = {
+      ...next.recoveryIssues[recovery.key]!, resolutionEvidence: "current-candidate-reconnected", resolutionJobId: job.id };
+    updatePipeline(row, { activeJobId: job.id, state: { ...next,
+      activeAction: "keyframe-image", activeTargetId: shot.id }, error: null,
+      message: `${shot.code} 已接回当前输入的成功候选，继续正常质检与优选；没有重复生图` });
+    return reloadPipeline(row) ?? row;
+  }
+  return row;
+}
+
 type PipelineTickOptions = { originalImageThreadProbe?: CodexThreadProbe };
 async function tickOnePipeline(baseUrl: string, row: PipelineRow, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   return pipelineOperationContext.run(row, () => withJobBusinessOwner({ pipelineId: row.parent_pipeline_id ?? row.id,
@@ -4381,6 +4475,7 @@ async function tickOnePipeline(baseUrl: string, row: PipelineRow, options: Pipel
 
 async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   try {
+    row = reconcileAvailableCheckpointEvidence(row);
     const config = pipelineConfig(row);
     const state = pipelineState(row);
     const recovery = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
@@ -4807,9 +4902,10 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
     await yieldIfBusy();
     const latest = reloadPipeline(snapshot);
     if (!latest || latest.status !== "running" || latest.run_id !== snapshot.run_id) continue;
-    const row = reconcileCompletedVideoPromptState(latest);
+    let row = reconcileCompletedVideoPromptState(latest);
     observePipelineExecution(row, { hint: pipelineLaneById.has(row.id) ? "executing" : "scheduler" });
     if (pipelineLaneById.has(row.id)) continue;
+    row = reconcileAvailableCheckpointEvidence(row);
     if (row.scope_shot_id) {
       const state = pipelineState(row);
       const recovery = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;

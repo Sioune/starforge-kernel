@@ -114,6 +114,62 @@ function finishPending() {
   }
 }
 
+test("future provider backoff yields to an approved referenced asset, preserving budgets and original run", async () => {
+  const d = createDrama({ title: "已批准资产恢复" }), ep = episode(d.id), s = shot(ep.id, "SH001");
+  const item = createAssetItem({ dramaId: d.id, kind: "prop", entityCode: "DOOR", entityName: "房门", itemType: "prop-master", title: "房门" });
+  addShotAssetRef({ shotId: s.id, itemId: item.id }); recordAssetCoverageBasis(s.id, "fixture");
+  const image = asset(d.id, s.id, "image");
+  run("UPDATE assets SET asset_item_id=?,shot_id=NULL WHERE id=?", item.id, image.id);
+  run("UPDATE asset_items SET status='approved',approved_asset_id=? WHERE id=?", image.id, item.id);
+  begin(ep.id); const calls = fakeProvider(); await step();
+  const child = get<any>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", s.id)!;
+  const old = insertJob(d.id, item.id, "image", "asset-item"); run("UPDATE jobs SET status='failed' WHERE id=?", old);
+  const key = `prepare-assets:asset-image:${item.id}`;
+  const issue = planRecoveryIssue({ key, runId: child.run_id, inputVersion: old, code: "CODEX_IMAGE_RECOVERY_PENDING", message: "old receipt" });
+  issue.nextCheckAt = "2099-01-01T00:00:00Z"; issue.attempts.technical = 15;
+  run("UPDATE episode_shot_pipelines SET stage='prepare-assets',active_job_id=?,state_json=? WHERE id=?", old,
+    toJson({ activeAction: "asset-image", activeTargetId: item.id, activeRecoveryKey: key, recoveryIssues: { [key]: issue } }), child.id);
+  const previousCalls = calls.length;
+  await step();
+  const recovered = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id)!;
+  const proof = JSON.parse(recovered.state_json).recoveryIssues[key];
+  assert.equal(proof.status, "resolved"); assert.equal(proof.resolutionEvidence, "approved-asset-present");
+  assert.equal(proof.attempts.technical, 15); assert.equal(recovered.run_id, child.run_id);
+  assert.equal(recovered.active_job_id, null); assert.equal(recovered.stage, "write-keyframe-prompts");
+  assert.ok(calls.slice(previousCalls).every(call => call.method === "GET"));
+});
+
+for (const mode of ["current", "stale", "cancelled", "live", "newer-live"] as const)
+test(`reconnect a signed successful candidate before old backoff: ${mode}`, async () => {
+  const d = createDrama({ title: `候选恢复 ${mode}` }), ep = episode(d.id), s = shot(ep.id, "SH001");
+  recordAssetCoverageBasis(s.id, "fixture"); begin(ep.id, false, "generate-keyframes");
+  const calls = fakeProvider(); await step();
+  const child = get<any>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", s.id)!;
+  const old = child.active_job_id;
+  run("UPDATE jobs SET status=? WHERE id=?", mode === "live" ? "running" : mode === "cancelled" ? "cancelled" : "failed", old);
+  const key = `generate-keyframes:keyframe-image:${s.id}`;
+  const issue = planRecoveryIssue({ key, runId: child.run_id, inputVersion: old, code: "CODEX_IMAGE_RECOVERY_PENDING", message: "old receipt" });
+  issue.nextCheckAt = "2099-01-01T00:00:00Z"; issue.attempts.technical = 15;
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson({ activeAction: "keyframe-image", activeTargetId: s.id,
+    activeRecoveryKey: key, recoveryIssues: { [key]: issue } }), child.id);
+  const source = insertJob(d.id, s.id, "image", "shot", { options: {
+    keyframeSourceSignature: mode === "stale" ? "previous-input" : keyframeInputSignature(getShot(s.id)!) } });
+  const candidate = asset(d.id, s.id, "image", source);
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "file", assetId: candidate.id }), source);
+  if (mode === "newer-live") insertJob(d.id, s.id, "image");
+  const submits = calls.filter(call => call.method === "POST" && call.path.endsWith("/generate")).length;
+  await step();
+  const row = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id)!;
+  assert.equal(row.run_id, child.run_id);
+  assert.equal(calls.filter(call => call.method === "POST" && call.path.endsWith("/generate")).length, submits);
+  assert.equal(selectedAssets(s.id, "image")?.id, mode === "current" ? candidate.id : undefined);
+  const proof = JSON.parse(row.state_json).recoveryIssues[key];
+  assert.equal(proof.attempts.technical, 15);
+  assert.equal(proof.status, mode === "current" ? "resolved" : issue.status);
+  if (mode === "current") { assert.equal(proof.resolutionEvidence, "current-candidate-reconnected"); assert.equal(proof.resolutionJobId, source); }
+  else assert.equal(row.active_job_id, old);
+});
+
 test("pure DAG only waits on explicit Last; quality gate and fair drama/episode rotation", () => {
   assert.equal(shotDependencyWait("generate-keyframes", { mode: "same-location", ready: false, previousShotId: "one", reason: "same room" }, false), undefined);
   assert.deepEqual(shotDependencyWait("generate-keyframes", { mode: "continuous", ready: false, previousShotId: "one", reason: "Last missing" }, false), { shotId: "one", reason: "Last missing" });
