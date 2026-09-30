@@ -64,6 +64,7 @@ run(process.execPath, [
   "web/src/read-request.test.ts",
   "web/src/polling.test.ts",
   "web/src/latest-read.test.ts",
+  "web/src/project-write-fence.test.ts",
   "src/shared/automation-mode.test.ts",
   "src/shared/pipeline-mode.test.ts",
   "src/shots/style-guard.test.ts",
@@ -152,6 +153,7 @@ for (const script of [
   "scripts/backup-database.mjs",
   "scripts/relocate-data-paths.mjs",
   "scripts/start-production.mjs",
+  "scripts/verify-project-preferences-browser.mjs",
 ]) {
   run(process.execPath, ["--check", script]);
 }

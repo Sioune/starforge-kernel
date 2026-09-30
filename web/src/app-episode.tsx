@@ -188,12 +188,8 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
     ? Number(targetSeconds)
     : 90;
 
-  useEffect(() => {
-    if (!profiles.data || profileId === effectiveProfileId) return;
-    // 模式切换后立即把旧通路替换为该模式的默认组合，避免界面短暂显示
-    // DeepSeek 但仍携带 Codex profile（或反之）。
-    setProfileId(effectiveProfileId);
-  }, [automationMode, effectiveProfileId, profileId, profiles.data, setProfileId]);
+  // The effective mode-compatible profile is a read-time view. Do not persist
+  // it merely because this page or the profile catalogue finished loading.
 
   const run = async () => {
     // 新生成任务一律进入已批准的正式规则；narrativeEnhancement=false 只用于忠实恢复历史审核稿。

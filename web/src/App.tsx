@@ -2,7 +2,8 @@ import { Component, startTransition, useCallback, useEffect, useMemo, useRef, us
 import { type AssetNavEntity } from "./api.ts";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type ShotNav } from "./api.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
-import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode, type WorkflowPreferenceKey } from "../../src/shared/automation-mode.ts";
+import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode, type AutomationMode } from "../../src/shared/automation-mode.ts";
+import { ProjectWriteFence } from "./project-write-fence.ts";
 import { type Route, type JobNotice, type AssemblyNotice, type SubtitleNotice, collapseLogicalJobs, queuePriorityCompare, jobResultLabel, jobTargetHref, completedJobAction, useAsync, prefetchEpisodeNavigation, KIND_LABEL, CATEGORY_ORDER, categoryLabel, type ProjectScope, ProjectScopeContext } from "./app-shared.tsx";
 import { distributionPlatformLabel, DISTRIBUTION_STATUS_LABEL, distributionTaskCenterStatus, distributionTaskProgress } from "./app-shared.tsx";
 import { lazy, Suspense } from "react";
@@ -1122,11 +1123,12 @@ export default function App() {
       ? route.dramaId ?? "entity"
       : "shared";
   const projects = useAsync(() => api.dramas(), [routeProjectKey]);
-  const allProfiles = useAsync(() => api.profiles(), []);
   const [activeDramaId, setActiveDramaId] = useState(() => localStorage.getItem("kernel.dramaId") ?? "");
-  const [enginePreferences, setEnginePreferences] = useState<Record<string, string>>({});
+  const [projectPreferences, setProjectPreferences] = useState<{ dramaId: string; values: Record<string, string> }>({ dramaId: "", values: {} });
+  const enginePreferences = projectPreferences.dramaId === activeDramaId ? projectPreferences.values
+    : projects.data?.dramas.find(project => project.id === activeDramaId)?.enginePreferences ?? {};
   const [modeSaveState, setModeSaveState] = useState<"idle" | "saving" | "saved" | "error">("idle");
-  const modeSaveRequest = useRef(0);
+  const preferenceWrites = useRef(new ProjectWriteFence());
   const inAssets = route.name === "assets" || route.name === "asset" || route.name === "entity";
   const inStory = route.name === "dramas" || route.name === "drama" || route.name === "episode" || route.name === "shot";
   const inAssembly = route.name === "assembly" || route.name === "assemblyDetail";
@@ -1134,16 +1136,22 @@ export default function App() {
   const inTasks = route.name === "tasks";
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("kernel.sidebarCollapsed") === "1");
   const activateDrama = useCallback((id: string) => {
+    if (preferenceWrites.current.activate(id)) setModeSaveState("idle");
     setActiveDramaId(id);
     try { localStorage.setItem("kernel.dramaId", id); } catch { /* 项目真相仍在服务端 */ }
   }, []);
+
+  useEffect(() => {
+    preferenceWrites.current.activate(activeDramaId);
+    return () => preferenceWrites.current.close();
+  }, [activeDramaId]);
 
   useEffect(() => {
     const list = projects.data?.dramas ?? [];
     if (list.length === 0) return;
     const active = list.find((item) => item.id === activeDramaId);
     if (active) {
-      setEnginePreferences(active.enginePreferences ?? {});
+      if (!preferenceWrites.current.busy()) setProjectPreferences({ dramaId: active.id, values: active.enginePreferences ?? {} });
       return;
     }
 
@@ -1158,7 +1166,7 @@ export default function App() {
 
     const fallback = list[0];
     activateDrama(fallback.id);
-    setEnginePreferences(fallback.enginePreferences ?? {});
+    setProjectPreferences({ dramaId: fallback.id, values: fallback.enginePreferences ?? {} });
   }, [projects.data, activeDramaId, activateDrama, route.name, route.name === "drama" ? route.id : route.name === "entity" ? route.dramaId : ""]);
 
   // 从深链接进入剧集、分镜、资产或总装时，以服务端父链纠正当前项目，
@@ -1177,11 +1185,7 @@ export default function App() {
         else if (route.name === "assemblyDetail") id = (await api.assembly(route.id)).assembly.dramaId;
         else if (route.name === "entity" && route.dramaId) id = route.dramaId;
         if (!cancelled && id) {
-          setActiveDramaId((current) => {
-            if (current === id) return current;
-            try { localStorage.setItem("kernel.dramaId", id); } catch { /* 项目真相仍在服务端 */ }
-            return id;
-          });
+          activateDrama(id);
         }
       } catch {
         // 具体页面会显示资源不存在；这里不覆盖当前有效项目。
@@ -1192,68 +1196,56 @@ export default function App() {
   }, [route.name, "id" in route ? route.id : route.name === "entity" ? route.dramaId ?? "" : "", activateDrama]);
 
   const setEnginePreference = useCallback((key: string, value: string) => {
-    if (!activeDramaId) return;
-    setEnginePreferences((current) => {
-      const next = { ...current, [key]: value };
-      void api.updateDramaEnginePreferences(activeDramaId, { [key]: value }).catch(() => {
-        // 下次服务端读取会恢复权威值；不把失败写回旧的全局 localStorage。
+    const token = preferenceWrites.current.begin(activeDramaId, key);
+    if (!token) return;
+    const previous = enginePreferences[key];
+    setProjectPreferences(current => ({ dramaId: activeDramaId,
+      values: { ...(current.dramaId === activeDramaId ? current.values : enginePreferences), [key]: value } }));
+    setModeSaveState("saving");
+    // An explicit user action sends exactly one write, outside React state updaters.
+    void api.updateDramaEnginePreferences(token.dramaId, { [key]: value }).then(() => {
+      if (!preferenceWrites.current.finish(token)) return;
+      setModeSaveState(preferenceWrites.current.busy() ? "saving" : "saved");
+      projects.reload();
+    }).catch(() => {
+      if (!preferenceWrites.current.finish(token)) return;
+      setProjectPreferences(current => {
+        if (current.dramaId !== token.dramaId) return current;
+        const values = { ...current.values };
+        if (previous === undefined) delete values[key]; else values[key] = previous;
+        return { dramaId: token.dramaId, values };
       });
-      return next;
+      setModeSaveState("error");
+      projects.reload();
     });
-  }, [activeDramaId]);
-  const setEnginePreferencesBulk = useCallback((patch: Record<string, string>) => {
-    if (!activeDramaId) return;
-    setEnginePreferences((current) => {
-      const next = { ...current, ...patch };
-      void api.updateDramaEnginePreferences(activeDramaId, patch).catch(() => {
-        // 项目页下次加载会恢复服务端权威值。
-      });
-      return next;
-    });
-  }, [activeDramaId]);
+  }, [activeDramaId, enginePreferences, projects.reload]);
   const automationMode = resolveAutomationMode(enginePreferences);
   const changeAutomationMode = async (mode: AutomationMode) => {
-    if (!activeDramaId || modeSaveState === "saving") return;
-    const requestId = ++modeSaveRequest.current;
+    const token = preferenceWrites.current.begin(activeDramaId, "*");
+    if (!token) return;
     const previous = enginePreferences;
     const optimistic = {
       ...enginePreferences,
       ...AUTOMATION_MODE_DEFAULTS[mode],
       automationMode: mode,
     };
-    setEnginePreferences(optimistic);
+    setProjectPreferences({ dramaId: token.dramaId, values: optimistic });
     setModeSaveState("saving");
     try {
-      const result = await api.updateDramaAutomationMode(activeDramaId, mode);
-      if (requestId !== modeSaveRequest.current) return;
-      setEnginePreferences(result.drama.enginePreferences ?? optimistic);
+      const result = await api.updateDramaAutomationMode(token.dramaId, mode);
+      if (!preferenceWrites.current.finish(token)) return;
+      setProjectPreferences({ dramaId: token.dramaId, values: result.drama.enginePreferences ?? optimistic });
       setModeSaveState("saved");
       projects.reload();
     } catch {
-      if (requestId !== modeSaveRequest.current) return;
-      setEnginePreferences(previous);
+      if (!preferenceWrites.current.finish(token)) return;
+      setProjectPreferences({ dramaId: token.dramaId, values: previous });
       setModeSaveState("error");
     }
   };
 
-  // 历史项目可能保存了与当前模式冲突的通道。项目加载后自动纠正，
-  // 保证“模式确认”不是只改一个大按钮，而是真正覆盖整条工作流。
-  useEffect(() => {
-    if (!activeDramaId || !allProfiles.data?.profiles) return;
-    const defaults = AUTOMATION_MODE_DEFAULTS[automationMode];
-    const patch: Record<string, string> = {};
-    const keys = Object.keys(defaults) as WorkflowPreferenceKey[];
-    for (const key of keys) {
-      const current = enginePreferences[key]?.trim() ?? "";
-      const profile = allProfiles.data.profiles.find((candidate) => candidate.id === current);
-      const capability = key.endsWith(".image") ? "image" : "text";
-      if (current !== defaults[key] && (!current || !profile || !modeAllowsAdapter(automationMode, capability, profile.adapter))) {
-        patch[key] = defaults[key];
-      }
-    }
-    if ((enginePreferences.automationMode ?? "codex") !== automationMode) patch.automationMode = automationMode;
-    if (Object.keys(patch).length > 0) setEnginePreferencesBulk(patch);
-  }, [activeDramaId, automationMode, enginePreferences, allProfiles.data, setEnginePreferencesBulk]);
+  // Opening, hydrating and switching projects are read-only. Mode defaults are
+  // persisted only by changeAutomationMode, after an explicit user selection.
   const projectScope = useMemo<ProjectScope>(() => ({
     dramaId: activeDramaId,
     enginePreferences,
