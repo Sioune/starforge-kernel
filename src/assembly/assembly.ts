@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import {
@@ -329,29 +329,34 @@ export async function resyncAssembly(id: string) {
   if (!row) return null;
   const shots = listShots(row.episode_id);
   const old = readEdl(row);
-  const oldByShot = new Map<string, AssemblyClip[]>();
-  for (const clip of old.clips) {
-    const group = oldByShot.get(clip.shotId) ?? [];
-    group.push(clip);
-    oldByShot.set(clip.shotId, group);
-  }
   const episode = getEpisode(row.episode_id)!;
   const defaultSpeed = getDrama(episode.dramaId)?.productionContract.pacing.defaultAssemblySpeed ?? DEFAULT_ASSEMBLY_SPEED;
-  const clips: AssemblyClip[] = [];
   const excludedShotIds = new Set(old.excludedShotIds ?? []);
+  const currentShotIds = new Set(shots.map(shot => shot.id));
+  const clips = old.clips.filter(clip => currentShotIds.has(clip.shotId) && !excludedShotIds.has(clip.shotId))
+    .map(clip => ({ ...clip, assetId: selectedAssets(clip.shotId, "video")?.id ?? clip.assetId }));
+  const included = new Set(clips.map(clip => clip.shotId));
   for (const shot of shots) {
-    if (excludedShotIds.has(shot.id)) continue;
+    if (excludedShotIds.has(shot.id) || included.has(shot.id)) continue;
     const selected = selectedAssets(shot.id, "video");
     if (!selected) continue;
-    const previous = oldByShot.get(shot.id) ?? [];
-    if (previous.length > 0 && previous.every((clip) => clip.assetId === selected.id)) clips.push(...previous);
-    else clips.push(buildClip(shot, selected, defaultSpeed));
+    clips.push(buildClip(shot, selected, defaultSpeed));
   }
-  const canvas = canvasForEpisode(episode, clips);
-  run(
-    "UPDATE assemblies SET edl_json=?, canvas_width=?, canvas_height=?, fps=?, updated_at=? WHERE id=?",
-    toJson({ version: 1, clips, excludedShotIds: [...excludedShotIds] } satisfies AssemblyEdl), canvas.width, canvas.height, canvas.fps, nowIso(), id,
-  );
+  // A preferred video replacement does not authorize erasing manual edits or format.
+  const canvas = old.clips.length ? { width: row.canvas_width, height: row.canvas_height, fps: row.fps } : canvasForEpisode(episode, clips);
+  const nextEdl = toJson({ version: 1, clips, excludedShotIds: [...excludedShotIds] } satisfies AssemblyEdl);
+  run("BEGIN IMMEDIATE");
+  try {
+    const current = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
+    if (!current || current.edl_json !== row.edl_json || current.canvas_width !== row.canvas_width
+      || current.canvas_height !== row.canvas_height || current.fps !== row.fps) throw new Error("ASSEMBLY_INPUT_CHANGED：同步期间总装已修改，保留新剪辑");
+    if (nextEdl !== row.edl_json || canvas.width !== row.canvas_width || canvas.height !== row.canvas_height || canvas.fps !== row.fps)
+      run("INSERT INTO assembly_edl_history (id,assembly_id,title,edl_json,status,qc_json,reason,created_at) VALUES (?,?,?,?,?,?,?,?)",
+        newId("aed"), id, row.title, row.edl_json, row.status, row.qc_json, "同步当前优选视频（保留原分段、速度及人工排除）", nowIso());
+    run("UPDATE assemblies SET edl_json=?,canvas_width=?,canvas_height=?,fps=?,updated_at=? WHERE id=?",
+      nextEdl, canvas.width, canvas.height, canvas.fps, nowIso(), id);
+    run("COMMIT");
+  } catch (error) { run("ROLLBACK"); throw error; }
   await runQc(id);
   return getAssembly(id);
 }
@@ -749,6 +754,31 @@ export function undoAssemblyEdit(id: string) {
   );
   run("DELETE FROM assembly_edl_history WHERE id=?", history.id);
   return { ok: true as const, assembly: getAssembly(id)!, undoneReason: history.reason };
+}
+
+/** QC dependencies only: no model calls, media probes, EDL edits or QC approval.
+ * File identity is included so a recovered/replaced file can wake a failed checkpoint. */
+export function assemblyQcInputState(id: string): { episodeId: string; version: string; mediaReady: boolean } | undefined {
+  const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id);
+  if (!row) return undefined;
+  const edl = readEdl(row), excluded = new Set(edl.excludedShotIds ?? []);
+  const episodeShots = listShots(row.episode_id);
+  let mediaReady = episodeShots.length > 0 && (edl.clips.length > 0 || episodeShots.some(shot => !excluded.has(shot.id)));
+  const shots = episodeShots.map(shot => {
+    const asset = selectedAssets(shot.id, "video");
+    let file: unknown = null, usable = false;
+    if (asset) {
+      try {
+        const stat = statSync(asset.path);
+        usable = stat.isFile() && stat.size > 0;
+        file = [stat.isFile(), stat.size, stat.mtimeMs, stat.ctimeMs];
+      } catch (error) { file = [(error as NodeJS.ErrnoException).code ?? "FILE_UNAVAILABLE"]; }
+    }
+    if (!excluded.has(shot.id) && !usable) mediaReady = false;
+    return [shot.id, shot.code, shot.title, asset ? [asset.id, asset.path, asset.sha256, asset.durationMs, file] : null];
+  });
+  return { episodeId: row.episode_id, mediaReady,
+    version: createHash("sha256").update(JSON.stringify([row.edl_json, row.canvas_width, row.canvas_height, row.fps, shots])).digest("hex") };
 }
 
 export async function runQc(id: string): Promise<AssemblyQcReport | null> {

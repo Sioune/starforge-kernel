@@ -29,6 +29,7 @@ import { assetVisualNotes, buildAssetReviewContract } from "../assets/asset-revi
 import { hasVisibleCharacterMention } from "../assets/character-mentions.ts";
 import {
   autoTrimAssembly,
+  assemblyQcInputState,
   createAssemblyFromEpisode,
   getAssembly,
   getAssemblyRender,
@@ -192,6 +193,9 @@ type PipelineState = {
   propEvidenceAudits?: Record<string, { inputSignature: string; attempts: number; status: string }>;
   renderAttempts?: Partial<Record<"render-master" | "render-subtitles", number>>;
   assemblyRepairVersions?: string[];
+  /** Original run checkpoint: one real QC per changed input, never a generated replacement. */
+  assemblyQcRecovery?: { inputVersion: string; checkedAt: string; status: "failed" | "rechecking" | "passed";
+    checks: number; previousError?: { code: string; message: string } };
   /** 生成前发现已挂载资产失效时，补齐后回到原检查点，不重拆、不重做已有成果。 */
   assetRepair?: { returnStage: "write-keyframe-prompts" | "generate-keyframes" | "write-video-prompts" | "generate-videos"; shotId: string; itemIds: string[]; requestedAt: string };
   assemblyId?: string;
@@ -3323,7 +3327,24 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
 async function tickAssemblyQc(row: PipelineRow): Promise<void> {
   const state = pipelineState(row);
   if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
-  let report = await runQc(state.assemblyId);
+  const initialInput = assemblyQcInputState(state.assemblyId);
+  if (!initialInput || initialInput.episodeId !== row.episode_id) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "当前总装不属于此剧集，保留检查点");
+  const check = async () => {
+    const before = assemblyQcInputState(state.assemblyId!);
+    try {
+      const report = await runQc(state.assemblyId!);
+      if (before?.version !== assemblyQcInputState(state.assemblyId!)?.version)
+        throw new PipelineApiError("ASSEMBLY_INPUT_CHANGED", "总装 QC 期间输入已改变，只重查当前版本，不放行旧结果", true);
+      return report;
+    } catch (error) {
+      if (error instanceof PipelineApiError) throw error;
+      const code = (error as { code?: string }).code;
+      if (code === "MEDIA_WORK_BUSY" || (error instanceof Error && error.message.startsWith("ASSEMBLY_INPUT_CHANGED")))
+        throw new PipelineApiError(code ?? "ASSEMBLY_INPUT_CHANGED", error instanceof Error ? error.message : String(error), true);
+      throw error;
+    }
+  };
+  let report = await check();
   if (!report) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装不存在");
   if (!report.ok && report.issues.some((issue) => ["ASSET_CHANGED", "SHOT_NOT_IN_EDL"].includes(issue.code))) {
     const edl = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", state.assemblyId)?.edl_json;
@@ -3335,7 +3356,7 @@ async function tickAssemblyQc(row: PipelineRow): Promise<void> {
       state.assemblyRepairVersions = [...(state.assemblyRepairVersions ?? []).slice(-15), version];
       updatePipeline(latest, { state, message: "总装引用过期，自动同步当前已优选素材并重新 QC；保留人工移除与既有剪辑" });
       await resyncAssembly(state.assemblyId);
-      report = await runQc(state.assemblyId);
+      report = await check();
       if (!report) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装不存在");
     }
   }
@@ -3344,21 +3365,75 @@ async function tickAssemblyQc(row: PipelineRow): Promise<void> {
     if (!current || current.status !== "running") return;
     const repaired = await repairAssemblyOutOfRange(state.assemblyId);
     if (repaired.ok && repaired.changed) {
-      report = await runQc(state.assemblyId);
+      report = await check();
       if (!report) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "总装不存在");
     }
   }
+  const latest = reloadPipeline(row);
+  if (!latest || latest.status !== "running" || latest.stage !== "assembly-qc") return;
+  const input = assemblyQcInputState(state.assemblyId);
+  if (!input || input.episodeId !== row.episode_id) return;
+  state.assemblyQcRecovery = { inputVersion: input.version, checkedAt: report.generatedAt,
+    status: report.ok ? "passed" : "failed", checks: (state.assemblyQcRecovery?.checks ?? 0) + 1,
+    previousError: state.assemblyQcRecovery?.previousError };
   if (!report.ok) {
+    if (state.activeRecoveryKey && state.recoveryIssues?.[state.activeRecoveryKey]) state.recoveryIssues = {
+      ...state.recoveryIssues, [state.activeRecoveryKey]: { ...state.recoveryIssues[state.activeRecoveryKey],
+        status: "waiting_dependency", nextCheckAt: undefined } };
+    updatePipeline(latest, { state });
     const errors = report.issues.filter((issue) => issue.level === "error").map((issue) => issue.message);
     throw new PipelineApiError("ASSEMBLY_QC_FAILED", errors.join("；") || "总装 QC 未通过");
   }
   const warnings = report.issues.filter((issue) => issue.level === "warning").length;
   advance(
-    row,
+    latest,
     "assembly-package",
     `总装 QC 通过${warnings ? `（${warnings} 项警告已记录）` : ""}；开始生成前情回顾、下集预告、BGM 与人物首次出场包装`,
     state,
   );
+}
+
+/** Reconnect only structural QC failures with available original media. A legacy
+ * failure without a version gets one real check; repeated unchanged failures do not.
+ * Actual QC/repair runs in the normal fair media lane and must pass before advancing. */
+let assemblyQcScanAfterId = "";
+export function reconcileAssemblyQcAttention(): number {
+  let reconnected = 0;
+  const batch = () => all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
+    AND stage='assembly-qc' AND active_job_id IS NULL AND json_valid(error_json)
+    AND json_extract(error_json,'$.code')='ASSEMBLY_QC_FAILED' AND id>? ORDER BY id LIMIT 32`, assemblyQcScanAfterId);
+  let rows = batch();
+  if (!rows.length && assemblyQcScanAfterId) { assemblyQcScanAfterId = ""; rows = batch(); }
+  if (rows.length) assemblyQcScanAfterId = rows.at(-1)!.id;
+  for (const row of rows) {
+    if (pipelineLaneById.has(row.id)) continue;
+    const state = pipelineState(row);
+    if (!state.assemblyId) continue;
+    const input = schedulingRead(`assembly-qc-input:${state.assemblyId}`, () => assemblyQcInputState(state.assemblyId!),
+      () => [`row:assemblies:${state.assemblyId}`, `episode-shots:${row.episode_id}`,
+        ...listShots(row.episode_id).flatMap(shot => [`shot:${shot.id}`,
+          ...(selectedAssets(shot.id, "video") ? [`row:assets:${selectedAssets(shot.id, "video")!.id}`] : [])])]);
+    if (!input || input.episodeId !== row.episode_id || !input.mediaReady
+      || input.version === state.assemblyQcRecovery?.inputVersion) continue;
+    const current = reloadPipeline(row);
+    if (!current || current.status !== "attention" || current.stage !== "assembly-qc"
+      || current.state_json !== row.state_json || current.error_json !== row.error_json) continue;
+    // Keep the previous failure visible until the actual QC succeeds. No budget,
+    // run ID, EDL, selected media or completed child checkpoint is reset here.
+    const previousError = fromJson<{ code: string; message: string }>(row.error_json, { code: "ASSEMBLY_QC_FAILED", message: "旧总装 QC 失败" });
+    const key = `assembly-qc:${state.assemblyId}:original-media`;
+    const issue: RecoveryIssue = { ...planRecoveryIssue({ key, runId: row.run_id, inputVersion: input.version, ...previousError }),
+      category: "dependency", action: "review-original", status: "retry_at", nextCheckAt: nowIso(),
+      attempts: { technical: 0, content: 0, paid: 0 } };
+    updatePipeline(current, { status: "running", finishedAt: null,
+      state: { ...state, activeRecoveryKey: key, recoveryIssues: { ...state.recoveryIssues, [key]: issue },
+        assemblyQcRecovery: { inputVersion: input.version, checkedAt: nowIso(), status: "rechecking",
+        checks: state.assemblyQcRecovery?.checks ?? 0,
+        previousError } },
+      message: "当前总装/优选素材或原文件已就绪，自动接回原检查点重新 QC；旧错误保留至检查通过，不重新提交生成" });
+    reconnected++;
+  }
+  return reconnected;
 }
 
 async function tickAssemblyPackage(row: PipelineRow): Promise<void> {
@@ -4854,6 +4929,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
     await yieldIfBusy();
   }
   recoverVideoAttention();
+  reconcileAssemblyQcAttention();
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention' AND json_extract(state_json,'$.shotSchedulerVersion')=1")) {
