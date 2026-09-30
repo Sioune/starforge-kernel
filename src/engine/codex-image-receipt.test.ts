@@ -326,3 +326,19 @@ test("真实流水线遇到已中断原图像保留检查点与证据，不进�
   assert.equal(getJob(f.id)?.attempt, 1); assert.equal(getJob(f.id)?.status, "failed");
   assert.equal(all("SELECT id FROM jobs WHERE target_id=?", f.item.id).length, 1);
 });
+
+test("原线程终态及未知等待不依赖重新拼版；缺失的旧引用不能遮蔽真实模型错误或启动媒体工作", async () => {
+  for (const failed of [true, false]) {
+    const f = fixture();
+    f.request.referenceImages = Array.from({ length: 7 }, (_, index) => ({ role: "character",
+      path: join(directory, `missing-original-${serial}-${index}.png`) }));
+    run("UPDATE jobs SET input_json=? WHERE id=?", JSON.stringify(f.request), f.id);
+    evidence(f, false); forbidGeneration();
+    run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", JSON.stringify({ code: "CODEX_IMAGE_RECOVERY_PENDING" }), f.id);
+    const before = get<{ n: number }>("SELECT COUNT(*) n FROM media_work_runs")!.n;
+    const result = await reconcileOriginalCodexImageJob(f.id, { probe: failed ? failedProbe : async () => null });
+    assert.equal(result.code, failed ? "CODEX_MODEL_UNAVAILABLE" : "CODEX_IMAGE_RECOVERY_PENDING");
+    assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM media_work_runs")!.n, before);
+    assert.equal(getJob(f.id)?.attempt, 1); assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+  }
+});

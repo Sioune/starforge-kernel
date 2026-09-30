@@ -28,7 +28,7 @@ import { jobListQuery, JOB_LIST_PROJECTION, normalizeListRow } from "./job-list.
 import { tryAcquireProviderLease, releaseProviderLease, renewProviderLease, withProviderLeaseContext,
   recoverDeadProviderLeases, listProviderLeases, listProviderLeaseRequests, cancelProviderLeaseRequest, providerAccountKey, type ProviderLease } from "./provider-account-lease.ts";
 import { FairScheduler } from "./fair-scheduler.ts";
-import { recoverCodexImageOutput, codexImageUnsubmittedRetry, type CodexThreadProbe } from "./codex-image-receipt.ts";
+import { recoverCodexImageOutput, inspectOriginalCodexImageState, codexImageUnsubmittedRetry, type CodexThreadProbe } from "./codex-image-receipt.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
@@ -942,15 +942,22 @@ export async function reconcileOriginalCodexImageJob(jobId: string, options: { p
     return { status: "pending", jobId, code: "ORIGINAL_EXECUTION_ACTIVE" };
   }
   let request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
-  if (request.referenceImages?.length) {
-    const packed = await packReferenceBundle(request, profile, projectAssetDir(job.drama_id));
-    if (!packed.ok) return { status: "blocked", jobId, ...packed.error };
-    request = packed.request;
-  }
   const context: AdapterContext = { profile, jobId, jobAttempt: job.attempt,
     dataDir: projectAssetDir(job.drama_id), signal: new AbortController().signal,
     fetch: async () => { throw new Error("Collection-only recovery cannot make network requests"); }, log: () => {} };
-  const recovered = await recoverCodexImageOutput(context, request, options.probe);
+  const packOriginalReferences = async () => {
+    if (!request.referenceImages?.length) return null;
+    const packed = await packReferenceBundle(request, profile, context.dataDir);
+    if (!packed.ok) return packed.error;
+    request = packed.request;
+    return null;
+  };
+  let recovered = await inspectOriginalCodexImageState(context, options.probe);
+  if (!recovered) {
+    const packingError = await packOriginalReferences();
+    if (packingError) return { status: "blocked", jobId, ...packingError };
+    recovered = await recoverCodexImageOutput(context, request, options.probe);
+  }
   if (!recovered) return { status: "blocked", jobId, code: "CODEX_IMAGE_RECOVERY_UNCERTAIN",
     message: "缺少可核验的原任务回执，未重新生成。" };
   if (!recovered.ok) {
@@ -961,7 +968,10 @@ export async function reconcileOriginalCodexImageJob(jobId: string, options: { p
       AND (json_extract(c.state_json,'$.activeTargetId') IS NULL OR json_extract(c.state_json,'$.activeTargetId')=?)`, jobId, job.target_id))
       && businessOwnerDisposition(job) === "runnable";
     if (options.allowUnsubmittedRetry && activeOwner()
+      && (profile.config.codexExecutable || process.env.KERNEL_CODEX_IMAGE_EXECUTABLE)
       && ["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(recovered.error.code)) {
+      const packingError = await packOriginalReferences();
+      if (packingError) return { status: "blocked", jobId, ...packingError };
       const retry = await codexImageUnsubmittedRetry(context, request, options.probe);
       if (retry && activeOwner() && !inFlightJobIds.has(jobId) && !listProviderLeases().some(lease => lease.task_id === jobId)) {
         const queued = run(`UPDATE jobs SET status='queued',error_json=NULL,finished_at=NULL,progress=NULL

@@ -26,6 +26,9 @@ test("原图像失败工具/安全拒绝不得被完成回执和残留图片掩�
   assert.equal(originalThreadEvidence(response("completed", [tool]), "original-thread")?.blockedReason, "图像工具失败");
   const refused = { type: "agentMessage", text: "请求因涉及自伤与行刑画面，被图像安全系统拦截" };
   assert.match(originalThreadEvidence(response("completed", [refused]), "original-thread")?.blockedReason ?? "", /安全系统拦截/);
+  const toolRefusal = { ...tool, status: "completed", error: null, result: { content: [{ type: "text", text: refused.text }] } };
+  const evidence = originalThreadEvidence(response("completed", [toolRefusal]), "original-thread");
+  assert.equal(evidence?.imageToolCompleted, false); assert.match(evidence?.blockedReason ?? "", /安全系统拦截/);
 });
 
 async function probe(fixture: unknown, name: string, timeoutMs = 3000) {

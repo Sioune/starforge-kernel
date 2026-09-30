@@ -25,16 +25,21 @@ export function originalThreadEvidence(value: unknown, threadId: string): Origin
   const items = turn.items.map(record);
   const safeText = new Set(["userMessage", "agentMessage", "reasoning", "plan"]);
   const toolStarted = items.some(item => !safeText.has(String(item.type)));
+  const toolText = (item: Record<string, unknown>) => {
+    const content = record(item.result).content;
+    return Array.isArray(content) ? content.map(record).filter(part => part.type === "text").map(part => String(part.text ?? "")).join("\n") : "";
+  };
   const imageToolCompleted = items.some(item => item.type === "mcpToolCall"
-    && /image_?gen/iu.test(`${item.server} ${item.tool}`) && item.status === "completed" && !item.error);
+    && /image_?gen/iu.test(`${item.server} ${item.tool}`) && item.status === "completed" && !item.error
+    && !isSelfHarmExecutionImageRefusal(toolText(item)));
   const status = record(thread.status).type === "active" ? "active" : ["completed", "failed", "interrupted"].includes(String(turn.status))
     ? turn.status as "completed" | "failed" | "interrupted" : turn.status === "inProgress" ? "active" : "unknown";
   const error = record(turn.error).message;
   const failedImage = items.find(item => item.type === "mcpToolCall"
-    && /image_?gen/iu.test(`${item.server} ${item.tool}`) && (item.status === "failed" || item.error));
+    && /image_?gen/iu.test(`${item.server} ${item.tool}`) && (item.status === "failed" || item.error || isSelfHarmExecutionImageRefusal(toolText(item))));
   const refused = items.find(item => item.type === "agentMessage" && isSelfHarmExecutionImageRefusal(String(item.text ?? "")));
   const blockedReason = refused ? String(refused.text) : failedImage
-    ? String(record(failedImage.error).message ?? "原图像工具明确失败，不能把部分图片当成功成果") : undefined;
+    ? String(record(failedImage.error).message ?? (toolText(failedImage) || "原图像工具明确失败，不能把部分图片当成功成果")) : undefined;
   return { threadId, status, toolStarted, imageToolCompleted, ...(typeof error === "string" ? { error } : {}),
     ...(blockedReason ? { blockedReason } : {}) };
 }

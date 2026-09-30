@@ -172,6 +172,39 @@ export async function codexImageUnsubmittedRetry(ctx: AdapterContext, request: W
   return { receiptAttempt: row.attempt, model };
 }
 
+/** Inspect the linked original call BEFORE packing references. This cannot claim
+ * an artifact or authorize a retry, so a terminal error does not depend on
+ * rebuilding old image boards. Actual collection/retry still verifies inputKey. */
+export async function inspectOriginalCodexImageState(ctx: AdapterContext,
+  probe: CodexThreadProbe = probeOriginalCodexThread): Promise<AdapterResult<SyncOutput> | null> {
+  const handle = scope(ctx); if (!handle) return null;
+  let row = latest(handle.jobId); if (!row) return null;
+  const blocked = () => row!.blocked_reason ? unresolved(isSelfHarmExecutionImageRefusal(row!.blocked_reason)
+    ? "IMAGE_SAFETY_REFUSED" : "CODEX_IMAGE_RECOVERY_REFUSED", row!.blocked_reason) : null;
+  if (row.blocked_reason) return blocked();
+  if (row.output_json || row.tool_completed || row.turn_completed) return null;
+  if (row.thread_id && !["completed", "failed", "interrupted"].includes(row.turn_status ?? "")
+    && (!row.probe_at || Date.now() - row.probe_at >= 60_000)) {
+    const evidence = await probe(ctx, row.thread_id);
+    if (evidence) recordThreadProbe(row, evidence);
+    else run("UPDATE codex_image_receipts SET probe_at=? WHERE job_id=? AND attempt=?", Date.now(), row.job_id, row.attempt);
+    const current = latest(handle.jobId);
+    if (!current || current.attempt !== row.attempt || current.input_key !== row.input_key || current.thread_id !== row.thread_id)
+      return unresolved("CODEX_IMAGE_RECOVERY_INPUT_CHANGED", "读取原线程期间回执或轮次改变；未认领旧图或重新提交。");
+    row = current;
+  }
+  if (row.blocked_reason) return blocked();
+  if (row.output_json || row.tool_completed || row.turn_completed) return null;
+  if (row.turn_status === "failed") {
+    const configuration = codexConfigurationError(row.terminal_error ?? "");
+    if (configuration && !row.tool_started) return { ok: false, error: configuration };
+    return unresolved("CODEX_IMAGE_ORIGINAL_FAILED", `原生图线程已明确失败；不能继续当作平台生成中或重复付费。原错误：${row.terminal_error ?? "没有成功产物证据"}`);
+  }
+  if (row.turn_status === "interrupted") return unresolved("CODEX_IMAGE_ORIGINAL_INTERRUPTED",
+    "原生图线程已经中断，尚无可核验的完成回执；未重新付费提交。请核对原线程产物或上传原文件后继续。");
+  return unresolved("CODEX_IMAGE_RECOVERY_PENDING", "原生图调用已有回执，但没有图像工具/本轮完成证据；仅等待核对原线程，不自动重新付费。");
+}
+
 async function recoverExactOutput(ctx: AdapterContext, request: WorkerRequest, probe: CodexThreadProbe): Promise<AdapterResult<SyncOutput> | null> {
   const handle = scope(ctx); if (!handle) return null;
   let row = latest(handle.jobId);
@@ -187,25 +220,12 @@ async function recoverExactOutput(ctx: AdapterContext, request: WorkerRequest, p
         meta: { ...saved.meta, recoveredFromJobReceipt: true, receiptAttempt: row.attempt } };
     }
   }
-  if (row.thread_id && !row.tool_completed && !row.turn_completed && !["completed", "failed", "interrupted"].includes(row.turn_status ?? "")
-    && (!row.probe_at || Date.now() - row.probe_at >= 60_000)) {
-    const evidence = await probe(ctx, row.thread_id);
-    if (evidence) recordThreadProbe(row, evidence);
-    else run("UPDATE codex_image_receipts SET probe_at=? WHERE job_id=? AND attempt=?", Date.now(), row.job_id, row.attempt);
-    const current = latest(handle.jobId);
-    if (!current || current.attempt !== row.attempt || current.input_key !== inputKey(ctx, request))
-      return unresolved("CODEX_IMAGE_RECOVERY_INPUT_CHANGED", "读取原线程期间任务轮次或参考版本改变；未认领旧图或重新提交。");
-    row = current;
-    if (row.blocked_reason) return unresolved(isSelfHarmExecutionImageRefusal(row.blocked_reason) ? "IMAGE_SAFETY_REFUSED" : "CODEX_IMAGE_RECOVERY_REFUSED", row.blocked_reason);
-  }
-  if (!row.tool_completed && !row.turn_completed && row.turn_status === "failed") {
-    const configuration = codexConfigurationError(row.terminal_error ?? "");
-    if (configuration && !row.tool_started) return { ok: false, error: configuration };
-    return unresolved("CODEX_IMAGE_ORIGINAL_FAILED", `原生图线程已明确失败；不能继续当作平台生成中或重复付费。原错误：${row.terminal_error ?? "没有成功产物证据"}`);
-  }
-  if (!row.tool_completed && !row.turn_completed && row.turn_status === "interrupted") {
-    return unresolved("CODEX_IMAGE_ORIGINAL_INTERRUPTED", "原生图线程已经中断，尚无可核验的完成回执；未重新付费提交。请核对原线程产物或上传原文件后继续。");
-  }
+  const state = await inspectOriginalCodexImageState(ctx, probe);
+  const current = latest(handle.jobId);
+  if (!current || current.attempt !== row.attempt || current.input_key !== inputKey(ctx, request))
+    return unresolved("CODEX_IMAGE_RECOVERY_INPUT_CHANGED", "读取原线程期间任务轮次或参考版本改变；未认领旧图或重新提交。");
+  row = current;
+  if (state) return state;
   if (!row.thread_id || !/^[\w-]+$/u.test(row.thread_id) || (!row.tool_completed && !row.turn_completed)) {
     return unresolved("CODEX_IMAGE_RECOVERY_PENDING", "原生图调用已有回执，但没有图像工具/本轮完成证据；仅等待核对原线程，不自动重新付费。");
   }
