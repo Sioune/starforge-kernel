@@ -204,10 +204,12 @@ type PipelineState = {
   directorSkipped?: number;
   directorWarnings?: Array<{ shotCode: string; action: string; instruction: string; reason: string;
     status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved";
-    originalAssetId?: string; newAssetId?: string }>;
+    originalAssetId?: string; newAssetId?: string; failureCode?: string; jobId?: string }>;
   directorRegeneration?: {
-    tasks: Array<{ shotId: string; shotCode: string; instructions: string[]; originalAssetId: string }>;
+    tasks: Array<{ shotId: string; shotCode: string; instructions: string[]; originalAssetId: string; jobId?: string;
+      recovery?: VideoRecoveryCheckpoint }>;
     index: number;
+    inputVersion?: string;
   };
   directorReview?: {
     assemblyId: string;
@@ -3185,32 +3187,94 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
   const task = plan.tasks[plan.index];
   if (!task) {
     const failed = (state.directorWarnings ?? []).filter((item) => item.status === "failed" || item.status === "unresolved").length;
-    advance(row, "assembly-qc", `导演建议已自动处理；${failed} 项未能自动落地，已列入人工验收提醒，继续总装 QC`,
+    if (failed) throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE",
+      `还有 ${failed} 项导演返工未完成；原视频和返工检查点保留，不以文件终检通过代替内容修复。请处理已列明的问题后继续。`, false);
+    advance(row, "assembly-qc", "导演返工已落地，继续总装 QC",
       { ...state, directorRegeneration: undefined });
     return;
   }
-  const mark = (status: "regenerated" | "failed", reason: string, newAssetId?: string) => {
-    const warnings = (pipelineState(row).directorWarnings ?? []).map((item) => item.shotCode === task.shotCode
-      && item.status === "regenerating" ? { ...item, status, reason: `${item.reason}；${reason}`, newAssetId } : item);
-    updatePipeline(row, { activeJobId: null, state: { ...pipelineState(row), directorWarnings: warnings,
-      directorRegeneration: { ...plan, index: plan.index + 1 } },
+  const mark = (status: "regenerated" | "failed", reason: string, newAssetId?: string, failureCode?: string) => {
+    const owner = reloadPipeline(row);
+    if (!owner || owner.status !== "running" || owner.run_id !== row.run_id) return;
+    const currentState = pipelineState(owner);
+    const warnings = (currentState.directorWarnings ?? []).map((item) => item.shotCode === task.shotCode
+      && item.status === "regenerating" ? { ...item, status, reason: `${item.reason}；${reason}`, newAssetId,
+        failureCode, jobId: task.jobId ?? row.active_job_id ?? undefined } : item);
+    updatePipeline(owner, { activeJobId: null, state: { ...currentState, directorWarnings: warnings,
+      activeAction: undefined, activeTargetId: undefined,
+      directorRegeneration: { ...plan, inputVersion: assemblyDirectorInputVersion(state.assemblyId!) ?? undefined,
+        index: plan.index + 1 } },
     message: `${task.shotCode} ${status === "regenerated" ? "已自动重生成并替换总装片段" : "自动重生成未成功，保留原优选视频"}；${reason}` });
   };
+  // The same run/director decision has ONE paid task, including a lost POST reply.
+  // Look up the durable receipt before checking now-changed prerequisites.
+  const generationKey = `director-regeneration:${row.id}:${row.run_id}:${state.directorRunKey ?? createHash("sha256")
+    .update(JSON.stringify(plan.tasks.map(t => [t.shotId, t.originalAssetId, t.instructions]))).digest("hex")}:${task.shotId}`;
+  const originalJob = task.jobId ?? get<{ id: string }>(`SELECT id FROM jobs WHERE target_type='shot'
+    AND target_id=? AND capability='video' AND json_extract(input_json,'$.options.idempotencyKey')=?`, task.shotId, generationKey)?.id;
+  if (!row.active_job_id && originalJob) {
+    updatePipeline(row, { activeJobId: originalJob, state: { ...state, activeAction: "director-video-regeneration", activeTargetId: task.shotId,
+      directorRegeneration: { ...plan, tasks: plan.tasks.map((t, i) => i === plan.index ? { ...t, jobId: originalJob } : t) } },
+      message: `${task.shotCode} 已接回原导演返工任务，只回收、不重复提交` });
+    return;
+  }
   if (!row.active_job_id) {
     const shot = getShot(task.shotId);
     if (!shot || !state.assemblyId || !selectedAssets(task.shotId, "image")) {
-      mark("failed", "分镜或优选关键帧不存在，无法发起视频重生成");
+      mark("failed", "分镜或优选关键帧不存在，无法发起视频重生成", undefined, "KEYFRAME_REQUIRED");
+      return;
+    }
+    if (plan.inputVersion && plan.inputVersion !== assemblyDirectorInputVersion(state.assemblyId)) {
+      updatePipeline(row, { state: { ...state, directorRegeneration: undefined, directorRunKey: undefined },
+        message: "导演返工输入已被修改，保留当前剪辑并按当前内容重新审片，不执行旧指令" });
       return;
     }
     const prompt = `${shot.videoPrompt}\n\n【AI 总装导演返工指令｜本次生成必须解决】\n${task.instructions.map((item, index) => `${index + 1}. ${item}`).join("\n")}\n保持原分镜剧情、角色与道具设定，并在新视频中实际修正上述问题。`;
     try {
+      const image = selectedAssets(shot.id, "image")!;
+      let qc = getKeyframeImageQc(image.id);
+      if (qc && !qc.manualReview?.valid && ["stale", "error", "pending", "running"].includes(qc.status)) {
+        updatePipeline(row, { state: { ...pipelineState(row), activeAction: "director-keyframe-qc", activeTargetId: shot.id },
+          message: `${task.shotCode} 正在重新核验原关键帧，只重审、不重新付费生图` });
+        const prior = pipelineState(row), issue = prior.activeRecoveryKey ? prior.recoveryIssues?.[prior.activeRecoveryKey] : undefined;
+        qc = await runKeyframeImageQc(shot.id, image.id, { profileId: reviewProfileFor(config, true) ?? config.textProfileId });
+        const owner = reloadPipeline(row);
+        if (!owner || owner.status !== "running" || owner.run_id !== row.run_id) return;
+        row = owner;
+        if (selectedAssets(shot.id, "image")?.id !== image.id
+          || (plan.inputVersion && plan.inputVersion !== assemblyDirectorInputVersion(state.assemblyId)))
+          throw new PipelineApiError("ASSEMBLY_INPUT_CHANGED", "导演原图重审期间输入已变化，旧审核不授权新生成", true);
+        if (keyframeQcAccepted(qc) && issue) {
+          const fresh = pipelineState(row);
+          updatePipeline(row, { state: { ...fresh, activeRecoveryKey: undefined, recoveryIssues: { ...fresh.recoveryIssues,
+            [issue.key]: { ...issue, status: "resolved", resolvedAt: nowIso(), nextCheckAt: undefined,
+              resolutionEvidence: "original-review-passed" } } } });
+          observeRecoverySuccess(row, issue, "original-review-passed");
+          // updatePipeline persists a new snapshot; it deliberately does not mutate
+          // its caller. Subsequent writes must not resurrect the pre-review issue.
+          row = reloadPipeline(row)!;
+        }
+      }
+      if (qc && !keyframeQcAccepted(qc)) {
+        const waiting = ["stale", "pending", "running"].includes(qc.status);
+        throw new PipelineApiError(waiting ? "KEYFRAME_IMAGE_QC_INPUT_CHANGED" : qc.error?.code ?? "KEYFRAME_CONTINUITY_BLOCKED",
+          `${task.shotCode} 原关键帧未通过实际复核：${qc.error?.message ?? qc.report?.summary ?? qc.status}`,
+          waiting ? true : qc.status === "error" ? qc.error?.retryable : false);
+      }
+      updatePipeline(row, { state: { ...pipelineState(row), activeAction: "director-video-regeneration", activeTargetId: shot.id } });
+      row = reloadPipeline(row)!;
       const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/shots/${shot.id}/generate`, {
-        capability: "video", profileId: config.videoProfileId, prompt,
+        capability: "video", profileId: config.videoProfileId, prompt, idempotencyKey: generationKey,
         options: getProfile(config.videoProfileId)?.adapter === "jimeng-browser" ? { browserModel: config.jimengModel } : {},
       });
-      updatePipeline(row, { activeJobId: activeJobIdFrom(queued), message: `${task.shotCode} 正在按总装导演建议重生成视频（每镜最多一次）` });
+      const jobId = activeJobIdFrom(queued);
+      updatePipeline(row, { activeJobId: jobId, state: { ...pipelineState(row),
+        directorRegeneration: { ...plan, tasks: plan.tasks.map((t, i) => i === plan.index ? { ...t, jobId } : t) } },
+        message: `${task.shotCode} 正在按总装导演建议重生成视频（每镜最多一次）` });
     } catch (error) {
-      mark("failed", error instanceof Error ? error.message : String(error));
+      const code = error instanceof PipelineApiError ? error.code : "DIRECTOR_REPAIR_FAILED";
+      if (isReviewTechnicalFailure(code) || isTransientTechnicalFailure(code, error instanceof PipelineApiError ? error.retryable : undefined)) throw error;
+      mark("failed", error instanceof Error ? error.message : String(error), undefined, code);
     }
     return;
   }
@@ -3220,12 +3284,26 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
       updatePipeline(row, { message: `${task.shotCode} 导演返工视频生成中` });
       return;
     }
+    const shot = getShot(task.shotId);
+    if (shot && getJimengBrowserTask(row.active_job_id)?.submittedAt) {
+      const result = reconcileVideoResult(shot, row.active_job_id, task.recovery);
+      if (result.status === "waiting") {
+        updatePipeline(row, { state: { ...pipelineState(row), directorRegeneration: { ...plan,
+          tasks: plan.tasks.map((t, i) => i === plan.index ? { ...t, jobId: row.active_job_id!, recovery: result.checkpoint } : t) } },
+          message: `${task.shotCode} ${result.message}` });
+        return;
+      }
+      if (result.status === "blocked") throw new PipelineApiError("JIMENG_SUBMITTED_RESULT_UNRESOLVED", result.message, false);
+    }
     ensureSucceededJob(job);
     const asset = job.output?.assetId ? getAsset(job.output.assetId) : undefined;
-    if (!asset?.path || !existsSync(asset.path)) throw new Error("重生成任务缺少有效视频文件");
+    const candidateIssue = shot && asset ? videoCandidateIssue(shot, asset.id, row.active_job_id) : "原分镜或返工产物不存在";
+    if (!asset || job.id !== row.active_job_id || candidateIssue) throw new PipelineApiError("DIRECTOR_REPAIR_RESULT_INVALID",
+      candidateIssue ?? "视频回执不是当前原任务，不能自动替换", false);
     if (config.videoIdentityQcEnabled === true) {
       const qc = await runVideoIdentityQc(task.shotId, asset.id, { profileId: config.textProfileId });
-      if (qc.status !== "passed") throw new Error(`新视频身份 QC 未通过：${qc.report?.summary ?? qc.error?.message ?? qc.status}`);
+      if (qc.status !== "passed") throw new PipelineApiError(qc.status === "error" ? qc.error?.code ?? "VIDEO_IDENTITY_QC_ERROR" : "VIDEO_IDENTITY_QC_FAILED",
+        `新视频身份 QC 未通过：${qc.report?.summary ?? qc.error?.message ?? qc.status}`, qc.status === "error" ? qc.error?.retryable : false);
     }
     const assembly = state.assemblyId ? getAssembly(state.assemblyId) : undefined;
     if (!assembly) throw new Error("总装不存在，未替换原优选片");
@@ -3234,6 +3312,9 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
       mark("regenerated", "已恢复重启前完成的总装替换，请对照原片验收", asset.id);
       return;
     }
+    if ((plan.inputVersion && plan.inputVersion !== assemblyDirectorInputVersion(assembly.id))
+      || selectedAssets(task.shotId, "video")?.id !== task.originalAssetId)
+      throw new PipelineApiError("DIRECTOR_REPAIR_INPUT_CHANGED", "生成期间原剪辑或优选素材已改变；新候选保留，不覆盖人工编辑", false);
     const clips = assembly.clips.map((clip) => {
       if (clip.shotId !== task.shotId) return clip;
       const sourceOutMs = Math.max(400, Math.min(asset.durationMs ?? clip.sourceOutMs, clip.sourceOutMs));
@@ -3243,7 +3324,7 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
     run("BEGIN IMMEDIATE");
     try {
       const owner = reloadPipeline(row);
-      if (!owner || owner.status !== "running") throw new PipelineApiError("PIPELINE_JOB_CANCELLED", "流水线已暂停或取消，保留已生成的视频但不替换总装");
+      if (!owner || owner.status !== "running" || owner.run_id !== row.run_id) throw new PipelineApiError("PIPELINE_JOB_CANCELLED", "流水线已暂停、取消或换代，保留已生成的视频但不替换总装");
       if (!selectAsset(task.shotId, asset.id)) throw new Error("新视频无法设为优选");
       // Keep the shared SQLite connection transaction entirely synchronous. Media
       // QC is the next pipeline stage, not an await inside this atomic selection/EDL edit.
@@ -3256,7 +3337,9 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
     }
     mark("regenerated", "新视频已写入总装，请对照原片验收", asset.id);
   } catch (error) {
-    mark("failed", error instanceof Error ? error.message : String(error));
+    const code = error instanceof PipelineApiError ? error.code : "DIRECTOR_REPAIR_FAILED";
+    if (isReviewTechnicalFailure(code) || isTransientTechnicalFailure(code, error instanceof PipelineApiError ? error.retryable : undefined)) throw error;
+    mark("failed", error instanceof Error ? error.message : String(error), undefined, code);
   }
 }
 
@@ -3317,9 +3400,14 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
   }
   nextState.directorWarnings = warnings;
   if (tasks.size > 0) {
-    updatePipeline(row, { state: { ...nextState, directorRegeneration: { tasks: [...tasks.values()], index: 0 } },
+    updatePipeline(row, { state: { ...nextState, directorRegeneration: { tasks: [...tasks.values()], index: 0,
+      inputVersion: assemblyDirectorInputVersion(state.assemblyId) ?? undefined } },
       message: `AI 导演已应用 ${result.summary.applied.length} 项；${tasks.size} 镜无法直接剪辑，正在限次自动重生成，风险留待人工验收。` });
     return;
+  }
+  if (warnings.some(item => item.status === "unresolved")) {
+    updatePipeline(row, { state: nextState });
+    throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE", "导演要求补修的原镜或素材不存在；保留建议，不以总装终检冒充已修复", false);
   }
   advance(
     row,
@@ -3329,8 +3417,16 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
   );
 }
 
+function assertDirectorRepairsComplete(state: PipelineState): void {
+  const unresolved = state.directorWarnings?.filter(item =>
+    ["failed", "unresolved", "regenerating"].includes(item.status)) ?? [];
+  if (unresolved.length || state.directorRegeneration) throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE",
+    "导演必需返工尚未完成；原建议、素材和检查点保留，不能用结构或文件终检替代内容修复。", false);
+}
+
 async function tickAssemblyQc(row: PipelineRow): Promise<void> {
   const state = pipelineState(row);
+  assertDirectorRepairsComplete(state);
   if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
   const initialInput = assemblyQcInputState(state.assemblyId);
   if (!initialInput || initialInput.episodeId !== row.episode_id) throw new PipelineApiError("ASSEMBLY_NOT_FOUND", "当前总装不属于此剧集，保留检查点");
@@ -3640,6 +3736,7 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
 
 async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   const state = pipelineState(row);
+  assertDirectorRepairsComplete(state);
   if (!state.assemblyId || !state.masterRenderId || !state.subtitleTrackId) {
     throw new PipelineApiError("DELIVERY_OUTPUT_MISSING", "交付终检缺少总装、母版或字幕成片编号");
   }
@@ -4011,6 +4108,36 @@ export function resetEpisodePipeline(
   });
 }
 
+/** Migrate only a proved pre-submit stale-QC failure of the current director decision.
+ * No completed episode is awakened by a background scan, and ambiguous paid history
+ * is never interpreted as permission to submit another video. */
+function completedDirectorRepairPlan(row: PipelineRow, state: PipelineState): PipelineState["directorRegeneration"] {
+  if (row.status !== "completed" || !state.assemblyId || !state.directorRunKey
+    || !state.directorRunKey.startsWith(`${row.id}:auto-director-v4:${row.run_id}:`)) return undefined;
+  const summary = get<{ result_json: string; updated_at: string }>(`SELECT result_json,updated_at FROM assembly_automation_runs
+    WHERE run_key=? AND assembly_id=? AND status='succeeded'`, state.directorRunKey, state.assemblyId);
+  const result = fromJson<{ resultVersion?: string; skipped?: Array<{ action: string; shotCode: string; instruction: string }> }>(summary?.result_json ?? "{}", {});
+  const version = assemblyDirectorInputVersion(state.assemblyId);
+  if (!summary || !version || result.resultVersion !== version) return undefined;
+  const tasks: NonNullable<PipelineState["directorRegeneration"]>["tasks"] = [];
+  for (const warning of state.directorWarnings ?? []) {
+    if (warning.status !== "failed" && warning.status !== "unresolved") continue;
+    if (warning.action !== "regenerate" || !warning.originalAssetId || !/跨镜质检已过期/u.test(warning.reason)) return undefined;
+    const skipped = result.skipped?.find(item => item.action === warning.action && item.shotCode === warning.shotCode
+      && item.instruction === warning.instruction);
+    const clip = getAssembly(state.assemblyId)?.clips.find(item => item.shotCode === warning.shotCode);
+    if (!skipped || !clip || clip.assetId !== warning.originalAssetId
+      || selectedAssets(clip.shotId, "video")?.id !== warning.originalAssetId
+      || get(`SELECT id FROM jobs WHERE capability='video' AND target_type='shot' AND target_id=? AND created_at>=? LIMIT 1`,
+        clip.shotId, summary.updated_at)) return undefined;
+    const existing = tasks.find(task => task.shotId === clip.shotId);
+    if (existing) existing.instructions.push(warning.instruction);
+    else tasks.push({ shotId: clip.shotId, shotCode: warning.shotCode, originalAssetId: warning.originalAssetId,
+      instructions: [warning.instruction] });
+  }
+  return tasks.length ? { tasks, index: 0, inputVersion: version } : undefined;
+}
+
 export function resumeEpisodePipeline(
   episodeId: string,
   options: EpisodePipelineResumeOptions = {},
@@ -4022,6 +4149,20 @@ export function resumeEpisodePipeline(
   const storedConfig = pipelineConfig(row);
   const nextConfig = resumeConfig(episodeId, storedConfig, options);
   const requestedMode = nextConfig.executionMode;
+  const originalState = pipelineState(row);
+  const completedRepairs = completedDirectorRepairPlan(row, originalState);
+  if (completedRepairs) {
+    updatePipeline(row, { status: "running", stage: "director-review", activeJobId: null, error: null, finishedAt: null,
+      state: { ...originalState, directorRegeneration: completedRepairs, directorWarnings: originalState.directorWarnings?.map(item =>
+        completedRepairs.tasks.some(task => task.shotCode === item.shotCode) && ["failed", "unresolved"].includes(item.status)
+          ? { ...item, status: "regenerating", failureCode: undefined } : item) },
+      message: "已接回原导演返工的过期质检检查点；保留原运行和剪辑，先重审原图再继续，不重复提交历史任务" });
+    run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?", toJson(nextConfig), row.id, row.run_id);
+    return getEpisodePipeline(episodeId);
+  }
+  if (row.status === "completed" && originalState.directorWarnings?.some(item => item.status === "failed" || item.status === "unresolved"))
+    throw new PipelineApiError("DIRECTOR_REPAIR_ORIGINAL_UNRESOLVED",
+      "原导演返工尚未解决，但当前输入已改变或无法确认是否曾提交；保留原片，请核对原任务或对当前总装重新审片，不盲目重新付费", false);
   if (row.stage === "keyframe-review" && requestedMode === "keyframe-gated") {
     const shots = listShots(episodeId);
     const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "image"));
@@ -4112,6 +4253,13 @@ export function resumeEpisodePipeline(
     delete state.keyframeQcRetryAt;
   }
   if (["attention", "paused"].includes(row.status) && row.stage === "director-review" && state.directorRegeneration) {
+    if (state.directorRegeneration.index >= state.directorRegeneration.tasks.length) {
+      const tasks = state.directorRegeneration.tasks.filter(task => state.directorWarnings?.some(item =>
+        item.shotCode === task.shotCode && item.status === "failed"));
+      if (tasks.length) state = { ...state, directorRegeneration: { ...state.directorRegeneration, tasks, index: 0 },
+        directorWarnings: state.directorWarnings?.map(item => tasks.some(task => task.shotCode === item.shotCode) && item.status === "failed"
+          ? { ...item, status: "regenerating", failureCode: undefined } : item) };
+    }
     updatePipeline(row, { status: "running", stage: "director-review", state, activeJobId,
       message: "已从检查点继续 AI 总装导演自动返工；不会重复提交已排队的生视频任务。", error: null, finishedAt: null });
     return getEpisodePipeline(episodeId);

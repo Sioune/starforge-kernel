@@ -561,7 +561,7 @@ test("人工修改总装后旧导演决策失效并重新审片", async () => {
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });
 
-test("自动导演返工缺关键帧时保留原视频并继续总装，明确列出失败提醒", async () => {
+test("自动导演返工缺关键帧时保留原视频和返工计划，不能继续总装假报完成", async () => {
   const { drama, episode, shot } = fixture("总装导演自动返工失败回退测试");
   const path = join(testDataDir, "director-regeneration-original.mp4");
   writeFileSync(path, "video");
@@ -586,7 +586,9 @@ test("自动导演返工缺关键帧时保留原视频并继续总装，明确�
   await tickEpisodePipelines("http://127.0.0.1:0");
   await new Promise((resolve) => setTimeout(resolve, 20));
   pipeline = getEpisodePipeline(episode.id);
-  assert.equal(pipeline?.stage, "assembly-qc");
+  assert.equal(pipeline?.stage, "director-review");
+  assert.equal(pipeline?.status, "attention");
+  assert.equal(pipeline?.error?.code, "DIRECTOR_REPAIR_INCOMPLETE");
   assert.equal(pipeline?.directorWarnings[0]?.status, "failed");
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
 });
@@ -596,11 +598,12 @@ test("自动导演返工成功后优选新视频并写入总装，保留原片�
   const originalPath = join(testDataDir, "director-regeneration-before.mp4");
   const replacementPath = join(testDataDir, "director-regeneration-after.mp4");
   const keyframePath = join(testDataDir, "director-regeneration-keyframe.png");
-  for (const path of [originalPath, replacementPath, keyframePath]) writeFileSync(path, "asset");
+  for (const path of [originalPath, replacementPath]) writeFileSync(path, Buffer.alloc(2048));
+  writeFileSync(keyframePath, "asset");
   const original = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
-    path: originalPath, bytes: 5, durationMs: 10_000, sha256: "director-regeneration-before" });
+    path: originalPath, bytes: 2048, durationMs: 10_000, sha256: "director-regeneration-before" });
   const replacement = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
-    path: replacementPath, bytes: 5, durationMs: 9_000, sha256: "director-regeneration-after" });
+    path: replacementPath, bytes: 2048, durationMs: 9_000, sha256: "director-regeneration-after" });
   const keyframe = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", mime: "image/png",
     path: keyframePath, bytes: 5, sha256: "director-regeneration-keyframe" });
   selectAsset(shot.id, original.id);
@@ -612,6 +615,7 @@ test("自动导演返工成功后优选新视频并写入总装，保留原片�
   run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
     VALUES (?,?,?,?,?,?,?,?,?,?)`, "job_director_mock", drama.id, "video", "video-jimeng-browser", "{}", "shot", shot.id,
   "{}", "succeeded", new Date().toISOString());
+  run("UPDATE assets SET job_id=? WHERE id=?", "job_director_mock", replacement.id);
   run("UPDATE episode_pipelines SET status='running',stage='director-review',state_json=? WHERE episode_id=?",
     toJson({ assemblyId: created.assembly.id, directorRegeneration: { index: 0, tasks: [{ shotId: shot.id,
       shotCode: shot.code, instructions: ["修正镜头人物"], originalAssetId: original.id }] },

@@ -4354,6 +4354,7 @@ api.post("/shots/:id/generate", async (c) => {
     options?: Record<string, unknown>;
     allowedDataClasses?: string[];
     forbidTrainingOnInput?: boolean;
+    idempotencyKey?: string;
   };
   const capability = body.capability ?? "image";
   if (!CAPABILITIES.includes(capability)) {
@@ -4607,6 +4608,7 @@ api.post("/shots/:id/generate", async (c) => {
     targetType: "shot",
     targetId: shot.id,
     profileId: body.profileId,
+    idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined,
     transfer: {
       allowedDataClasses: body.allowedDataClasses as never,
       forbidTrainingOnInput: body.forbidTrainingOnInput,
