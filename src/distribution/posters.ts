@@ -1,4 +1,4 @@
-import { existsSync, openSync, readSync, closeSync, statSync, readdirSync } from "node:fs";
+import { existsSync, openSync, readSync, closeSync, fstatSync, readdirSync } from "node:fs";
 import { basename, extname, join, resolve } from "node:path";
 
 export type DistributionPoster = {
@@ -40,39 +40,54 @@ function jpegSize(buffer: Buffer) {
   return null;
 }
 
-const dimensionCache = new Map<string, { version: string; size: { width: number; height: number } | null }>();
+type SizeProbe = { offset: number; hex: string };
+const dimensionCache = new Map<string, { version: string; size: { width: number; height: number } | null; probes: SizeProbe[] }>();
 function imageSize(path: string) {
   try {
-    const info = statSync(path);
-    const version = `${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
-    const cached = dimensionCache.get(path);
-    if (cached?.version === version) return cached.size;
     const fd = openSync(path, "r");
     let size: { width: number; height: number } | null = null;
     try {
+      const info = fstatSync(fd, { bigint: true });
+      if (!info.isFile() || info.size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+      const bytes = Number(info.size);
+      const version = `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+      const cached = dimensionCache.get(path);
+      // NTFS/coarse timestamps can coincide on fast same-size replacements.
+      // Verify only the bytes that established the dimensions, including JPEG
+      // marker/length headers; never hash or read the full poster/ICC payload.
+      if (cached?.version === version && cached.probes.every(probe => {
+        const buffer = Buffer.alloc(probe.hex.length / 2);
+        return readSync(fd, buffer, 0, buffer.length, probe.offset) === buffer.length && buffer.toString("hex") === probe.hex;
+      })) return cached.size;
+      const probes: SizeProbe[] = [];
+      const capture = (buffer: Buffer, offset: number) => {
+        const count = readSync(fd, buffer, 0, buffer.length, offset);
+        probes.push({ offset, hex: buffer.subarray(0, count).toString("hex") });
+        return count;
+      };
       const head = Buffer.alloc(24);
-      const count = readSync(fd, head, 0, head.length, 0);
+      const count = capture(head, 0);
       size = pngSize(head.subarray(0, count));
       if (!size && head[0] === 0xff && head[1] === 0xd8) {
         // Skip JPEG APP/ICC payloads by offset; never read an entire poster.
         let offset = 2;
         const marker = Buffer.alloc(9);
-        for (let n = 0; n < 4096 && offset + 4 < info.size; n++) {
-          const read = readSync(fd, marker, 0, 9, offset);
+        for (let n = 0; n < 4096 && offset + 4 < bytes; n++) {
+          const read = capture(marker, offset);
           if (read < 4) break;
           if (marker[0] !== 0xff || marker[1] === 0xff) { offset++; continue; }
           if ([0xd9, 0xda].includes(marker[1])) break;
           const length = marker.readUInt16BE(2);
-          if (length < 2 || offset + length + 2 > info.size) break;
+          if (length < 2 || offset + length + 2 > bytes) break;
           if ([0xc0,0xc1,0xc2,0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf].includes(marker[1]) && read >= 9) {
             size = { height: marker.readUInt16BE(5), width: marker.readUInt16BE(7) }; break;
           }
           offset += length + 2;
         }
       }
+      if (dimensionCache.size >= 512) dimensionCache.delete(dimensionCache.keys().next().value!);
+      dimensionCache.set(path, { version, size, probes });
     } finally { closeSync(fd); }
-    if (dimensionCache.size >= 512) dimensionCache.delete(dimensionCache.keys().next().value!);
-    dimensionCache.set(path, { version, size });
     return size;
   } catch {
     dimensionCache.delete(path);

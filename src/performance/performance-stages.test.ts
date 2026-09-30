@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -138,6 +140,37 @@ test("封面尺寸缓存识别替换和删除，不沿用旧通过结果",()=>{
   assert.equal(distributionPoster(path)?.valid,true);
   png.writeUInt32BE(400,16);png.writeUInt32BE(300,20);writeFileSync(path,png);assert.equal(distributionPoster(path)?.valid,false);
   rmSync(path);assert.equal(distributionPoster(path)?.exists,false);
+});
+test("相同文件元数据下的 PNG/JPEG 替换仍校验真实尺寸；JPEG 只读取头部而非大载荷", t => {
+  const actualStat = fs.statSync, actualFstat = fs.fstatSync, actualRead = fs.readSync;
+  let baseline: ReturnType<typeof actualFstat> | undefined, readBytes = 0;
+  t.mock.method(fs, "statSync", (...args: Parameters<typeof actualStat>) => {
+    const info = actualStat(...args); if (!info) return info;
+    baseline ??= info; return Object.assign(info, baseline);
+  });
+  t.mock.method(fs, "fstatSync", (...args: Parameters<typeof actualFstat>) => {
+    const info = actualFstat(...args); baseline ??= info; return Object.assign(info, baseline);
+  });
+  t.mock.method(fs, "readSync", (...args: Parameters<typeof actualRead>) => {
+    const count = actualRead(...args); readBytes += count; return count;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const pngPath = join(data, "poster-same-version.png"), png = Buffer.alloc(24);
+  png.write("PNG", 1, "ascii"); png.writeUInt32BE(300, 16); png.writeUInt32BE(400, 20); writeFileSync(pngPath, png);
+  assert.equal(distributionPoster(pngPath)?.valid, true);
+  png.writeUInt32BE(400, 16); png.writeUInt32BE(300, 20); writeFileSync(pngPath, png);
+  assert.equal(distributionPoster(pngPath)?.valid, false, "同时间戳、同大小不能沿用旧 PNG 尺寸");
+  const jpegPath = join(data, "poster-marker.jpg"), jpeg = Buffer.alloc(60_100);
+  jpeg[0] = 0xff; jpeg[1] = 0xd8; jpeg[2] = 0xff; jpeg[3] = 0xe1; jpeg.writeUInt16BE(60_000, 4);
+  const sof = 60_004; jpeg[sof] = 0xff; jpeg[sof + 1] = 0xc0; jpeg.writeUInt16BE(17, sof + 2);
+  jpeg[sof + 4] = 8; jpeg.writeUInt16BE(400, sof + 5); jpeg.writeUInt16BE(300, sof + 7);
+  baseline = undefined; writeFileSync(jpegPath, jpeg); readBytes = 0;
+  assert.equal(distributionPoster(jpegPath)?.valid, true);
+  jpeg.writeUInt16BE(300, sof + 5); jpeg.writeUInt16BE(400, sof + 7); writeFileSync(jpegPath, jpeg);
+  assert.equal(distributionPoster(jpegPath)?.valid, false, "首 24 字节相同也必须检查 JPEG 真正尺寸头");
+  assert.ok(readBytes < 512, "两次检查不读取 60KB APP/ICC 载荷");
+  rmSync(jpegPath); assert.equal(distributionPoster(jpegPath)?.exists, false);
 });
 test("即梦索引内部变更、外部变化、删除及强制新鲜读取均可见",async()=>{
   const dir=join(data,"index");mkdirSync(dir);
