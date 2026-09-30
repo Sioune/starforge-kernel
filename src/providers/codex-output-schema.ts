@@ -41,8 +41,21 @@ export function codexOutputSchemaIssues(schema: unknown): string[] {
   return issues;
 }
 
+/** Also recognizes the exact legacy error text without rewriting old receipts. */
+export function codexConfigurationError(error: unknown): { code: string; retryable: false; message: string } | undefined {
+  const message = String(error);
+  if ((error as { code?: string } | null)?.code === "CODEX_RUNTIME_UNAVAILABLE" || /Codex 文本运行时路径无效/iu.test(message))
+    return { code: "CODEX_RUNTIME_UNAVAILABLE", retryable: false, message };
+  if (/not supported when using Codex with a ChatGPT account|unsupported_model|model_not_found/iu.test(message))
+    return { code: "CODEX_MODEL_UNAVAILABLE", retryable: false,
+      message: `Codex 当前运行时/账号不支持所选模型。这是运行配置问题，不是资产内容失败；保留原稿和候选，不消耗内容修复次数，也不自动切换供应商。原始错误：${message}` };
+  return undefined;
+}
+
 export function codexRunError(error: unknown, timedOut: boolean) {
   const message = String(error);
+  const configuration = codexConfigurationError(error);
+  if (configuration) return configuration;
   if (/invalid_json_schema/iu.test(message)) return {
     code: "CODEX_INVALID_OUTPUT_SCHEMA", retryable: false,
     message: `Codex 输出格式定义无效（程序配置错误），重复执行不会修复；请修正 schema 后再续跑：${message}`,

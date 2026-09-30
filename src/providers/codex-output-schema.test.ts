@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
 import { codexOutputSchemaIssues, codexRunError } from "./codex-output-schema.ts";
+import { codexTextRuntimeOptions } from "./codex-text-runtime.ts";
 import { Codex } from "@openai/codex-sdk";
 import type { AdapterContext } from "./types.ts";
 
@@ -64,6 +65,24 @@ test("invalid schema is non-retryable; timeouts and transient execution errors r
   assert.equal(failure.retryable, false);
   assert.equal(codexRunError("offline", false).retryable, true);
   assert.equal(codexRunError("aborted", true).code, "CODEX_TIMEOUT");
+});
+
+test("model/runtime incompatibility is configuration failure, not a content or transient failure", () => {
+  const failure = codexRunError("The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account.", false);
+  assert.equal(failure.code, "CODEX_MODEL_UNAVAILABLE");
+  assert.equal(failure.retryable, false);
+  assert.match(failure.message, /不消耗内容修复次数/);
+  assert.equal(codexRunError('HTTP 503 service unavailable', false).retryable, true);
+});
+
+test("runtime path is explicit and cannot silently fall back when invalid", () => {
+  assert.deepEqual(codexTextRuntimeOptions({}, {}), {});
+  assert.deepEqual(codexTextRuntimeOptions({}, { KERNEL_CODEX_TEXT_EXECUTABLE: process.execPath }), { codexPathOverride: process.execPath });
+  assert.deepEqual(codexTextRuntimeOptions({ codexExecutable: process.execPath }, { KERNEL_CODEX_TEXT_EXECUTABLE: 'missing' }), { codexPathOverride: process.execPath });
+  for (const path of ['relative.exe', join(tmpdir(), 'starforge-missing-codex-executable.exe')]) {
+    assert.throws(() => codexTextRuntimeOptions({ codexExecutable: path }, { KERNEL_CODEX_TEXT_EXECUTABLE: process.execPath }),
+      (error: unknown) => codexRunError(error, false).code === 'CODEX_RUNTIME_UNAVAILABLE');
+  }
 });
 
 // Validate every literal object-schema declaration, including non-exported

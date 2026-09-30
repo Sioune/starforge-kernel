@@ -75,6 +75,54 @@ function count(shotId: string, capability = "text") {
   return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
 }
 
+test("旧模型不支持错误保留资产分析原检查点，不误报准备耗尽、不扣内容预算", async () => {
+  const f = fixture("小满", true); await step();
+  const before = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_RUN_FAILED", retryable: true,
+    message: "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account." }), before.active_job_id);
+  await step();
+  const stopped = checkpoint(f.episode.id);
+  assert.equal(stopped.status, "attention");
+  assert.equal(JSON.parse(stopped.error_json).code, "CODEX_MODEL_UNAVAILABLE");
+  assert.equal(stopped.active_job_id, before.active_job_id);
+  assert.deepEqual(stopped.state.assetDiscovery, before.state.assetDiscovery);
+  assert.deepEqual(stopped.state.retryAttempts, before.state.retryAttempts);
+  assert.equal(count(f.shot.id), 1);
+  assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+});
+
+test("资产设定阶段的旧模型错误保留原任务和挂载，不包装为准备耗尽", async () => {
+  const f = fixture("小满", true); await step();
+  const row = checkpoint(f.episode.id);
+  const item = listAssetItems({ dramaId: f.drama.id })[0]!;
+  assert.ok(addShotAssetRef({ shotId: f.shot.id, itemId: item.id }).ok);
+  run("UPDATE jobs SET status='cancelled' WHERE id=?", row.active_job_id);
+  const job = createJob({ capability: "text", targetType: "asset-item", targetId: item.id,
+    profileId: "text-codex-local", request: { prompt: "原资产设定", options: { assetBriefTask: true } } });
+  assert.ok(job.ok);
+  const state = { activeAction: "asset-brief", activeTargetId: item.id, assetPhases: { [item.id]: "brief" } };
+  const error = { code: "CODEX_RUN_FAILED", retryable: true,
+    message: "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account." };
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson(error), job.job.id);
+  run(`UPDATE ${row.table} SET stage='prepare-assets',active_job_id=?,state_json=? WHERE id=?`, job.job.id, toJson(state), row.id);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    assert.ok(String(url).endsWith(`/design-brief/${job.job.id}`));
+    return Response.json({ ok: true, status: "failed", error });
+  };
+  try { await step(); } finally { globalThis.fetch = originalFetch; }
+  const stopped = checkpoint(f.episode.id);
+  assert.equal(stopped.status, "attention");
+  assert.equal(JSON.parse(stopped.error_json).code, "CODEX_MODEL_UNAVAILABLE");
+  assert.equal(stopped.active_job_id, job.job.id);
+  assert.equal(stopped.state.activeTargetId, item.id);
+  assert.deepEqual(stopped.state.assetPhases, state.assetPhases);
+  assert.equal(stopped.state.retryAttempts, undefined);
+  assert.equal(count(item.id, "image"), 0);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 1);
+});
+
 async function formalFixture() {
   const f = fixture("清禾", true);
   for (const item of listAssetItems({ dramaId: f.drama.id })) {

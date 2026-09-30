@@ -48,6 +48,7 @@ import { planShotReferences } from "../shots/reference-plan.ts";
 import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { buildCompositeKeyframePrompt, keyframeSubtitleInstructionIssue, KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
 import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
+import { codexConfigurationError } from "../providers/codex-output-schema.ts";
 import { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATEGORY, MAX_IMAGE_SAFETY_ADAPTATIONS,
   parseSafetyAdaptation, SAFETY_ADAPTATION_SCHEMA, safetyAdaptationInstructions, safetyAdaptationPatch,
   safetyPresentationGuard } from "../shots/image-safety-adaptation.ts";
@@ -4421,8 +4422,9 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow): Promise<
     else if (row.stage === "delivery-qc") await tickDeliveryQc(row);
     return { did: true, pipelineId: row.id, detail: row.stage };
   } catch (error) {
-    const code = error instanceof PipelineApiError ? error.code : "PIPELINE_ERROR";
-    const message = error instanceof Error ? error.message : String(error);
+    const configurationError = codexConfigurationError(error);
+    const code = configurationError?.code ?? (error instanceof PipelineApiError ? error.code : "PIPELINE_ERROR");
+    const message = configurationError?.message ?? (error instanceof Error ? error.message : String(error));
     const latest = reloadPipeline(row);
     if (!latest) return { did: false, pipelineId: row.id, detail: "parent paused/cancelled or run changed" };
     // 用户在异步生图/质检期间点了暂停或取消时，旧 tick 不得把流水线重新置为运行。
@@ -4437,6 +4439,11 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow): Promise<
 
     const failedJob = latest.active_job_id ? getJobExecution(latest.active_job_id) : undefined;
     const retryable = error instanceof PipelineApiError ? error.retryable : undefined;
+    if (configurationError || ["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(code)) {
+      updatePipeline(latest, { status: "attention", error: { code, message },
+        message: `${label} 运行配置不可用；原任务、资产候选和检查点保留。修复运行时后从此处继续，不改资产设计、不重复生图：${message}` });
+      return { did: true, pipelineId: latest.id, detail: `configuration unavailable: ${code}` };
+    }
     const replayableTechnical = isTransientTechnicalFailure(code, retryable)
       && (!failedJob || failedJob.job.status !== "failed" || failedJob.job.capability === "text");
     const originalImageRecovery = Boolean(failedJob?.job.capability === "image"

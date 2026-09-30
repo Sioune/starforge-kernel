@@ -1,6 +1,7 @@
 import { Codex, type ModelReasoningEffort, type UserInput } from "@openai/codex-sdk";
 import { ROOT } from "../../db.ts";
 import { codexOutputSchemaIssues, codexRunError } from "../codex-output-schema.ts";
+import { codexTextRuntimeOptions } from "../codex-text-runtime.ts";
 import type {
   AdapterContext,
   AdapterResult,
@@ -59,7 +60,8 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
     : textInput;
 
   try {
-    const codex = new Codex();
+    const runtime = codexTextRuntimeOptions(ctx.profile.config);
+    const codex = new Codex(runtime);
     const thread = codex.startThread({
       ...(model ? { model } : {}),
       ...(effort ? { modelReasoningEffort: effort } : {}),
@@ -83,6 +85,7 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
       output: { kind: "text", text: turn.finalResponse },
       meta: {
         codexThreadId: thread.id,
+        ...(runtime.codexPathOverride ? { codexExecutable: runtime.codexPathOverride } : {}),
         usage: turn.usage,
       },
     };
@@ -105,6 +108,7 @@ export const codexAgentAdapter: ProviderAdapter = {
   },
   modelSuggestions: ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-astra"],
   configFields: [
+    { key: "codexExecutable", label: "Codex CLI 绝对路径", help: "留空使用服务配置或 SDK 内置 CLI；仅更换已验证的运行时，不更换模型或供应商" },
     { key: "model", label: "Codex 模型", placeholder: "留空则使用 Codex 默认模型" },
     { key: "reasoningEffort", label: "推理强度", placeholder: "medium / high / xhigh" },
     { key: "timeoutMs", label: "等待超时（毫秒）", kind: "number", help: "整集拆镜建议保留 1200000（20 分钟）以上" },
