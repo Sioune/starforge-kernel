@@ -50,6 +50,7 @@ import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { buildCompositeKeyframePrompt, keyframeSubtitleInstructionIssue, KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
 import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
 import { codexConfigurationError } from "../providers/codex-output-schema.ts";
+import { hasInFlightKeyframeWork, legacyKeyframeReplanReceipt } from "./legacy-keyframe-replan.ts";
 import type { CodexThreadProbe } from "../engine/codex-image-receipt.ts";
 import { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATEGORY, MAX_IMAGE_SAFETY_ADAPTATIONS,
   parseSafetyAdaptation, SAFETY_ADAPTATION_SCHEMA, safetyAdaptationInstructions, safetyAdaptationPatch,
@@ -241,7 +242,12 @@ type PipelineState = {
   keyframeSafetyAttempts?: Record<string, { attempts: number; lastError?: string; requiresHuman?: boolean }>;
   keyframeRemediationJob?: { shotId: string; inputSignature: string; jobId: string; kind?: "safety";
     proposalJobId?: string; validationInput?: StrategyAuditInput;
+    restoredAttemptNumber?: number;
+    configurationResumeAt?: string;
     technicalError?: { code: string; message: string; retryable: true } };
+  keyframeReplanRecoveries?: Record<string, { version: 1; jobId: string; inputSignature: string;
+    contentAttemptsBefore: number; contentAttemptsAfter: number; resumedAt: string;
+    originalError: { code: string; message: string; retryable?: boolean }; originalBlockedIssue?: RecoveryIssue }>;
   keyframeStrategyAudits?: Record<string, { proposalJobId: string; auditJobId: string; report: StrategyAuditReport }>;
   assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
@@ -512,7 +518,7 @@ function scopedInitialState(parent: PipelineRow, shot: Shot, inheritActive: bool
   const state = pipelineState(parent);
   const next = inheritActive ? { ...state } : clearActiveState(parent, state);
   for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts",
-    "videoPromptRepairs", "videoPromptWorkflows", "keyframeStrategyAudits", "assetDiscoveryReports", "keyframeEvidenceMigrations"] as const) {
+    "videoPromptRepairs", "videoPromptWorkflows", "keyframeStrategyAudits", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
     if (state[key]) (next as Record<string, unknown>)[key] = Object.fromEntries(Object.entries(state[key]!).filter(([id]) => id === shot.id));
   }
   next.keyframeHardFailure = state.keyframeHardFailure?.shotId === shot.id ? state.keyframeHardFailure : undefined;
@@ -592,7 +598,7 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
   const children = shotRows(parent).filter((child) => shots.some((shot) => shot.id === child.scope_shot_id));
   if (!children.length) return parent;
   let state: PipelineState = { ...pipelineState(parent), shotSchedulerVersion: 1 };
-  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts", "skippedTasks", "keyframeStrategyAudits", "assetDiscoveryReports", "keyframeEvidenceMigrations"] as const) {
+  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts", "skippedTasks", "keyframeStrategyAudits", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
     const merged = Object.assign({}, ...children.map((child) => pipelineState(child)[key] ?? {}));
     if (Object.keys(merged).length) (state as Record<string, unknown>)[key] = merged;
     else delete state[key];
@@ -1088,6 +1094,10 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
       return true;
     }
     if (execution?.job.status === "failed" && execution.job.error?.retryable === false) {
+      const configuration = codexConfigurationError(execution.job.error.message);
+      if (configuration || ["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(execution.job.error.code))
+        throw new PipelineApiError(configuration?.code ?? execution.job.error.code,
+          configuration?.message ?? execution.job.error.message, false);
       const key = `replan:${active.shotId}`;
       const issue = planRecoveryIssue({ key, runId: row.run_id, inputVersion: active.inputSignature,
         code: execution.job.error.code, message: execution.job.error.message, retryable: false }, state.recoveryIssues?.[key]);
@@ -1095,6 +1105,13 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
         recoveryIssues: { ...state.recoveryIssues, [key]: issue } },
         message: `重规划通道返回不可重试错误：${issue.message}；保留原任务，未再次提交` });
       return true;
+    }
+    if (active.restoredAttemptNumber && !active.proposalJobId && execution?.job.status === "succeeded") {
+      // A legacy technical failure was refunded on explicit resume. Only an actual
+      // creative response consumes that reserved slot again; retries never do.
+      attempts[active.shotId] = { ...attempts[active.shotId]!,
+        attempts: Math.max(attempts[active.shotId]?.attempts ?? 0, active.restoredAttemptNumber) };
+      state = { ...state, keyframeRemediationAttempts: attempts };
     }
     if (!active.proposalJobId && state.recoveryIssues?.[`replan:${active.shotId}`])
       state = clearActiveState(row, { ...state, activeRecoveryKey: `replan:${active.shotId}` });
@@ -4223,6 +4240,62 @@ function completedDirectorRepairPlan(row: PipelineRow, state: PipelineState): Pi
   return tasks.length ? { tasks, index: 0, inputVersion: version } : undefined;
 }
 
+/** Explicit resume only: reconstruct a proved lost text checkpoint, not a new plan.
+ * Historical attention is never awakened merely because a release was installed. */
+function restoreLegacyReplanForResume(row: PipelineRow, state: PipelineState, profileId?: string): PipelineState {
+  if (!profileId || row.status !== "attention" || row.stage !== "generate-keyframes") return state;
+  const active = state.keyframeRemediationJob;
+  if (active) {
+    const execution = getJobExecution(active.jobId), shot = getShot(active.shotId);
+    const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+    const receipt = get<{ output_json: string | null }>("SELECT output_json FROM jobs WHERE id=?", active.jobId);
+    if (execution?.job.status !== "failed" || execution.job.capability !== "text" || execution.job.profileId !== profileId
+      || execution.job.targetType !== "shot" || execution.job.targetId !== active.shotId || !shot
+      || (row.active_job_id && row.active_job_id !== active.jobId) || hasInFlightKeyframeWork(active.shotId)
+      || !receipt || (receipt.output_json !== null && receipt.output_json.trim() !== "" && receipt.output_json.trim() !== "null")
+      || execution.request.options?.taskRole !== (active.proposalJobId ? "keyframe-strategy-audit" : "keyframe-prompt-writing")
+      || execution.request.options?.promptTarget !== "keyframe" || execution.request.options?.autoApplyPrompt !== false
+      || (row.scope_shot_id && row.scope_shot_id !== shot.id) || shot.episodeId !== row.episode_id
+      || keyframeInputSignature(shot) !== active.inputSignature || !execution.job.error
+      || !codexConfigurationError(execution.job.error.message)
+      || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
+      || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)) return state;
+    return { ...state, activeRecoveryKey: undefined, keyframeRemediationJob: { ...active,
+      configurationResumeAt: nowIso(), technicalError: { code: "KEYFRAME_REPLAN_TECHNICAL",
+        message: execution.job.error.message, retryable: true } } };
+  }
+  if (row.active_job_id) return state;
+  for (const shot of pipelineShots(row)) {
+    const receipt = legacyKeyframeReplanReceipt({ pipelineId: row.parent_pipeline_id ?? row.id,
+      shotNodeId: row.scope_shot_id ? row.id : undefined, runId: row.run_id, shotId: shot.id,
+      status: row.status, stage: row.stage, activeJobId: row.active_job_id, profileId,
+      currentSignature: keyframeInputSignature(shot), blockSignature: state.keyframeBlocks?.[shot.id]?.inputSignature,
+      attempts: state.keyframeRemediationAttempts?.[shot.id], hasRemediation: Boolean(state.keyframeRemediationJob),
+      hasRecoveryRecord: Boolean(state.keyframeReplanRecoveries?.[shot.id]) });
+    if (!receipt) continue;
+    const resumedAt = nowIso();
+    const blockedKey = `generate-keyframes:${shot.id}:blocked`, blockedIssue = state.recoveryIssues?.[blockedKey];
+    return { ...state, activeRecoveryKey: undefined,
+      recoveryIssues: { ...state.recoveryIssues, ...(blockedIssue?.code === "KEYFRAME_REPAIR_REQUIRED"
+        ? { [blockedKey]: { ...blockedIssue, attempts: { ...blockedIssue.attempts, content: receipt.contentAttemptsAfter } } } : {}) },
+      activeAction: "keyframe-replan", activeTargetId: shot.id,
+      keyframeRemediationAttempts: { ...state.keyframeRemediationAttempts,
+        [shot.id]: { inputSignature: receipt.inputSignature, attempts: receipt.contentAttemptsAfter,
+          lastError: state.keyframeRemediationAttempts![shot.id]!.lastError } },
+      keyframeRemediationJob: { shotId: shot.id, inputSignature: receipt.inputSignature, jobId: receipt.jobId,
+        restoredAttemptNumber: receipt.attemptNumber,
+        // An explicit resume authorizes one replay of this exact TEXT request. If
+        // its runtime is still unusable, the new immutable failure stops clearly.
+        technicalError: { code: "KEYFRAME_REPLAN_TECHNICAL", message: receipt.error.message, retryable: true } },
+      keyframeReplanRecoveries: { ...state.keyframeReplanRecoveries, [shot.id]: { version: 1,
+        jobId: receipt.jobId, inputSignature: receipt.inputSignature, contentAttemptsBefore: receipt.attemptNumber,
+        contentAttemptsAfter: receipt.contentAttemptsAfter, resumedAt, originalError: receipt.error,
+        ...(blockedIssue ? { originalBlockedIssue: blockedIssue } : {}) } },
+    };
+  }
+  return state;
+}
+
 export function resumeEpisodePipeline(
   episodeId: string,
   options: EpisodePipelineResumeOptions = {},
@@ -4292,6 +4365,15 @@ export function resumeEpisodePipeline(
   run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=? AND run_id=? AND status=?",
     toJson(nextConfig), nowIso(), row.id, row.run_id, row.status);
   let state = pipelineState(row);
+  if (state.shotSchedulerVersion !== 1) {
+    const restored = restoreLegacyReplanForResume(row, state, nextConfig.textProfileId);
+    if (restored !== state) {
+      updatePipeline(row, { status: "running", stage: "generate-keyframes", state: restored,
+        activeJobId: restored.keyframeRemediationJob!.jobId, error: null, finishedAt: null,
+        message: "用户续跑：已核对原失败文本，纠正误扣内容次数并接回原重规划；保留候选与真实质量门禁" });
+      return getEpisodePipeline(episodeId);
+    }
+  }
   if (state.keyframeRemediationJob && superseded.includes(state.keyframeRemediationJob.jobId))
     state = { ...state, keyframeRemediationJob: undefined };
   if (row.active_job_id && superseded.includes(row.active_job_id) && state.assetDiscovery)
@@ -4304,8 +4386,9 @@ export function resumeEpisodePipeline(
     const resumed = rowForEpisode(episodeId)!;
     for (const child of shotRows(resumed)) {
       const initialChildState = pipelineState(child);
-      let childState = initialChildState;
+      let childState = restoreLegacyReplanForResume(child, initialChildState, nextConfig.textProfileId);
       let jobId = child.active_job_id;
+      if (childState !== initialChildState) jobId = childState.keyframeRemediationJob!.jobId;
       if (jobId && superseded.includes(jobId)) {
         jobId = null;
         childState = { ...clearActiveState(child, childState), assetDiscovery: undefined };
@@ -4408,6 +4491,7 @@ export function resumeEpisodePipeline(
     keyframeHardFailure: state.keyframeHardFailure && manuallyAcceptedIds.has(state.keyframeHardFailure.shotId)
       ? undefined : state.keyframeHardFailure,
     keyframeRemediationAttempts: state.keyframeRemediationAttempts,
+    keyframeReplanRecoveries: state.keyframeReplanRecoveries,
     keyframeSafetyAttempts: state.keyframeSafetyAttempts,
     keyframeStrategyAudits: state.keyframeStrategyAudits,
     assetDiscovery: state.assetDiscovery,

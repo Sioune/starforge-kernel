@@ -12,7 +12,8 @@ const { createDrama, createEpisode, createShot, createShotAsset, getShot, select
 const { getKeyframeImageQc, keyframeContinuitySignature, reviewKeyframeManually } = await import("../shots/keyframe-image-qc.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { upsertProfile } = await import("../providers/registry.ts");
-const { startEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature } = await import("./episode-pipeline.ts");
+const { startEpisodePipeline, resumeEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature } = await import("./episode-pipeline.ts");
+const { legacyKeyframeReplanReceipt } = await import("./legacy-keyframe-replan.ts");
 afterEach(() => run("UPDATE episode_pipelines SET status='paused'"));
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 async function step() {
@@ -263,4 +264,140 @@ test("恢复首轮结构化重规划检查点：非关键词失败也先改策�
   run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
   await step();
   assert.equal(count(f.shot.id), 1);
+});
+
+async function legacyFixture() {
+  const f = await proposed();
+  completeAudit(f.audit, "equivalent"); await step(); await step();
+  let row = checkpoint(f.episode.id);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 2);
+  const jobId = row.active_job_id;
+  const error = { code: "CODEX_RUN_FAILED", message: "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account." };
+  run("UPDATE jobs SET status='failed',output_json=NULL,error_json=?,finished_at=? WHERE id=?", toJson(error), new Date().toISOString(), jobId);
+  await step(); await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "attention"); assert.ok(row.state.blockedInputSignature, "保留真实旧停点的当前输入签名");
+  const originalState = { ...row.state, keyframeRemediationJob: undefined, activeRecoveryKey: undefined,
+    keyframeRemediationAttempts: { [f.shot.id]: { ...row.state.keyframeRemediationAttempts[f.shot.id], lastError: error.message } } };
+  run(`UPDATE ${row.table} SET status='attention',active_job_id=NULL,state_json=?,error_json=? WHERE id=?`,
+    toJson(originalState), toJson({ code: "KEYFRAME_REPAIR_REQUIRED", message: "仍有关键帧待修复" }), row.id);
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',active_job_id=NULL WHERE episode_id=?", f.episode.id);
+  return { ...f, jobId, error, before: checkpoint(f.episode.id) };
+}
+
+test("历史技术失败仅在明确续跑时接回原文本，保留真实第一次内容尝试和未通过候选", async () => {
+  const f = await legacyFixture(), original = keyframeInputSignature(getShot(f.shot.id)!);
+  await step(); assert.equal(checkpoint(f.episode.id).status, "attention", "后台不能唤醒旧停点");
+  resumeEpisodePipeline(f.episode.id);
+  let row = checkpoint(f.episode.id);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 1);
+  assert.equal(row.state.keyframeRemediationJob.jobId, f.jobId); assert.equal(row.active_job_id, f.jobId);
+  assert.equal(row.state.keyframeReplanRecoveries[f.shot.id].contentAttemptsBefore, 2);
+  assert.equal(row.state.keyframeReplanRecoveries[f.shot.id].originalError.code, "CODEX_MODEL_UNAVAILABLE");
+  assert.equal(keyframeInputSignature(getShot(f.shot.id)!), original);
+  const jobsBefore = count(f.shot.id);
+  await step(); row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  assert.equal(count(f.shot.id), jobsBefore + 1); assert.notEqual(row.active_job_id, f.jobId);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 1);
+  const oldRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", f.jobId).input_json);
+  const retryRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id).input_json);
+  assert.equal(retryRequest.prompt, oldRequest.prompt); assert.equal(retryRequest.options.retryOfJobId, f.jobId);
+  assert.equal(retryRequest.options.codexOutputSchema.properties.panels.maxItems, 4);
+  await step(); assert.equal(count(f.shot.id), jobsBefore + 1, "同一排队不重复重放");
+  const panels = ["左上", "右上", "左下", "右下"].map((position, i) => ({ position,
+    role: ["First", "过渡1", "过渡2", "Last"][i], description: `第${i + 1}格广角天空，云层渐散，蓝天清楚可见。` }));
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({ panels }) }), row.active_job_id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 2, "实际产出新方案才消费第二个内容槽位");
+  assert.ok(row.state.keyframeRemediationJob.proposalJobId);
+  completeAudit(row, "changed"); await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 2);
+  assert.equal(row.state.keyframeRemediationJob, undefined); assert.equal(row.state.keyframeBlocks[f.shot.id], undefined);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+  assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", f.jobId).status, "failed", "原失败回执保留");
+});
+
+test("接回的文本配置仍不可用时明确停在配置问题，不耗内容次数、不假运行卡死", async () => {
+  const f = await legacyFixture(); resumeEpisodePipeline(f.episode.id);
+  await step(); let row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='failed',error_json=?,finished_at=? WHERE id=?", toJson({
+    code: "CODEX_MODEL_UNAVAILABLE", message: f.error.message, retryable: false,
+  }), new Date().toISOString(), row.active_job_id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "attention"); assert.equal(JSON.parse(row.error_json).code, "CODEX_MODEL_UNAVAILABLE");
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 1);
+  const n = count(f.shot.id); await step(); assert.equal(count(f.shot.id), n);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+  run("UPDATE jobs SET status='queued' WHERE id=?", f.proposalId);
+  resumeEpisodePipeline(f.episode.id); row = checkpoint(f.episode.id);
+  assert.equal(row.state.keyframeRemediationJob.configurationResumeAt, undefined, "独立任务仍在途时不授权额外重放");
+  await step(); assert.equal(count(f.shot.id), n);
+  assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", f.proposalId).status, "queued", "不取消在途人工任务");
+  run("UPDATE jobs SET status='succeeded' WHERE id=?", f.proposalId);
+  resumeEpisodePipeline(f.episode.id); row = checkpoint(f.episode.id);
+  assert.ok(row.state.keyframeRemediationJob.configurationResumeAt, "修正配置后明确续跑仍可重接同一请求");
+  await step(); row = checkpoint(f.episode.id); due(row); await step();
+  assert.equal(count(f.shot.id), n + 1); assert.equal(checkpoint(f.episode.id).state.keyframeRemediationAttempts[f.shot.id].attempts, 1);
+  await step(); assert.equal(count(f.shot.id), n + 1);
+});
+
+test("历史计数修正拒绝换稿、换运行、外来归属、重复/缺失回执、有效结果及人工停止", async () => {
+  const f = await legacyFixture(), row = f.before;
+  const base = { pipelineId: row.parent_pipeline_id, shotNodeId: row.id, runId: row.run_id, shotId: f.shot.id,
+    status: row.status, stage: row.stage, activeJobId: null, profileId: "text-codex-local",
+    currentSignature: keyframeInputSignature(getShot(f.shot.id)!), blockSignature: row.state.keyframeBlocks[f.shot.id].inputSignature,
+    attempts: row.state.keyframeRemediationAttempts[f.shot.id], hasRemediation: false, hasRecoveryRecord: false };
+  assert.equal(legacyKeyframeReplanReceipt(base)!.contentAttemptsAfter, 1);
+  for (const patch of [{ status: "paused" }, { status: "cancelled" }, { stage: "write-keyframe-prompts" },
+    { currentSignature: "f".repeat(64) }, { runId: "another-run" }, { shotNodeId: "foreign" },
+    { profileId: "different-provider" }, { activeJobId: f.jobId }, { hasRemediation: true }, { hasRecoveryRecord: true }])
+    assert.equal(legacyKeyframeReplanReceipt({ ...base, ...patch }), undefined);
+  const original = get<any>("SELECT input_json,output_json,error_json FROM jobs WHERE id=?", f.jobId);
+  (await import("../engine/durable-invoke.ts")).ensureDurableInvokeSchema();
+  run(`INSERT INTO durable_text_invocations (id,request_key,scope_json,profile_json,request_json,status,created_at,
+    queue_deadline_at,deadline_at,timeout_ms,max_attempts) VALUES (?,?,?,?,?,'queued',0,0,0,1000,2)`,
+    "inflight-review", "inflight-review", toJson({ targetType: "shot", targetId: f.shot.id }), "{}", "{}");
+  assert.equal(legacyKeyframeReplanReceipt(base), undefined, "直调审核在途也不重复执行");
+  run("UPDATE durable_text_invocations SET status='cancelled',process_id=123 WHERE id='inflight-review'");
+  assert.equal(legacyKeyframeReplanReceipt(base), undefined, "取消已请求但进程未结束也先等待");
+  run("UPDATE durable_text_invocations SET adapter_settled_at=1 WHERE id='inflight-review'");
+  assert.ok(legacyKeyframeReplanReceipt(base));
+  run("DELETE FROM durable_text_invocations WHERE id='inflight-review'");
+  run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ kind: "text", text: "已有实际方案" }), f.jobId);
+  assert.equal(legacyKeyframeReplanReceipt(base), undefined); run("UPDATE jobs SET output_json=NULL WHERE id=?", f.jobId);
+  run("UPDATE jobs SET output_json='not-json' WHERE id=?", f.jobId); assert.equal(legacyKeyframeReplanReceipt(base), undefined);
+  run("UPDATE jobs SET output_json=NULL WHERE id=?", f.jobId);
+  run("UPDATE jobs SET status='queued' WHERE id=?", f.jobId); assert.equal(legacyKeyframeReplanReceipt(base), undefined);
+  run("UPDATE jobs SET status='failed' WHERE id=?", f.jobId);
+  run("UPDATE jobs SET error_json=? WHERE id=?", toJson({ code: "CONTENT_REFUSAL", message: "拒绝内容", retryable: false }), f.jobId);
+  assert.equal(legacyKeyframeReplanReceipt({ ...base, attempts: { ...base.attempts, lastError: "拒绝内容" } }), undefined);
+  run("UPDATE jobs SET error_json=? WHERE id=?", original.error_json, f.jobId);
+  const prior = get<any>("SELECT input_json FROM jobs WHERE id=?", f.proposalId).input_json;
+  run("UPDATE jobs SET input_json=? WHERE id=?", "{}", f.proposalId); assert.equal(legacyKeyframeReplanReceipt(base), undefined);
+  run("UPDATE jobs SET input_json=? WHERE id=?", prior, f.proposalId);
+  run("UPDATE jobs SET input_json=? WHERE id=?", original.input_json, f.proposalId);
+  assert.equal(legacyKeyframeReplanReceipt(base), undefined, "同序号重复回执不猜测返还预算");
+  run("UPDATE jobs SET input_json=? WHERE id=?", prior, f.proposalId);
+  run(`UPDATE ${row.table} SET status='paused' WHERE id=?`, row.id);
+  resumeEpisodePipeline(f.episode.id);
+  const stopped = checkpoint(f.episode.id);
+  assert.equal(stopped.status, "paused"); assert.equal(stopped.state.keyframeRemediationAttempts[f.shot.id].attempts, 2);
+});
+
+test("逐镜调度前的旧父检查点也只重接有归属证明的原文本，不唤醒其他运行", async () => {
+  const f = await legacyFixture(), state = { ...f.before.state, shotSchedulerVersion: undefined };
+  for (const jobId of [f.proposalId, f.jobId]) {
+    const request = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", jobId).input_json);
+    delete request.options.pipelineOwner.shotNodeId;
+    run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), jobId);
+  }
+  run("DELETE FROM episode_shot_pipelines WHERE parent_pipeline_id=?", f.before.parent_pipeline_id);
+  run("UPDATE episode_pipelines SET state_json=?,active_job_id=NULL,status='attention',stage='generate-keyframes' WHERE id=?",
+    toJson(state), f.before.parent_pipeline_id);
+  const n = count(f.shot.id);
+  resumeEpisodePipeline(f.episode.id);
+  const parent = checkpoint(f.episode.id);
+  assert.equal(parent.table, "episode_pipelines"); assert.equal(parent.run_id, f.before.run_id);
+  assert.equal(parent.active_job_id, f.jobId); assert.equal(parent.state.keyframeRemediationAttempts[f.shot.id].attempts, 1);
+  assert.equal(parent.state.keyframeRemediationJob.restoredAttemptNumber, 2);
+  assert.equal(count(f.shot.id), n); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
 });
