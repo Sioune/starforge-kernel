@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { get } from "../db.ts";
+import { fromJson, get } from "../db.ts";
+import { shotResumeScopeAllows } from "./shot-resume-scope.ts";
 
 export type JobBusinessOwner = { pipelineId: string; runId: string; shotNodeId?: string };
 export type JobOwnerDisposition = "runnable" | "waiting" | "cancelled";
@@ -13,7 +14,7 @@ export function jobBusinessOwnerDisposition(owner: unknown, target?: { type: str
   if (!owner || typeof owner !== "object") return "cancelled";
   const { pipelineId, runId, shotNodeId } = owner as Partial<JobBusinessOwner>;
   if (typeof pipelineId !== "string" || !pipelineId || typeof runId !== "string" || !runId) return "cancelled";
-  const parent = get<{ run_id: string; status: string }>("SELECT run_id,status FROM episode_pipelines WHERE id=?", pipelineId);
+  const parent = get<{ run_id: string; status: string; state_json: string }>("SELECT run_id,status,state_json FROM episode_pipelines WHERE id=?", pipelineId);
   let disposition: JobOwnerDisposition = !parent || parent.run_id !== runId || ["cancelled", "completed"].includes(parent.status)
     ? "cancelled" : parent.status === "running" ? "runnable" : "waiting";
   if (disposition === "runnable" && shotNodeId) {
@@ -22,6 +23,7 @@ export function jobBusinessOwnerDisposition(owner: unknown, target?: { type: str
       WHERE id=? AND parent_pipeline_id=? AND run_id=?`, shotNodeId, pipelineId, runId) : undefined;
     disposition = !child || ["cancelled", "completed"].includes(child.status) ? "cancelled"
       : child.status === "running" ? "runnable" : "waiting";
+    if (disposition === "runnable" && !shotResumeScopeAllows(fromJson(parent!.state_json, {}), runId, shotNodeId)) disposition = "waiting";
   }
   // Assets are shared dependencies, but a cancelled episode alone does not authorize more work.
   // Another genuinely running referencing episode may keep its already-created asset job alive.

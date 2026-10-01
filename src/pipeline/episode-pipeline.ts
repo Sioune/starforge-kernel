@@ -10,6 +10,7 @@ import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, select
 import { cancelQueuedJob } from "../engine/runner.ts";
 import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../engine/runner.ts";
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
+import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resume-scope.ts";
 import { getProfile } from "../providers/registry.ts";
 import { getJimengBrowserTask, normalizeJimengBrowserModel } from "../providers/adapters/jimeng-browser.ts";
 import { existingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
@@ -186,6 +187,7 @@ type PipelineResumeAudit = {
 type PipelineState = {
   shotSchedulerVersion?: 1;
   shotCheckpointResume?: ShotCheckpointResumeOptions & { resumedAt: string; previousError: { code: string; message: string } | null };
+  shotResumeFence?: ShotResumeFence;
   keyframeGateSignature?: string;
   /** The signature that actually failed, not a new attempt budget on every scheduler tick. */
   blockedInputSignature?: string;
@@ -475,6 +477,7 @@ function reloadPipeline(row: PipelineRow): PipelineRow | undefined {
   if (!latest || !row.scope_shot_id) return latest;
   const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id!);
   if (!parent || parent.run_id !== row.run_id || parent.status !== "running") return undefined;
+  if (!shotResumeScopeAllows(pipelineState(parent), row.run_id, row.id)) return undefined;
   return { ...latest, config_json: parent.config_json };
 }
 
@@ -546,6 +549,7 @@ function scopedInitialState(parent: PipelineRow, shot: Shot, inheritActive: bool
   if (!Object.keys(next.skippedTasks).length) delete next.skippedTasks;
   if (!inheritActive) { next.recoveryIssues = {}; delete next.activeRecoveryKey; }
   delete next.shotSchedulerVersion;
+  delete next.shotResumeFence;
   return next;
 }
 
@@ -558,6 +562,7 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
   let legacyActiveClaimed = false;
   for (const shot of shots) {
     const current = old.get(shot.id);
+    if (!shotResumeScopeAllows(state, parent.run_id, current?.id)) continue;
     if (!current) {
       const inheritActive = !legacyActiveClaimed && (Boolean(parent.active_job_id)
         || (state.activeAction === "keyframe-preflight-review" && state.activeTargetId === shot.id && Boolean(state.keyframeEvidenceMigrations?.[shot.id]))) && (state.activeTargetId === shot.id
@@ -4550,8 +4555,14 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
   // can make the parent attention again. Other running lanes are not interrupted.
   db.exec("SAVEPOINT single_shot_resume");
   try {
-    if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
-      message: `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` });
+    const parentState = pipelineState(parent);
+    const allowed = new Set(parentState.shotResumeFence?.runId === parent.run_id
+      ? parentState.shotResumeFence.allowedCheckpointIds
+      : shotRows(parent).filter(sibling => sibling.status === "running").map(sibling => sibling.id));
+    allowed.add(child.id);
+    updatePipeline(parent, { ...(parent.status === "attention" ? { status: "running" as const, error: null, finishedAt: null,
+      message: `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` } : {}),
+      state: { ...parentState, shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [...allowed].sort() } } });
     updatePipeline(child, { status: "running", finishedAt: null, error: null,
       state: { ...state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
         previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
@@ -4647,6 +4658,9 @@ export function resumeEpisodePipeline(
   if (row.active_job_id && superseded.includes(row.active_job_id) && state.assetDiscovery)
     state = { ...clearActiveState(row, state), assetDiscovery: undefined };
   if (state.shotSchedulerVersion === 1 && SHOT_WORK_STAGES.has(row.stage)) {
+    // Only an accepted whole-episode resume releases the targeted scope. A
+    // rejected gate/config request must not silently erase this protection.
+    delete state.shotResumeFence;
     if (row.stage === "keyframe-review" && requestedMode === "keyframe-gated")
       state = { ...state, keyframeGateSignature: keyframeGateSignature(episodeId) };
     updatePipeline(row, { status: "running", state, activeJobId: null, error: null, finishedAt: null,
@@ -5035,7 +5049,8 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
     const state = pipelineState(row);
     const lane = pipelineLaneForStage(row.stage);
     if (row.status === "running") {
-      const nodes = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row).filter((child) => child.status === "running") : [row];
+      const nodes = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row).filter((child) => child.status === "running"
+        && shotResumeScopeAllows(state, row.run_id, child.id)) : [row];
       for (const node of nodes) {
         const childLane = pipelineLaneForStage(node.stage);
         runningByLane.set(childLane, (runningByLane.get(childLane) ?? 0) + 1);
@@ -5514,7 +5529,7 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
     if (!live || live.run_id !== parent.run_id || live.status !== parent.status || live.state_json !== parent.state_json) continue;
     const children = shotRows(parent);
     const repairs = (children.length ? children : [parent]).flatMap(row => {
-      if (pipelineLaneById.has(row.id)) return [];
+      if (pipelineLaneById.has(row.id) || (row.scope_shot_id && !shotResumeScopeAllows(pipelineState(parent), row.run_id, row.id))) return [];
       const repair = legacyEvidenceRecovery(row);
       return repair ? [{ row, repair }] : [];
     });
@@ -5547,6 +5562,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention' AND json_extract(state_json,'$.shotSchedulerVersion')=1")) {
     const repaired = shotRows(parent).some((child) => {
+      if (!shotResumeScopeAllows(pipelineState(parent), parent.run_id, child.id)) return false;
       const shot = child.scope_shot_id ? getShot(child.scope_shot_id) : undefined;
       return child.status === "attention" && shot && pipelineState(child).blockedInputSignature !== shotCheckpointSignature(shot);
     });
@@ -5570,7 +5586,8 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
         observePipelineExecution(fresh, { hint: "child-work" });
         const children = shotRows(fresh);
         for (const child of children) if (child.status !== "running") observePipelineExecution(child);
-        candidates.push(...children.filter((child) => child.status === "running"));
+        candidates.push(...children.filter((child) => child.status === "running"
+          && shotResumeScopeAllows(pipelineState(fresh), fresh.run_id, child.id)));
       }
     } else candidates.push(parent);
     await yieldIfBusy();

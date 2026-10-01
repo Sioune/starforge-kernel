@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { after, afterEach, test } from "node:test";
 
 const dir = mkdtempSync(join(tmpdir(), "starforge-single-shot-"));
@@ -9,7 +11,8 @@ process.env.KERNEL_DATA_DIR = dir;
 const { db, all, get, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot } = await import("../domain.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
-const { startEpisodePipeline, getEpisodePipeline, resumeEpisodeShotPipeline } = await import("./episode-pipeline.ts");
+const { startEpisodePipeline, getEpisodePipeline, resumeEpisodeShotPipeline, resumeEpisodePipeline,
+  tickEpisodePipelines, getPipelineExecutionSnapshot } = await import("./episode-pipeline.ts");
 const { api } = await import("../api.ts");
 seedProfilesIfEmpty();
 const originalFetch = globalThis.fetch;
@@ -50,6 +53,16 @@ function unchangedChildren(f: ReturnType<typeof fixture>) {
   return all<Record<string, unknown>>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND id!=? ORDER BY id", f.parent.id, f.child.id);
 }
 function parentRow(f: ReturnType<typeof fixture>) { return get<Row>("SELECT * FROM episode_pipelines WHERE id=?", f.parent.id)!; }
+async function queuedTextWaits(f: ReturnType<typeof fixture>) {
+  const { createJob } = await import("../engine/runner.ts");
+  for (const row of all<Row & { scope_shot_id: string }>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND (status='running' OR id=?)", f.parent.id, f.child.id)) {
+    const queued = createJob({ capability: "text", targetType: "shot", targetId: row.scope_shot_id,
+      profileId: "text-codex-local", request: { prompt: "等待原文字回执" } });
+    assert.ok(queued.ok);
+    run("UPDATE episode_shot_pipelines SET stage='write-keyframe-prompts',active_job_id=?,state_json=? WHERE id=?", queued.job.id,
+      toJson({ activeAction: "keyframe-prompt", activeTargetId: row.scope_shot_id, completionTarget: "keyframes" }), row.id);
+  }
+}
 
 for (const parentStatus of ["attention", "running"]) for (const activeStatus of [undefined, "queued", "running", "failed", "succeeded"]) {
   test(`仅恢复指定 SH003，原任务/预算与另外七镜不变：${parentStatus}/${activeStatus ?? "无任务"}`, () => {
@@ -63,14 +76,109 @@ for (const parentStatus of ["attention", "running"]) for (const activeStatus of 
     assert.deepEqual(state.shotCheckpointResume.previousError, JSON.parse(f.child.error_json!));
     delete state.shotCheckpointResume; assert.deepEqual(state, old);
     assert.deepEqual(unchangedChildren(f), before); assert.deepEqual(rows("jobs"), jobs);
-    assert.equal(parentRow(f).state_json, oldParent.state_json); assert.equal(parentRow(f).config_json, oldParent.config_json);
-    if (parentStatus === "running") assert.deepEqual(parentRow(f), oldParent);
+    const parentState = JSON.parse(parentRow(f).state_json);
+    assert.equal(parentState.shotResumeFence.runId, f.parent.runId);
+    assert.deepEqual(parentState.shotResumeFence.allowedCheckpointIds, [...before.filter(row=>row.status==="running").map(row=>row.id), child.id].sort());
+    delete parentState.shotResumeFence; assert.deepEqual(parentState, JSON.parse(oldParent.state_json));
+    assert.equal(parentRow(f).config_json, oldParent.config_json);
     assert.equal(result.shotCheckpoints.find(node => node.id === child.id)!.updatedAt, child.updated_at);
     const accepted = rows("episode_shot_pipelines"), acceptedParent = rows("episode_pipelines");
     resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
     assert.deepEqual(rows("episode_shot_pipelines"), accepted); assert.deepEqual(rows("episode_pipelines"), acceptedParent);
   });
 }
+test("单镜续跑后真实后台多轮同步不复活其他暂停、内容隔离和完成镜；原正在运行镜仍可独立推进", async () => {
+  const f = fixture(), protectedIds = unchangedChildren(f).filter(row=>row.status!=="running").map(row=>row.id);
+  const before = unchangedChildren(f).filter(row=>protectedIds.includes(row.id));
+  // Target and existing running siblings wait on immutable queued text receipts;
+  // no external provider needs to run to exercise the actual scheduler loop.
+  await queuedTextWaits(f);
+  const target = get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.child.id)!;
+  resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, { ...f.request, checkpointUpdatedAt: target.updated_at });
+  for (let n = 0; n < 4; n++) {
+    await tickEpisodePipelines("http://fixture.local");
+    for (let i = 0; i < 100 && getPipelineExecutionSnapshot().lanes.some(lane=>lane.active); i++) await new Promise(resolve=>setTimeout(resolve,5));
+    assert.ok(getPipelineExecutionSnapshot().lanes.every(lane=>!lane.active));
+    assert.deepEqual(unchangedChildren(f).filter(row=>protectedIds.includes(row.id)), before);
+  }
+});
+test("服务独立进程重启后仍执行持久单镜边界；新增镜头不被旁路启动", async () => {
+  const f = fixture(); await queuedTextWaits(f);
+  const target = get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.child.id)!;
+  resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, { ...f.request, checkpointUpdatedAt: target.updated_at });
+  const before = unchangedChildren(f).filter(row=>row.status!=="running");
+  const added = createShot({ episodeId: f.ep.id, code: "SH009", title: "后来新增，不在续跑授权内", prompt: "空景" });
+  const code = `
+    import assert from 'node:assert/strict';
+    const {db,all,get}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname,"../db.ts")).href)});
+    const {tickEpisodePipelines,getPipelineExecutionSnapshot}=await import(${JSON.stringify(pathToFileURL(join(import.meta.dirname,"episode-pipeline.ts")).href)});
+    globalThis.fetch=async()=>assert.fail('No provider call for queued receipts');
+    for(let n=0;n<3;n++){
+      await tickEpisodePipelines('http://fixture.local');
+      for(let i=0;i<100&&getPipelineExecutionSnapshot().lanes.some(l=>l.active);i++)await new Promise(r=>setTimeout(r,5));
+      assert(getPipelineExecutionSnapshot().lanes.every(l=>!l.active));
+    }
+    const protectedIds=${JSON.stringify(before.map(row=>row.id))};
+    const rows=all('SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? ORDER BY id',${JSON.stringify(f.parent.id)});
+    assert.deepEqual(JSON.parse(JSON.stringify(rows.filter(row=>protectedIds.includes(row.id)))),${JSON.stringify(before)});
+    assert(!get('SELECT id FROM episode_shot_pipelines WHERE scope_shot_id=?',${JSON.stringify(added.id)}));
+    db.close();console.log('Persistent scoped scheduler passed');`;
+  const result = spawnSync(process.execPath,["--input-type=module","-e",code],{
+    env:{...process.env,KERNEL_DATA_DIR:dir,KERNEL_BACKGROUND_AUTOMATION_ENABLED:"0",KERNEL_DISTRIBUTION_AUTOMATION_ENABLED:"0",KERNEL_JIMENG_AUTO_TAKEOVER:"0"},
+    encoding:"utf8",timeout:30000});
+  assert.equal(result.status,0,result.stdout+result.stderr);
+  assert.match(result.stdout,/Persistent scoped scheduler passed/u);
+});
+test("原运行单镜边界也阻止异常被唤醒的旁镜进入供应商；队列原编号仍保留", async () => {
+  const f = fixture(); resumeEpisodeShotPipeline(f.ep.id,f.shots[2].id,f.request);
+  const excluded = get<Row>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?",f.shots[0].id)!;
+  run("UPDATE episode_shot_pipelines SET status='running' WHERE id=?",excluded.id);
+  const {jobBusinessOwnerDisposition}=await import("../engine/job-business-owner.ts");
+  const owner={pipelineId:f.parent.id,runId:f.parent.runId,shotNodeId:excluded.id};
+  assert.equal(jobBusinessOwnerDisposition(owner),"waiting");
+  assert.equal(jobBusinessOwnerDisposition({...owner,shotNodeId:f.child.id}),"runnable");
+  const before=get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?",excluded.id);
+  await queuedTextWaits(f);
+  // The helper changes the fixture's now-running sibling to an immutable queue;
+  // real ticks must leave that exact checkpoint untouched despite its raw status.
+  const parked=get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?",excluded.id)!;
+  await tickEpisodePipelines("http://fixture.local");
+  for(let i=0;i<100&&getPipelineExecutionSnapshot().lanes.some(l=>l.active);i++)await new Promise(r=>setTimeout(r,5));
+  assert.deepEqual(get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?",excluded.id),parked);
+  assert.equal(get<{status:string}>("SELECT status FROM jobs WHERE id=?",parked.active_job_id)!.status,"queued");
+  assert.equal(before!.run_id,f.parent.runId);
+});
+test("其他被排除镜头的输入变化不能自行唤醒已隔离父级", async () => {
+  const f=fixture();resumeEpisodeShotPipeline(f.ep.id,f.shots[2].id,f.request);
+  run("UPDATE episode_pipelines SET status='attention' WHERE id=?",f.parent.id);
+  const before=parentRow(f),siblings=unchangedChildren(f);
+  await tickEpisodePipelines("http://fixture.local");
+  assert.equal(parentRow(f).status,"attention");
+  assert.equal(parentRow(f).state_json,before.state_json);
+  assert.deepEqual(unchangedChildren(f),siblings);
+});
+test("旧代次边界不约束新运行，损坏的同轮范围不授予执行", async () => {
+  const {shotResumeScopeAllows}=await import("../engine/shot-resume-scope.ts");
+  assert.equal(shotResumeScopeAllows({shotResumeFence:{runId:"old",allowedCheckpointIds:["old-node"]}},"new","new-node"),true);
+  for(const fence of [null,{}, {runId:"current"}, {runId:"current",allowedCheckpointIds:"node"}, {runId:"current",allowedCheckpointIds:["node",null]}])
+    assert.equal(shotResumeScopeAllows({shotResumeFence:fence},"current","node"),false);
+});
+test("再次单镜续跑只加入新的目标；其他暂停范围持久保留", () => {
+  const f = fixture(); resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
+  const second = get<Row>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", f.shots[1].id)!;
+  resumeEpisodeShotPipeline(f.ep.id, f.shots[1].id, { runId: f.parent.runId, checkpointId: second.id, checkpointUpdatedAt: second.updated_at });
+  const fence = JSON.parse(parentRow(f).state_json).shotResumeFence;
+  assert.equal(fence.allowedCheckpointIds.includes(second.id), true); assert.equal(fence.allowedCheckpointIds.includes(f.child.id), true);
+  assert.equal(fence.allowedCheckpointIds.includes(get<Row>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", f.shots[0].id)!.id), false);
+});
+test("明确整集续跑才解除单镜范围；被拒绝的请求不撤防护", () => {
+  const f = fixture(); resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
+  const original = parentRow(f);
+  assert.throws(()=>resumeEpisodePipeline(f.ep.id,{ textProfileId: "nonexistent-profile" }));
+  assert.deepEqual(parentRow(f), original);
+  resumeEpisodePipeline(f.ep.id);
+  assert.equal(JSON.parse(parentRow(f).state_json).shotResumeFence, undefined);
+});
 
 for (const parentStatus of ["paused", "cancelled", "completed"]) test(`整集 ${parentStatus} 不由单镜入口解除`, () => {
   const f = fixture(parentStatus), before = rows("episode_shot_pipelines"), parent = parentRow(f);
