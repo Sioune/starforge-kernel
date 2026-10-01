@@ -12,7 +12,7 @@ const { FFMPEG_EXECUTABLE } = await import("../system-tools.ts");
 const { captureObservedProcess } = await import("../runtime/process-watchdog.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
 const { assemblyQcInputState, createAssemblyFromEpisode, getAssembly } = await import("../assembly/assembly.ts");
-const { getEpisodePipeline, getPipelineExecutionSnapshot, reconcileAssemblyQcAttention, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, getPipelineExecutionSnapshot, reconcileAssemblyQcAttention, resumeEpisodePipeline, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 seedProfilesIfEmpty();
 const original = join(directory, "original.mp4");
 before(async () => {
@@ -50,6 +50,38 @@ async function fixture(title: string, corrupt = false) {
     row: () => get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?", episode.id)!,
     state: () => JSON.parse(get<any>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", episode.id)!.state_json) };
 }
+
+test("旧总装缺片回退不清空失败台账、内容次数和改稿反馈；重复续跑不获得新预算", async () => {
+  const f = await fixture("E35-E51 历史缺片续跑");
+  createShot({ episodeId: f.episode.id, code: "SH002", title: "缺失且未通过的原镜", durationMs: 2000 });
+  const prior = f.row(), edl = get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assembly.id)!.edl_json;
+  const ledger = {
+    retryAttempts: { original: { attempts: 3, stage: "prepare-assets", action: "asset-image", targetId: "original-item",
+      code: "ASSET_IMAGE_REVIEW_FAILED", message: "原图真实形制不符", updatedAt: prior.updated_at } },
+    stageRetryAttempts: { "assembly-qc": 3 },
+    skippedTasks: { original: { targetId: "original-item", label: "原道具", stage: "prepare-assets", action: "asset-image",
+      code: "ASSET_IMAGE_REVIEW_FAILED", message: "原失败不得静默消失", attempts: 4, skippedAt: prior.updated_at } },
+    partialCompletion: true,
+    videoPromptRepairs: { [f.shot.id]: { sourceSignature: "original", attempts: 3, feedback: "不要重复原台词" } },
+    assetBriefFeedback: { "original-item": "保留原审核修正意见" },
+    recoveryIssues: { original: { status: "waiting_dependency", attempts: { technical: 2, content: 3, paid: 2 } } },
+    propEvidenceAudits: { [f.shot.id]: { inputSignature: "original", attempts: 2, status: "failed" } },
+    renderAttempts: { "render-master": 3 }, assemblyRepairVersions: ["original-edl"],
+    keyframeEvidenceMigrations: { [f.shot.id]: { assetId: "original-image", inputSignature: "original", migratedAt: prior.updated_at } },
+  };
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ assemblyId: f.assembly.id, ...ledger }), prior.id);
+  for (let round = 0; round < 2; round++) {
+    resumeEpisodePipeline(f.episode.id);
+    const next = f.row(), state = f.state();
+    assert.equal(next.run_id, prior.run_id); assert.equal(next.started_at, prior.started_at);
+    assert.notEqual(next.stage, "assembly-qc"); assert.notEqual(next.stage, "render-master");
+    for (const [key, value] of Object.entries(ledger)) assert.deepEqual(state[key], value, key);
+    assert.equal(get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assembly.id)!.edl_json, edl);
+    assert.equal(get<any>("SELECT selected FROM assets WHERE id=?", f.asset.id)!.selected, 1);
+    assert.equal(get<any>("SELECT COUNT(*) n FROM jobs").n, 0);
+    run("UPDATE episode_pipelines SET status='paused' WHERE id=?", prior.id);
+  }
+});
 
 test("旧缺片停点自动接回原 run，真实 QC 通过才清错误并推进；原视频和人工剪辑保持", async () => {
   const f = await fixture("E25/E29 旧缺片停点");

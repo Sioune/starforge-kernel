@@ -4769,6 +4769,21 @@ export function resumeEpisodePipeline(
     activeJobId = null;
   }
   const resumedState: PipelineState = { ...scanned.state,
+    // Scanning artifacts selects a frontier, not a new attempt budget. Legacy
+    // assembly/QC resumes used to discard these ledgers when moving upstream,
+    // unlike director resumes. Preserve the failures and rewrite feedback so a
+    // resume cannot silently buy another round or forget an unresolved skip.
+    retryAttempts: state.retryAttempts,
+    stageRetryAttempts: state.stageRetryAttempts,
+    skippedTasks: state.skippedTasks,
+    partialCompletion: state.partialCompletion,
+    videoPromptRepairs: state.videoPromptRepairs,
+    assetBriefFeedback: state.assetBriefFeedback,
+    recoveryIssues: state.recoveryIssues,
+    propEvidenceAudits: state.propEvidenceAudits,
+    renderAttempts: state.renderAttempts,
+    assemblyRepairVersions: state.assemblyRepairVersions,
+    keyframeEvidenceMigrations: state.keyframeEvidenceMigrations,
     keyframeBlocks: preservedBlocks, keyframeCandidates: state.keyframeCandidates,
     keyframeHardFailure: state.keyframeHardFailure && manuallyAcceptedIds.has(state.keyframeHardFailure.shotId)
       ? undefined : state.keyframeHardFailure,
