@@ -115,6 +115,7 @@ run(process.execPath, [
   "src/import/episode-import.test.ts",
   "src/import/shot-resplit.test.ts",
   "src/pipeline/episode-pipeline.test.ts",
+  "src/pipeline/retry-ledger.test.ts",
   "src/pipeline/keyframe-replan-recovery.test.ts",
   "src/pipeline/runtime-asset-discovery.test.ts",
   "src/assets/asset-discovery-output-repair.test.ts",
