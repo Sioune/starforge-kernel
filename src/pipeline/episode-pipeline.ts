@@ -80,6 +80,7 @@ import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { recoverVideoPromptJob, videoPromptTransportFailure, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
 import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue, type RecoveryIssue } from "./recovery-policy.ts";
 import { fairShotOrder, shotDependencyWait } from "./shot-scheduler.ts";
+import { aggregateRetryLedger } from "./retry-ledger.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
 import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
@@ -618,6 +619,9 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
   const children = shotRows(parent).filter((child) => shots.some((shot) => shot.id === child.scope_shot_id));
   if (!children.length) return parent;
   let state: PipelineState = { ...pipelineState(parent), shotSchedulerVersion: 1 };
+  state.retryAttempts = aggregateRetryLedger(state.retryAttempts, children.map(child => ({
+    shotId: child.scope_shot_id!, attempts: pipelineState(child).retryAttempts,
+  })));
   for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts", "skippedTasks", "keyframeStrategyAudits", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
     const merged = Object.assign({}, ...children.map((child) => pipelineState(child)[key] ?? {}));
     if (Object.keys(merged).length) (state as Record<string, unknown>)[key] = merged;

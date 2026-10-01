@@ -211,6 +211,11 @@ test("E55 旧硬门禁续跑先自动重规划四格，而非原样重复付费�
   const savedState = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", episode.id)!.state_json);
   assert.equal(savedState.retryAttempts?.[`generate-keyframes:keyframe-image:${shot.id}`], undefined,
     "新方案必须清除旧图的重试预算，否则首次失败就会被误跳过");
+  const childState = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_shot_pipelines WHERE scope_shot_id=?", shot.id)!.state_json);
+  assert.equal(childState.retryAttempts?.[`generate-keyframes:keyframe-image:${shot.id}`], undefined,
+    "本镜检查点与整集汇总必须一致");
+  assert.equal(childState.keyframeRemediationAttempts[shot.id].attempts, 1,
+    "图像新方案不清空外层重规划次数，不能无限重规划");
   pauseEpisodePipeline(episode.id);
 });
 
