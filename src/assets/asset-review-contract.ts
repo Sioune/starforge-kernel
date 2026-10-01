@@ -29,7 +29,7 @@ const TYPE_RULES: Record<AssetItemType, string> = {
 /** Workflow/history metadata is not visual evidence. Keep unknown user visual fields. */
 const OPERATIONAL_KEYS = new Set([
   "assetPreparationWorkflow", "autoReview", "aiDesignProfile", "aiDesignUpdatedAt", "aiDesignFeedbackSignature",
-  "provenance", "来源", "三级分类", "warnings", "profileLabel", "createdAt", "updatedAt", "formalAssetCorrection",
+  "provenance", "来源", "三级分类", "warnings", "profileLabel", "createdAt", "updatedAt", "formalAssetCorrection", "appearanceSource",
 ]);
 const LEGACY_MOUNTING_NOTES = [
   "由挂载分析自动创建，仅补齐提示词，未触发生图。请人工复核视觉描述后再生成。",

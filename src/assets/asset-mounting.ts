@@ -740,7 +740,9 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
         三级分类: entity.category,
         一致性: entity.consistency ?? "single-shot",
         一致性理由: entity.reason ?? "",
-        provenance: { source: "shot-asset-mounting", createdAs: "draft" },
+        provenance: { source: "shot-asset-mounting", createdAs: "draft", episodeId: episode.id,
+          firstShotId: plan.shots.find(shot => shot.entities.some(mount =>
+            mount.kind === entity.kind && mount.name === entity.name && mount.itemType === entity.itemType))?.shotId },
       }),
     });
     createdByKey.set(key, item.id);

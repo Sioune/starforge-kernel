@@ -65,6 +65,9 @@ import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts"
 import { mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
   mountedReconciliationAuditRequest, parseMountedReconciliation, parseMountedReconciliationAudit,
   applyMountedReconciliation, type MountedReconciliationContext, type MountedReconciliationReport } from "../assets/mounted-asset-reconciliation.ts";
+import { propAppearanceContext, propAppearanceCurrent, propAppearanceRequest, propAppearanceAuditRequest,
+  parsePropAppearance, parsePropAppearanceAudit, applyPropAppearance,
+  type PropAppearanceContext, type PropAppearancePlan } from "../assets/prop-appearance.ts";
 import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { assetOutputBaseRequest, assetOutputDiagnostic, assetOutputRepairRequest, MAX_ASSET_OUTPUT_REPAIRS,
   type AssetOutputRepair } from "../assets/asset-discovery-output-repair.ts";
@@ -259,6 +262,7 @@ type PipelineState = {
   keyframeStrategyAudits?: Record<string, { proposalJobId: string; auditJobId: string; report: StrategyAuditReport }>;
   assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string;
     reconciliation?: { context: MountedReconciliationContext; proposal?: MountedReconciliationReport; proposalJobId?: string };
+    appearance?: { context: PropAppearanceContext; plan?: PropAppearancePlan; proposalJobId?: string };
     outputRepair?: AssetOutputRepair };
   mountedEvidenceScopeUpgrade?: { fromJobId: string; toJobId: string; upgradedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
@@ -1941,6 +1945,33 @@ function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineCon
     message: `${shot.code} 正在按确认剧情重新发现缺失实体并核对已有草稿；先核验来源，不提交分镜付费生成` });
 }
 
+function startPropAppearance(row: PipelineRow, config: EpisodePipelineConfig, shots: Shot[]): boolean {
+  if (row.active_job_id || pipelineState(row).assetDiscovery) return false;
+  const profileId = reviewProfileFor(config, true) ?? config.textProfileId;
+  // A text-only adapter cannot inspect a shape reference. Existing visual QC
+  // remains in force; never fabricate a visual approval from a text-only call.
+  if (getProfile(profileId)?.adapter !== "codex-agent") return false;
+  for (const shot of shots) {
+    if (usableSelectedAsset(shot.id, "image") || usableSelectedAsset(shot.id, "video")
+      || propContinuityApproval(shot.id).approved || hasInFlightKeyframeWork(shot.id)) continue;
+    const context = propAppearanceContext(shot.id);
+    if (!context) continue;
+    assertPipelineTextRoute(config);
+    const lineage = `prop-appearance:${row.run_id}:${context.signature}:${profileId}:`;
+    const cancelled = get<{ n: number }>(`SELECT COUNT(*) n FROM jobs WHERE target_id=? AND status='cancelled'
+      AND substr(json_extract(input_json,'$.options.idempotencyKey'),1,?)=?`, shot.id, lineage.length, lineage)?.n ?? 0;
+    const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId,
+      request: propAppearanceRequest(context), idempotencyKey: `${lineage}${cancelled}` });
+    if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+    const input = assetDiscoveryInput(shot.id, "已登记为局部使用的原道具被挂到另一场景，核对造型适用性", "inventory");
+    updatePipeline(row, { activeJobId: created.job.id, state: { ...clearActiveState(row, pipelineState(row)),
+      activeAction: "asset-discovery", activeTargetId: shot.id, assetDiscovery: { input, appearance: { context } } },
+      message: `${shot.code} 正在对照原正式造型与当前场景用途；同类造型相容即可复用，不认定为同一物件，不重复生图` });
+    return true;
+  }
+  return false;
+}
+
 function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   let state = pipelineState(row);
   let pending = state.assetDiscovery;
@@ -1956,7 +1987,9 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   const currentInput = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
     pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable);
   if (currentInput.inputSignature !== pending.input.inputSignature
-    || (pending.reconciliation && !mountedReconciliationCurrent(pending.reconciliation.context))) {
+    || (pending.reconciliation && !mountedReconciliationCurrent(pending.reconciliation.context))
+    || (pending.appearance && !propAppearanceCurrent(pending.appearance.context))
+    || (pending.appearance && propContinuityApproval(shot.id).approved)) {
     if (row.active_job_id) cancelQueuedJob(row.active_job_id);
     clear("确认分镜或挂载已变化，旧缺口分析不再应用；下一轮按新输入核对"); return;
   }
@@ -1986,7 +2019,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
   const receiptRequest = assetOutputBaseRequest(execution.request);
   if (!receiptRequest) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产报告修复回执的原请求或诊断封装不匹配，保留原检查点", false);
-  if (!pending.proposal && !pending.reconciliation) {
+  if (!pending.proposal && !pending.reconciliation && !pending.appearance) {
     const originalInput = assetDiscoveryReceiptInput(execution.request, currentInput);
     if (!originalInput) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
     if (toJson(originalInput) !== toJson(pending.input)) {
@@ -1999,7 +2032,10 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       row = reloadPipeline(row)!;
     }
   }
-  const expectedRequest = pending.reconciliation
+  const expectedRequest = pending.appearance
+    ? pending.appearance.plan ? propAppearanceAuditRequest(pending.appearance.context, pending.appearance.plan)
+      : propAppearanceRequest(pending.appearance.context)
+    : pending.reconciliation
     ? pending.reconciliation.proposal
       ? mountedReconciliationAuditRequest(pending.reconciliation.context, pending.reconciliation.proposal)
       : mountedReconciliationRequest(pending.reconciliation.context)
@@ -2034,11 +2070,19 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       return;
     }
   }
-  let report: AssetDiscoveryReport;
+  let report: AssetDiscoveryReport | undefined;
   let reconciliationProposal: MountedReconciliationReport | undefined;
+  let appearancePlan: PropAppearancePlan | undefined;
   try {
     const raw = execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "";
-    if (pending.reconciliation) {
+    if (pending.appearance) {
+      const appearance = pending.appearance;
+      if (appearance.plan) {
+        const audit = parsePropAppearanceAudit(raw, appearance.context, appearance.plan);
+        appearancePlan = audit.approved ? appearance.plan : { decision: "needs-decision", actions: [],
+          reason: `道具场景造型独立审核未通过：${audit.reason}；原资产和挂载保留，未付费生图。` };
+      } else appearancePlan = parsePropAppearance(raw, appearance.context);
+    } else if (pending.reconciliation) {
       const reconciliation = pending.reconciliation;
       if (reconciliation.proposal) {
         const audit = parseMountedReconciliationAudit(raw, reconciliation.context, reconciliation.proposal);
@@ -2118,6 +2162,39 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     updatePipeline(row, { state });
     row = reloadPipeline(row)!;
   }
+  if (pending.appearance && appearancePlan) {
+    const appearance = pending.appearance;
+    if (appearancePlan.decision === "needs-decision") {
+      updatePipeline(row, { activeJobId: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined },
+        message: `${shot.code} 原道具与本场景存在实际适用性争议；原资产和其他镜头全部保留` });
+      throw new PipelineApiError("ASSET_DISCOVERY_DEPENDENCY_DECISION", appearancePlan.reason
+        + "。可在本镜人工特批按当前方案继续，或修改本镜确认用途后只续跑此镜。", false);
+    }
+    if (!appearance.plan) {
+      const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+        request: propAppearanceAuditRequest(appearance.context, appearancePlan),
+        idempotencyKey: `prop-appearance-audit:${row.run_id}:${execution.job.id}` });
+      if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+      updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state,
+        assetDiscovery: { ...pending, invalidJobId: undefined, outputRepair: undefined,
+          appearance: { ...appearance, plan: appearancePlan, proposalJobId: execution.job.id } } },
+        message: `${shot.code} 正在独立核验造型复用/本镜场景版方案；不改共享资产、不批准图片` }); return;
+    }
+    db.exec("SAVEPOINT pipeline_prop_appearance");
+    try {
+      const createdIds = applyPropAppearance(appearance.context, appearancePlan, appearance.proposalJobId!, execution.job.id, owner);
+      updatePipeline(row, { activeJobId: null, error: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined },
+        message: createdIds.length ? `${shot.code} 已独立核验并建立 ${createdIds.length} 个本镜场景版草稿；继续原资产设计与图片审核`
+          : `${shot.code} 原道具造型适合当前场景，复用形制参考；不认定同一物件、不重复生图` });
+      if (createdIds.length && row.stage !== "prepare-assets") returnToAssetPreparation(reloadPipeline(row)!, getShot(shot.id)!, createdIds);
+      db.exec("RELEASE pipeline_prop_appearance");
+    } catch (error) {
+      db.exec("ROLLBACK TO pipeline_prop_appearance; RELEASE pipeline_prop_appearance");
+      throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", error instanceof Error ? error.message : String(error), false);
+    }
+    return;
+  }
+  if (!report) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "缺少对应原步骤的报告，不应用其他输出", false);
   const reports = { ...state.assetDiscoveryReports, [shot.id]: { inputSignature: pending.input.inputSignature,
     jobId: pending.reconciliation?.context.inventoryJobId ?? execution.job.id, report } };
   if (pending.reconciliation && reconciliationProposal) {
@@ -2375,6 +2452,8 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
     return;
   }
   const state = pipelineState(row);
+  if (state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
+  if (startPropAppearance(row, config, pendingShots)) return;
   const skipped = skippedTargetIds(state);
   const pendingIds = new Set(pendingShots.map((shot) => shot.id));
   const referencedItems = uniqueReferencedItems(row.episode_id, pendingIds);
@@ -2793,6 +2872,7 @@ async function tickGenerationStage(
   // Reconcile recovered media BEFORE pre-submission checks. Lost pointers / late callbacks
   // must not turn a completed paid task into attention, another submission, or a skipped shot.
   if (capability === "image" && state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
+  if (capability === "image" && startPropAppearance(row, config, shots)) return;
   if (capability === "video") {
     if (state.videoSelectionRetryAt && Date.now() < Date.parse(state.videoSelectionRetryAt)) return;
     const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "video") && !skippedTargetIds(state).has(shot.id));
@@ -5021,7 +5101,7 @@ function reconcileAvailableCheckpointEvidence(row: PipelineRow): PipelineRow {
       return reloadPipeline(row) ?? row;
     }
   }
-  if (state.assetDiscovery && !state.assetDiscovery.proposal && !state.assetDiscovery.reconciliation && recovery?.code === "ASSET_DISCOVERY_INVALID"
+  if (state.assetDiscovery && !state.assetDiscovery.proposal && !state.assetDiscovery.reconciliation && !state.assetDiscovery.appearance && recovery?.code === "ASSET_DISCOVERY_INVALID"
     && active?.job.status === "succeeded" && active.job.output?.kind === "text") {
     const pending = state.assetDiscovery;
     const current = assetDiscoveryInput(pending.input.shotId, pending.input.trigger, pending.input.purpose,

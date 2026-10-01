@@ -4,6 +4,7 @@ import { getEpisode, getShot } from "../domain.ts";
 import { readAssetContinuity } from "./continuity-contract.ts";
 import { localSceneBindings } from "./scene-asset-binding.ts";
 import { mountedReconciliationBindings } from "./mounted-asset-reconciliation.ts";
+import { propAppearanceBindings } from "./prop-appearance.ts";
 
 /** Semantic inventory depends on confirmed story and mounted identities, not image
  * approval heartbeats, derived prompt edits or unrelated episode/library changes. */
@@ -18,6 +19,7 @@ export function assetCoverageBasisSignature(shotId: string): string {
     narrative: ["logline", "beats", "dialogue", "narration", "firstFrame", "lastFrame", "focusCharacters"].map(key => spec?.[key] ?? null),
     sceneBinding: spec.sceneAssetBinding ? localSceneBindings(shotId) : undefined,
     mountedReconciliation: spec.mountedReconciliation ? mountedReconciliationBindings(shotId) : undefined,
+    propAppearance: spec.propAppearance ? propAppearanceBindings(shotId) : undefined,
     // Identity/alias changes invalidate coverage, approval progress does not.
     // Query identity metadata directly; inventory does not need file readiness probes.
     mounted: all<{ item_id: string; role: string; entity_name: string; kind: string; item_type: string;

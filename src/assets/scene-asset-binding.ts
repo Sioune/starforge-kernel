@@ -7,6 +7,7 @@ import type { WorkerRequest } from "../providers/types.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 import { confirmedAssetStory } from "./confirmed-asset-story.ts";
 import { mountedReconciliationBindings, mountedReconciliationDependencies } from "./mounted-asset-reconciliation.ts";
+import { propAppearanceBindings, propAppearanceDependencies } from "./prop-appearance.ts";
 export { confirmedAssetStory } from "./confirmed-asset-story.ts";
 
 type Kind = "character" | "location" | "prop";
@@ -162,7 +163,7 @@ function localSceneBindingsRead(shotId: string): SceneAssetBinding[] {
   try { assertSceneBindingApproval(approval); return approval.bindings; } catch { return []; }
 }
 export function localSceneAliases(shotId: string, itemId: string): string[] {
-  return [...new Set([...localSceneBindings(shotId), ...mountedReconciliationBindings(shotId)]
+  return [...new Set([...localSceneBindings(shotId), ...mountedReconciliationBindings(shotId), ...propAppearanceBindings(shotId)]
     .filter(b => b.itemIds.includes(itemId)).map(b => b.mention))];
 }
 
@@ -177,6 +178,7 @@ export function sceneBindingDependencies(shotId: string): string[] {
     const shot = getShot(id);
     const approval = shot && fromJson<{ sceneAssetBinding?: SceneBindingApproval }>(shot.specJson, {}).sceneAssetBinding;
     for (const key of mountedReconciliationDependencies(id)) keys.add(key);
+    for (const key of propAppearanceDependencies(id)) keys.add(key);
     if (!shot || !approval) continue;
     keys.add(`shot:${id}`);
     keys.add(`episode-shots:${shot.episodeId}`);

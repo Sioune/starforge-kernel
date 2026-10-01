@@ -81,6 +81,83 @@ function count(shotId: string, capability = "text") {
 }
 function requestOf(id: string) { return JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", id)!.input_json); }
 
+async function appearanceFixture(stage = "generate-keyframes") {
+  const f = fixture("桌案");
+  const previousEpisode = createEpisode({ dramaId: f.drama.id, code: "E00", title: "侯府" });
+  const previous = createShot({ episodeId: previousEpisode.id, code: "SH006", title: "密报", prompt: "侯府，苏靖坐在桌案后。",
+    specJson: toJson({ firstFrame: "侯府，苏靖坐在桌案后。" }) });
+  const first = "摄政王府室内，苏昭宁和谢沉渊相对坐在桌案两侧，纸在桌面。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const sourceLocation = createAssetItem({ dramaId: f.drama.id, kind: "location", entityCode: "HOUSE1", entityName: "侯府", itemType: "location-master", title: "侯府" });
+  const location = createAssetItem({ dramaId: f.drama.id, kind: "location", entityCode: "HOUSE2", entityName: "摄政王府室内", itemType: "location-master", title: "王府" });
+  const table = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "TABLE", entityName: "桌案", itemType: "prop-master", title: "木案",
+    prompt: "侯府深褐木案，无龙纹，相对尺度可供纸张展开。", specJson: toJson({ 一致性: "single-shot",
+      provenance: { source: "shot-asset-mounting", createdAs: "draft", firstShotId: previous.id } }) });
+  addShotAssetRef({ shotId: previous.id, itemId: sourceLocation.id }); addShotAssetRef({ shotId: previous.id, itemId: table.id });
+  addShotAssetRef({ shotId: f.shot.id, itemId: location.id }); addShotAssetRef({ shotId: f.shot.id, itemId: table.id });
+  const path = join(directory, table.id + ".png"); writeFileSync(path, Buffer.from("table reference"));
+  const asset = createShotAsset({ dramaId: f.drama.id, shotId: previous.id, kind: "image", mime: "image/png", path, bytes: 15, sha256: "table" });
+  run("UPDATE assets SET asset_item_id=? WHERE id=?", table.id, asset.id); run("UPDATE asset_items SET status='approved',approved_asset_id=? WHERE id=?", asset.id, table.id);
+  run("UPDATE episode_pipelines SET stage=? WHERE episode_id=?", stage, f.episode.id);
+  await step(); const row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "prop-appearance");
+  const proposal = { decision: "apply", reason: "核对造型，不证明两地同一件家具", actions: [{ itemId: table.id, action: "scene-variant", mention: "桌案", quote: first,
+    reason: "本镜相对坐姿需要独立宽面桌案，不改原侯府正式造型", visual: "摄政王府独立宽面木桌案，深褐硬木四腿，无龙纹，适应两侧相对座位与纸张接触关系，独立完整道具无人物。" }] };
+  return { ...f, previous, table, location, first, proposal, row };
+}
+for (const stage of ["prepare-assets", "generate-keyframes"]) test(`${stage} 自动进行造型提案与独立审核，场景版回流准备，不修改共享原图`, async () => {
+  const f = await appearanceFixture(stage), original = getAssetItem(f.table.id), refs = listShotAssetRefs(f.previous.id);
+  finish(f.row.active_job_id, f.proposal); await step(); let row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "prop-appearance-audit");
+  assert.deepEqual(requestOf(row.active_job_id).referenceImages, requestOf(f.row.active_job_id).referenceImages);
+  finish(row.active_job_id, { approved: true, reason: "方案与实际当前用途相容", checks: [{ itemId: f.table.id, valid: true,
+    evidence: "已核对原案比例、造型和当前相对座位关系，仅当前场景版需要独立造型。" }] });
+  await step(); row = checkpoint(f.episode.id); assert.equal(row.stage, "prepare-assets"); assert.equal(row.state.assetDiscovery, undefined);
+  const ref = listShotAssetRefs(f.shot.id).find(ref => ref.item?.kind === "prop")!;
+  assert.notEqual(ref.itemId, f.table.id); assert.equal(ref.ready, false); assert.equal(propAssetPreparationIssue(ref.itemId, new Set([f.shot.id])), null);
+  assert.deepEqual(getAssetItem(f.table.id), original); assert.deepEqual(listShotAssetRefs(f.previous.id), refs);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+test("相容同类家具经独立审核复用，不用补图证明物理同一性", async () => {
+  const f = await appearanceFixture(); f.proposal.actions[0]!.action = "reuse-form"; f.proposal.actions[0]!.visual = "";
+  const items = listAssetItems({ dramaId: f.drama.id }); finish(f.row.active_job_id, f.proposal); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, { approved: true, reason: "两府使用相容木案，不是同一家具证明", checks: [{ itemId: f.table.id, valid: true, evidence: "实际木案形制与本镜用途相容，地点名不同不要求新图。" }] });
+  await step(); row = checkpoint(f.episode.id); assert.equal(row.state.assetDiscovery, undefined); assert.equal(row.stage, "generate-keyframes");
+  assert.deepEqual(listAssetItems({ dramaId: f.drama.id }), items); assert.equal(count(f.shot.id, "image"), 0);
+});
+for (const change of ["pause", "cancel", "story", "source", "run", "human-approval"] as const) test(`场景造型审核期间 ${change} 隔离迟到结论`, async () => {
+  const f = await appearanceFixture(); finish(f.row.active_job_id, f.proposal); await step(); const row = checkpoint(f.episode.id);
+  finish(row.active_job_id, { approved: true, reason: "原方案审核通过", checks: [{ itemId: f.table.id, valid: true, evidence: "仅原输入形制和使用关系核验通过，不适用于新剧情。" }] });
+  if (change === "pause") pauseEpisodePipeline(f.episode.id);
+  if (change === "cancel") cancelEpisodePipeline(f.episode.id);
+  if (change === "story") run("UPDATE shots SET prompt='当前用途已改' WHERE id=?", f.shot.id);
+  if (change === "source") run("UPDATE asset_items SET prompt='原造型已改' WHERE id=?", f.table.id);
+  if (change === "run") run(`UPDATE ${row.table} SET run_id='new-run' WHERE id=?`, row.id);
+  if (change === "human-approval") (await import("../shots/prop-continuity.ts")).setPropContinuityApproval(f.shot.id, true);
+  const refs = listShotAssetRefs(f.shot.id), items = listAssetItems({ dramaId: f.drama.id }); await step();
+  assert.deepEqual(listShotAssetRefs(f.shot.id), refs); assert.deepEqual(listAssetItems({ dramaId: f.drama.id }), items);
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+test("造型审核有效否决保留原资产、明确本镜特批入口；不重试到通过", async () => {
+  const f = await appearanceFixture(); finish(f.row.active_job_id, f.proposal); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, { approved: false, reason: "当前形制依据仍有真实歧义", checks: [{ itemId: f.table.id, valid: false, evidence: "当前用途不足以支持所提新造型，不能改变已有物件。" }] });
+  const refs = listShotAssetRefs(f.shot.id); await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "attention"); assert.match(row.error_json, /人工特批/u); assert.deepEqual(listShotAssetRefs(f.shot.id), refs);
+  const jobs = count(f.shot.id); await step(); await step(); assert.equal(count(f.shot.id), jobs); assert.equal(count(f.shot.id, "image"), 0);
+});
+test("造型报告具体格式诊断与技术超时分别恢复，保留原图片，不扣内容预算", async () => {
+  const f = await appearanceFixture(); finish(f.row.active_job_id, "{bad"); await step(); let row = checkpoint(f.episode.id);
+  due(row); await step(); row = checkpoint(f.episode.id); const request = requestOf(row.active_job_id);
+  assert.equal(request.options.assetDiscoveryOutputRepair.attempt, 1); assert.deepEqual(request.referenceImages, requestOf(f.row.active_job_id).referenceImages);
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", retryable: true, message: "原报告执行超时" }), row.active_job_id);
+  await step(); row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.assetDiscoveryOutputRepair.attempt, 1);
+  assert.deepEqual(requestOf(row.active_job_id).referenceImages, request.referenceImages);
+  finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "prop-appearance-audit"); assert.equal(row.state.keyframeRemediationAttempts, undefined);
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
 async function reconciliationFixture() {
   const f = fixture("两纸");
   const first = "刚写完的纸放在桌面，旧纸片仍在谢沉渊手中。";

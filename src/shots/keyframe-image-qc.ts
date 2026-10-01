@@ -7,6 +7,7 @@ import { getAsset, getEpisode, getShot, selectAsset, type Asset, type Shot } fro
 import { getAssetItem, listAssetItems, listRejections } from "../assets/asset-items.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { assetContinuityLines } from "../assets/continuity-contract.ts";
+import { propAppearanceFormOnlyAcrossScenes, propAppearanceReviewLines, propAppearanceDependencies } from "../assets/prop-appearance.ts";
 import { invokeText } from "../engine/invoke.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
@@ -182,6 +183,7 @@ function previousShotContext(shot: Shot) {
   return requestMemo(`previousShotContext:${shot.id}`, () => {
   const episode = getEpisode(shot.episodeId);
   const dependencies = [`shot:${shot.id}`, `row:episodes:${shot.episodeId}`];
+  dependencies.push(...propAppearanceDependencies(shot.id));
   if (episode) dependencies.push(`shot-order:${episode.dramaId}`);
   const adjacentShot = episode ? get<{ id: string }>(
     `SELECT s.id,s.code,e.code AS episode_code,s.title,s.prompt,s.keyframe_prompt FROM shots s JOIN episodes e ON e.id=s.episode_id
@@ -200,7 +202,7 @@ function previousShotContext(shot: Shot) {
     asset_id: string; asset_path: string; asset_sha256: string; episode_ord: number; shot_ord: number;
   };
   const currentEntities = [...new Map(listShotAssetRefs(shot.id).filter((ref) => ref.item)
-    .map((ref) => [`${ref.item!.kind}:${ref.item!.entityName}`, ref.item!] as const)).values()];
+    .map((ref) => [`${ref.item!.kind}:${ref.item!.entityName}`, { ...ref.item!, itemId: ref.itemId }] as const)).values()];
   const byAsset = new Map<string, { row: PriorRow; entities: string[] }>();
   for (const item of currentEntities) {
     if (!episode) break;
@@ -220,6 +222,8 @@ function previousShotContext(shot: Shot) {
     );
     // Subscribe before the file check: a missing anchor may be restored in-place.
     if (row) dependencies.push(`row:shots:${row.id}`, `row:assets:${row.asset_id}`);
+    if (row && item.kind === "prop" && !(adjacentComparable && row.id === adjacentShot?.id)
+      && propAppearanceFormOnlyAcrossScenes(shot.id, row.id, item.itemId)) continue;
     if (!row?.asset_path || !existsSync(row.asset_path)) continue;
     const existing = byAsset.get(row.asset_id);
     if (existing) existing.entities.push(item.entityName);
@@ -290,6 +294,7 @@ function continuityContext(shot: Shot, asset: Asset) {
       currentSource?.id, currentSource?.sha256, liveHandoff?.signature, liveHandoff?.action] } : {}),
     previousShot: previous && shared.length > 0 ? [previous.id, previous.prompt, previous.keyframe_prompt] : null,
     shared, locks, adjacent,
+    ...(spec.propAppearance ? { propAppearance: propAppearanceReviewLines(shot.id) } : {}),
     references: listShotAssetRefs(shot.id).map((ref) => [ref.itemId, ref.resolvedAssetId]),
   })).digest("hex");
   return { previous, prior, shared, adjacent, anchors, locks, signature };
@@ -555,6 +560,7 @@ async function executeKeyframeImageQc(
     "以下只记 warning，不得判 fail：轻微构图、景别、视线、手势、机位、动作力度或非实体连续性的尾帧衔接仍可优化，但四个剧情状态已经成立。不要凭不可见细节猜测资产不一致。",
     "资产判断必须以附带的本次实际参考图及其清单为准。清单已经声明提供的资产，不得再声称‘未提供参考图’；只有候选画面明确违背参考图时才可判硬失败。",
     "关键帧是状态图，不要求四格形成逐帧动画；要求剧情推进可读、身份和场景连续。",
+    ...propAppearanceReviewLines(shot.id),
     continuity.anchors.length
       ? continuity.anchors.map((anchor, index) => anchor.adjacent
         ? `图${firstAnchorImageNumber + index}是紧邻上一镜 ${anchor.shot.episode_code} ${anchor.shot.code}《${anchor.shot.title}》的已优选关键帧；与图1对照的公共实体为：${anchor.entities.join("、")}。比较上一镜右下 Last 与本镜左上 First。若服装、配饰、道具尺寸或状态明显跳变，且剧情没有明确换装/变形/时间跳跃，列为 hardIssues；证据不足只列 warning。对照镜头正文：${anchor.shot.prompt}；关键帧提示词：${anchor.shot.keyframe_prompt}`

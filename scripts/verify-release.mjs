@@ -119,6 +119,7 @@ run(process.execPath, [
   "src/pipeline/runtime-asset-discovery.test.ts",
   "src/assets/asset-discovery-output-repair.test.ts",
   "src/assets/mounted-asset-reconciliation.test.ts",
+  "src/assets/prop-appearance.test.ts",
   "src/assets/scene-asset-binding.test.ts",
   "src/shots/keyframe-strategy-audit.test.ts",
   "src/pipeline/pipeline-resume-config.test.ts",

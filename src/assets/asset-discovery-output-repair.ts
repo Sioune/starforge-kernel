@@ -3,7 +3,8 @@ import type { WorkerRequest } from "../providers/types.ts";
 
 export const MAX_ASSET_OUTPUT_REPAIRS = 3;
 const ROLES = new Set(["runtime-asset-discovery", "mounted-asset-evidence-audit",
-  "scene-asset-binding-audit", "formal-asset-correction-audit", "mounted-asset-reconciliation", "mounted-asset-reconciliation-audit"]);
+  "scene-asset-binding-audit", "formal-asset-correction-audit", "mounted-asset-reconciliation", "mounted-asset-reconciliation-audit",
+  "prop-appearance", "prop-appearance-audit"]);
 export type AssetOutputRepair = { version: 1; attempt: number; inputSignature: string;
   sourceJobId: string; taskRole: string; baseRequestHash: string; diagnostic: string; rejectedText: string };
 function stable(value: unknown): unknown {
