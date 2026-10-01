@@ -5,6 +5,9 @@ import { classifySceneRelation } from "../shots/scene-continuity.ts";
 import { readAssetContinuity } from "./continuity-contract.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
+import { confirmedAssetStory } from "./confirmed-asset-story.ts";
+import { mountedReconciliationBindings, mountedReconciliationDependencies } from "./mounted-asset-reconciliation.ts";
+export { confirmedAssetStory } from "./confirmed-asset-story.ts";
 
 type Kind = "character" | "location" | "prop";
 export type SceneAssetBinding = { kind: Kind; mention: string; itemIds: string[]; sourceQuote: string; reason: string };
@@ -15,14 +18,6 @@ export type SceneAssetContext = { shotId: string; previousShotId: string; signat
 export type SceneBindingApproval = { context: SceneAssetContext; bindings: SceneAssetBinding[]; auditJobId: string };
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const invalid = (message: string): never => { throw new Error("场景局部实体绑定无效：" + message); };
-
-/** Confirmed narrative only; no generated prompts, QC speculation or approval progress. */
-export function confirmedAssetStory(shot: Shot): string {
-  const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
-  return JSON.stringify({ description: shot.prompt,
-    narrative: Object.fromEntries(["logline", "firstFrame", "beats", "lastFrame", "dialogue", "narration", "focusCharacters"]
-      .filter(key => spec[key] !== undefined).map(key => [key, spec[key]])), focusCharacters: shot.focusCharacters });
-}
 
 /** Adjacent, same-episode source only. Never search another drama or jump a scene boundary. */
 export function sceneAssetContext(shotId: string): SceneAssetContext | undefined {
@@ -47,7 +42,7 @@ function sceneAssetContextRead(shotId: string): SceneAssetContext | undefined {
     JOIN episodes e ON e.id=? WHERE r.shot_id=? AND i.drama_id=e.drama_id AND i.status!='archived'
       AND i.kind IN ('character','location','prop') ORDER BY i.id`, shot.episodeId, previous.id);
   // Carry only the previous shot's still-valid local names, not global fuzzy aliases.
-  const inherited = localSceneBindings(previous.id);
+  const inherited = [...localSceneBindings(previous.id), ...mountedReconciliationBindings(previous.id)];
   const candidates = fromJson<Array<{ itemId: string; kind: string; name: string; entityCode: string; itemType: string; spec: string }>>(rows?.data ?? "[]", [])
     .map(({ spec, ...item }) => ({ ...item, aliases: [...readAssetContinuity(spec).aliases,
       ...inherited.filter(b => b.itemIds.includes(item.itemId)).map(b => b.mention)],
@@ -167,7 +162,8 @@ function localSceneBindingsRead(shotId: string): SceneAssetBinding[] {
   try { assertSceneBindingApproval(approval); return approval.bindings; } catch { return []; }
 }
 export function localSceneAliases(shotId: string, itemId: string): string[] {
-  return localSceneBindings(shotId).filter(b => b.itemIds.includes(itemId)).map(b => b.mention);
+  return [...new Set([...localSceneBindings(shotId), ...mountedReconciliationBindings(shotId)]
+    .filter(b => b.itemIds.includes(itemId)).map(b => b.mention))];
 }
 
 /** The persisted proof and actual source chain both matter, even when a proof is
@@ -180,6 +176,7 @@ export function sceneBindingDependencies(shotId: string): string[] {
     visited.add(id);
     const shot = getShot(id);
     const approval = shot && fromJson<{ sceneAssetBinding?: SceneBindingApproval }>(shot.specJson, {}).sceneAssetBinding;
+    for (const key of mountedReconciliationDependencies(id)) keys.add(key);
     if (!shot || !approval) continue;
     keys.add(`shot:${id}`);
     keys.add(`episode-shots:${shot.episodeId}`);

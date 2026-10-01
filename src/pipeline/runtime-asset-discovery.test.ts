@@ -81,6 +81,74 @@ function count(shotId: string, capability = "text") {
 }
 function requestOf(id: string) { return JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", id)!.input_json); }
 
+async function reconciliationFixture() {
+  const f = fixture("两纸");
+  const first = "刚写完的纸放在桌面，旧纸片仍在谢沉渊手中。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const names = ["苏昭宁新写纸页", "十年前旧纸片", "刚写完的纸", "旧纸片"];
+  const items = names.map((entityName, i) => createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: `RP${i}`,
+    entityName, itemType: "prop-master", title: entityName, specJson: toJson({ provenance: { source: "shot-asset-mounting", createdAs: "draft" } }) }));
+  items.forEach(item => addShotAssetRef({ shotId: f.shot.id, itemId: item.id }));
+  const otherEpisode = createEpisode({ dramaId: f.drama.id, code: "E99", title: "共享纸" });
+  const other = createShot({ episodeId: otherEpisode.id, code: "SH008", title: "后镜", prompt: first });
+  items.slice(0, 2).forEach(item => addShotAssetRef({ shotId: other.id, itemId: item.id }));
+  await step(); let row = checkpoint(f.episode.id); const original = row.active_job_id;
+  const inventory = { decision: "covered", reason: "两纸分别有重复名称，挂载已覆盖；不把同字迹两纸合并", corrections: [],
+    entities: items.slice(2).map(item => ({ kind: "prop", name: item.entityName, quote: first, reason: "本镜实际可见", visual: "按照各自来源显示两张纸" })) };
+  finish(original, inventory); const originalReceipt = get("SELECT * FROM jobs WHERE id=?", original);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "running"); assert.equal(requestOf(row.active_job_id).options.taskRole, "mounted-asset-reconciliation");
+  const proposal = { decision: "reconcile", reason: "各名称对应同一物件但两纸不同", groups: items.slice(2).map((item, i) => ({
+    name: item.entityName, keepItemId: items[i]!.id, duplicateItemIds: [item.id], quote: first,
+    reason: i ? "谢沉渊手中十年前烧痕旧纸，不是新纸" : "现场刚写完的新纸，不是十年前旧纸" })) };
+  return { ...f, items, other, row, proposal, original, originalReceipt };
+}
+test("真实四纸挂载形态：自动提案→独立核验→两纸准备，原清点和其他镜挂载保留", async () => {
+  const f = await reconciliationFixture(), refs = listShotAssetRefs(f.other.id), items = listAssetItems({ dramaId: f.drama.id });
+  finish(f.row.active_job_id, f.proposal); await step(); let row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "mounted-asset-reconciliation-audit");
+  assert.equal(listShotAssetRefs(f.shot.id).length, 4, "仅提案不能撤挂");
+  finish(row.active_job_id, { approved: true, reason: "两纸来源、持有人、年代不同，各组确为同物", checks: f.proposal.groups.map(group => ({
+    name: group.name, valid: true, evidence: group.reason + "，各名称在本镜动作中指向同一实际物件。" })) });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.stage, "prepare-assets"); assert.equal(row.state.assetDiscovery, undefined);
+  assert.deepEqual(row.state.assetRepair.itemIds.sort(), f.items.slice(0, 2).map(item => item.id).sort());
+  assert.deepEqual(listShotAssetRefs(f.other.id), refs); assert.deepEqual(listAssetItems({ dramaId: f.drama.id }), items);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.original), f.originalReceipt);
+  assert.equal(row.state.assetDiscoveryReports[f.shot.id].jobId, f.original);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+for (const phase of ["proposal", "audit"] as const) test(`重复整理 ${phase} 无效报告带诊断重试，不扣内容次数或撤挂`, async () => {
+  const f = await reconciliationFixture(); let row = f.row;
+  if (phase === "audit") { finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id); }
+  const original = row.active_job_id, refs = listShotAssetRefs(f.shot.id), budget = row.state.keyframeRemediationAttempts;
+  finish(original, "{truncated"); await step(); row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.assetDiscoveryOutputRepair.attempt, 1);
+  assert.ok(requestOf(row.active_job_id).prompt.includes("{truncated")); assert.equal(requestOf(row.active_job_id).options.retryOfJobId, original);
+  assert.deepEqual(row.state.keyframeRemediationAttempts, budget); assert.deepEqual(listShotAssetRefs(f.shot.id), refs);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+for (const phase of ["proposal", "audit"] as const) test(`重复整理 ${phase} 有效否决不会重试强制通过或撤挂`, async () => {
+  const f = await reconciliationFixture(); let row = f.row; const refs = listShotAssetRefs(f.shot.id);
+  if (phase === "proposal") finish(row.active_job_id, { decision: "needs-decision", reason: "两个同款物件无法确认同一身份", groups: [] });
+  else { finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id);
+    finish(row.active_job_id, { approved: false, reason: "两纸来源存在真实歧义", checks: f.proposal.groups.map(group => ({ name: group.name, valid: false, evidence: "目前来源不能可靠判为同一个物件，保留原挂载。" })) }); }
+  await step(); row = checkpoint(f.episode.id); assert.equal(row.status, "attention");
+  assert.match(row.error_json, /ASSET_DISCOVERY_DEPENDENCY_DECISION/); assert.deepEqual(listShotAssetRefs(f.shot.id), refs);
+  assert.equal(row.state.assetDiscoveryReports[f.shot.id].jobId, f.original); const jobs = count(f.shot.id);
+  await step(); await step(); assert.equal(count(f.shot.id), jobs); assert.equal(count(f.shot.id, "image"), 0);
+});
+for (const change of ["pause", "cancel", "story", "run"] as const) test(`重复整理独立审核期间 ${change} 隔离迟到结果`, async () => {
+  const f = await reconciliationFixture(); finish(f.row.active_job_id, f.proposal); await step(); const row = checkpoint(f.episode.id), refs = listShotAssetRefs(f.shot.id);
+  finish(row.active_job_id, { approved: true, reason: "原输入具体核验成功", checks: f.proposal.groups.map(group => ({ name: group.name, valid: true, evidence: "原输入中持有人和来源对应明确，两纸是两个物件。" })) });
+  if (change === "pause") pauseEpisodePipeline(f.episode.id);
+  if (change === "cancel") cancelEpisodePipeline(f.episode.id);
+  if (change === "story") run("UPDATE shots SET prompt='物件已变更' WHERE id=?", f.shot.id);
+  if (change === "run") run(`UPDATE ${row.table} SET run_id='another-run' WHERE id=?`, row.id);
+  await step(); assert.deepEqual(listShotAssetRefs(f.shot.id), refs);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
 test("原资产报告错误反馈持久传入下一轮；成功才清除，不改原回执", async () => {
   const f = fixture("清禾", true); await step(); let row = checkpoint(f.episode.id);
   const originalId = row.active_job_id, originalRequest = requestOf(originalId);

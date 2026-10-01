@@ -9,7 +9,7 @@ import { episodeMountingInputSignature, planEpisodeMountingFromOutput, type Epis
 import { inspectPropContinuity } from "../shots/prop-continuity.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
-import { confirmedAssetStory, sceneAssetContext, localSceneBindings, validateSceneBindings, SCENE_BINDINGS_SCHEMA,
+import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, SCENE_BINDINGS_SCHEMA,
   assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
 import { formalCorrectionContext, formalCorrectionReferences, validateFormalCorrections, FORMAL_CORRECTIONS_SCHEMA,
   type FormalContext, type FormalCorrection } from "./formal-correction.ts";
@@ -48,7 +48,7 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
   const shot = getShot(shotId), episode = shot && getEpisode(shot.episodeId);
   if (!shot || !episode) throw new Error("资产发现的分镜或剧集不存在");
   const confirmed = confirmedAssetStory(shot);
-  const scene = sceneAssetContext(shotId), local = localSceneBindings(shotId);
+  const scene = sceneAssetContext(shotId);
   const episodeSignature = episodeMountingInputSignature(episode.id);
   const formal = purpose === "repair" ? formalCorrectionContext(shotId, candidateAssetId, visualAvailable) : undefined;
   // Full inventory concerns this shot's confirmed story and identity mounts.
@@ -62,7 +62,7 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
     mounted: listShotAssetRefs(shot.id).map(ref => ({ itemId: ref.itemId, name: ref.item?.entityName ?? "",
       kind: ref.item?.kind ?? "", itemType: ref.item?.itemType ?? "", ready: ref.ready })),
     library: listAssetItems({ dramaId: episode.dramaId }).map(item => ({ kind: item.kind, name: item.entityName,
-      aliases: [...readAssetContinuity(item.specJson).aliases, ...local.filter(b => b.itemIds.includes(item.id)).map(b => b.mention)],
+      aliases: [...readAssetContinuity(item.specJson).aliases, ...localSceneAliases(shotId, item.id)],
       status: item.status, itemType: item.itemType, distinctFrom: readAssetContinuity(item.specJson).distinctFrom })) };
 }
 

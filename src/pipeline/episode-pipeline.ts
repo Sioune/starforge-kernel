@@ -62,6 +62,9 @@ import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/r
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
 import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts";
+import { mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
+  mountedReconciliationAuditRequest, parseMountedReconciliation, parseMountedReconciliationAudit,
+  applyMountedReconciliation, type MountedReconciliationContext, type MountedReconciliationReport } from "../assets/mounted-asset-reconciliation.ts";
 import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { assetOutputBaseRequest, assetOutputDiagnostic, assetOutputRepairRequest, MAX_ASSET_OUTPUT_REPAIRS,
   type AssetOutputRepair } from "../assets/asset-discovery-output-repair.ts";
@@ -255,6 +258,7 @@ type PipelineState = {
     originalError: { code: string; message: string; retryable?: boolean }; originalBlockedIssue?: RecoveryIssue }>;
   keyframeStrategyAudits?: Record<string, { proposalJobId: string; auditJobId: string; report: StrategyAuditReport }>;
   assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string;
+    reconciliation?: { context: MountedReconciliationContext; proposal?: MountedReconciliationReport; proposalJobId?: string };
     outputRepair?: AssetOutputRepair };
   mountedEvidenceScopeUpgrade?: { fromJobId: string; toJobId: string; upgradedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
@@ -1951,7 +1955,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   }
   const currentInput = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
     pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable);
-  if (currentInput.inputSignature !== pending.input.inputSignature) {
+  if (currentInput.inputSignature !== pending.input.inputSignature
+    || (pending.reconciliation && !mountedReconciliationCurrent(pending.reconciliation.context))) {
     if (row.active_job_id) cancelQueuedJob(row.active_job_id);
     clear("确认分镜或挂载已变化，旧缺口分析不再应用；下一轮按新输入核对"); return;
   }
@@ -1981,7 +1986,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
   const receiptRequest = assetOutputBaseRequest(execution.request);
   if (!receiptRequest) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产报告修复回执的原请求或诊断封装不匹配，保留原检查点", false);
-  if (!pending.proposal) {
+  if (!pending.proposal && !pending.reconciliation) {
     const originalInput = assetDiscoveryReceiptInput(execution.request, currentInput);
     if (!originalInput) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
     if (toJson(originalInput) !== toJson(pending.input)) {
@@ -1994,7 +1999,11 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       row = reloadPipeline(row)!;
     }
   }
-  const expectedRequest = pending.proposal
+  const expectedRequest = pending.reconciliation
+    ? pending.reconciliation.proposal
+      ? mountedReconciliationAuditRequest(pending.reconciliation.context, pending.reconciliation.proposal)
+      : mountedReconciliationRequest(pending.reconciliation.context)
+    : pending.proposal
     ? pending.proposal.decision === "correct-asset"
       ? formalCorrectionAuditRequest(pending.input.formal!, pending.proposal.corrections!)
       : needsMountedEvidenceAudit(pending.input, pending.proposal)
@@ -2026,9 +2035,18 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     }
   }
   let report: AssetDiscoveryReport;
+  let reconciliationProposal: MountedReconciliationReport | undefined;
   try {
     const raw = execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "";
-    if (pending.proposal) {
+    if (pending.reconciliation) {
+      const reconciliation = pending.reconciliation;
+      if (reconciliation.proposal) {
+        const audit = parseMountedReconciliationAudit(raw, reconciliation.context, reconciliation.proposal);
+        reconciliationProposal = audit.approved ? reconciliation.proposal : { decision: "needs-decision", groups: [],
+          reason: `重复挂载独立审核未通过：${audit.reason}；原资产及所有引用均保留。` };
+      } else reconciliationProposal = parseMountedReconciliation(raw, reconciliation.context);
+      report = reconciliation.context.inventory;
+    } else if (pending.proposal) {
       const proposal = parseAssetDiscovery(JSON.stringify(pending.proposal), currentInput, true);
       if (proposal.decision === "correct-asset") {
         const audit = parseFormalCorrectionAudit(raw, currentInput.formal!, proposal.corrections!);
@@ -2100,7 +2118,43 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     updatePipeline(row, { state });
     row = reloadPipeline(row)!;
   }
-  const reports = { ...state.assetDiscoveryReports, [shot.id]: { inputSignature: pending.input.inputSignature, jobId: execution.job.id, report } };
+  const reports = { ...state.assetDiscoveryReports, [shot.id]: { inputSignature: pending.input.inputSignature,
+    jobId: pending.reconciliation?.context.inventoryJobId ?? execution.job.id, report } };
+  if (pending.reconciliation && reconciliationProposal) {
+    const reconciliation = pending.reconciliation;
+    if (reconciliationProposal.decision === "needs-decision") {
+      updatePipeline(row, { activeJobId: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined,
+        assetDiscoveryReports: reports }, message: `${shot.code} 重复挂载无法安全自动整理，原资产与挂载保留` });
+      throw new PipelineApiError("ASSET_DISCOVERY_DEPENDENCY_DECISION", reconciliationProposal.reason, false);
+    }
+    if (!reconciliation.proposal) {
+      const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+        request: mountedReconciliationAuditRequest(reconciliation.context, reconciliationProposal),
+        idempotencyKey: `mounted-reconciliation-audit:${row.run_id}:${execution.job.id}` });
+      if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+      updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state,
+        assetDiscovery: { ...pending, invalidJobId: undefined, outputRepair: undefined,
+          reconciliation: { ...reconciliation, proposal: reconciliationProposal, proposalJobId: execution.job.id } } },
+        message: `${shot.code} 正在独立核验同一物件的重复挂载提案；尚未撤挂、批准或生图` }); return;
+    }
+    db.exec("SAVEPOINT pipeline_mounted_reconciliation");
+    try {
+      const removed = applyMountedReconciliation(reconciliation.context, reconciliationProposal,
+        reconciliation.proposalJobId!, execution.job.id);
+      recordAssetCoverageBasis(shot.id, `mounted-reconciliation:${execution.job.id}`);
+      updatePipeline(row, { activeJobId: null, error: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined,
+        assetDiscoveryReports: { ...reports, [shot.id]: { inputSignature: pending.input.inputSignature,
+          jobId: reconciliation.context.inventoryJobId, report } } },
+        message: `${shot.code} 独立审核通过，已整理本镜 ${removed} 条重复挂载；资产及其他镜引用保留，仍须准备和图片质检` });
+      const missing = repairableMountedAssets(getShot(shot.id)!);
+      if (missing.length) returnToAssetPreparation(reloadPipeline(row)!, getShot(shot.id)!, missing);
+      db.exec("RELEASE pipeline_mounted_reconciliation");
+    } catch (error) {
+      db.exec("ROLLBACK TO pipeline_mounted_reconciliation; RELEASE pipeline_mounted_reconciliation");
+      throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", error instanceof Error ? error.message : String(error), false);
+    }
+    return;
+  }
   if (needsMountedEvidenceAudit(currentInput, report) && !pending.proposal) {
     const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
       request: mountedEvidenceAuditRequest(currentInput, report),
@@ -2145,6 +2199,17 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     return;
   }
   if (report.decision === "covered") {
+    const context = mountedReconciliationContext(shot.id, report, pending.proposalJobId ?? execution.job.id);
+    if (context) {
+      const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+        request: mountedReconciliationRequest(context),
+        idempotencyKey: `mounted-reconciliation:${row.run_id}:${context.signature}` });
+      if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+      updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state,
+        assetDiscoveryReports: reports, assetDiscovery: { ...pending, proposal: undefined, proposalJobId: undefined,
+          invalidJobId: undefined, outputRepair: undefined, reconciliation: { context } } },
+        message: `${shot.code} 清点发现道具挂载多于实际实体，自动分析同一物件的重复引用；不重复补建或付费生成` }); return;
+    }
     if (pending.proposal && needsMountedEvidenceAudit(currentInput, report))
       // Approval progress may change currentInput's readiness/library status,
       // but the independent receipt belongs to its immutable original request.
@@ -4956,7 +5021,7 @@ function reconcileAvailableCheckpointEvidence(row: PipelineRow): PipelineRow {
       return reloadPipeline(row) ?? row;
     }
   }
-  if (state.assetDiscovery && !state.assetDiscovery.proposal && recovery?.code === "ASSET_DISCOVERY_INVALID"
+  if (state.assetDiscovery && !state.assetDiscovery.proposal && !state.assetDiscovery.reconciliation && recovery?.code === "ASSET_DISCOVERY_INVALID"
     && active?.job.status === "succeeded" && active.job.output?.kind === "text") {
     const pending = state.assetDiscovery;
     const current = assetDiscoveryInput(pending.input.shotId, pending.input.trigger, pending.input.purpose,

@@ -7,6 +7,7 @@ import { sceneRelation } from "../shots/scene-continuity.ts";
 import { propCheckpointEvidenceSource } from "../shots/prop-continuity.ts";
 import { sceneBindingDependencies } from "../assets/scene-asset-binding.ts";
 import { mountedStoryEvidenceDependencies } from "../assets/mounted-story-evidence.ts";
+import { mountedReconciliationDependencies } from "../assets/mounted-asset-reconciliation.ts";
 
 /** Only selected media, actual entity anchors and actual predecessor evidence. Collection
  * tokens cover new anchors and reordering; unrelated same-drama progress is not a dependency. */
@@ -40,6 +41,7 @@ function continuityGraph() {
     keys.add(`row:episodes:${shot.episodeId}`);
     add(sceneBindingDependencies(shotId));
     add(mountedStoryEvidenceDependencies(shotId));
+    add(mountedReconciliationDependencies(shotId));
     for (const ref of listShotAssetRefs(shot.id)) {
       keys.add(`item:${ref.itemId}`);
       if (ref.resolvedAssetId) keys.add(`row:assets:${ref.resolvedAssetId}`);
@@ -94,7 +96,7 @@ function continuityGraph() {
 export function videoReadDependencies(shotId: string): string[] {
   const row = get<{ episode_id: string; drama_id: string }>(`SELECT s.episode_id,e.drama_id
     FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=?`, shotId);
-  const keys = [`shot:${shotId}`, ...mountedStoryEvidenceDependencies(shotId)];
+  const keys = [`shot:${shotId}`, ...mountedStoryEvidenceDependencies(shotId), ...mountedReconciliationDependencies(shotId)];
   if (!row) return keys;
   keys.push(`row:episodes:${row.episode_id}`, `row:dramas:${row.drama_id}`);
   const items = all<{ id: string; drama_id: string | null; kind: string | null; entity_name: string; entity_code: string }>(
