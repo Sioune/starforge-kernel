@@ -53,7 +53,7 @@ function fixture() {
 }
 function audited(f: ReturnType<typeof fixture>, approved = true) {
   const proposalJobId = job(f.shot.id, mountedReconciliationRequest(f.context), f.proposal);
-  const report = { approved, reason: approved ? "确为两个物件，各自名称重复" : "物件来源存在歧义，不能合并", checks: f.proposal.groups.map((group: any) => ({
+  const report = { approved, reason: approved ? "确为两个物件，各自名称重复" : "物件来源存在歧义，不能合并", checks: f.proposal.groups.filter((group: any) => group.duplicateItemIds.length).map((group: any) => ({
     name: group.name, valid: approved, evidence: `依据本镜持有人与年代确认${group.name}的全部 ID 对应，且和其他组物件不同。` })) };
   const auditJobId = job(f.shot.id, mountedReconciliationAuditRequest(f.context, f.proposal), report);
   return { proposalJobId, auditJobId, report };
@@ -66,6 +66,25 @@ test("两个严格 schema 均有效；原覆盖文字不是整理授权", () => 
   assert.match(mountedReconciliationAuditRequest(f.context, f.proposal).prompt, /同字迹|十年前/);
   assert.equal(mountedReconciliationRequest(f.context).prompt.includes('"inventoryRequest"'), false);
   assert.equal(mountedReconciliationAuditRequest(f.context, f.proposal).prompt.includes('"inventoryRequest"'), false);
+  assert.match(mountedReconciliationRequest(f.context).prompt, /不能取 description/);
+});
+
+test("原登记用途进入待核证据，不能因没有造型图而隐藏身份来源", () => {
+  const f = fixture();
+  run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ provenance: { source: "shot-asset-mounting", createdAs: "draft" },
+    来源: "AI 从确认分镜推导", 一致性: "cross-shot", 一致性理由: "现场刚写完并与十年前旧纸对照的新纸" }), f.items[0]!.id);
+  assert.equal(mountedReconciliationCurrent(f.context), false);
+  const context = mountedReconciliationContext(f.shot.id, f.inventory, f.inventoryJobId)!;
+  assert.equal(context.candidates.find(item => item.itemId === f.items[0]!.id)!.registration.reason, "现场刚写完并与十年前旧纸对照的新纸");
+  assert.match(mountedReconciliationAuditRequest(context, f.proposal).prompt, /原登记用途/);
+});
+
+test("非法引文诊断指明具体道具和可见字段，不以泛化错误反复重写", () => {
+  const f = fixture(), proposal = structuredClone(f.proposal);
+  proposal.groups[0].quote = "桌面上已有刚写完的纸。";
+  assert.throws(() => parseMountedReconciliation(toJson(proposal), f.context), /苏昭宁刚写完的纸.*完整名称/u);
+  proposal.groups[0].quote = "苏昭宁刚写完的纸出现在摄影描述。";
+  assert.throws(() => parseMountedReconciliation(toJson(proposal), f.context), /苏昭宁刚写完的纸.*firstFrame.*description/u);
 });
 
 test("检查点 JSON 往返后仍可核验来源，不能因 SQLite 行原型丢失整理进度", () => {
@@ -89,7 +108,7 @@ test("独立审核后只整理本镜重复挂载，保留跨镜稳定 ID、所�
   assert.equal(spec.mountedReconciliationHistory.length, 1);
   assert.ok(shotSchedulingDependencies(f.shot.id).includes(`row:jobs:${proof.auditJobId}`));
 });
-for (const fault of ["unknown-id", "repeated-id", "missing-group", "missing-candidate", "dialogue-only", "wrong-keep", "distinct", "archived", "foreign"] as const)
+for (const fault of ["unknown-id", "repeated-id", "missing-group", "missing-candidate", "dialogue-only", "wrong-keep", "distinct", "archived", "foreign", "variant"] as const)
 test(`整理提案拒绝 ${fault}，无业务变化`, () => {
   const f = fixture(), proposal = structuredClone(f.proposal), context = structuredClone(f.context);
   if (fault === "unknown-id") proposal.groups[0].duplicateItemIds = ["unknown"];
@@ -101,6 +120,7 @@ test(`整理提案拒绝 ${fault}，无业务变化`, () => {
   if (fault === "distinct") context.candidates.find(item => item.itemId === f.items[0]!.id)!.distinctFrom = [f.items[2]!.entityName];
   if (fault === "archived") context.candidates[0]!.status = "archived";
   if (fault === "foreign") context.candidates[0]!.dramaId = "another-drama";
+  if (fault === "variant") context.candidates.find(item => item.itemId === f.items[2]!.id)!.variant = "B";
   const before = all("SELECT * FROM shot_asset_refs ORDER BY id");
   assert.throws(() => parseMountedReconciliation(toJson(proposal), context)); assert.deepEqual(all("SELECT * FROM shot_asset_refs ORDER BY id"), before);
 });
@@ -150,7 +170,7 @@ test("正常图片准备进度不撤销局部同一性；别名契约变化撤�
   const f = fixture(), proof = audited(f); applyMountedReconciliation(f.context, f.proposal, proof.proposalJobId, proof.auditJobId);
   recordAssetCoverageBasis(f.shot.id, "test");
   run("UPDATE asset_items SET status='approved',spec_json=? WHERE id=?", toJson({ aiDesignBrief: { prompt: "normal preparation" } }), f.items[0]!.id);
-  assert.equal(mountedReconciliationBindings(f.shot.id).length, 3); assert.equal(assetCoverageBasis(f.shot.id), "current");
+  assert.equal(mountedReconciliationBindings(f.shot.id).length, 2); assert.equal(assetCoverageBasis(f.shot.id), "current");
   run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { distinctFrom: [f.items[2]!.entityName] } }), f.items[0]!.id);
   assert.deepEqual(mountedReconciliationBindings(f.shot.id), []); assert.equal(assetCoverageBasis(f.shot.id), "stale");
 });
@@ -164,12 +184,32 @@ test("已撤挂草稿的人工身份修改也撤销证明，调度跟踪全部�
   assert.deepEqual(mountedReconciliationBindings(f.shot.id), []);
   assert.equal(assetCoverageBasis(f.shot.id), "stale");
 });
+
+for (const change of ["registration", "variant"] as const) test(`撤挂来源的 ${change} 变化撤销局部对应而不修改资产`, () => {
+  const f = fixture(), proof = audited(f);
+  applyMountedReconciliation(f.context, f.proposal, proof.proposalJobId, proof.auditJobId);
+  if (change === "variant") run("UPDATE asset_items SET variant='B' WHERE id=?", f.items[2]!.id);
+  else run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ 一致性理由: "这是另一张不同的纸，不是原来的现场新纸" }), f.items[2]!.id);
+  assert.deepEqual(mountedReconciliationBindings(f.shot.id), []);
+});
 for (const audit of [false, true]) test(`整理 ${audit ? "审核" : "提案"} 可带诊断修复且匹配原成功回执`, () => {
   const f = fixture(); let request = audit ? mountedReconciliationAuditRequest(f.context, f.proposal) : mountedReconciliationRequest(f.context);
   const diagnostic = assetOutputDiagnostic(request, f.context.signature, "invalid-original", "遗漏旧纸组", "{bad");
   request = assetOutputRepairRequest(request, diagnostic);
   const proposalJobId = job(f.shot.id, audit ? mountedReconciliationRequest(f.context) : request, f.proposal);
-  const report = { approved: true, reason: "独立具体核验身份", checks: f.proposal.groups.map((group: any) => ({ name: group.name, valid: true, evidence: "两纸来源、年代和持有人对应，和其他组为不同物件。" })) };
+  const report = { approved: true, reason: "独立具体核验身份", checks: f.proposal.groups.filter((group: any) => group.duplicateItemIds.length).map((group: any) => ({ name: group.name, valid: true, evidence: "两纸来源、年代和持有人对应，和其他组为不同物件。" })) };
   const auditJobId = job(f.shot.id, audit ? request : mountedReconciliationAuditRequest(f.context, f.proposal), report);
   assert.equal(applyMountedReconciliation(f.context, f.proposal, proposalJobId, auditJobId), 2);
+});
+
+test("只独立核验实际撤挂的两纸，不认证或重规划未改动的桌案", () => {
+  const f = fixture(), proof = audited(f), extra = structuredClone(proof.report);
+  assert.equal(proof.report.checks.length, 2);
+  extra.checks.push({ name: "桌案", valid: false, evidence: "原桌案来自其他场景，需要单独核对，不是重复挂载整理动作。" });
+  assert.throws(() => parseMountedReconciliationAudit(toJson(extra), f.context, f.proposal), /额外认证/u);
+  const table = getAssetItem(f.items[4]!.id), refs = listShotAssetRefs(f.shot.id).filter(ref => ref.itemId === table!.id);
+  applyMountedReconciliation(f.context, f.proposal, proof.proposalJobId, proof.auditJobId);
+  assert.deepEqual(getAssetItem(f.items[4]!.id), table);
+  assert.deepEqual(listShotAssetRefs(f.shot.id).filter(ref => ref.itemId === table!.id), refs);
+  assert.ok(mountedReconciliationBindings(f.shot.id).every(binding => binding.mention !== "桌案"));
 });
