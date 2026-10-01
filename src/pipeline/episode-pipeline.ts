@@ -63,6 +63,8 @@ import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
 import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts";
 import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
+import { assetOutputBaseRequest, assetOutputDiagnostic, assetOutputRepairRequest, MAX_ASSET_OUTPUT_REPAIRS,
+  type AssetOutputRepair } from "../assets/asset-discovery-output-repair.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
 import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scene-asset-binding.ts";
 import { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, needsMountedEvidenceAudit, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
@@ -252,7 +254,8 @@ type PipelineState = {
     contentAttemptsBefore: number; contentAttemptsAfter: number; resumedAt: string;
     originalError: { code: string; message: string; retryable?: boolean }; originalBlockedIssue?: RecoveryIssue }>;
   keyframeStrategyAudits?: Record<string, { proposalJobId: string; auditJobId: string; report: StrategyAuditReport }>;
-  assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string };
+  assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string;
+    outputRepair?: AssetOutputRepair };
   mountedEvidenceScopeUpgrade?: { fromJobId: string; toJobId: string; upgradedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
@@ -1976,6 +1979,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   }
   if (execution.job.status !== "succeeded") throw new PipelineApiError(execution.job.error?.code ?? "ASSET_DISCOVERY_FAILED",
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
+  const receiptRequest = assetOutputBaseRequest(execution.request);
+  if (!receiptRequest) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产报告修复回执的原请求或诊断封装不匹配，保留原检查点", false);
   if (!pending.proposal) {
     const originalInput = assetDiscoveryReceiptInput(execution.request, currentInput);
     if (!originalInput) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
@@ -2000,7 +2005,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     || execution.request.options?.taskRole !== expectedRequest.options?.taskRole
     || (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
       ? !mountedEvidenceAuditReceiptMatches(execution.request, pending.input, pending.proposal)
-      : execution.request.prompt !== expectedRequest.prompt)
+      : receiptRequest.prompt !== expectedRequest.prompt)
     || toJson(execution.request.referenceImages ?? []) !== toJson(expectedRequest.referenceImages ?? []))
     throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
   if (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
@@ -2015,30 +2020,9 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
       updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state, activeRecoveryKey: undefined,
         mountedEvidenceScopeUpgrade: { fromJobId: execution.job.id, toJobId: created.job.id, upgradedAt: nowIso() },
-        assetDiscovery: { ...pending, invalidJobId: undefined } },
+        assetDiscovery: { ...pending, invalidJobId: undefined, outputRepair: undefined } },
         message: `${shot.code} 原出场审核与图片准备职责已分离，正在按原剧情重新独立核验；原否决保留，尚未批准资产` });
       return;
-    }
-  }
-  if (pending.invalidJobId === execution.job.id) {
-    // A syntactically invalid success is retried as text, without falsifying the job's status.
-    const issue = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
-    // Reparse old successful text with the current validator first. A newly
-    // supported short-name proposal still needs its own independent audit.
-    let recoverable = false;
-    if (!pending.proposal && execution.job.output?.kind === "text") {
-      try { parseAssetDiscovery(execution.job.output.text ?? "", currentInput, true); recoverable = true; } catch { /* retry below */ }
-    }
-    if (!recoverable) {
-      if (!issue || !recoveryDue(issue, row.run_id)) return;
-      const retry = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
-        profileId: execution.job.profileId, request: assetDiscoveryRetryRequest(execution.request), retryOfJobId: execution.job.id,
-        idempotencyKey: `asset-discovery-retry:${row.run_id}:${execution.job.id}:${issue.attempts.technical}` });
-      if (!retry.ok) throw new PipelineApiError(retry.error.code, retry.error.message);
-      // Leave the issue unresolved, but release the old backoff pointer so a
-      // failure of this new attempt is observed once rather than replayed silently.
-      updatePipeline(row, { activeJobId: retry.job.id, state: { ...state, activeRecoveryKey: undefined,
-        assetDiscovery: { ...pending, invalidJobId: undefined } }, message: "原资产缺口分析进入文字技术重试，不新增资产或付费生图" }); return;
     }
   }
   let report: AssetDiscoveryReport;
@@ -2062,8 +2046,46 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     } else report = parseAssetDiscovery(raw, currentInput, true);
   }
   catch (error) {
-    updatePipeline(row, { state: { ...state, assetDiscovery: { ...pending, invalidJobId: execution.job.id } } });
-    throw new PipelineApiError("ASSET_DISCOVERY_INVALID", error instanceof Error ? error.message : String(error), true);
+    const message = error instanceof Error ? error.message : String(error);
+    const diagnostic = assetOutputDiagnostic(execution.request, pending.input.inputSignature, execution.job.id,
+      message, execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "");
+    if (diagnostic.attempt >= MAX_ASSET_OUTPUT_REPAIRS) {
+      updatePipeline(row, { state: { ...state, assetDiscovery: { ...pending,
+        invalidJobId: execution.job.id, outputRepair: diagnostic } } });
+      throw new PipelineApiError("ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED",
+        `${shot.code} 资产文字报告已带具体诊断修复 ${MAX_ASSET_OUTPUT_REPAIRS} 次，仍未满足原来源/输出校验：${message}。原回执、剧情、提案及资产均保留，未跳过或生成；请核对来源或当前方案后仅继续此镜。`, false);
+    }
+    if (pending.invalidJobId === execution.job.id) {
+      // Reparse first on every eligible tick: a newly supported original receipt
+      // may now validate. Otherwise send the current exact error, not the same prompt.
+      const key = retryKeyFor(row.stage, "asset-discovery", shot.id);
+      const issue = state.recoveryIssues?.[key];
+      if (!issue) {
+        // Old checkpoints can retain invalidJobId but lose the wait pointer.
+        // Restore a genuine failure observation instead of spinning forever.
+        updatePipeline(row, { state: { ...state, assetDiscovery: { ...pending, outputRepair: diagnostic } } });
+        throw new PipelineApiError("ASSET_DISCOVERY_INVALID", message, true);
+      }
+      if (issue.category !== "technical" || issue.runId !== row.run_id
+        || issue.inputVersion !== pending.input.inputSignature)
+        throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产文字修复等待记录不属于当前原输入；保留检查点", false);
+      if (!recoveryDue(issue, row.run_id)) return;
+      const retry = createJob({ capability: "text", targetType: "shot", targetId: shot.id,
+        profileId: execution.job.profileId, request: assetOutputRepairRequest(execution.request, diagnostic), retryOfJobId: execution.job.id,
+        idempotencyKey: `asset-discovery-output-repair:${row.run_id}:${execution.job.id}:${diagnostic.attempt + 1}` });
+      if (!retry.ok) throw new PipelineApiError(retry.error.code, retry.error.message);
+      updatePipeline(row, { activeJobId: retry.job.id, state: { ...state, activeRecoveryKey: undefined,
+        assetDiscovery: { ...pending, invalidJobId: undefined, outputRepair: diagnostic } },
+        message: `${shot.code} 原资产文字报告按具体校验诊断修复 ${diagnostic.attempt + 1}/${MAX_ASSET_OUTPUT_REPAIRS}，不改剧情、不新增资产或付费生成` });
+      return;
+    }
+    updatePipeline(row, { state: { ...state, assetDiscovery: { ...pending, invalidJobId: execution.job.id, outputRepair: diagnostic } } });
+    throw new PipelineApiError("ASSET_DISCOVERY_INVALID", message, true);
+  }
+  if (pending.invalidJobId || pending.outputRepair) {
+    pending = { ...pending, invalidJobId: undefined, outputRepair: undefined };
+    state = { ...state, assetDiscovery: pending };
+    updatePipeline(row, { state }); row = reloadPipeline(row)!;
   }
   // Legacy retries cleared activeRecoveryKey prematurely. Locate only this exact
   // step/input/run, and resolve only after the original request's report validates.
@@ -5079,6 +5101,11 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
 
     const failedJob = latest.active_job_id ? getJobExecution(latest.active_job_id) : undefined;
     const retryable = error instanceof PipelineApiError ? error.retryable : undefined;
+    if (code === "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED") {
+      updatePipeline(latest, { status: "attention", error: { code, message },
+        message: `${label} 文字报告有界修复仍无有效依据，原检查点和候选保留；未转图片重画或跳过：${message}` });
+      return { did: true, pipelineId: latest.id, detail: "asset output repair exhausted" };
+    }
     if (configurationError || ["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(code)) {
       updatePipeline(latest, { status: "attention", error: { code, message },
         message: `${label} 运行配置不可用；原任务、资产候选和检查点保留。修复运行时后从此处继续，不改资产设计、不重复生图：${message}` });

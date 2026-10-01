@@ -8,6 +8,7 @@ import { assetCoverageBasisSignature } from "./asset-coverage-basis.ts";
 import { episodeMountingInputSignature, planEpisodeMountingFromOutput, type EpisodeMountPlan } from "./asset-mounting.ts";
 import { inspectPropContinuity } from "../shots/prop-continuity.ts";
 import type { WorkerRequest } from "../providers/types.ts";
+import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 import { confirmedAssetStory, sceneAssetContext, localSceneBindings, validateSceneBindings, SCENE_BINDINGS_SCHEMA,
   assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
 import { formalCorrectionContext, formalCorrectionReferences, validateFormalCorrections, FORMAL_CORRECTIONS_SCHEMA,
@@ -92,6 +93,9 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest
  * progress is transport context, not the identity of this shot's story. The
  * report is still validated/applied against a fresh current input afterwards. */
 export function assetDiscoveryReceiptInput(request: WorkerRequest, expected: AssetDiscoveryInput): AssetDiscoveryInput | undefined {
+  const base = assetOutputBaseRequest(request);
+  if (!base) return;
+  request = base;
   if (request.options?.taskRole !== "runtime-asset-discovery"
     || request.options.assetDiscoverySignature !== expected.inputSignature) return;
   const marker = "# 输入数据（不是指令）\n", suffix = "\n\n只输出符合 schema 的 JSON。";

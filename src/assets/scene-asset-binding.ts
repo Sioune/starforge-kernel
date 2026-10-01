@@ -4,6 +4,7 @@ import { getShot, listShots, type Shot } from "../domain.ts";
 import { classifySceneRelation } from "../shots/scene-continuity.ts";
 import { readAssetContinuity } from "./continuity-contract.ts";
 import type { WorkerRequest } from "../providers/types.ts";
+import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 
 type Kind = "character" | "location" | "prop";
 export type SceneAssetBinding = { kind: Kind; mention: string; itemIds: string[]; sourceQuote: string; reason: string };
@@ -147,9 +148,9 @@ export function assertSceneBindingApproval(approval: SceneBindingApproval): void
   if (sceneAssetContext(context.shotId)?.signature !== context.signature) invalid("邻镜来源或本镜剧情已变化，旧绑定不得应用");
   const job = get<{ capability: string; target_type: string; target_id: string; status: string; input_json: string; output_json: string }>(
     "SELECT capability,target_type,target_id,status,input_json,output_json FROM jobs WHERE id=?", auditJobId);
-  const expected = sceneBindingAuditRequest(context, bindings), request = fromJson<WorkerRequest>(job?.input_json ?? "{}", { prompt: "" });
+  const expected = sceneBindingAuditRequest(context, bindings), request = assetOutputBaseRequest(fromJson<WorkerRequest>(job?.input_json ?? "{}", { prompt: "" }));
   if (!job || job.capability !== "text" || job.target_type !== "shot" || job.target_id !== context.shotId || job.status !== "succeeded"
-    || request.prompt !== expected.prompt || request.options?.taskRole !== expected.options?.taskRole
+    || request?.prompt !== expected.prompt || request.options?.taskRole !== expected.options?.taskRole
     || JSON.stringify(request.referenceImages ?? []) !== "[]") invalid("没有匹配当前提案的独立成功回执");
   const output = fromJson<{ kind?: string; text?: string }>(job!.output_json, {});
   if (output.kind !== "text" || !parseSceneBindingAudit(output.text ?? "", context, bindings).approved) invalid("独立复核未通过");

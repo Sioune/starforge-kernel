@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { WorkerRequest } from "../providers/types.ts";
+import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 import { parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryReport } from "./runtime-asset-discovery.ts";
 
 /** Separate text receipt for current-shot canonical names quoted as short mentions.
@@ -65,6 +66,9 @@ export function mountedEvidenceAuditRequest(input: AssetDiscoveryInput, proposal
 }
 
 export function mountedEvidenceAuditReceiptMatches(request: WorkerRequest, input: AssetDiscoveryInput, proposal: AssetDiscoveryReport): boolean {
+  const base = assetOutputBaseRequest(request);
+  if (!base) return false;
+  request = base;
   const version = request.options?.mountedEvidenceAuditVersion ?? 1;
   if (version !== 1 && version !== 2) return false;
   try {

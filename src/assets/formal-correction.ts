@@ -7,6 +7,7 @@ import { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } from "./shot-r
 import { assetVisualNotes, buildAssetReviewContract } from "./asset-review-contract.ts";
 import { assetReviewContext } from "./brief-writer.ts";
 import type { WorkerRequest } from "../providers/types.ts";
+import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 
 export type FormalCorrection = { itemId: string; assetId: string; ruleId: "IDENTITY" | "ASSET_FORM" | "ASSET_SCOPE";
   quote: string; location: string; observation: string; instruction: string };
@@ -114,7 +115,7 @@ export function applyFormalCorrections(shotId: string, context: FormalContext, c
     return invalid("纠形期间原资产、挂载或文件已变化，不能套用旧修订");
   const job = get<{ status: string; output_json: string; input_json: string; target_id: string; target_type: string; capability: string;
     profile_snapshot_json: string }>("SELECT status,output_json,input_json,target_id,target_type,capability,profile_snapshot_json FROM jobs WHERE id=?", auditJobId);
-  const request = job && fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+  const request = job && assetOutputBaseRequest(fromJson<WorkerRequest>(job.input_json, { prompt: "" }));
   const expected = formalCorrectionAuditRequest(context, corrections);
   if (!job || job.status !== "succeeded" || job.target_id !== shotId
     || job.target_type !== "shot" || job.capability !== "text"

@@ -79,6 +79,104 @@ function due(row: ReturnType<typeof checkpoint>) {
 function count(shotId: string, capability = "text") {
   return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
 }
+function requestOf(id: string) { return JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", id)!.input_json); }
+
+test("原资产报告错误反馈持久传入下一轮；成功才清除，不改原回执", async () => {
+  const f = fixture("清禾", true); await step(); let row = checkpoint(f.episode.id);
+  const originalId = row.active_job_id, originalRequest = requestOf(originalId);
+  const wrong = report(f.name, "确认分镜不存在的逐字引文");
+  finish(originalId, wrong); const receipt = get("SELECT * FROM jobs WHERE id=?", originalId);
+  await step(); row = checkpoint(f.episode.id);
+  assert.ok(row.state.assetDiscovery.outputRepair.diagnostic);
+  assert.ok(row.state.assetDiscovery.outputRepair.rejectedText.includes("不存在的逐字引文"));
+  await step(); assert.equal(count(f.shot.id), 1, "退避中不派发");
+  due(row); await step(); row = checkpoint(f.episode.id);
+  const corrected = requestOf(row.active_job_id);
+  assert.equal(corrected.options.assetDiscoveryOutputRepair.attempt, 1);
+  assert.ok(corrected.prompt.startsWith(originalRequest.prompt));
+  assert.ok(corrected.prompt.includes(row.state.assetDiscovery.outputRepair.diagnostic));
+  assert.deepEqual(corrected.referenceImages, originalRequest.referenceImages);
+  assert.deepEqual(corrected.options.codexOutputSchema, originalRequest.options.codexOutputSchema);
+  assert.deepEqual(corrected.options.pipelineOwner, originalRequest.options.pipelineOwner);
+  assert.equal(get<any>("SELECT profile_id FROM jobs WHERE id=?", row.active_job_id).profile_id, "text-codex-local");
+  finish(row.active_job_id, report(f.name, f.prompt)); await step();
+  row = checkpoint(f.episode.id); assert.equal(row.stage, "prepare-assets");
+  assert.equal(row.state.assetDiscovery, undefined); assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", originalId), receipt);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
+test("无效文字报告最多三次带反馈修复；保留原镜而不是跳过或付费重画", async () => {
+  const f = fixture(); await step(); let row = checkpoint(f.episode.id);
+  const runId = row.run_id;
+  for (let attempt = 0; attempt <= 3; attempt++) {
+    finish(row.active_job_id, "{truncated"); await step(); row = checkpoint(f.episode.id);
+    assert.equal(row.run_id, runId); assert.equal(row.state.assetDiscovery.outputRepair.attempt, attempt);
+    if (attempt < 3) { due(row); await step(); row = checkpoint(f.episode.id); }
+  }
+  assert.equal(row.status, "attention"); assert.match(row.error_json, /ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED/u);
+  assert.equal(row.state.skippedTasks, undefined); assert.equal(row.state.retryAttempts, undefined);
+  assert.equal(row.state.keyframeBlocks, undefined); assert.equal(row.state.assetDiscovery.invalidJobId, row.active_job_id);
+  assert.equal(count(f.shot.id), 4); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 0);
+  const final = get(`SELECT * FROM ${row.table} WHERE id=?`, row.id); await step(); await step();
+  assert.deepEqual(get(`SELECT * FROM ${row.table} WHERE id=?`, row.id), final); assert.equal(count(f.shot.id), 4);
+});
+
+for (const lost of ["pointer", "issue"] as const) test(`旧 invalid 回执丢失 ${lost} 后仍接回原诊断，不空循环`, async () => {
+  const f = fixture(); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, "{truncated"); await step(); row = checkpoint(f.episode.id);
+  due(row); row = checkpoint(f.episode.id);
+  delete row.state.activeRecoveryKey;
+  if (lost === "issue") delete row.state.recoveryIssues;
+  delete row.state.assetDiscovery.outputRepair;
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`, toJson(row.state), row.id);
+  await step(); row = checkpoint(f.episode.id);
+  if (lost === "issue") {
+    assert.equal(count(f.shot.id), 1); assert.ok(row.state.activeRecoveryKey); due(row); await step(); row = checkpoint(f.episode.id);
+  }
+  assert.equal(count(f.shot.id), 2);
+  assert.equal(requestOf(row.active_job_id).options.assetDiscoveryOutputRepair.attempt, 1);
+  assert.ok(requestOf(row.active_job_id).prompt.includes("{truncated"));
+  assert.equal(count(f.shot.id, "image"), 0);
+});
+
+test("格式修复后的网络超时保留诊断和次数；技术重试不多消耗格式预算", async () => {
+  const f = fixture("清禾", true); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, "{truncated"); await step(); row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  const repairRequest = requestOf(row.active_job_id);
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", retryable: true, message: "连接超时" }), row.active_job_id);
+  await step(); row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  const replay = requestOf(row.active_job_id);
+  assert.equal(replay.prompt, repairRequest.prompt);
+  assert.deepEqual(replay.options.assetDiscoveryOutputRepair, repairRequest.options.assetDiscoveryOutputRepair);
+  assert.equal(replay.options.assetDiscoveryOutputRepair.attempt, 1);
+  finish(row.active_job_id, report(f.name, f.prompt)); await step(); assert.equal(checkpoint(f.episode.id).stage, "prepare-assets");
+});
+
+for (const change of ["pause", "cancel", "story"] as const)
+test(`输出修复派发前 ${change} 不应用旧报告或产生图片`, async () => {
+  const f = fixture(); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, "{truncated"); await step(); row = checkpoint(f.episode.id); due(row);
+  if (change === "pause") pauseEpisodePipeline(f.episode.id);
+  if (change === "cancel") cancelEpisodePipeline(f.episode.id);
+  if (change === "story") run("UPDATE shots SET prompt='无人新房间' WHERE id=?", f.shot.id);
+  await step(); assert.equal(count(f.shot.id), 1); assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  if (change === "story") assert.equal(checkpoint(f.episode.id).state.assetDiscovery, undefined);
+});
+
+test("两部剧的输出修复分别携带各自错误和原归属，另一镜照常推进", async () => {
+  const a = fixture("清禾", true), b = fixture("小满", true); await step();
+  const firstA = checkpoint(a.episode.id), firstB = checkpoint(b.episode.id);
+  finish(firstA.active_job_id, "A-bad-json"); finish(firstB.active_job_id, report(b.name, b.prompt)); await step();
+  let row = checkpoint(a.episode.id); assert.equal(checkpoint(b.episode.id).stage, "prepare-assets");
+  due(row); await step(); row = checkpoint(a.episode.id);
+  const request = requestOf(row.active_job_id);
+  assert.equal(request.options.assetDiscoveryOutputRepair.sourceJobId, firstA.active_job_id);
+  assert.ok(request.prompt.includes("A-bad-json"));
+  assert.deepEqual(request.options.pipelineOwner, requestOf(firstA.active_job_id).options.pipelineOwner);
+  assert.equal(request.options.pipelineOwner.pipelineId, firstA.parent_pipeline_id);
+});
 
 test("资产分析原请求可跨无关库进度和本镜准备进度复用，但不丢失原快照", () => {
   const f = fixture("清禾", true);
@@ -223,6 +321,26 @@ function loglinePropFixture() {
     entities: [{ kind: "prop" as const, name: item.entityName, quote: logline, visual: "匣内厚账被取出展开", reason: "本镜账目反转" }] };
   return { ...f, item, proposal };
 }
+
+for (const approved of [true, false]) test(`出场复核额外项带具体名单反馈；真实 ${approved ? "通过" : "否决"} 不伪造结论`, async () => {
+  const f = loglinePropFixture(); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id);
+  const audit = { approved, reason: approved ? "厚账同一实体" : "原实体用途证据不足", checks: [
+    { kind: "prop", name: f.item.entityName, valid: approved, evidence: "匣内厚账取出展开，对应本镜账本" }] };
+  const invalidId = row.active_job_id;
+  finish(invalidId, { ...audit, checks: [...audit.checks, { kind: "prop", name: "御前案", valid: false, evidence: "错误额外项" }] });
+  const invalidReceipt = get("SELECT * FROM jobs WHERE id=?", invalidId);
+  await step(); row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  const request = requestOf(row.active_job_id);
+  assert.equal(request.options.taskRole, "mounted-asset-evidence-audit");
+  assert.match(request.options.assetDiscoveryOutputRepair.diagnostic, /御前案/u);
+  assert.equal(mountedEvidenceAuditReceiptMatches(request, row.state.assetDiscovery.input, f.proposal), true);
+  finish(row.active_job_id, audit); await step(); row = checkpoint(f.episode.id);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.item.id), approved);
+  assert.equal(row.status, approved ? "running" : "attention");
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", invalidId), invalidReceipt);
+  assert.equal(getAssetItem(f.item.id)!.status, "draft"); assert.equal(count(f.shot.id, "image"), 0);
+});
 
 test("挂载出场核验只传身份来源，不把草稿或图片未就绪作为身份前置；名单受严格格式约束", () => {
   const f = loglinePropFixture(),input = assetDiscoveryInput(f.shot.id, "资产覆盖", "inventory");
@@ -656,6 +774,17 @@ async function scenePipelineFixture(shortSource = false) {
     checks: [{ kind: "location", mention: "空地", valid: approved, evidence: "均在客舱中，林见星面对段魁、石砾在她侧前半步，位置关系未改变。" }] });
   return { ...f, previous, item, own, proposal, pending, audit, sourceJobId: row.active_job_id };
 }
+
+test("邻镜绑定复核格式修复仍通过原子来源闸门；只复用原 ID", async () => {
+  const f = await scenePipelineFixture(); const invalidId = f.pending.active_job_id;
+  finish(invalidId, "truncated-scene-audit"); await step(); let row = f.own(); due(row); await step(); row = f.own();
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "scene-asset-binding-audit");
+  assert.ok(requestOf(row.active_job_id).prompt.includes("truncated-scene-audit"));
+  finish(row.active_job_id, f.audit()); await step(); row = f.own();
+  assert.equal(row.stage, "prepare-assets"); assert.equal(listShotAssetRefs(f.shot.id)[0]!.itemId, f.item.id);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1); assert.equal(count(f.shot.id, "image"), 0);
+  assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", invalidId).status, "succeeded");
+});
 test("流水线局部绑定审核超时接回同一提案，通过后原 ID 挂载并进入准备，不重复造资产", async () => {
   const f = await scenePipelineFixture();
   assert.equal(listShotAssetRefs(f.shot.id).length, 0); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
