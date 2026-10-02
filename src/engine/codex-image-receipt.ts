@@ -10,6 +10,7 @@ import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refus
 import { codexConfigurationError } from "../providers/codex-output-schema.ts";
 import { codexImageRuntimeOptions } from "../providers/codex-text-runtime.ts";
 import { nativeCodexImageEvidence } from "../providers/codex-native-image-evidence.ts";
+import { codexReconnectNotice, codexDiagnosticMessage } from "../providers/codex-stream-status.ts";
 import { probeOriginalCodexThread, type OriginalThreadEvidence } from "../providers/codex-thread-read.ts";
 import { assetPath, imageSize, mimeForPath, saveBytes, sha256Hex } from "../providers/adapters/shared.ts";
 
@@ -18,6 +19,7 @@ type Receipt = {
   tool_completed: number; turn_completed: number; blocked_reason: string | null; output_json: string | null;
   tool_started: number; turn_status: string | null; terminal_error: string | null;
   runtime_key: string | null; requested_model: string | null; probe_at: number | null;
+  execution_error: string | null; last_stream_error: string | null; reconnect_count: number;
 };
 export type CodexImageReceiptHandle = { jobId: string; attempt: number };
 export type CodexThreadProbe = typeof probeOriginalCodexThread;
@@ -32,7 +34,8 @@ export function ensureCodexImageReceiptSchema(): void {
   )`);
   const columns = new Set((db.prepare("PRAGMA table_info(codex_image_receipts)").all() as { name: string }[]).map(row => row.name));
   for (const [name, definition] of Object.entries({ tool_started: "INTEGER NOT NULL DEFAULT 0", turn_status: "TEXT",
-    terminal_error: "TEXT", runtime_key: "TEXT", requested_model: "TEXT", probe_at: "INTEGER" })) {
+    terminal_error: "TEXT", runtime_key: "TEXT", requested_model: "TEXT", probe_at: "INTEGER",
+    execution_error: "TEXT", last_stream_error: "TEXT", reconnect_count: "INTEGER NOT NULL DEFAULT 0" })) {
     if (!columns.has(name)) db.exec(`ALTER TABLE codex_image_receipts ADD COLUMN ${name} ${definition}`);
   }
   initialized = true;
@@ -85,7 +88,7 @@ export function recordCodexImageEvent(handle: CodexImageReceiptHandle | null, ev
       event.thread_id, Date.now(), handle.jobId, handle.attempt);
   }
   if (["item.started", "item.updated", "item.completed"].includes(event.type) && "item" in event
-    && !["agent_message", "reasoning", "todo_list"].includes(event.item.type)) {
+    && !["agent_message", "reasoning", "todo_list", "error", "user_message", "userMessage", "plan"].includes(event.item.type)) {
     run("UPDATE codex_image_receipts SET tool_started=1,updated_at=? WHERE job_id=? AND attempt=?",
       Date.now(), handle.jobId, handle.attempt);
     const nativeFailure = nativeCodexImageEvidence(event.item)?.blockedReason;
@@ -113,6 +116,21 @@ export function recordCodexImageEvent(handle: CodexImageReceiptHandle | null, ev
     Date.now(), handle.jobId, handle.attempt);
   if (event.type === "turn.failed") run("UPDATE codex_image_receipts SET turn_status='failed',terminal_error=?,updated_at=? WHERE job_id=? AND attempt=?",
     event.error.message, Date.now(), handle.jobId, handle.attempt);
+  let streamMessage: string | undefined;
+  if (event.type === "error") streamMessage = event.message;
+  else if (event.type === "item.completed" && event.item.type === "error") streamMessage = event.item.message;
+  if (streamMessage !== undefined) {
+    const message = codexDiagnosticMessage(streamMessage);
+    run("UPDATE codex_image_receipts SET last_stream_error=?,reconnect_count=reconnect_count+?,updated_at=? WHERE job_id=? AND attempt=?",
+      message, Number(Boolean(codexReconnectNotice(message))), Date.now(), handle.jobId, handle.attempt);
+  }
+}
+
+/** Keep the actual exit reason separate from a metadata probe's terminal status. */
+export function recordCodexImageExecutionError(handle: CodexImageReceiptHandle | null, error: unknown): void {
+  if (!handle) return;
+  run("UPDATE codex_image_receipts SET execution_error=?,updated_at=? WHERE job_id=? AND attempt=?",
+    codexDiagnosticMessage(error), Date.now(), handle.jobId, handle.attempt);
 }
 
 export function recordCodexImageRefusal(handle: CodexImageReceiptHandle | null, message: string): void {
@@ -209,7 +227,8 @@ export async function inspectOriginalCodexImageState(ctx: AdapterContext,
     return unresolved("CODEX_IMAGE_ORIGINAL_FAILED", `原生图线程已明确失败；不能继续当作平台生成中或重复付费。原错误：${row.terminal_error ?? "没有成功产物证据"}`);
   }
   if (row.turn_status === "interrupted") return unresolved("CODEX_IMAGE_ORIGINAL_INTERRUPTED",
-    "原生图线程已经中断，尚无可核验的完成回执；未重新付费提交。请核对原线程产物或上传原文件后继续。");
+    `原生图线程已经中断，尚无可核验的完成回执；未重新付费提交。${row.execution_error || row.last_stream_error
+      ? `原执行原因：${row.execution_error || row.last_stream_error}。` : ""}请核对原线程产物或上传原文件后继续。`);
   return unresolved("CODEX_IMAGE_RECOVERY_PENDING", "原生图调用已有回执，但没有图像工具/本轮完成证据；仅等待核对原线程，不自动重新付费。");
 }
 

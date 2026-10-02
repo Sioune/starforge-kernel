@@ -133,6 +133,52 @@ test("输入变更、无效图片和取消任务不能被回执恢复掩盖", as
   assert.equal(recoverInterruptedLocalJobs(), 0); forbidGeneration(); assert.equal((await tick()).did, false);
 });
 
+test("原生图 CLI 重连提示不截断同一生成；非致命 error 项不记成工具，原回执完成后仅登记一次", async () => {
+  const f=fixture();let submissions=0,continued=false;
+  Codex.prototype.startThread=()=>{submissions++;return {id:f.thread,runStreamed:async()=>({events:(async function*(){
+    yield {type:"thread.started",thread_id:f.thread} as ThreadEvent;
+    yield {type:"item.completed",item:{id:"warning",type:"error",message:"MCP optional startup warning"}} as ThreadEvent;
+    assert.equal(get<{tool_started:number}>("SELECT tool_started FROM codex_image_receipts WHERE job_id=?",f.id)?.tool_started,0);
+    yield {type:"error",message:"Reconnecting... 2/5 (request timed out)"} as ThreadEvent;
+    continued=true;generated(f.thread);yield completedTool();
+    yield {type:"turn.completed",usage:{input_tokens:1,cached_input_tokens:0,output_tokens:1}} as ThreadEvent;
+  })()})} as unknown as ReturnType<typeof originalStart>;};
+  const result=await runCodexImageAgent(f.context,f.request);
+  assert.ok(result.ok);assert(continued);assert.equal(submissions,1);
+  const receipt=get<{reconnect_count:number;execution_error:string|null;turn_completed:number}>("SELECT * FROM codex_image_receipts WHERE job_id=?",f.id)!;
+  assert.equal(receipt.reconnect_count,1);assert.equal(receipt.execution_error,null);assert.equal(receipt.turn_completed,1);
+  forbidGeneration();assert.ok((await runCodexImageAgent({...f.context,jobAttempt:2},f.request)).ok);
+});
+
+test("重连最终失败保留真实原因；原线程 interrupted 不覆盖诊断，不再付费提交",async()=>{
+  const f=fixture();let submissions=0;
+  Codex.prototype.startThread=()=>{submissions++;return {id:f.thread,runStreamed:async()=>({events:(async function*(){
+    yield {type:"thread.started",thread_id:f.thread} as ThreadEvent;
+    yield {type:"error",message:"Reconnecting... 5/5 (request timed out)"} as ThreadEvent;
+    throw new Error("Codex Exec exited with code 1: response stream failed after retries");
+  })()})} as unknown as ReturnType<typeof originalStart>;};
+  const probe=async()=>({threadId:f.thread,status:"interrupted" as const,toolStarted:false,imageToolCompleted:false});
+  const result=await runCodexImageAgent(f.context,f.request,probe);
+  assert.equal(result.ok,false);if(!result.ok){assert.equal(result.error.code,"CODEX_IMAGE_ORIGINAL_INTERRUPTED");assert.match(result.error.message,/response stream failed after retries/);}
+  const receipt=get<{execution_error:string;tool_started:number}>("SELECT * FROM codex_image_receipts WHERE job_id=?",f.id)!;
+  assert.match(receipt.execution_error,/response stream failed/);assert.equal(receipt.tool_started,0);
+  forbidGeneration();const again=await runCodexImageAgent({...f.context,jobAttempt:2},f.request,probe);assert.equal(again.ok,false);assert.equal(submissions,1);
+});
+
+test("真正错误不冒充重连，流没有完成证据也不因残留文件误登记成功",async()=>{
+  for(const fatal of [true,false]){
+    const f=fixture();let resumed=false;
+    Codex.prototype.startThread=()=>({id:f.thread,runStreamed:async()=>({events:(async function*(){
+      yield {type:"thread.started",thread_id:f.thread} as ThreadEvent;
+      generated(f.thread);
+      yield {type:"error",message:fatal?"Unauthorized: login required":"Reconnecting... 1/5 (request timed out)"} as ThreadEvent;
+      resumed=true;
+    })()})} as unknown as ReturnType<typeof originalStart>);
+    const result=await runCodexImageAgent(f.context,f.request,async()=>null);
+    assert.equal(result.ok,false);assert.equal(resumed,!fatal);assert.equal(all("SELECT id FROM assets WHERE job_id=?",f.id).length,0);
+  }
+});
+
 test("stream 首个 thread.started 即持久关联；工具完成后的连接中断直接回收原图", async () => {
   const f = fixture(); let submissions = 0;
   Codex.prototype.startThread = function () {

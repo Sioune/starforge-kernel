@@ -2,6 +2,7 @@ import { Codex, type ModelReasoningEffort, type UserInput } from "@openai/codex-
 import { ROOT } from "../../db.ts";
 import { codexOutputSchemaIssues, codexRunError } from "../codex-output-schema.ts";
 import { codexTextRuntimeOptions } from "../codex-text-runtime.ts";
+import { codexRuntimeEnv } from "../codex-runtime-env.ts";
 import type {
   AdapterContext,
   AdapterResult,
@@ -61,7 +62,7 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
 
   try {
     const runtime = codexTextRuntimeOptions(ctx.profile.config);
-    const codex = new Codex(runtime);
+    const codex = new Codex({ ...runtime, env: codexRuntimeEnv() });
     const thread = codex.startThread({
       ...(model ? { model } : {}),
       ...(effort ? { modelReasoningEffort: effort } : {}),

@@ -1,6 +1,8 @@
 import { Codex, type ModelReasoningEffort, type UserInput, type Usage } from "@openai/codex-sdk";
 import { isSelfHarmExecutionImageRefusal, missingCodexImageError } from "../image-safety-refusal.ts";
 import { codexRunError } from "../codex-output-schema.ts";
+import { codexReconnectNotice } from "../codex-stream-status.ts";
+import { codexRuntimeEnv } from "../codex-runtime-env.ts";
 import { codexImageRuntimeOptions } from "../codex-text-runtime.ts";
 import { probeOriginalCodexThread } from "../codex-thread-read.ts";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
@@ -22,6 +24,7 @@ import { captureObservedProcess } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
 import { beginCodexImageReceipt, recoverCodexImageOutput, recordCodexImageEvent,
   recordCodexImageRefusal, recordCodexImageOutput, codexImageReceiptBlock, codexImageUnsubmittedRetry,
+  recordCodexImageExecutionError,
   type CodexImageReceiptHandle, type CodexThreadProbe } from "../../engine/codex-image-receipt.ts";
 
 const EFFORTS = new Set<ModelReasoningEffort>([
@@ -281,7 +284,7 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
   let receipt: CodexImageReceiptHandle | null = null;
   try {
     receipt = beginCodexImageReceipt(ctx, request, model);
-    const codex = new Codex({ ...runtime, config: { features: { image_generation: true } } });
+    const codex = new Codex({ ...runtime, env: codexRuntimeEnv(), config: { features: { image_generation: true } } });
     const thread = codex.startThread({
       ...(model ? { model } : {}),
       ...(effort ? { modelReasoningEffort: effort } : {}),
@@ -293,16 +296,25 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
       skipGitRepoCheck: true,
     });
     const streamed = await thread.runStreamed(input, { signal: ctx.signal });
-    let finalResponse = "", usage: Usage | null = null;
+    let finalResponse = "", usage: Usage | null = null, turnCompleted = false;
     for await (const event of streamed.events) {
       recordCodexImageEvent(receipt, event);
       if (event.type === "item.completed" && event.item.type === "agent_message") finalResponse = event.item.text;
-      if (event.type === "turn.completed") usage = event.usage;
+      if (event.type === "turn.completed") { usage = event.usage; turnCompleted = true; }
       if (event.type === "turn.failed") throw new Error(event.error.message);
-      if (event.type === "error") throw new Error(event.message);
+      if (event.type === "error") {
+        const reconnect = codexReconnectNotice(event.message);
+        if (!reconnect) throw new Error(event.message);
+        ctx.log(`Codex 原生图连接重试 ${reconnect.attempt}/${reconnect.total}；保持原线程，不重新提交生图`);
+      }
     }
     const blocked = codexImageReceiptBlock(receipt);
     if (blocked) return blocked;
+    if (!turnCompleted) {
+      recordCodexImageExecutionError(receipt, "Codex stream ended before turn.completed; collect original evidence only");
+      return await recoverCodexImageOutput(ctx, request, probe) ?? { ok: false, error: {
+        code: "CODEX_IMAGE_INCOMPLETE_TURN", message: "原生图流结束但没有完成回执；仅核对原产物，不重新提交", retryable: false } };
+    }
     const threadId = thread.id;
     if (!threadId) {
       return { ok: false, error: { code: "CODEX_IMAGE_THREAD_MISSING", message: "Codex 生图任务没有返回线程 ID" } };
@@ -347,6 +359,7 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
     recordCodexImageOutput(receipt, result.output, result.meta ?? {}, sha256Hex(bytes));
     return result;
   } catch (error) {
+    recordCodexImageExecutionError(receipt, error);
     const timedOut = ctx.signal.aborted;
     if (!timedOut && isSelfHarmExecutionImageRefusal(String(error))) {
       recordCodexImageRefusal(receipt, String(error));

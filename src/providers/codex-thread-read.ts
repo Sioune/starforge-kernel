@@ -3,6 +3,7 @@ import type { AdapterContext } from "./types.ts";
 import { codexImageRuntimeOptions, codexTextRuntimeOptions } from "./codex-text-runtime.ts";
 import { isSelfHarmExecutionImageRefusal } from "./image-safety-refusal.ts";
 import { nativeCodexImageEvidence } from "./codex-native-image-evidence.ts";
+import { codexRuntimeEnv } from "./codex-runtime-env.ts";
 
 export type OriginalThreadEvidence = {
   threadId: string;
@@ -58,7 +59,7 @@ export async function readOriginalCodexThread(threadId: string, options: {
 }): Promise<OriginalThreadEvidence | null> {
   if (!/^[\w-]+$/u.test(threadId) || options.signal?.aborted) return null;
   return new Promise(resolve => {
-    const child = spawn(options.executable, options.args ?? ["app-server"], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(options.executable, options.args ?? ["app-server"], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: codexRuntimeEnv() });
     let buffer = "", bytes = 0, settled = false, result: OriginalThreadEvidence | null = null;
     const finish = (value: OriginalThreadEvidence | null) => {
       if (settled) return;
