@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type CostCurrencyAmount, type CostGroup, type CostMetrics, type Profile, type ReferenceHostConfig } from "./api.ts";
 import { useAsync, ErrorLine } from "./app-shared.tsx";
+import { createDraftReadFence } from "./draft-read-fence.ts";
 
 export type TestState = { ok: boolean; message: string; note?: string } | null;
 
@@ -77,6 +78,8 @@ export function CostSummaryCard() {
 }
 
 export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved: () => void }) {
+  const draftFence = useMemo(() => createDraftReadFence<"label" | "priority" | "config" | "secret">(), [profile.id, profile.adapter]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
   const fields = profile.configFields ?? [];
   const [label, setLabel] = useState(profile.label);
   const [priority, setPriority] = useState(String(profile.priority));
@@ -95,16 +98,16 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
       const v = profile.config[f.key];
       next[f.key] = v === undefined || v === null ? "" : String(v);
     }
-    setConfig(next);
-    setLabel(profile.label);
-    setPriority(String(profile.priority));
-    setSecret("");
+    if (draftFence.pristine("config")) setConfig(next);
+    if (draftFence.pristine("label")) setLabel(profile.label);
+    if (draftFence.pristine("priority")) setPriority(String(profile.priority));
+    if (draftFence.pristine("secret")) setSecret("");
     setModels([]);
     setTest(null);
     // 注意：这里不清空 note。保存后会触发重新加载，若在此清空，
     // 「已保存」提示会立刻消失，用户会以为没保存成功。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [profile.id, profile.adapter, JSON.stringify(profile.config), profile.label, profile.priority]);
+  }, [draftFence, profile.id, profile.adapter, JSON.stringify(profile.config), profile.label, profile.priority]);
 
   const health = profile.health;
   const usable = health?.ok ?? false;
@@ -131,6 +134,7 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
   }, [config, fields, profile.config]);
 
   const runTest = async () => {
+    const submitted = draftFence.captureWrite(["config", "secret"]);
     setBusy("test"); setError(""); setTest(null); setNote("");
     try {
       const res = await api.testConnection({
@@ -140,6 +144,8 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
         config: buildConfig(),
         secret: secret.trim() || undefined,
       });
+      if (!draftFence.isActiveWrite(submitted)) return;
+      if (!draftFence.isCurrentWrite(submitted)) { setNote("配置已修改，本次连接测试对应旧配置，请重新测试。"); return; }
       const r = res.result;
       if (r.ok) {
         setModels(r.models);
@@ -152,13 +158,18 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
         setTest({ ok: false, message: r.error?.message ?? "连接失败" });
       }
     } catch (e) {
-      setTest({ ok: false, message: e instanceof Error ? e.message : String(e) });
+      if (draftFence.isActiveWrite(submitted)) {
+        if (draftFence.isCurrentWrite(submitted)) setTest({ ok: false, message: e instanceof Error ? e.message : String(e) });
+        else setNote("配置已修改，本次连接测试对应旧配置，请重新测试。");
+      }
     } finally {
-      setBusy("");
+      if (draftFence.isActiveWrite(submitted)) setBusy("");
     }
   };
 
   const saveAll = async () => {
+    const submitted = draftFence.captureWrite(["label", "priority", "config", "secret"]);
+    const submittedSecret = secret.trim(), secretToken = submitted[3];
     setBusy("save"); setError(""); setNote("");
     try {
       const patch: Partial<Profile> = {
@@ -167,42 +178,51 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
         config: buildConfig(),
       };
       await api.updateProfile(profile.id, patch);
-      if (secret.trim()) await api.setProfileSecret(profile.id, secret.trim());
-      setSecret("");
-      setNote("已保存");
+      if (!draftFence.isActiveWrite(submitted)) return;
+      // The profile and secret are separate commands. An edited/cleared secret
+      // or a departed editor no longer authorizes the second command.
+      if (submittedSecret && draftFence.canApply(secretToken)) await api.setProfileSecret(profile.id, submittedSecret);
+      if (!draftFence.isActiveWrite(submitted)) return;
+      if (draftFence.canApply(secretToken)) setSecret("");
+      setNote(draftFence.isCurrentWrite(submitted) ? "已保存" : "已保存提交时的供应商配置；保存期间的新修改已保留，尚未保存。新的密钥输入未自动提交。");
       onSaved();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy("");
+      if (draftFence.isActiveWrite(submitted)) setBusy("");
     }
   };
 
   const saveSecretOnly = async () => {
-    if (!secret.trim()) return;
+    if (busy || !secret.trim()) return;
+    const submitted = draftFence.captureWrite(["secret"]);
     setBusy("secret"); setError(""); setNote("");
     try {
       await api.setProfileSecret(profile.id, secret.trim());
-      setSecret("");
-      setNote("密钥已保存到本地库");
+      if (!draftFence.isActiveWrite(submitted)) return;
+      const current = draftFence.isCurrentWrite(submitted);
+      if (current) setSecret("");
+      setNote(current ? "密钥已保存到本地库" : "已保存提交时的密钥；保存期间的新输入已保留，尚未保存。");
       onSaved();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy("");
+      if (draftFence.isActiveWrite(submitted)) setBusy("");
     }
   };
 
   const clearSecret = async () => {
+    const submitted = draftFence.captureWrite(["secret"]);
     setBusy("secret"); setError(""); setNote("");
     try {
       await api.clearProfileSecret(profile.id);
+      if (!draftFence.isActiveWrite(submitted)) return;
       setNote("密钥已清除");
       onSaved();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy("");
+      if (draftFence.isActiveWrite(submitted)) setBusy("");
     }
   };
 
@@ -271,7 +291,7 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
   return (
     <div className={`card profile${profile.enabled ? " enabled" : ""}`} data-profile-id={profile.id}>
       <div className="between">
-        <input value={label} onChange={(e) => setLabel(e.target.value)}
+        <input aria-label="组合名称" value={label} onChange={(e) => { draftFence.changed("label"); setNote(""); setLabel(e.target.value); }}
           style={{ fontWeight: 600, maxWidth: 260 }} />
         <span style={{ display: "flex", gap: 6, alignItems: "center" }}>
           <span className={`tag ${usable ? "ok" : "warn"}`}>{usable ? "可执行" : "未配置"}</span>
@@ -290,9 +310,9 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
         <div style={{ marginTop: 12 }}>
           <label className="mono" style={{ fontSize: 12 }}>密钥（{profile.secretRef}）</label>
           <div className="row" style={{ marginTop: 5 }}>
-            <input type="password" value={secret} autoComplete="off"
+            <input aria-label="密钥" type="password" value={secret} autoComplete="off"
               placeholder={health?.secretSet ? `已设置 ${health.secretHint} · 输入新值可覆盖` : "粘贴密钥"}
-              onChange={(e) => setSecret(e.target.value)}
+              onChange={(e) => { draftFence.changed("secret"); setNote(""); setSecret(e.target.value); }}
               onKeyDown={(e) => { if (e.key === "Enter") void saveSecretOnly(); }} />
             <button disabled={busy !== "" || !secret.trim()} onClick={() => void saveSecretOnly()}>只存密钥</button>
             {health?.secretSet && (
@@ -342,22 +362,22 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
                     )}
                   </div>
                   {f.kind === "select" && f.options?.length ? (
-                    <select value={config[f.key] ?? ""}
-                      onChange={(e) => setConfig((prev) => ({ ...prev, [f.key]: e.target.value }))}>
+                    <select aria-label={f.label} value={config[f.key] ?? ""}
+                      onChange={(e) => { draftFence.changed("config"); setNote(""); setConfig((prev) => ({ ...prev, [f.key]: e.target.value })); }}>
                       {f.options.map((option) => (
                         <option key={option.value} value={option.value}>{option.label}</option>
                       ))}
                     </select>
                   ) : isModel && modelOptions.length > 0 && !manualModel ? (
-                    <select value={config[f.key] ?? ""}
-                      onChange={(e) => setConfig((prev) => ({ ...prev, [f.key]: e.target.value }))}>
+                    <select aria-label={f.label} value={config[f.key] ?? ""}
+                      onChange={(e) => { draftFence.changed("config"); setNote(""); setConfig((prev) => ({ ...prev, [f.key]: e.target.value })); }}>
                       <option value="">（未选择）</option>
                       {modelOptions.map((m) => <option key={m} value={m}>{m}</option>)}
                     </select>
                   ) : (
-                    <input type={f.kind === "number" ? "number" : "text"}
+                    <input aria-label={f.label} type={f.kind === "number" ? "number" : "text"}
                       value={config[f.key] ?? ""} placeholder={f.placeholder}
-                      onChange={(e) => setConfig((prev) => ({ ...prev, [f.key]: e.target.value }))} />
+                      onChange={(e) => { draftFence.changed("config"); setNote(""); setConfig((prev) => ({ ...prev, [f.key]: e.target.value })); }} />
                   )}
                   {f.help && <p className="hint" style={{ marginTop: 3 }}>{f.help}</p>}
                 </div>
@@ -370,7 +390,7 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
       <div className="row" style={{ marginTop: 12, flexWrap: "wrap" }}>
         <label className="hint" style={{ display: "flex", alignItems: "center", gap: 6 }}>
           优先级
-          <input value={priority} onChange={(e) => setPriority(e.target.value)}
+          <input value={priority} onChange={(e) => { draftFence.changed("priority"); setNote(""); setPriority(e.target.value); }}
             style={{ width: 70, padding: "5px 8px" }} />
         </label>
         <button className="ghost" disabled={busy !== ""} onClick={() => void setDefault()}>设为默认模式</button>
@@ -394,6 +414,8 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
 }
 
 export function ReferenceHostCard() {
+  const draftFence = useMemo(() => createDraftReadFence<"config">(), []);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
   const { data, reload } = useAsync(() => api.referenceHost(), []);
   const [config, setConfig] = useState<ReferenceHostConfig>({ adapter: "tmpfiles" });
   const [busy, setBusy] = useState("");
@@ -401,32 +423,40 @@ export function ReferenceHostCard() {
   const [error, setError] = useState("");
 
   useEffect(() => {
-    if (data?.config) setConfig(data.config);
-  }, [data]);
+    if (data?.config && draftFence.pristine("config")) setConfig(data.config);
+  }, [data, draftFence]);
+  const changeConfig = (value: ReferenceHostConfig) => { draftFence.changed("config"); setNote(""); setConfig(value); };
 
   const save = async () => {
+    const submitted = draftFence.captureWrite(["config"]);
     setBusy("save"); setError(""); setNote("");
     try {
       await api.saveReferenceHost(config);
-      setNote("已保存");
+      if (!draftFence.isActiveWrite(submitted)) return;
+      setNote(draftFence.isCurrentWrite(submitted) ? "已保存" : "已保存提交时的图床配置；保存期间的新修改已保留，尚未保存。");
       reload();
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(""); }
+    } catch (e) { if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isActiveWrite(submitted)) setBusy(""); }
   };
 
   const probe = async () => {
+    const submitted = draftFence.captureWrite(["config"]);
     setBusy("probe"); setError(""); setNote("");
     try {
       await api.saveReferenceHost(config);
+      if (!draftFence.isActiveWrite(submitted)) return;
+      if (!draftFence.isCurrentWrite(submitted)) { setNote("已保存提交时的图床配置；新修改尚未保存，未按旧回执继续自检。"); reload(); return; }
       const res = await api.probeReferenceHost();
+      if (!draftFence.isActiveWrite(submitted)) return;
+      if (!draftFence.isCurrentWrite(submitted)) { setNote("图床配置已修改，本次自检对应旧配置，请保存后重新自检。"); return; }
       if (res.result.ok) {
         setNote(`外链可用：${res.result.provider} · ${res.result.url}`);
         reload();
       } else {
         setError(`外链不可用：${res.result.error?.message ?? "未知错误"}`);
       }
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(""); }
+    } catch (e) { if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isActiveWrite(submitted)) setBusy(""); }
   };
 
   return (
@@ -447,8 +477,8 @@ export function ReferenceHostCard() {
       <div className="grid cols-2" style={{ marginTop: 10 }}>
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>提供商</div>
-          <select value={config.adapter}
-            onChange={(e) => setConfig({ ...config, adapter: e.target.value as ReferenceHostConfig["adapter"] })}>
+          <select aria-label="图床提供商" value={config.adapter}
+            onChange={(e) => changeConfig({ ...config, adapter: e.target.value as ReferenceHostConfig["adapter"] })}>
             <option value="self">自建图床（内核自己托管，最稳，推荐）</option>
             <option value="auto">自动切换免费图床（uguu → x0 → tmpfiles）</option>
             <option value="tmpfiles">tmpfiles.org（约 1 小时有效）</option>
@@ -461,8 +491,8 @@ export function ReferenceHostCard() {
         {config.adapter === "self" && (
           <div>
             <div className="hint" style={{ marginBottom: 3 }}>公网访问地址</div>
-            <input value={config.publicBaseUrl ?? ""} placeholder="https://xxxx.trycloudflare.com"
-              onChange={(e) => setConfig({ ...config, publicBaseUrl: e.target.value })} />
+            <input aria-label="公网访问地址" value={config.publicBaseUrl ?? ""} placeholder="https://xxxx.trycloudflare.com"
+              onChange={(e) => changeConfig({ ...config, publicBaseUrl: e.target.value })} />
             <p className="hint" style={{ marginTop: 3 }}>
               跑 <code>npm run tunnel</code> 会自动建立隧道并填好这里
             </p>
@@ -472,13 +502,13 @@ export function ReferenceHostCard() {
           <>
             <div>
               <div className="hint" style={{ marginBottom: 3 }}>上传地址</div>
-              <input value={config.customEndpoint ?? ""} placeholder="https://your-host.com/upload"
-                onChange={(e) => setConfig({ ...config, customEndpoint: e.target.value })} />
+              <input aria-label="上传地址" value={config.customEndpoint ?? ""} placeholder="https://your-host.com/upload"
+                onChange={(e) => changeConfig({ ...config, customEndpoint: e.target.value })} />
             </div>
             <div>
               <div className="hint" style={{ marginBottom: 3 }}>表单字段名</div>
-              <input value={config.customField ?? ""} placeholder="file"
-                onChange={(e) => setConfig({ ...config, customField: e.target.value })} />
+              <input aria-label="表单字段名" value={config.customField ?? ""} placeholder="file"
+                onChange={(e) => changeConfig({ ...config, customField: e.target.value })} />
             </div>
           </>
         )}

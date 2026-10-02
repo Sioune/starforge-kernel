@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { REVIEW_CONTRACT_VERSION, type ReviewFinding } from "./review-rules.ts";
-import { keyframeRepairEvidence, requiresShotReplan, structuredRepairContext } from "./review-repair.ts";
+import { keyframeRepairEvidence, keyframeRequiresStrategyChange, requiresShotReplan, structuredRepairContext } from "./review-repair.ts";
 
 const finding = (overrides: Partial<ReviewFinding> = {}): ReviewFinding => ({
   ruleId: "STORY_STATE", applicability: "applicable", condition: "已确认末格应露出蓝天", severity: "error",
@@ -25,4 +25,24 @@ test("旧记录和仅提醒不触发结构化重规划，改稿与重规划动�
   assert.equal(requiresShotReplan(rewrite), false);
   assert.equal(requiresShotReplan({ ...rewrite!, contractVersion: "unknown" }), false);
   assert.equal(structuredRepairContext({ ...rewrite!, contractVersion: "unknown" }), "");
+});
+
+test("新版明确改稿不按旧关键词扩大修复范围，重规划/纠形和缺失证据仍保守处理", () => {
+  const evidence = (action: ReviewFinding["repair"]["action"]) => keyframeRepairEvidence("ast-original", {
+    reviewContractVersion: REVIEW_CONTRACT_VERSION, findings: [finding({ repair: { action, instruction: "按已确认依据修正" } })],
+  })!;
+  for (const category of ["空间关系", "状态演化", "人物身份", "剧情状态"]) {
+    assert.equal(keyframeRequiresStrategyChange(category, evidence("rewrite-prompt")), false);
+    assert.equal(keyframeRequiresStrategyChange(category, evidence("replan-shot")), true);
+    assert.equal(keyframeRequiresStrategyChange(category, evidence("correct-asset")), true);
+    const mixed = { ...evidence("rewrite-prompt"), findings: [...evidence("rewrite-prompt").findings, ...evidence("replan-shot").findings] };
+    assert.equal(keyframeRequiresStrategyChange(category, mixed), true);
+  }
+  for (const category of ["空间关系", "状态演化"]) {
+    assert.equal(keyframeRequiresStrategyChange(category, undefined), true);
+    assert.equal(keyframeRequiresStrategyChange(category, { ...evidence("rewrite-prompt"), contractVersion: "unknown" }), true);
+    assert.equal(keyframeRequiresStrategyChange(category, { ...evidence("rewrite-prompt"), findings: [] }), true);
+    assert.equal(keyframeRequiresStrategyChange(category, evidence("review-evidence")), true, "Evidence-only review is handled upstream, not permission for regeneration");
+    assert.equal(keyframeRequiresStrategyChange(category, { ...evidence("rewrite-prompt"), findings: [finding({ applicability: "uncertain" })] }), true);
+  }
 });

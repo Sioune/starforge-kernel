@@ -23,6 +23,7 @@ type CallRow = {
   queue_deadline_at: number; execution_deadline_at: number | null; deadline_at: number;
   timeout_ms: number; max_attempts: number; result_json: string | null; adapter_settled_at: number | null;
   retry_authorized_at: number | null; superseded_by: string | null;
+  recovery_next_at: number | null;
 };
 const OWNER = randomUUID();
 const activeControllers = new Map<string, AbortController>();
@@ -53,6 +54,7 @@ export function ensureDurableInvokeSchema(): void {
   }
   if (!columns.some((column) => column.name === "retry_authorized_at")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN retry_authorized_at INTEGER");
   if (!columns.some((column) => column.name === "superseded_by")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN superseded_by TEXT");
+  if (!columns.some((column) => column.name === "recovery_next_at")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN recovery_next_at INTEGER");
   initialized = true;
 }
 
@@ -118,7 +120,7 @@ export function listDurableTextInvocations(options: { limit?: number; activeOnly
   const clauses = [options.activeOnly ? "status IN ('queued','running','interrupted')" : "",
     options.dramaId ? "json_extract(scope_json,'$.dramaId')=?" : ""].filter(Boolean);
   const rows = all<CallRow>(`SELECT id,status,attempt,scope_json,created_at,started_at,heartbeat_at,finished_at,
-      queue_deadline_at,execution_deadline_at,deadline_at,adapter_settled_at,process_id,retry_authorized_at,superseded_by,
+      queue_deadline_at,execution_deadline_at,deadline_at,adapter_settled_at,process_id,retry_authorized_at,superseded_by,recovery_next_at,
       json_object('id',json_extract(profile_json,'$.id'),'label',json_extract(profile_json,'$.label'),
         'adapter',json_extract(profile_json,'$.adapter')) AS profile_json,
       CASE WHEN json_extract(result_json,'$.ok')=0 THEN result_json ELSE NULL END AS result_json
@@ -129,7 +131,7 @@ export function listDurableTextInvocations(options: { limit?: number; activeOnly
     startedAt: row.started_at, heartbeatAt: row.heartbeat_at, finishedAt: row.finished_at,
     queueDeadlineAt: row.queue_deadline_at, executionDeadlineAt: row.execution_deadline_at, deadlineAt: row.deadline_at,
     adapterSettledAt: row.adapter_settled_at, processId: row.process_id,
-    retryAuthorizedAt: row.retry_authorized_at, supersededBy: row.superseded_by,
+    retryAuthorizedAt: row.retry_authorized_at, supersededBy: row.superseded_by, recoveryNextAt: row.recovery_next_at,
     error: row.result_json ? (json<Exclude<DurableInvokeResult, { ok: true }>>(row.result_json)).error : undefined }));
 }
 
@@ -301,7 +303,33 @@ export async function invokeDurableText(input: { profile: ProviderProfile; reque
   }
   if (row.status === "interrupted") {
     if (row.attempt >= row.max_attempts || Date.now() >= row.deadline_at) {
-      finish(row.id, failure("TEXT_INVOKE_RECOVERY_EXHAUSTED", "文本调用中断恢复达到上限；原输入与诊断已保留，未再次调用模型。", false));
+      const request = json<WorkerRequest>(row.request_json);
+      const owner = request.options?.pipelineOwner;
+      const disposition = jobBusinessOwnerDisposition(owner,
+        scope.targetType && scope.targetId ? { type: scope.targetType, id: scope.targetId } : undefined);
+      if (owner && disposition === "cancelled") {
+        finish(row.id, failure("PIPELINE_JOB_CANCELLED", "原文本调用所属流水线已取消或换代，不恢复执行。", false), undefined, "cancelled");
+      } else if (owner) {
+        // Exhausting the fast restart window is a technical wait, not a creative
+        // decision. Only the matching business caller can resume this same row;
+        // startup never dispatches it, and each further crash gets a longer delay.
+        const now = Date.now();
+        const next = row.recovery_next_at ?? now + Math.min(30 * 60_000, 5 * 60_000 * Math.max(1, row.attempt - row.max_attempts + 1));
+        run("UPDATE durable_text_invocations SET recovery_next_at=COALESCE(recovery_next_at,?) WHERE id=? AND status='interrupted'", next, row.id);
+        if (disposition !== "runnable" || now < next) {
+          const result = failure("TEXT_INVOKE_RECOVERY_BACKOFF", disposition === "waiting"
+            ? "原流水线已暂停或等待确认；文本调用保留，未继续模型执行。"
+            : `文本调用多次被进程中断，已转为低频恢复；下次可检查时间 ${new Date(next).toISOString()}，原输入和尝试次数保留。`);
+          run("UPDATE durable_text_invocations SET result_json=? WHERE id=? AND status='interrupted'", toJson(result), row.id);
+          cancelProviderLeaseRequest(row.id);
+          return { ...result, callId: row.id };
+        }
+        run(`UPDATE durable_text_invocations SET status='queued',queue_deadline_at=?,deadline_at=?,
+          recovery_next_at=NULL,result_json=NULL WHERE id=? AND status='interrupted' AND recovery_next_at<=?`,
+          now + queueTimeout, now + queueTimeout + input.timeoutMs, row.id, now);
+      } else {
+        finish(row.id, failure("TEXT_INVOKE_RECOVERY_EXHAUSTED", "文本调用中断恢复达到上限；原输入与诊断已保留，未再次调用模型。", false));
+      }
     } else {
       run("UPDATE durable_text_invocations SET status='queued',queue_deadline_at=?,result_json=NULL WHERE id=? AND status='interrupted'",
         Math.min(row.deadline_at, Date.now() + queueTimeout), row.id);

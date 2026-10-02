@@ -7,6 +7,7 @@ import { BGM_DIR, assemblyBgmPath } from "./feature-bgm.ts";
 import { recapTemplate, type RecapTemplate, type RecapTemplateId } from "../shared/recap-template.ts";
 import { dramaRecapTemplate } from "./recap-template.ts";
 import { recapPackagingFilters } from "./recap-template-render.ts";
+import { mediaInputFileVersion } from "./render-input-version.ts";
 import { ProcessWatchdogError, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 export { BGM_DIR, resolveFeatureBgm } from "./feature-bgm.ts";
@@ -185,6 +186,7 @@ export function recapPlan(episodeId: string, kind: RecapKind) {
     frames,
     cover,
     bgmPath: resolveBgmPath(kind),
+    kind,
     canvas: canvasFor(episode.id),
     template: dramaRecapTemplate(episode.drama_id),
   };
@@ -224,11 +226,15 @@ function rowToSegment(row: RecapRow): RecapSegment {
   };
 }
 
-function planManifest(plan: Extract<ReturnType<typeof recapPlan>, {ok:true}>) {
-  // 未选择新模板的历史项目维持 v2；已有包装不被无故失效。
-  return { version: plan.template.id === "original" ? 2 : 3, dramaId: plan.episode.drama_id, episodeId: plan.episode.id, sourceEpisodeId: plan.source.id,
+function planManifest(plan: Extract<ReturnType<typeof recapPlan>, {ok:true}>, config: RecapConfig) {
+  const packaging = recapPackagingFilters(plan.template, plan.kind, plan.canvas);
+  return { version: 4, dramaId: plan.episode.drama_id, episodeId: plan.episode.id, sourceEpisodeId: plan.source.id,
     assetIds: plan.frames.map(frame => frame.asset_id), coverPath: plan.cover?.path ?? null,
-    ...(plan.template.id === "original" ? {} : { template: { id: plan.template.id, version: plan.template.version } }) };
+    template: { id: plan.template.id, version: plan.template.version }, canvas: plan.canvas, config,
+    frames: plan.frames.map(frame => mediaInputFileVersion(frame.path)),
+    cover: config.coverMs > 0 ? mediaInputFileVersion(plan.cover?.path) : null,
+    bgm: mediaInputFileVersion(plan.bgmPath), packaging,
+    background: mediaInputFileVersion(packaging?.backgroundPath) };
 }
 function recapSourceIssue(row: RecapRow): string | null {
   const expected = sourceEpisodeFor(row.episode_id, row.kind);
@@ -244,7 +250,10 @@ function recapSourceIssue(row: RecapRow): string | null {
     (savedTemplate && savedTemplate.version !== plan.template.version))) {
     return `全剧包装已切换为「${plan.template.label}」，请重新生成片头片尾；已有成片保持不变`;
   }
-  if (!plan.ok || JSON.stringify(manifest) !== JSON.stringify(planManifest(plan))) {
+  let current: unknown;
+  try { current = plan.ok ? planManifest(plan, normalizeConfig(fromJson(row.config_json, {}))) : null; }
+  catch { return "包装资源不可用，请检查模板字体和底纹后重新生成"; }
+  if (!plan.ok || JSON.stringify(manifest) !== JSON.stringify(current)) {
     return "素材归属未经新版核验，或源剧集封面/优选关键帧已更新，请重新生成片头片尾";
   }
   return null;
@@ -275,20 +284,23 @@ export function queueRecapRender(episodeId: string, kind: RecapKind, config?: Pa
   // 点击“重新生成”必须保留这段片头片尾已调过的节拍配置，只刷新上游封面/关键帧。
   const priorConfig = existing ? normalizeConfig(fromJson<Partial<RecapConfig>>(existing.config_json, {})) : DEFAULT_RECAP_CONFIG;
   const normalized = normalizeConfig({ ...priorConfig, ...config, templateId: plan.template.id });
+  let manifest: string;
+  try { manifest = toJson(planManifest(plan, normalized)); }
+  catch (error) { return { ok: false as const, error: error instanceof Error ? error.message : String(error) }; }
   const now = nowIso();
   const id = existing?.id ?? newId("rcp");
   if (existing) {
     run(
       `UPDATE assembly_recaps SET drama_id=?,source_episode_id=?, status='queued', progress=0, config_json=?, error_json=NULL,
-              output_path=NULL,source_manifest_json='{}',duration_ms=NULL, updated_at=?, started_at=NULL, finished_at=NULL,business_owner_json=? WHERE id=?`,
-      plan.episode.drama_id, plan.source.id, toJson(normalized), now, owner, id,
+              output_path=NULL,source_manifest_json=?,duration_ms=NULL, updated_at=?, started_at=NULL, finished_at=NULL,business_owner_json=? WHERE id=?`,
+      plan.episode.drama_id, plan.source.id, toJson(normalized), manifest, now, owner, id,
     );
   } else {
     run(
       `INSERT INTO assembly_recaps
-         (id, drama_id, episode_id, kind, source_episode_id, status, progress, config_json, created_at, updated_at,business_owner_json)
-       VALUES (?,?,?,?,?,'queued',0,?,?,?,?)`,
-      id, plan.episode.drama_id, episodeId, kind, plan.source.id, toJson(normalized), now, now, owner,
+         (id, drama_id, episode_id, kind, source_episode_id, status, progress, config_json, created_at, updated_at,business_owner_json,source_manifest_json)
+       VALUES (?,?,?,?,?,'queued',0,?,?,?,?,?)`,
+      id, plan.episode.drama_id, episodeId, kind, plan.source.id, toJson(normalized), now, now, owner, manifest,
     );
   }
   return { ok: true as const, segment: getRecapSegment(episodeId, kind)! };
@@ -323,6 +335,8 @@ async function renderRecap(row: RecapRow): Promise<void> {
   if (!plan.frames.length) throw new Error("源剧集没有可用的优选关键帧，已停止生成");
   const config = normalizeConfig(fromJson<Partial<RecapConfig>>(row.config_json, {}));
   if (config.templateId !== plan.template.id) throw new Error("全剧模板在排队后发生变化，请重新生成片头片尾");
+  const manifest = toJson(planManifest(plan, config));
+  if (manifest !== row.source_manifest_json) throw new Error("ASSEMBLY_INPUT_CHANGED：片头片尾排队后输入已变化，请按当前输入重新排队");
   const { width, height, fps } = plan.canvas;
   const packaging = recapPackagingFilters(plan.template, row.kind, plan.canvas);
   const beatSec = config.beatMs / 1000;
@@ -397,13 +411,14 @@ async function renderRecap(row: RecapRow): Promise<void> {
     },
   });
   const current = recapPlan(row.episode_id,row.kind);
-  if (!current.ok || JSON.stringify(planManifest(current)) !== JSON.stringify(planManifest(plan))) {
+  const currentRow = get<RecapRow>("SELECT * FROM assembly_recaps WHERE id=?", row.id);
+  if (!current.ok || !currentRow || toJson(planManifest(current, normalizeConfig(fromJson(currentRow.config_json, {})))) !== manifest) {
     throw new Error("生成期间源剧集素材已变化，请重新生成；旧输出不会加入成片");
   }
   const saved = run(
     `UPDATE assembly_recaps SET status='succeeded', progress=1, output_path=?, source_manifest_json=?,duration_ms=?,error_json=NULL,
             updated_at=?, finished_at=? WHERE id=? AND status='running' AND started_at=?`,
-    outputPath, toJson(planManifest(plan)), Math.round(totalSec*1000), nowIso(), nowIso(), row.id, row.started_at,
+    outputPath, manifest, Math.round(totalSec*1000), nowIso(), nowIso(), row.id, row.started_at,
   );
   if (Number(saved.changes) !== 1) throw new Error("回顾或预告任务已变更，未回写旧执行结果");
 }
@@ -417,7 +432,7 @@ export async function tickRecapRender(): Promise<{ did: boolean; id?: string; st
   if (!queued) return { did: false };
   const startedAt = nowIso();
   try {
-    const rendered = await withQueuedMediaWork("recap-render", queued.id, queued.id, queued.config_json,
+    const rendered = await withQueuedMediaWork("recap-render", queued.id, queued.id, queued.source_manifest_json,
       async (progress) => {
         const claimed = run(`UPDATE assembly_recaps SET status='running', progress=0.15, started_at=?, updated_at=?
           WHERE id=? AND status='queued' AND updated_at=?`, startedAt, startedAt, queued.id, queued.updated_at);

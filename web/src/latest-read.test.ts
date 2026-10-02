@@ -45,3 +45,19 @@ test("轮询停止会取消所属总装读取；React StrictMode 重新挂载可
   await owner.run(() => Promise.resolve(1), () => accepted++, () => assert.fail());
   assert.equal(accepted, 1); owner.close();
 });
+
+test("整组读取一个分支失败后中止其余未完成GET，不遗留无所属请求", async () => {
+  const original = globalThis.fetch;
+  const signals: AbortSignal[] = [];
+  globalThis.fetch = (url, init) => {
+    signals.push(init!.signal!);
+    if (String(url).includes("candidates")) return Promise.resolve(Response.json({ error: { message: "temporary" } }, { status: 503 }));
+    return new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new Error("cancelled")), { once: true }));
+  };
+  const owner = new LatestRead(); let failed = 0;
+  try {
+    await owner.run(() => Promise.all([api.assemblyCandidates("group-fail"), api.assemblies("group-fail")]),
+      () => assert.fail(), () => failed++);
+    assert.equal(failed, 1); assert.equal(signals.length, 2); assert.ok(signals.every(signal => signal.aborted));
+  } finally { owner.close(); globalThis.fetch = original; }
+});

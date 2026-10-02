@@ -41,6 +41,8 @@ writeFileSync(masterPath, "fake-master");
 db.prepare(
   "INSERT INTO assembly_renders (id,assembly_id,status,output_path,source_edl_hash,created_at) VALUES (?,?,?,?,?,?)",
 ).run("rnd_cl", "asm_cl", "succeeded", masterPath, edlHash, now);
+const { assemblyRenderInputVersion } = await import("./render-input-version.ts");
+db.prepare("UPDATE assembly_renders SET source_input_version=? WHERE id='rnd_cl'").run(assemblyRenderInputVersion("asm_cl")!);
 
 after(() => {
   db.close();

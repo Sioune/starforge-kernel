@@ -179,8 +179,8 @@ test("优选接口失败只重试原片，保留指针与产物，不能泛化�
   const state = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_shot_pipelines WHERE id=?", node.id)!.state_json);
   assert.equal(state.pendingVideoIdentityQcAssetId, f.asset.id);
   assert.equal(state.skippedTasks, undefined);
-  assert.equal(state.retryAttempts[`generate-videos:video:${f.shot.id}`].attempts, 1);
-  state.videoSelectionRetryAt = new Date(0).toISOString();
+  assert.equal(state.recoveryIssues[state.activeRecoveryKey].attempts.technical, 1);
+  state.recoveryIssues[state.activeRecoveryKey].nextCheckAt = new Date(0).toISOString();
   run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(state), node.id);
   await withSelectionOnly(async () => { await pipelineTick(); });
   assert.equal(selectedAssets(f.shot.id, "video")?.id, f.asset.id);
@@ -197,4 +197,67 @@ test("续跑不再因原任务已提交就拒绝；分段模式保留可选视�
   run("UPDATE episode_pipelines SET config_json=? WHERE episode_id=?", toJson({ ...config, executionMode: "keyframe-gated", videoIdentityQcEnabled: true }), f.episode.id);
   assert.equal(getEpisodePipeline(f.episode.id)?.config.videoIdentityQcEnabled, true);
   stop(f.episode.id);
+});
+
+for (const originalStatus of ["succeeded", "failed"])
+test(`优选接口连续六次断网后仍自动接回原片，其他剧集不被拖停：原任务${originalStatus}`, async () => {
+  const f = fixture("completed", originalStatus), other = fixture(), original = globalThis.fetch;
+  const originalSubmit = jimengBrowserAdapter.submit;
+  jimengBrowserAdapter.submit = async () => { assert.fail("不可重新提交即梦"); };
+  let attempts = 0;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const match = path.match(/^\/api\/shots\/([^/]+)\/assets\/([^/]+)\/select$/);
+    assert.ok(match, `仅可优选原视频：${path}`); assert.equal(init?.method, "POST");
+    if (match[1] === f.shot.id && ++attempts <= 6) throw new TypeError("fetch failed");
+    assert.equal(selectAsset(match[1], match[2]), true);
+    return Response.json({ ok: true });
+  };
+  try {
+    if (originalStatus === "failed") {
+      run("DELETE FROM assets WHERE id=?", f.asset.id);
+      const encoded = spawnSync(FFMPEG_EXECUTABLE, ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+        "color=black:size=64x64:rate=5", "-t", "1", "-c:v", "libx264", f.path], { encoding: "utf8" });
+      assert.equal(encoded.status, 0, encoded.stderr);
+      assert.equal(reconcileVideoResult(f.shot, f.jobId).status, "waiting");
+      const polled = await tick(() => {}, "browser-automation");
+      assert.ok(polled.did);
+      assert.equal(polled.jobId, f.jobId); assert.equal(polled.status, "succeeded");
+      f.asset.id = get<{ id: string }>("SELECT id FROM assets WHERE job_id=?", f.jobId)!.id;
+    }
+    for (let i = 0; i < 6; i++) {
+      await pipelineTick();
+      assert.equal(getEpisodePipeline(f.episode.id)!.status, "running");
+      if (i === 0) { assert.equal(selectedAssets(other.shot.id, "video")?.id, other.asset.id); stop(other.episode.id); }
+      const node = getEpisodePipeline(f.episode.id)!.shotCheckpoints.find(n => n.shotId === f.shot.id)!;
+      const state = JSON.parse(get<{ state_json: string }>("SELECT state_json FROM episode_shot_pipelines WHERE id=?", node.id)!.state_json);
+      const issue = state.recoveryIssues?.[state.activeRecoveryKey];
+      assert.ok(issue, "优选技术失败必须进入统一恢复台账");
+      assert.equal(issue.category, "submitted-result");
+      assert.equal(issue.attempts.technical, i + 1);
+      if (i >= 2) assert.ok(Date.parse(issue.nextCheckAt) - Date.now() > 4 * 60_000, "持续故障须降频");
+      assert.equal(issue.attempts.content, 0); assert.equal(issue.attempts.paid, 0);
+      assert.equal(state.pendingVideoIdentityQcAssetId, f.asset.id);
+      issue.nextCheckAt = new Date(0).toISOString();
+      run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(state), node.id);
+    }
+    await pipelineTick();
+    assert.equal(selectedAssets(f.shot.id, "video")?.id, f.asset.id);
+    assert.equal(attempts, 7);
+    assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, 1);
+  } finally { globalThis.fetch = original; jimengBrowserAdapter.submit = originalSubmit; stop(f.episode.id); stop(other.episode.id); }
+});
+
+test("优选接口明确不可重试仍停在原片，不被网络码和HTTP状态覆盖", async () => {
+  const f = fixture(), original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return Response.json({ ok: false,
+    error: { code: "CODEX_TIMEOUT", message: "明确终止", retryable: false } }, { status: 503 }); };
+  try {
+    await pipelineTick(); await pipelineTick();
+    assert.equal(calls, 1);
+    assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
+    assert.equal(selectedAssets(f.shot.id, "video"), undefined);
+    assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, 1);
+  } finally { globalThis.fetch = original; stop(f.episode.id); }
 });

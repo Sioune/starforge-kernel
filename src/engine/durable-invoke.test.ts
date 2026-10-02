@@ -12,7 +12,7 @@ const { getAdapter } = await import("../providers/adapters/index.ts");
 const { invokeText } = await import("./invoke.ts");
 const { withJobBusinessOwner } = await import("./job-business-owner.ts");
 const { createDrama, createEpisode } = await import("../domain.ts");
-const { ensureDurableInvokeSchema, listDurableTextInvocations, getDurableTextInvocationResult,
+const { ensureDurableInvokeSchema, invokeDurableText, listDurableTextInvocations, getDurableTextInvocationResult,
   recoverInterruptedTextInvocations, cancelDurableTextInvocation, authorizeDurableTextRetry } = await import("./durable-invoke.ts");
 const { providerAccountKey, tryAcquireProviderLease, releaseProviderLease, renewProviderLease, listProviderLeases,
   recoverDeadProviderLeases, withProviderLeaseContext } = await import("./provider-account-lease.ts");
@@ -173,6 +173,92 @@ test("活进程即使心跳过期也不抢占，不能形成并发重复执行",
   assert.equal(tryAcquireProviderLease(profile, { ownerId: "other", taskId: "next" }), null);
   assert.equal(renewProviderLease(lease), true);
   releaseProviderLease(lease);
+});
+
+for (const keyed of [false, true]) test(`自动任务多次进程中断后持久冷却，同输入同记录恢复且暂停/换代不复活（${keyed ? "有" : "无"}键）`, async () => {
+  const drama = createDrama({ title: "冷却恢复" }), episode = createEpisode({ dramaId: drama.id, code: "E01", title: "原图" });
+  const pipelineId = `cooldown-owner-${keyed}`;
+  run("INSERT INTO episode_pipelines(id,episode_id,run_id,status,created_at,updated_at) VALUES (?,?,'run-one','running','now','now')", pipelineId, episode.id);
+  const owner = { pipelineId, runId: "run-one" };
+  let calls = 0;
+  adapter.run = async () => { calls++; return { ok: true, output: { kind: "text", text: "恢复结果" } }; };
+  const input = { prompt: "原图审核的原输入", profileId: profile.id,
+    scope: { dramaId: drama.id, taskRole: "keyframe-image-qc", ...(keyed ? { idempotencyKey: "cooldown-audit" } : {}) } };
+  const invoke = () => withJobBusinessOwner(owner, () => invokeText(input));
+  const first = await invoke(); assert.equal(first.ok, true);
+  run("UPDATE durable_text_invocations SET status='running',attempt=2,owner_id='dead',process_id=2147483647,result_json=NULL,adapter_settled_at=NULL WHERE id=?", first.callId!);
+  recoverInterruptedTextInvocations();
+  const cooled = await invoke();
+  assert.equal(cooled.ok, false); if (!cooled.ok) { assert.equal(cooled.error.code, "TEXT_INVOKE_RECOVERY_BACKOFF"); assert.equal(cooled.error.retryable, true); }
+  const saved = listDurableTextInvocations()[0];
+  assert.equal(saved.status, "interrupted"); assert.equal(saved.attempt, 2); assert.ok(saved.recoveryNextAt! > Date.now());
+  for (let i = 0; i < 3; i++) assert.equal((await invoke()).callId, first.callId);
+  assert.equal(calls, 1); assert.equal(listDurableTextInvocations()[0].recoveryNextAt, saved.recoveryNextAt);
+  assert.equal(listProviderLeases().length, 0);
+  run("UPDATE durable_text_invocations SET recovery_next_at=1 WHERE id=?", first.callId!);
+  run("UPDATE episode_pipelines SET status='paused' WHERE id=?", pipelineId);
+  assert.equal((await invoke()).ok, false); assert.equal(calls, 1);
+  assert.equal(listDurableTextInvocations()[0].status, "interrupted");
+  run("UPDATE episode_pipelines SET status='running' WHERE id=?", pipelineId);
+  const joined = await Promise.all([invoke(), invoke()]);
+  assert.ok(joined.every(r => r.ok && r.callId === first.callId)); assert.equal(calls, 2);
+  assert.equal(listDurableTextInvocations().length, 1); assert.equal(listDurableTextInvocations()[0].attempt, 3);
+  run("UPDATE durable_text_invocations SET status='running',owner_id='dead',process_id=2147483647,result_json=NULL,adapter_settled_at=NULL WHERE id=?", first.callId!);
+  const before = Date.now(); assert.equal((await invoke()).ok, false);
+  assert.ok(listDurableTextInvocations()[0].recoveryNextAt! >= before + 10 * 60_000, "further interruption lengthens cooldown without resetting count");
+  run("UPDATE durable_text_invocations SET recovery_next_at=1 WHERE id=?", first.callId!);
+  run("UPDATE episode_pipelines SET run_id='new-run' WHERE id=?", pipelineId);
+  const stale = await invoke(); assert.equal(stale.ok, false);
+  if (!stale.ok) assert.equal(stale.error.code, "PIPELINE_JOB_CANCELLED");
+  assert.equal(listDurableTextInvocations()[0].status, "cancelled"); assert.equal(calls, 2);
+  assert.equal((await invoke()).ok, false); assert.equal(calls, 2);
+});
+
+test("自动任务首次中断但总时限已过，冷却后重建执行时间窗而不重置累计次数", async () => {
+  const drama = createDrama({ title: "过期窗口恢复" }), episode = createEpisode({ dramaId: drama.id, title: "恢复" });
+  const pipelineId = "expired-window-owner";
+  run("INSERT INTO episode_pipelines(id,episode_id,run_id,status,created_at,updated_at) VALUES (?,?,'run-one','running','now','now')", pipelineId, episode.id);
+  let calls = 0;
+  adapter.run = async () => { calls++; return { ok: true, output: { kind: "text", text: "原输入结果" } }; };
+  const invoke = () => withJobBusinessOwner({ pipelineId, runId: "run-one" }, () => invokeText({
+    prompt: "恢复时限与内容重试分离", profileId: profile.id, timeoutMs: 1000,
+    scope: { idempotencyKey: "expired-window", dramaId: drama.id },
+  }));
+  const first = await invoke(); assert.equal(first.ok, true);
+  run("UPDATE durable_text_invocations SET status='running',deadline_at=1,owner_id='dead',process_id=2147483647,result_json=NULL WHERE id=?", first.callId!);
+  const waiting = await invoke(); assert.equal(waiting.ok, false);
+  if (!waiting.ok) assert.equal(waiting.error.code, "TEXT_INVOKE_RECOVERY_BACKOFF");
+  assert.equal(calls, 1); assert.equal(listDurableTextInvocations()[0].attempt, 1);
+  run("UPDATE durable_text_invocations SET recovery_next_at=1 WHERE id=?", first.callId!);
+  const recovered = await invoke(); assert.equal(recovered.ok, true); assert.equal(recovered.callId, first.callId);
+  const saved = listDurableTextInvocations()[0];
+  assert.equal(calls, 2); assert.equal(saved.attempt, 2); assert.equal(saved.recoveryNextAt, null);
+  assert.equal(saved.executionDeadlineAt! - saved.startedAt!, 1000);
+  assert.ok(saved.deadlineAt > saved.startedAt!);
+});
+
+test("冷却恢复仍检查当前组合禁用，不能借旧快照执行或占用账号", async () => {
+  const drama = createDrama({ title: "冷却组合边界" }), episode = createEpisode({ dramaId: drama.id, title: "不执行" });
+  const pipelineId = "cooldown-disabled-profile-owner";
+  run("INSERT INTO episode_pipelines(id,episode_id,run_id,status,created_at,updated_at) VALUES (?,?,'run-one','running','now','now')", pipelineId, episode.id);
+  let calls = 0;
+  adapter.run = async () => { calls++; return { ok: true, output: { kind: "text", text: "原结果" } }; };
+  // Reattach the persisted snapshot directly, as a business recovery caller may do.
+  const invoke = () => withJobBusinessOwner({ pipelineId, runId: "run-one" }, () => invokeDurableText({
+    profile, request: { prompt: "不允许禁用后执行" }, timeoutMs: 1000,
+    scope: { idempotencyKey: "disabled-cooldown", dramaId: drama.id },
+  }));
+  const first = await invoke(); assert.equal(first.ok, true);
+  run("UPDATE durable_text_invocations SET status='running',attempt=2,owner_id='dead',process_id=2147483647,result_json=NULL WHERE id=?", first.callId!);
+  assert.equal((await invoke()).ok, false);
+  run("UPDATE durable_text_invocations SET recovery_next_at=1 WHERE id=?", first.callId!);
+  upsertProfile({ ...profile, enabled: false });
+  try {
+    const result = await invoke(); assert.equal(result.ok, false);
+    if (!result.ok) assert.equal(result.error.code, "TEXT_INVOKE_PROFILE_CHANGED");
+    assert.equal(calls, 1); assert.equal(listDurableTextInvocations()[0].attempt, 2);
+    assert.equal(listProviderLeases().length, 0);
+  } finally { upsertProfile(profile); }
 });
 
 test("取消调用保留取消结果，不由幂等重接自动复活", async () => {

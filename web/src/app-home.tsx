@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { createDraftReadFence } from "./draft-read-fence.ts";
 import { api, type Drama, type EpisodeSummary, type ImportPreview, type ImportResult, type ProductionContract } from "./api.ts";
 import { useAsync, StudioHero, ErrorLine, useManagementConfirmation, Crumbs, prefetchEpisodeNavigation } from "./app-shared.tsx";
 import { RECAP_TEMPLATES, type RecapTemplateId } from "../../src/shared/recap-template.ts";
@@ -242,16 +243,25 @@ export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  useEffect(() => setContract(drama.productionContract), [drama.id, drama.productionContractHash, drama.productionContractVersion]);
-  const patchPacing = (patch: Partial<ProductionContract["pacing"]>) => setContract((value) => ({ ...value, pacing: { ...value.pacing, ...patch } }));
-  const patchDelivery = (patch: Partial<ProductionContract["delivery"]>) => setContract((value) => ({ ...value, delivery: { ...value.delivery, ...patch } }));
+  const [note, setNote] = useState("");
+  const draftFence = useMemo(() => createDraftReadFence<"contract">(), [drama.id]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
+  useEffect(() => { if (draftFence.pristine("contract")) setContract(drama.productionContract); }, [draftFence, drama.productionContractHash, drama.productionContractVersion]);
+  const changeContract: typeof setContract = (value) => { draftFence.changed("contract"); setNote(""); setContract(value); };
+  const patchPacing = (patch: Partial<ProductionContract["pacing"]>) => changeContract((value) => ({ ...value, pacing: { ...value.pacing, ...patch } }));
+  const patchDelivery = (patch: Partial<ProductionContract["delivery"]>) => changeContract((value) => ({ ...value, delivery: { ...value.delivery, ...patch } }));
   const save = async () => {
-    setBusy(true); setError("");
+    const submitted = draftFence.captureWrite(["contract"]);
+    setBusy(true); setError(""); setNote("");
     try {
-      await api.updateDrama(drama.id, { productionContract: contract, aspectRatio: contract.delivery.aspectRatio });
-      setEditing(false); onSaved(); dashboard.reload();
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(false); }
+      const result = await api.updateDrama(drama.id, { productionContract: contract, aspectRatio: contract.delivery.aspectRatio });
+      if (!draftFence.isActiveWrite(submitted)) return;
+      const current = draftFence.isCurrentWrite(submitted);
+      if (current) { setContract(result.drama.productionContract); setEditing(false); }
+      setNote(current ? "生产契约已保存并发布新版本。" : "已保存提交时的生产契约；保存期间的新修改已保留，尚未保存。");
+      onSaved(); dashboard.reload();
+    } catch (e) { if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isActiveWrite(submitted)) setBusy(false); }
   };
   const d = dashboard.data?.dashboard;
   const formatBytes = (bytes: number) => bytes < 1024 ** 2 ? `${Math.round(bytes / 1024)} KB` : bytes < 1024 ** 3 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${(bytes / 1024 ** 3).toFixed(2)} GB`;
@@ -276,21 +286,22 @@ export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved
         <span>总装默认 {contract.pacing.defaultAssemblySpeed}×</span><span>{contract.dialogue.dialogueFirst ? "对白优先" : "旁白可优先"}</span>
       </div>
       {editing && <div className="project-contract-editor">
-        <label><span>题材与节奏</span><input value={contract.genre} onChange={(e) => setContract({ ...contract, genre: e.target.value })} /></label>
+        <label><span>题材与节奏</span><input value={contract.genre} onChange={(e) => changeContract({ ...contract, genre: e.target.value })} /></label>
         <label><span>画幅</span><select value={contract.delivery.aspectRatio} onChange={(e) => patchDelivery({ aspectRatio: e.target.value })}><option>3:4</option><option>9:16</option><option>1:1</option><option>4:3</option><option>16:9</option></select></label>
-        <label className="project-wizard-wide"><span>视觉语言</span><input value={contract.visualLanguage} onChange={(e) => setContract({ ...contract, visualLanguage: e.target.value })} /></label>
-        <label className="project-wizard-wide"><span>世界观与连续性</span><textarea rows={2} value={contract.worldRules} onChange={(e) => setContract({ ...contract, worldRules: e.target.value })} /></label>
-        <label className="project-wizard-wide"><span>角色约束</span><textarea rows={2} value={contract.characterRules} onChange={(e) => setContract({ ...contract, characterRules: e.target.value })} /></label>
-        <label className="project-wizard-wide"><span>提示词规则</span><textarea rows={2} value={contract.promptRules} onChange={(e) => setContract({ ...contract, promptRules: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>视觉语言</span><input value={contract.visualLanguage} onChange={(e) => changeContract({ ...contract, visualLanguage: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>世界观与连续性</span><textarea rows={2} value={contract.worldRules} onChange={(e) => changeContract({ ...contract, worldRules: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>角色约束</span><textarea rows={2} value={contract.characterRules} onChange={(e) => changeContract({ ...contract, characterRules: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>提示词规则</span><textarea rows={2} value={contract.promptRules} onChange={(e) => changeContract({ ...contract, promptRules: e.target.value })} /></label>
         <label><span>最短单镜（秒）</span><input type="number" value={contract.pacing.minShotSeconds} onChange={(e) => patchPacing({ minShotSeconds: Number(e.target.value) })} /></label>
         <label><span>最长单镜（秒）</span><input type="number" value={contract.pacing.maxShotSeconds} onChange={(e) => patchPacing({ maxShotSeconds: Number(e.target.value) })} /></label>
         <label><span>单集目标（秒）</span><input type="number" value={contract.pacing.targetEpisodeSeconds} onChange={(e) => patchPacing({ targetEpisodeSeconds: Number(e.target.value) })} /></label>
         <label><span>总装默认倍速</span><input type="number" min={0.25} max={4} step={0.05} value={contract.pacing.defaultAssemblySpeed} onChange={(e) => patchPacing({ defaultAssemblySpeed: Number(e.target.value) })} /></label>
-        <label className="project-wizard-wide"><span>对白 / 旁白策略</span><textarea rows={2} value={contract.dialogue.narrationPolicy} onChange={(e) => setContract({ ...contract, dialogue: { ...contract.dialogue, narrationPolicy: e.target.value } })} /></label>
-        <label className="project-wizard-wide"><span>禁用内容</span><textarea rows={2} value={contract.forbiddenContent} onChange={(e) => setContract({ ...contract, forbiddenContent: e.target.value })} /></label>
+        <label className="project-wizard-wide"><span>对白 / 旁白策略</span><textarea rows={2} value={contract.dialogue.narrationPolicy} onChange={(e) => changeContract({ ...contract, dialogue: { ...contract.dialogue, narrationPolicy: e.target.value } })} /></label>
+        <label className="project-wizard-wide"><span>禁用内容</span><textarea rows={2} value={contract.forbiddenContent} onChange={(e) => changeContract({ ...contract, forbiddenContent: e.target.value })} /></label>
         <div className="project-contract-actions"><button className="primary" disabled={busy || contract.pacing.maxShotSeconds < contract.pacing.minShotSeconds} onClick={() => void save()}>{busy ? "保存中…" : "保存并发布新版本"}</button><span className="hint">保存后供本项目后续拆镜、提示词和自动化读取。</span></div>
         <ErrorLine text={error} />
       </div>}
+      {note && <p className="hint">{note}</p>}
     </section>
   );
 }

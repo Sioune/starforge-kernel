@@ -79,7 +79,157 @@ function due(row: ReturnType<typeof checkpoint>) {
 function count(shotId: string, capability = "text") {
   return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
 }
+
+for (const approved of [true, false]) test(`重复人物清点否决自动接回独立整理，审核${approved ? "通过后重新清点并准备" : "否决保留引用且不循环"}`, async () => {
+  const f = fixture("小吏");
+  run("UPDATE shots SET spec_json=? WHERE id=?", toJson({ firstFrame: f.prompt, lastFrame: f.prompt }), f.shot.id);
+  const people = ["军报誊抄小吏", "小吏"].flatMap((entityName, index) =>
+    (["identity-face", "stage-outfit"] as const).map(itemType => {
+      const item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: `CLERK${index}`, entityName,
+        itemType, title: entityName, specJson: toJson({ provenance: { source: "shot-asset-mounting", createdAs: "draft" },
+          一致性理由: "同一名走入客舱的小吏" }) });
+      assert.ok(addShotAssetRef({ shotId: f.shot.id, itemId: item.id }).ok);
+      if (!index) run("UPDATE asset_items SET status='approved' WHERE id=?", item.id);
+      return item;
+    }));
+  await step(); let row = checkpoint(f.episode.id);
+  const original = row.active_job_id;
+  assert.ok(original, JSON.stringify(row));
+  finish(original, { decision: "needs-decision", reason: "两套小吏参考无法唯一对应", entities: [], corrections: [] });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "mounted-asset-reconciliation");
+  assert.equal(row.state.assetDiscovery.reconciliation.context.version, 2);
+  const proposal = { decision: "reconcile", reason: "同一个入舱小吏的重复参考", groups: [{ name: "小吏",
+    keepItemId: people[0]!.id, companionItemIds: [people[1]!.id], duplicateItemIds: [people[2]!.id, people[3]!.id],
+    quote: f.prompt, reason: "确认画面中同一入舱者，保留原正式参考对" }] };
+  finish(row.active_job_id, proposal); await step(); row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "mounted-asset-reconciliation-audit");
+  assert.equal(listShotAssetRefs(f.shot.id).length, 4); assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  finish(row.active_job_id, { approved, reason: approved ? "同一具体入舱者，参考成对对应" : "无法确认同一角色", checks: [
+    { name: "小吏", valid: approved, evidence: "已逐项核对当前入舱动作、身份来源和两套面部全身的对应" }] });
+  await step(); row = checkpoint(f.episode.id);
+  if (approved) {
+    assert.equal(listShotAssetRefs(f.shot.id).length, 2);
+    assert.equal(assetCoverageBasis(f.shot.id), "unknown", "整理完成不能伪造完整覆盖");
+    assert.equal(requestOf(row.active_job_id).options.taskRole, "runtime-asset-discovery");
+    assert.equal(row.state.assetDiscovery.input.mounted.length, 2);
+    const nextInventory = row.active_job_id;
+    await step(); assert.equal(checkpoint(f.episode.id).active_job_id, nextInventory, "等待同一重新清点任务");
+    finish(nextInventory, { decision: "covered", reason: "唯一人物参考已齐，仍需准备图片", entities: [
+      { name: "小吏", kind: "character", quote: f.prompt, visual: "本镜唯一小吏", reason: "确认本镜出场" }], corrections: [] });
+    await step(); await step(); row = checkpoint(f.episode.id);
+    assert.equal(row.stage, "prepare-assets", JSON.stringify(row));
+  } else {
+    assert.equal(row.status, "attention"); assert.equal(listShotAssetRefs(f.shot.id).length, 4);
+    const jobs = count(f.shot.id); await step(); await step(); assert.equal(count(f.shot.id), jobs);
+    resumeEpisodePipeline(f.episode.id); await step(); await step();
+    assert.equal(count(f.shot.id), jobs, "相同输入点击继续也不得重新抽取身份审核直到通过");
+  }
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 4, "不删除资产或自动全剧合并");
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
+test("修正 Codex 路径后仅明确续跑重放原资产分析文本，不改确认剧情、不扣内容次数、不生图", async () => {
+  const f = fixture(); await step(); let row = checkpoint(f.episode.id);
+  const originalJob = row.active_job_id, request = requestOf(originalJob), originalShot = getShot(f.shot.id);
+  const error = { code: "CODEX_RUNTIME_UNAVAILABLE", retryable: false,
+    message: "Error: Codex 运行时路径无效：C:\\removed\\codex.exe。请配置已验证的 CLI 绝对路径。" };
+  run("UPDATE jobs SET status='failed',output_json=NULL,error_json=? WHERE id=?",toJson(error),originalJob);
+  await step(); row = checkpoint(f.episode.id); assert.equal(row.status,"attention");
+  const budgets = row.state.keyframeRemediationAttempts, before = count(f.shot.id);
+  await step(); assert.equal(count(f.shot.id),before,"配置错误不自动重放");
+  resumeEpisodePipeline(f.episode.id); row = checkpoint(f.episode.id);
+  assert.equal(row.state.recoveryIssues[row.state.activeRecoveryKey].code,"TEXT_CONFIGURATION_RESUME");
+  assert.deepEqual(row.state.keyframeRemediationAttempts,budgets);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(count(f.shot.id),before+1); assert.notEqual(row.active_job_id,originalJob);
+  const retry = requestOf(row.active_job_id);
+  assert.equal(retry.prompt,request.prompt); assert.equal(retry.options.retryOfJobId,originalJob);
+  assert.deepEqual(getShot(f.shot.id),originalShot);
+  await step(); assert.equal(count(f.shot.id),before+1,"同一次恢复只重放一个文本请求");
+  assert.equal(count(f.shot.id,"image"),0); assert.equal(count(f.shot.id,"video"),0);
+  assert.equal(get<any>("SELECT status FROM jobs WHERE id=?",originalJob).status,"failed");
+});
+
+for (const invalid of ["foreign-run","changed-input","existing-result"] as const)
+test(`原配置失败 ${invalid} 时明确续跑也不重放资产分析`,async()=>{
+  const f=fixture();await step();let row=checkpoint(f.episode.id);const jobId=row.active_job_id;
+  run("UPDATE jobs SET status='failed',output_json=NULL,error_json=? WHERE id=?",toJson({code:"CODEX_RUNTIME_UNAVAILABLE",retryable:false,
+    message:"Codex 运行时路径无效：C:\\removed\\codex.exe"}),jobId);
+  await step();row=checkpoint(f.episode.id);
+  if(invalid==="foreign-run") { const input=requestOf(jobId);input.options.pipelineOwner.runId="other-run";run("UPDATE jobs SET input_json=? WHERE id=?",toJson(input),jobId); }
+  if(invalid==="changed-input")run("UPDATE shots SET prompt=? WHERE id=?","确认剧情已改成空景，没有人物。",f.shot.id);
+  if(invalid==="existing-result")run("UPDATE jobs SET output_json=? WHERE id=?",toJson({kind:"text",text:"已有回执结果"}),jobId);
+  const before=count(f.shot.id);resumeEpisodePipeline(f.episode.id);row=checkpoint(f.episode.id);
+  assert.notEqual(row.state.recoveryIssues?.[row.state.activeRecoveryKey]?.code,"TEXT_CONFIGURATION_RESUME");
+  assert.equal(count(f.shot.id),before);assert.equal(count(f.shot.id,"image"),0);
+});
 function requestOf(id: string) { return JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", id)!.input_json); }
+
+for (const approved of [true, false]) test(`旧名称否决明确续跑进入新版提案和独立核验，而非重读旧否决：${approved}`, async () => {
+  const f = fixture("空景"); const first = "纸页已经展开在桌上。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "PAPER", entityName: "东宫消息纸页", itemType: "prop-master", title: "纸页" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); await step(); let row = checkpoint(f.episode.id);
+  const originalId = row.active_job_id, currentRequest = requestOf(originalId);
+  const legacy = assetDiscoveryRequest(row.state.assetDiscovery.input, 1);
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...legacy, options: { ...currentRequest.options, ...legacy.options, assetDiscoveryPolicyVersion: undefined } }), originalId);
+  finish(originalId, { decision: "needs-decision", reason: "纸页与东宫消息纸页没有登记别名", entities: [], corrections: [] });
+  const originalJob = get<any>("SELECT * FROM jobs WHERE id=?", originalId), originalItem = getAssetItem(item.id);
+  run(`UPDATE ${row.table} SET status='attention',error_json=? WHERE id=?`, toJson({ code: "ASSET_DISCOVERY_DECISION", message: "名称待确认" }), row.id);
+  run("UPDATE episode_pipelines SET status='attention' WHERE episode_id=?", f.episode.id);
+  resumeEpisodePipeline(f.episode.id); await step(); row = checkpoint(f.episode.id);
+  assert.notEqual(row.active_job_id, originalId, "不能把旧成功否决当作新的恢复工作");
+  assert.equal(requestOf(row.active_job_id).options.assetDiscoveryPolicyVersion, 2);
+  assert.match(requestOf(row.active_job_id).prompt, /不要求资产主名逐字出现/);
+  const proposalId = row.active_job_id; await step(); assert.equal(count(f.shot.id), 2);
+  finish(proposalId, { decision: "covered", reason: "本镜已挂载纸页的身份提案，等待独立核验", entities: [
+    { kind: "prop", name: item.entityName, quote: first, visual: "一份纸页", reason: "桌上展开的消息" }], corrections: [] });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "mounted-asset-evidence-audit");
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown");
+  finish(row.active_job_id, { approved, reason: approved ? "有完整对应依据" : "不能确认同一份消息", checks: [
+    { kind: "prop", name: item.entityName, valid: approved, evidence: "核对本镜桌上展开纸页与已有挂载用途" }] });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, approved ? "running" : "attention");
+  assert.equal(assetCoverageBasis(f.shot.id), approved ? "current" : "unknown");
+  assert.deepEqual(getAssetItem(item.id), originalItem, "不合并全剧别名、不批准草稿");
+  assert.deepEqual(get<any>("SELECT * FROM jobs WHERE id=?", originalId), originalJob);
+  assert.equal(count(f.shot.id), 3); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+  if (approved) {
+    await step(); row = checkpoint(f.episode.id);
+    assert.equal(row.stage, "prepare-assets", "核验通过后必须实际进入资产准备，不能只改运行状态");
+    assert.equal(row.state.assetRepair.returnStage, "generate-keyframes");
+  }
+  if (!approved) { resumeEpisodePipeline(f.episode.id); await step(); assert.equal(count(f.shot.id), 3, "独立否决不能再次升级或无界重试"); }
+});
+
+for (const stop of ["paused", "cancelled", "foreign-owner", "changed-input", "current-policy"] as const)
+test(`名称疑义升级尊重 ${stop}，不绕过旧任务归属或持续重试`, async () => {
+  const f = fixture("空景"), first = "纸页已经展开在桌上。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first }), f.shot.id);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "PAPER", entityName: "东宫消息纸页", itemType: "prop-master", title: "纸页" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); await step(); let row = checkpoint(f.episode.id);
+  const id = row.active_job_id, request = requestOf(id);
+  if (stop !== "current-policy") {
+    const legacy = assetDiscoveryRequest(row.state.assetDiscovery.input, 1);
+    const options = { ...request.options, ...legacy.options }; delete options.assetDiscoveryPolicyVersion;
+    if (stop === "foreign-owner") options.pipelineOwner.runId = "other-run";
+    run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...legacy, options }), id);
+  }
+  finish(id, { decision: "needs-decision", reason: "两个物件用途冲突，无法判定", entities: [], corrections: [] });
+  if (stop === "paused") pauseEpisodePipeline(f.episode.id);
+  if (stop === "cancelled") cancelEpisodePipeline(f.episode.id);
+  if (stop === "changed-input") run("UPDATE shots SET prompt='空房间',spec_json=? WHERE id=?", toJson({ firstFrame: "空房间" }), f.shot.id);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(count(f.shot.id), 1); assert.equal(count(f.shot.id, "image"), 0);
+  if (stop === "current-policy") {
+    assert.equal(row.status, "attention");
+    for (let i = 0; i < 3; i++) { resumeEpisodePipeline(f.episode.id); await step(); }
+    assert.equal(count(f.shot.id), 1, "实质疑义仍交人工，重复继续不能清空历史结论");
+  }
+  assert.equal(getAssetItem(item.id)!.status, "draft");
+});
 
 async function appearanceFixture(stage = "generate-keyframes") {
   const f = fixture("桌案");

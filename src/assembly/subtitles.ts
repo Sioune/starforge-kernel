@@ -9,6 +9,7 @@ import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 import { resolveMergeInputs } from "./recap.ts";
+import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-input-version.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -58,6 +59,7 @@ type RenderRow = {
   output_path: string | null;
   duration_ms: number | null;
   source_edl_hash: string;
+  source_input_version: string;
   created_at: string;
 };
 
@@ -66,6 +68,7 @@ type SubtitleRow = {
   assembly_id: string;
   source_render_id: string | null;
   source_edl_hash: string;
+  source_input_version: string;
   alignment_mode: string;
   status: AssemblySubtitleStatus;
   progress: number | null;
@@ -400,7 +403,14 @@ function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySu
     `${srtTime(cue.startMs)} --> ${srtTime(cue.endMs)}`,
     subtitleText(cue, style),
   ].join("\r\n")).join("\r\n\r\n") + (cues.length ? "\r\n" : "");
-  const ass = [
+  const ass = subtitleAss(assembly, cues, style);
+  writeFileSync(srtPath, `\uFEFF${srt}`, "utf8");
+  writeFileSync(assPath, `\uFEFF${ass}`, "utf8");
+  return { srtPath, assPath };
+}
+
+function subtitleAss(assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: AssemblySubtitleStyle): string {
+  return [
     "[Script Info]",
     "ScriptType: v4.00+",
     `PlayResX: ${assembly.canvas_width}`,
@@ -421,9 +431,30 @@ function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySu
       : `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style))}`),
     "",
   ].join("\r\n");
-  writeFileSync(srtPath, `\uFEFF${srt}`, "utf8");
-  writeFileSync(assPath, `\uFEFF${ass}`, "utf8");
-  return { srtPath, assPath };
+}
+
+/** Effective burn inputs only: progress, timestamps, cue IDs and saving identical
+ * text must not purchase another automatic retry budget. No sidecars are written. */
+export function assemblySubtitleRenderInputVersion(assemblyId: string): string | undefined {
+  const assembly = get<AssemblyRow & { fps: number }>("SELECT * FROM assemblies WHERE id=?", assemblyId);
+  const track = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
+  if (!assembly || !track) return undefined;
+  const source = track.source_render_id
+    ? get<RenderRow>("SELECT * FROM assembly_renders WHERE id=? AND assembly_id=?", track.source_render_id, assemblyId)
+    : undefined;
+  const file = mediaInputFileVersion;
+  const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1);
+  return createHash("sha256").update(toJson({
+    assemblyId, edl: assembly.edl_json, fps: assembly.fps,
+    source: { id: source?.id, edl: source?.source_edl_hash, duration: source?.duration_ms, file: file(source?.output_path) },
+    ass: subtitleAss(assembly, normalizeCues(fromJson<AssemblySubtitleCue[]>(track.cues_json, [])),
+      normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(track.style_json, {}), assembly.canvas_height)),
+    merge: { lead: merge.lead, tail: merge.tail, bgm: merge.bgmPath ? {
+      path: merge.bgmPath, volume: merge.bgmVolumeDb, ducking: merge.bgmDucking,
+      fadeIn: merge.bgmFadeInSec, fadeOut: merge.bgmFadeOutSec,
+    } : null },
+    files: [file(merge.lead?.path), file(merge.tail?.path), file(merge.bgmPath)],
+  })).digest("hex");
 }
 
 function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
@@ -444,6 +475,9 @@ function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
   );
   const timelineStale = currentAssembly ? row.source_edl_hash !== currentEdlHash : true;
   const sourceRenderRepairable = !sourceRenderMatches && currentRenderAvailable;
+  let renderInputCurrent = false;
+  try { renderInputCurrent = Boolean(row.source_input_version && row.source_input_version === assemblySubtitleRenderInputVersion(row.assembly_id)); }
+  catch { /* Invalid/missing packaging is stale, never a successful delivery. GET stays read-only. */ }
   return {
     id: row.id,
     assemblyId: row.assembly_id,
@@ -458,13 +492,14 @@ function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
     // 字幕时间轴和被烧录的无字幕母版都必须来自当前 EDL。过去只检查前者，
     // 会出现“预览正确，但字幕被烧进旧版成片”的隐蔽错配。
     stale: timelineStale || !currentRenderAvailable,
+    renderStale: !renderInputCurrent,
     sourceRenderCurrent: sourceRenderMatches,
     sourceRenderRepairable,
     files: {
       srt: Boolean(row.srt_path && existsSync(row.srt_path)),
       ass: Boolean(row.ass_path && existsSync(row.ass_path)),
       // 旧母版上烧出的文件不能继续作为当前版本下载。
-      video: Boolean(sourceRenderMatches && row.output_path && existsSync(row.output_path)),
+      video: Boolean(row.status === "succeeded" && renderInputCurrent && sourceRenderMatches && row.output_path && existsSync(row.output_path)),
     },
     fileName: row.output_path ? basename(row.output_path) : null,
     error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
@@ -536,21 +571,23 @@ export function listAssemblySubtitleFeed(limit = 50, dramaId?: string, summary =
 }
 
 function resolveSourceRender(assemblyId: string, renderId?: string, requiredEdlHash?: string): RenderRow | undefined {
+  const version = assemblyRenderInputVersion(assemblyId);
+  if (!version) return undefined;
   if (renderId) {
     const render = get<RenderRow>(
-      "SELECT id, assembly_id, status, output_path, duration_ms, source_edl_hash, created_at FROM assembly_renders WHERE id=? AND assembly_id=? AND status='succeeded'",
-      renderId, assemblyId,
+      "SELECT * FROM assembly_renders WHERE id=? AND assembly_id=? AND status='succeeded' AND source_input_version=?",
+      renderId, assemblyId, version,
     );
     return render && (!requiredEdlHash || render.source_edl_hash === requiredEdlHash) ? render : undefined;
   }
   return requiredEdlHash
     ? get<RenderRow>(
-      "SELECT id, assembly_id, status, output_path, duration_ms, source_edl_hash, created_at FROM assembly_renders WHERE assembly_id=? AND status='succeeded' AND source_edl_hash=? ORDER BY created_at DESC LIMIT 1",
-      assemblyId, requiredEdlHash,
+      "SELECT * FROM assembly_renders WHERE assembly_id=? AND status='succeeded' AND source_edl_hash=? AND source_input_version=? ORDER BY created_at DESC LIMIT 1",
+      assemblyId, requiredEdlHash, version,
     )
     : get<RenderRow>(
-      "SELECT id, assembly_id, status, output_path, duration_ms, source_edl_hash, created_at FROM assembly_renders WHERE assembly_id=? AND status='succeeded' ORDER BY created_at DESC LIMIT 1",
-      assemblyId,
+      "SELECT * FROM assembly_renders WHERE assembly_id=? AND status='succeeded' AND source_input_version=? ORDER BY created_at DESC LIMIT 1",
+      assemblyId, version,
     );
 }
 
@@ -676,13 +713,15 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
     );
   }
   run(
-    "UPDATE assembly_subtitle_tracks SET status='queued', progress=0, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL,business_owner_json=? WHERE id=?",
-    nowIso(), owner, row.id,
+    "UPDATE assembly_subtitle_tracks SET status='queued', progress=0, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL,business_owner_json=?,source_input_version=? WHERE id=?",
+    nowIso(), owner, assemblySubtitleRenderInputVersion(assemblyId), row.id,
   );
   return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
 }
 
 async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
+  if (!row.source_input_version || row.source_input_version !== assemblySubtitleRenderInputVersion(row.assembly_id))
+    throw new Error("ASSEMBLY_INPUT_CHANGED：字幕排队后实际输入已变化，请按当前输入重新排队；不改绑旧执行");
   const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", row.assembly_id);
   if (!assembly) throw new Error("总装不存在");
   const currentEdlHash = edlHash(assembly.edl_json);
@@ -793,7 +832,8 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   ], { timeoutMs: 240_000 });
   const currentAssembly = get<AssemblyRow>("SELECT id,episode_id,edl_json,canvas_width,canvas_height FROM assemblies WHERE id=?", row.assembly_id);
   const currentTrack = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", row.id);
-  if (currentAssembly?.edl_json !== assembly.edl_json || currentAssembly.canvas_width !== assembly.canvas_width
+  if (row.source_input_version !== assemblySubtitleRenderInputVersion(row.assembly_id)
+    || currentAssembly?.edl_json !== assembly.edl_json || currentAssembly.canvas_width !== assembly.canvas_width
     || currentAssembly.canvas_height !== assembly.canvas_height || currentTrack?.cues_json !== row.cues_json
     || currentTrack.style_json !== row.style_json || currentTrack.source_render_id !== row.source_render_id
     || JSON.stringify(resolveMergeInputs(assembly.id, assembly.episode_id, episodeOrd)) !== JSON.stringify(merge))
@@ -820,7 +860,7 @@ export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trac
   if (!queued) return { did: false };
   const startedAt = nowIso();
   try {
-    const rendered = await withQueuedMediaWork("subtitle-render", queued.id, queued.assembly_id, queued.source_edl_hash,
+    const rendered = await withQueuedMediaWork("subtitle-render", queued.id, queued.assembly_id, queued.source_input_version,
       async (progress) => {
         const claimed = run(`UPDATE assembly_subtitle_tracks SET status='running', progress=0, started_at=?, updated_at=?
           WHERE id=? AND status='queued' AND updated_at=?`, startedAt, startedAt, queued.id, queued.updated_at);

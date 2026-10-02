@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { serve } from "@hono/node-server";
 
 const directory = mkdtempSync(join(tmpdir(), "starforge-media-queue-"));
 process.env.KERNEL_DATA_DIR = directory;
@@ -15,8 +16,9 @@ const { db, get, run, nowIso, toJson } = await import("../db.ts");
 const { FFMPEG_EXECUTABLE } = await import("../system-tools.ts");
 const { captureObservedProcess } = await import("./process-watchdog.ts");
 const { withMediaWork, recoverInterruptedMediaWork } = await import("./media-work.ts");
-const { acquireMediaResources } = await import("./media-resource-budget.ts");
+const { acquireMediaResources, mediaResourceSnapshot } = await import("./media-resource-budget.ts");
 const { queueAssemblyRender, tickAssemblyRender, recoverInterruptedAssemblyRenders } = await import("../assembly/assembly.ts");
+const { assemblyRenderInputVersion } = await import("../assembly/render-input-version.ts");
 const { queueAssemblySubtitleRender, tickAssemblySubtitleRender, recoverInterruptedSubtitleRenders } = await import("../assembly/subtitles.ts");
 const { queueRecapRender, tickRecapRender, recoverInterruptedRecapRenders } = await import("../assembly/recap.ts");
 const { queueManualVideoEdit, tickManualVideoEdits, recoverInterruptedManualVideoEdits } = await import("../shots/manual-video-edit.ts");
@@ -33,12 +35,14 @@ await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-y", "-i", vide
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
 let serial = 0;
-function fixture() {
-  const n = ++serial, stamp = nowIso(), drama = `dra_queue_${n}`, assembly = `asm_queue_${n}`;
-  run("INSERT INTO dramas(id,title,created_at,updated_at) VALUES(?,'队列公平性',?,?)", drama, stamp, stamp);
+function fixture(dramaId?: string) {
+  const n = ++serial, stamp = nowIso(), drama = dramaId ?? `dra_queue_${n}`, assembly = `asm_queue_${n}`;
+  if (!get("SELECT id FROM dramas WHERE id=?", drama))
+    run("INSERT INTO dramas(id,title,created_at,updated_at) VALUES(?,'队列公平性',?,?)", drama, stamp, stamp);
   for (const ord of [1, 2]) {
     const episode = `ep_queue_${n}_${ord}`, shot = `shot_queue_${n}_${ord}`;
-    run("INSERT INTO episodes(id,drama_id,code,title,ord,created_at,updated_at) VALUES(?,?,?,'测试',?,?,?)", episode, drama, `E0${ord}`, ord, stamp, stamp);
+    run("INSERT INTO episodes(id,drama_id,code,title,ord,created_at,updated_at) VALUES(?,?,?,'测试',?,?,?)", episode, drama,
+      `E${dramaId ? n * 2 + ord : ord}`, dramaId ? n * 2 + ord : ord, stamp, stamp);
     run("INSERT INTO shots(id,episode_id,code,title,ord,created_at,updated_at) VALUES(?,?,'SH001','测试',1,?,?)", shot, episode, stamp, stamp);
     for (const kind of ["image", "video"]) run(`INSERT INTO assets(id,drama_id,shot_id,kind,mime,path,selected,width,height,duration_ms,created_at)
       VALUES(?,?,?,?,?,?,1,96,128,1000,?)`, `${kind}_${shot}`, drama, shot, kind, kind === "video" ? "video/mp4" : "image/png", kind === "video" ? video : image, stamp);
@@ -48,7 +52,7 @@ function fixture() {
     transitionIn: { type: "hard-cut", durationMs: 0 }, audioEnabled: true, speed: 1 }] });
   run(`INSERT INTO assemblies(id,episode_id,title,edl_json,canvas_width,canvas_height,fps,include_bgm,created_at,updated_at)
     VALUES(?,?,'队列测试',?,96,128,12,0,?,?)`, assembly, episode, edl, stamp, stamp);
-  return { assembly, episode, shot, asset, edl, stamp };
+  return { drama, assembly, episode, shot, asset, edl, stamp };
 }
 type Kind = "assembly-render" | "subtitle-render" | "recap-render" | "manual-video-edit";
 const tables: Record<Kind, string> = { "assembly-render": "assembly_renders", "subtitle-render": "assembly_subtitle_tracks",
@@ -62,6 +66,9 @@ async function enqueue(kind: Kind, f = fixture()) {
     const hash = createHash("sha256").update(f.edl).digest("hex"), renderId = `master_${f.assembly}`, trackId = `track_${f.assembly}`;
     run(`INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,created_at,finished_at)
       VALUES(?,?,'succeeded',?,1000,?,?,?)`, renderId, f.assembly, video, hash, f.stamp, f.stamp);
+    // This fixture represents a known render of the current inputs, not a
+    // historical receipt with unknown provenance.
+    run("UPDATE assembly_renders SET source_input_version=? WHERE id=?", assemblyRenderInputVersion(f.assembly)!, renderId);
     run(`INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,created_at,updated_at)
       VALUES(?,?,?,?,'draft',?,?,?)`, trackId, f.assembly, renderId, hash,
       toJson([{ id: "cue", kind: "narration", text: "公平推进", startMs: 0, endMs: 800, shotId: f.shot, shotCode: "SH001" }]), f.stamp, f.stamp);
@@ -359,4 +366,191 @@ test("归属恢复只扫描待处理任务；历史取消数量不增加逐行�
       AND status='cancelled'`).all("historical_parent_1") as { detail: string }[];
     assert.ok(ownerPlan.some(row => row.detail.includes(`idx_${table}_business_owner`)), JSON.stringify(ownerPlan));
   }
+});
+
+// Real API responses share the event loop with four real business queues. No
+// full server, browser takeover, model worker, or live media ledger is started.
+async function observeMixedMedia(work: () => Promise<void>) {
+  const { api } = await import("../api.ts");
+  let listening!: () => void;
+  const ready = new Promise<void>(resolve => { listening = resolve; });
+  const server = serve({ fetch: api.fetch, hostname: "127.0.0.1", port: 0 }, listening);
+  await ready;
+  const address = server.address(); assert.ok(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const originalFetch = globalThis.fetch;
+  let blockedExternal = 0;
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    if (url.origin !== origin) { blockedExternal++; throw new Error("mixed media test refuses external calls"); }
+    return originalFetch(input, init);
+  };
+  const reads: number[] = [], failures: string[] = [];
+  let running = true, maxUsed = 0, maxWaiting = 0, maxRunningKinds = 0;
+  const paths = ["/health", "/runtime/media-work", "/diagnostics/performance", "/assemblies"];
+  const reader = (async () => {
+    while (running) {
+      const start = performance.now();
+      try {
+        const response = await fetch(origin + paths[reads.length % paths.length], { signal: AbortSignal.timeout(2000) });
+        assert.equal(response.status, 200);
+        const body = await response.json() as { ok?: boolean }; assert.equal(body.ok, true);
+        reads.push(performance.now() - start);
+        const resource = mediaResourceSnapshot();
+        maxUsed = Math.max(maxUsed, resource.used); maxWaiting = Math.max(maxWaiting, resource.waiting);
+        assert.ok(resource.used <= resource.limit, JSON.stringify(resource));
+        maxRunningKinds = Math.max(maxRunningKinds, get<{ n: number }>(
+          "SELECT COUNT(DISTINCT kind) n FROM media_work_runs WHERE status='running'")!.n);
+      } catch (error) { failures.push(String(error)); }
+      await new Promise(resolve => setTimeout(resolve, 40));
+    }
+  })();
+  try {
+    await work();
+    await until(() => { const state = mediaResourceSnapshot(); return state.used === 0 && state.waiting === 0; });
+  } finally {
+    running = false; await reader;
+    globalThis.fetch = originalFetch;
+    if ("closeAllConnections" in server) server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+  assert.deepEqual(failures, [], "真实HTTP读取及额度采样不得失败");
+  assert.equal(blockedExternal, 0, "任何外部模型/平台尝试均不得发生");
+  assert.ok(reads.length >= 8, `only ${reads.length} API observations`);
+  const sorted = [...reads].sort((a, b) => a - b), p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+  assert.ok(p95 < 1000, `HTTP P95 ${p95}ms; not a production SLA`);
+  assert.equal(maxUsed, 2); assert.ok(maxWaiting > 0, "必须确实观察到资源竞争");
+  assert.ok(maxRunningKinds >= 3, "多类业务必须共同等待/推进，不能仅串行调用");
+  return { apiReads: reads.length, apiP95Ms: Math.round(p95 * 100) / 100, maxUsed, maxWaiting, maxRunningKinds };
+}
+
+function taskOutput(kind: Kind, id: string) {
+  const row = snapshot(kind, id);
+  return row.output_path ?? (row.output_asset_id ? get<{ path: string }>("SELECT path FROM assets WHERE id=?", row.output_asset_id)?.path : undefined);
+}
+function crashQueue(kind: Kind) {
+  const worker = spawn(process.execPath, [fileURLToPath(new URL("./fixtures/media-queue-crash-worker.ts", import.meta.url)), kind],
+    { env: process.env, windowsHide: true, stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  let diagnostics = ""; worker.stderr!.on("data", chunk => { diagnostics += String(chunk); });
+  const exited = new Promise<void>((resolve, reject) => { worker.once("error", reject); worker.once("exit", () => resolve()); });
+  return { worker, exited, diagnostics: () => diagnostics };
+}
+
+test("四类媒体与真实HTTP混跑：连续两次服务崩溃、暂停/取消竞争后按原编号完成", { timeout: 90_000 }, async t => {
+  const assembly = await ownedTask("assembly-render"), subtitle = await ownedTask("subtitle-render"), recap = await ownedTask("recap-render");
+  const editFixture = fixture(), edit = await enqueue("manual-video-edit", editFixture);
+  const originalIds = [assembly.id, subtitle.id, recap.id, edit.id];
+  run("UPDATE assembly_renders SET priority=999 WHERE id=?", assembly.id);
+  const metrics = await observeMixedMedia(async () => {
+    const release = await acquireMediaResources(2);
+    const workers: ReturnType<typeof crashQueue>[] = [];
+    const pending: Promise<unknown>[] = [];
+    try {
+      const first = crashQueue("assembly-render"); workers.push(first);
+      await until(() => Boolean(get("SELECT id FROM media_work_runs WHERE kind='assembly-render' AND target_id=? AND status='running' AND phase='waiting_resource'", assembly.target))
+        || first.worker.exitCode !== null, first.diagnostics);
+      assert.equal(first.worker.exitCode, null, first.diagnostics());
+      pending.push(ticks["subtitle-render"](), ticks["recap-render"](), ticks["manual-video-edit"]());
+      await until(() => get<{ n: number }>("SELECT COUNT(DISTINCT kind) n FROM media_work_runs WHERE status='running' AND phase='waiting_resource'")!.n === 4);
+      first.worker.send("crash"); await first.exited; assert.equal(first.worker.exitCode, 77);
+      pauseEpisodePipeline(assembly.f.episode);
+      assert.equal(snapshot("assembly-render", assembly.id).status, "running");
+      assert.equal(await recoverInterruptedMediaWork(), 1);
+      reconcileMediaQueueOwners("assembly-render");
+      assert.equal(snapshot("assembly-render", assembly.id).status, "paused");
+      cancelEpisodePipeline(subtitle.f.episode); pauseEpisodePipeline(recap.f.episode);
+      await Promise.all(pending.slice(0, 2));
+      assert.equal(snapshot("subtitle-render", subtitle.id).status, "cancelled");
+      assert.equal(snapshot("recap-render", recap.id).status, "paused");
+      resumeEpisodePipeline(assembly.f.episode); reconcileMediaQueueOwners("assembly-render");
+      const second = crashQueue("assembly-render"); workers.push(second);
+      await until(() => Boolean(get("SELECT id FROM media_work_runs WHERE kind='assembly-render' AND target_id=? AND status='running' AND phase='waiting_resource'", assembly.target))
+        || second.worker.exitCode !== null, second.diagnostics);
+      assert.equal(second.worker.exitCode, null, second.diagnostics());
+      second.worker.send("crash"); await second.exited; assert.equal(second.worker.exitCode, 77);
+      cancelEpisodePipeline(assembly.f.episode);
+      assert.equal(await recoverInterruptedMediaWork(), 1);
+      reconcileMediaQueueOwners();
+      for (const kind of Object.keys(tables) as Kind[]) recoveries[kind]();
+      assert.equal(snapshot("assembly-render", assembly.id).status, "cancelled", "二次恢复不复活已取消任务");
+      assert.equal(snapshot("manual-video-edit", edit.id).status, "running", "独立人工精剪不能被其他父级取消");
+    } finally {
+      release();
+      for (const child of workers) {
+        if (child.worker.exitCode === null && child.worker.signalCode === null) child.worker.kill("SIGKILL");
+        await child.exited;
+      }
+      await Promise.all(pending);
+    }
+    assert.equal(snapshot("manual-video-edit", edit.id).status, "succeeded");
+    for (const task of [assembly, subtitle, recap]) resumeEpisodePipeline(task.f.episode);
+    reconcileMediaQueueOwners();
+    await Promise.all(ownedKinds.map(kind => ticks[kind]()));
+    for (const [kind, id] of [["assembly-render", assembly.id], ["subtitle-render", subtitle.id], ["recap-render", recap.id], ["manual-video-edit", edit.id]] as [Kind, string][]) {
+      assert.equal(snapshot(kind, id).status, "succeeded", JSON.stringify(snapshot(kind, id)));
+      assert.ok(existsSync(taskOutput(kind, id)!));
+      assert.equal(get<{ n: number }>(`SELECT COUNT(*) n FROM ${tables[kind]} WHERE id=?`, id)!.n, 1);
+    }
+    assert.deepEqual([assembly.id, subtitle.id, recap.id, edit.id], originalIds);
+    assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM media_work_runs WHERE kind='assembly-render' AND target_id=? AND status='interrupted'", assembly.target)!.n, 2);
+    assert.equal(get<{ selected: number }>("SELECT selected FROM assets WHERE id=?", editFixture.asset)!.selected, 1,
+      "精剪只产出候选，不替换人工原优选");
+    assert.equal(get<{ selected: number }>("SELECT selected FROM assets WHERE id=?", snapshot("manual-video-edit", edit.id).output_asset_id!)!.selected, 0);
+    for (const task of [assembly, subtitle, recap]) cancelEpisodePipeline(task.f.episode);
+  });
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0, "不能产生模型或视频生成任务");
+  t.diagnostic(JSON.stringify(metrics));
+});
+
+test("三剧三批四类真实媒体持续混跑：坏队首准确失败，后继继续且无遗留额度", { timeout: 120_000 }, async t => {
+  const dramas = ["dra_mix_A", "dra_mix_B", "dra_mix_C"];
+  const completed: { kind: Kind; id: string; target: string }[] = [];
+  const failed: { kind: Kind; id: string; target: string }[] = [];
+  const kinds = Object.keys(tables) as Kind[];
+  const metrics = await observeMixedMedia(async () => {
+    for (const kind of kinds) {
+      const broken = fixture(dramas[0]), task = await enqueue(kind, broken);
+      // Fault injection changes only this isolated job's asset paths. The
+      // original source files and every other task stay valid and selected.
+      run("UPDATE assets SET path=? WHERE shot_id IN (SELECT id FROM shots WHERE episode_id=?)",
+        join(directory, `missing-${task.id}`), broken.episode);
+      if (kind === "recap-render") run("UPDATE assets SET path=? WHERE shot_id IN (SELECT id FROM shots WHERE episode_id=?)",
+        join(directory, `missing-${task.id}`), broken.episode.replace(/_2$/u, "_1"));
+      if (kind === "subtitle-render") run("UPDATE assembly_renders SET output_path=? WHERE assembly_id=?",
+        join(directory, `missing-${task.id}`), broken.assembly);
+      failed.push({ kind, ...task });
+    }
+    for (let wave = 0; wave < 3; wave++) {
+      const batch: typeof completed = [];
+      for (const drama of dramas) for (const kind of kinds) batch.push({ kind, ...await enqueue(kind, fixture(drama)) });
+      const drivers = kinds.map(async kind => {
+        const deadline = Date.now() + 45_000;
+        while (batch.some(item => item.kind === kind && ["queued", "running"].includes(snapshot(kind, item.id).status))) {
+          assert.ok(Date.now() < deadline, `${kind} wave ${wave} stalled`);
+          await ticks[kind]();
+        }
+      });
+      await Promise.all(drivers);
+      for (const item of batch) {
+        assert.equal(snapshot(item.kind, item.id).status, "succeeded", JSON.stringify(snapshot(item.kind, item.id)));
+        assert.ok(existsSync(taskOutput(item.kind, item.id)!));
+      }
+      completed.push(...batch);
+      // Completed targets are not claimed again by later waves/recovery.
+      await recoverInterruptedMediaWork();
+      for (const kind of kinds) recoveries[kind]();
+    }
+    for (const task of failed) {
+      assert.equal(snapshot(task.kind, task.id).status, "failed", JSON.stringify(snapshot(task.kind, task.id)));
+      assert.ok(snapshot(task.kind, task.id).error_json || snapshot(task.kind, task.id).error_text);
+      assert.ok(!taskOutput(task.kind, task.id) || !existsSync(taskOutput(task.kind, task.id)!));
+    }
+    for (const task of completed) assert.equal(get<{ n: number }>(
+      "SELECT COUNT(*) n FROM media_work_runs WHERE kind=? AND target_id=? AND status='succeeded'", task.kind, task.target)!.n, 1,
+      "后续轮次不得重复执行已完成目标");
+    assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM media_work_runs WHERE status='running'")!.n, 0);
+  });
+  assert.equal(completed.length, 36); assert.equal(failed.length, 4);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
+  t.diagnostic(JSON.stringify({ ...metrics, completed: completed.length, accuratelyFailed: failed.length, dramas: dramas.length, waves: 3 }));
 });

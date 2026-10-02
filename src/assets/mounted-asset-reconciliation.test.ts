@@ -58,6 +58,81 @@ function audited(f: ReturnType<typeof fixture>, approved = true) {
   const auditJobId = job(f.shot.id, mountedReconciliationAuditRequest(f.context, f.proposal), report);
   return { proposalJobId, auditJobId, report };
 }
+
+function refusalFixture() {
+  const f = fixture();
+  const first = f.first + "军报誊抄小吏携纸入门，小吏站在桌案旁。";
+  updateShot(f.shot.id, { specJson: toJson({ firstFrame: first, lastFrame: f.last }) });
+  const people = ["军报誊抄小吏", "小吏"].flatMap((entityName, index) =>
+    (["identity-face", "stage-outfit"] as const).map(itemType => {
+      const item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: `CLERK${index}`,
+        entityName, itemType, title: entityName, specJson: toJson({
+          provenance: { source: "shot-asset-mounting", createdAs: "draft" },
+          一致性理由: "同一名携纸入门并停在桌旁的小吏" }) });
+      assert.ok(addShotAssetRef({ shotId: f.shot.id, itemId: item.id }).ok);
+      if (!index) run("UPDATE asset_items SET status='approved' WHERE id=?", item.id);
+      return item;
+    }));
+  const inventory: any = { decision: "needs-decision", reason: "同一小吏和纸页存在重复挂载，无法唯一覆盖", entities: [], corrections: [] };
+  const inventoryJobId = job(f.shot.id, assetDiscoveryRequest(assetDiscoveryInput(f.shot.id, "完整清点", "inventory")), inventory);
+  const context = mountedReconciliationContext(f.shot.id, inventory, inventoryJobId)!;
+  assert.ok(context, "空清单否决也应进入独立重复身份提案，而非永久等待人工");
+  const proposal = { ...f.proposal, groups: [...f.proposal.groups.map((group: any) => ({ ...group, companionItemIds: [] })), {
+    name: "小吏", keepItemId: people[0]!.id, companionItemIds: [people[1]!.id],
+    duplicateItemIds: [people[2]!.id, people[3]!.id], quote: first, reason: "同一入门持纸者，保留原正式面部和全身，不混搭" }] };
+  return { ...f, first, people, inventory, inventoryJobId, context, proposal };
+}
+
+test("空实体否决进入人物/道具整理；独立审核后成对撤下重复草稿，不伪造覆盖", () => {
+  const f = refusalFixture(), proof = audited(f);
+  for (const request of [mountedReconciliationRequest(f.context), mountedReconciliationAuditRequest(f.context, f.proposal)])
+    assert.deepEqual(codexOutputSchemaIssues(request.options?.codexOutputSchema), []);
+  assert.equal(mountedReconciliationCurrent(JSON.parse(toJson(f.context))), true);
+  const before = all("SELECT * FROM asset_items ORDER BY id");
+  assert.equal(applyMountedReconciliation(f.context, f.proposal, proof.proposalJobId, proof.auditJobId), 4);
+  assert.deepEqual(all("SELECT * FROM asset_items ORDER BY id"), before);
+  assert.equal(assetCoverageBasis(f.shot.id), "unknown", "整理不等于完整清点已覆盖");
+  assert.deepEqual(localSceneAliases(f.shot.id, f.people[0]!.id), ["小吏"]);
+  assert.deepEqual(localSceneAliases(f.shot.id, f.people[1]!.id), ["小吏"]);
+  assert.deepEqual(localSceneAliases(f.next.id, f.people[0]!.id), []);
+});
+
+for (const fault of ["half-pair", "mixed-identity", "formal-duplicate", "distinct", "new-job", "changed-selection", "audit-denial"] as const)
+test(`人物成对整理保护 ${fault}，不撤挂或批准资产`, () => {
+  const f = refusalFixture(), before = all("SELECT * FROM shot_asset_refs ORDER BY id");
+  const proposal = structuredClone(f.proposal), group = proposal.groups.at(-1)!;
+  if (fault === "half-pair") group.duplicateItemIds.pop();
+  if (fault === "mixed-identity") {
+    group.companionItemIds = [f.people[3]!.id]; group.duplicateItemIds = [f.people[2]!.id, f.people[1]!.id];
+  }
+  if (fault === "formal-duplicate" || fault === "distinct") {
+    if (fault === "formal-duplicate") run("UPDATE asset_items SET status='approved' WHERE id=?", f.people[2]!.id);
+    else run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { distinctFrom: ["军报誊抄小吏"] } }), f.people[2]!.id);
+    assert.equal(mountedReconciliationCurrent(f.context), false);
+    const refreshed = mountedReconciliationContext(f.shot.id, f.inventory, f.inventoryJobId)!;
+    assert.throws(() => parseMountedReconciliation(toJson(proposal), refreshed));
+  } else if (fault === "new-job" || fault === "changed-selection" || fault === "audit-denial") {
+    const proof = audited(f, fault !== "audit-denial");
+    if (fault === "new-job") createJob({ capability: "text", targetType: "asset-item", targetId: f.people[2]!.id,
+      profileId: "text-codex-local", request: { prompt: "开始准备资产" } });
+    if (fault === "changed-selection") {
+      const asset = createShotAsset({ dramaId: f.drama.id, shotId: f.shot.id, kind: "image", mime: "image/png", path: "fixture-only", bytes: 1, sha256: "new-choice" });
+      selectAsset(f.shot.id, asset.id);
+    }
+    assert.throws(() => applyMountedReconciliation(f.context, proposal, proof.proposalJobId, proof.auditJobId));
+  } else assert.throws(() => parseMountedReconciliation(toJson(proposal), f.context));
+  assert.deepEqual(all("SELECT * FROM shot_asset_refs ORDER BY id"), before);
+});
+
+test("人物引用优先级按整对比较，不因脸和衣服各自引用数不同而强迫混搭", () => {
+  const f = refusalFixture();
+  f.people.forEach(item => run("UPDATE asset_items SET status='draft' WHERE id=?", item.id));
+  const another = createShot({ episodeId: f.episode.id, code: "SH009", title: "另镜", prompt: f.first });
+  for (const shotId of [f.next.id, another.id]) assert.ok(addShotAssetRef({ shotId, itemId: f.people[0]!.id }).ok);
+  assert.ok(addShotAssetRef({ shotId: f.next.id, itemId: f.people[3]!.id }).ok);
+  const context = mountedReconciliationContext(f.shot.id, f.inventory, f.inventoryJobId)!;
+  assert.doesNotThrow(() => parseMountedReconciliation(toJson(f.proposal), context));
+});
 test("两个严格 schema 均有效；原覆盖文字不是整理授权", () => {
   const f = fixture();
   for (const request of [mountedReconciliationRequest(f.context), mountedReconciliationAuditRequest(f.context, f.proposal)])

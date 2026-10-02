@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { serve } from "@hono/node-server";
 
 const directory = mkdtempSync(join(tmpdir(), "starforge-delivery-chain-"));
 process.env.KERNEL_DATA_DIR = directory;
@@ -19,16 +20,22 @@ seedProfilesIfEmpty();
 const adapter = getAdapter("codex-agent")!, original = adapter.run;
 after(() => { adapter.run = original; db.close(); rmSync(directory, { recursive: true, force: true }); });
 
-test("两剧两集从已回收视频自动汇聚，真实总装/导演建议/母版/字幕/交付QC全部完成", { timeout: 180_000 }, async () => {
+async function exerciseDeliveryChain(failureCodes: string[], requireIndependentCompletion = false) {
   const video = join(directory, "fixture.mp4");
-  await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=192x256:r=12:d=2",
+  if (!existsSync(video)) await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=192x256:r=12:d=2",
     "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", video], { timeoutMs: 30_000 });
   const ids: string[] = [], seen = new Map<string, Set<string>>();
   let directorCalls = 0;
+  let faultedAssembly: string | undefined, independentCompletedBeforeRecovery = false;
+  const attemptsByAssembly = new Map<string, number>(), originalRunKeys = new Map<string, string>();
   const recovered = new Set<string>();
-  adapter.run = async () => {
+  adapter.run = async (_context, request) => {
     directorCalls++;
-    if (directorCalls === 1) return { ok: false, error: { code: "CODEX_TIMEOUT", message: "故障注入：导演审核超时", retryable: true } };
+    const assemblyId = JSON.parse(request.prompt).assembly.id as string;
+    faultedAssembly ??= assemblyId;
+    const attempts = (attemptsByAssembly.get(assemblyId) ?? 0) + 1; attemptsByAssembly.set(assemblyId, attempts);
+    if (assemblyId === faultedAssembly && attempts <= failureCodes.length)
+      return { ok: false, error: { code: failureCodes[attempts - 1]!, message: "故障注入：原导演审核暂不可用", retryable: true } };
     return { ok: true, output: { kind: "text", text: JSON.stringify({ reply: "隔离测试：按指定建议进行轻微剪辑", severity: "info",
       reviewCoverage: { continuity: { checked: true, checkedClipCount: 2, checkedBoundaryCount: 1, summary: "两镜均检查" },
         paceAndRepetition: { checked: true, checkedClipCount: 2, summary: "检查节奏和重复" } },
@@ -67,14 +74,23 @@ test("两剧两集从已回收视频自动汇聚，真实总装/导演建议/母
         const checkpoint = get<{ state_json: string }>("SELECT state_json FROM episode_pipelines WHERE episode_id=?", id)!;
         const state = JSON.parse(checkpoint.state_json);
         const issue = state.recoveryIssues?.[state.activeRecoveryKey];
-        if (issue?.code === "CODEX_TIMEOUT") {
+        if (issue && failureCodes.includes(issue.code)) {
           assert.equal(view.stage, "director-review");
-          assert.deepEqual(issue.attempts, { technical: 1, content: 0, paid: 0 });
+          assert.equal(issue.attempts.technical, attemptsByAssembly.get(state.assemblyId));
+          assert.deepEqual({ content: issue.attempts.content, paid: issue.attempts.paid }, { content: 0, paid: 0 });
           const persisted = get<{ error_json: string }>("SELECT error_json FROM assembly_automation_runs WHERE run_key=?", state.directorRunKey)!;
-          assert.equal(JSON.parse(persisted.error_json).code, "CODEX_TIMEOUT");
+          assert.equal(JSON.parse(persisted.error_json).code, issue.code);
           assert.equal(JSON.parse(persisted.error_json).retryable, true);
-          issue.nextCheckAt = "2000-01-01T00:00:00Z";
-          run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", JSON.stringify(state), id);
+          if (originalRunKeys.has(id)) assert.equal(state.directorRunKey, originalRunKeys.get(id));
+          else originalRunKeys.set(id, state.directorRunKey);
+          // Let other dramas reach actual subtitle delivery while this original
+          // director receipt remains in low-frequency backoff. Not just a lane count.
+          const othersCompleted = ids.filter(other => other !== id).every(other => getEpisodePipeline(other, true)?.finalComplete);
+          if (requireIndependentCompletion && othersCompleted) independentCompletedBeforeRecovery = true;
+          if (!requireIndependentCompletion || issue.attempts.technical < failureCodes.length || othersCompleted) {
+            issue.nextCheckAt = "2000-01-01T00:00:00Z";
+            run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", JSON.stringify(state), id);
+          }
           recovered.add(id);
         }
         if (view.outputs.assemblyId && view.stage === "technical-trim")
@@ -82,8 +98,9 @@ test("两剧两集从已回收视频自动汇聚，真实总装/导演建议/母
       }
       await tickAssemblyRender(); await tickAssemblySubtitleRender();
     }
-    assert.equal(directorCalls, 5, "four directors plus one retry of the failed review, no repeated editing");
+    assert.equal(directorCalls, 4 + failureCodes.length, "four directors plus only the original receipt's technical retries, no repeated editing");
     assert.equal(recovered.size, 1);
+    if (requireIndependentCompletion) assert.equal(independentCompletedBeforeRecovery, true);
     for (const id of ids) {
       const view = getEpisodePipeline(id, true)!;
       assert.equal(view.status, "completed", JSON.stringify({ stage: view.stage, error: view.error }));
@@ -105,5 +122,77 @@ test("两剧两集从已回收视频自动汇聚，真实总装/导演建议/母
         assert.ok(seen.get(id)!.has(stage), stage);
     }
     assert.ok(pulseCount > 20, "media operations keep event loop responsive");
+    return { episodes: ids.length, directorCalls, restoredDirectors: recovered.size, originalRunKeys: [...originalRunKeys.values()],
+      independentCompletedBeforeRecovery, pulseCount };
   } finally { clearInterval(pulse); }
+}
+
+test("两剧两集从已回收视频自动汇聚，真实总装/导演建议/母版/字幕/交付QC全部完成", { timeout: 180_000 }, async () => {
+  await exerciseDeliveryChain(["CODEX_TIMEOUT"]);
 });
+
+test("一部剧原导演连续超时/限流/截断时其他三集交付，原键恢复后只应用一次且全部通过交付QC", { timeout: 180_000 }, async () => {
+  await exerciseDeliveryChain(["CODEX_TIMEOUT", "HTTP_429", "OUTPUT_TRUNCATED"], true);
+});
+
+// Explicit private soak only; never lengthen the ordinary release regression or
+// turn simulated director answers into a real-model effectiveness claim.
+const soakSeconds = Number(process.env.STARFORGE_DELIVERY_SOAK_SECONDS ?? 0);
+if (soakSeconds) {
+  assert.ok(Number.isInteger(soakSeconds) && soakSeconds >= 10 && soakSeconds <= 7200);
+  assert.ok(process.env.STARFORGE_DELIVERY_SOAK_OUT, "Explicit private evidence path required");
+  test("持续多剧后段交付：真实母版字幕、连续导演技术故障、原键恢复与HTTP共同运行", { timeout: (soakSeconds + 240) * 1000 }, async t => {
+    const { api } = await import("../api.ts");
+    const { mediaResourceSnapshot } = await import("../runtime/media-resource-budget.ts");
+    let listen!: () => void; const ready = new Promise<void>(resolve => { listen = resolve; });
+    const server = serve({ fetch: api.fetch, hostname: "127.0.0.1", port: 0 }, listen); await ready;
+    const address = server.address(); assert.ok(address && typeof address !== "string");
+    const origin = `http://127.0.0.1:${address.port}`, fetchBefore = globalThis.fetch;
+    const started = Date.now(), cpuBefore = process.cpuUsage(), rounds: unknown[] = [], reads: number[] = [], memory: unknown[] = [];
+    const failures: string[] = []; let reading = true, externalAttempts = 0, peakUsed = 0;
+    globalThis.fetch = (input, init) => {
+      const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+      if (url.origin !== origin) { externalAttempts++; throw new Error("Private delivery soak forbids model/platform calls"); }
+      return fetchBefore(input, init);
+    };
+    const paths = ["/health", "/runtime/media-work", "/diagnostics/performance", "/runtime/automation"];
+    const reader = (async () => {
+      while (reading) {
+        const at = performance.now();
+        try {
+          const response = await fetch(origin + paths[reads.length % paths.length], { signal: AbortSignal.timeout(5000) });
+          assert.equal(response.status, 200); assert.equal((await response.json() as { ok: boolean }).ok, true);
+          reads.push(performance.now() - at); const state = mediaResourceSnapshot(); peakUsed = Math.max(peakUsed, state.used);
+          assert.ok(state.used <= state.limit, JSON.stringify(state));
+        } catch (error) { failures.push(String(error)); }
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    })();
+    try {
+      do {
+        const result = await exerciseDeliveryChain(["CODEX_TIMEOUT", "HTTP_429", "OUTPUT_TRUNCATED"], true);
+        rounds.push({ elapsedMs: Date.now() - started, ...result }); memory.push({ elapsedMs: Date.now() - started, ...process.memoryUsage() });
+        assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0);
+        assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM episode_pipelines WHERE status<>'completed'")!.n, 0);
+        assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM media_work_runs WHERE status='running'")!.n, 0);
+        assert.equal(mediaResourceSnapshot().used, 0);
+        console.log(JSON.stringify({ deliverySoak: true, rounds: rounds.length, episodes: rounds.length * 4, elapsedMs: Date.now() - started }));
+        await new Promise(resolve => setTimeout(resolve, 250));
+      } while (Date.now() - started < soakSeconds * 1000);
+    } catch (error) { failures.push(`Delivery chain: ${String(error)}`); }
+    finally {
+      reading = false; await reader; globalThis.fetch = fetchBefore;
+      if ("closeAllConnections" in server) server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+    const sorted = [...reads].sort((a, b) => a - b), p95Ms = sorted[Math.ceil(sorted.length * .95) - 1]!;
+    const report = { at: new Date().toISOString(), directory, durationMs: Date.now() - started, requestedSeconds: soakSeconds,
+      productionTouched: false, externalAttempts, generatedJobs: 0, directorOutputSubstituted: true, actualMediaExecution: true,
+      rounds, deliveredEpisodes: rounds.length * 4, apiReads: reads.length, apiP95Ms: p95Ms, apiMaxMs: sorted.at(-1),
+      peakMediaUnits: peakUsed, cpu: process.cpuUsage(cpuBefore), memory, failures,
+      passed: !externalAttempts && !failures.length && p95Ms < 300 && rounds.length >= 2 };
+    writeFileSync(process.env.STARFORGE_DELIVERY_SOAK_OUT!, JSON.stringify(report, null, 2) + "\n");
+    assert.deepEqual(failures, []); assert.equal(externalAttempts, 0); assert.ok(report.passed, JSON.stringify({ p95Ms, rounds: rounds.length }));
+    t.diagnostic(JSON.stringify({ episodes: report.deliveredEpisodes, durationMs: report.durationMs, apiP95Ms: p95Ms }));
+  });
+}

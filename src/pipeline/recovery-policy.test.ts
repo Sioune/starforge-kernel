@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyRecovery, planRecoveryIssue, recoveryDue } from "./recovery-policy.ts";
+import { classifyRecovery, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue } from "./recovery-policy.ts";
+
+test("旧回执只按明确技术码兼容，不靠子串或非布尔标记授权重试", () => {
+  for (const code of ["CODEX_QUEUE_TIMEOUT", "CODEX_PROCESS_ERROR", "NETWORK_ERROR", "CODEX_RUN_FAILED", "INVOKE_FAILED", "HTTP_408"]) {
+    assert.equal(isTransientTechnicalFailure(code), true, code);
+    assert.equal(isTransientTechnicalFailure(code, false), false, code);
+  }
+  for (const code of ["CODEX_INVALID_OUTPUT_SCHEMA", "FACE_GRID_INVALID_OUTPUT", "CUSTOM_TIMEOUT_POLICY_DENIED", "UNKNOWN"]) {
+    assert.equal(isTransientTechnicalFailure(code), false, code);
+    assert.equal(isTransientTechnicalFailure(code, "true" as unknown as boolean), false, code);
+  }
+  assert.equal(isTransientTechnicalFailure("CODEX_TIMEOUT", "false" as unknown as boolean), true);
+});
 
 test("结构化可重试性保留；未知临时服务码可恢复，显式不可重试不得循环", () => {
   assert.equal(classifyRecovery("PROVIDER_TEMPORARILY_UNAVAILABLE", true).category, "technical");

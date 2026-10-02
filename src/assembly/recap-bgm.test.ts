@@ -144,6 +144,8 @@ test("真实字幕成片使用自选 BGM，关闭 ducking 时也无 FFmpeg 悬�
   ffmpeg(["-f","lavfi","-i","color=c=black:s=96x128:r=12:d=1.5","-f","lavfi","-i","anullsrc=r=48000:cl=stereo","-t","1.5","-c:v","libx264","-c:a","aac",master]);
   const hash=createHash("sha256").update(edl).digest("hex");
   run("INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,created_at,finished_at) VALUES('rnd_bgm','asm_bgm','succeeded',?,1500,?,?,?)",master,hash,stamp,stamp);
+  const { assemblyRenderInputVersion } = await import("./render-input-version.ts");
+  run("UPDATE assembly_renders SET source_input_version=? WHERE id='rnd_bgm'", assemblyRenderInputVersion("asm_bgm"));
   run("UPDATE assemblies SET include_recap=1,include_preview=1,include_bgm=1,bgm_ducking=0 WHERE id='asm_bgm'");
   run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES('str_bgm','asm_bgm','rnd_bgm',?,'draft','[]','{}',?,?)",hash,stamp,stamp);
   run("UPDATE assembly_subtitle_tracks SET cues_json=? WHERE id='str_bgm'",

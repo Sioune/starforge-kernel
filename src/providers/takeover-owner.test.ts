@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,7 +12,7 @@ process.env.KERNEL_DATA_DIR = directory;
 const { db, run } = await import("../db.ts");
 const { reserveJimengTakeover, bindJimengTakeoverProcess, finishJimengTakeover, recoverJimengTakeoverOwners,
   jimengTakeoverAction, hasJimengSubmission, recordJimengWorkerHealth, jimengWorkerHealth,
-  listJimengTakeoverOwners, ensureTakeoverOwnerSchema, validateJimengTakeoverWorkers } = await import("./takeover-owner.ts");
+  listJimengTakeoverOwners, ensureTakeoverOwnerSchema, validateJimengTakeoverWorkers, probeTakeoverProcess } = await import("./takeover-owner.ts");
 const { patchJimengSubmissionGuards } = await import("./jimeng-submission-guard-patch.ts");
 ensureTakeoverOwnerSchema();
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -45,6 +47,71 @@ test("同任务和同工作位双重互斥；A占用不阻塞B", async () => {
   assert.equal((await reserveJimengTakeover(task(), B, r.deps)).ok, false);
   assert.equal((await reserveJimengTakeover(task("other"), B, r.deps)).ok, true);
   assert.equal(listJimengTakeoverOwners().length, 2);
+});
+
+test("真实OS子进程持有原任务：重复接管拒绝、B继续、退出后仅回收原任务", { timeout: 30_000 }, async () => {
+  const child = spawn(process.execPath, ["--input-type=module", "-e",
+    `process.stdin.setEncoding('utf8'); let input=''; process.stdin.on('data', c=>{input+=c; if(input.includes('STARFORGE_JIMENG_READY:')) process.stdout.write('READY\\n');}); setInterval(()=>{},1000);`],
+    { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(child, "exit");
+  child.stdin.on("error", () => {});
+  let now = Date.now();
+  const deps = { now: () => now };
+  try {
+    await once(child, "spawn");
+    assert.ok(child.pid);
+    const first = await reserve(task("real_process", { submittedAt: new Date().toISOString() }), A, deps);
+    assert.equal(first.action, "collect");
+    const binding = await bindJimengTakeoverProcess(first, child.pid, deps);
+    assert.ok(binding.ok);
+    const ready = once(child.stdout, "data");
+    child.stdin.write(binding.startupLine);
+    assert.match(String((await ready)[0]), /READY/);
+    const identity = await probeTakeoverProcess(child.pid);
+    assert.equal(identity.state, "alive");
+    assert.deepEqual(listJimengTakeoverOwners()[0]?.child, binding.identity);
+    now += 90 * 60_000;
+    const duplicate = await reserveJimengTakeover(task("real_process"), A, deps);
+    assert.equal(duplicate.ok, false);
+    if (!duplicate.ok) assert.equal(duplicate.reason, "owner_alive");
+    const other = await reserve(task("real_other"), B, deps);
+    assert.equal(other.worker.slot, "B");
+    assert.equal(finishJimengTakeover(other, { exitCode: 0 }, deps), true);
+    child.kill(); await exited;
+    assert.equal((await probeTakeoverProcess(child.pid)).state, "dead");
+    assert.equal(await recoverJimengTakeoverOwners(deps), 1);
+    const cooling = await reserveJimengTakeover(task("real_process"), A, deps);
+    assert.equal(cooling.ok, false);
+    if (!cooling.ok) assert.equal(cooling.reason, "cooldown");
+    now += 5 * 60_000 + 1;
+    const next = await reserve(task("real_process", { submittedAt: new Date().toISOString() }), A, deps);
+    assert.equal(next.action, "collect"); assert.equal(next.attempt, 2);
+    assert.equal(finishJimengTakeover(first, { exitCode: 0 }, deps), false);
+    assert.equal(listJimengTakeoverOwners()[0]?.attemptId, next.attemptId);
+    finishJimengTakeover(next, { exitCode: 0 }, deps);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await exited;
+  }
+});
+
+test("A的进程探针迟迟不返回时，空闲B不等待A且不抢占A", async () => {
+  const r = runtime();
+  const first = await reserve(task("onA"), A, r.deps);
+  await bindJimengTakeoverProcess(first, 2, r.deps);
+  let release!: (probe: TakeoverProcessProbe) => void;
+  const delayed = new Promise<TakeoverProcessProbe>(resolve => { release = resolve; });
+  const probes: number[] = [];
+  const pending = reserveJimengTakeover(task("onB"), B, { ...r.deps, probeProcess: async pid => {
+    probes.push(pid); return pid === 2 ? delayed : { state: "dead" };
+  } });
+  try {
+    const result = await Promise.race([pending, new Promise<null>(resolve => setTimeout(() => resolve(null), 150))]);
+    assert.ok(result, "空闲B不能被A的系统进程读取阻塞");
+    assert.equal(result.ok, true);
+    assert.deepEqual(probes, []);
+    assert.ok(listJimengTakeoverOwners().some(row => row.attemptId === first.attemptId));
+  } finally { release({ state: "unknown", reason: "A still unreadable" }); await pending; }
 });
 
 test("wrapper PID+birth落库才给READY；重复或旧owner绑定不会放行", async () => {

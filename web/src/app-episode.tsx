@@ -1,7 +1,8 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { startPolling } from "./polling.ts";
+import { createDraftReadFence } from "./draft-read-fence.ts";
 import { type AssetListItem } from "./api.ts";
-import { api, type AssetItem, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
+import { api, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode } from "../../src/shared/automation-mode.ts";
 import { PIPELINE_EXECUTION_MODE_LABELS, type PipelineExecutionMode } from "../../src/shared/pipeline-mode.ts";
 import { PROP_STATES, PROP_STATE_LABELS, type PropState } from "../../src/shots/prop-state-evidence.ts";
@@ -47,6 +48,8 @@ export function ScriptBody({ text }: { text: string }) {
 }
 
 export function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void }) {
+  const draftFence = useMemo(() => createDraftReadFence<"prompt" | "keyframe" | "video">(), [shot.id]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
   const spec = useMemo(() => {
     if (!shot.specJson) return null;
     try {
@@ -63,28 +66,29 @@ export function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void 
   const [error, setError] = useState("");
 
   useEffect(() => {
-    setPrompt(shot.prompt);
-    setKeyframePrompt(shot.keyframePrompt || spec?.imagePrompt || "");
-    setVideoPrompt(stripClientReferenceManifests(shot.videoPrompt || spec?.videoPrompt || ""));
-    setNote("");
-    setError("");
-  }, [shot.id, shot.prompt, shot.keyframePrompt, shot.videoPrompt, spec?.imagePrompt, spec?.videoPrompt]);
+    if (draftFence.pristine("prompt")) setPrompt(shot.prompt);
+    if (draftFence.pristine("keyframe")) setKeyframePrompt(shot.keyframePrompt || spec?.imagePrompt || "");
+    if (draftFence.pristine("video")) setVideoPrompt(stripClientReferenceManifests(shot.videoPrompt || spec?.videoPrompt || ""));
+  }, [draftFence, shot.prompt, shot.keyframePrompt, shot.videoPrompt, spec?.imagePrompt, spec?.videoPrompt]);
 
   const dirty =
     prompt !== shot.prompt ||
     keyframePrompt !== (shot.keyframePrompt || spec?.imagePrompt || "") ||
-    videoPrompt !== (shot.videoPrompt || spec?.videoPrompt || "");
+    videoPrompt !== stripClientReferenceManifests(shot.videoPrompt || spec?.videoPrompt || "");
 
   const save = async () => {
+    const submitted = draftFence.captureWrite(["prompt", "keyframe", "video"]);
     setSaving(true); setError(""); setNote("");
     try {
       await api.updateShot(shot.id, { prompt, keyframePrompt, videoPrompt });
-      setNote("已保存。后续生图、生视频和 AI 总装都会使用这份最新提示词。");
+      if (!draftFence.isActiveWrite(submitted)) return;
+      setNote(draftFence.isCurrentWrite(submitted) ? "已保存。后续生图、生视频和 AI 总装都会使用这份最新提示词。"
+        : "已保存提交时的分镜提示词；保存期间的新修改已保留，尚未保存。");
       onSaved();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setSaving(false);
+      if (draftFence.isActiveWrite(submitted)) setSaving(false);
     }
   };
 
@@ -137,15 +141,15 @@ export function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void 
           </button>
         </div>
         <label className="assembly-field">基础提示词
-          <textarea rows={4} value={prompt} onChange={(e) => setPrompt(e.target.value)}
+          <textarea rows={4} value={prompt} onChange={(e) => { draftFence.changed("prompt"); setNote(""); setPrompt(e.target.value); }}
             placeholder="分镜的基础画面与内容描述" />
         </label>
         <label className="assembly-field">关键帧生图提示词
-          <textarea rows={6} value={keyframePrompt} onChange={(e) => setKeyframePrompt(e.target.value)}
+          <textarea rows={6} value={keyframePrompt} onChange={(e) => { draftFence.changed("keyframe"); setNote(""); setKeyframePrompt(e.target.value); }}
             placeholder="用于生成关键帧总图的完整提示词" />
         </label>
         <label className="assembly-field">生视频提示词
-          <textarea rows={6} value={videoPrompt} onChange={(e) => setVideoPrompt(e.target.value)}
+          <textarea rows={6} value={videoPrompt} onChange={(e) => { draftFence.changed("video"); setNote(""); setVideoPrompt(e.target.value); }}
             placeholder="动作、运镜、台词和关键帧区域对应的完整提示词" />
         </label>
         <p className="hint">保存后，下一次生图、生视频会优先使用这里的关键帧/视频提示词；AI 总装导演也会读取最新版本。</p>
@@ -156,6 +160,9 @@ export function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void 
   );
 }
 
+type ResplitSettings = { minSeconds: number; maxSeconds: number; targetSeconds: number; profileId?: string; narrativeEnhancement: boolean };
+type ReviewedResplit = { plan: ResplitPlan; settings: ResplitSettings };
+
 export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialReviewJobId }: {
   episodeId: string;
   episodeLabel: string;
@@ -163,17 +170,25 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
   onApplied: () => void;
   initialReviewJobId?: string;
 }) {
+  const draftFence = useMemo(() => createDraftReadFence<"settings" | "plan">(), [episodeId]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
+  const request = useRef<{ tokens: ReturnType<typeof draftFence.captureWrite>; settings: ResplitSettings } | null>(null);
+  const restoredJob = useRef<string | null>(null);
   const [minSeconds, setMinSeconds] = useState("10");
   const [maxSeconds, setMaxSeconds] = useState("15");
   const [targetSeconds, setTargetSeconds] = useState("90");
   const [narrativeEnhancement, setNarrativeEnhancement] = useState(true);
   const [profileId, setProfileId] = useEnginePreference("kernel.engine.episode-resplit.text", "text-codex-local");
   const [plan, setPlan] = useState<ResplitPlan | null>(null);
+  const [planSettings, setPlanSettings] = useState<ResplitSettings | null>(null);
+  const [pendingPlan, setPendingPlan] = useState<ReviewedResplit | null>(null);
   const [busy, setBusy] = useState(initialReviewJobId ? "codex" : "");
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [blocked, setBlocked] = useState<ReplaceBlocked | null>(null);
   const [codexJobId, setCodexJobId] = useState<string | null>(initialReviewJobId ?? null);
+  const resultReadOnly = useRef(Boolean(initialReviewJobId));
+  const [pendingTaskResult, setPendingTaskResult] = useState<string | null>(null);
 
   const project = useContext(ProjectScopeContext);
   const automationMode = resolveAutomationMode(project.enginePreferences);
@@ -191,45 +206,91 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
   // The effective mode-compatible profile is a read-time view. Do not persist
   // it merely because this page or the profile catalogue finished loading.
 
+  const settings = (enhancement = narrativeEnhancement): ResplitSettings => ({
+    minSeconds: Number(minSeconds) || 10, maxSeconds: Number(maxSeconds) || 15,
+    targetSeconds: effectiveTargetSeconds, profileId: effectiveProfileId, narrativeEnhancement: enhancement,
+  });
+  const changeSettings = () => {
+    draftFence.changed("settings"); setNote(""); setBlocked(null);
+    if (plan && planSettings) { setPendingPlan({ plan, settings: planSettings }); setPlan(null); setPlanSettings(null); }
+  };
+  const receivePlan = (reviewed: ReviewedResplit, tokens: ReturnType<typeof draftFence.captureWrite>) => {
+    if (!draftFence.isActiveWrite(tokens)) return;
+    if (!draftFence.isCurrentWrite(tokens)) {
+      setPendingPlan(reviewed);
+      setNote("拆镜方案对应提交时的设置；你随后修改的设置已保留。可明确载入原方案及原设置，或按新设置重新生成。");
+      return;
+    }
+    setMinSeconds(String(reviewed.settings.minSeconds)); setMaxSeconds(String(reviewed.settings.maxSeconds));
+    setTargetSeconds(String(reviewed.settings.targetSeconds)); setNarrativeEnhancement(reviewed.settings.narrativeEnhancement);
+    setPlan(reviewed.plan); setPlanSettings(reviewed.settings); setPendingPlan(null); setBlocked(null);
+    setNote("拆镜审阅方案已通过校验；当前分镜和既有素材均未改动。");
+  };
+  const loadPendingPlan = () => {
+    if (!pendingPlan || busy) return;
+    draftFence.changed("settings"); draftFence.changed("plan");
+    const reviewed = pendingPlan;
+    if (reviewed.settings.profileId && reviewed.settings.profileId !== effectiveProfileId) setProfileId(reviewed.settings.profileId);
+    receivePlan(reviewed, draftFence.captureWrite(["settings", "plan"]));
+  };
+  useEffect(() => {
+    if (!initialReviewJobId || restoredJob.current === initialReviewJobId) return;
+    restoredJob.current = initialReviewJobId; draftFence.changed("plan");
+    resultReadOnly.current = true;
+    request.current = { tokens: draftFence.captureWrite(["settings", "plan"]), settings: settings() };
+    setPlan(null); setPlanSettings(null); setPendingPlan(null); setBlocked(null);
+    setBusy("codex"); setCodexJobId(initialReviewJobId);
+  }, [draftFence, initialReviewJobId]);
+
   const run = async () => {
+    if (busy) return;
+    resultReadOnly.current = false; setPendingTaskResult(null);
+    draftFence.changed("plan");
+    const submitted = { tokens: draftFence.captureWrite(["settings", "plan"]), settings: settings(true) };
+    request.current = submitted;
     // 新生成任务一律进入已批准的正式规则；narrativeEnhancement=false 只用于忠实恢复历史审核稿。
     setNarrativeEnhancement(true);
     setBusy("preview");
     setError("");
     setNote("");
     setPlan(null);
+    setPlanSettings(null); setPendingPlan(null); setBlocked(null);
     setCodexJobId(null);
     try {
-      const body = {
-        minSeconds: Number(minSeconds) || 10,
-        maxSeconds: Number(maxSeconds) || 15,
-        targetSeconds: effectiveTargetSeconds,
-        profileId: effectiveProfileId,
-        narrativeEnhancement: true,
-      };
+      const body = submitted.settings;
       if (automationMode === "codex") {
         const queued = await api.queueCodexResplit(episodeId, body);
+        if (!draftFence.isActiveWrite(submitted.tokens)) return;
         setCodexJobId(queued.job.id);
         setBusy("codex");
         setNote("已交给本机 Codex，任务正在后台队列中等待执行。你可以继续浏览页面。")
         return;
       }
       const res = await api.resplitPreview(episodeId, body);
-      setPlan(res.plan);
+      receivePlan({ plan: res.plan, settings: body }, submitted.tokens);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (draftFence.isActiveWrite(submitted.tokens)) { setError(e instanceof Error ? e.message : String(e)); setBusy(""); }
     } finally {
-      if (automationMode !== "codex") setBusy("");
+      if (automationMode !== "codex" && draftFence.isActiveWrite(submitted.tokens)) setBusy("");
     }
   };
 
   useEffect(() => {
     if (!codexJobId) return;
+    const submitted = request.current;
+    if (!submitted) return;
     let active = true;
+    const readOnly = resultReadOnly.current;
     const poll = async () => {
       try {
-        const task = await api.codexResplitTask(episodeId, codexJobId);
-        if (!active) return;
+        const task = await api.codexResplitTask(episodeId, codexJobId, readOnly);
+        if (!active || !draftFence.isActiveWrite(submitted.tokens)) return;
+        if (task.status === "pending") {
+          setBusy(""); setPendingTaskResult(task.job.id);
+          setNote("已找到原拆镜任务，尚无当前版本的已处理结果。查看不会自动修复或替换分镜；可继续处理原结果。");
+          return;
+        }
+        setPendingTaskResult(null);
         if (task.status === "queued" || task.status === "running") {
           setNote(task.status === "queued" ? "Codex 任务已入队，等待本机执行。" : "Codex 正在阅读剧本并按 EP 约束拆分镜。")
           return;
@@ -241,20 +302,18 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
         }
         setBusy("");
         setCodexJobId(null);
+        if (task.status === "cancelled") {
+          setError(""); setNote("原任务已取消，不会自动恢复或重新提交。");
+          return;
+        }
         if (task.status === "succeeded" && task.plan) {
-          if (task.options) {
-            setMinSeconds(String(task.options.minSeconds));
-            setMaxSeconds(String(task.options.maxSeconds));
-            setTargetSeconds(String(task.options.targetSeconds));
-            setNarrativeEnhancement(task.options.narrativeEnhancement === true);
-          }
-          setPlan(task.plan);
-          setNote("拆镜审阅方案已从后台任务恢复并通过正式规则校验；当前分镜和既有素材均未改动。")
+          receivePlan({ plan: task.plan, settings: { ...submitted.settings, ...task.options,
+            narrativeEnhancement: task.options?.narrativeEnhancement === true } }, submitted.tokens);
           return;
         }
         setError(task.error?.message ?? "Codex 拆镜任务没有返回可用方案");
       } catch (e) {
-        if (!active) return;
+        if (!active || !draftFence.isActiveWrite(submitted.tokens)) return;
         setBusy("");
         setCodexJobId(null);
         setError(e instanceof Error ? e.message : String(e));
@@ -265,7 +324,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
       active = false;
       stop();
     };
-  }, [codexJobId, episodeId]);
+  }, [codexJobId, episodeId, draftFence, pendingTaskResult]);
 
   /**
    * 应用拆镜结果。
@@ -273,37 +332,37 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
    * 所以单独进入确认状态，而不是扔一句红字让人没路可走。
    */
   const apply = async (force = false) => {
-    if (!plan) return;
+    if (!plan || !planSettings || busy) return;
+    const submitted = draftFence.captureWrite(["settings", "plan"]);
     setBusy("apply");
     setError("");
     setNote("");
     try {
       const res = await api.resplitApply(episodeId, {
-        minSeconds: Number(minSeconds) || 10,
-        maxSeconds: Number(maxSeconds) || 15,
-        targetSeconds: effectiveTargetSeconds,
-        profileId: profileId || undefined,
-        narrativeEnhancement,
+        ...planSettings,
         plan,
         force,
       });
+      if (!draftFence.isActiveWrite(submitted)) return;
       if (res.applied === false) {
         // 需要用户明确确认：进入确认态，而不是当成报错
-        setBlocked(res.blocked);
+        if (draftFence.isCurrentWrite(submitted)) setBlocked(res.blocked);
+        else setNote("提交时的方案未替换已有产出；设置已变化，旧强制确认已失效。");
         return;
       }
       const kept = res.result.detachedAssets ?? 0;
       setNote(
-        `已替换：移除 ${res.result.removed} 个旧分镜，新建 ${res.result.created} 个` +
+        `已应用提交时的方案：移除 ${res.result.removed} 个旧分镜，新建 ${res.result.created} 个` +
           (kept > 0 ? `；${kept} 张旧产出已从旧分镜上脱离并保留` : ""),
       );
-      setPlan(null);
+      if (draftFence.isCurrentWrite(submitted)) { setPlan(null); setPlanSettings(null); }
+      else setNote("已应用提交时的拆镜方案；应用期间的新设置已保留，尚未应用。");
       setBlocked(null);
       onApplied();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy("");
+      if (draftFence.isActiveWrite(submitted)) setBusy("");
     }
   };
 
@@ -336,20 +395,20 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>单镜时长区间（秒）</div>
           <div className="row">
-            <input value={minSeconds} onChange={(e) => setMinSeconds(e.target.value)} style={{ width: 80 }} />
+            <input aria-label="拆镜最短时长" value={minSeconds} onChange={(e) => { changeSettings(); setMinSeconds(e.target.value); }} style={{ width: 80 }} />
             <span className="hint">-</span>
-            <input value={maxSeconds} onChange={(e) => setMaxSeconds(e.target.value)} style={{ width: 80 }} />
+            <input aria-label="拆镜最长时长" value={maxSeconds} onChange={(e) => { changeSettings(); setMaxSeconds(e.target.value); }} style={{ width: 80 }} />
           </div>
         </div>
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>
             目标总时长（秒，硬上限；默认 90 秒）
           </div>
-          <input value={targetSeconds} placeholder="90" onChange={(e) => setTargetSeconds(e.target.value)} />
+          <input aria-label="拆镜目标总时长" value={targetSeconds} placeholder="90" onChange={(e) => { changeSettings(); setTargetSeconds(e.target.value); }} />
         </div>
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>执行引擎</div>
-          <select value={effectiveProfileId} onChange={(e) => setProfileId(e.target.value)}>
+          <select aria-label="拆镜执行引擎" value={effectiveProfileId} onChange={(e) => { changeSettings(); setProfileId(e.target.value); }}>
             {allowedProfiles.map((p) => (
               <option key={p.id} value={p.id} disabled={p.health ? !p.health.ok : false}>
                 {engineProfileLabel(p, "episode-resplit")}{p.health && !p.health.ok ? "（未配置）" : ""}
@@ -379,8 +438,20 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
             {busy === "apply" ? "应用中…" : `应用到本集（${plan.shots.length} 镜）`}
           </button>
         )}
-        {plan && <button className="ghost" disabled={busy !== ""} onClick={() => setPlan(null)}>放弃</button>}
+        {plan && <button className="ghost" disabled={busy !== ""} onClick={() => { draftFence.changed("plan"); setPlan(null); setPlanSettings(null); setBlocked(null); }}>放弃</button>}
       </div>
+
+      {pendingPlan && <div className="hint" style={{ marginTop: 12 }}>
+        已保留 {pendingPlan.plan.shots.length} 镜原方案（单镜 {pendingPlan.settings.minSeconds}–{pendingPlan.settings.maxSeconds} 秒）。不会按新设置自动应用。
+        <button disabled={busy !== ""} onClick={loadPendingPlan}>载入原方案及原设置</button>
+        <button className="ghost" disabled={busy !== ""} onClick={() => setPendingPlan(null)}>放弃保留方案</button>
+      </div>}
+
+      {pendingTaskResult && <button disabled={busy !== ""} onClick={() => {
+        resultReadOnly.current = false;
+        request.current = { tokens: draftFence.captureWrite(["settings", "plan"]), settings: settings() };
+        setCodexJobId(pendingTaskResult); setPendingTaskResult(null); setBusy("codex");
+      }}>继续处理原任务结果</button>}
 
       {note && <p className="hint" style={{ color: "#3ecf8e" }}>{note}</p>}
       <ErrorLine text={error} />
@@ -1072,6 +1143,8 @@ export function CharacterCognitionPanel({ episodeId, onChanged }: { episodeId: s
 }
 
 export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; reviewJobId?: string }) {
+  const contentFence = useMemo(() => createDraftReadFence<"synopsis" | "script" | "title">(), [episodeId]);
+  useEffect(() => { contentFence.open(); return () => contentFence.close(); }, [contentFence]);
   const { data, error, reload } = useAsync(() => api.episode(episodeId), [episodeId]);
   const reviewTask = useAsync(
     () => reviewJobId ? api.job(reviewJobId) : Promise.resolve({ job: null as Job | null }),
@@ -1089,24 +1162,31 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
   const [scriptDraft, setScriptDraft] = useState("");
   const [savingContent, setSavingContent] = useState(false);
   const [contentNote, setContentNote] = useState("");
+  const [createNote, setCreateNote] = useState("");
   const contentVersion = useRef("");
 
   const create = async () => {
-    if (!title.trim()) return;
+    if (!title.trim() || busy) return;
+    const submitted = contentFence.captureWrite(["title"]);
     setBusy(true);
-    setLocalError("");
+    setLocalError(""); setCreateNote("");
     try {
       await api.createShot(episodeId, title.trim());
-      setTitle("");
+      if (!contentFence.isActiveWrite(submitted)) return;
+      if (contentFence.isCurrentWrite(submitted)) setTitle("");
+      else setCreateNote("已创建提交时的分镜；等待期间的新标题已保留，尚未创建。");
       reload();
     } catch (e) {
-      setLocalError(e instanceof Error ? e.message : String(e));
+      if (contentFence.isActiveWrite(submitted)) setLocalError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      if (contentFence.isActiveWrite(submitted)) setBusy(false);
     }
   };
 
-  const toggle = (id: string) => setOpenShots((prev) => ({ ...prev, [id]: !prev[id] }));
+  const toggle = (id: string) => {
+    if (!openShots[id]) void reload(); // Explicit reopen reads the latest saved snapshot.
+    setOpenShots((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   const episode = data?.episode;
   const episodeReviewKind = reviewTask.data?.job?.reviewKind ?? null;
@@ -1122,23 +1202,27 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
     const version = `${episode.id}:${episode.updatedAt}`;
     if (contentVersion.current === version) return;
     contentVersion.current = version;
-    setSynopsisDraft(episode.synopsis);
-    setScriptDraft(episode.sourceScript);
-    setEditingContent(false);
-  }, [episode]);
+    if (contentFence.pristine("synopsis")) setSynopsisDraft(episode.synopsis);
+    if (contentFence.pristine("script")) setScriptDraft(episode.sourceScript);
+  }, [episode, contentFence]);
 
   const saveContent = async () => {
+    const submitted = contentFence.captureWrite(["synopsis", "script"]);
     setSavingContent(true);
-    setLocalError("");
+    setLocalError(""); setContentNote("");
     try {
       await api.updateEpisode(episodeId, { synopsis: synopsisDraft, sourceScript: scriptDraft });
+      if (!contentFence.isActiveWrite(submitted)) return;
       await reload();
-      setEditingContent(false);
-      setContentNote("已保存。后续 AI 重新拆分镜、资产挂载等解析都会使用本次保存的最新内容。");
+      if (!contentFence.isActiveWrite(submitted)) return;
+      const current = contentFence.isCurrentWrite(submitted);
+      if (current) setEditingContent(false);
+      setContentNote(current ? "已保存。后续 AI 重新拆分镜、资产挂载等解析都会使用本次保存的最新内容。"
+        : "已保存提交时的本集内容；保存期间的新修改已保留，尚未保存。");
     } catch (e) {
-      setLocalError(e instanceof Error ? e.message : String(e));
+      if (contentFence.isActiveWrite(submitted)) setLocalError(e instanceof Error ? e.message : String(e));
     } finally {
-      setSavingContent(false);
+      if (contentFence.isActiveWrite(submitted)) setSavingContent(false);
     }
   };
 
@@ -1157,10 +1241,11 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
                 {savingContent ? "保存中…" : "保存"}
               </button>
               <button className="ghost" disabled={savingContent} onClick={() => {
+                contentFence.reset("synopsis"); contentFence.reset("script");
                 setSynopsisDraft(episode?.synopsis ?? "");
                 setScriptDraft(episode?.sourceScript ?? "");
                 setEditingContent(false);
-                setLocalError("");
+                setLocalError(""); setContentNote("");
               }}>取消</button>
             </>
           ) : (
@@ -1181,12 +1266,12 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
       {editingContent ? (
         <div style={{ marginTop: 12 }}>
           <div className="mono" style={{ fontSize: 12, color: "var(--muted)", marginBottom: 5 }}>剧情梗概</div>
-          <textarea value={synopsisDraft} onChange={(e) => setSynopsisDraft(e.target.value)}
+          <textarea aria-label="剧情梗概" value={synopsisDraft} onChange={(e) => { contentFence.changed("synopsis"); setContentNote(""); setSynopsisDraft(e.target.value); }}
             rows={4} placeholder="可修改本集梗概" />
           <div className="mono" style={{ fontSize: 12, color: "var(--muted)", margin: "14px 0 5px" }}>
             本集最新内容（后续 AI 解析使用）
           </div>
-          <textarea value={scriptDraft} onChange={(e) => setScriptDraft(e.target.value)}
+          <textarea aria-label="本集最新内容" value={scriptDraft} onChange={(e) => { contentFence.changed("script"); setContentNote(""); setScriptDraft(e.target.value); }}
             rows={22} style={{ minHeight: 420, fontFamily: "inherit" }}
             placeholder="修改本集剧本内容；导入时的分段标题也会保留在这里" />
         </div>
@@ -1228,12 +1313,13 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
           </span>
         </div>
         <div className="row">
-          <input value={title} placeholder="一句话描述这一镜"
-            onChange={(e) => setTitle(e.target.value)}
+          <input aria-label="新建分镜标题" value={title} placeholder="一句话描述这一镜"
+            onChange={(e) => { contentFence.changed("title"); setCreateNote(""); setTitle(e.target.value); }}
             onKeyDown={(e) => { if (e.key === "Enter") void create(); }} />
           <button className="primary" onClick={() => void create()} disabled={busy || !title.trim()}>创建</button>
         </div>
         <ErrorLine text={localError} />
+        {createNote && <p className="hint">{createNote}</p>}
       </div>
 
       {data && <MountAssetsPanel episodeId={episodeId} onApplied={reload} initialReviewJobId={mountReviewJobId} />}
@@ -1333,6 +1419,9 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
   onApplied: () => void;
   initialReviewJobId?: string;
 }) {
+  const draftFence = useMemo(() => createDraftReadFence<"plan" | "selection">(), [episodeId]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
+  const analysisTokens = useRef<ReturnType<typeof draftFence.captureWrite> | null>(null);
   const [plan, setPlan] = useState<EpisodeMountPlan | null>(null);
   const [excluded, setExcluded] = useState<Set<string>>(new Set());
   const [profileId, setProfileId] = useEnginePreference("kernel.engine.asset-mount.text", "text-codex-local");
@@ -1340,50 +1429,72 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [codexJobId, setCodexJobId] = useState<string | null>(null);
+  const resultReadOnly = useRef(false);
+  const [pendingTaskResult, setPendingTaskResult] = useState<string | null>(null);
   const restoredJob = useRef<string | null>(null);
   const project = useContext(ProjectScopeContext);
   const automationMode = resolveAutomationMode(project.enginePreferences);
   const profiles = useAsync(() => api.profilesByCapability("text"), []);
   const allowedProfiles = profilesForMode(profiles.data?.profiles ?? [], automationMode, "text");
-  const selectedProfile = (profiles.data?.profiles ?? []).find((profile) => profile.id === profileId);
-  const usesCodex = selectedProfile?.adapter === "codex-agent";
+  const effectiveProfileId = allowedProfiles.some(profile => profile.id === profileId) ? profileId
+    : AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.asset-mount.text"];
+  const usesCodex = automationMode === "codex";
 
   // 审核链接必须从项目任务记录重建方案，不能依赖用户发起任务时所在页面的组件内存。
   useEffect(() => {
     if (!initialReviewJobId || restoredJob.current === initialReviewJobId) return;
     restoredJob.current = initialReviewJobId;
+    resultReadOnly.current = true;
+    draftFence.changed("plan"); draftFence.changed("selection");
+    analysisTokens.current = draftFence.captureWrite(["plan"]);
     setPlan(null);
     setExcluded(new Set());
     setError("");
     setBusy("codex");
     setCodexJobId(initialReviewJobId);
     setNote("正在从后台任务记录恢复资产分析结果…");
-  }, [initialReviewJobId]);
+  }, [initialReviewJobId, draftFence]);
 
   const analyze = async () => {
-    setBusy("analyze"); setError(""); setNote(""); setPlan(null); setExcluded(new Set());
+    if (busy) return;
+    resultReadOnly.current = false; setPendingTaskResult(null);
+    draftFence.changed("plan");
+    const submitted = draftFence.captureWrite(["plan"]);
+    analysisTokens.current = submitted;
+    // Re-analysis refreshes the source signature but keeps deliberate exclusions.
+    setBusy("analyze"); setError(""); setNote(""); setPlan(null);
     setCodexJobId(null);
     try {
       if (usesCodex) {
-        const queued = await api.queueCodexMount(episodeId, { profileId: profileId || undefined });
+        const queued = await api.queueCodexMount(episodeId, { profileId: effectiveProfileId });
+        if (!draftFence.isActiveWrite(submitted)) return;
         setCodexJobId(queued.job.id);
         setBusy("codex");
         setNote("已交给本机 Codex 分析本集实体与资产库匹配关系。任务在后台执行，不会自动改动资产库。");
         return;
       }
-      const res = await api.mountPreview(episodeId, { profileId: profileId || undefined });
-      setPlan(res.plan);
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { if (!usesCodex) setBusy(""); }
+      const res = await api.mountPreview(episodeId, { profileId: effectiveProfileId });
+      if (draftFence.isCurrentWrite(submitted)) setPlan(res.plan);
+    } catch (e) { if (draftFence.isActiveWrite(submitted)) { setError(e instanceof Error ? e.message : String(e)); setBusy(""); } }
+    finally { if (!usesCodex && draftFence.isActiveWrite(submitted)) setBusy(""); }
   };
 
   useEffect(() => {
     if (!codexJobId) return;
+    const submitted = analysisTokens.current;
+    if (!submitted) return;
     let active = true;
+    const readOnly = resultReadOnly.current;
     const poll = async () => {
       try {
-        const task = await api.codexMountTask(episodeId, codexJobId);
-        if (!active) return;
+        const task = await api.codexMountTask(episodeId, codexJobId, readOnly);
+        if (!active || !draftFence.isCurrentWrite(submitted)) return;
+        if (task.status === "pending") {
+          setBusy(""); setPendingTaskResult(task.job.id);
+          setNote("已找到原资产分析任务，尚无当前版本的已处理结果。查看不会自动修复或挂载资产；可继续处理原结果。");
+          return;
+        }
+        setPendingTaskResult(null);
         if (task.status === "queued" || task.status === "running") {
           setNote(task.status === "queued"
             ? "Codex 资产分析任务已入队，等待本机执行。"
@@ -1397,6 +1508,10 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
         }
         setBusy("");
         setCodexJobId(null);
+        if (task.status === "cancelled") {
+          setError(""); setNote("原任务已取消，不会自动恢复或重新提交。");
+          return;
+        }
         if (task.status === "succeeded" && task.plan) {
           setPlan(task.plan);
           setNote("Codex 资产分析已完成并通过校验。请逐项复核后，再确认挂载。");
@@ -1404,7 +1519,7 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
         }
         setError(task.error?.message ?? "Codex 资产分析任务没有返回可用方案");
       } catch (e) {
-        if (!active) return;
+        if (!active || !draftFence.isCurrentWrite(submitted)) return;
         setBusy("");
         setCodexJobId(null);
         setError(e instanceof Error ? e.message : String(e));
@@ -1415,9 +1530,10 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
       active = false;
       stop();
     };
-  }, [codexJobId, episodeId]);
+  }, [codexJobId, episodeId, draftFence, pendingTaskResult]);
 
   const toggle = (key: string) => {
+    draftFence.changed("selection"); setNote("");
     setExcluded((prev) => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key); else next.add(key);
@@ -1426,7 +1542,8 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
   };
 
   const apply = async () => {
-    if (!plan) return;
+    if (!plan || busy) return;
+    const submitted = draftFence.captureWrite(["plan", "selection"]);
     setBusy("apply"); setError(""); setNote("");
     try {
       // 把被取消勾选的实体剔除后再执行
@@ -1443,15 +1560,17 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
       );
       filtered.newEntities = plan.newEntities.filter((e) => keptNames.has(`${e.kind}:${e.name}:${e.itemType}`));
       const res = await api.mountApply(episodeId, filtered);
+      if (!draftFence.isActiveWrite(submitted)) return;
       const skipped = res.result.skipped ?? [];
       setNote(
         `挂载完成：新建资产 ${res.result.createdItems} 条，新增引用 ${res.result.addedRefs} 条` +
           (skipped.length ? `；跳过 ${skipped.length} 条（${skipped.slice(0, 3).map((s) => s.name).join("、")}）` : ""),
       );
-      setPlan(null);
+      if (draftFence.isCurrentWrite(submitted)) { setPlan(null); setExcluded(new Set()); }
+      else setNote("已按提交时的勾选完成挂载；等待期间的新勾选已保留，尚未应用。重新分析会保留你的排除项。");
       onApplied();
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(""); }
+    } catch (e) { if (draftFence.isActiveWrite(submitted)) setError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isActiveWrite(submitted)) setBusy(""); }
   };
 
   const selectedCount = plan
@@ -1473,7 +1592,7 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
       </p>
       <div style={{ marginTop: 10, maxWidth: 360 }}>
         <div className="hint" style={{ marginBottom: 3 }}>分析引擎</div>
-        <select value={profileId} disabled={busy !== ""} onChange={(e) => setProfileId(e.target.value)}>
+        <select aria-label="资产挂载分析引擎" value={effectiveProfileId} disabled={busy !== ""} onChange={(e) => setProfileId(e.target.value)}>
           <option value="">自动选择资产挂载引擎</option>
           {allowedProfiles.map((p) => (
             <option key={p.id} value={p.id} disabled={p.health ? !p.health.ok : false}>
@@ -1487,6 +1606,12 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
           Codex 只会输出结构化的资产分析方案；新建资产和建立引用仍须由你确认。
         </p>
       )}
+
+      {pendingTaskResult && <button disabled={busy !== ""} onClick={() => {
+        resultReadOnly.current = false;
+        analysisTokens.current = draftFence.captureWrite(["plan"]);
+        setCodexJobId(pendingTaskResult); setPendingTaskResult(null); setBusy("codex");
+      }}>继续处理原任务结果</button>}
 
       <ErrorLine text={error} />
       {note && <p className="hint" style={{ color: "#3ecf8e" }}>{note}</p>}
@@ -1552,7 +1677,7 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
             <button className="primary" disabled={busy !== "" || selectedCount === 0} onClick={() => void apply()}>
               {busy === "apply" ? "挂载中…" : `确认挂载（${selectedCount} 条）`}
             </button>
-            <button className="ghost" disabled={busy !== ""} onClick={() => { setPlan(null); setExcluded(new Set()); }}>取消</button>
+            <button className="ghost" disabled={busy !== ""} onClick={() => { draftFence.changed("plan"); draftFence.changed("selection"); setPlan(null); setExcluded(new Set()); }}>取消</button>
           </div>
         </div>
       )}
@@ -1580,44 +1705,69 @@ export const ASSET_REF_ROLE_BY_KIND: Record<string, string> = {
 export const assetRefRole = (kind: string) => ASSET_REF_ROLE_BY_KIND[kind] ?? "reference";
 
 export function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged: () => void }) {
+  const draftFence = useMemo(() => createDraftReadFence<"picker">(), [shotId]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
+  const project = useContext(ProjectScopeContext);
   const { data, error, reload } = useAsync(() => api.shot(shotId), [shotId]);
   const [picking, setPicking] = useState(false);
   const [kind, setKind] = useState("character");
   const [category, setCategory] = useState("");
   const [busy, setBusy] = useState("");
   const [localError, setLocalError] = useState("");
-  // 与资产库页共用同一个"当前漫剧"，避免两边选的不一致
-  const [dramaId] = useState(() => localStorage.getItem("kernel.dramaId") ?? "");
+  const [note, setNote] = useState("");
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState("");
+  useEffect(() => { const timer = setTimeout(() => setSearch(query.trim()), 300); return () => clearTimeout(timer); }, [query]);
+  // Follow the live project scope; do not pin the first mounted page's project.
+  const dramaId = project.dramaId;
+  const scope = JSON.stringify([shotId, picking, dramaId, kind, category, search]);
+  const [page, setPage] = useState<{ scope: string; cursor?: string; history: Array<string | undefined> }>({ scope, history: [] });
+  const resetPicker = () => {
+    draftFence.changed("picker"); setNote("");
+    // Returning to a previous filter must not resurrect its old last-page cursor.
+    setPage({ scope: "", history: [] });
+  };
+  const cursor = page.scope === scope ? page.cursor : undefined;
+  const requestScope = JSON.stringify([scope, cursor]);
   const library = useAsync(
-    () => (picking && dramaId ? api.assetItems(dramaId, { kind, category: category || undefined }) : Promise.resolve({ items: [] as AssetItem[] })),
-    [picking, dramaId, kind, category],
+    async () => ({ requestScope, ...(picking && dramaId ? await api.assetPage(dramaId, { kind, category: category || undefined, q: search, cursor })
+      : { items: [] as AssetListItem[], nextCursor: null, filteredTotal: 0 }) }),
+    [picking, dramaId, kind, category, search, cursor, requestScope],
   );
+  const currentLibrary = library.data?.requestScope === requestScope && query.trim() === search ? library.data : null;
 
   const refs = data?.assetRefs ?? [];
 
   const add = async (item: AssetListItem) => {
-    setBusy(item.id); setLocalError("");
+    if (busy || library.loading || !currentLibrary) return;
+    const submitted = draftFence.captureWrite(["picker"]);
+    setBusy(item.id); setLocalError(""); setNote("");
     try {
       // 角色必须跟资产种类一致：道具=prop，场景=location，视觉母系统=style。
       await api.addShotAssetRef(shotId, { itemId: item.id, role: assetRefRole(item.kind) });
-      setPicking(false);
+      if (!draftFence.isActiveWrite(submitted)) return;
+      if (draftFence.isCurrentWrite(submitted)) setPicking(false);
+      else setNote("已引用提交时的资产；等待期间的新筛选或展开状态已保留。");
       reload();
       onChanged();
-    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(""); }
+    } catch (e) { if (draftFence.isActiveWrite(submitted)) setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isActiveWrite(submitted)) setBusy(""); }
   };
 
   const remove = async (refId: string) => {
-    setLocalError("");
-    try { await api.removeShotAssetRef(shotId, refId); reload(); onChanged(); }
-    catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
+    if (busy) return;
+    const submitted = draftFence.captureWrite(["picker"]);
+    setBusy(refId); setLocalError("");
+    try { await api.removeShotAssetRef(shotId, refId); if (!draftFence.isActiveWrite(submitted)) return; reload(); onChanged(); }
+    catch (e) { if (draftFence.isActiveWrite(submitted)) setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isActiveWrite(submitted)) setBusy(""); }
   };
 
   return (
     <div className="card" style={{ borderColor: "#3d4453" }}>
       <div className="between">
         <h2 style={{ margin: 0 }}>资产引用</h2>
-        <button className="primary" onClick={() => { setPicking(!picking); setLocalError(""); }}>
+        <button className="primary" onClick={() => { resetPicker(); setPicking(!picking); setLocalError(""); }}>
           {picking ? "收起" : "+ 引用资产"}
         </button>
       </div>
@@ -1628,6 +1778,7 @@ export function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged
 
       <ErrorLine text={error} />
       <ErrorLine text={localError} />
+      {note && <p className="hint">{note}</p>}
 
       {refs.length === 0 && !picking && (
         <div className="empty" style={{ marginTop: 10 }}>还没有引用资产</div>
@@ -1655,7 +1806,7 @@ export function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged
               <div className="bar" style={{ flexDirection: "column", alignItems: "stretch", gap: 4 }}>
                 <span className="row" style={{ justifyContent: "space-between" }}>
                   <span className="tag accent">{REF_ROLES.find((x) => x.value === r.role)?.label ?? r.role}</span>
-                  <button className="ghost" style={{ padding: "2px 8px", fontSize: 12 }}
+                  <button className="ghost" disabled={busy !== ""} style={{ padding: "2px 8px", fontSize: 12 }}
                     onDoubleClick={(event) => event.stopPropagation()}
                     onClick={() => void remove(r.id)}>移除</button>
                 </span>
@@ -1672,21 +1823,34 @@ export function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged
       {picking && (
         <div style={{ marginTop: 12, borderTop: "1px solid var(--line)", paddingTop: 12 }}>
           <div className="row" style={{ flexWrap: "wrap" }}>
-            <select value={kind} onChange={(e) => { setKind(e.target.value); setCategory(""); }} style={{ maxWidth: 150 }}>
+            <select aria-label="引用资产种类" value={kind} onChange={(e) => { resetPicker(); setKind(e.target.value); setCategory(""); }} style={{ maxWidth: 150 }}>
               {Object.entries(KIND_LABEL).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
             </select>
-            <select value={category} onChange={(e) => setCategory(e.target.value)} style={{ maxWidth: 170 }}>
+            <select aria-label="引用资产分类" value={category} onChange={(e) => { resetPicker(); setCategory(e.target.value); }} style={{ maxWidth: 170 }}>
               <option value="">全部三级分类</option>
               {categoryOptionsFor(kind).map((value) => <option key={value} value={value}>{ASSET_CATEGORY_META[value].label}</option>)}
             </select>
+            <input aria-label="搜索引用资产" value={query} placeholder="搜索名称或编码" onChange={(e) => { resetPicker(); setQuery(e.target.value); }} />
             <span className="hint">
               引用角色按资产种类自动归类：{KIND_LABEL[kind] ?? kind}
             </span>
           </div>
           <p className="hint" style={{ marginTop: 6 }}>只有已批准的资产可以引用；未批准的会显示为灰色不可点。</p>
 
+          <ErrorLine text={library.error} />
+          {library.error && <button disabled={library.loading} onClick={() => void library.reload()}>重试资产列表</button>}
+          <div className="row">
+            <span className="hint">共 {currentLibrary?.filteredTotal ?? "…"} 条，每页最多 60 条</span>
+            <button disabled={library.loading || page.scope !== scope || page.history.length === 0} onClick={() => {
+              draftFence.changed("picker"); const history = [...page.history]; const previous = history.pop(); setPage({ scope, cursor: previous, history });
+            }}>上一页</button>
+            <button disabled={library.loading || !currentLibrary?.nextCursor} onClick={() => {
+              draftFence.changed("picker"); setPage({ scope, cursor: currentLibrary!.nextCursor!, history: [...(page.scope === scope ? page.history : []), cursor] });
+            }}>下一页</button>
+          </div>
+
           <div style={{ maxHeight: 300, overflowY: "auto", marginTop: 8 }}>
-            {(library.data?.items ?? []).map((i) => {
+            {(currentLibrary?.items ?? []).map((i) => {
               const approved = i.status === "approved";
               return (
                 <div className="job" key={i.id}>
@@ -1698,14 +1862,14 @@ export function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged
                   <span className="row" style={{ gap: 8 }}>
                     <span className={`tag ${approved ? "ok" : ""}`}>{STATUS_LABEL[i.status] ?? i.status}</span>
                     <button className="ghost" style={{ padding: "2px 9px", fontSize: 12 }}
-                      disabled={!approved || busy !== ""} onClick={() => void add(i)}>
+                      disabled={!approved || busy !== "" || library.loading} onClick={() => void add(i)}>
                       {busy === i.id ? "引用中…" : approved ? "引用" : "未批准"}
                     </button>
                   </span>
                 </div>
               );
             })}
-            {(library.data?.items ?? []).length === 0 && <p className="hint">该种类下没有资产</p>}
+            {!library.loading && !library.error && currentLibrary?.items.length === 0 && <p className="hint">该种类下没有资产</p>}
           </div>
         </div>
       )}
@@ -1726,38 +1890,59 @@ export const REFERENCE_ROLES = [
 export const roleLabel = (value: string) => REFERENCE_ROLES.find((r) => r.value === value)?.label ?? value;
 
 export function ReferencePanel({ shotId, onChanged }: { shotId: string; onChanged: () => void }) {
+  const draftFence = useMemo(() => createDraftReadFence<"role">(), [shotId]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
   const { data, error, reload } = useAsync(() => api.references(shotId), [shotId]);
   const [role, setRole] = useState("first_frame");
   const [busy, setBusy] = useState(false);
   const [localError, setLocalError] = useState("");
+  const [note, setNote] = useState("");
 
   const upload = async (files: FileList | null) => {
-    if (!files || files.length === 0) return;
+    if (!files || files.length === 0 || busy) return;
+    const submitted = draftFence.captureWrite(["role"]);
+    const submittedRole = role;
     setBusy(true);
-    setLocalError("");
+    setLocalError(""); setNote("");
     try {
       for (const file of Array.from(files)) {
+        if (!draftFence.isCurrentWrite(submitted)) return;
         const asset = await api.uploadImage(file, shotId);
-        await api.addReference(shotId, { assetId: asset.id, role });
+        if (!draftFence.isActiveWrite(submitted)) return;
+        if (!draftFence.isCurrentWrite(submitted)) {
+          setNote("图片已上传并保留；参考用途已变化，未按旧用途继续挂载。可从素材库使用该图片。");
+          return;
+        }
+        await api.addReference(shotId, { assetId: asset.id, role: submittedRole });
+        if (!draftFence.isActiveWrite(submitted)) return;
+        if (!draftFence.isCurrentWrite(submitted)) {
+          setNote("已按提交时的用途挂载当前图片；新用途已保留，剩余图片未继续上传。");
+          reload(); onChanged(); return;
+        }
       }
+      if (!draftFence.isActiveWrite(submitted)) return;
       reload();
       onChanged();
     } catch (e) {
-      setLocalError(e instanceof Error ? e.message : String(e));
+      if (draftFence.isActiveWrite(submitted)) setLocalError(e instanceof Error ? e.message : String(e));
     } finally {
-      setBusy(false);
+      if (draftFence.isActiveWrite(submitted)) setBusy(false);
     }
   };
 
   const remove = async (refId: string) => {
+    if (busy) return;
+    const submitted = draftFence.captureWrite(["role"]);
+    setBusy(true);
     setLocalError("");
     try {
       await api.removeReference(shotId, refId);
+      if (!draftFence.isActiveWrite(submitted)) return;
       reload();
       onChanged();
     } catch (e) {
-      setLocalError(e instanceof Error ? e.message : String(e));
-    }
+      if (draftFence.isActiveWrite(submitted)) setLocalError(e instanceof Error ? e.message : String(e));
+    } finally { if (draftFence.isActiveWrite(submitted)) setBusy(false); }
   };
 
   const refs = data?.references ?? [];
@@ -1771,13 +1956,14 @@ export function ReferencePanel({ shotId, onChanged }: { shotId: string; onChange
         这里上传的图只用于本分镜，不会进入资产库。要长期复用、跟随正式版更新，请用上面的「资产引用」。
       </p>
       <div className="row" style={{ marginTop: 10, flexWrap: "wrap" }}>
-        <select value={role} onChange={(e) => setRole(e.target.value)} style={{ maxWidth: 160 }}>
+        <select aria-label="临时参考图用途" value={role} onChange={(e) => { draftFence.changed("role"); setNote(""); setRole(e.target.value); }} style={{ maxWidth: 160 }}>
           {REFERENCE_ROLES.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
         </select>
-        <input type="file" accept="image/*" multiple disabled={busy}
+        <input aria-label="上传临时参考图" type="file" accept="image/*" multiple disabled={busy}
           onChange={(e) => void upload(e.target.files)} style={{ maxWidth: 320 }} />
       </div>
       <ErrorLine text={localError} />
+      {note && <p className="hint">{note}</p>}
       <ErrorLine text={error} />
       {refs.length === 0 ? (
         <div className="empty" style={{ marginTop: 10 }}>还没有参考图</div>
@@ -1790,7 +1976,7 @@ export function ReferencePanel({ shotId, onChanged }: { shotId: string; onChange
                 : <div style={{ height: 160, background: "#0a0c10" }} />}
               <div className="bar">
                 <span className="tag accent">{roleLabel(r.role)}</span>
-                <button className="ghost" style={{ padding: "2px 8px" }} onClick={() => void remove(r.id)}>移除</button>
+                <button className="ghost" disabled={busy} style={{ padding: "2px 8px" }} onClick={() => void remove(r.id)}>移除</button>
               </div>
             </div>
           ))}

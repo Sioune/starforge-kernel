@@ -9,7 +9,8 @@ process.env.KERNEL_DATA_DIR = directory;
 const { db, get, run, toJson } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, selectAsset } = await import("../domain.ts");
 const { createAssemblyFromEpisode, getAssemblyRender, queueAssemblyRender, tickAssemblyRender, runQc } = await import("../assembly/assembly.ts");
-const { generateAssemblySubtitles, tickAssemblySubtitleRender, getAssemblySubtitleTrack } = await import("../assembly/subtitles.ts");
+const { generateAssemblySubtitles, tickAssemblySubtitleRender, getAssemblySubtitleTrack, saveAssemblySubtitles,
+  assemblySubtitleRenderInputVersion } = await import("../assembly/subtitles.ts");
 const { FFMPEG_EXECUTABLE } = await import("../system-tools.ts");
 const { captureObservedProcess } = await import("../runtime/process-watchdog.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
@@ -142,4 +143,122 @@ test("旧字幕在途而输入已换版时不覆盖字幕轨，等待原任务�
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM assembly_renders WHERE assembly_id=?", f.assemblyId)?.n, 1);
   run("UPDATE assembly_subtitle_tracks SET status='failed' WHERE id=?", trackId);
   await step(); assert.equal(f.row().stage, "render-master");
+});
+
+test("旧版字幕已耗尽重试后，新母版首轮失败仍可自动重试，不继承旧版次数", async () => {
+  const f = await fixture("render-master");
+  const state = JSON.parse(f.row().state_json);
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ ...state,
+    renderAttempts: { "render-subtitles": 3 } }), f.row().id);
+  for (let n = 0; n < 12 && getAssemblySubtitleTrack(f.assemblyId)?.status !== "queued"; n++) {
+    await step(); await tickAssemblyRender();
+    assert.equal(f.row().status, "running", f.row().error_json);
+  }
+  const track = getAssemblySubtitleTrack(f.assemblyId)!;
+  assert.equal(track.status, "queued"); assert.notEqual(track.sourceRenderId, f.old.id);
+  run("UPDATE assembly_subtitle_tracks SET status='failed',error_json=? WHERE id=?",
+    toJson({ code: "ENCODER_FAILED", message: "新版第一次失败" }), track.id);
+  await step();
+  assert.equal(f.row().status, "running", f.row().error_json);
+  assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, "queued");
+  assert.equal(JSON.parse(f.row().state_json).renderAttempts["render-subtitles"], 1);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")?.n, 0);
+});
+
+async function exhaustedSubtitles() {
+  const f = await fixture("render-master");
+  for (let n = 0; n < 12 && getAssemblySubtitleTrack(f.assemblyId)?.status !== "queued"; n++) {
+    await step(); await tickAssemblyRender();
+  }
+  const track = getAssemblySubtitleTrack(f.assemblyId)!;
+  assert.equal(track.status, "queued");
+  for (let n = 0; n < 4; n++) {
+    run("UPDATE assembly_subtitle_tracks SET status='failed',error_json=? WHERE id=?",
+      toJson({ code: "ENCODER_FAILED", message: "同输入持续失败" }), track.id);
+    await step();
+  }
+  assert.equal(f.row().status, "attention");
+  assert.equal(JSON.parse(f.row().error_json).code, "RENDER_RETRY_EXHAUSTED");
+  return { ...f, track };
+}
+
+test("字幕有效输入修正自动接回；相同保存和切回耗尽版本不恢复预算，最终真实烧录交付", async () => {
+  const f = await exhaustedSubtitles(), runId = f.row().run_id;
+  const old = getAssemblySubtitleTrack(f.assemblyId)!;
+  // New cue IDs and a save timestamp are not a new burn input.
+  assert(saveAssemblySubtitles(f.assemblyId, { cues: old.cues.map(cue => ({ ...cue, id: cue.id + "-saved" })),
+    style: old.style }).ok);
+  await step(); assert.equal(f.row().status, "attention");
+  assert(saveAssemblySubtitles(f.assemblyId, { style: { ...old.style, fontSize: old.style.fontSize + 2 } }).ok);
+  await step();
+  assert.equal(f.row().status, "running", f.row().error_json);
+  assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, "queued");
+  assert.equal(JSON.parse(f.row().state_json).renderAttempts["render-subtitles"], 0);
+  // Returning to A must remember A's exhausted budget, even though saving made it draft.
+  run("UPDATE assembly_subtitle_tracks SET status='failed' WHERE id=?", old.id);
+  assert(saveAssemblySubtitles(f.assemblyId, { style: old.style }).ok);
+  await step(); assert.equal(f.row().status, "attention");
+  assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, "draft");
+  assert(saveAssemblySubtitles(f.assemblyId, { style: { ...old.style, fontSize: old.style.fontSize + 2 } }).ok);
+  await step(); assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, "queued");
+  for (let n = 0; n < 8 && f.row().status !== "completed"; n++) {
+    await tickAssemblySubtitleRender(); await step();
+  }
+  assert.equal(f.row().status, "completed", f.row().error_json);
+  assert.equal(f.row().run_id, runId);
+  assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.files.video, true);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")?.n, 0);
+});
+
+test("字幕输入修正不复活已取消/暂停的流水线或媒体任务", async () => {
+  for (const target of ["pipeline", "track"] as const) for (const status of ["paused", "cancelled"]) {
+    const f = await exhaustedSubtitles();
+    const cues = f.track.cues.map(cue => ({ ...cue, text: cue.text + "修正" }));
+    assert(saveAssemblySubtitles(f.assemblyId, { cues }).ok);
+    if (target === "pipeline") run("UPDATE episode_pipelines SET status=? WHERE id=?", status, f.row().id);
+    else run("UPDATE assembly_subtitle_tracks SET status=? WHERE id=?", status, f.track.id);
+    await step();
+    assert.equal(f.row().status, target === "pipeline" ? status : "attention");
+    assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, target === "track" ? status : "draft");
+  }
+});
+
+test("字幕重试只按实际烧录输入分版，进度/标题/未启用BGM配置不增加预算", async () => {
+  const f = await exhaustedSubtitles();
+  const version = assemblySubtitleRenderInputVersion(f.assemblyId);
+  assert.ok(version);
+  const before = JSON.parse(f.row().state_json).subtitleRenderRetries;
+  run("UPDATE assembly_subtitle_tracks SET progress=0.5,updated_at='2099-01-01',priority=1 WHERE id=?", f.track.id);
+  run("UPDATE assemblies SET title='仅改标题',bgm_volume_db=-10,bgm_ducking=0 WHERE id=?", f.assemblyId);
+  assert.equal(assemblySubtitleRenderInputVersion(f.assemblyId), version);
+  await step(); assert.equal(f.row().status, "attention");
+  assert.deepEqual(JSON.parse(f.row().state_json).subtitleRenderRetries, before);
+  run("UPDATE assemblies SET fps=24 WHERE id=?", f.assemblyId);
+  assert.notEqual(assemblySubtitleRenderInputVersion(f.assemblyId), version);
+  await step(); assert.equal(f.row().status, "running");
+  assert.equal(f.row().stage, "render-master", "帧率改变先重建母版，不能直接把旧母版烧成新字幕版");
+  for (let n = 0; n < 12 && getAssemblySubtitleTrack(f.assemblyId)?.status !== "queued"; n++) {
+    await step(); await tickAssemblyRender();
+  }
+  assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, "queued");
+  assert.equal(JSON.parse(f.row().state_json).renderAttempts["render-subtitles"], 0);
+});
+
+test("未耗尽时重新保存同一字幕不能无限获得免费首轮；队列失败才累计实际重试", async () => {
+  const f = await fixture("render-master");
+  for (let n = 0; n < 12 && getAssemblySubtitleTrack(f.assemblyId)?.status !== "queued"; n++) {
+    await step(); await tickAssemblyRender();
+  }
+  const track = getAssemblySubtitleTrack(f.assemblyId)!;
+  for (let n = 1; n <= 3; n++) {
+    run("UPDATE assembly_subtitle_tracks SET status='failed' WHERE id=?", track.id);
+    assert(saveAssemblySubtitles(f.assemblyId, { cues: track.cues, style: track.style }).ok);
+    await step();
+    assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, "queued");
+    assert.equal(JSON.parse(f.row().state_json).renderAttempts["render-subtitles"], n);
+  }
+  run("UPDATE assembly_subtitle_tracks SET status='failed' WHERE id=?", track.id);
+  assert(saveAssemblySubtitles(f.assemblyId, { cues: track.cues, style: track.style }).ok);
+  await step(); assert.equal(f.row().status, "attention");
+  assert.equal(getAssemblySubtitleTrack(f.assemblyId)?.status, "draft");
 });

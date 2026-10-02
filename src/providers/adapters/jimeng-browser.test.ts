@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-jimeng-resolve-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
 
-const { canManuallyResolveJimengTask, expectedJimengVideoPixels, getJimengBrowserTask, jimengBrowserAdapter, jimengResolutionForModel, jimengVisibleModelKey, normalizeJimengBrowserModel } = await import("./jimeng-browser.ts");
+const { assignJimengWorkerSlot, canManuallyResolveJimengTask, expectedJimengVideoPixels, getJimengBrowserTask, jimengBrowserAdapter, jimengResolutionForModel, jimengVisibleModelKey, normalizeJimengBrowserModel } = await import("./jimeng-browser.ts");
 const { db } = await import("../../db.ts");
 
 after(() => {
@@ -65,6 +65,9 @@ test("选择样片模式只建立 480P 网页任务包，不触发提交", async
     assert.equal(task?.browserModel, "Seedance 2.5 (样片模式)");
     assert.equal(task?.options.resolution, "480P");
     assert.equal(task?.options.generationMode, "视频生成");
+    assert.equal(assignJimengWorkerSlot(task!.id, "A")?.workerSlot, "A");
+    assert.equal(assignJimengWorkerSlot(task!.id, "B"), undefined, "已绑定任务不能因无活跃租约就换工作位");
+    assert.equal(getJimengBrowserTask(task!.id)?.workerSlot, "A");
   } finally {
     if (previous == null) delete process.env.KERNEL_JIMENG_AUTO_TAKEOVER;
     else process.env.KERNEL_JIMENG_AUTO_TAKEOVER = previous;

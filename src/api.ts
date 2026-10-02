@@ -6,7 +6,7 @@ import { listMediaWork } from "./runtime/media-work.ts";
 import { mediaResourceSnapshot, mediaResourceDiagnostics } from "./runtime/media-resource-budget.ts";
 import { listJimengTakeoverOwners } from "./providers/takeover-owner.ts";
 import { automationRuntimeSnapshot, recordAutomationEvent } from "./pipeline/automation-observability.ts";
-import { executionMetricsSnapshot } from "./pipeline/execution-metrics.ts";
+import { readExecutionMetrics, readCostSummary } from "./performance/statistics-reader.ts";
 import { manualMutationTarget, beginManualIntervention, settleManualIntervention } from "./pipeline/manual-interventions.ts";
 import { currentSafetyAdaptation, directHarmPresentationIssue, safetyPresentationGuard } from "./shots/image-safety-adaptation.ts";
 import { annotateExisting, executeEpisodeImport, planEpisodeImport } from "./import/episode-import.ts";
@@ -31,6 +31,7 @@ import {
 import { readFile, stat, unlink } from "node:fs/promises";
 import { assetContinuityLines, normalizeEntityName, readAssetContinuity, writeAssetContinuity } from "./assets/continuity-contract.ts";
 import { listAssetSummaries, assetNavigation, AssetCursorError } from "./assets/asset-list.ts";
+import { assetNavigationOverview, assetNavigationPage } from "./assets/asset-navigation.ts";
 import { mediaResponse } from "./media/serve.ts";
 import { thumbnail } from "./media/thumbnails.ts";
 import { measureApi, performanceSnapshot } from "./performance/metrics.ts";
@@ -134,7 +135,6 @@ import {
 import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } from "./reference-host.ts";
 import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
 import { ASSET_DIR, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run, withRequestReads } from "./db.ts";
-import { summarizeCosts } from "./costs.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { dirname, extname, join } from "node:path";
 import { buildShotMediaPath } from "./assets/shot-media-naming.ts";
@@ -2374,10 +2374,19 @@ api.get("/asset-items", (c) => {
   if (!dramaId) return fail(c as never, 400, "PROJECT_SCOPE_REQUIRED", "查看资产库必须指定漫剧项目");
   if (!getDrama(dramaId)) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
   if (c.req.query("view") === "nav") return c.json({ ok: true, entities: assetNavigation(dramaId) });
+  if (c.req.query("view") === "nav-overview") return c.json({ ok: true, ...assetNavigationOverview(dramaId, {
+    kind: c.req.query("kind"), entityKey: c.req.query("activeKey"), itemId: c.req.query("activeItemId"),
+  }) });
+  if (c.req.query("view") === "nav-page") {
+    const kind = c.req.query("kind"), category = c.req.query("category");
+    if (!kind || !category) return fail(c as never, 400, "NAV_SCOPE_REQUIRED", "查看实体页必须指定种类和分类");
+    return c.json({ ok: true, ...assetNavigationPage({ dramaId, kind, category, q: c.req.query("q"),
+      page: c.req.query("page") === undefined ? undefined : Number(c.req.query("page")), activeKey: c.req.query("activeKey") }) });
+  }
   if (c.req.query("view") === "summary") {
     try { return c.json({ ok: true, ...listAssetSummaries({ dramaId, kind: c.req.query("kind"),
       category: c.req.query("category"), itemType: c.req.query("itemType"), status: c.req.query("status"),
-      pending: c.req.query("pending") === "true", q: c.req.query("q"),
+      pending: c.req.query("pending") === "true", q: c.req.query("q"), entityKey: c.req.query("entityKey"),
       limit: Number(c.req.query("limit") || 60), cursor: c.req.query("cursor") }, c.req.query("paged") !== "false") }); }
     catch (error) { if (error instanceof AssetCursorError) return fail(c as never, 400, "INVALID_CURSOR", error.message); throw error; }
   }
@@ -3685,7 +3694,10 @@ api.get("/runtime/media-work", (c) => c.json({ ok: true, work: listMediaWork(), 
 api.get("/runtime/jimeng-owners", (c) => c.json({ ok: true, owners: listJimengTakeoverOwners() }));
 api.get("/runtime/automation", (c) => c.json({ ok: true, ...automationRuntimeSnapshot(c.req.query("dramaId")) }));
 // Historical aggregation is explicit, not part of every lightweight queue poll.
-api.get("/runtime/automation/metrics", (c) => c.json({ ok: true, ...executionMetricsSnapshot(c.req.query("dramaId")) }));
+api.get("/runtime/automation/metrics", async (c) => {
+  try { return c.json({ ok: true, ...await readExecutionMetrics(c.req.query("dramaId")) }); }
+  catch (error) { return fail(c as never, 503, "STATISTICS_READ_FAILED", error instanceof Error ? error.message : String(error)); }
+});
 
 api.post("/runtime/text-invocations/:id/cancel", (c) => c.json({ ok: true, cancelled: cancelDurableTextInvocation(c.req.param("id")) }));
 api.post("/runtime/text-invocations/:id/retry", (c) => {
@@ -4708,4 +4720,7 @@ api.post("/jobs/tick", async (c) => {
 
 // ── 成本估算 ──────────────────────────────────────────────────────
 // 只汇总本机 jobs 的快照价格；不向供应商查询账单，避免在配置页产生额外外部请求。
-api.get("/costs", (c) => c.json({ ok: true, summary: summarizeCosts() }));
+api.get("/costs", async (c) => {
+  try { return c.json({ ok: true, summary: await readCostSummary() }); }
+  catch (error) { return fail(c as never, 503, "STATISTICS_READ_FAILED", error instanceof Error ? error.message : String(error)); }
+});

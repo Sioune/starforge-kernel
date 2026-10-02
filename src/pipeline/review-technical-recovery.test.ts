@@ -3,6 +3,8 @@ import { copyFileSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 
 const directory = mkdtempSync(join(tmpdir(), "starforge-review-recovery-"));
 process.env.KERNEL_DATA_DIR = directory;
@@ -11,8 +13,10 @@ const { createDrama, createEpisode, createShot, createShotAsset, selectAsset, se
 const { getAdapter } = await import("../providers/adapters/index.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
 const { createJob } = await import("../engine/runner.ts");
+const { createAssetItem, approveAssetDesignBrief, getAssetItem } = await import("../assets/asset-items.ts");
+const { addShotAssetRef } = await import("../assets/shot-refs.ts");
 const { getKeyframeImageQc, runKeyframeImageQc, reviewKeyframeManually } = await import("../shots/keyframe-image-qc.ts");
-const { startEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature } = await import("./episode-pipeline.ts");
+const { startEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature, cancelEpisodePipeline } = await import("./episode-pipeline.ts");
 seedProfilesIfEmpty();
 const adapter = getAdapter("codex-agent")!, originalAdapter = adapter.run, originalFetch = globalThis.fetch;
 afterEach(() => {
@@ -28,9 +32,9 @@ async function step() {
     await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(getPipelineExecutionSnapshot().lanes.every(lane => !lane.active));
 }
-function fixture() {
-  const drama = createDrama({ title: "原关键帧复审恢复", enginePreferences: { automationMode: "codex" } });
-  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "窗外云层" });
+function fixture(dramaId?: string, code = "E01") {
+  const drama = dramaId ? { id: dramaId } : createDrama({ title: "原关键帧复审恢复", enginePreferences: { automationMode: "codex" } });
+  const episode = createEpisode({ dramaId: drama.id, code, title: "窗外云层" });
   const shot = createShot({ episodeId: episode.id, code: "SH001", title: "云层", prompt: "云层缓慢流动", videoPrompt: "固定机位，云层缓慢流动。" });
   const path = join(directory, `${shot.id}.png`);
   copyFileSync(new URL("../../web/public/starforge-hero.png", import.meta.url), path);
@@ -45,6 +49,229 @@ function checkpoint(episodeId: string) {
     "SELECT * FROM episode_shot_pipelines WHERE episode_id=?", episodeId)!;
   return { ...row, state: JSON.parse(row.state_json) };
 }
+
+test("两剧四集跨阶段恢复：审核连续两次进程退出，取消保持，其他集回收原视频，恢复仅提交一次", { timeout: 60_000 }, async () => {
+  const dramas = [0, 1].map(i => createDrama({ title: `跨阶段崩溃${i}`, enginePreferences: { automationMode: "codex" } }));
+  const fixtures = [fixture(dramas[0].id), fixture(dramas[0].id, "E02"), fixture(dramas[1].id), fixture(dramas[1].id, "E02")];
+  const [recovering, cancelled, ...collecting] = fixtures;
+  run("CREATE TABLE test_cross_stage_events(kind TEXT, target TEXT, phase TEXT)");
+  const receipts = collecting.map(f => {
+    const job = createJob({ capability: "video", targetType: "shot", targetId: f.shot.id,
+      profileId: "video-jimeng-browser", request: { prompt: f.shot.videoPrompt } }); assert.ok(job.ok);
+    // File presence is sufficient for the authorized one-stop selection policy;
+    // this fixture tests receipt ownership, not codec/visual quality.
+    const video = createShotAsset({ dramaId: f.episode.dramaId, shotId: f.shot.id, kind: "video", mime: "video/mp4",
+      path: f.image.path, bytes: f.image.bytes, sha256: f.image.sha256!, durationMs: 10000 });
+    run("UPDATE assets SET job_id=? WHERE id=?", job.job.id, video.id);
+    run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "file", assetId: video.id }), job.job.id);
+    run("UPDATE episode_pipelines SET active_job_id=?,state_json=? WHERE episode_id=?", job.job.id,
+      toJson({ activeAction: "video", activeTargetId: f.shot.id }), f.episode.id);
+    return { shotId: f.shot.id, assetId: video.id, jobId: job.job.id };
+  });
+  const execute = async (phase: string, exitCode = 0) => {
+    const source = `
+      import assert from 'node:assert/strict';
+      const {db,get,run,toJson}=await import(${JSON.stringify(new URL("../db.ts", import.meta.url).href)});
+      const {selectAsset}=await import(${JSON.stringify(new URL("../domain.ts", import.meta.url).href)});
+      const {getAdapter}=await import(${JSON.stringify(new URL("../providers/adapters/index.ts", import.meta.url).href)});
+      const {recoverInterruptedTextInvocations}=await import(${JSON.stringify(new URL("../engine/durable-invoke.ts", import.meta.url).href)});
+      const {recoverInterruptedKeyframeImageQcs}=await import(${JSON.stringify(new URL("../shots/keyframe-image-qc.ts", import.meta.url).href)});
+      const {tickEpisodePipelines,getPipelineExecutionSnapshot}=await import(${JSON.stringify(new URL("./episode-pipeline.ts", import.meta.url).href)});
+      const phase=${JSON.stringify(phase)}, fixtures=${JSON.stringify(fixtures)}, receipts=${JSON.stringify(receipts)};
+      recoverInterruptedTextInvocations(); recoverInterruptedKeyframeImageQcs();
+      const started = new Set();
+      getAdapter('codex-agent').run=async (_ctx,request)=>{
+        const match=fixtures.find(f => JSON.stringify(request).includes(JSON.stringify(f.image.path)));
+        assert.ok(match,'must review a known original image');
+        const target=match.shot.id;
+        run('INSERT INTO test_cross_stage_events VALUES(?,?,?)','review',target,phase);
+        if(phase!=='crash-first') assert.notEqual(target,fixtures[1].shot.id,'cancelled episode must never review again');
+        if(phase.startsWith('crash')) {
+          started.add(target);
+          if(phase==='crash-second' || started.size===2) process.exit(77);
+          await new Promise(()=>{});
+        }
+        assert.equal(target,fixtures[0].shot.id,'only the recovering original candidate needs review');
+        if(phase==='timeout') return {ok:false,error:{code:'CODEX_TIMEOUT',message:'恢复中临时超时',retryable:true}};
+        return {ok:true,output:{kind:'text',text:toJson({overall:'pass',score:95,summary:'空景通过',hardIssues:[],warnings:[],feedback:'',propStates:[],findings:[]})}};
+      };
+      globalThis.fetch=async(url,init)=>{
+        const route=new URL(String(url)).pathname, method=init?.method??'GET';
+        if(method==='GET' && route.startsWith('/api/jobs/')) {
+          const job=get('SELECT * FROM jobs WHERE id=?',route.split('/').at(-1)); assert.ok(job);
+          return Response.json({job:{...job,output:job.output_json?JSON.parse(job.output_json):undefined}});
+        }
+        const receipt=receipts.find(r=>route==='/api/shots/'+r.shotId+'/assets/'+r.assetId+'/select');
+        if(method==='POST' && receipt) {
+          assert.equal(selectAsset(receipt.shotId,receipt.assetId),true);
+          run('INSERT INTO test_cross_stage_events VALUES(?,?,?)','select',receipt.shotId,phase);
+          return Response.json({ok:true});
+        }
+        if(method==='POST' && route==='/api/shots/'+fixtures[0].shot.id+'/generate') {
+          assert.equal(phase,'finish'); assert.equal(JSON.parse(String(init.body)).capability,'video');
+          assert.equal(get("SELECT COUNT(*) n FROM test_cross_stage_events WHERE kind='submit'").n,0);
+          run('INSERT INTO test_cross_stage_events VALUES(?,?,?)','submit',fixtures[0].shot.id,phase);
+          const at=new Date().toISOString();
+          run("INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at) VALUES ('cross-stage-video',?,'video','video-jimeng-browser','{}','shot',?,'{}','queued',?)",fixtures[0].image.dramaId,fixtures[0].shot.id,at);
+          return Response.json({job:{id:'cross-stage-video'}});
+        }
+        assert.fail('unexpected request '+method+' '+route);
+      };
+      for(let round=0;round<5;round++) {
+        await tickEpisodePipelines('http://fixture.invalid');
+        const deadline=Date.now()+10000;
+        while(getPipelineExecutionSnapshot().lanes.some(l=>l.active)&&Date.now()<deadline) await new Promise(r=>setTimeout(r,5));
+        assert.ok(getPipelineExecutionSnapshot().lanes.every(l=>!l.active),'all local steps settled');
+        // Stop at the media-generation boundary; this test must not manufacture
+        // downstream delivery evidence or run a model/platform worker.
+        run("UPDATE episode_pipelines SET status='paused' WHERE stage='create-assembly'");
+      }
+      assert.ok(!phase.startsWith('crash'),'expected an actual process exit in review'); db.close();
+    `;
+    try {
+      await promisify(execFile)(process.execPath, ["--input-type=module", "-e", source], {
+        env: { ...process.env, KERNEL_DATA_DIR: directory }, timeout: 20000, maxBuffer: 1024 * 1024, windowsHide: true });
+      assert.equal(exitCode, 0);
+    } catch (error: any) {
+      assert.equal(error.code, exitCode, error.stderr || String(error));
+    }
+  };
+  await execute("crash-first", 77);
+  for (const f of [recovering, cancelled]) assert.equal(getKeyframeImageQc(f.image.id)?.status, "running");
+  cancelEpisodePipeline(cancelled.episode.id);
+  await execute("crash-second", 77);
+  assert.equal(getKeyframeImageQc(recovering.image.id)?.status, "running");
+  await execute("backoff");
+  const cooled = checkpoint(recovering.episode.id);
+  const coolingIssue = cooled.state.recoveryIssues[cooled.state.activeRecoveryKey];
+  assert.equal(coolingIssue?.code, "TEXT_INVOKE_RECOVERY_BACKOFF");
+  assert.equal(cooled.status, "running");
+  const invocation = get<{ id: string; status: string; attempt: number; recovery_next_at: number }>(
+    "SELECT id,status,attempt,recovery_next_at FROM durable_text_invocations WHERE json_extract(scope_json,'$.targetId')=? AND status='interrupted'", recovering.shot.id)!;
+  assert.equal(invocation.attempt, 2); assert.ok(invocation.recovery_next_at > Date.now());
+  // Move only the isolated fixture deadlines, never reset attempts or recreate the call.
+  run("UPDATE durable_text_invocations SET recovery_next_at=1 WHERE id=?", invocation.id);
+  coolingIssue.nextCheckAt = "2000-01-01T00:00:00Z";
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(cooled.state), cooled.id);
+  await execute("timeout");
+  const waiting = checkpoint(recovering.episode.id);
+  const issue = waiting.state.recoveryIssues[waiting.state.activeRecoveryKey];
+  assert.ok(issue, JSON.stringify({ waiting, qc: getKeyframeImageQc(recovering.image.id) }));
+  assert.equal(issue.code, "CODEX_TIMEOUT"); assert.equal(issue.attempts.content, 0); assert.equal(issue.attempts.paid, 0);
+  assert.equal(get<{ attempt: number }>("SELECT attempt FROM durable_text_invocations WHERE id=?", invocation.id)!.attempt, 3);
+  assert.equal(selectedAssets(recovering.shot.id, "image")?.id, recovering.image.id);
+  for (const r of receipts) assert.equal(selectedAssets(r.shotId, "video")?.id, r.assetId, "unrelated episodes collect their original results during recovery");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM test_cross_stage_events WHERE kind='submit'")!.n, 0);
+  issue.nextCheckAt = "2000-01-01T00:00:00Z";
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(waiting.state), waiting.id);
+  await execute("finish");
+  assert.equal(getKeyframeImageQc(recovering.image.id)?.status, "passed");
+  assert.equal(checkpoint(recovering.episode.id).active_job_id, "cross-stage-video");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM test_cross_stage_events WHERE kind='submit'")!.n, 1);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM test_cross_stage_events WHERE kind='review' AND target=?", cancelled.shot.id)!.n, 1);
+  assert.equal(get<{ status: string }>("SELECT status FROM episode_pipelines WHERE episode_id=?", cancelled.episode.id)!.status, "cancelled");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM keyframe_image_qc WHERE status='running'")!.n, 0);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability='image'")!.n, 0);
+});
+
+for (const stage of ["resplit", "mount-assets"] as const)
+for (const source of ["http", "result"] as const) for (const retryable of [true, false])
+test(`${stage}${source === "http" ? "接口" : "任务回执"}保留显式可重试性：${retryable ? "临时故障自动等待" : "明确不可重试不循环"}`, async () => {
+  const drama = createDrama({ title: "跨入口错误语义", enginePreferences: { automationMode: "codex" } });
+  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "保留原文" });
+  startEpisodePipeline(episode.id, { executionMode: "end-to-end" });
+  const created = createJob({ capability: "text", targetType: "episode", targetId: episode.id,
+    profileId: "text-codex-local", request: { prompt: "原拆镜输入" } }); assert.ok(created.ok);
+  const error = { code: retryable ? "PROVIDER_TRANSIENT_CUSTOM" : "CODEX_TIMEOUT", message: "供应商明确判定", retryable };
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson(error), created.job.id);
+  run("UPDATE episode_pipelines SET stage=?,active_job_id=?,state_json=? WHERE episode_id=?", stage, created.job.id,
+    toJson({ activeAction: stage, activeTargetId: episode.id }), episode.id);
+  let reads = 0;
+  globalThis.fetch = async url => {
+    assert.equal(new URL(String(url)).pathname, `/api/episodes/${episode.id}/${stage}/codex/${created.job.id}`);
+    reads++;
+    return source === "http" ? Response.json({ ok: false, error }, { status: 503 })
+      : Response.json({ ok: true, status: "failed", error });
+  };
+  await step();
+  const stored = get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?", episode.id)!;
+  const state = JSON.parse(stored.state_json);
+  assert.equal(stored.status, retryable ? "running" : "attention");
+  if (retryable) {
+    const issue = state.recoveryIssues[state.activeRecoveryKey];
+    assert.equal(issue.code, error.code); assert.equal(issue.retryable, true);
+    assert.deepEqual(issue.attempts, { technical: 1, content: 0, paid: 0 });
+    assert.equal(issue.category, "technical"); assert.equal(issue.resolutionEvidence, undefined);
+  } else {
+    assert.equal(JSON.parse(stored.error_json).code, error.code);
+    assert.equal(state.activeRecoveryKey, undefined);
+  }
+  for (let i = 0; i < 3; i++) await step();
+  assert.equal(reads, 1, "退避或明确停点期间不重复请求");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", episode.id)!.n, 1);
+  assert.equal(stored.active_job_id, created.job.id, "原任务和输入保留，不新建生成或假成功");
+});
+
+for (const source of ["brief", "candidate", "image-receipt"] as const) for (const retryable of [true, false])
+test(`资产${source}审核保留原错误和可重试性：${retryable}`, async () => {
+  const f = fixture();
+  const item = createAssetItem({ dramaId: f.episode.dramaId, kind: "prop", entityCode: "CLOUD",
+    entityName: "云层", itemType: "prop-master", title: "云层形制" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  run("UPDATE assets SET shot_id=NULL,asset_item_id=?,selected=0 WHERE id=?", item.id, f.image.id);
+  if (source !== "brief") approveAssetDesignBrief(item.id, { prompt: "云层横向舒展，厚薄和层次稳定。" });
+  const job = source === "candidate" ? undefined : createJob({ capability: source === "brief" ? "text" : "image",
+    targetType: "asset-item", targetId: item.id, profileId: source === "brief" ? "text-codex-local" : "image-codex-local",
+    request: { prompt: "原输入" } });
+  assert.ok(!job || job.ok);
+  const jobId = job?.ok ? job.job.id : null;
+  if (jobId) run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ assetId: f.image.id }), jobId);
+  run("UPDATE episode_pipelines SET stage='prepare-assets',active_job_id=?,state_json=? WHERE episode_id=?", jobId,
+    toJson({ activeAction: source === "brief" ? "asset-brief" : "asset-image", activeTargetId: item.id }), f.episode.id);
+  let audits = 0, approvals = 0;
+  const error = { code: retryable ? "PROVIDER_TRANSIENT_CUSTOM" : "CODEX_TIMEOUT", message: "原审核故障", retryable };
+  adapter.run = async () => {
+    audits++;
+    return audits === 1 ? { ok: false, error } : { ok: true, output: { kind: "text", text: JSON.stringify({
+      status: "pass", score: 100, issues: [], feedback: "", warnings: [], findings: [],
+    }) } };
+  };
+  globalThis.fetch = async url => {
+    const path = new URL(String(url)).pathname;
+    if (source === "brief" && path === `/api/asset-items/${item.id}/design-brief/${jobId}`)
+      return Response.json({ ok: true, status: "succeeded", result: { prompt: "云层横向舒展，厚薄和层次稳定。" } });
+    if (source === "image-receipt" && path === `/api/jobs/${jobId}`)
+      return Response.json({ ok: true, job: { id: jobId, status: "succeeded", output: { assetId: f.image.id } } });
+    assert.equal(path, `/api/asset-items/${item.id}/approve`, "禁止重写设定、重生图或驳回原候选");
+    approvals++; run("UPDATE asset_items SET status='approved',approved_asset_id=? WHERE id=?", f.image.id, item.id);
+    return Response.json({ ok: true });
+  };
+  const read = () => checkpoint(f.episode.id);
+  await step();
+  const blocked = read();
+  assert.equal(blocked.status, retryable ? "running" : "attention");
+  assert.equal(blocked.active_job_id, jobId); assert.equal(approvals, 0); assert.equal(audits, 1);
+  assert.equal(getAssetItem(item.id)?.status, "draft");
+  if (retryable) {
+    const issue = blocked.state.recoveryIssues[blocked.state.activeRecoveryKey];
+    assert.equal(issue.code, error.code); assert.equal(issue.retryable, true);
+    assert.deepEqual(issue.attempts, { technical: 1, content: 0, paid: 0 });
+    for (let i = 0; i < 3; i++) await step();
+    assert.equal(audits, 1);
+    issue.nextCheckAt = "2000-01-01T00:00:00Z";
+    run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(blocked.state), blocked.id);
+    await step();
+    assert.equal(audits, 2, "只重审原产物");
+    assert.equal(read().status, "running");
+    assert.equal(approvals, source === "brief" ? 0 : 1);
+    assert.equal(read().state.assetPhases[item.id], source === "brief" ? "image" : "done");
+  } else {
+    assert.equal(JSON.parse(blocked.error_json!).code, error.code);
+    for (let i = 0; i < 3; i++) await step();
+    assert.equal(audits, 1); assert.equal(approvals, 0);
+  }
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", item.id)!.n, jobId ? 1 : 0);
+});
 
 test("通用拆镜文字恢复累计每次失败，重试指针持久化但不算成功，四轮后低频而非每 tick 重放", async () => {
   const drama = createDrama({ title: "拆镜恢复", enginePreferences: { automationMode: "codex" } });
@@ -108,6 +335,63 @@ async function legacyEvidenceFixture(stage = "generate-keyframes") {
     stage, toJson(state), toJson({ code: stage === "generate-keyframes" ? "KEYFRAME_REPAIR_REQUIRED" : "KEYFRAME_CONTINUITY_BLOCKED", message: "旧隔离" }), f.episode.id);
   return { ...f, jobId, signature };
 }
+
+test("实际关键帧审核分派尊重结构化动作：关闭/承托措辞不把首轮改稿升级，重规划及资产纠形仍隔离", async () => {
+  for (const action of ["rewrite-prompt", "replan-shot", "correct-asset"] as const) {
+    const f = fixture();
+    run("UPDATE assets SET selected=0 WHERE id=?", f.image.id);
+    const signature = keyframeInputSignature(getShot(f.shot.id)!);
+    const jobId = `action-routing-${f.shot.id}`;
+    run(`INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at,output_json)
+      VALUES(?,?,'image','image-codex-local',?,'shot',?,?,'succeeded',?,?)`, jobId, f.image.dramaId,
+      toJson({ id: "image-codex-local", adapter: "codex-image-agent" }), f.shot.id,
+      toJson({ options: { keyframeSourceSignature: signature } }), new Date().toISOString(), toJson({ assetId: f.image.id }));
+    run("UPDATE episode_pipelines SET stage='generate-keyframes',active_job_id=?,state_json=? WHERE episode_id=?",
+      jobId, toJson({ activeAction: "keyframe-image", activeTargetId: f.shot.id }), f.episode.id);
+    const issue = "末格关闭状态和承托关系描述不符";
+    const instruction = action === "rewrite-prompt" ? "只修正文案，保留确认机位和四格安排" : "按已确认依据修复";
+    let reviews = 0, patches = 0;
+    adapter.run = async () => {
+      reviews++;
+      return { ok: true, output: { kind: "text", text: toJson({ overall: "fail", score: 45,
+        summary: "已确认的硬缺陷", hardIssues: [issue], warnings: [], feedback: instruction, propStates: [], findings: [{
+          ruleId: "STORY_STATE", applicability: "applicable", condition: "已确认末格状态应成立", severity: "error",
+          message: issue, evidence: [{ sourceId: "image:1", location: "右下 Last", observation: "状态与给定要求不一致" }],
+          expected: "保持确认的末格状态", repair: { action, instruction },
+        }] }) } };
+    };
+    globalThis.fetch = async (url, init) => {
+      const route = new URL(String(url)).pathname;
+      if (route === `/api/jobs/${jobId}`) return Response.json({ job: { id: jobId, status: "succeeded", output: { assetId: f.image.id } } });
+      if (route === `/api/shots/${f.shot.id}` && init?.method === "PATCH") {
+        patches++; updateShot(f.shot.id, JSON.parse(String(init.body))); return Response.json({ ok: true });
+      }
+      assert.fail(`审核失败不能自动优选或直接重生：${route}`);
+    };
+    await step();
+    const row = checkpoint(f.episode.id);
+    assert.equal(reviews, 1); assert.equal(patches, 1);
+    // The original review remains a real failure. Applying its prompt correction
+    // changes the input version, so the public projection must not reuse that
+    // review as a current verdict for the revised input.
+    assert.equal(get<{ status: string }>("SELECT status FROM keyframe_image_qc WHERE asset_id=?", f.image.id)?.status, "failed");
+    const currentQc = getKeyframeImageQc(f.image.id)!;
+    assert.equal(currentQc.status, "stale");
+    assert.equal(currentQc.report?.overall, "fail");
+    assert.equal(currentQc.report?.findings?.[0]?.repair.action, action);
+    assert.equal(selectedAssets(f.shot.id, "image"), undefined);
+    assert.equal(row.state.keyframeHardFailure.consecutive, 1);
+    assert.equal(row.state.keyframeHardFailure.repairEvidence.findings[0].repair.action, action);
+    assert.match(getShot(f.shot.id)!.keyframePrompt, new RegExp(instruction));
+    assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, 1);
+    if (action === "rewrite-prompt") {
+      assert.equal(row.state.keyframeBlocks?.[f.shot.id], undefined);
+      const retry = Object.values(row.state.retryAttempts) as Array<{ code: string }>;
+      assert.ok(retry.some(value => value.code === "KEYFRAME_IMAGE_REVIEW_FAILED"));
+    } else assert.ok(row.state.keyframeBlocks?.[f.shot.id], action);
+    run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+  }
+});
 
 test("旧内容隔离接回原图证据复核，超时保留原任务，恢复后才优选，不重置内容次数", async () => {
   const f = await legacyEvidenceFixture(); let calls = 0, selects = 0;

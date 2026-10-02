@@ -11,6 +11,7 @@ import { captureObservedProcess, runObservedProcess } from "../runtime/process-w
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 import { hasAssemblyQcReport } from "../shared/assembly-qc.ts";
+import { assemblyRenderInputVersion, assemblyRenderInputCurrent } from "./render-input-version.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -73,7 +74,7 @@ type AssemblyRow = {
 type RenderRow = {
   id: string; assembly_id: string; status: AssemblyRenderStatus; progress: number | null;
   output_path: string | null; width: number | null; height: number | null; duration_ms: number | null;
-  source_edl_hash: string; priority: number; prioritized_at: string | null;
+  source_edl_hash: string; source_input_version: string; priority: number; prioritized_at: string | null;
   error_json: string | null; created_at: string; started_at: string | null; finished_at: string | null;
 };
 
@@ -882,8 +883,8 @@ export async function queueAssemblyRender(id: string) {
   const source = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", id)!;
   const sourceEdlHash = createHash("sha256").update(source.edl_json).digest("hex");
   run(
-    "INSERT INTO assembly_renders (id, assembly_id, status, source_edl_hash, created_at, business_owner_json) VALUES (?, ?, 'queued', ?, ?, ?)",
-    renderId, id, sourceEdlHash, nowIso(), owner,
+    "INSERT INTO assembly_renders (id, assembly_id, status, source_edl_hash, source_input_version, created_at, business_owner_json) VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+    renderId, id, sourceEdlHash, assemblyRenderInputVersion(id), nowIso(), owner,
   );
   run("UPDATE assemblies SET status='rendering', updated_at=? WHERE id=?", nowIso(), id);
   return { ok: true as const, render: get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", renderId)! };
@@ -901,6 +902,7 @@ export function publicRender(row: RenderRow) {
     height: row.height,
     durationMs: row.duration_ms,
     sourceEdlHash: row.source_edl_hash || null,
+    sourceInputVersion: row.source_input_version || null,
     pinned: row.status === "queued" && row.priority > 0,
     prioritizedAt: row.prioritized_at,
     error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
@@ -1021,7 +1023,8 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
   const assemblyRow = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId);
   if (!assemblyRow) throw new Error("总装不存在");
   const sourceHash = createHash("sha256").update(assemblyRow.edl_json).digest("hex");
-  if (get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", renderId)?.source_edl_hash !== sourceHash)
+  const receipt = get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", renderId);
+  if (receipt?.source_edl_hash !== sourceHash || !assemblyRenderInputCurrent(assemblyId, receipt?.source_input_version))
     throw new Error("ASSEMBLY_INPUT_CHANGED：排队后总装已修改，不将旧渲染任务悄悄改绑到新版");
   const edl = readEdl(assemblyRow);
   if (edl.clips.length === 0) throw new Error("没有可渲染片段");
@@ -1141,8 +1144,7 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     "-v", "error", "-i", outputPath,
     "-map", "0:v:0", "-map", "0:a?", "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null",
   ], { timeoutMs: 240_000 });
-  if (get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)?.edl_json !== assemblyRow.edl_json
-    || clips.some(({ clip }) => selectedAssets(clip.shotId, "video")?.id !== clip.assetId))
+  if (!assemblyRenderInputCurrent(assemblyId, receipt.source_input_version))
     throw new Error("ASSEMBLY_INPUT_CHANGED：渲染期间剪辑或优选素材已改变；不将旧版输出标记为当前成果");
   const completed = run(
     `UPDATE assembly_renders
@@ -1168,10 +1170,10 @@ export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: s
   if (!queued) return { did: false };
   const startedAt = nowIso();
   try {
-    const rendered = await withQueuedMediaWork("assembly-render", queued.id, queued.assembly_id, queued.source_edl_hash,
+    const rendered = await withQueuedMediaWork("assembly-render", queued.id, queued.assembly_id, queued.source_input_version,
       async (progress) => {
         // Acquire the persistent execution lease before exposing a running business row.
-        const claimed = run("UPDATE assembly_renders SET status='running', progress=0, started_at=? WHERE id=? AND status='queued' AND source_edl_hash=?", startedAt, queued.id, queued.source_edl_hash);
+        const claimed = run("UPDATE assembly_renders SET status='running', progress=0, started_at=? WHERE id=? AND status='queued' AND source_edl_hash=? AND source_input_version=?", startedAt, queued.id, queued.source_edl_hash, queued.source_input_version);
         if (Number(claimed.changes) !== 1) return false;
         progress("渲染与完整解码校验");
         await renderAssembly(queued.assembly_id, queued.id, startedAt);
@@ -1192,7 +1194,7 @@ export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: s
       toJson({ code: "RENDER_FAILED", message }), nowIso(), queued.id, startedAt,
     );
     const current = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", queued.assembly_id);
-    if (Number(failed.changes) === 1 && current && createHash("sha256").update(current.edl_json).digest("hex") === queued.source_edl_hash)
+    if (Number(failed.changes) === 1 && current && assemblyRenderInputCurrent(queued.assembly_id, queued.source_input_version))
       run("UPDATE assemblies SET status='failed', updated_at=? WHERE id=?", nowIso(), queued.assembly_id);
     return { did: true, renderId: queued.id, status: "failed" };
   }

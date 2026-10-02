@@ -1,10 +1,14 @@
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
 import { startPolling } from "./polling.ts";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
 import { useManagementConfirmation, useAsync, useEnginePreference, JIMENG_VIDEO_MODELS, ProjectScopeContext, profilesForMode, stripClientReferenceManifests, Crumbs, ErrorLine, engineProfileLabel, RejectionRemediationNotice, ReferencePackingPreviewCard, JobRow, AssetCard, RejectionListCard } from "./app-shared.tsx";
 import { PropContinuityCard, AssetRefPanel, ReferencePanel } from "./app-episode.tsx";
+
+type ShotDraftField = "prompt" | "keyframe" | "video";
+type PromptDraftResult = { prompt: string; panels?: PromptPanel[]; sourceSignature?: string; referenceManifest?: string };
 
 export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJobId?: string }) {
   const { requestConfirmation, confirmationDialog } = useManagementConfirmation();
@@ -20,6 +24,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const [saving, setSaving] = useState(false);
   const [busyKind, setBusyKind] = useState("");
   const [promptError, setPromptError] = useState("");
+  const [promptSaveNote, setPromptSaveNote] = useState("");
   const [keyframeError, setKeyframeError] = useState("");
   const [videoError, setVideoError] = useState("");
   const [videoAuditRetryJobId, setVideoAuditRetryJobId] = useState("");
@@ -44,6 +49,39 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const [videoSource, setVideoSource] = useState<{ signature?: string; manifest?: string }>({});
   const [videoPromptModelDraft, setVideoPromptModelDraft] = useState("");
   const [panels, setPanels] = useState<PromptPanel[]>([]);
+  const draftFence = useMemo(() => createDraftReadFence<ShotDraftField>(), [shotId]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
+  const [deferredPromptResults, setDeferredPromptResults] = useState<Partial<Record<"keyframe" | "video", {
+    result: PromptDraftResult; videoModel?: string;
+  }>>>({});
+  const lastAppliedResults = useRef<Partial<Record<"keyframe" | "video", {
+    result: PromptDraftResult; videoModel?: string; read: DraftReadToken<ShotDraftField>;
+  }>>>({});
+  const acceptPromptResult = useCallback((target: "keyframe" | "video", result: PromptDraftResult,
+    read: DraftReadToken<ShotDraftField>, videoModel?: string) => {
+    if (!draftFence.canApply(read)) {
+      const previous = lastAppliedResults.current[target];
+      if (previous && draftFence.canApply(previous.read) && previous.videoModel === videoModel
+        && previous.result.prompt === result.prompt
+        && previous.result.sourceSignature === result.sourceSignature
+        && previous.result.referenceManifest === result.referenceManifest
+        && JSON.stringify(previous.result.panels ?? []) === JSON.stringify(result.panels ?? [])) return true;
+      setDeferredPromptResults(current => ({ ...current, [target]: { result, videoModel } }));
+      (target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote)("任务结果已完成；当前手动修改已保留，可查看结果后自行载入。");
+      return false;
+    }
+    draftFence.changed(target);
+    lastAppliedResults.current[target] = { result, videoModel, read: draftFence.capture(target, true) };
+    if (target === "keyframe") {
+      setKeyframePrompt(result.prompt); setPanels(result.panels ?? []);
+    } else {
+      setVideoPrompt(result.prompt);
+      setVideoSource({ signature: result.sourceSignature, manifest: result.referenceManifest });
+      if (videoModel !== undefined) setVideoPromptModelDraft(videoModel);
+    }
+    setDeferredPromptResults(current => ({ ...current, [target]: undefined }));
+    return true;
+  }, [draftFence]);
   const [keyframePromptProfileId, setKeyframePromptProfileId] = useEnginePreference(
     "kernel.engine.keyframe-prompt.text",
     "text-codex-local",
@@ -58,7 +96,9 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     "kernel.engine.video.jimeng-model",
     JIMENG_VIDEO_MODELS[0],
   );
-  const [codexPromptJob, setCodexPromptJob] = useState<{ id: string; target: "keyframe" | "video"; videoModel?: string } | null>(null);
+  type PromptTracking = { id: string; target: "keyframe" | "video"; videoModel?: string; draftRead?: DraftReadToken<ShotDraftField>; readOnly?: boolean };
+  const [codexPromptJob, setCodexPromptJob] = useState<PromptTracking | null>(null);
+  const [pendingPromptResult, setPendingPromptResult] = useState<PromptTracking | null>(null);
   const [remediationAssetBusy, setRemediationAssetBusy] = useState(false);
   const [remediationAssetsPending, setRemediationAssetsPending] = useState(false);
   const [keyframeWriteNote, setKeyframeWriteNote] = useState("");
@@ -78,7 +118,6 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const [rejectBusy, setRejectBusy] = useState(false);
   const promptLoaded = useRef("");
   const restoredReviewJob = useRef("");
-  const restoredReadyRemediation = useRef("");
   const restoredRemediationPrompt = useRef("");
   const keyframeReviewRef = useRef<HTMLDivElement>(null);
   const videoReviewRef = useRef<HTMLDivElement>(null);
@@ -147,38 +186,19 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   );
 
   useEffect(() => {
-    if (data && promptLoaded.current !== data.shot.id) {
-      setPrompt(data.shot.prompt);
-      setKeyframePrompt(data.shot.keyframePrompt ?? "");
-      setVideoPrompt(stripClientReferenceManifests(data.shot.videoPrompt ?? ""));
-      setVideoSource({});
-      setVideoPromptModelDraft(data.shot.videoPromptModel ?? "");
-      setPanels(data.shot.keyframePanels ?? []);
-      setPromptError("");
-      setKeyframeError("");
-      setVideoError("");
-      setKeyframeAssetError("");
-      setKeyframeAssetNote("");
-      setVideoAssetError("");
-      setVideoUploadBusy(false);
-      setVideoUploadNote("");
-      setSelectUploadedVideo(true);
-      setRejectError("");
-      setRejectingAsset(null);
-      setRejectReason("");
-      setTextOutput("");
-      setVideoCopied(false);
-      setCodexPromptJob(null);
-      setVideoAuditRetryJobId("");
-      setKeyframeWriteNote("");
-      setVideoWriteNote("");
-      setJimengTask(null);
-      setJimengTaskPending(false);
-      setJimengTaskError("");
-      setJimengManualResolveBusy(false);
-      setJimengQueuePosition(null);
-      setJimengQueueDepth(null);
-      setActiveReviewTarget(null);
+    if (data?.shot.id === shotId && promptLoaded.current !== shotId) {
+      if (draftFence.pristine("prompt")) setPrompt(data.shot.prompt);
+      if (draftFence.pristine("keyframe")) {
+        setKeyframePrompt(data.shot.keyframePrompt ?? "");
+        setPanels(data.shot.keyframePanels ?? []);
+      }
+      if (draftFence.pristine("video")) {
+        setVideoPrompt(stripClientReferenceManifests(data.shot.videoPrompt ?? ""));
+        setVideoSource({});
+        setVideoPromptModelDraft(data.shot.videoPromptModel ?? "");
+      }
+      // The route keys this editor by shot/review ID. Do not reset local
+      // controls here: an action may already have started before this read.
       promptLoaded.current = data.shot.id;
 
       // 切走页面再回来时，提示词任务可能仍在跑或已经完成。这里主动恢复：
@@ -188,10 +208,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       const runningPromptJob = promptJobs.find((job) => job.status === "queued" || job.status === "running");
       const completedPromptJob = promptJobs.find((job) => job.status === "succeeded");
       const restoredJob = runningPromptJob ?? completedPromptJob;
-      if (restoredJob) {
+      if (restoredJob && !reviewJobId && !codexPromptJob && !writePromptInFlight.current) {
         const jobTarget = restoredJob.reviewKind === "video-prompt" ? "video" : "keyframe";
         const setCurrentNote = jobTarget === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
-        setCodexPromptJob({ id: restoredJob.id, target: jobTarget, videoModel: undefined });
+        setCodexPromptJob({ id: restoredJob.id, target: jobTarget, draftRead: draftFence.capture(jobTarget), readOnly: true });
         if (runningPromptJob) {
           setBusyKind(jobTarget === "keyframe" ? "write-kf" : "write-video");
           setCurrentNote(`检测到未完成的${jobTarget === "keyframe" ? "关键帧" : "视频"}提示词任务 ${restoredJob.id}，已自动恢复跟踪。`);
@@ -200,49 +220,41 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         }
       }
     }
-  }, [data]);
+  }, [data, shotId, draftFence, codexPromptJob]);
 
-  const latestReadyRemediation = (data?.remediations ?? []).find((item) => item.status === "ready" && item.jobId);
-  useEffect(() => {
-    const cycle = latestReadyRemediation;
-    if (!cycle?.jobId || restoredReadyRemediation.current === cycle.id) return;
-    restoredReadyRemediation.current = cycle.id;
-    let active = true;
-    void api.codexPromptTask(shotId, cycle.jobId).then((task) => {
-      if (!active || task.status !== "succeeded" || !task.result) return;
-      setKeyframePrompt(task.result.prompt);
-      setPanels(task.result.panels ?? []);
-      setKeyframeWriteNote("已恢复本轮通过审计的驳回修复提示词；请复核后点击“保存提示词”。");
-    }).catch(() => {
-      // 不覆盖当前人工编辑内容；用户可以重新执行驳回修复。
-    });
-    return () => { active = false; };
-  }, [shotId, latestReadyRemediation?.id, latestReadyRemediation?.status, latestReadyRemediation?.jobId]);
   // “去审核”可以从任意页面进入；用深链接里的 jobId 重新解析并恢复结果，不能依赖发起页的临时 state。
   useEffect(() => {
-    if (!reviewJobId || !data?.shot.id || restoredReviewJob.current === reviewJobId) return;
+    if (!reviewJobId || data?.shot.id !== shotId || restoredReviewJob.current === reviewJobId) return;
     restoredReviewJob.current = reviewJobId;
     let active = true;
+    const reads = { keyframe: draftFence.capture("keyframe"), video: draftFence.capture("video") };
     setBusyKind("review-codex");
     setKeyframeError("");
     setVideoError("");
 
-    api.codexPromptTask(shotId, reviewJobId)
+    api.codexPromptTask(shotId, reviewJobId, true)
       .then((task) => {
         if (!active) return;
-        const target = task.target ?? task.result?.target;
+        const target = task.target ?? task.result?.target ?? (task.job.reviewKind === "video-prompt" ? "video" : task.job.reviewKind === "keyframe-prompt" ? "keyframe" : undefined);
         if (!target) throw new Error("该任务没有可恢复的提示词类型");
         setActiveReviewTarget(target);
         const setCurrentError = target === "keyframe" ? setKeyframeError : setVideoError;
         const setCurrentNote = target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
+        if (task.status === "pending") {
+          setBusyKind("");
+          setPendingPromptResult({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
+          setCodexPromptJob({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
+          setCurrentNote("已找到原任务，尚无当前版本的已处理结果。查看页面不会启动审核或修复；自动化由后台继续，手动任务可在下方继续处理。");
+          return;
+        }
         const focusResult = () => window.requestAnimationFrame(() => {
           (target === "keyframe" ? keyframeReviewRef.current : videoReviewRef.current)
             ?.scrollIntoView({ behavior: "smooth", block: "center" });
         });
 
-        if (task.status === "queued" || task.status === "running" || task.status === "retrying") {
+        if (task.status === "queued" || task.status === "running" || task.status === "retrying" || task.status === "assets_pending") {
           setCurrentError("");
-          setCodexPromptJob({ id: task.job.id, target });
+          setCodexPromptJob({ id: task.job.id, target, draftRead: reads[target], readOnly: true });
           setBusyKind(target === "keyframe" ? "write-kf" : "write-video");
           setCurrentNote(task.note ?? "已恢复 Codex 审核任务，正在等待最终结果。");
           focusResult();
@@ -250,16 +262,15 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         }
 
         setBusyKind("");
+        if (task.status === "cancelled") {
+          setCurrentError(""); setCurrentNote("原任务已取消，不会自动恢复或重新提交。");
+          return;
+        }
         if (task.status === "succeeded" && task.result) {
           setCurrentError("");
-          if (target === "keyframe") {
-            setKeyframePrompt(task.result.prompt);
-            setPanels(task.result.panels ?? []);
-          } else {
-            setVideoPrompt(task.result.prompt);
-            setVideoSource({ signature: task.result.sourceSignature, manifest: task.result.referenceManifest });
+          if (acceptPromptResult(target, task.result, reads[target])) {
+            setCurrentNote(task.note ?? "已恢复 Codex 完成结果。请在下方复核，确认后点击“保存提示词”。");
           }
-          setCurrentNote(task.note ?? "已恢复 Codex 完成结果。请在下方复核，确认后点击“保存提示词”。");
           reload();
           focusResult();
           return;
@@ -276,7 +287,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       });
 
     return () => { active = false; };
-  }, [reviewJobId, data?.shot.id, shotId]);
+  }, [reviewJobId, data?.shot.id, shotId, draftFence, acceptPromptResult]);
 
   // 有任务在跑时轮询刷新
   const hasActive = data?.jobs.some((j) => j.status === "queued" || j.status === "running") ?? false;
@@ -350,10 +361,17 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   }, [latestJimengJob?.id, activeJimengJob?.id]);
 
   const save = async () => {
-    setSaving(true); setPromptError("");
-    try { await api.updateShot(shotId, { prompt }); reload(); }
-    catch (e) { setPromptError(e instanceof Error ? e.message : String(e)); }
-    finally { setSaving(false); }
+    const submitted = draftFence.captureWrite(["prompt"]);
+    setSaving(true); setPromptError(""); setPromptSaveNote("");
+    try {
+      await api.updateShot(shotId, { prompt });
+      if (!draftFence.isOpen()) return;
+      setPromptSaveNote(draftFence.isCurrentWrite(submitted) ? "分镜叙事提示词已保存。"
+        : "已保存提交时的分镜叙事提示词；保存期间的新修改已保留，尚未保存。");
+      reload();
+    }
+    catch (e) { if (draftFence.isOpen()) setPromptError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isOpen()) setSaving(false); }
   };
 
   // promptText 显式传入：用户看到的哪条提示词，就发哪条
@@ -405,11 +423,13 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     const setCurrentNote = target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
     const selectedProfileId = target === "keyframe" ? keyframePromptProfileId : videoPromptProfileId;
     const usesCodex = target === "keyframe" ? keyframePromptUsesCodex : videoPromptUsesCodex;
+    const draftRead = draftFence.capture(target, true);
     let backgroundJobStarted = false;
     setBusyKind(target === "keyframe" ? "write-kf" : "write-video");
     setCurrentError("");
     setCurrentNote("");
     setCodexPromptJob(null);
+    setPendingPromptResult(null);
     try {
       if (usesCodex) {
         const videoModel = target === "video" ? currentVideoModel : undefined;
@@ -420,7 +440,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           videoModel,
           target === "video" ? videoProfileId : undefined,
         );
-        setCodexPromptJob({ id: queued.job.id, target, videoModel });
+        setCodexPromptJob({ id: queued.job.id, target, videoModel, draftRead });
         setCurrentNote(`已交给本机 Codex 编写${target === "keyframe" ? "关键帧" : "视频"}提示词，正在后台执行。`);
         return;
       }
@@ -435,19 +455,12 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       if (res.mode === "background") {
         // 外部文本通路已经入队成正式任务：交给轮询跟踪，切页也不会丢。
         backgroundJobStarted = true;
-        setCodexPromptJob({ id: res.job.id, target, videoModel });
+        setCodexPromptJob({ id: res.job.id, target, videoModel, draftRead });
         setCurrentNote(`已交给「${res.job.profileLabel}」编写${target === "keyframe" ? "关键帧" : "视频"}提示词，任务编号 ${res.job.id}；可以切走，${target === "video" ? "完成复审后请回来复核并保存" : "完成后会自动写回本分镜"}。`);
         reload();
         return;
       }
-      if (target === "keyframe") {
-        setKeyframePrompt(res.prompt);
-        setPanels(res.panels ?? []);
-      } else {
-        setVideoPrompt(res.prompt);
-        setVideoSource({ signature: res.sourceSignature, manifest: res.referenceManifest });
-        setVideoPromptModelDraft(videoModel ?? "");
-      }
+      acceptPromptResult(target, res, draftRead, videoModel ?? "");
       reload();
     } catch (e) {
       setCurrentError(e instanceof Error ? e.message : String(e));
@@ -463,6 +476,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     if (!codexPromptJob) return;
     let active = true;
     let inFlight = false;
+    const draftRead = codexPromptJob.draftRead ?? draftFence.capture(codexPromptJob.target);
     const poll = async () => {
       if (inFlight) return;
       inFlight = true;
@@ -470,8 +484,16 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       const setCurrentError = target === "keyframe" ? setKeyframeError : setVideoError;
       const setCurrentNote = target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
       try {
-        const task = await api.codexPromptTask(shotId, codexPromptJob.id);
+        const task = await api.codexPromptTask(shotId, codexPromptJob.id, codexPromptJob.readOnly === true);
         if (!active) return;
+        if (task.status === "pending") {
+          // Continue observing GET receipts: the background owner may finish
+          // without any user action. Pending is not a terminal/manual stop.
+          setBusyKind(""); setPendingPromptResult(codexPromptJob);
+          setCurrentNote("已找到原任务，尚无当前版本的已处理结果。查看页面不会启动审核或修复；自动化由后台继续，手动任务可继续处理。");
+          return;
+        }
+        setPendingPromptResult(null);
         if (task.status === "queued" || task.status === "running") {
           setCurrentError("");
           setCurrentNote(task.note ?? (task.status === "queued"
@@ -481,7 +503,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         }
         if (task.status === "retrying") {
           setCurrentError("");
-          setCodexPromptJob({ id: task.job.id, target, videoModel: codexPromptJob.videoModel });
+          setCodexPromptJob({ id: task.job.id, target, videoModel: codexPromptJob.videoModel, draftRead, readOnly: codexPromptJob.readOnly });
           setCurrentNote(task.note ?? "Codex 正在根据校验结果修正提示词。");
           return;
         }
@@ -493,18 +515,15 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         }
         setBusyKind("");
         setCodexPromptJob(null);
+        if (task.status === "cancelled") {
+          setCurrentError(""); setCurrentNote("原任务已取消，不会自动恢复或重新提交。");
+          return;
+        }
         if (task.status === "succeeded" && task.result) {
           setCurrentError("");
-          if (target === "keyframe") {
-            setKeyframePrompt(task.result.prompt);
-            setPanels(task.result.panels ?? []);
-          } else {
-            setVideoPrompt(task.result.prompt);
-            setVideoSource({ signature: task.result.sourceSignature, manifest: task.result.referenceManifest });
-            setVideoPromptModelDraft(codexPromptJob.videoModel ?? currentVideoModel);
-          }
+          const applied = acceptPromptResult(target, task.result, draftRead, codexPromptJob.videoModel ?? currentVideoModel);
           const externalPromptJob = task.job?.adapter !== "codex-agent";
-          setCurrentNote(task.note ?? (target === "video"
+          if (applied) setCurrentNote(task.note ?? (target === "video"
             ? `「${task.job?.profileLabel ?? "模型"}」已完成独立写作和复审。请复核后点击“保存提示词”。`
             : externalPromptJob
             ? `「${task.job?.profileLabel ?? "外部模型"}」已完成并通过校验，结果已自动写回本分镜。`
@@ -529,9 +548,9 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       active = false;
       stop();
     };
-  }, [codexPromptJob, shotId]);
+  }, [codexPromptJob, shotId, draftFence, acceptPromptResult]);
 
-  const ensureRemediationAssets = async (): Promise<boolean> => {
+  const ensureRemediationAssets = async (stillCurrent = () => true): Promise<boolean> => {
     const refs = data?.assetRefs ?? [];
     const packing = await api.referencePacking(
       shotId,
@@ -539,6 +558,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       imageProfileId || undefined,
       String(selectedImageProfile?.config.model ?? ""),
     );
+    if (!stillCurrent()) return false;
     const blocked = packing.blocked ?? [];
     const targets = new Map<string, ShotAssetRef>();
     for (const item of blocked) {
@@ -553,6 +573,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       let approved = 0;
       for (const ref of targets.values()) {
         const detail = await api.assetItem(ref.itemId);
+        if (!stillCurrent()) return false;
         const existing = (detail.candidates ?? [])[0];
         if (existing) {
           await api.approveAssetItem(ref.itemId, existing.id);
@@ -590,6 +611,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   }, [remediationAssetsPending, imagePacking.data?.blocked.length, imagePacking.reload, reload]);
 
   const saveKeyframePrompt = async () => {
+    const submitted = draftFence.captureWrite(["keyframe"]);
     setBusyKind("save-kf"); setKeyframeError("");
     try {
       const unchanged = keyframePrompt === data?.shot.keyframePrompt;
@@ -605,31 +627,46 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         })),
         ...(readyRemediation ? { remediationId: readyRemediation.id } : {}),
       });
+      if (!draftFence.isOpen()) return;
+      if (!draftFence.isCurrentWrite(submitted)) {
+        setKeyframeWriteNote("已保存提交时的关键帧提示词；保存期间的新修改已保留，尚未保存。未按旧回执启动资产准备。");
+        reload();
+        return;
+      }
       setKeyframeWriteNote(result.remediation?.status === "applied"
         ? "修复后的关键帧提示词已确认应用，关键帧生成已解锁。"
         : unchanged
           ? "当前关键帧提示词已经是数据库中的保存版本，无需重复修改。"
           : "关键帧提示词已保存。");
-      await ensureRemediationAssets();
+      await ensureRemediationAssets(() => draftFence.isCurrentWrite(submitted));
+      if (!draftFence.isOpen()) return;
+      if (!draftFence.isCurrentWrite(submitted)) {
+        setKeyframeWriteNote("已保存提交时的关键帧提示词；保存期间的新修改已保留，尚未保存。未按旧回执启动资产准备。");
+      }
       reload();
     }
-    catch (e) { setKeyframeError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusyKind(""); }
+    catch (e) { if (draftFence.isOpen()) setKeyframeError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isOpen()) setBusyKind(""); }
   };
   const saveVideoPrompt = async () => {
+    const submitted = draftFence.captureWrite(["video"]);
     setBusyKind("save-video"); setVideoError("");
     try {
       const unchanged = videoPrompt === data?.shot.videoPrompt && currentVideoModel === data?.shot.videoPromptModel;
       await api.updateShot(shotId, { videoPrompt, videoPromptModel: currentVideoModel,
         videoPromptSourceSignature: videoSource.signature, videoPromptReferenceManifest: videoSource.manifest });
-      setVideoPromptModelDraft(currentVideoModel);
-      setVideoWriteNote(unchanged
+      if (!draftFence.isOpen()) return;
+      const current = draftFence.isCurrentWrite(submitted);
+      if (current) setVideoPromptModelDraft(currentVideoModel);
+      setVideoWriteNote(!current
+        ? "已保存提交时的视频提示词；保存期间的新修改已保留，尚未保存。"
+        : unchanged
         ? "当前视频提示词已经是数据库中的保存版本，无需重复修改。"
         : "视频提示词已保存。");
       reload();
     }
-    catch (e) { setVideoError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusyKind(""); }
+    catch (e) { if (draftFence.isOpen()) setVideoError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isOpen()) setBusyKind(""); }
   };
 
   const copyVideoPrompt = async () => {
@@ -748,13 +785,14 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   };
 
   const retryRejectionRemediation = async () => {
+    const reads = { keyframe: draftFence.capture("keyframe", true), video: draftFence.capture("video", true) };
     setBusyKind("remediation-retry");
     setKeyframeError("");
     setKeyframeWriteNote("");
     try {
       const result = await api.retryRejectionRemediation(shotId, keyframePromptProfileId || undefined);
       const target = result.remediation.target ?? "keyframe";
-      setCodexPromptJob({ id: result.remediation.job.id, target });
+      setCodexPromptJob({ id: result.remediation.job.id, target, draftRead: reads[target] });
       setActiveReviewTarget(target);
       (target === "video" ? setVideoWriteNote : setKeyframeWriteNote)("已按当前运行模式重新启动对应提示词修复。");
       reload();
@@ -794,6 +832,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
 
   const reject = async () => {
     if (!rejectingAsset || !rejectReason.trim()) return;
+    const reads = { keyframe: draftFence.capture("keyframe", true), video: draftFence.capture("video", true) };
     setRejectBusy(true); setRejectError("");
     try {
       const result = await api.rejectShotAsset(
@@ -805,7 +844,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       );
       if (result.remediation && "job" in result.remediation) {
         const target = result.remediation.target ?? "keyframe";
-        setCodexPromptJob({ id: result.remediation.job.id, target });
+        setCodexPromptJob({ id: result.remediation.job.id, target, draftRead: reads[target] });
         setActiveReviewTarget(target);
         (target === "video" ? setVideoWriteNote : setKeyframeWriteNote)(target === "video"
           ? "驳回已记录：保留关键帧，只重写视频动态提示词。"
@@ -878,7 +917,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     const jobId = latestRemediation?.jobId;
     if (!jobId) return;
     if (!["queued", "running", "audit_retry", "assets_pending"].includes(latestRemediation.status)) return;
-    setCodexPromptJob((current) => current ?? { id: jobId, target: "keyframe" });
+    setCodexPromptJob((current) => current ?? { id: jobId, target: "keyframe", readOnly: true });
     setActiveReviewTarget("keyframe");
     setKeyframeWriteNote((current) => current || "已恢复驳回修复任务，正在等待关键帧提示词和独立审计结果。");
   }, [latestRemediation?.id, latestRemediation?.jobId, latestRemediation?.status]);
@@ -889,22 +928,29 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     if (restoredRemediationPrompt.current === jobId) return;
     restoredRemediationPrompt.current = jobId;
     let active = true;
+    const read = draftFence.capture("keyframe");
     setKeyframeWriteNote("正在恢复已通过审计的关键帧提示词…");
-    api.codexPromptTask(shotId, jobId)
+    api.codexPromptTask(shotId, jobId, true)
       .then((task) => {
+        if (!active) return;
+        if (task.status === "pending") {
+          setPendingPromptResult({ id: jobId, target: "keyframe", readOnly: true, draftRead: read });
+          setCodexPromptJob(current => current ?? { id: jobId, target: "keyframe", readOnly: true, draftRead: read });
+          setKeyframeWriteNote("原审计记录已保留；当前版本的结果尚未处理。查看不会自动重审，可继续处理原任务结果。");
+          return;
+        }
         if (!active || task.status !== "succeeded" || !task.result) {
           throw new Error(task.error?.message ?? "无法恢复已审计的关键帧提示词");
         }
-        setKeyframePrompt(task.result.prompt);
-        setPanels(task.result.panels ?? []);
+        const applied = acceptPromptResult("keyframe", task.result, read);
         setActiveReviewTarget("keyframe");
-        setKeyframeWriteNote(task.note ?? "新提示词已通过驳回吸收审计，请复核并保存。");
+        if (applied) setKeyframeWriteNote(task.note ?? "新提示词已通过驳回吸收审计，请复核并保存。");
       })
       .catch((error: unknown) => {
         if (active) setKeyframeError(error instanceof Error ? error.message : String(error));
       });
     return () => { active = false; };
-  }, [shotId, latestRemediation?.id, latestRemediation?.jobId, latestRemediation?.status]);
+  }, [shotId, latestRemediation?.id, latestRemediation?.jobId, latestRemediation?.status, draftFence, acceptPromptResult]);
   const cancelRejections = async (asset: Asset) => {
     const rejections = activeRejectionsByAsset.get(asset.id) ?? [];
     if (rejections.length === 0) return;
@@ -1118,9 +1164,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
             {saving ? "保存中…" : "保存提示词"}
           </button>
         </div>
-        <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)}
+        <textarea aria-label="分镜叙事提示词" value={prompt} onChange={(e) => { draftFence.changed("prompt"); setPrompt(e.target.value); }}
           placeholder="描述画面、主体、光线与镜头运动。这一条会被送去生成关键帧。" />
         <p className="hint">提示词会随任务快照一起存档；换供应商不会改变历史记录里当时发出去的内容。</p>
+        {promptSaveNote && <p className="prompt-write-note">{promptSaveNote}</p>}
       </div>
 
       <PropContinuityCard shotId={shotId}
@@ -1175,8 +1222,16 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           />
         )}
         <ReferencePackingPreviewCard result={imagePacking.data} error={imagePacking.error} />
-        <textarea value={keyframePrompt} onChange={(e) => { setKeyframePrompt(e.target.value); setPanels([]); }}
+        <textarea aria-label="关键帧生图提示词" value={keyframePrompt} onChange={(e) => { draftFence.changed("keyframe"); setKeyframePrompt(e.target.value); setPanels([]); }}
           placeholder="点右上角「AI 写关键帧提示词」，或直接手写整张总图的画面描述…" />
+        {deferredPromptResults.keyframe && <details className="prompt-write-note">
+          <summary>查看已完成的关键帧提示词（未覆盖手动修改）</summary>
+          <textarea readOnly aria-label="待载入的关键帧提示词" value={deferredPromptResults.keyframe.result.prompt} />
+          <button onClick={() => {
+            const pending = deferredPromptResults.keyframe;
+            if (pending) acceptPromptResult("keyframe", pending.result, draftFence.capture("keyframe", true));
+          }}>载入关键帧结果（替换当前输入）</button>
+        </details>}
         {panels.length > 0 && (
           <div style={{ marginTop: 10 }}>
             <div className="hint" style={{ marginBottom: 6 }}>
@@ -1234,6 +1289,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           <span className="hint">画幅 {data?.dramaAspect ?? "3:4"} · 2×2 四宫格 · 与成片同比例</span>
         </div>
         {keyframeWriteNote && <div className="prompt-write-note">{keyframeWriteNote}</div>}
+        {pendingPromptResult?.target === "keyframe" && <button disabled={Boolean(busyKind)} onClick={() => {
+          setCodexPromptJob({ ...pendingPromptResult, readOnly: false, draftRead: draftFence.capture("keyframe") });
+          setPendingPromptResult(null); setBusyKind("write-kf");
+        }}>继续处理原任务结果</button>}
         <ErrorLine text={keyframeError} />
       </div>
 
@@ -1281,8 +1340,16 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         )}
         <p className="hint">{data?.videoPromptReadiness?.reason}</p>
         <ReferencePackingPreviewCard result={videoPacking.data} error={videoPacking.error} />
-        <textarea value={videoPrompt} onChange={(e) => setVideoPrompt(e.target.value)}
+        <textarea aria-label="视频动态提示词" value={videoPrompt} onChange={(e) => { draftFence.changed("video"); setVideoPrompt(e.target.value); }}
           placeholder="点右上角「AI 写视频提示词」，或直接手写这一镜怎么动…" />
+        {deferredPromptResults.video && <details className="prompt-write-note">
+          <summary>查看已完成的视频提示词（未覆盖手动修改）</summary>
+          <textarea readOnly aria-label="待载入的视频提示词" value={deferredPromptResults.video.result.prompt} />
+          <button onClick={() => {
+            const pending = deferredPromptResults.video;
+            if (pending) acceptPromptResult("video", pending.result, draftFence.capture("video", true), pending.videoModel);
+          }}>载入视频结果（替换当前输入）</button>
+        </details>}
         {(videoPromptModelChanged || videoPromptModelUnknown) && (
           <div className="prompt-write-note" style={{ marginTop: 8 }}>
             {videoPromptModelChanged
@@ -1480,12 +1547,17 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         )}
         {videoWriteNote && <div className="prompt-write-note">{videoWriteNote}</div>}
         <ErrorLine text={videoError} />
+        {pendingPromptResult?.target === "video" && <button disabled={Boolean(busyKind)} onClick={() => {
+          setCodexPromptJob({ ...pendingPromptResult, readOnly: false, draftRead: draftFence.capture("video") });
+          setPendingPromptResult(null); setBusyKind("write-video");
+        }}>继续处理原任务结果</button>}
         {videoAuditRetryJobId && <button disabled={Boolean(busyKind)} onClick={async () => {
+          const draftRead = draftFence.capture("video", true);
           setBusyKind("write-video");
           setVideoError("");
           try {
             const task = await api.retryVideoPromptAudit(shotId, videoAuditRetryJobId);
-            setCodexPromptJob({ id: task.job.id, target: "video", videoModel: currentVideoModel });
+            setCodexPromptJob({ id: task.job.id, target: "video", videoModel: currentVideoModel, draftRead });
             setVideoWriteNote(task.note ?? "沿用已有候选，仅重试审核。");
             setVideoAuditRetryJobId("");
           } catch (error) {

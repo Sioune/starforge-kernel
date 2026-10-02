@@ -113,6 +113,29 @@ test("视觉审核技术超时仅重试同候选审核，不审批、不扣质�
   assert.equal(get<{ n: number }>("SELECT count(*) n FROM jobs WHERE target_id=?", f.item.id)?.n, 0);
 });
 
+for (const retryable of [true, false]) test(`驳回补资产审核遵守明确可重试性，保留原候选：${retryable}`, async () => {
+  const f = fixture(true);
+  let reviews = 0, writes = 0;
+  const code = retryable ? "PROVIDER_TRANSIENT_CUSTOM" : "CODEX_TIMEOUT";
+  adapter.run = async () => {
+    reviews++;
+    return { ok: false, error: { code, message: "供应商明确分类", retryable } };
+  };
+  globalThis.fetch = async () => { writes++; throw new Error("审核不可用不能写入批准、驳回或新增生成"); };
+  await tickRejectionAssetRecoveries("http://fixture.local");
+  const cycle = getRejectionRemediationCycle(f.cycleId)!;
+  assert.equal(cycle.status, retryable ? "assets_pending" : "audit_failed");
+  assert.equal(cycle.audit.assetRecovery?.action, retryable ? "retry-review" : "manual");
+  assert.equal(cycle.audit.assetRecovery?.lastError?.code, code);
+  assert.equal(cycle.audit.assetRecovery?.technicalAttempts ?? 0, retryable ? 1 : 0);
+  assert.equal(cycle.audit.assetRecovery?.qualityAttempts ?? 0, 0);
+  for (let i = 0; i < 3; i++) await tickRejectionAssetRecoveries("http://fixture.local");
+  assert.equal(reviews, 1); assert.equal(writes, 0);
+  assert.equal(remediationAssetReady(f.item.id), false);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.item.id)!.n, 0);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM assets WHERE asset_item_id=?", f.item.id)!.n, 1);
+});
+
 test("质量失败保存反馈后强制重写设计，即使旧设计已批准也不会原样抽图", async () => {
   const f = fixture(true);
   adapter.run = async () => ({ ok: true, output: { kind: "text", text: reviewText(false) } });
@@ -255,6 +278,18 @@ test("多个恢复周期共享同一资产时只有一个审核/审批执行者"
   };
   await tickRejectionAssetRecoveries("http://fixture.local");
   assert.deepEqual({ reviews, approvals }, { reviews: 1, approvals: 1 });
+});
+
+test("补资产接口畸形retryable字符串不能授权未知错误循环", async () => {
+  const f = fixture();
+  updateRejectionAssetRecovery(f.cycleId, { recovery: { wave: 1, itemId: f.item.id, phase: "brief", jobId: "old-brief" } });
+  globalThis.fetch = async () => Response.json({ ok: false,
+    error: { code: "UNKNOWN_TERMINAL", message: "未知故障", retryable: "true" } }, { status: 400 });
+  await tickRejectionAssetRecoveries("http://fixture.local");
+  const cycle = getRejectionRemediationCycle(f.cycleId)!;
+  assert.equal(cycle.status, "audit_failed");
+  assert.equal(cycle.audit.assetRecovery?.technicalAttempts ?? 0, 0);
+  assert.equal(cycle.audit.assetRecovery?.lastError?.code, "UNKNOWN_TERMINAL");
 });
 
 test("设定任务技术失败从原步骤退避重试，不消耗图片质量预算；取消任务不复活", async () => {

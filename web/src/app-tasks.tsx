@@ -1,6 +1,7 @@
 import { type TaskCenterStatus, DISTRIBUTION_STATUS_LABEL, distributionPlatformLabel, distributionTaskCenterStatus, distributionTaskProgress } from "./app-shared.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask } from "./api.ts";
+import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
 import { createProgressiveFeed, feedTask } from "./progressive-feed.ts";
 import { RuntimeWorkPanel } from "./runtime-work.tsx";
 import { collapseLogicalJobs, jobResultLabel, jobTargetHref, completedJobAction, queuePriorityCompare, Crumbs } from "./app-shared.tsx";
@@ -208,9 +209,8 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
       priorityKind: "job",
       job,
     }));
-    const jobIds = new Set(loadedJobs.map((job) => job.id));
-    const normalizedPipelines = pipelines
-      .filter((pipeline) => !pipeline.activeJobId || !jobIds.has(pipeline.activeJobId))
+    const jobIds = new Set(loadedJobs.filter(job => ["queued", "running"].includes(job.status)).map((job) => job.id));
+    const normalizedPipelines = pipelineTaskEntries(pipelines, jobIds)
       .map((pipeline): TaskCenterEntry => ({
         key: `pipeline:${pipeline.id}`,
         id: pipeline.id,

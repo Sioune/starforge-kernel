@@ -15,24 +15,35 @@ export function recordAutomationEvent(input: { episodeId: string; runId: string;
 
 /** Counters begin with this release, not estimates of historical intervention rates. */
 export function automationRuntimeSnapshot(dramaId?: string) {
-  const rows = all<{ episode_id: string; run_id: string; status: string; stage: string; state_json: string;
+  const rows = all<{ id: string; episode_id: string; run_id: string; status: string; stage: string; state_json: string;
     message: string; created_at: string; updated_at: string; drama_id: string; code: string; title: string }>(`
-    SELECT p.*,e.drama_id,e.code,d.title FROM episode_pipelines p JOIN episodes e ON e.id=p.episode_id
+    SELECT p.id,p.episode_id,p.run_id,p.status,p.stage,p.state_json,p.message,p.created_at,p.updated_at,
+      e.drama_id,e.code,d.title FROM episode_pipelines p JOIN episodes e ON e.id=p.episode_id
     JOIN dramas d ON d.id=e.drama_id ${dramaId ? "WHERE e.drama_id=?" : ""} ORDER BY p.updated_at DESC LIMIT 200`, ...(dramaId ? [dramaId] : []));
   const hasShotTable = Boolean(get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'"));
-  const shotCheckpoints = hasShotTable ? rows.flatMap(row => all<{ id: string; scope_shot_id: string; status: string;
-    stage: string; active_job_id: string | null; state_json: string; error_json: string | null; message: string; updated_at: string }>(`
-      SELECT c.* FROM episode_shot_pipelines c JOIN episode_pipelines p ON p.id=c.parent_pipeline_id
-      JOIN shots s ON s.id=c.scope_shot_id WHERE p.episode_id=? AND p.run_id=c.run_id ORDER BY s.ord`, row.episode_id)
+  type Child = { id: string; parent_pipeline_id: string; scope_shot_id: string; shot_code: string; status: string;
+    stage: string; active_job_id: string | null; state_json: string; error_json: string | null; message: string; updated_at: string };
+  // The parent window is bounded at 200. Read current children and their codes in
+  // one join instead of 200 parent queries plus one query per checkpoint. The
+  // join also excludes stale runs, deleted shots and corrupt cross-episode rows.
+  const children = hasShotTable && rows.length ? all<Child>(`
+    SELECT c.id,c.parent_pipeline_id,c.scope_shot_id,s.code shot_code,c.status,c.stage,c.active_job_id,
+      c.state_json,c.error_json,c.message,c.updated_at
+    FROM episode_shot_pipelines c JOIN episode_pipelines p ON p.id=c.parent_pipeline_id AND p.run_id=c.run_id
+      AND p.episode_id=c.episode_id JOIN shots s ON s.id=c.scope_shot_id AND s.episode_id=p.episode_id
+    WHERE p.id IN (${rows.map(() => "?").join(",")}) ORDER BY s.ord,c.id`, ...rows.map(row => row.id)) : [];
+  const byParent = new Map<string, Child[]>();
+  for (const child of children) { const list = byParent.get(child.parent_pipeline_id) ?? []; list.push(child); byParent.set(child.parent_pipeline_id, list); }
+  const shotCheckpoints = rows.flatMap(row => (byParent.get(row.id) ?? [])
     .map(({ state_json, error_json, ...child }) => {
       const state = fromJson<{ dependencyWait?: { shotId: string; reason: string }; recoveryIssues?: Record<string, RecoveryIssue> }>(state_json, {});
       return { id: child.id, shotId: child.scope_shot_id,
-      shotCode: get<{ code: string }>("SELECT code FROM shots WHERE id=?", child.scope_shot_id)?.code ?? "",
+      shotCode: child.shot_code,
       episodeId: row.episode_id, runId: row.run_id, dramaTitle: row.title, episodeCode: row.code, parentStatus: row.status,
       status: child.status, stage: child.stage, activeJobId: child.active_job_id, message: child.message, updatedAt: child.updated_at,
       error: fromJson(error_json ?? "null", null),
       dependencyWait: state.dependencyWait, recoveryIssues: state.recoveryIssues,
-    }; })) : [];
+    }; }));
   // Child issues are also mirrored into the parent for older consumers. Deduplicate
   // those exact issues, but retain parent-only assembly / render / delivery failures.
   const childIssueKeys = new Set(shotCheckpoints.flatMap(child => Object.values(child.recoveryIssues ?? {})

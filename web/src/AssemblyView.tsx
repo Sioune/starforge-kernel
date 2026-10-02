@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { startPolling } from "./polling.ts";
 import { useLatestRead } from "./use-latest-read.ts";
+import { createCoalescedWriter } from "./coalesced-writer.ts";
 import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 import { hasAssemblyQcReport } from "../../src/shared/assembly-qc.ts";
@@ -200,21 +201,25 @@ function TimelineTrimEditor({
 }
 
 export function AssemblyOverview({ dramaId }: { dramaId?: string }) {
+  return <AssemblyOverviewPage key={dramaId ?? "all"} dramaId={dramaId} />;
+}
+
+function AssemblyOverviewPage({ dramaId }: { dramaId?: string }) {
   const [candidates, setCandidates] = useState<AssemblyCandidate[]>([]);
   const [assemblies, setAssemblies] = useState<AssemblySummary[]>([]);
   const [error, setError] = useState("");
   const [busyId, setBusyId] = useState("");
+  const overviewRead = useLatestRead(dramaId ?? "all");
 
-  const load = async () => {
-    try {
-      const [candidateResult, assemblyResult] = await Promise.all([api.assemblyCandidates(dramaId), api.assemblies(dramaId)]);
+  const load = () => overviewRead.run(
+    () => Promise.all([api.assemblyCandidates(dramaId), api.assemblies(dramaId)]),
+    ([candidateResult, assemblyResult]) => {
       setCandidates(candidateResult.candidates);
       setAssemblies(assemblyResult.assemblies);
       setError("");
-    } catch (e) {
+    }, e => {
       setError(e instanceof Error ? e.message : String(e));
-    }
-  };
+    });
 
   useEffect(() => { void load(); }, [dramaId]);
 
@@ -249,7 +254,8 @@ export function AssemblyOverview({ dramaId }: { dramaId?: string }) {
     <>
       <h1>总装</h1>
       <p className="sub">既可手工精剪，也可由剧集自动流水线在全镜视频完成后接管；所有操作只更新 EDL，不修改任何原始分镜素材。</p>
-      {error && <div className="err-box">{error}</div>}
+      {error && <div className="err-box" role="alert">{error}</div>}
+      <button className="ghost" onClick={() => void load()}>重新读取总装概览</button>
 
       {assemblies.length > 0 && (
         <div className="card">
@@ -304,6 +310,12 @@ export function AssemblyOverview({ dramaId }: { dramaId?: string }) {
 }
 
 export function AssemblyDetailView({ assemblyId, automationMode, defaultDirectorProfileId }: { assemblyId: string; automationMode: AutomationMode; defaultDirectorProfileId: string }) {
+  // Editors, selection, feedback and pending writes have a single assembly
+  // owner. A route switch must not keep the previous episode actionable.
+  return <AssemblyDetailPage key={assemblyId} assemblyId={assemblyId} automationMode={automationMode} defaultDirectorProfileId={defaultDirectorProfileId} />;
+}
+
+function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfileId }: { assemblyId: string; automationMode: AutomationMode; defaultDirectorProfileId: string }) {
   const [assembly, setAssembly] = useState<AssemblyDetail | null>(null);
   const [clips, setClips] = useState<AssemblyClip[]>([]);
   const [excludedShotIds, setExcludedShotIds] = useState<string[]>([]);
@@ -311,7 +323,9 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState("");
-  const [dirty, setDirty] = useState(false);
+  const [dirty, setDirtyState] = useState(false);
+  const dirtyRef = useRef(false), draftRevision = useRef(0);
+  const setDirty = (value: boolean) => { dirtyRef.current = value; draftRevision.current++; setDirtyState(value); };
   const [aiMessages, setAiMessages] = useState<AssemblyAiMessage[]>([]);
   const [aiInput, setAiInput] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
@@ -329,11 +343,14 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [subtitle, setSubtitle] = useState<AssemblySubtitleTrack | null>(null);
   const [subtitleCues, setSubtitleCues] = useState<AssemblySubtitleCue[]>([]);
   const [subtitleStyle, setSubtitleStyle] = useState<AssemblySubtitleStyle>(EMPTY_SUBTITLE_STYLE);
-  const [subtitleDirty, setSubtitleDirty] = useState(false);
+  const [subtitleDirty, setSubtitleDirtyState] = useState(false);
+  const subtitleDirtyRef = useRef(false), subtitleRevision = useRef(0);
+  const setSubtitleDirty = (value: boolean) => { subtitleDirtyRef.current = value; subtitleRevision.current++; setSubtitleDirtyState(value); };
   const [subtitleBusy, setSubtitleBusy] = useState("");
   const [subtitleFeedback, setSubtitleFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [subtitlePreviewEnabled, setSubtitlePreviewEnabled] = useState(true);
   const [characterLabels, setCharacterLabels] = useState<CharacterLabel[]>([]);
+  const labelDraftRevision = useRef(0), labelDirtyRef = useRef(false);
   const [labelBusy, setLabelBusy] = useState("");
   const [labelFeedback, setLabelFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [recapSegments, setRecapSegments] = useState<RecapSegment[]>([]);
@@ -348,6 +365,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const [bgmInfo, setBgmInfo] = useState<AssemblyBgmInfo | null>(null);
   const [bgmBusy, setBgmBusy] = useState(false);
   const [recapBusy, setRecapBusy] = useState("");
+  const [recapSaving, setRecapSaving] = useState(false);
   const [recapFeedback, setRecapFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const pendingSeekRef = useRef<number | null>(null);
@@ -357,46 +375,71 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const subtitleRead = useLatestRead(assemblyId);
   const recapRead = useLatestRead(assemblyId);
   const labelRead = useLatestRead(assemblyId);
-  const dirtyRef = useRef(dirty), subtitleDirtyRef = useRef(subtitleDirty);
-  dirtyRef.current = dirty; subtitleDirtyRef.current = subtitleDirty;
+  const messageRead = useLatestRead(assemblyId), profileRead = useLatestRead(assemblyId);
+  const [readErrors, setReadErrors] = useState<Record<string, string>>({});
+  const readError = (key: string, error?: unknown) => setReadErrors(current => ({ ...current, [key]: error === undefined ? "" : error instanceof Error ? error.message : String(error) }));
+  const recapOptionRevision = useRef(0);
+  const recapCallbacks = useRef({ load: () => Promise.resolve(), error: (_error: unknown) => {} });
+  const recapWriter = useMemo(() => createCoalescedWriter<Partial<typeof recapOptions>>({
+    write: patch => api.setRecapOptions(assemblyId, patch),
+    onIdle: () => { setRecapSaving(false); void recapCallbacks.current.load(); },
+    onError: error => recapCallbacks.current.error(error),
+  }), [assemblyId]);
+  useEffect(() => { recapWriter.open(); return () => recapWriter.close(); }, [recapWriter]);
 
-  const load = (signal?: AbortSignal, preserveDraft = false) =>
-    assemblyRead.run(() => api.assembly(assemblyId), result => {
+  const applyAssemblyDraft = (snapshot: AssemblyDetail, revision: number) => {
+    setAssembly(snapshot);
+    if (revision !== draftRevision.current) return false;
+    setClips(snapshot.clips);
+    setExcludedShotIds(snapshot.excludedShotIds ?? []);
+    setDirty(false);
+    return true;
+  };
+
+  const load = (signal?: AbortSignal) => {
+    const revision = draftRevision.current;
+    return assemblyRead.run(() => api.assembly(assemblyId), result => {
       setAssembly(result.assembly);
-      if (!preserveDraft || !dirtyRef.current) {
+      if (!dirtyRef.current && revision === draftRevision.current) {
         setClips(result.assembly.clips);
         setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-        setDirty(false);
+        setSelectedId(current => result.assembly.clips.some(clip => clip.id === current) ? current : result.assembly.clips[0]?.id ?? "");
       }
-      setSelectedId((current) => current || result.assembly.clips[0]?.id || "");
-      setError("");
+      readError("assembly");
     }, e => {
-      setError(e instanceof Error ? e.message : String(e));
+      readError("assembly", e);
     }, signal);
+  };
 
   useEffect(() => { void load(); }, [assemblyId]);
-  const loadSubtitles = (signal?: AbortSignal, preserveDraft = false) =>
-    subtitleRead.run(() => api.assemblySubtitles(assemblyId), result => {
+  const loadSubtitles = (signal?: AbortSignal) => {
+    const revision = subtitleRevision.current;
+    return subtitleRead.run(() => api.assemblySubtitles(assemblyId), result => {
       setSubtitle(result.track);
-      if (result.track && (!preserveDraft || !subtitleDirtyRef.current)) {
-        setSubtitleCues(result.track.cues);
-        setSubtitleStyle(result.track.style);
+      if (!subtitleDirtyRef.current && revision === subtitleRevision.current) {
+        setSubtitleCues(result.track?.cues ?? []);
+        setSubtitleStyle(result.track?.style ?? EMPTY_SUBTITLE_STYLE);
       }
-      if (!preserveDraft || !subtitleDirtyRef.current) setSubtitleDirty(false);
+      readError("subtitles");
     }, e => {
-      setError(e instanceof Error ? e.message : String(e));
+      readError("subtitles", e);
     }, signal);
+  };
   useEffect(() => { void loadSubtitles(); }, [assemblyId]);
-  const loadCharacterLabels = () =>
-    labelRead.run(() => api.characterLabels(assemblyId), result => {
-      setCharacterLabels(result.labels);
+  const loadCharacterLabels = () => {
+    const revision = labelDraftRevision.current;
+    return labelRead.run(() => api.characterLabels(assemblyId), result => {
+      if (!labelDirtyRef.current && revision === labelDraftRevision.current) setCharacterLabels(result.labels);
+      readError("labels");
     }, e => {
-      setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+      readError("labels", e);
     });
+  };
   useEffect(() => { void loadCharacterLabels(); }, [assemblyId]);
 
   const loadRecaps = async (signal?: AbortSignal) => {
     const sequence = ++recapReadSequence.current;
+    const optionsRevision = recapOptionRevision.current, optionsPending = recapWriter.hasPending();
     await recapRead.run(() => api.recaps(assemblyId), result => {
       if (sequence !== recapReadSequence.current || recapAssemblyRef.current !== assemblyId) return;
       setRecapLoadedAssembly(assemblyId);
@@ -404,7 +447,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
       setRecapTemplateId(result.template.id);
       setRecapSegments(result.segments);
       setBgmInfo(result.bgm);
-      setRecapOptions({
+      if (!optionsPending && !recapWriter.hasPending() && optionsRevision === recapOptionRevision.current) setRecapOptions({
         includeRecap: result.includeRecap,
         includePreview: result.includePreview,
         includeBgm: result.includeBgm,
@@ -412,11 +455,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         bgmDucking: result.bgmDucking,
         bgmMode: result.bgm.mode,
       });
+      readError("recaps");
     }, e => {
       if (sequence !== recapReadSequence.current || recapAssemblyRef.current !== assemblyId) return;
-      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
+      readError("recaps", e);
     }, signal);
   };
+  recapCallbacks.current = { load: loadRecaps, error: error => setRecapFeedback({ kind: "error", text: `设置保存失败，将重新读取实际配置：${error instanceof Error ? error.message : String(error)}` }) };
   useEffect(() => { void loadRecaps(); }, [assemblyId]);
   const recapRunning = recapSegments.some((item) => item.status === "queued" || item.status === "running");
   useEffect(() => {
@@ -424,16 +469,11 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     return startPolling(loadRecaps, 3000, false);
   }, [recapRunning, assemblyId]);
 
-  const toggleRecapOption = async (patch: Partial<typeof recapOptions>) => {
-    const next = { ...recapOptions, ...patch };
-    setRecapOptions(next);
-    try {
-      await api.setRecapOptions(assemblyId, patch);
-      if (patch.bgmMode !== undefined) await loadRecaps();
-    } catch (e) {
-      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
-      await loadRecaps();
-    }
+  const toggleRecapOption = (patch: Partial<typeof recapOptions>) => {
+    recapOptionRevision.current++;
+    setRecapSaving(true);
+    setRecapOptions(current => ({ ...current, ...patch }));
+    recapWriter.enqueue(patch);
   };
 
   const changeRecapTemplate = async (templateId: RecapTemplateId) => {
@@ -485,29 +525,28 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     }
   };
 
-  const toggleRecap = async (kind: RecapKind, checked: boolean) => {
-    const next = { ...recapOptions, ...(kind === "recap" ? { includeRecap: checked } : { includePreview: checked }) };
-    setRecapOptions(next);
-    try {
-      await api.setRecapOptions(assemblyId, kind === "recap" ? {includeRecap:checked} : {includePreview:checked});
-    } catch (e) {
-      setRecapFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
-    }
-  };
+  const toggleRecap = (kind: RecapKind, checked: boolean) =>
+    toggleRecapOption(kind === "recap" ? { includeRecap: checked } : { includePreview: checked });
 
   const patchCharacterLabel = (id: string, patch: Partial<CharacterLabel>) => {
+    labelDraftRevision.current++; labelDirtyRef.current = true;
     setCharacterLabels((current) => current.map((label) => (label.id === id ? { ...label, ...patch } : label)));
   };
 
   const saveCharacterLabels = async () => {
+    const revision = labelDraftRevision.current;
     setLabelBusy("save");
     setLabelFeedback(null);
     try {
       for (const label of characterLabels) {
         await api.saveCharacterLabel(assemblyId, label);
       }
+      const accepted = revision === labelDraftRevision.current;
+      if (accepted) labelDirtyRef.current = false;
       await loadCharacterLabels();
-      setLabelFeedback({ kind: "success", text: "人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。" });
+      setLabelFeedback({ kind: accepted ? "success" : "warning", text: accepted
+        ? "人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。"
+        : "已保存提交时的人物标注；保存期间的新修改已保留，尚未保存。" });
     } catch (e) {
       setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     } finally {
@@ -516,11 +555,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   };
 
   const ensureCharacterLabels = async () => {
+    const revision = labelDraftRevision.current;
     setLabelBusy("ensure");
     setLabelFeedback(null);
     try {
       const result = await api.ensureCharacterLabels(assemblyId);
-      setCharacterLabels(result.labels);
+      setCharacterLabels(current => !labelDirtyRef.current && revision === labelDraftRevision.current ? result.labels
+        : [...current, ...result.labels.filter(label => !current.some(draft => draft.id === label.id))]);
       setLabelFeedback({
         kind: result.created > 0 ? "success" : "warning",
         text: result.created > 0 ? `已按角色圣经补齐 ${result.created} 位主要人物。` : "没有需要补齐的人物（项目里可能已经全部存在或角色名不匹配）。",
@@ -533,25 +574,31 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   };
 
   const applyCharacterLabels = async () => {
+    const revision = subtitleRevision.current, hadDraft = subtitleDirtyRef.current;
     setLabelBusy("apply");
     setLabelFeedback(null);
     try {
       const result = await api.syncCharacterLabelCues(assemblyId);
       setSubtitle(result.track);
-      setSubtitleCues(result.track.cues);
-      setLabelFeedback({ kind: "success", text: `已把 ${result.added} 条人物标注写入字幕轨，重新生成字幕版成片即可看到。` });
+      const accepted = !hadDraft && revision === subtitleRevision.current;
+      if (accepted) applySubtitleTrack(result.track, revision);
+      setLabelFeedback({ kind: accepted ? "success" : "warning", text: accepted
+        ? `已把 ${result.added} 条人物标注写入字幕轨，重新生成字幕版成片即可看到。`
+        : `已把 ${result.added} 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。` });
     } catch (e) {
       setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
     } finally {
       setLabelBusy("");
     }
   };
-  useEffect(() => {
-    void api.assemblyAiMessages(assemblyId).then((result) => setAiMessages(result.messages)).catch(() => {});
-  }, [assemblyId]);
-  useEffect(() => {
-    void api.profilesByCapability("text").then((result) => setDirectorProfiles(result.profiles)).catch(() => {});
-  }, []);
+  const loadMessages = () => messageRead.run(() => api.assemblyAiMessages(assemblyId), result => {
+    setAiMessages(result.messages); readError("messages");
+  }, error => readError("messages", error));
+  const loadProfiles = () => profileRead.run(() => api.profilesByCapability("text"), result => {
+    setDirectorProfiles(result.profiles); readError("profiles");
+  }, error => readError("profiles", error));
+  useEffect(() => { void loadMessages(); }, [assemblyId]);
+  useEffect(() => { void loadProfiles(); }, [assemblyId]);
   const allowedDirectorProfiles = directorProfiles.filter((profile) => modeAllowsAdapter(automationMode, "text", profile.adapter));
   useEffect(() => {
     if (directorProfiles.length === 0) return;
@@ -567,13 +614,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const activeRender = assembly?.renders.find((render) => render.status === "queued" || render.status === "running");
   useEffect(() => {
     if (!activeRender) return;
-    return startPolling(signal => load(signal, true), 2000, false);
+    return startPolling(load, 2000, false);
   }, [assemblyId, activeRender?.id, activeRender?.status]);
 
   const activeSubtitle = subtitle?.status === "queued" || subtitle?.status === "running";
   useEffect(() => {
     if (!activeSubtitle) return;
-    return startPolling(signal => loadSubtitles(signal, true), 2000, false);
+    return startPolling(loadSubtitles, 2000, false);
   }, [assemblyId, subtitle?.id, subtitle?.status]);
 
   const selectedIndex = clips.findIndex((clip) => clip.id === selectedId);
@@ -684,6 +731,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
   const restoreExcludedShot = async (shotId: string) => {
     if (busy) return;
+    const revision = draftRevision.current;
     setBusy(`restore:${shotId}`); setError(""); setNote("");
     try {
       const nextExcluded = excludedShotIds.filter((id) => id !== shotId);
@@ -692,13 +740,11 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         excludedShotIds: nextExcluded,
         historyReason: "恢复人工移出的分镜",
       });
+      if (revision !== draftRevision.current) throw new Error("保存期间剪辑又有修改，已保留新修改；请保存后再恢复分镜。");
       const result = await api.resyncAssembly(assemblyId);
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setSelectedId(result.assembly.clips.find((clip) => clip.shotId === shotId)?.id ?? result.assembly.clips[0]?.id ?? "");
-      setDirty(false);
-      setNote("已恢复分镜并重新加入总装时间线");
+      const accepted = applyAssemblyDraft(result.assembly, revision);
+      if (accepted) setSelectedId(result.assembly.clips.find((clip) => clip.shotId === shotId)?.id ?? result.assembly.clips[0]?.id ?? "");
+      setNote(accepted ? "已恢复分镜并重新加入总装时间线" : "已恢复分镜；操作期间的新剪辑修改已保留，尚未保存。");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -707,14 +753,12 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   };
 
   const save = async () => {
+    const revision = draftRevision.current;
     setBusy("save"); setError(""); setNote("");
     try {
       const result = await api.saveAssembly(assemblyId, { clips, excludedShotIds, historyReason: "手工保存剪辑" });
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setDirty(false);
-      setNote("总装已保存");
+      const accepted = applyAssemblyDraft(result.assembly, revision);
+      setNote(accepted ? "总装已保存" : "已保存提交时的剪辑；保存期间的新修改已保留，尚未保存。");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setBusy(""); }
@@ -727,7 +771,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     try {
       const result = await api.askAssemblyAdvisor(assemblyId, message, directorProfileId || undefined);
       setAiMessages(result.messages);
-      setAiInput("");
+      setAiInput(current => current.trim() === message ? "" : current);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -745,6 +789,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     const clip = clips[clipIndex];
     const parameters = advice.parameters ?? {};
     const previous = clips;
+    const previousDirty = dirtyRef.current;
     const next = clips.map((item) => ({ ...item, transitionIn: { ...item.transitionIn } }));
 
     if (advice.action === "trim") {
@@ -807,19 +852,16 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     setError("");
     setClips(next);
     setDirty(true);
+    const revision = draftRevision.current;
     setSelectedId(clip.id);
     try {
       const result = await api.saveAssembly(assemblyId, { clips: next, excludedShotIds, historyReason: `AI 建议：${advice.instruction}` });
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setDirty(false);
+      const accepted = applyAssemblyDraft(result.assembly, revision);
       setAppliedAdvice((current) => new Set(current).add(adviceKey));
-      setNote(`已应用并保存 AI 建议：${clip.shotCode}`);
+      setNote(`已应用并保存 AI 建议：${clip.shotCode}${accepted ? "" : "；期间的新修改已保留，尚未保存。"}`);
       window.setTimeout(() => setNote(""), 3500);
     } catch (error) {
-      setClips(previous);
-      setDirty(false);
+      if (revision === draftRevision.current) { setClips(previous); setDirty(previousDirty); }
       setError(error instanceof Error ? error.message : String(error));
     } finally {
       setApplyingAdvice("");
@@ -829,14 +871,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const autoTrim = async () => {
     if (dirty && !confirm("自动修剪会基于当前保存版本更新入点/出点，未保存修改会丢失。继续？")) return;
     setBusy("trim"); setError(""); setNote("");
+    const revision = draftRevision.current;
     try {
       const result = await api.autoTrimAssembly(assemblyId);
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setDirty(false);
+      const accepted = applyAssemblyDraft(result.assembly, revision);
       const count = result.changes.length;
-      setNote(count > 0 ? `自动修剪了 ${count} 个片段，只处理片头/片尾黑帧和冻结帧` : "未检测到需要自动删除的黑帧或冻结帧");
+      setNote(accepted ? (count > 0 ? `自动修剪了 ${count} 个片段，只处理片头/片尾黑帧和冻结帧` : "未检测到需要自动删除的黑帧或冻结帧")
+        : "已修剪已保存的剪辑；期间的新修改已保留，尚未保存。");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setBusy(""); }
@@ -845,14 +886,12 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const resync = async () => {
     if (dirty && !confirm("重新同步会以当前优选视频为准，已有修改未保存。继续？")) return;
     setBusy("resync"); setError(""); setNote("");
+    const revision = draftRevision.current;
     try {
       const result = await api.resyncAssembly(assemblyId);
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setSelectedId(result.assembly.clips[0]?.id ?? "");
-      setDirty(false);
-      setNote("已同步最新优选视频");
+      const accepted = applyAssemblyDraft(result.assembly, revision);
+      if (accepted) setSelectedId(result.assembly.clips[0]?.id ?? "");
+      setNote(accepted ? "已同步最新优选视频" : "已同步已保存版本；期间的新剪辑修改已保留，尚未保存。");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setBusy(""); }
@@ -863,7 +902,6 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     try {
       const result = await api.qcAssembly(assemblyId);
       setAssembly(result.assembly);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
       setNote(result.report.ok ? "QC 通过，可以渲染" : `QC 未通过：${result.report.issues.filter((issue) => issue.level === "error").length} 个错误`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -931,29 +969,20 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     try {
       // 区间切除必须基于用户眼前的时间线，而不是数据库中可能较旧的 EDL。
       // 先自动保存尚未提交的入点、出点、顺序等编辑，再执行删除。
-      if (dirty) {
-        const savedCurrent = await api.saveAssembly(assemblyId, {
-          clips,
-          excludedShotIds,
-          historyReason: "区间切除前自动保存当前时间线",
-        });
-        setAssembly(savedCurrent.assembly);
-        setClips(savedCurrent.assembly.clips);
-        setExcludedShotIds(savedCurrent.assembly.excludedShotIds ?? []);
-        setDirty(false);
-      }
+      await persistDirtyTimeline("区间切除前自动保存当前时间线");
+      const revision = draftRevision.current;
       let result = await api.removeAssemblyClipRange(assemblyId, selected.id, request);
       if (!result.applied && result.requiresConfirmation) {
+        if (revision !== draftRevision.current) throw new Error("检查期间剪辑又有修改，已保留新修改；尚未切除，请保存后再继续。");
         const detail = result.conflicts.map((item) => `• ${item.speaker}：${item.text || "未命名语音"}（${formatTimecode(item.startSourceMs)}–${formatTimecode(item.endSourceMs)}）`).join("\n");
         const accepted = window.confirm(`所选区间覆盖 ${result.conflicts.length} 段对白/旁白：\n${detail}\n\n继续会同时删除这些声音。仍要切除吗？`);
         if (!accepted) return;
         result = await api.removeAssemblyClipRange(assemblyId, selected.id, { ...request, confirmSpeech: true });
       }
       if (!result.applied || !result.assembly) return;
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setDirty(false);
+      if (!applyAssemblyDraft(result.assembly, revision)) {
+        setRangeCutFeedback({ kind: "success", text: "已切除已保存版本的指定区间；期间的新剪辑修改已保留，尚未保存。" }); return;
+      }
       setCutSelection(null);
       const keptIndex = result.assembly.clips.findIndex((clip) => clip.id === selected.id);
       const kept = result.assembly.clips[keptIndex >= 0 ? keptIndex : 0];
@@ -979,11 +1008,9 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
   const persistDirtyTimeline = async (reason: string) => {
     if (!dirty) return null;
+    const revision = draftRevision.current;
     const saved = await api.saveAssembly(assemblyId, { clips, excludedShotIds, historyReason: reason });
-    setAssembly(saved.assembly);
-    setClips(saved.assembly.clips);
-    setExcludedShotIds(saved.assembly.excludedShotIds ?? []);
-    setDirty(false);
+    if (!applyAssemblyDraft(saved.assembly, revision)) throw new Error("保存期间剪辑又有修改，已保留新修改；请保存后再继续此操作。");
     return saved.assembly;
   };
 
@@ -997,11 +1024,11 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     setClipActionBusy("split"); setError(""); setNote(""); setRangeCutFeedback(null);
     try {
       await persistDirtyTimeline("切割片段前自动保存当前时间线");
+      const revision = draftRevision.current;
       const result = await api.splitAssemblyClip(assemblyId, selected.id, atSourceMs);
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setDirty(false);
+      if (!applyAssemblyDraft(result.assembly, revision)) {
+        setNote("已切割已保存片段；期间的新剪辑修改已保留，尚未保存。"); return;
+      }
       setCutSelection(null);
       pendingSeekRef.current = result.splitSourceMs;
       setPlayheadMs(result.splitSourceMs);
@@ -1028,11 +1055,11 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     setClipActionBusy("delete"); setError(""); setNote(""); setRangeCutFeedback(null);
     try {
       await persistDirtyTimeline("删除片段前自动保存当前时间线");
+      const revision = draftRevision.current;
       const result = await api.deleteAssemblyClip(assemblyId, selected.id);
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setDirty(false);
+      if (!applyAssemblyDraft(result.assembly, revision)) {
+        setNote("已删除已保存片段；期间的新剪辑修改已保留，尚未保存。"); return;
+      }
       setCutSelection(null);
       const next = result.assembly.clips.find((clip) => clip.id === result.nextSelectedClipId) ?? result.assembly.clips[0];
       if (next) {
@@ -1062,14 +1089,12 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
       return;
     }
     setAiBusy(true); setError(""); setNote("");
+    const revision = draftRevision.current;
     try {
       const result = await api.runAssemblyDirector(assemblyId, directorProfileId || undefined);
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
+      const accepted = applyAssemblyDraft(result.assembly, revision);
       setAiMessages(result.messages);
-      setDirty(false);
-      setNote(`全剧审片完成：已应用 ${result.summary.applied.length} 项，另有 ${result.summary.skipped.length} 项待人工处理或确认保留。`);
+      setNote(`全剧审片完成：已应用 ${result.summary.applied.length} 项，另有 ${result.summary.skipped.length} 项待人工处理或确认保留。${accepted ? "" : "审片期间的新剪辑修改已保留，尚未保存。"}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1080,15 +1105,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
   const undoLastEdit = async () => {
     if (!assembly?.canUndo || busy) return;
     setBusy("undo"); setError(""); setNote("");
+    const revision = draftRevision.current;
     try {
       const result = await api.undoAssembly(assemblyId);
-      setAssembly(result.assembly);
-      setClips(result.assembly.clips);
-      setExcludedShotIds(result.assembly.excludedShotIds ?? []);
-      setSelectedId((current) => result.assembly.clips.some((clip) => clip.id === current) ? current : (result.assembly.clips[0]?.id ?? ""));
-      setDirty(false);
+      const accepted = applyAssemblyDraft(result.assembly, revision);
+      if (accepted) setSelectedId((current) => result.assembly.clips.some((clip) => clip.id === current) ? current : (result.assembly.clips[0]?.id ?? ""));
       setAppliedAdvice(new Set());
-      setNote(`已撤销：${result.undoneReason}`);
+      setNote(`已撤销：${result.undoneReason}${accepted ? "" : "；期间的新剪辑修改已保留，尚未保存。"}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -1096,19 +1119,24 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     }
   };
 
-  const applySubtitleTrack = (track: AssemblySubtitleTrack) => {
+  const applySubtitleTrack = (track: AssemblySubtitleTrack, revision = subtitleRevision.current) => {
     setSubtitle(track);
+    if (revision !== subtitleRevision.current) return false;
     setSubtitleCues(track.cues);
     setSubtitleStyle(track.style);
     setSubtitleDirty(false);
+    return true;
   };
 
   const generateSubtitles = async () => {
     if (subtitleDirty && !window.confirm("重新生成会覆盖尚未保存的字幕修改，继续？")) return;
     setSubtitleBusy("generate"); setError(""); setNote("");
+    const revision = subtitleRevision.current;
     try {
       const result = await api.generateAssemblySubtitles(assemblyId);
-      applySubtitleTrack(result.track);
+      if (!applySubtitleTrack(result.track, revision)) {
+        setSubtitleFeedback({ kind: "warning", text: "新底稿已生成；生成期间的字幕修改已保留，尚未保存。" }); return;
+      }
       setSubtitlePreviewEnabled(true);
       if (result.track.cues[0]) seekAssemblyTimeline(result.track.cues[0].startMs + 30);
       setNote(result.track.cues.length > 0
@@ -1123,10 +1151,13 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
   const saveSubtitles = async (): Promise<AssemblySubtitleTrack | null> => {
     if (!subtitle) return null;
+    const revision = subtitleRevision.current;
     setSubtitleBusy("save"); setError(""); setNote("");
     try {
       const result = await api.saveAssemblySubtitles(assemblyId, { cues: subtitleCues, style: subtitleStyle });
-      applySubtitleTrack(result.track);
+      if (!applySubtitleTrack(result.track, revision)) {
+        setSubtitleFeedback({ kind: "warning", text: "已保存提交时的字幕；保存期间的新修改已保留，尚未保存。" }); return result.track;
+      }
       setNote("字幕文本、时间和样式已保存，同时更新了 SRT/ASS 文件");
       setSubtitleFeedback(result.track.stale
         ? { kind: "warning", text: "字幕已保存，但当前剪辑版本还没有可用的无字幕母版。请先渲染本版无字幕母版，再生成字幕版成片。" }
@@ -1142,16 +1173,22 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
   const renderSubtitles = async () => {
     setSubtitleBusy("render"); setError(""); setNote("");
+    let revision = subtitleRevision.current;
     try {
       if (subtitleDirty) {
         const saved = await api.saveAssemblySubtitles(assemblyId, { cues: subtitleCues, style: subtitleStyle });
-        applySubtitleTrack(saved.track);
+        if (!applySubtitleTrack(saved.track, revision)) {
+          setSubtitleFeedback({ kind: "warning", text: "保存期间字幕又有修改，已保留新修改；未提交烧录，请先保存后再生成成片。" }); return;
+        }
+        revision = subtitleRevision.current;
       }
       const result = await api.renderAssemblySubtitles(assemblyId);
-      applySubtitleTrack(result.track);
+      const accepted = applySubtitleTrack(result.track, revision);
       window.dispatchEvent(new CustomEvent("starforge:assembly-subtitle-created", { detail: result.track }));
-      setNote("字幕版已进入后台烧录队列，可以离开本页面继续其他工作");
-      setSubtitleFeedback({ kind: "success", text: "字幕版成片已提交成功，正在后台烧录，可离开本页继续其他工作。" });
+      setNote(`字幕版已进入后台烧录队列，可以离开本页面继续其他工作${accepted ? "" : "；提交期间的新字幕修改已保留，尚未保存，将在下一版生效。"}`);
+      setSubtitleFeedback({ kind: accepted ? "success" : "warning", text: accepted
+        ? "字幕版成片已提交成功，正在后台烧录，可离开本页继续其他工作。"
+        : "已按提交时保存的字幕开始烧录；提交期间的新修改已保留，尚未保存，将在下一版生效。" });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setSubtitleBusy(""); }
@@ -1177,7 +1214,11 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
     setSubtitleDirty(true);
   };
 
-  if (!assembly) return <><h1>总装</h1>{error && <div className="err-box">{error}</div>}</>;
+  const resourceRetry = (key: string, label: string, retry: () => unknown) => <div key={key}>
+    {readErrors[key] && <div className="err-box" role="alert">{readErrors[key]}</div>}
+    <button className="ghost" onClick={() => void retry()}>{label}</button>
+  </div>;
+  if (!assembly) return <><h1>总装</h1>{resourceRetry("assembly", "重新读取总装", load)}</>;
 
   const qc = hasAssemblyQcReport(assembly.qc) ? assembly.qc : null;
   const durationMs = timelineDuration(clips);
@@ -1196,13 +1237,21 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
           <button disabled={busy !== "" || !assembly.canUndo} onClick={() => void undoLastEdit()}>{busy === "undo" ? "撤销中…" : "撤销上次剪辑"}</button>
           <button disabled={busy !== ""} onClick={() => void runQc()}>{busy === "qc" ? "检查中…" : "运行 QC"}</button>
           <button disabled={busy !== "" || !dirty} onClick={() => void save()}>{busy === "save" ? "保存中…" : "保存剪辑"}</button>
-          <button className="primary" disabled={busy !== "" || activeRender !== undefined} onClick={() => void render()}>
+          <button className="primary" disabled={busy !== "" || activeRender !== undefined || recapSaving} onClick={() => void render()}>
             {activeRender ? `渲染中 ${activeRender.progress == null ? "" : `${Math.round(activeRender.progress * 100)}%`}` : "渲染成片"}
           </button>
         </div>
       </div>
 
       {error && <div className="err-box">{error}</div>}
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        {resourceRetry("assembly", "重新读取总装", load)}
+        {resourceRetry("subtitles", "重新读取字幕", loadSubtitles)}
+        {resourceRetry("recaps", "重新读取片头片尾", loadRecaps)}
+        {resourceRetry("labels", "重新读取人物标注", loadCharacterLabels)}
+        {readErrors.messages && resourceRetry("messages", "重新读取导演记录", loadMessages)}
+        {readErrors.profiles && resourceRetry("profiles", "重新读取导演通道", loadProfiles)}
+      </div>
       {note && <div className="hint" style={{ color: "#3ecf8e" }}>{note}</div>}
       <div className="assembly-steps">
         <span><b>1</b> 同步优选素材</span>
@@ -1422,11 +1471,11 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
           {selected ? (
             <>
               <label className="assembly-field">入点（毫秒）
-                <input type="number" value={selected.sourceInMs} onChange={(e) => updateClip({ sourceInMs: Number(e.target.value) })} />
+                <input aria-label="入点（毫秒）" type="number" value={selected.sourceInMs} onChange={(e) => updateClip({ sourceInMs: Number(e.target.value) })} />
                 <span className="timecode-value">{formatTimecode(selected.sourceInMs)}</span>
               </label>
               <label className="assembly-field">出点（毫秒）
-                <input type="number" value={selected.sourceOutMs} onChange={(e) => updateClip({ sourceOutMs: Number(e.target.value) })} />
+                <input aria-label="出点（毫秒）" type="number" value={selected.sourceOutMs} onChange={(e) => updateClip({ sourceOutMs: Number(e.target.value) })} />
                 <span className="timecode-value">{formatTimecode(selected.sourceOutMs)}</span>
               </label>
               <label className="assembly-field">播放头（毫秒）
@@ -1748,6 +1797,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
         {recapFeedback && (
           <div className={`assembly-subtitle-feedback is-${recapFeedback.kind}`} role="status">{recapFeedback.text}</div>
         )}
+        {recapSaving && <div className="hint" role="status">正在保存包装设置…请等待保存完成后生成成片。</div>}
         <div className="assembly-recap-grid">
           {(["recap", "preview"] as const).map((kind) => {
             const segment = recapSegments.find((item) => item.kind === kind);
@@ -1837,7 +1887,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
               {subtitleBusy === "generate" ? "生成中…" : subtitle ? "重新生成底稿" : "生成字幕底稿"}
             </button>
             {subtitle && <button disabled={subtitleBusy !== "" || activeSubtitle || !subtitleDirty} onClick={() => void saveSubtitles()}>{subtitleBusy === "save" ? "保存中…" : "保存字幕"}</button>}
-            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || subtitleCues.every((cue) => !cue.text.trim())} onClick={() => void renderSubtitles()}>
+            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || recapSaving || subtitleCues.every((cue) => !cue.text.trim())} onClick={() => void renderSubtitles()}>
               {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `烧录中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : "生成字幕版成片"}
             </button>}
           </div>
@@ -1851,6 +1901,7 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
         {!assembly.renders.some((item) => item.status === "succeeded") && <div className="assembly-subtitle-empty">请先完成一次无字幕总装成片渲染。</div>}
         {subtitle?.sourceRenderRepairable && <div className="assembly-subtitle-source-note">点击“生成字幕版成片”会保留当前已调整的字幕，并自动烧录到最新的无字幕母版。</div>}
+        {subtitle?.status === "succeeded" && subtitle.renderStale && <div className="assembly-subtitle-source-note">字幕、包装或源文件已变化，历史成片保留但不作为当前成果。请生成当前版本字幕成片；自动流程会从对应合成检查点接回。</div>}
         {subtitle?.error && <div className="err-box">{subtitle.error.message}</div>}
         {activeSubtitle && (
           <div className="assembly-subtitle-rendering">

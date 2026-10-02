@@ -1,6 +1,6 @@
 import { all, db, fromJson, get, run, toJson } from "../db.ts";
 import type { RecoveryIssue } from "./recovery-policy.ts";
-import { mediaProcessTimingSnapshot } from "../runtime/media-process-metrics.ts";
+import { queryExecutionMetrics } from "../performance/automation-metrics-query.ts";
 
 export type ObservedPipeline = {
   id: string; episode_id: string; run_id: string; status: string; stage: string;
@@ -132,48 +132,7 @@ export function observePipelineExecution(row: ObservedPipeline, options: { fresh
 }
 
 export function executionMetricsSnapshot(dramaId?: string, now = Date.now()) {
-  const filter = dramaId ? "WHERE r.drama_id=?" : "", args = dramaId ? [dramaId] : [];
-  const runs = all<{ coverage: string; status: string; delivered: number; count: number }>(`
-    SELECT coverage,status,delivered,COUNT(*) count FROM automation_run_observations r ${filter} GROUP BY coverage,status,delivered`, ...args);
-  const recoveries = all<{ category: string; status: string; resolution_evidence: string | null; count: number }>(`SELECT x.category,x.status,x.resolution_evidence,COUNT(*) count
-    FROM automation_recovery_observations x JOIN automation_run_observations r ON r.run_id=x.run_id
-    ${filter} GROUP BY x.category,x.status,x.resolution_evidence`, ...args);
-  const manualControls = get("SELECT name FROM sqlite_master WHERE type='table' AND name='automation_runtime_events'")
-    ? all<{ kind: string; count: number }>(`SELECT e.kind,COUNT(*) count FROM automation_runtime_events e
-      JOIN automation_run_observations r ON r.run_id=e.run_id AND r.episode_id=e.episode_id
-      WHERE e.kind IN ('manual-pause','manual-resume','manual-cancel') ${dramaId ? "AND r.drama_id=?" : ""}
-      GROUP BY e.kind`, ...args) : [];
-  const waits: Record<string, Record<string, number>> = { episode: {}, shot: {} };
-  const interventions = all<{ action: string; outcome: string; count: number }>(`SELECT x.action,x.outcome,COUNT(*) count
-    FROM automation_manual_interventions x JOIN automation_run_observations r ON r.run_id=x.run_id ${filter}
-    GROUP BY x.action,x.outcome`, ...args);
-  const completion = get<{ eligible: number; unattended: number; assisted: number; notDelivered: number }>(`
-    SELECT COUNT(*) eligible,
-      COALESCE(SUM(delivered=1 AND NOT EXISTS(SELECT 1 FROM automation_manual_interventions m WHERE m.run_id=r.run_id)),0) unattended,
-      COALESCE(SUM(delivered=1 AND EXISTS(SELECT 1 FROM automation_manual_interventions m WHERE m.run_id=r.run_id)),0) assisted,
-      COALESCE(SUM(delivered=0),0) notDelivered
-    FROM automation_run_observations r WHERE coverage='from-start' AND observation_version>=2
-      AND run_scope='production' AND execution_mode='end-to-end' AND finished_at IS NOT NULL ${dramaId ? "AND r.drama_id=?" : ""}`, ...args)!;
-  // SQL returns one aggregate per level/category, not every historical target and
-  // JSON payload to the API event loop. The run_id/drama indexes scope the joins.
-  for (const row of all<{ level: string; category: string; ms: number }>(`
-    SELECT x.level,t.key category,SUM(MAX(0,t.value)) ms
-    FROM automation_run_observations r JOIN automation_wait_observations x ON x.run_id=r.run_id
-    JOIN json_each(CASE WHEN json_valid(x.totals_json) THEN x.totals_json ELSE '{}' END) t
-    WHERE t.type IN ('integer','real') ${dramaId ? "AND r.drama_id=?" : ""} GROUP BY x.level,t.key`, ...args)) {
-    (waits[row.level] ??= {})[row.category] = row.ms;
-  }
-  for (const row of all<{ level: string; category: string; ms: number }>(`
-    SELECT x.level,x.category,SUM(MAX(0,?-COALESCE(CAST(unixepoch(x.since_at,'subsec')*1000 AS INTEGER),?))) ms
-    FROM automation_run_observations r JOIN automation_wait_observations x ON x.run_id=r.run_id
-    WHERE x.category<>'closed' ${dramaId ? "AND r.drama_id=?" : ""} GROUP BY x.level,x.category`, now, now, ...args)) {
-    const total = waits[row.level] ??= {}; total[row.category] = (total[row.category] ?? 0) + row.ms;
-  }
-  return { version: 2, observedAt: new Date(now).toISOString(), runs, recoveries, manualControls, interventions, targetTimeMs: waits,
-    completion, unattendedCompletionRate: completion.eligible ? completion.unattended / completion.eligible : null,
-    mediaProcessTime: mediaProcessTimingSnapshot(dramaId, now),
-    coverage: "Version 2 from-start, ended end-to-end production runs only. Initial start excluded; human API handling attempts (including rejected/pending), not passive reads/callbacks, disqualify unattended delivery. Direct database edits and external uninstrumented writers are not covered. Historical/partial/staged/assembly-only/in-progress runs excluded.",
-    timeBasis: "Observed category intervals, including service downtime. Shot times are summed target-time, not episode wall-time; episode and shot levels must not be added." };
+  return queryExecutionMetrics({ all, get }, dramaId, now);
 }
 
 /** Called at a verified original-candidate review boundary, never because a retry

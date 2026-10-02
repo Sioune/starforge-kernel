@@ -20,9 +20,12 @@ const REVIEW_TECHNICAL = new Set(["REVIEW_EVIDENCE_REQUIRED", "ASSET_AUDIT_UNAVA
   "VIDEO_IDENTITY_QC_ERROR", "IDENTITY_QC_INVALID", "IDENTITY_INPUT_CHANGED", "REJECTION_AUDIT_UNAVAILABLE"]);
 export function isReviewTechnicalFailure(code: string): boolean { return REVIEW_TECHNICAL.has(code); }
 export function isTransientTechnicalFailure(code: string, retryable?: boolean): boolean {
-  if (retryable !== undefined) return retryable;
+  // Old receipts may have no flag. Malformed serialized values are not retry authorization.
+  if (typeof retryable === "boolean") return retryable;
   return REVIEW_TECHNICAL.has(code) || ["CODEX_TIMEOUT", "REQUEST_TIMEOUT", "TEXT_INVOKE_TIMEOUT",
     "TEXT_INVOKE_INTERRUPTED", "TEXT_INVOKE_QUEUE_TIMEOUT", "PROVIDER_ACCOUNT_BUSY",
+    "CODEX_QUEUE_TIMEOUT", "CODEX_PROCESS_ERROR", "CODEX_RUN_FAILED", "NETWORK_ERROR", "INVOKE_FAILED",
+    "RATE_LIMIT", "RATE_LIMITED", "RATE_LIMIT_EXCEEDED", "INTERNAL_ERROR", "AUTO_REVIEW_INVALID_OUTPUT",
     "CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE",
     "REJECTION_AUDIT_UNAVAILABLE", "KEYFRAME_REPLAN_TECHNICAL", "MEDIA_WORK_BUSY"].includes(code)
     || /^(PIPELINE_API_(NETWORK|TIMEOUT|INVALID_RESPONSE)|HTTP_(408|429|5\d\d))$/u.test(code);
@@ -57,7 +60,7 @@ export function planRecoveryIssue(input: {
     && previous.status !== "resolved";
   const policy = classifyRecovery(input.code, input.retryable);
   const attempts = same ? { ...previous!.attempts } : { technical: 0, content: 0, paid: 0 };
-  if (policy.category === "technical") attempts.technical++;
+  if (policy.category === "technical" || (policy.category === "submitted-result" && input.retryable === true)) attempts.technical++;
   if (policy.category === "content") attempts.content++;
   // Payment is recorded only by a generation submission, never by classifying an error.
   const status: RecoveryIssue["status"] = policy.category === "technical"
@@ -70,7 +73,7 @@ export function planRecoveryIssue(input: {
     // A transient service outage is not a creative decision. Exhaust the fast retry budget,
     // then probe at low frequency, preserving the original candidate and all paid budgets.
     nextCheckAt: status === "retry_at" || status === "waiting_provider" || status === "waiting_dependency"
-      ? new Date(now + (status === "waiting_dependency" ? 30_000 : policy.category === "submitted-result"
+      ? new Date(now + (status === "waiting_dependency" ? 30_000 : policy.category === "submitted-result" && input.retryable !== true
         ? 5 * 60_000 : technicalRecoveryDelayMs(attempts.technical))).toISOString()
       : undefined };
 }

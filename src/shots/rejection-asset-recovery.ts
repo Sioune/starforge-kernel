@@ -50,7 +50,8 @@ async function apiCall<T>(baseUrl: string, method: "GET" | "POST", path: string,
     const result = await response.json() as T & { ok?: boolean; error?: { code?: string; message?: string; retryable?: boolean } };
     if (!response.ok || result.ok === false) throw new RecoveryError(result.error?.code ?? `HTTP_${response.status}`,
       result.error?.message || `${method} ${path} 失败（${response.status}）`,
-      result.error?.retryable ?? (isTransientTechnicalFailure(result.error?.code ?? "") || response.status === 408 || response.status === 429 || response.status >= 500));
+      typeof result.error?.retryable === "boolean" ? result.error.retryable
+        : isTransientTechnicalFailure(result.error?.code ?? "") || isTransientTechnicalFailure(`HTTP_${response.status}`));
     return result;
   } catch (error) {
     if (error instanceof RecoveryError) throw error;
@@ -229,8 +230,7 @@ async function advanceRecovery(baseUrl: string, cycle: PromptRemediationCycle): 
         updateRejectionAssetRecovery(cycle.id, { recovery: { ...recovery, jobId: result.job.id } });
       } else if (result.status === "failed") {
         const code = result.error?.code ?? "ASSET_BRIEF_FAILED", message = result.error?.message ?? "未知错误";
-        if (isTransientTechnicalFailure(code, result.error?.retryable)
-          || (result.error?.retryable !== false && /^(CODEX_(QUEUE_TIMEOUT|PROCESS_ERROR)|NETWORK_ERROR)$/u.test(code))) {
+        if (isTransientTechnicalFailure(code, result.error?.retryable)) {
           technicalRetry(cycle, code, message, { ...recovery, jobId: undefined, phase: "brief",
             briefRetryAttempt: (recovery.briefRetryAttempt ?? 0) + 1, action: "rewrite-design" });
         } else stop(cycle, `${item.title} 资产设定失败：${message}`, { ...recovery,
@@ -302,7 +302,12 @@ async function advanceRecovery(baseUrl: string, cycle: PromptRemediationCycle): 
       allowPolicySkip: pipeline.config.autoReviewEnabled === false,
       allowCapabilitySkip: pipeline.config.automationMode === "deepseek",
     })) {
-      technicalRetry(cycle, review.errorCode ?? "ASSET_REVIEW_UNAVAILABLE", review.skippedReason ?? "资产图片审核暂不可用", recovery);
+      const code = review.errorCode ?? "ASSET_REVIEW_UNAVAILABLE";
+      const message = review.skippedReason ?? "资产图片审核暂不可用";
+      if (review.retryable === false) stop(cycle, `${item.title} 审核明确不可重试：${message}`, {
+        ...recovery, lastError: { code, message, kind: "input" },
+      });
+      else technicalRetry(cycle, code, message, recovery);
       return true;
     }
     if (review.status === "fail") {

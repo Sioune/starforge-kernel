@@ -66,11 +66,14 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
       status: item.status, itemType: item.itemType, distinctFrom: readAssetContinuity(item.specJson).distinctFrom })) };
 }
 
-export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest {
+export function assetDiscoveryRequest(input: AssetDiscoveryInput, policyVersion: 1 | 2 = 2): WorkerRequest {
   return { referenceImages: formalCorrectionReferences(input.formal), prompt: [
     "运行中资产缺口复核。先判断剧情依据，再提出挂载/复用/补建建议；本步骤不生成图片、不改剧情。",
     "trigger 是待核验的问题，不是事实来源。只有 confirmed 的实际可见出场可以支持实体。台词提及、所有者名字、衍生提示词、审核建议不能创造人物或物件。",
-    "为每个必要实体逐字引用 confirmed 中包含该实体名称（或已登记别名）的原文 quote，并说明实际出场和剧情作用。优先复用库中主名/别名，同一人物须准备面部和全身，不能凭猜测合并两个身份。",
+    policyVersion === 1
+      ? "为每个必要实体逐字引用 confirmed 中包含该实体名称（或已登记别名）的原文 quote，并说明实际出场和剧情作用。优先复用库中主名/别名，同一人物须准备面部和全身，不能凭猜测合并两个身份。"
+      : "为每个必要实体逐字引用 confirmed 的实际可见原文 quote，并说明出场和剧情作用。复用已挂载实体时，不要求资产主名逐字出现：可根据位置、用途、持用者及同一场景上下文提出本镜短称与已挂载主名的对应。entities.name 使用已挂载主名，quote 保留实际短称原文，不改引文或剧情。未挂载实体仍须引用包含名称或登记别名的原文。同一人物须准备面部和全身，不能凭猜测合并两个身份。",
+    ...(policyVersion === 2 ? ["完整清点时，全部必要实体已挂载且各主名的必要类型均唯一，可用 covered 提交上述对应提案；系统会先独立核验短称证据，再准备图片。covered 在这里不是身份批准或图片就绪。不要仅因尚未登记别名、草稿未出图而 needs-decision。若实际身份/版本存在冲突、人工 distinctFrom 或无可见用途证据，仍应 needs-decision；不得为了推进强行对应。"] : []),
     "道具掉落/离手/地上遗留必须有已建立的来源；只在衍生提示词或错误审核中新增的非必要物件，用 rewrite-prompt 删除无来由动作，不迎合它补资产。身份/剧情来源有歧义用 needs-decision。",
     input.purpose === "inventory"
       ? "本次是确认剧情或挂载变化后的完整清点，不限于 trigger 点名的实体。entities 列出全部必须稳定参考的可见人物、场景和道具，逐项提供出场引文；不能只列新增的一个就宣称完成。与 mounted 比对：全已挂载用 covered，有缺失用 mount（仍列完整清单）。无须参考的空景可 covered + []，reason 必须说明无必要实体。草稿已挂载不等于缺实体，图片准备由后续步骤完成。"
@@ -86,7 +89,7 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput): WorkerRequest
   ].join("\n\n"), options: { taskRole: "runtime-asset-discovery", autoApplyPrompt: false,
     codexOutputSchema: input.scene ? { ...ASSET_DISCOVERY_SCHEMA, required: [...ASSET_DISCOVERY_SCHEMA.required, "bindings"],
       properties: { ...ASSET_DISCOVERY_SCHEMA.properties, bindings: SCENE_BINDINGS_SCHEMA } } : ASSET_DISCOVERY_SCHEMA,
-    assetDiscoverySignature: input.inputSignature } };
+    assetDiscoverySignature: input.inputSignature, ...(policyVersion === 2 ? { assetDiscoveryPolicyVersion: 2 } : {}) } };
 }
 
 /** Recover the immutable input of an idempotently reused analysis job. Library
@@ -111,7 +114,9 @@ export function assetDiscoveryReceiptInput(request: WorkerRequest, expected: Ass
       return JSON.parse(JSON.stringify({ ...fixed, mounted: mounted?.map(({ ready: _ready, ...item }) => item) }));
     };
     if (!original || !Array.isArray(original.library) || !isDeepStrictEqual(basis(original), basis(expected))) return;
-    const rebuilt = assetDiscoveryRequest(original);
+    const policyVersion = request.options?.assetDiscoveryPolicyVersion ?? 1;
+    if (policyVersion !== 1 && policyVersion !== 2) return;
+    const rebuilt = assetDiscoveryRequest(original, policyVersion);
     if (rebuilt.prompt !== request.prompt
       || !isDeepStrictEqual(rebuilt.referenceImages ?? [], request.referenceImages ?? [])) return;
     return original;

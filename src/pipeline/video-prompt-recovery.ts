@@ -5,10 +5,6 @@ export function videoPromptWorkflowId(runId: string, shotId: string, source: str
   return `${runId}:${shotId}:${source}:${attempt}`;
 }
 
-export function videoPromptTransportFailure(code: string): boolean {
-  return /^(PIPELINE_API_(NETWORK|TIMEOUT|INVALID_RESPONSE)|HTTP_(408|429|5\d\d))$/u.test(code);
-}
-
 function feedbackOf(options: Record<string, unknown>, prompt: string): string {
   if (typeof options.videoPromptReviewFeedback === "string") return options.videoPromptReviewFeedback.trim();
   // 接回发布前的流水线候选，不要求用户重新写作。仅匹配同一修正输入。

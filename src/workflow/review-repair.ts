@@ -20,6 +20,18 @@ export function requiresAssetCorrection(evidence: ReviewRepairEvidence | undefin
     && evidence.findings.some(f => f.severity === "error" && f.applicability === "applicable" && f.repair.action === "correct-asset");
 }
 
+/** Structured repair scope wins over legacy prose labels. A first, explicit
+ * prompt-only correction must not become a camera/asset redesign just because
+ * its description contains a word such as "关闭". Missing/unknown evidence keeps
+ * the old conservative routing; repeated-failure limits are checked separately. */
+export function keyframeRequiresStrategyChange(category: string, evidence: ReviewRepairEvidence | undefined): boolean {
+  if (requiresShotReplan(evidence) || requiresAssetCorrection(evidence)) return true;
+  if (evidence?.contractVersion === REVIEW_CONTRACT_VERSION && evidence.findings.length > 0
+    && evidence.findings.every(f => f.severity === "error" && f.applicability === "applicable"
+      && f.repair?.action === "rewrite-prompt")) return false;
+  return category === "空间关系" || category === "状态演化";
+}
+
 export function structuredRepairContext(evidence: ReviewRepairEvidence | undefined): string {
   if (!evidence || evidence.contractVersion !== REVIEW_CONTRACT_VERSION) return "";
   return [

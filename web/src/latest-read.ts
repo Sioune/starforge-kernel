@@ -19,6 +19,11 @@ export class LatestRead {
       const value = await withPageReads(combined, load);
       if (current()) accept(value);
     } catch (error) { if (current()) reject(error); }
-    finally { if (generation === this.generation) this.active = undefined; }
+    finally {
+      // Promise.all may fail while sibling reads are still pending. They belong
+      // to this completed group, not to an orphan request after active clears.
+      controller.abort();
+      if (generation === this.generation) this.active = undefined;
+    }
   }
 }

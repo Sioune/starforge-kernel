@@ -75,9 +75,9 @@ test("任务归属回填同样跳过已删除项目", () => {
   assert.equal(live.drama_id, "dra_alive");
 });
 
-function isolatedWorker(source: string) {
+function isolatedWorker(source: string, dataDir = testDataDir) {
   const child = spawn(process.execPath, ["--input-type=module", "-e", source],
-    { env: process.env, windowsHide: true, stdio: ["ignore", "ignore", "pipe", "ipc"] });
+    { env: { ...process.env, KERNEL_DATA_DIR: dataDir }, windowsHide: true, stdio: ["ignore", "ignore", "pipe", "ipc"] });
   let stderr = "";
   child.stderr!.on("data", value => { stderr += String(value); });
   const done = once(child, "exit").then(([code]) => code);
@@ -87,6 +87,38 @@ function isolatedWorker(source: string) {
     await done;
   } };
 }
+
+for (const legacy of [false, true]) test(legacy
+  ? "首次分类迁移只归类空白旧条目，不覆盖已明确指定的分类"
+  : "空库启动即结案分类迁移；首批新资产的手工分类在重启后保持", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "starforge-category-restart-"));
+  const imports = `
+    import assert from 'node:assert/strict';
+    process.send('ready');
+    const {db}=await import(${JSON.stringify(new URL("./db.ts", import.meta.url).href)});
+  `;
+  let prepare: ReturnType<typeof isolatedWorker> | undefined, restart: ReturnType<typeof isolatedWorker> | undefined;
+  try {
+    prepare = isolatedWorker(imports + `
+      assert.ok(db.prepare("SELECT value_json FROM app_settings WHERE key='asset_category_v1'").get());
+      const {createDrama}=await import(${JSON.stringify(new URL("./domain.ts", import.meta.url).href)});
+      const {createAssetItem}=await import(${JSON.stringify(new URL("./assets/asset-items.ts", import.meta.url).href)});
+      const drama=createDrama({title:'分类重启隔离'});
+      for(const name of ['手工道具','旧道具']) createAssetItem({dramaId:drama.id,kind:'prop',itemType:'prop-master',
+        category:'prop-key',entityCode:name==='手工道具'?'MANUAL':'LEGACY',entityName:name,title:name});
+      ${legacy ? `db.exec("DELETE FROM app_settings WHERE key='asset_category_v1'; UPDATE asset_items SET category='' WHERE entity_code='LEGACY'");` : ""}
+      db.close(); process.exit(0);
+    `, directory);
+    await prepare.ready; assert.equal(await prepare.done, 0, prepare.diagnostics());
+    restart = isolatedWorker(imports + `
+      assert.equal(db.prepare("SELECT category FROM asset_items WHERE entity_code='MANUAL'").get().category,'prop-key');
+      assert.equal(db.prepare("SELECT category FROM asset_items WHERE entity_code='LEGACY'").get().category,${JSON.stringify(legacy ? "prop-one-off" : "prop-key")});
+      assert.ok(db.prepare("SELECT value_json FROM app_settings WHERE key='asset_category_v1'").get());
+      db.close();process.exit(0);
+    `, directory);
+    await restart.ready; assert.equal(await restart.done, 0, restart.diagnostics());
+  } finally { await prepare?.stop(); await restart?.stop(); rmSync(directory, { recursive: true, force: true }); }
+});
 
 test("独立服务启动遇短暂 SQLite 写锁等待原事务提交，而非迁移半途退出", async () => {
   const locker = isolatedWorker(`

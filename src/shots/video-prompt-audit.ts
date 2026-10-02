@@ -2,13 +2,15 @@ import { all, run, toJson, withReadContext } from "../db.ts";
 import { PENDING_VIDEO_AUDIT_PREDICATE } from "../performance/input-revision.ts";
 import { sha256Hex } from "../providers/adapters/shared.ts";
 import { getShot } from "../domain.ts";
-import { createJob, getJobExecution, type PublicJob } from "../engine/runner.ts";
+import { cancelQueuedJob, createJob, getJobExecution, type PublicJob } from "../engine/runner.ts";
+import { jobBusinessOwnerDisposition, withJobBusinessOwner, type JobBusinessOwner } from "../engine/job-business-owner.ts";
 import { getProfile } from "../providers/registry.ts";
 import { autoReviewRequest, parseAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { planShotReferences } from "./reference-plan.ts";
 import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { REVIEW_CONTRACT_VERSION, needsEvidenceReview, type ReviewFinding } from "../workflow/review-rules.ts";
 import { videoFeedbackContext, videoSourceSignature, videoStory } from "./video-prompt-contract.ts";
+import { isTransientTechnicalFailure } from "../pipeline/recovery-policy.ts";
 
 // 正文边界改变后重审原候选，不沿用由旧系统风格追加导致的否决。
 const AUDIT_VERSION = 3;
@@ -36,8 +38,16 @@ function unavailable(code: string, message: string, retryable = false): AutoRevi
   return { status: "skipped", score: 0, issues: [message], feedback: "",
     skippedReason: "自动审核调用失败：" + message, errorCode: code, retryable };
 }
-function technicalFailure(code: string): boolean {
-  return /TIMEOUT|NETWORK|RATE_LIMIT|HTTP_(429|5\d\d)|CODEX_RUN_FAILED|INVOKE_FAILED|INVALID_OUTPUT|INTERNAL_ERROR/u.test(code);
+
+/** Retire obsolete bookkeeping, preserving both the writer and the audit's actual execution history. */
+function retirePendingAudit(parentId: string, shotId: string, state: AuditState, code: string, message: string): void {
+  const child = state.jobId ? getJobExecution(state.jobId) : undefined;
+  if (child?.job.capability === "text" && child.job.targetType === "shot" && child.job.targetId === shotId &&
+      child.request.options?.taskRole === "video-prompt-audit" && child.request.options.videoPromptAuditParentJobId === parentId) {
+    // The runner conditionally cancels queued work only. A live execution keeps its lease until it actually exits.
+    cancelQueuedJob(child.job.id);
+  }
+  persist(parentId, { ...state, review: { ...unavailable(code, message), skippedReason: message } });
 }
 
 /**
@@ -74,7 +84,7 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
         auditExecution?.request.options?.reviewContractVersion === REVIEW_CONTRACT_VERSION
           ? { kind: "video-prompt", imageCount: auditExecution.request.referenceImages?.length ?? 0 } : undefined)
       : unavailable(audit.error?.code ?? "AUDIT_CANCELLED", audit.error?.message ?? "审核任务已取消",
-        technicalFailure(audit.error?.code ?? ""));
+        isTransientTechnicalFailure(audit.error?.code ?? "", audit.error?.retryable));
     if (review.status !== "skipped" || !review.retryable || state.attempt >= MAX_TECHNICAL_RETRIES) {
       state.review = review.status === "skipped" ? { ...review,
         skippedReason: `${review.skippedReason}；候选已保留，未放行生视频。可“仅重试审核”，无需重新生成提示词。` } : review;
@@ -121,17 +131,31 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
 /** 页面关闭后也收敛审核状态并进行有限的技术重试；内容返工仍由原工作流处理。 */
 export function tickVideoPromptAudits(): void {
   withReadContext(() => {
-  const rows = all<{ id: string; target_id: string }>(`SELECT id,target_id FROM jobs INDEXED BY idx_jobs_pending_video_audit
-    WHERE ${PENDING_VIDEO_AUDIT_PREDICATE}`);
-  for (const row of rows) {
-    const parent = getJobExecution(row.id)!;
-    const state = stateOf(parent.job);
-    if (!state) continue;
-    const shot = getShot(row.target_id);
-    const original = parent.request.options as { videoSourceSignature?: string; videoPromptModel?: string; videoReferenceManifest?: string } | undefined;
-    if (!shot || (original?.videoSourceSignature && original.videoSourceSignature !==
-      videoSourceSignature(shot, original.videoPromptModel, original.videoReferenceManifest))) continue;
-    videoPromptAuditTask(row.id, row.target_id, state.prompt, state.profileId);
-  }
+    const rows = all<{ id: string; target_id: string }>(`SELECT id,target_id FROM jobs INDEXED BY idx_jobs_pending_video_audit
+      WHERE ${PENDING_VIDEO_AUDIT_PREDICATE}`);
+    for (const row of rows) {
+      const parent = getJobExecution(row.id);
+      const state = parent && stateOf(parent.job);
+      if (!parent || !state) continue;
+      const original = parent.request.options as { videoSourceSignature?: string; videoPromptModel?: string;
+        videoReferenceManifest?: string; pipelineOwner?: JobBusinessOwner } | undefined;
+      const owner = original?.pipelineOwner;
+      const disposition = jobBusinessOwnerDisposition(owner, { type: "shot", id: row.target_id });
+      if (disposition === "cancelled") {
+        retirePendingAudit(row.id, row.target_id, state, "PIPELINE_JOB_CANCELLED",
+          "原流水线已结束、取消或更换运行代次，旧审核已结案；候选及已有审核记录保留。");
+        continue;
+      }
+      const shot = getShot(row.target_id);
+      if (!shot || (original?.videoSourceSignature && original.videoSourceSignature !==
+          videoSourceSignature(shot, original.videoPromptModel, original.videoReferenceManifest))) {
+        retirePendingAudit(row.id, row.target_id, state, shot ? "VIDEO_PROMPT_SOURCE_CHANGED" : "AUDIT_INPUT_MISSING",
+          shot ? "剧情或参考依据已变更，旧审核已结案；原候选保留，未放行生视频。" : "原分镜已不存在，旧审核已结案。");
+        continue;
+      }
+      if (disposition === "waiting") continue;
+      // A background tick has no caller context. Reattach the original owner; manual/legacy jobs stay independent.
+      withJobBusinessOwner(owner, () => videoPromptAuditTask(row.id, row.target_id, state.prompt, state.profileId));
+    }
   });
 }

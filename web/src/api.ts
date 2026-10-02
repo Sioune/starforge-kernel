@@ -232,6 +232,10 @@ export type PipelineExecutionItem = {
   skippedCount: number;
   error: { code: string; message: string } | null;
   updatedAt: string;
+  checkpoints?: Array<{ id: string; shotCode: string; status: "running" | "paused" | "attention";
+    stage: EpisodePipeline["stage"]; stageLabel: string; lane: PipelineLaneId; laneLabel: string;
+    progress: number; message: string; activeJobId: string | null;
+    error: { code: string; message: string } | null; updatedAt: string }>;
 };
 export type PipelineFeed = {
   lanes: PipelineExecutionLane[];
@@ -571,6 +575,14 @@ export type AssetNavEntity = {
   kind: string; category: AssetCategory; entityCode: string; entityName: string;
   total: number; approved: number; itemIds: string[];
 };
+export type AssetNavOverview = { dramaId: string;
+  branches: Array<{ kind: string; category: AssetCategory; total: number; approved: number; entityCount: number }>;
+  active: Array<{ kind: string; category: AssetCategory; entityKey: string }>;
+};
+export type AssetNavPage = { dramaId: string; kind: string; category: string; query: string;
+  entities: Array<{ entityKey: string; entityName: string; total: number; approved: number }>;
+  page: number; pages: number; filteredTotal: number; entityCount: number;
+};
 export type AssetListItem = Omit<AssetItem,"prompt"|"negativePrompt"|"specJson">;
 export type AssetDependency = {
   id: string; role: string; required: boolean; dependsOnId: string;
@@ -610,7 +622,7 @@ export type WrittenPrompt = {
   referenceManifest?: string;
 };
 export type CodexPromptTask = {
-  status: "queued" | "running" | "retrying" | "assets_pending" | "succeeded" | "failed";
+  status: "queued" | "running" | "retrying" | "assets_pending" | "succeeded" | "failed" | "cancelled" | "pending";
   target?: "keyframe" | "video";
   job: Job;
   result?: WrittenPrompt;
@@ -627,7 +639,7 @@ export type AssetDesignBrief = {
   prompt: string; negativePrompt: string; warnings: string[]; profileLabel?: string;
 };
 export type AssetBriefTask = {
-  status: "queued" | "running" | "retrying" | "succeeded" | "failed";
+  status: "queued" | "running" | "retrying" | "succeeded" | "failed" | "cancelled" | "pending";
   job: Job; result?: AssetDesignBrief; note?: string; autoApproved?: boolean;
   error?: { code: string; message: string; detail?: string[] } | null;
 };
@@ -904,6 +916,7 @@ export type AssemblySubtitleTrack = {
   status: "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled"; progress: number | null;
   cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle; stale: boolean;
   sourceRenderCurrent: boolean; sourceRenderRepairable: boolean;
+  renderStale?: boolean;
   files: { srt: boolean; ass: boolean; video: boolean };
   fileName: string | null;
   pinned: boolean; prioritizedAt: string | null;
@@ -1112,8 +1125,8 @@ export const api = {
     call<{ plan: EpisodeMountPlan }>("POST", `/api/episodes/${episodeId}/mount-assets/preview`, body),
   queueCodexMount: (episodeId: string, body: { profileId?: string }) =>
     call<{ job: Job }>("POST", `/api/episodes/${episodeId}/mount-assets/codex`, body),
-  codexMountTask: (episodeId: string, jobId: string) =>
-    call<CodexMountTask>("POST", `/api/episodes/${episodeId}/mount-assets/codex/${jobId}`),
+  codexMountTask: (episodeId: string, jobId: string, readOnly = true) =>
+    call<CodexMountTask>(readOnly ? "GET" : "POST", `/api/episodes/${episodeId}/mount-assets/codex/${jobId}`),
   mountApply: (episodeId: string, plan: EpisodeMountPlan) =>
     call<{ result: { createdItems: number; addedRefs: number; createdUids: string[]; skipped: { shotCode: string; name: string; reason: string }[] } }>(
       "POST", `/api/episodes/${episodeId}/mount-assets/apply`, { plan },
@@ -1124,8 +1137,8 @@ export const api = {
     ),
   queueCodexPrompt: (shotId: string, target: "keyframe" | "video", profileId?: string, videoModel?: string, videoProfileId?: string) =>
     call<{ job: Job }>("POST", `/api/shots/${shotId}/write-prompt/codex`, { target, profileId, videoModel, videoProfileId }),
-  codexPromptTask: (shotId: string, jobId: string) =>
-    call<CodexPromptTask>("POST", `/api/shots/${shotId}/write-prompt/codex/${jobId}`),
+  codexPromptTask: (shotId: string, jobId: string, readOnly = true) =>
+    call<CodexPromptTask>(readOnly ? "GET" : "POST", `/api/shots/${shotId}/write-prompt/codex/${jobId}`),
   retryVideoPromptAudit: (shotId: string, jobId: string) =>
     call<{ job: Job; note?: string }>("POST", `/api/shots/${shotId}/write-prompt/codex/${jobId}/retry-audit`),
   addShotAssetRef: (shotId: string, body: { itemId: string; role: string }) =>
@@ -1287,8 +1300,8 @@ export const api = {
     ),
   queueCodexResplit: (episodeId: string, body: { minSeconds: number; maxSeconds: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
     call<{ job: Job }>("POST", `/api/episodes/${episodeId}/resplit/codex`, body),
-  codexResplitTask: (episodeId: string, jobId: string) =>
-    call<CodexResplitTask>("POST", `/api/episodes/${episodeId}/resplit/codex/${jobId}`),
+  codexResplitTask: (episodeId: string, jobId: string, readOnly = true) =>
+    call<CodexResplitTask>(readOnly ? "GET" : "POST", `/api/episodes/${episodeId}/resplit/codex/${jobId}`),
   resplitApply: (episodeId: string, body: {
     minSeconds: number; maxSeconds: number; targetSeconds?: number;
     profileId?: string; narrativeEnhancement?: boolean; plan?: ResplitPlan; force?: boolean;
@@ -1299,18 +1312,25 @@ export const api = {
     >("POST", `/api/episodes/${episodeId}/resplit/apply`, body),
   profilesByCapability: (capability: string) =>
     call<{ profiles: Profile[] }>("GET", `/api/profiles?capability=${capability}`, undefined, { cacheMs: 15_000 }),
-  assetItems: (dramaId: string, filter?: { kind?: string; category?: string; itemType?: string; status?: string }) => {
+  assetItems: (dramaId: string, filter?: { kind?: string; category?: string; itemType?: string; status?: string; entityKey?: string }) => {
     const q = new URLSearchParams({ dramaId, view: "summary", paged: "false" });
     if (filter?.kind) q.set("kind", filter.kind);
     if (filter?.category) q.set("category", filter.category);
     if (filter?.itemType) q.set("itemType", filter.itemType);
     if (filter?.status) q.set("status", filter.status);
+    if (filter?.entityKey !== undefined) q.set("entityKey", filter.entityKey);
     return call<{ items: AssetListItem[] }>("GET", `/api/asset-items?${q}`, undefined, { cacheMs: 5_000 });
   },
-  assetPage: (dramaId: string, filter: { kind?: string; category?: string; pending?: boolean; q?: string; cursor?: string }) =>
-    call<{ items: AssetListItem[]; nextCursor: string | null; filteredTotal: number; totals: { total: number; approved: number }; categories: Array<{category:string;n:number}> }>("GET",
+  assetPage: (dramaId: string, filter: { kind?: string; category?: string; pending?: boolean; q?: string; entityKey?: string; cursor?: string }) =>
+    call<{ items: AssetListItem[]; nextCursor: string | null; filteredTotal: number; filteredApproved: number; totals: { total: number; approved: number }; categories: Array<{category:string;n:number}> }>("GET",
       `/api/asset-items?${new URLSearchParams({ dramaId, view: "summary", limit: "60", ...Object.fromEntries(Object.entries(filter).filter(([,v]) => v !== undefined).map(([k,v]) => [k,String(v)])) })}`),
   assetNavigation: (dramaId: string) => call<{ entities: AssetNavEntity[] }>("GET", `/api/asset-items?view=nav&dramaId=${encodeURIComponent(dramaId)}`),
+  assetNavigationOverview: (dramaId: string, active: { kind?: string; activeKey?: string; activeItemId?: string } = {}) =>
+    call<AssetNavOverview>("GET", `/api/asset-items?${new URLSearchParams({ dramaId, view: "nav-overview",
+      ...Object.fromEntries(Object.entries(active).filter(([, value]) => value !== undefined)) })}`),
+  assetNavigationPage: (dramaId: string, filter: { kind: string; category: string; q?: string; page?: number; activeKey?: string }) =>
+    call<AssetNavPage>("GET", `/api/asset-items?${new URLSearchParams({ dramaId, view: "nav-page",
+      ...Object.fromEntries(Object.entries(filter).filter(([, value]) => value !== undefined).map(([key, value]) => [key, String(value)])) })}`),
   shotNav: (id: string) => call<{shot: Pick<Shot,"id"|"episodeId"|"code"|"title"|"ord">}>("GET",`/api/shots/${id}?view=nav`),
   assetItem: (id: string) =>
     call<{
@@ -1346,8 +1366,8 @@ export const api = {
       | { mode: "immediate"; result: AssetDesignBrief; autoApproved?: boolean }
       | { mode: "background"; job: Job }
     >("POST", `/api/asset-items/${id}/design-brief`, { profileId, autoApprove: true }),
-  assetBriefTask: (id: string, jobId: string) =>
-    call<AssetBriefTask>("POST", `/api/asset-items/${id}/design-brief/${jobId}`),
+  assetBriefTask: (id: string, jobId: string, readOnly = true) =>
+    call<AssetBriefTask>(readOnly ? "GET" : "POST", `/api/asset-items/${id}/design-brief/${jobId}`),
   approveAssetItem: (id: string, assetId: string) =>
     call<{ item: AssetItem }>("POST", `/api/asset-items/${id}/approve`, { assetId }),
   unapproveAssetItem: (id: string, reason: string) =>

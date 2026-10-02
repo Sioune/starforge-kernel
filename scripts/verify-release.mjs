@@ -2,18 +2,41 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
+import { releaseSourceFingerprint, assertReleaseSourceUnchanged } from "./release-source-fingerprint.mjs";
 
 const root = resolve(import.meta.dirname, "..");
+const argument = name => { const index = process.argv.indexOf(name); return index < 0 ? undefined : process.argv[index + 1]; };
+const systemBrowser = process.argv.includes("--system-browser"), systemPressure = process.argv.includes("--system-pressure");
+const systemWorkbench = process.argv.includes("--system-workbench");
+const systemEpisodeActions = process.argv.includes("--system-episode-actions");
+const systemMediaSoak = process.argv.includes("--system-media-soak");
+const systemReviewQueue = process.argv.includes("--system-review-queue");
+const systemDistribution = process.argv.includes("--system-distribution");
+const systemPassivePages = process.argv.includes("--system-passive-pages");
+if (systemBrowser && !argument("--system-browser-out")) throw new Error("--system-browser requires an explicit --system-browser-out evidence directory");
+if (systemPressure && !argument("--system-pressure-out")) throw new Error("--system-pressure requires an explicit --system-pressure-out evidence file");
+if (systemWorkbench && !argument("--system-workbench-out")) throw new Error("--system-workbench requires an explicit --system-workbench-out evidence directory");
+if (systemEpisodeActions && !argument("--system-episode-actions-out")) throw new Error("--system-episode-actions requires an explicit --system-episode-actions-out evidence directory");
+if (systemMediaSoak && !argument("--system-media-soak-out")) throw new Error("--system-media-soak requires an explicit --system-media-soak-out evidence file");
+if (systemReviewQueue && !argument("--system-review-queue-out")) throw new Error("--system-review-queue requires an explicit --system-review-queue-out evidence file");
+if (systemDistribution && !argument("--system-distribution-out")) throw new Error("--system-distribution requires an explicit --system-distribution-out evidence directory");
+if (systemPassivePages && !argument("--system-passive-pages-out")) throw new Error("--system-passive-pages requires an explicit --system-passive-pages-out evidence directory");
+const mediaSoakSeconds = Number(argument("--system-media-soak-seconds") ?? 3600);
+if (systemMediaSoak && (!Number.isInteger(mediaSoakSeconds) || mediaSoakSeconds < 3600 || mediaSoakSeconds > 7200))
+  throw new Error("Release media soak acceptance requires 3600–7200 actual seconds; shorter pilots do not count");
 
-function run(command, args) {
+function run(command, args, extraEnv = {}) {
+  assertReleaseSourceUnchanged(root, sourceFingerprint);
   console.log(`\n> ${command} ${args.join(" ")}`);
   const result = spawnSync(command, args, {
     cwd: root,
     stdio: "inherit",
     shell: false,
+    env: { ...process.env, ...extraEnv },
   });
   if (result.error) throw result.error;
   if (result.status !== 0) process.exit(result.status ?? 1);
+  assertReleaseSourceUnchanged(root, sourceFingerprint);
 }
 
 const nodeMajor = Number(process.versions.node.split(".")[0]);
@@ -27,6 +50,7 @@ const dirty = worktree.status === 0 && worktree.stdout.trim().length > 0;
 if (dirty && !process.argv.includes("--allow-dirty")) {
   throw new Error("Working tree is dirty. Commit the release or rerun with --allow-dirty for local verification only.");
 }
+const sourceFingerprint = releaseSourceFingerprint(root);
 
 const npmCli = process.env.npm_execpath
   ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
@@ -36,8 +60,17 @@ run(process.execPath, [
   "--import", "./scripts/test-runtime-isolation.mjs",
   "--test",
   "--test-concurrency=2",
+  "web/src/task-result-read.test.ts",
+  "scripts/release-source-fingerprint.test.mjs",
   "src/db.test.ts",
   "src/performance/performance-stages.test.ts",
+  "src/performance/cost-revision.test.ts",
+  "src/performance/cost-display.test.ts",
+  "src/performance/statistics-reader.test.ts",
+  "src/performance/closed-wait-cache.test.ts",
+  "src/performance/entity-summary.test.ts",
+  "src/performance/automation-display.test.ts",
+  "src/performance/asset-navigation.test.ts",
   "src/performance/media-readonly.test.ts",
   "src/performance/file-task-index.test.ts",
   "src/performance/background-scheduling.test.ts",
@@ -67,6 +100,10 @@ run(process.execPath, [
   "web/src/polling.test.ts",
   "web/src/latest-read.test.ts",
   "web/src/project-write-fence.test.ts",
+  "web/src/pipeline-task-entries.test.ts",
+  "web/src/asset-nav-window.test.ts",
+  "web/src/draft-read-fence.test.ts",
+  "web/src/coalesced-writer.test.ts",
   "src/shared/automation-mode.test.ts",
   "src/shared/pipeline-mode.test.ts",
   "src/shared/assembly-advice.test.ts",
@@ -79,6 +116,8 @@ run(process.execPath, [
   "src/shots/keyframe-manual-review.test.ts",
   "src/shots/prompt-writer-qc.test.ts",
   "src/shots/video-prompt-contract.test.ts",
+  "src/pipeline/video-prompt-dependency-runtime.test.ts",
+  "src/pipeline/video-prompt-shared-account.test.ts",
   "src/shots/video-prompt-normalize.test.ts",
   "src/shots/video-prompt-audio.test.ts",
   "src/shots/image-safety-adaptation.test.ts",
@@ -101,6 +140,10 @@ run(process.execPath, [
   "src/providers/adapters/provider-media-runtime.test.ts",
   "src/providers/adapters/mock-media-runtime.test.ts",
   "src/providers/takeover-owner.test.ts",
+  "src/providers/takeover-pump.test.ts",
+  "src/providers/takeover-wrapper.test.ts",
+  "src/providers/takeover-launch.test.ts",
+  "src/providers/takeover-crash-runtime.test.ts",
   "src/providers/adapters/deepseek-chat.test.ts",
   "src/providers/codex-output-schema.test.ts",
   "src/distribution/douyin-reconcile-window.test.ts",
@@ -124,6 +167,7 @@ run(process.execPath, [
   "src/assets/scene-asset-binding.test.ts",
   "src/shots/keyframe-strategy-audit.test.ts",
   "src/pipeline/pipeline-resume-config.test.ts",
+  "src/pipeline/episode-cancellation-resume.test.ts",
   "src/pipeline/video-prompt-recovery.test.ts",
   "src/pipeline/asset-preparation-recovery.test.ts",
   "src/pipeline/recovery-policy.test.ts",
@@ -142,6 +186,7 @@ run(process.execPath, [
   "src/pipeline/video-result-recovery.test.ts",
   "src/episodes/episode-management.test.ts",
   "src/assembly/subtitles.test.ts",
+  "src/assembly/render-input-version.test.ts",
   "src/assembly/media-runtime.test.ts",
   "src/assembly/advisor.test.ts",
   "src/assembly/character-labels.test.ts",
@@ -169,12 +214,38 @@ for (const script of [
   "scripts/verify-project-preferences-browser.mjs",
   "scripts/verify-media-metrics-browser.mjs",
   "scripts/verify-shot-checkpoint-resume-browser.mjs",
+  "scripts/benchmark-system-performance.mjs",
+  "scripts/verify-system-pages-browser.mjs",
+  "scripts/verify-system-passive-pages.mjs",
+  "scripts/verify-system-assembly-browser.mjs",
+  "scripts/verify-system-assembly-writes.mjs",
+  "scripts/verify-system-workbench-writes.mjs",
+  "scripts/verify-system-episode-actions.mjs",
+  "scripts/benchmark-scoped-write-pressure.mjs",
+  "scripts/release-source-fingerprint.mjs",
+  "scripts/verify-system-review-queue.mjs",
+  "scripts/verify-system-distribution-writes.mjs",
 ]) {
   run(process.execPath, ["--check", script]);
 }
 
 const indexPath = join(root, "dist", "web", "index.html");
 if (!existsSync(indexPath)) throw new Error(`Missing production frontend: ${indexPath}`);
+// Explicit opt-in system acceptance uses the package just built above, creates
+// fresh private data, and fails verification if any browser/pressure case fails.
+// Omitting these flags is not evidence that system acceptance has happened.
+if (systemBrowser) run(process.execPath, ["scripts/verify-system-assembly-writes.mjs", "--out", resolve(argument("--system-browser-out"))]);
+if (systemWorkbench) run(process.execPath, ["scripts/verify-system-workbench-writes.mjs", "--out", resolve(argument("--system-workbench-out"))]);
+if (systemEpisodeActions) run(process.execPath, ["scripts/verify-system-episode-actions.mjs", "--out", resolve(argument("--system-episode-actions-out"))]);
+if (systemPressure) run(process.execPath, ["scripts/benchmark-scoped-write-pressure.mjs", "--out", resolve(argument("--system-pressure-out")),
+  "--seconds", argument("--system-pressure-seconds") ?? "30"]);
+if (systemReviewQueue) run(process.execPath, ["scripts/verify-system-review-queue.mjs", "--out", resolve(argument("--system-review-queue-out"))]);
+if (systemDistribution) run(process.execPath, ["scripts/verify-system-distribution-writes.mjs", "--out", resolve(argument("--system-distribution-out"))]);
+if (systemPassivePages) run(process.execPath, ["scripts/verify-system-passive-pages.mjs", "--out", resolve(argument("--system-passive-pages-out"))]);
+if (systemMediaSoak) run(process.execPath, ["--import", "./scripts/test-runtime-isolation.mjs", "--test",
+  "--test-name-pattern=持续多剧后段交付", "src/pipeline/assembly-delivery-runtime.test.ts"], {
+    STARFORGE_DELIVERY_SOAK_SECONDS: String(mediaSoakSeconds), STARFORGE_DELIVERY_SOAK_OUT: resolve(argument("--system-media-soak-out")),
+  });
 
 const packageJson = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
 const manifest = {
@@ -182,8 +253,16 @@ const manifest = {
   version: packageJson.version,
   revision: revision.status === 0 ? revision.stdout.trim() : null,
   dirty,
+  sourceFingerprint: assertReleaseSourceUnchanged(root, sourceFingerprint),
   node: process.versions.node,
   verifiedAt: new Date().toISOString(),
+  systemAcceptance: { actualBackendAssemblyUi: systemBrowser ? "passed" : "not-run", actualBackendWorkbenchUi: systemWorkbench ? "passed" : "not-run",
+    actualBackendEpisodeActions: systemEpisodeActions ? "passed" : "not-run",
+    sustainedActualMediaDelivery: systemMediaSoak ? "passed" : "not-run",
+    durableAuditQueue: systemReviewQueue ? "passed" : "not-run",
+    actualBackendDistributionUi: systemDistribution ? "passed" : "not-run",
+    passivePageNavigation: systemPassivePages ? "passed" : "not-run",
+    committedDependencyPressure: systemPressure ? "passed" : "not-run" },
 };
 writeFileSync(join(root, "dist", "release-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
 console.log("\nRelease verification passed.");

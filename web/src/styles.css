@@ -1199,6 +1199,10 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
 .sidebar-explorer .nav-category { min-height: 28px; color: #89949f; font-size: 11px; }
 .sidebar-explorer .nav-category-branch { margin-bottom: 2px; }
 .sidebar-explorer .nav-entity-list { margin: 1px 0 5px 12px; padding-left: 8px; border-left: 1px solid rgba(255, 255, 255, .075); }
+.sidebar-explorer .nav-entity-tools { padding: 4px 0; }
+.sidebar-explorer .nav-entity-tools input { width: 100%; min-width: 0; padding: 6px 7px; font-size: 11px; }
+.sidebar-explorer .nav-entity-pages { display: flex; align-items: center; justify-content: space-between; gap: 4px; color: #89949f; font-size: 10px; margin-top: 4px; }
+.sidebar-explorer .nav-entity-pages button { padding: 0 7px; min-height: 24px; font-size: 14px; }
 .sidebar-explorer .nav-entity,
 .sidebar-explorer .nav-shot {
   display: flex;

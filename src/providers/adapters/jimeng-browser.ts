@@ -404,8 +404,7 @@ export function resumeJimengBrowserTask(id: string): JimengTaskControlResult {
     ok: true,
     task: saveTask({
       ...current,
-      // 恢复时重新参加工作位分配，避免原工作位已经被后续任务占用。
-      workerSlot: undefined,
+      // 原会话和持久接管归属仍绑定原工作位；续跑排队，不跨 Profile 迁移。
       state: resumeState,
       pausedFromState: undefined,
       pausedAt: undefined,
@@ -457,7 +456,9 @@ export function assignJimengWorkerSlot(id: string, workerSlot: JimengWorkerSlot)
   if (!current || JIMENG_TERMINAL_STATES.includes(current.state) || current.state === "awaiting_manual" || current.state === "paused") {
     return undefined;
   }
-  if (isJimengLeaseActive(current) && current.workerSlot && current.workerSlot !== workerSlot) return undefined;
+  // Expired HTTP leases do not prove the old browser controller is gone. Keep
+  // the durable binding even while queued, recovering or temporarily disabled.
+  if (current.workerSlot && current.workerSlot !== workerSlot) return undefined;
   if (current.workerSlot === workerSlot) return current;
   return saveTask({ ...current, workerSlot, updatedAt: new Date().toISOString() });
 }
@@ -599,7 +600,7 @@ export function resetJimengBrowserTask(id: string): JimengResetResult {
   const now = new Date().toISOString();
   const task = saveTask({
     ...current,
-    workerSlot: undefined,
+    // 重置准备步骤不等于迁移会话；保留原工作位及其进程互斥。
     state: "awaiting_browser",
     error: "",
     submittedAt: undefined,

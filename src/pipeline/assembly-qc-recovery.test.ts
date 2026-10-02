@@ -67,6 +67,7 @@ test("旧总装缺片回退不清空失败台账、内容次数和改稿反馈�
     recoveryIssues: { original: { status: "waiting_dependency", attempts: { technical: 2, content: 3, paid: 2 } } },
     propEvidenceAudits: { [f.shot.id]: { inputSignature: "original", attempts: 2, status: "failed" } },
     renderAttempts: { "render-master": 3 }, assemblyRepairVersions: ["original-edl"],
+    subtitleRenderRetries: { inputVersion: "original-burn", attemptsByInput: { "original-burn": 3, "repaired-burn": 1 } },
     keyframeEvidenceMigrations: { [f.shot.id]: { assetId: "original-image", inputSignature: "original", migratedAt: prior.updated_at } },
   };
   run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ assemblyId: f.assembly.id, ...ledger }), prior.id);

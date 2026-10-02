@@ -81,7 +81,14 @@ test("runtime path is explicit and cannot silently fall back when invalid", () =
   assert.deepEqual(codexTextRuntimeOptions({ codexExecutable: process.execPath }, { KERNEL_CODEX_TEXT_EXECUTABLE: 'missing' }), { codexPathOverride: process.execPath });
   for (const path of ['relative.exe', join(tmpdir(), 'starforge-missing-codex-executable.exe')]) {
     assert.throws(() => codexTextRuntimeOptions({ codexExecutable: path }, { KERNEL_CODEX_TEXT_EXECUTABLE: process.execPath }),
-      (error: unknown) => codexRunError(error, false).code === 'CODEX_RUNTIME_UNAVAILABLE');
+      (error: unknown) => {
+        const failure = codexRunError(error, false);
+        assert.equal(failure.code, 'CODEX_RUNTIME_UNAVAILABLE');
+        // Persisted Jobs keep the message, not the Error object's code property.
+        assert.equal(codexRunError(failure.message, false).code, 'CODEX_RUNTIME_UNAVAILABLE');
+        assert.equal(codexRunError(failure.message, false).retryable, false);
+        return true;
+      });
   }
 });
 

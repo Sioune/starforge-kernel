@@ -1,9 +1,11 @@
 import { Component, startTransition, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
-import { type AssetNavEntity } from "./api.ts";
+import { type AssetNavOverview, type PipelineExecutionItem } from "./api.ts";
+import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type ShotNav } from "./api.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode, type AutomationMode } from "../../src/shared/automation-mode.ts";
 import { ProjectWriteFence } from "./project-write-fence.ts";
+import { ASSET_NAV_PAGE_SIZE } from "./asset-nav-window.ts";
 import { type Route, type JobNotice, type AssemblyNotice, type SubtitleNotice, collapseLogicalJobs, queuePriorityCompare, jobResultLabel, jobTargetHref, completedJobAction, useAsync, prefetchEpisodeNavigation, KIND_LABEL, CATEGORY_ORDER, categoryLabel, type ProjectScope, ProjectScopeContext } from "./app-shared.tsx";
 import { distributionPlatformLabel, DISTRIBUTION_STATUS_LABEL, distributionTaskCenterStatus, distributionTaskProgress } from "./app-shared.tsx";
 import { lazy, Suspense } from "react";
@@ -128,6 +130,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const [activeSubtitleTracks, setActiveSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
   const [completedSubtitleTracks, setCompletedSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
   const [activeDistributionTasks, setActiveDistributionTasks] = useState<DistributionTask[]>([]);
+  const [pipelineWork, setPipelineWork] = useState<PipelineExecutionItem[]>([]);
   const [completedDistributionTasks, setCompletedDistributionTasks] = useState<DistributionTask[]>([]);
   const [activePanelOpen, setActivePanelOpen] = useState(false);
   const [taskCenterTab, setTaskCenterTab] = useState<"active" | "completed">("completed");
@@ -143,6 +146,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const assemblyFeedKeyRef = useRef("");
   const subtitleFeedKeyRef = useRef("");
   const distributionFeedKeyRef = useRef("");
+  const pipelineFeedKeyRef = useRef("");
 
   const dismiss = useCallback((noticeId: string) => {
     setNotices((current) => current.filter((notice) => notice.noticeId !== noticeId));
@@ -217,6 +221,14 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
       try {
         const options = { signal: AbortSignal.any([readController.signal, AbortSignal.timeout(30_000)]) };
         await Promise.allSettled([
+          api.pipelineFeed(undefined, options).then(result => {
+            if (stopped) return;
+            const key = JSON.stringify(result.pipelines);
+            if (key !== pipelineFeedKeyRef.current) {
+              pipelineFeedKeyRef.current = key;
+              setPipelineWork(result.pipelines);
+            }
+          }),
           Promise.all([api.jobSummaries(100, "active", undefined, options), api.jobSummaries(25, "completed", undefined, options)])
             .then(([activeJobResult, completedJobResult]) => {
           if (stopped) return;
@@ -390,7 +402,8 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
     }
   }, []);
 
-  const activeCount = activeJobs.length + activeAssemblyRenders.length + activeSubtitleTracks.length + activeDistributionTasks.length;
+  const checkpointWork = useMemo(() => pipelineTaskEntries(pipelineWork, new Set(activeJobs.map(job => job.id))), [pipelineWork, activeJobs]);
+  const activeCount = activeJobs.length + activeAssemblyRenders.length + activeSubtitleTracks.length + activeDistributionTasks.length + checkpointWork.length;
   const completedTasks = useMemo(() => [
     ...completedJobs.map((job) => ({
       id: `job:${job.id}`,
@@ -494,6 +507,20 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
               </button>
             </div>
             <div className="job-running-list">
+              {taskCenterTab === "active" && checkpointWork.map(checkpoint => (
+                <div key={`checkpoint:${checkpoint.id}`} className="job-running-item">
+                  <div className="job-running-main">
+                    <div className="job-running-item-head">
+                      <strong>{checkpoint.episodeCode} {checkpoint.episodeTitle} · {checkpoint.stageLabel}</strong>
+                      <span className={`job-running-status ${checkpoint.status}`}>{checkpoint.status === "attention" ? "待处理" : checkpoint.status === "paused" ? "已暂停" : "推进中"}</span>
+                    </div>
+                    <div className="job-running-target">{checkpoint.dramaTitle}</div>
+                    <div className="job-running-meta"><span>{checkpoint.message}</span></div>
+                    {checkpoint.error && <div className="job-running-meta"><span>{checkpoint.error.message}</span></div>}
+                  </div>
+                  <div className="job-running-actions"><a className="job-running-action" href={`#/episode/${checkpoint.episodeId}`} onClick={() => setActivePanelOpen(false)}>查看进展</a></div>
+                </div>
+              ))}
               {taskCenterTab === "active" && activeCount === 0 && (
                 <div className="job-center-empty">当前没有正在运行的任务</div>
               )}
@@ -978,42 +1005,70 @@ function DramaNavTree({ route }: { route: Route }) {
   );
 }
 
+function AssetNavEntities({ entityCount, activeCode, dramaId, kind, category }: {
+  entityCount: number; activeCode: string; dramaId: string; kind: string; category: string;
+}) {
+  const [query, setQuery] = useState("");
+  const [page, setPage] = useState<number | undefined>();
+  useEffect(() => {
+    setQuery(""); setPage(undefined);
+  }, [activeCode]);
+  const { data, error, loading, reload } = useAsync(() => api.assetNavigationPage(dramaId,
+    { kind, category, q: query, page, activeKey: activeCode || undefined }), [dramaId, kind, category, query, page, activeCode]);
+  const window = !loading && data?.dramaId === dramaId && data.kind === kind && data.category === category && data.query === query ? data : null;
+  const label = categoryLabel(category);
+  return <div className="nav-entity-list">
+    {entityCount > ASSET_NAV_PAGE_SIZE && <div className="nav-entity-tools">
+      <input aria-label={`搜索${label}实体`} placeholder="搜索名称或编号" value={query}
+        onChange={event => { setQuery(event.target.value); setPage(0); }} />
+      <div className="nav-entity-pages">
+        <button aria-label={`${label}实体上一页`} disabled={!window || window.page === 0} onClick={() => window && setPage(window.page - 1)}>‹</button>
+        <span>{window ? `${window.filteredTotal} 项 · ${window.page + 1}/${window.pages}` : "读取中…"}</span>
+        <button aria-label={`${label}实体下一页`} disabled={!window || window.page + 1 >= window.pages} onClick={() => window && setPage(window.page + 1)}>›</button>
+      </div>
+    </div>}
+    {window?.entities.map(row => <a key={row.entityKey} href={`#/drama/${dramaId}/entity/${encodeURIComponent(kind)}/${encodeURIComponent(row.entityKey)}`}
+      title={row.approved > 0 ? "已有优选结果" : undefined}
+      className={`nav-entity${row.approved > 0 ? " has-preferred" : ""}${activeCode === row.entityKey ? " active" : ""}`}>
+      <span className="nav-entity-name">
+        {row.approved > 0 && <span className="asset-complete-dot" aria-label="已有优选结果" />}
+        <span>{row.entityName}</span>
+      </span>
+      <span className="hint">{row.approved}/{row.total}</span>
+    </a>)}
+    {window?.filteredTotal === 0 && <div className="hint">没有匹配的实体</div>}
+    {loading && <div className="hint">正在读取实体…</div>}
+    {error && <div className="hint">{error} <button onClick={() => void reload()}>重新读取实体</button></div>}
+  </div>;
+}
+
 function AssetNavTree({ route, dramaId }: { route: Route; dramaId: string }) {
-  const { data } = useAsync(
-    () => (dramaId ? api.assetNavigation(dramaId) : Promise.resolve({ entities: [] as AssetNavEntity[] })),
-    [dramaId],
+  const activeKind = route.name === "entity" && (!route.dramaId || route.dramaId === dramaId) ? route.kind : undefined;
+  const activeKey = activeKind && route.name === "entity" ? route.code : undefined;
+  const activeItemId = route.name === "asset" ? route.id : undefined;
+  const { data, error, reload } = useAsync(
+    () => (dramaId ? api.assetNavigationOverview(dramaId, { kind: activeKind, activeKey, activeItemId })
+      : Promise.resolve({ dramaId, branches: [], active: [] } as AssetNavOverview)),
+    [dramaId, activeKind, activeKey, activeItemId],
   );
 
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set([
     "character", "character:character-main", "character:character-supporting",
   ]));
 
-  // 种类 → 三级分类 → 实体 → 条目
   const tree = useMemo(() => {
-    const byKind = new Map<string, Map<string, Map<string, AssetNavEntity[]>>>();
-    for (const item of data?.entities ?? []) {
-      const categories = byKind.get(item.kind) ?? new Map<string, Map<string, AssetNavEntity[]>>();
-      const entities = categories.get(item.category) ?? new Map<string, AssetNavEntity[]>();
-      const key = item.entityCode || item.entityName;
-      const list = entities.get(key) ?? [];
-      list.push(item);
-      entities.set(key, list);
-      categories.set(item.category, entities);
-      byKind.set(item.kind, categories);
+    const result = new Map<string, Map<string, AssetNavOverview["branches"][number]>>();
+    if (data?.dramaId !== dramaId) return result;
+    for (const branch of data.branches) {
+      const categories = result.get(branch.kind) ?? new Map(); categories.set(branch.category, branch); result.set(branch.kind, categories);
     }
-    return byKind;
-  }, [data]);
+    return result;
+  }, [data, dramaId]);
 
   useEffect(() => {
-    const items = data?.entities ?? [];
-    const activeItem = route.name === "entity" && (!route.dramaId || route.dramaId === dramaId)
-      ? items.find((item) => item.kind === route.kind && (item.entityCode || item.entityName) === route.code)
-      : route.name === "asset"
-        ? items.find((item) => item.itemIds.includes(route.id))
-        : undefined;
-    if (!activeItem) return;
-    setExpanded((current) => new Set([...current, activeItem.kind, `${activeItem.kind}:${activeItem.category}`]));
-  }, [data, route]);
+    if (data?.dramaId !== dramaId || !data.active.length) return;
+    setExpanded((current) => new Set([...current, ...data.active.flatMap(item => [item.kind, `${item.kind}:${item.category}`])]));
+  }, [data, route, dramaId]);
 
   const toggle = (key: string) => {
     setExpanded((prev) => {
@@ -1029,11 +1084,10 @@ function AssetNavTree({ route, dramaId }: { route: Route; dramaId: string }) {
   return (
     <>
       <div className="nav-sub">
+        {error && <div className="hint">{error} <button onClick={() => void reload()}>重新读取分类</button></div>}
         {kindOrder.filter((k) => tree.has(k)).map((kind) => {
           const categories = tree.get(kind)!;
-          const total = [...categories.values()].reduce(
-            (kindTotal, entities) => kindTotal + [...entities.values()].reduce((entityTotal, list) => entityTotal + list.reduce((sum, entity) => sum + entity.total, 0), 0), 0,
-          );
+          const total = [...categories.values()].reduce((sum, branch) => sum + branch.total, 0);
           const isOpen = expanded.has(kind);
           return (
             <div className="nav-tree-branch" key={kind}>
@@ -1045,36 +1099,19 @@ function AssetNavTree({ route, dramaId }: { route: Route; dramaId: string }) {
                 <div className="nav-sub nav-sub-nested">
                   {[...categories.entries()]
                     .sort((a, b) => CATEGORY_ORDER.indexOf(a[0] as AssetCategory) - CATEGORY_ORDER.indexOf(b[0] as AssetCategory))
-                    .map(([categoryKey, entities]) => {
+                    .map(([categoryKey, branch]) => {
                     const branchKey = `${kind}:${categoryKey}`;
                     const categoryOpen = expanded.has(branchKey);
-                    const categoryTotal = [...entities.values()].reduce((sum, list) => sum + list.reduce((sum, entity) => sum + entity.total, 0), 0);
+                    const activeCode = activeKind === kind ? activeKey ?? "" : route.name === "asset"
+                      ? data?.active.find(item => item.kind === kind && item.category === categoryKey)?.entityKey ?? "" : "";
                     return (
                       <div className="nav-category-branch" key={categoryKey}>
                         <button className="nav-category" onClick={() => toggle(branchKey)}>
-                          <span>{categoryOpen ? "▾" : "▸"} {categoryLabel(categoryKey)}</span><b>{categoryTotal}</b>
+                          <span>{categoryOpen ? "▾" : "▸"} {categoryLabel(categoryKey)}</span><b>{branch.total}</b>
                         </button>
                         {categoryOpen && (
-                          <div className="nav-entity-list">
-                            {[...entities.entries()].sort((a, b) => (a[1][0]?.entityName ?? "").localeCompare(b[1][0]?.entityName ?? "", "zh")).map(([code, list]) => {
-                              const active = (route.name === "entity" && route.code === code
-                                && (!route.dramaId || route.dramaId === dramaId))
-                                || (route.name === "asset" && list.some((item) => item.itemIds.includes(route.id)));
-                              const approved = list.reduce((sum,entity) => sum+entity.approved,0);
-                              const hasPreferred = approved > 0;
-                              return (
-                                <a key={code} href={`#/drama/${dramaId}/entity/${encodeURIComponent(kind)}/${encodeURIComponent(code)}`}
-                                  title={hasPreferred ? "已有优选结果" : undefined}
-                                  className={`nav-entity${hasPreferred ? " has-preferred" : ""}${active ? " active" : ""}`}>
-                                  <span className="nav-entity-name">
-                                    {hasPreferred && <span className="asset-complete-dot" aria-label="已有优选结果" />}
-                                    <span>{list[0]?.entityName ?? code}</span>
-                                  </span>
-                                  <span className="hint">{approved}/{list.reduce((sum, entity) => sum + entity.total, 0)}</span>
-                                </a>
-                              );
-                            })}
-                          </div>
+                          <AssetNavEntities key={`${dramaId}:${branchKey}`} entityCount={branch.entityCount} activeCode={activeCode}
+                            dramaId={dramaId} kind={kind} category={categoryKey} />
                         )}
                       </div>
                     );

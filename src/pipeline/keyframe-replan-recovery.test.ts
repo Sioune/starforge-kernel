@@ -266,13 +266,39 @@ test("恢复首轮结构化重规划检查点：非关键词失败也先改策�
   assert.equal(count(f.shot.id), 1);
 });
 
-async function legacyFixture() {
+test("新版首轮改稿检查点不被空间/状态关键词升级为重规划，重复硬失败仍受限", async () => {
+  for (const category of ["空间关系", "状态演化"]) for (const consecutive of [1, 2]) {
+    const f = fixture();
+    const before = keyframeInputSignature(getShot(f.shot.id)!);
+    const finding = { ruleId: "STORY_STATE", applicability: "applicable", condition: "末格应露出蓝天", severity: "error",
+      message: "云层遮蔽蓝天，需要修正文案中的关闭状态描述", evidence: [{ sourceId: "image:1", location: "右下 Last", observation: "云层遮蔽蓝天" }],
+      expected: "末格露出蓝天", repair: { action: "rewrite-prompt", instruction: "只纠正末格状态描述，保留已确认机位及四格安排" } };
+    run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson({ keyframeHardFailure: {
+      shotId: f.shot.id, category, consecutive, remediationSignature: before,
+      repairEvidence: { sourceAssetId: "ast-original", contractVersion: "production-review-v1", findings: [finding] },
+    } }), f.episode.id);
+    await step(); await step();
+    const row = checkpoint(f.episode.id);
+    if (consecutive === 1) {
+      assert.equal(row.state.keyframeBlocks?.[f.shot.id], undefined, `${category}: first explicit rewrite is not a strategy block`);
+      assert.equal(row.state.keyframeRemediationJob, undefined, `${category}: do not spend a replan attempt`);
+      assert.equal(row.state.keyframeRemediationAttempts?.[f.shot.id], undefined);
+    } else {
+      assert.ok(row.state.keyframeBlocks?.[f.shot.id], "Repeated hard failure still stops blind image retries");
+      assert.ok(row.state.keyframeRemediationJob, "After two hard failures use bounded input repair");
+    }
+    assert.equal(keyframeInputSignature(getShot(f.shot.id)!), before);
+    assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+    run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+  }
+});
+
+async function legacyFixture(error = { code: "CODEX_RUN_FAILED", message: "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account." }) {
   const f = await proposed();
   completeAudit(f.audit, "equivalent"); await step(); await step();
   let row = checkpoint(f.episode.id);
   assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 2);
   const jobId = row.active_job_id;
-  const error = { code: "CODEX_RUN_FAILED", message: "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account." };
   run("UPDATE jobs SET status='failed',output_json=NULL,error_json=?,finished_at=? WHERE id=?", toJson(error), new Date().toISOString(), jobId);
   await step(); await step(); row = checkpoint(f.episode.id);
   assert.equal(row.status, "attention"); assert.ok(row.state.blockedInputSignature, "保留真实旧停点的当前输入签名");
@@ -314,6 +340,25 @@ test("历史技术失败仅在明确续跑时接回原文本，保留真实第�
   assert.equal(row.state.keyframeRemediationJob, undefined); assert.equal(row.state.keyframeBlocks[f.shot.id], undefined);
   assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
   assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", f.jobId).status, "failed", "原失败回执保留");
+});
+
+test("路径更新后明确续跑接回原文本请求；保留失败回执和真实内容预算，不生图", async () => {
+  const f = await legacyFixture({ code: "CODEX_RUNTIME_UNAVAILABLE",
+    message: "Error: Codex 运行时路径无效：C:\\removed-runtime\\codex.exe。请配置已验证的 CLI 绝对路径；不会退回旧运行时或更换模型。" });
+  const oldRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", f.jobId).input_json);
+  resumeEpisodePipeline(f.episode.id);
+  let row = checkpoint(f.episode.id);
+  assert.equal(row.state.keyframeReplanRecoveries[f.shot.id].originalError.code, "CODEX_RUNTIME_UNAVAILABLE");
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 1);
+  const jobsBefore = count(f.shot.id);
+  await step(); row = checkpoint(f.episode.id); due(row); await step(); row = checkpoint(f.episode.id);
+  assert.equal(count(f.shot.id), jobsBefore + 1);
+  const retryRequest = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", row.active_job_id).input_json);
+  assert.equal(retryRequest.prompt, oldRequest.prompt);
+  assert.equal(retryRequest.options.retryOfJobId, f.jobId);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts, 1);
+  assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", f.jobId).status, "failed");
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
 });
 
 test("接回的文本配置仍不可用时明确停在配置问题，不耗内容次数、不假运行卡死", async () => {

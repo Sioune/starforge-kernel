@@ -16,15 +16,31 @@ $ErrorActionPreference = 'Stop'
 $ReadyLine = [Console]::ReadLine()
 if ($ReadyLine -cne "STARFORGE_JIMENG_READY:$AttemptId") { exit 71 }
 
+# A missing/malformed API result is not a new task. Never let default/null fields
+# fall through to a paid-capable preparation controller.
+function Test-ActiveBoundTask($CurrentTask) {
+  if (-not $CurrentTask -or [string]$CurrentTask.id -cne $JobId) { throw 'Task response missing or identity changed; refusing takeover.' }
+  if ([string]$CurrentTask.workerSlot -cne $WorkerSlot) { throw 'Task worker binding missing or changed; refusing takeover.' }
+  $State = [string]$CurrentTask.state
+  if ($State -in @('completed', 'failed', 'cancelled', 'paused', 'awaiting_manual')) { return $false }
+  if ($State -notin @('awaiting_browser', 'filling', 'auto_confirming', 'awaiting_confirmation', 'submitted', 'awaiting_collection', 'collecting_result', 'blocked_setup', 'blocked_interference')) {
+    throw 'Task state missing or unknown; refusing takeover.'
+  }
+  if ($State -in @('auto_confirming', 'awaiting_confirmation') -and [string]$CurrentTask.confirmationDecision -eq 'manual_required' -and -not (Test-SubmittedTask $CurrentTask)) { return $false }
+  return $true
+}
+function Test-SubmittedTask($CurrentTask) {
+  return [bool]$CurrentTask.submittedAt -or [string]$CurrentTask.state -in @('submitted', 'awaiting_collection', 'collecting_result') -or
+    [string]$CurrentTask.automation.checkpoint -in @('submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected')
+}
+
 $OriginalScript = (Resolve-Path -LiteralPath $TakeoverScript -ErrorAction Stop).Path
 $ScriptDir = Split-Path -Parent $OriginalScript
 $ProjectRoot = Split-Path -Parent $ScriptDir
 $TaskResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
 $Task = $TaskResponse.task
-if ($Task.workerSlot -and [string]$Task.workerSlot -ne $WorkerSlot) { throw 'Task worker binding changed; refusing to open another profile.' }
-if ([string]$Task.state -in @('completed', 'failed', 'cancelled', 'paused', 'awaiting_manual')) { exit 0 }
-$Submitted = [bool]$Task.submittedAt -or [string]$Task.state -in @('submitted', 'awaiting_collection', 'collecting_result') -or
-  [string]$Task.automation.checkpoint -in @('submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected')
+if (-not (Test-ActiveBoundTask $Task)) { exit 0 }
+$Submitted = Test-SubmittedTask $Task
 
 # Start only this slot's existing profile. Chrome must be outside the short-lived controller job,
 # so it remains open between checkpoints and is never closed with the controller descendants.
@@ -69,6 +85,14 @@ public static class StarforgeTakeoverJob {
 $ControllerJobHandle = [StarforgeTakeoverJob]::Attach()
 if ($ControllerJobHandle -eq [IntPtr]::Zero) { throw 'Controller process isolation failed.' }
 
+# Browser startup and OS isolation may have taken time. Cancellation, binding
+# changes or a newly persisted submission must take precedence over that snapshot.
+$TaskResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
+$Task = $TaskResponse.task
+if (-not (Test-ActiveBoundTask $Task)) { exit 0 }
+if ($Submitted -and -not (Test-SubmittedTask $Task)) { throw 'Submission evidence disappeared; refusing to prepare again.' }
+$Submitted = Test-SubmittedTask $Task
+
 if (-not $Submitted) {
   # Existing pre-submission controller/configuration is passed through unchanged.
   & $OriginalScript -JobId $JobId -ControllerMode $ControllerMode -Model $Model -KernelApi $KernelApi `
@@ -108,7 +132,8 @@ If details are insufficient, report the uncertainty; do not propose or execute a
 
 # Re-read immediately before collection. A user cancellation is never overridden by a stale launch.
 $LatestResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
-if ([string]$LatestResponse.task.state -in @('completed', 'failed', 'cancelled', 'paused', 'awaiting_manual')) { exit 0 }
+if (-not (Test-ActiveBoundTask $LatestResponse.task)) { exit 0 }
+if (-not (Test-SubmittedTask $LatestResponse.task)) { throw 'Submission evidence disappeared; refusing collection on an unverified task.' }
 $Node = (Get-Command node -ErrorAction Stop).Source
 & $Node $WatchScript watch --jobId $JobId --kernelApi $KernelApi --cdpUrl $CdpUrl --workerSlot $WorkerSlot --profileDir $ProfileDir
 exit $LASTEXITCODE

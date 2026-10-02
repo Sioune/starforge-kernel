@@ -127,6 +127,68 @@ for (const mode of ["codex", "deepseek"] as const) test(`${mode}：POST已创建
   } finally { globalThis.fetch = original; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id); }
 });
 
+for (const retryable of [true, false]) test(`视频独立审核保留显式错误分类并按原候选接回：${retryable}`, async () => {
+  const f = fixture(), original = globalThis.fetch;
+  globalThis.fetch = localFetch;
+  try {
+    await tick(); const writer = getEpisodePipeline(f.episode.id)!.activeJobId!;
+    completeWriter(writer); await tick();
+    const error = { code: retryable ? "PROVIDER_TRANSIENT_CUSTOM" : "CODEX_TIMEOUT", message: "明确审核故障", retryable };
+    const attempts = retryable ? 3 : 1;
+    for (let i = 0; i < attempts; i++) {
+      const id = auditId(writer); assert.ok(id);
+      run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson(error), id);
+      await tick();
+    }
+    const stopped = getEpisodePipeline(f.episode.id)!;
+    assert.equal(stopped.status, retryable ? "running" : "attention");
+    assert.equal(stopped.activeJobId, writer); assert.equal(writers(f.shot.id).length, 1);
+    const lastAudit = auditId(writer);
+    const row = get<{ state_json: string }>(`SELECT state_json FROM ${checkpointTable(f.episode.id)} WHERE episode_id=?`, f.episode.id)!;
+    const state = JSON.parse(row.state_json);
+    if (retryable) {
+      const issue = state.recoveryIssues[state.activeRecoveryKey];
+      assert.equal(issue.code, error.code); assert.equal(issue.retryable, true);
+      assert.equal(issue.attempts.content, 0); assert.equal(issue.attempts.paid, 0);
+      await tick(); assert.equal(auditId(writer), lastAudit, "冷却期间不立即创建新审核");
+      expireBackoff(f.episode.id); await tick();
+      assert.notEqual(auditId(writer), lastAudit, "冷却后实际派发原候选的新审核，不只反复读取失败回执");
+      completeAudit(auditId(writer)); await tick();
+      assert.equal(videoPromptReadiness(getShot(f.shot.id)!).ready, true);
+      assert.equal(writers(f.shot.id).length, 1);
+    } else {
+      assert.equal(stopped.error?.code, error.code);
+      expireBackoff(f.episode.id); await tick();
+      assert.equal(auditId(writer), lastAudit);
+      assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
+      assert.notEqual(JSON.parse(getShot(f.shot.id)!.specJson || "{}").autoReview?.video?.status, "pass");
+      assert.equal((getJobExecution(writer)!.job.output as any).meta.videoPromptAudit.review.retryable, false);
+      assert.equal(all("SELECT id FROM jobs WHERE target_id=? AND capability='video'", f.shot.id).length, 0);
+    }
+  } finally { globalThis.fetch = original; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id); }
+});
+
+test("旧视频文字传输冷却只读兼容，到期后的故障转入统一恢复而不再累加旧停点", async () => {
+  const f = fixture(), original = globalThis.fetch;
+  const legacy = { attempts: 7, retryAt: new Date(Date.now() + 600_000).toISOString(), code: "HTTP_503", message: "旧传输状态" };
+  let calls = 0;
+  try {
+    globalThis.fetch = localFetch;
+    await tick(); // Establish the real scoped checkpoint before loading its legacy state.
+    const table = checkpointTable(f.episode.id);
+    const prior = JSON.parse(get<{ state_json: string }>(`SELECT state_json FROM ${table} WHERE episode_id=?`, f.episode.id)!.state_json);
+    run(`UPDATE ${table} SET state_json=? WHERE episode_id=?`, toJson({ ...prior, videoPromptTransportRetry: legacy }), f.episode.id);
+    globalThis.fetch = async () => { calls++; throw new TypeError("fetch failed"); };
+    await tick(); assert.equal(calls, 0);
+    expireBackoff(f.episode.id); await tick();
+    assert.equal(calls, 1); assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
+    const state = JSON.parse(get<{ state_json: string }>(`SELECT state_json FROM ${checkpointTable(f.episode.id)} WHERE episode_id=?`, f.episode.id)!.state_json);
+    assert.equal(state.videoPromptTransportRetry?.attempts, 7, "旧预算只读，不创建第八次人工停点");
+    assert.equal(state.recoveryIssues[state.activeRecoveryKey].attempts.technical, 1);
+    assert.equal(writers(f.shot.id).length, 1, "原写作任务保留，不新建");
+  } finally { globalThis.fetch = original; run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id); }
+});
+
 test("审核等待的连续连接错误保持原父子ID，退避耗尽也不跳过/重写，记录具体故障步骤", async () => {
   const f = fixture(), original = globalThis.fetch;
   let fail = false;

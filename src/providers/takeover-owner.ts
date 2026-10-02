@@ -128,21 +128,26 @@ export function finishJimengTakeover(reservation: TakeoverReservation, outcome: 
 
 /** No timeout can evict a living or unreadable process. Before binding a child, the parent owns a
  * stdin-gated wrapper; parent death closes that pipe, so an unregistered wrapper cannot touch Chrome. */
-export async function recoverJimengTakeoverOwners(deps: TakeoverDependencies = {}): Promise<number> {
+export async function recoverJimengTakeoverOwners(deps: TakeoverDependencies = {}, scope?: { taskId: string; slot: JimengWorkerSlot }): Promise<number> {
   ensureTakeoverOwnerSchema();
   let recovered = 0;
   const probe = deps.probeProcess ?? probeTakeoverProcess;
-  for (const row of all<AttemptRow>(`SELECT * FROM jimeng_takeover_attempts WHERE status IN ${ACTIVE}`)) {
+  // A free slot must not wait on another slot's OS probe. A full diagnostic recovery
+  // still checks both concurrently; unreadable owners remain occupied.
+  const rows = scope ? all<AttemptRow>(`SELECT * FROM jimeng_takeover_attempts WHERE status IN ${ACTIVE} AND (task_id=? OR slot=?)`, scope.taskId, scope.slot)
+    : all<AttemptRow>(`SELECT * FROM jimeng_takeover_attempts WHERE status IN ${ACTIVE}`);
+  await Promise.all(rows.map(async row => {
     const pid = row.child_pid ?? row.parent_pid, birth = row.child_birth ?? row.parent_birth;
-    const result = await probe(pid);
-    if (result.state === "unknown" || (result.state === "alive" && result.identity.birth === birth)) continue;
+    let result: TakeoverProcessProbe;
+    try { result = await probe(pid); } catch { return; }
+    if (result.state === "unknown" || (result.state === "alive" && result.identity.birth === birth)) return;
     // Owner/attempt/status fencing also protects a reservation that was bound while this probe ran.
     const at = nowFor(deps), failures = row.failure_streak + 1;
     recovered += Number(run(`UPDATE jimeng_takeover_attempts SET status='finished',exit_code=NULL,error=?,failure_streak=?,
       updated_at=?,finished_at=?,cooldown_until=? WHERE id=? AND owner_token=? AND status=? AND child_pid IS ? AND child_birth IS ?`,
       "原接管进程已退出或 PID 已复用；保留原网页任务与提交标记，退避后恢复原检查点", failures, at, at, at + backoff(failures),
       row.id, row.owner_token, row.status, row.child_pid, row.child_birth).changes);
-  }
+  }));
   return recovered;
 }
 
@@ -169,7 +174,7 @@ export async function reserveJimengTakeover(task: TakeoverTask, worker: Takeover
   if (validateJimengTakeoverWorkers([worker])) return { ok: false, reason: "worker_config_conflict", detail: "工作位端口或 Profile 配置无效" };
   if (!action) return { ok: false, reason: "ineligible", detail: "任务已终止、暂停或等待人工，不能启动接管" };
   if (task.workerSlot && task.workerSlot !== worker.slot) return { ok: false, reason: "wrong_worker", detail: "保留任务既有工作位；不跨 A/B 配置迁移已有会话" };
-  await recoverJimengTakeoverOwners(deps);
+  await recoverJimengTakeoverOwners(deps, { taskId: task.id, slot: worker.slot });
   const active = get<AttemptRow>(`SELECT * FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ${ACTIVE} LIMIT 1`, task.id, worker.slot);
   if (active) return { ok: false, reason: "owner_alive", detail: `已有接管所有者 ${active.id}，冷却到期也不重复启动` };
   const otherWorkers = all<AttemptRow>(`SELECT * FROM jimeng_takeover_attempts WHERE status IN ${ACTIVE}`)

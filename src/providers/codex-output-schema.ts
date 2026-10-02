@@ -44,7 +44,7 @@ export function codexOutputSchemaIssues(schema: unknown): string[] {
 /** Also recognizes the exact legacy error text without rewriting old receipts. */
 export function codexConfigurationError(error: unknown): { code: string; retryable: false; message: string } | undefined {
   const message = String(error);
-  if ((error as { code?: string } | null)?.code === "CODEX_RUNTIME_UNAVAILABLE" || /Codex 文本运行时路径无效/iu.test(message))
+  if ((error as { code?: string } | null)?.code === "CODEX_RUNTIME_UNAVAILABLE" || /Codex (?:文本)?运行时路径无效/iu.test(message))
     return { code: "CODEX_RUNTIME_UNAVAILABLE", retryable: false, message };
   if (/not supported when using Codex with a ChatGPT account|unsupported_model|model_not_found/iu.test(message))
     return { code: "CODEX_MODEL_UNAVAILABLE", retryable: false,

@@ -39,6 +39,37 @@ function itemImage(dramaId: string, itemId: string) {
   return asset;
 }
 
+test("共享实体成批修改只使真实六十个依赖镜各重算一次，无关剧连续写入不扩大重审批次", t => {
+  const clock = Date.now(); t.mock.method(Date, "now", () => clock);
+  const a = fixture("共享依赖批次"), b = fixture("无关并行剧");
+  const shared = createAssetItem({ dramaId: a.drama.id, kind: "prop", entityCode: "SHARED", entityName: "共享控制台", itemType: "prop-master", title: "控制台" });
+  const image = itemImage(a.drama.id, shared.id);
+  const shots = [a.shot, ...Array.from({ length: 59 }, (_, i) => createShot({ episodeId: a.episode.id, code: `SH${String(i + 2).padStart(3, "0")}`, title: "独立机位" }))];
+  for (const shot of shots) addShotAssetRef({ shotId: shot.id, itemId: shared.id, role: "prop" });
+  const reads = shots.map(shot => reader(shot.id)), independent = reader(b.shot.id);
+  const before = reads.map(read => read.read()); independent.read();
+  for (let batch = 0; batch < 12; batch++) {
+    run("UPDATE shots SET title=? WHERE id=?", `其他剧进度${batch}`, b.shot.id);
+    for (let n = 0; n < reads.length; n++) assert.equal(reads[n]!.read(), before[n]);
+  }
+  assert.ok(reads.every(read => read.calls() === 1 && read.subscriptions() === 1));
+  const independentAfterOwnEdits = independent.read(), independentCalls = independent.calls();
+  const external = new DatabaseSync(join(dir, "kernel.sqlite"));
+  try {
+    external.exec("BEGIN");
+    for (let i = 0; i < 6; i++) external.prepare("UPDATE asset_items SET prompt=?,spec_json=? WHERE id=?")
+      .run(`同一批设计修改${i}`, toJson({ fixedAttributes: `确认形制${i}` }), shared.id);
+    external.prepare("UPDATE assets SET sha256='shared-revision-batch-final' WHERE id=?").run(image.id);
+    external.exec("COMMIT");
+  } finally { external.close(); }
+  const changed = reads.map((read, i) => { const value = read.read(); assert.notEqual(value, before[i]); return value; });
+  for (let pass = 0; pass < 20; pass++) for (let i = 0; i < reads.length; i++) assert.equal(reads[i]!.read(), changed[i]);
+  assert.ok(reads.every(read => read.calls() === 2 && read.subscriptions() === 2), "每个真实依赖只按最终已提交版本重算一次，而非每字段/每轮重审");
+  assert.equal(independent.read(), independentAfterOwnEdits);
+  assert.equal(independent.calls(), independentCalls, "无关共享实体修改不应使另一剧再次重算");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, 0, "性能读取不会创建生成或审核任务");
+});
+
 test("跨剧修改不重算另一剧；同剧无关分镜/资产不重算视频来源", () => {
   const a = fixture("甲剧"), b = fixture("乙剧"), ra = reader(a.shot.id), rp = reader(a.shot.id, "project");
   ra.read(); rp.read();

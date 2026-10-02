@@ -1,0 +1,304 @@
+// Built UI + actual HTTP commands + independent SQLite verification. Fresh
+// disposable fixtures only; never copy, open, resume or submit production work.
+import assert from "node:assert/strict";
+import { fork } from "node:child_process";
+import { createHash } from "node:crypto";
+import { mkdtempSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+
+const arg = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
+const root = resolve(import.meta.dirname, "..");
+const cases = ["timeline-save", "subtitle-save", "old-read-after-save", "label-save", "label-ensure", "label-apply",
+  "subtitle-autosave-changed", "subtitle-real-render", "recap-coalescing", "recap-failure-leave", "save-route-switch"];
+const isolated = value => {
+  const full = resolve(value), local = relative(resolve(tmpdir()), full);
+  assert.match(local, /^starforge-ui-writes-[^/\\]+$/, "Fresh OS Temp fixture required"); return full;
+};
+const hash = value => createHash("sha256").update(value).digest("hex");
+
+if (arg("--child")) {
+  const directory = isolated(arg("--data"));
+  const port = Number(arg("--port")); assert.ok(port >= 8920 && port <= 8929);
+  Object.assign(process.env, { NODE_ENV: "test", KERNEL_DATA_DIR: directory, KERNEL_MEDIA_RESOURCE_DB: join(directory, "resources.sqlite"),
+    KERNEL_BACKGROUND_AUTOMATION_ENABLED: "0", KERNEL_DISTRIBUTION_AUTOMATION_ENABLED: "0", KERNEL_JIMENG_AUTO_TAKEOVER: "0",
+    KERNEL_SERVE_WEB: "1", KERNEL_WEB_DIST_DIR: join(root, "dist/web"), HOST: "127.0.0.1", PORT: String(port) });
+  const fetchOriginal = globalThis.fetch;
+  globalThis.fetch = (input, init) => {
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    assert.equal(url.origin, `http://127.0.0.1:${port}`, "External model/platform requests forbidden");
+    return fetchOriginal(input, init);
+  };
+  const { db, run } = await import("../src/db.ts");
+  if (arg("--child") === "prepare") {
+    const { createDrama, createEpisode, createShot, createShotAsset, selectAsset } = await import("../src/domain.ts");
+    const { FFMPEG_EXECUTABLE } = await import("../src/system-tools.ts");
+    const { captureObservedProcess } = await import("../src/runtime/process-watchdog.ts");
+    const { createAssemblyFromEpisode, queueAssemblyRender, tickAssemblyRender, getAssemblyRender } = await import("../src/assembly/assembly.ts");
+    const { generateAssemblySubtitles } = await import("../src/assembly/subtitles.ts");
+    const { upsertCharacterLabel } = await import("../src/assembly/character-labels.ts");
+    const video = join(directory, "test-source.mp4");
+    await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=192x256:r=12:d=2",
+      "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", video], { timeoutMs: 30000 });
+    const fixtures = {};
+    for (const name of [...cases, "protected-control"]) {
+      const drama = createDrama({ title: `真实后端页面隔离 ${name}`, enginePreferences: { automationMode: "codex" } });
+      const episode = createEpisode({ dramaId: drama.id, code: "TEST", title: name });
+      const shot = createShot({ episodeId: episode.id, code: "SH001", title: "纯本地测试", durationMs: 2000,
+        focusCharacters: ["林见星", "祁野"], specJson: JSON.stringify({ dialogue: [{ speaker: "林见星", line: "初始字幕", startSec: .3, endSec: 1.3 }] }) });
+      const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4", path: video,
+        bytes: statSync(video).size, sha256: hash(readFileSync(video)), width: 192, height: 256, durationMs: 2000 });
+      assert.equal(selectAsset(shot.id, asset.id), true);
+      const created = await createAssemblyFromEpisode(episode.id); assert.equal(created.ok, true);
+      const id = created.assembly.id;
+      run("UPDATE assemblies SET canvas_width=192,canvas_height=256,fps=12,include_recap=0,include_preview=0,include_bgm=0 WHERE id=?", id);
+      const queued = await queueAssemblyRender(id); assert.equal(queued.ok, true);
+      await tickAssemblyRender(); assert.equal(getAssemblyRender(queued.render.id).status, "succeeded");
+      const label = upsertCharacterLabel(drama.id, { characterName: "林见星", subtitle: "初始人物说明", enabled: false }); assert.equal(label.ok, true);
+      const subtitles = generateAssemblySubtitles(id); assert.equal(subtitles.ok, true); assert.equal(subtitles.track.cues.length, 1);
+      fixtures[name] = { assemblyId: id, dramaId: drama.id, episodeId: episode.id, labelId: label.label.id, renderId: queued.render.id };
+    }
+    writeFileSync(join(directory, "fixture.json"), JSON.stringify(fixtures, null, 2));
+    db.close(); process.disconnect?.();
+  } else {
+    await import("../src/server.ts");
+    // Background generation stays OFF. Only one explicitly requested local
+    // subtitle tick is permitted, tied to the private fixture's queued track.
+    let ticking = false;
+    process.on("message", async message => {
+      if (!message.tickSubtitles || ticking) return;
+      ticking = true;
+      try {
+        const fixtures = JSON.parse(readFileSync(join(directory, "fixture.json"), "utf8"));
+        assert.equal(message.assemblyId, fixtures["subtitle-real-render"].assemblyId);
+        assert.equal(db.prepare("SELECT COUNT(*) n FROM assembly_subtitle_tracks WHERE status IN ('queued','running')").get().n, 1);
+        const { tickAssemblySubtitleRender } = await import("../src/assembly/subtitles.ts");
+        const result = await tickAssemblySubtitleRender(); process.send?.({ tickSubtitles: true, result });
+      } catch (error) { process.send?.({ tickSubtitles: true, error: String(error) }); }
+      finally { ticking = false; }
+    });
+  }
+} else {
+  assert(arg("--out"), "Explicit evidence output required");
+  const output = resolve(arg("--out")); mkdirSync(output, { recursive: true });
+  const port = Number(arg("--port") ?? 8922); assert.ok(port >= 8920 && port <= 8929);
+  await new Promise((ok, fail) => { const listener = createServer(); listener.once("error", fail);
+    listener.listen(port, "127.0.0.1", () => listener.close(ok)); });
+  const directory = mkdtempSync(join(tmpdir(), "starforge-ui-writes-"));
+  const launch = mode => fork(import.meta.filename, ["--child", mode, "--data", directory, "--port", String(port)],
+    { cwd: root, windowsHide: true, execArgv: [], stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  let server, browser, db, log = "", result;
+  const recordLog = child => { for (const stream of [child.stdout, child.stderr]) stream.on("data", x => { log = (log + x).slice(-24000); }); };
+  const origin = `http://127.0.0.1:${port}`;
+  try {
+    const prep = launch("prepare"); recordLog(prep);
+    await new Promise((ok, fail) => { prep.once("error", fail); prep.once("exit", code => code === 0 ? ok() : fail(new Error(log))); });
+    const fixtures = JSON.parse(readFileSync(join(directory, "fixture.json"), "utf8"));
+    server = launch("serve"); recordLog(server);
+    let ready = false;
+    for (let n = 0; n < 100; n++) {
+      assert.equal(server.exitCode, null, log);
+      try { const response = await fetch(origin + "/api/health", { signal: AbortSignal.timeout(1000) });
+        const data = await response.json(); assert.deepEqual(data.runtime, { backgroundAutomationEnabled: false,
+          distributionAutomationEnabled: false, jimengAutoTakeoverEnabled: false }); ready = true; break;
+      } catch { await delay(200); }
+    }
+    assert.ok(ready, log);
+    db = new DatabaseSync(join(directory, "kernel.sqlite"), { readOnly: true }); db.exec("PRAGMA query_only=ON");
+    const jsonRead = async path => { const response = await fetch(origin + path); assert.equal(response.status, 200, path); return response.json(); };
+    const immutableTables = ["dramas", "episodes", "shots", "assets", "shot_assets", "shot_asset_refs", "asset_items", "jobs", "episode_pipelines"]
+      .filter(name => db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name));
+    const tableHash = (name, clause = "", values = []) => {
+      const columns = db.prepare(`PRAGMA table_info(${name})`).all(), primary = columns.filter(x => x.pk).sort((a, b) => a.pk - b.pk);
+      const order = (primary.length ? primary : columns).map(x => `"${x.name}"`).join(",");
+      return hash(JSON.stringify(db.prepare(`SELECT * FROM ${name} ${clause} ORDER BY ${order}`).all(...values)));
+    };
+    const immutable = () => Object.fromEntries(immutableTables.map(name => [name, tableHash(name)]));
+    const immutableBefore = immutable();
+    const outside = fixture => Object.fromEntries([["assemblies", "id", fixture.assemblyId], ["assembly_edl_history", "assembly_id", fixture.assemblyId],
+      ["assembly_subtitle_tracks", "assembly_id", fixture.assemblyId], ["assembly_renders", "assembly_id", fixture.assemblyId],
+      ["assembly_recaps", "episode_id", fixture.episodeId], ["character_labels", "drama_id", fixture.dramaId]]
+      .map(([table, column, id]) => [table, tableHash(table, `WHERE ${column}<>?`, [id])]));
+    const runtime = process.env.STARFORGE_TEST_PLAYWRIGHT ?? "C:/Users/赵元章/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs";
+    const executablePath = process.env.STARFORGE_TEST_CHROMIUM ?? "C:/Users/赵元章/AppData/Local/ms-playwright/chromium_headless_shell-1228/chrome-headless-shell-win64/chrome-headless-shell.exe";
+    const { chromium } = await import(pathToFileURL(resolve(runtime)));
+    browser = await chromium.launch({ headless: true, executablePath });
+    const results = [], commands = [], denied = [], errors = [];
+    const runCase = async (name, test) => {
+      const fixture = fixtures[name], protectedBefore = outside(fixture);
+      const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
+      await context.addInitScript(id => localStorage.setItem("kernel.dramaId", id), fixture.dramaId);
+      const page = await context.newPage(); page.setDefaultTimeout(12000);
+      const plans = [], gates = [], mutations = new Set(), caseCommands = [];
+      const path = suffix => `/api/assemblies/${fixture.assemblyId}${suffix}`;
+      const read = suffix => jsonRead(path(suffix));
+      const wait = async (condition, label) => { const started = Date.now();
+        while (!await condition()) { assert.ok(Date.now() - started < 20000, label); await delay(25); } };
+      const hold = (method, suffix, key, failBeforeDispatch = false) => {
+        plans.push({ method, path: path(suffix), key, failBeforeDispatch });
+      };
+      page.on("pageerror", error => errors.push({ name, error: error.message }));
+      await context.route("**/*", async route => {
+        const request = route.request(), url = new URL(request.url()), method = request.method();
+        if (url.origin !== origin) { denied.push({ name, origin: url.origin }); return route.abort(); }
+        const planIndex = plans.findIndex(p => p.method === method && p.path === url.pathname);
+        const plan = planIndex < 0 ? null : plans.splice(planIndex, 1)[0];
+        const writing = !["GET", "HEAD"].includes(method);
+        if (writing && !mutations.has(`${method} ${url.pathname}`)) {
+          denied.push({ name, method, path: url.pathname }); return route.fulfill({ status: 403, json: { ok: false, error: { message: "Out-of-scope test command" } } });
+        }
+        if (plan?.failBeforeDispatch) return route.fulfill({ status: 503, json: { ok: false, error: { message: "测试：请求尚未提交后端" } } });
+        if (!plan && !writing) return route.continue();
+        const response = await route.fetch();
+        if (writing) {
+          const command = { name, method, path: url.pathname, body: request.postDataJSON(), status: response.status(), response: await response.json() };
+          commands.push(command); caseCommands.push(command); assert.ok(response.ok(), JSON.stringify(command));
+        }
+        if (plan) await new Promise(release => gates.push({ key: plan.key, release }));
+        try { await route.fulfill({ response }); } catch { /* Deliberately cancelled late response. */ }
+      });
+      const allow = (method, suffix) => mutations.add(`${method} ${path(suffix)}`);
+      const committed = async key => { await wait(() => gates.some(g => g.key === key), `Real backend receipt ${key}`); return gates.find(g => g.key === key); };
+      const release = async key => (await committed(key)).release();
+      const timeline = () => page.getByLabel("入点（毫秒）", { exact: true });
+      const cue = () => page.locator(".assembly-subtitle-cue.dialogue textarea");
+      const label = () => page.locator('.assembly-character-label-row input[placeholder="职务或一句话简介"]').first();
+      const button = name => page.getByRole("button", { name, exact: true });
+      const open = async (target = fixture) => { await page.goto(`${origin}/#/assembly/${target.assemblyId}`);
+        await page.getByRole("heading", { name: `TEST ${Object.entries(fixtures).find(([, x]) => x === target)[0]}`, exact: true }).waitFor();
+        await page.locator(".assembly-subtitle-cue.dialogue textarea").waitFor(); await page.getByLabel("正片 BGM 模式", { exact: true }).waitFor(); };
+      try {
+        await open(); assert.deepEqual(outside(fixture), protectedBefore, "Opening UI mutated unrelated business data");
+        await test({ fixture, page, path, read, allow, hold, committed, release, wait, timeline, cue, label, button, open, caseCommands });
+        assert.deepEqual(outside(fixture), protectedBefore, "Command mutated another assembly/project");
+        assert.deepEqual(immutable(), immutableBefore, "UI commands created generation work or changed source data");
+        results.push({ name, passed: true, realCommands: caseCommands.length });
+      } catch (error) {
+        results.push({ name, passed: false, error: String(error), realCommands: caseCommands.length });
+        await page.screenshot({ path: join(output, `${name}-failed.png`), fullPage: true }).catch(() => {});
+      } finally { for (const gate of gates) gate.release(); await context.close(); }
+      console.log(JSON.stringify(results.at(-1)));
+    };
+    await runCase("timeline-save", async c => {
+      c.allow("PATCH", ""); c.hold("PATCH", "", "save"); await c.timeline().fill("111"); await c.button("保存剪辑").click();
+      await c.committed("save"); assert.equal((await c.read("")).assembly.clips[0].sourceInMs, 111);
+      await c.timeline().fill("222"); await c.release("save");
+      await c.page.getByText("已保存提交时的剪辑；保存期间的新修改已保留，尚未保存。", { exact: true }).waitFor();
+      assert.equal(await c.timeline().inputValue(), "222"); await c.button("保存剪辑").click();
+      await c.wait(async () => (await c.read("")).assembly.clips[0].sourceInMs === 222, "Latest timeline persisted");
+      await c.page.getByText("总装已保存", { exact: true }).waitFor();
+      assert.equal(c.caseCommands.length, 2);
+    });
+    await runCase("subtitle-save", async c => {
+      c.allow("PATCH", "/subtitles"); c.hold("PATCH", "/subtitles", "save"); await c.cue().fill("提交时字幕"); await c.button("保存字幕").click();
+      await c.committed("save"); assert.equal((await c.read("/subtitles")).track.cues[0].text, "提交时字幕");
+      await c.cue().fill(""); await c.release("save");
+      await c.page.getByText("已保存提交时的字幕；保存期间的新修改已保留，尚未保存。", { exact: true }).waitFor();
+      assert.equal(await c.cue().inputValue(), ""); await c.button("保存字幕").click();
+      await c.wait(async () => (await c.read("/subtitles")).track.cues.length === 0, "Manual deletion persisted");
+      const row = db.prepare("SELECT srt_path FROM assembly_subtitle_tracks WHERE assembly_id=?").get(c.fixture.assemblyId);
+      assert.equal(readFileSync(row.srt_path, "utf8").trim(), ""); assert.equal(c.caseCommands.length, 2);
+    });
+    await runCase("old-read-after-save", async c => {
+      c.hold("GET", "", "old-read"); await c.button("重新读取总装").click(); await c.committed("old-read");
+      c.allow("PATCH", ""); await c.timeline().fill("333"); await c.button("保存剪辑").click();
+      await c.page.getByText("总装已保存", { exact: true }).waitFor(); await c.release("old-read"); await delay(250);
+      assert.equal(await c.timeline().inputValue(), "333"); assert.equal((await c.read("")).assembly.clips[0].sourceInMs, 333);
+    });
+    await runCase("label-save", async c => {
+      c.allow("POST", "/character-labels"); c.hold("POST", "/character-labels", "save"); await c.label().fill("已提交说明"); await c.button("保存标注").click();
+      await c.committed("save"); assert.equal((await c.read("/character-labels")).labels[0].subtitle, "已提交说明");
+      await c.label().fill("新说明待保存"); await c.release("save");
+      await c.page.getByText("已保存提交时的人物标注；保存期间的新修改已保留，尚未保存。", { exact: true }).waitFor();
+      assert.equal(await c.label().inputValue(), "新说明待保存"); await c.button("保存标注").click();
+      await c.wait(async () => (await c.read("/character-labels")).labels[0].subtitle === "新说明待保存", "Latest label persisted");
+      await c.page.getByText("人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      assert.equal(c.caseCommands.length, 2);
+    });
+    await runCase("label-ensure", async c => {
+      c.allow("POST", "/character-labels/ensure"); c.hold("POST", "/character-labels/ensure", "ensure"); await c.button("从角色圣经补齐").click();
+      await c.committed("ensure"); await c.label().fill(""); await c.release("ensure");
+      await c.page.getByText("已按角色圣经补齐 1 位主要人物。", { exact: true }).waitFor();
+      assert.equal(await c.label().inputValue(), ""); const labels = (await c.read("/character-labels")).labels;
+      assert.equal(labels.length, 2); assert.equal(labels.find(x => x.characterName === "林见星").subtitle, "初始人物说明");
+      assert.equal(await c.page.locator('.assembly-character-label-row input[placeholder="职务或一句话简介"]').count(), 2);
+    });
+    await runCase("label-apply", async c => {
+      c.allow("POST", "/character-labels"); const checkbox = c.page.locator('.assembly-character-label-row input[type="checkbox"]').first(); await checkbox.check();
+      await c.button("保存标注").click(); await c.page.getByText("人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      c.allow("POST", "/subtitles/sync-character-labels"); c.hold("POST", "/subtitles/sync-character-labels", "apply");
+      await c.cue().fill("未保存草稿"); await c.button("应用到字幕").click(); await c.committed("apply");
+      const track = (await c.read("/subtitles")).track; assert.ok(track.cues.some(x => x.kind === "character"));
+      assert.equal(track.cues.find(x => x.kind === "dialogue").text, "初始字幕");
+      await c.cue().fill(""); await c.release("apply");
+      await c.page.getByText("已把 1 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。", { exact: true }).waitFor();
+      assert.equal(await c.cue().inputValue(), ""); assert.equal(await c.button("保存字幕").isEnabled(), true);
+    });
+    await runCase("subtitle-autosave-changed", async c => {
+      c.allow("PATCH", "/subtitles"); c.hold("PATCH", "/subtitles", "autosave"); await c.cue().fill("旧提交字幕"); await c.button("生成字幕版成片").click();
+      await c.committed("autosave"); await c.cue().fill("最新草稿字幕"); await c.release("autosave");
+      await c.page.getByText("保存期间字幕又有修改，已保留新修改；未提交烧录，请先保存后再生成成片。", { exact: true }).waitFor();
+      assert.equal((await c.read("/subtitles")).track.status, "draft"); assert.equal(await c.cue().inputValue(), "最新草稿字幕");
+      assert.equal(c.caseCommands.length, 1); await c.button("保存字幕").click();
+      await c.wait(async () => (await c.read("/subtitles")).track.cues[0].text === "最新草稿字幕", "Latest autosave draft persisted");
+    });
+    await runCase("subtitle-real-render", async c => {
+      c.allow("PATCH", "/subtitles"); c.allow("POST", "/subtitles/render"); await c.cue().fill("真正落档并烧录的字幕"); await c.button("生成字幕版成片").click();
+      await c.page.getByText("字幕版成片已提交成功，正在后台烧录，可离开本页继续其他工作。", { exact: true }).waitFor();
+      assert.equal((await c.read("/subtitles")).track.status, "queued"); assert.equal(c.caseCommands.length, 2);
+      assert.equal(await c.cue().isEnabled(), false, "Actual queued work must remain locked");
+      const acknowledgement = new Promise((ok, fail) => { const timer = setTimeout(() => fail(new Error("Local subtitle tick timed out")), 30000);
+        const receive = message => { if (!message.tickSubtitles) return; clearTimeout(timer); server.off("message", receive);
+          if (message.error) fail(new Error(message.error)); else ok(message.result); }; server.on("message", receive); });
+      server.send({ tickSubtitles: true, assemblyId: c.fixture.assemblyId }); await acknowledgement;
+      await c.wait(async () => (await c.read("/subtitles")).track.status === "succeeded", "Actual FFmpeg subtitle output");
+      const row = db.prepare("SELECT output_path,srt_path FROM assembly_subtitle_tracks WHERE assembly_id=?").get(c.fixture.assemblyId);
+      assert.ok(statSync(row.output_path).size > 1000); assert.match(readFileSync(row.srt_path, "utf8"), /真正落档并烧录的字幕/);
+      await c.wait(async () => await c.cue().isEnabled(), "UI unlocks after real render completion");
+    });
+    await runCase("recap-coalescing", async c => {
+      c.hold("GET", "/recaps", "old-read"); await c.button("重新读取片头片尾").click(); await c.committed("old-read");
+      c.allow("PATCH", "/recap-options"); c.hold("PATCH", "/recap-options", "patch");
+      const bgm = c.page.locator('.assembly-recap-bgm input[type="checkbox"]').first(); await bgm.check(); await c.committed("patch");
+      assert.equal((await c.read("/recaps")).includeBgm, true); await c.release("old-read"); await delay(250); assert.equal(await bgm.isChecked(), true);
+      for (const value of ["-19", "-18", "-17", "-16"]) await c.page.locator('.assembly-recap-bgm input[type="range"]').fill(value);
+      assert.equal(c.caseCommands.length, 1); await c.release("patch");
+      await c.wait(async () => (await c.read("/recaps")).bgmVolumeDb === -16, "Coalesced latest volume persisted");
+      assert.equal(c.caseCommands.length, 2); assert.equal(await bgm.isChecked(), true);
+    });
+    await runCase("recap-failure-leave", async c => {
+      c.allow("PATCH", "/recap-options"); c.hold("PATCH", "/recap-options", "fail", true);
+      const mode = c.page.getByLabel("正片 BGM 模式", { exact: true }); await mode.selectOption("custom");
+      await c.page.getByText("设置保存失败，将重新读取实际配置：测试：请求尚未提交后端", { exact: true }).waitFor();
+      await c.wait(async () => await mode.inputValue() === "default", "Failed request restored actual mode");
+      assert.equal((await c.read("/recaps")).bgm.mode, "default"); c.hold("PATCH", "/recap-options", "patch"); await mode.selectOption("custom");
+      await c.committed("patch"); await c.page.locator('.assembly-recap-bgm input[type="checkbox"]').first().check();
+      await c.page.evaluate(() => { location.hash = "#/profiles"; }); await c.release("patch");
+      await c.wait(async () => { const value = await c.read("/recaps"); return value.includeBgm && value.bgm.mode === "custom"; }, "Captured old scope finishes after leaving");
+      assert.equal(c.caseCommands.length, 2);
+    });
+    await runCase("save-route-switch", async c => {
+      c.allow("PATCH", ""); c.hold("PATCH", "", "save"); await c.timeline().fill("444"); await c.button("保存剪辑").click(); await c.committed("save");
+      await c.open(fixtures["protected-control"]); await c.release("save"); await delay(300);
+      assert.equal(await c.timeline().inputValue(), "0", "Old command response changed the new assembly UI");
+      assert.equal((await c.read("")).assembly.clips[0].sourceInMs, 444);
+    });
+    assert.deepEqual(immutable(), immutableBefore);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM jobs").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM media_work_runs WHERE status='running'").get().n, 0);
+    result = { at: new Date().toISOString(), source: root, directory, origin, productionTouched: false, externalRequestsDisabled: true,
+      realBackendWrites: true, locallyAcknowledgedWrites: 0, sourceAndGenerationTablesUnchanged: true,
+      passed: results.every(x => x.passed) && !errors.length && !denied.length, results, commands, denied, errors };
+    writeFileSync(join(output, "result.json"), JSON.stringify(result, null, 2)); console.log(`REPORT ${join(output, "result.json")}`);
+    assert.equal(result.passed, true, "Actual-backend UI acceptance failed; failures are preserved");
+  } finally {
+    await browser?.close(); db?.close();
+    if (server?.exitCode === null) { const exited = new Promise(ok => server.once("exit", ok)); server.kill(); await exited; }
+    writeFileSync(join(output, "server.log"), log);
+    if (!result) writeFileSync(join(output, "failed.json"), JSON.stringify({ at: new Date().toISOString(), directory, error: "See command/server log" }, null, 2));
+  }
+}

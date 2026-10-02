@@ -16,7 +16,7 @@ after(() => {
   rmSync(testDataDir, { recursive: true, force: true });
 });
 
-test("queues adjusted subtitles against the latest master without regenerating the cue track", () => {
+test("queues adjusted subtitles against the latest master without regenerating the cue track", async () => {
   const now = new Date().toISOString();
   const currentEdl = JSON.stringify({ version: 1, clips: [] });
   const currentEdlHash = createHash("sha256").update(currentEdl).digest("hex");
@@ -56,6 +56,9 @@ test("queues adjusted subtitles against the latest master without regenerating t
      VALUES (?,?,?,?,?,?,?,?,?)`,
     "str_adjusted", "asm_subtitle", "rnd_old", "old-edl-hash", "draft", JSON.stringify(cues), "{}", now, now,
   );
+  // This fixture explicitly represents a current-version completed master.
+  const { assemblyRenderInputVersion } = await import("./render-input-version.ts");
+  run("UPDATE assembly_renders SET source_input_version=? WHERE id='rnd_current'", assemblyRenderInputVersion("asm_subtitle"));
 
   assert.equal(getAssemblySubtitleTrack("asm_subtitle")?.stale, true);
   const queued = queueAssemblySubtitleRender("asm_subtitle");

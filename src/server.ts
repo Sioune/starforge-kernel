@@ -26,8 +26,9 @@ import { recoverInterruptedTextInvocations } from "./engine/durable-invoke.ts";
 import { recoverInterruptedMediaWork } from "./runtime/media-work.ts";
 import { reconcileMediaQueueOwners } from "./runtime/media-queue-owner.ts";
 import { refreshProviderOwnerIdentities } from "./engine/provider-account-lease.ts";
-import { reserveJimengTakeover, bindJimengTakeoverProcess, finishJimengTakeover,
-  validateJimengTakeoverWorkers, recordJimengWorkerHealth } from "./providers/takeover-owner.ts";
+import { reserveJimengTakeover, jimengTakeoverAction, recordJimengWorkerHealth } from "./providers/takeover-owner.ts";
+import { launchReservedJimengTakeover } from "./providers/takeover-launch.ts";
+import { createJimengTakeoverPump } from "./providers/takeover-pump.ts";
 import { fileURLToPath } from "node:url";
 import { createFairWorkPump } from "./runtime/fair-work-pump.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
@@ -42,7 +43,7 @@ import { tickEpisodePipelines } from "./pipeline/episode-pipeline.ts";
 import { reconcileSavedRemediations } from "./shots/remediation-reconciliation.ts";
 import {
   assignJimengWorkerSlot,
-  compareJimengAutomationQueue,
+  getJimengBrowserTask,
   freezeJimengTakeoverController,
   listJimengBrowserTasks,
   type JimengBrowserTask,
@@ -271,14 +272,6 @@ function jimengController(task: JimengBrowserTask): JimengTakeoverController {
   return freezeJimengTakeoverController(task.id, inferred) ?? inferred;
 }
 
-function jimengTakeoverEligible(task: JimengBrowserTask): boolean {
-  if (task.automation.lease && Date.parse(task.automation.lease.expiresAt) > Date.now()) return false;
-  if (["awaiting_browser", "filling", "blocked_setup", "blocked_interference"].includes(task.state)) return true;
-  if (["submitted", "awaiting_collection", "collecting_result"].includes(task.state)) return true;
-  return (task.state === "awaiting_confirmation" || task.state === "auto_confirming")
-    && task.confirmationDecision !== "manual_required";
-}
-
 /**
  * 即梦仍是同一条视频生成通道与同一个浏览器互斥队列；差异只在接管层：
  * Codex 模式使用 Codex 智能体，DeepSeek 模式使用已验证的确定性 CDP/Playwright 流程，
@@ -298,96 +291,52 @@ async function startJimengTakeover(
   const reserved = await reserveJimengTakeover(task, worker);
   if (!reserved.ok) return;
   const reservation = reserved.reservation;
-  const controller = jimengController(task);
-  const args = [
-    "-NoProfile",
-    "-ExecutionPolicy", "Bypass",
-    "-File", fileURLToPath(new URL("../scripts/jimeng-takeover-owned.ps1", import.meta.url)),
-    "-AttemptId", reservation.attemptId,
-    "-TakeoverScript", script,
-    "-JobId", jobId,
-    "-ControllerMode", controller.kind === "codex-agent" ? "Codex" : "DeepSeekCompatible",
-    ...(controller.kind === "codex-agent" ? ["-Model", JIMENG_CODEX_TAKEOVER_MODEL] : []),
-    "-KernelApi", internalApiBaseUrl,
-    "-CdpPort", String(worker.cdpPort),
-    "-WorkerSlot", worker.slot,
-    "-ProfileDir", worker.profileDir,
-  ];
-  const powershell = powershellExecutable("KERNEL_JIMENG_POWERSHELL");
-  const child = spawn(powershell, args, {
-    cwd: projectDir,
-    windowsHide: true,
-    stdio: ["pipe", "pipe", "pipe"],
-  });
   const prefix = `[即梦工作位 ${worker.slot} ${jobId}]`;
-  child.stdout?.on("data", (chunk) => console.log(prefix, String(chunk).trim()));
-  child.stderr?.on("data", (chunk) => console.error(prefix, String(chunk).trim()));
-  child.on("error", (error) => {
-    finishJimengTakeover(reservation, { exitCode: null, error: error.message });
-    console.error(`${prefix} 启动失败`, error);
-  });
-  child.on("close", (code) => {
-    console.log(`${prefix} 启动进程退出`, { code });
-    const finished = finishJimengTakeover(reservation, { exitCode: code });
-    if (finished) recordJimengWorkerHealth(worker, { status: code === 0 ? "ready" : "unknown",
-      detail: code === 0 ? "当前接管检查点完成" : `接管进程退出 ${code}；仅当前工作位退避，另一工作位继续`, retryAfterMs: 60_000 });
-  });
-  child.stdin.on("error", () => {}); // child may exit before the startup handshake completes
-  const binding = child.pid ? await bindJimengTakeoverProcess(reservation, child.pid) : null;
-  if (!binding?.ok) {
-    child.stdin.end();
-    child.kill(); // only this unstarted wrapper; never Chrome or an existing owner
-    finishJimengTakeover(reservation, { exitCode: null, error: binding && !binding.ok ? binding.reason : "没有取得子进程 ID" });
-    return;
-  }
-  child.stdin.end(binding.startupLine + "\n");
-  console.log(`${prefix} 已启动本机浏览器接管线程`, {
-    controller: controller.label,
-    model: controller.kind === "codex-agent" ? JIMENG_CODEX_TAKEOVER_MODEL : "deterministic-cdp",
-    workerSlot: worker.slot,
-    cdpPort: worker.cdpPort,
-    profileDir: worker.profileDir,
+  await launchReservedJimengTakeover(reservation, {
+    isCurrent: () => {
+      const latest = getJimengBrowserTask(jobId);
+      return Boolean(latest && latest.workerSlot === worker.slot && jimengTakeoverAction(latest));
+    },
+    spawn: () => {
+      const latest = getJimengBrowserTask(jobId);
+      if (!latest) throw new Error("原即梦任务不存在，未启动接管");
+      const controller = jimengController(latest);
+      const args = [
+        "-NoProfile",
+        "-ExecutionPolicy", "Bypass",
+        "-File", fileURLToPath(new URL("../scripts/jimeng-takeover-owned.ps1", import.meta.url)),
+        "-AttemptId", reservation.attemptId,
+        "-TakeoverScript", script,
+        "-JobId", jobId,
+        "-ControllerMode", controller.kind === "codex-agent" ? "Codex" : "DeepSeekCompatible",
+        ...(controller.kind === "codex-agent" ? ["-Model", JIMENG_CODEX_TAKEOVER_MODEL] : []),
+        "-KernelApi", internalApiBaseUrl,
+        "-CdpPort", String(worker.cdpPort),
+        "-WorkerSlot", worker.slot,
+        "-ProfileDir", worker.profileDir,
+      ];
+      const powershell = powershellExecutable("KERNEL_JIMENG_POWERSHELL");
+      return spawn(powershell, args, {
+        cwd: projectDir,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    },
+    onOutput: (text, stderr) => (stderr ? console.error : console.log)(prefix, text),
+    onError: error => console.error(`${prefix} 接管生命周期异常`, error),
+    onFinished: ({ exitCode, error }) => {
+      console.log(`${prefix} 接管进程结案`, { exitCode, error });
+      recordJimengWorkerHealth(worker, { status: exitCode === 0 ? "ready" : "unknown",
+        detail: exitCode === 0 ? "当前接管检查点完成" : "接管失败；仅当前工作位退避，另一工作位继续", retryAfterMs: 60_000 });
+    },
   });
 }
 
-let jimengPumpBusy = false;
-async function pumpJimengTakeovers(): Promise<void> {
-  if (!JIMENG_AUTO_TAKEOVER || jimengPumpBusy) return;
-  const configurationIssue = validateJimengTakeoverWorkers(JIMENG_WORKERS);
-  if (configurationIssue) { console.error("[即梦工作位]", configurationIssue); return; }
-  jimengPumpBusy = true;
-  try {
-  const active = listJimengBrowserTasks()
-    .filter((task) => !["completed", "failed", "cancelled", "awaiting_manual", "paused"].includes(task.state))
-    .filter((task) => !(task.state === "awaiting_confirmation" && task.confirmationDecision === "manual_required"))
-    .sort(compareJimengAutomationQueue);
-  const assigned = new Map<JimengWorkerSlot, JimengBrowserTask>();
-  const overflow: JimengBrowserTask[] = [];
-  const enabledSlots = new Set(JIMENG_WORKERS.map((worker) => worker.slot));
-
-  // 服务重启后优先恢复原工作位；重复/已停用的旧绑定重新进入空闲位分配。
-  for (const task of active) {
-    if (task.workerSlot && enabledSlots.has(task.workerSlot) && !assigned.has(task.workerSlot)) {
-      assigned.set(task.workerSlot, task);
-    } else {
-      overflow.push(task);
-    }
-  }
-  for (const worker of JIMENG_WORKERS) {
-    if (assigned.has(worker.slot)) continue;
-    const next = overflow.shift();
-    if (!next) break;
-    const persisted = assignJimengWorkerSlot(next.id, worker.slot);
-    if (persisted) assigned.set(worker.slot, persisted);
-  }
-
-  await Promise.all(JIMENG_WORKERS.map(async (worker) => {
-    const task = assigned.get(worker.slot);
-    if (!task || !jimengTakeoverEligible(task)) return;
-    await startJimengTakeover(task, worker);
-  }));
-  } catch (error) { console.error("[即梦接管] 调度失败", error); }
-  finally { jimengPumpBusy = false; }
+const jimengTakeoverPump = createJimengTakeoverPump({ workers: JIMENG_WORKERS,
+  list: listJimengBrowserTasks, get: getJimengBrowserTask, assign: assignJimengWorkerSlot,
+  start: startJimengTakeover, onError: (error, slot) => console.error("[即梦接管] 调度失败", { slot, error }) });
+function pumpJimengTakeovers(): void {
+  if (JIMENG_AUTO_TAKEOVER) jimengTakeoverPump.pump();
 }
 // 先异步核对 OS 进程出生时间，避免 PID 被复用时把失联 owner 当成仍在执行。
 // 核对失败时保守保留租约；各业务恢复器再按原任务证据处理，不批量重新付费提交。

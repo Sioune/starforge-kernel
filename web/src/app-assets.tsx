@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { startPolling } from "./polling.ts";
+import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
 import { assetStoryControls, assetStoryIssueFromError, type AssetStoryIssue } from "./asset-story-controls.ts";
 import { type AssetListItem } from "./api.ts";
 import { api, type AssetCandidate, type AssetCategory, type AssetItem, type Job, type AssetEvent, type Rejection } from "./api.ts";
@@ -31,7 +32,7 @@ export function AssetLibraryView({ dramaId, onDramaChange }: { dramaId: string; 
 
   const { data, error, reload } = useAsync(
     () => (dramaId ? api.assetPage(dramaId, { kind: kind || undefined, category: category || undefined, pending: onlyPending, q: search, cursor })
-      : Promise.resolve({ items: [] as AssetListItem[], nextCursor: null, filteredTotal: 0, totals: { total: 0, approved: 0 }, categories: [] as Array<{category:string;n:number}> })),
+      : Promise.resolve({ items: [] as AssetListItem[], nextCursor: null, filteredTotal: 0, filteredApproved: 0, totals: { total: 0, approved: 0 }, categories: [] as Array<{category:string;n:number}> })),
     [dramaId, kind, category, onlyPending, search, cursor],
   );
 
@@ -191,14 +192,17 @@ export function AssetLibraryView({ dramaId, onDramaChange }: { dramaId: string; 
 }
 
 export function EntityView({ kind, code, dramaId }: { kind: string; code: string; dramaId: string }) {
+  const scope = JSON.stringify([dramaId, kind, code]);
+  const [page, setPage] = useState<{ scope: string; cursor?: string; history: Array<string | undefined> }>({ scope, history: [] });
+  const cursor = page.scope === scope ? page.cursor : undefined;
   const { data, error } = useAsync(
-    () => (dramaId ? api.assetItems(dramaId, { kind }) : Promise.resolve({ items: [] as AssetItem[] })),
-    [dramaId, kind],
+    () => api.assetPage(dramaId, { kind, entityKey: code, cursor }),
+    [dramaId, kind, code, cursor],
   );
 
   const items = (data?.items ?? []).filter((i) => (i.entityCode || i.entityName) === code);
   const entityName = items[0]?.entityName ?? code;
-  const approved = items.filter((i) => i.status === "approved").length;
+  const total = data?.filteredTotal ?? 0, approved = data?.filteredApproved ?? 0;
   const entityCategory = items[0]?.category;
 
   return (
@@ -211,7 +215,7 @@ export function EntityView({ kind, code, dramaId }: { kind: string; code: string
       ]} />
       <h1>{entityName}</h1>
       <p className="sub">
-        {entityCategory ? `${categoryLabel(entityCategory)} · ` : ""}共 {items.length} 个条目 · 已批准 {approved} · 待处理 {items.length - approved}
+        {entityCategory ? `${categoryLabel(entityCategory)} · ` : ""}共 {total} 个条目 · 已批准 {approved} · 待处理 {total - approved}
       </p>
       <ErrorLine text={error} />
 
@@ -241,6 +245,17 @@ export function EntityView({ kind, code, dramaId }: { kind: string; code: string
           </a>
         ))}
       </div>
+      {total > 60 && <div className="row" style={{ justifyContent: "space-between", marginTop: 12 }}>
+        <span className="hint">每页最多 60 个条目 · 第 {(page.scope === scope ? page.history.length : 0) + 1} 页</span>
+        <div className="row">
+          <button disabled={page.scope !== scope || page.history.length === 0} onClick={() => setPage(current => ({
+            scope, cursor: current.history.at(-1), history: current.history.slice(0, -1),
+          }))}>上一页</button>
+          <button disabled={!data?.nextCursor} onClick={() => setPage(current => ({ scope, cursor: data!.nextCursor!,
+            history: [...(current.scope === scope ? current.history : []), cursor],
+          }))}>下一页</button>
+        </div>
+      </div>}
     </>
   );
 }
@@ -259,9 +274,17 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   const [aliasesText, setAliasesText] = useState("");
   const [distinctText, setDistinctText] = useState("");
   const [locksText, setLocksText] = useState("");
+  type DraftField = "prompt" | "negative" | "category" | "aliases" | "distinct" | "locks";
+  type BriefReads = { prompt: DraftReadToken<DraftField>; negative: DraftReadToken<DraftField> };
+  const draftFence = useMemo(() => createDraftReadFence<DraftField>(), [itemId]);
+  useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
+  const briefReads = useRef<BriefReads | null>(null);
+  const [deferredBrief, setDeferredBrief] = useState<{ prompt: string; negativePrompt: string } | null>(null);
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.asset-candidate.image", "image-codex-local");
   const [briefProfileId, setBriefProfileId] = useEnginePreference("kernel.engine.asset-brief.text", "text-codex-local");
   const [briefJob, setBriefJob] = useState<string | null>(null);
+  const briefReadOnly = useRef(false);
+  const [pendingBriefResult, setPendingBriefResult] = useState<string | null>(null);
   const [briefNote, setBriefNote] = useState("");
   const [busy, setBusy] = useState("");
   const [note, setNote] = useState("");
@@ -279,26 +302,26 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   const restoredBriefJob = useRef("");
 
   useEffect(() => {
-    if (data && loaded.current !== data.item.id) {
-      setPrompt(data.item.prompt);
-      setNegativePrompt(data.item.negativePrompt);
-      setAssetCategory(data.item.category);
+    if (data?.item.id === itemId && loaded.current !== itemId) {
+      if (draftFence.pristine("prompt")) setPrompt(data.item.prompt);
+      if (draftFence.pristine("negative")) setNegativePrompt(data.item.negativePrompt);
+      if (draftFence.pristine("category")) setAssetCategory(data.item.category);
       try {
         const continuity = (JSON.parse(data.item.specJson || "{}") as { continuity?: { aliases?: string[]; distinctFrom?: string[]; locks?: string[] } }).continuity;
-        setAliasesText(Array.isArray(continuity?.aliases) ? continuity.aliases.join("\n") : "");
-        setDistinctText(Array.isArray(continuity?.distinctFrom) ? continuity.distinctFrom.join("\n") : "");
-        setLocksText(Array.isArray(continuity?.locks) ? continuity.locks.join("\n") : "");
+        if (draftFence.pristine("aliases")) setAliasesText(Array.isArray(continuity?.aliases) ? continuity.aliases.join("\n") : "");
+        if (draftFence.pristine("distinct")) setDistinctText(Array.isArray(continuity?.distinctFrom) ? continuity.distinctFrom.join("\n") : "");
+        if (draftFence.pristine("locks")) setLocksText(Array.isArray(continuity?.locks) ? continuity.locks.join("\n") : "");
       } catch {
-        setAliasesText("");
-        setDistinctText("");
-        setLocksText("");
+        if (draftFence.pristine("aliases")) setAliasesText("");
+        if (draftFence.pristine("distinct")) setDistinctText("");
+        if (draftFence.pristine("locks")) setLocksText("");
       }
       setBriefJob(null);
       setBriefNote("");
       restoredBriefJob.current = "";
       loaded.current = data.item.id;
     }
-  }, [data]);
+  }, [data, itemId, draftFence]);
 
   const item = data?.item;
   const selectedImageProfile = (imageProfiles.data?.profiles ?? []).find((profile) => profile.id === imageProfileId);
@@ -313,16 +336,20 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   }, [item?.status, hasActiveJob, reload]);
 
   const save = async () => {
+    const submitted = draftFence.captureWrite(["prompt", "negative", "category"]);
     setBusy("save"); setLocalError(""); setNote("");
     try {
       await api.updateAssetItem(itemId, { prompt, negativePrompt, category: assetCategory });
-      setNote("已保存");
+      if (!draftFence.isOpen()) return;
+      setNote(draftFence.isCurrentWrite(submitted) ? "已保存"
+        : "已保存提交时的资产设定；保存期间的新修改已保留，尚未保存。");
       reload();
-    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(""); }
+    } catch (e) { if (draftFence.isOpen()) setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isOpen()) setBusy(""); }
   };
 
   const saveContinuity = async () => {
+    const submitted = draftFence.captureWrite(["aliases", "distinct", "locks"]);
     setBusy("continuity"); setLocalError(""); setNote("");
     try {
       await api.updateAssetContinuity(itemId, {
@@ -330,21 +357,35 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
         distinctFrom: distinctText.split(/\r?\n|[、，,]/u).map((value) => value.trim()).filter(Boolean),
         locks: locksText.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean),
       });
-      setNote("实体别名与跨镜固定属性已保存，后续挂载和生成将使用这些约束。");
+      if (!draftFence.isOpen()) return;
+      setNote(draftFence.isCurrentWrite(submitted)
+        ? "实体别名与跨镜固定属性已保存，后续挂载和生成将使用这些约束。"
+        : "已保存提交时的连续性契约；保存期间的新修改已保留，尚未保存。");
       reload();
-    } catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
-    finally { setBusy(""); }
+    } catch (e) { if (draftFence.isOpen()) setLocalError(e instanceof Error ? e.message : String(e)); }
+    finally { if (draftFence.isOpen()) setBusy(""); }
   };
 
-  const acceptBriefResult = useCallback((result: { prompt: string; negativePrompt: string }, message: string) => {
+  const acceptBriefResult = useCallback((result: { prompt: string; negativePrompt: string }, message: string, reads: BriefReads) => {
+    if (!draftFence.canApply(reads.prompt) || !draftFence.canApply(reads.negative)) {
+      setDeferredBrief(result);
+      setBriefNote("AI 设定已完成；当前手动修改已保留，可查看结果后自行载入。");
+      reload();
+      return;
+    }
+    draftFence.changed("prompt"); draftFence.changed("negative");
     setPrompt(result.prompt);
     setNegativePrompt(result.negativePrompt);
+    setDeferredBrief(null);
     setBriefNote(message);
     setNote("AI 资产设定已自动批准并回写，现在可以生成资产候选。");
     reload();
-  }, [reload]);
+  }, [reload, draftFence]);
 
   const designBrief = async () => {
+    briefReadOnly.current = false; setPendingBriefResult(null); setBriefJob(null);
+    const reads = { prompt: draftFence.capture("prompt", true), negative: draftFence.capture("negative", true) };
+    briefReads.current = reads;
     setBusy("brief"); setLocalError(""); setBriefNote("");
     try {
       const result = await api.designAssetBrief(itemId, briefProfileId || undefined);
@@ -356,6 +397,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
         acceptBriefResult(
           result.result,
           `「${result.result.profileLabel ?? "AI 引擎"}」已完成资产设定，并已按默认规则审批通过。`,
+          reads,
         );
       }
     } catch (e) {
@@ -368,10 +410,19 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   useEffect(() => {
     if (!briefJob) return;
     let active = true;
+    const readOnly = briefReadOnly.current;
+    const reads = briefReads.current ?? { prompt: draftFence.capture("prompt"), negative: draftFence.capture("negative") };
+    briefReads.current = reads;
     const poll = async () => {
       try {
-        const task = await api.assetBriefTask(itemId, briefJob);
+        const task = await api.assetBriefTask(itemId, briefJob, readOnly);
         if (!active) return;
+        if (task.status === "pending") {
+          setPendingBriefResult(task.job.id);
+          setBriefNote("原任务尚无当前版本的已处理结果。查看页面不会补做批准或重试；自动化由后台继续，手动任务可继续处理。");
+          return;
+        }
+        setPendingBriefResult(null);
         if (task.status === "queued" || task.status === "running") {
           setBriefNote(task.status === "queued" ? "资产设定任务正在排队。" : "AI 正在结合视觉母系统、相关分镜与上游资产完善设定。 ");
           return;
@@ -382,10 +433,15 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
           return;
         }
         setBriefJob(null);
+        if (task.status === "cancelled") {
+          setLocalError(""); setBriefNote("原任务已取消，不会自动恢复或重新提交。");
+          return;
+        }
         if (task.status === "succeeded" && task.result) {
           acceptBriefResult(
             task.result,
             `「${task.result.profileLabel ?? task.job.profileLabel}」已完成资产设定，并已自动批准回写。`,
+            reads,
           );
           return;
         }
@@ -398,30 +454,45 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
     };
     const stop = startPolling(poll, 2000);
     return () => { active = false; stop(); };
-  }, [briefJob, itemId, acceptBriefResult]);
+  }, [briefJob, itemId, acceptBriefResult, draftFence, pendingBriefResult]);
 
-  // 兼容历史“去审核”深链接：读取旧任务时后端会补做自动批准，
-  // 页面只恢复已批准结果，不再进入人工审核态。
+  // Historical links only observe. Advancing an unreconciled result requires
+  // an explicit command; opening a page cannot approve or retry old work.
   useEffect(() => {
-    if (!reviewJobId || !data?.item.id || restoredBriefJob.current === reviewJobId) return;
+    if (!reviewJobId || data?.item.id !== itemId || restoredBriefJob.current === reviewJobId) return;
     restoredBriefJob.current = reviewJobId;
     let active = true;
+    const reads = { prompt: draftFence.capture("prompt"), negative: draftFence.capture("negative") };
     setBriefNote("正在恢复资产设定任务…");
     setLocalError("");
 
-    api.assetBriefTask(itemId, reviewJobId)
+    api.assetBriefTask(itemId, reviewJobId, true)
       .then((task) => {
         if (!active) return;
+        if (task.status === "pending") {
+          briefReads.current = reads; briefReadOnly.current = true;
+          setBriefJob(task.job.id);
+          setPendingBriefResult(task.job.id);
+          setBriefNote("原任务尚无当前版本的已处理结果。查看页面不会补做批准或重试；自动化由后台继续，手动任务可继续处理。");
+          return;
+        }
         if (task.status === "queued" || task.status === "running" || task.status === "retrying") {
+          briefReads.current = reads;
+          briefReadOnly.current = true;
           setBriefJob(task.job.id);
           setBriefNote(task.note ?? "已恢复资产设定任务，正在等待最终结果。");
           return;
         }
         setBriefJob(null);
+        if (task.status === "cancelled") {
+          setLocalError(""); setBriefNote("原任务已取消，不会自动恢复或重新提交。");
+          return;
+        }
         if (task.status === "succeeded" && task.result) {
           acceptBriefResult(
             task.result,
             `已恢复「${task.result.profileLabel ?? task.job.profileLabel}」完成的资产设定；该设定已自动批准回写。`,
+            reads,
           );
           return;
         }
@@ -434,7 +505,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
       });
 
     return () => { active = false; };
-  }, [reviewJobId, data?.item.id, itemId, acceptBriefResult]);
+  }, [reviewJobId, data?.item.id, itemId, acceptBriefResult, draftFence]);
 
   const generate = async () => {
     setBusy("gen"); setLocalError(""); setNote(""); setStoryFailure(null);
@@ -622,11 +693,11 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
         </div>
         <p className="hint">别名只用于指认同一个实体，不会自动合并已有资产；疑似同义称呼若确实是不同人物，可在下方明确区分。固定属性会进入关键帧和视频生成约束及质检。</p>
         <label className="asset-prompt-field"><span>同一实体的其他称呼（每行一个；仅登记确定的别名，不是人工确认入口）</span>
-          <textarea value={aliasesText} onChange={(e) => setAliasesText(e.target.value)} placeholder="患者" /></label>
+          <textarea value={aliasesText} onChange={(e) => { draftFence.changed("aliases"); setAliasesText(e.target.value); }} placeholder="患者" /></label>
         <label className="asset-prompt-field"><span>明确不是同一实体（每行填另一资产的主名）</span>
-          <textarea value={distinctText} onChange={(e) => setDistinctText(e.target.value)} placeholder="灰肺病人" /></label>
+          <textarea value={distinctText} onChange={(e) => { draftFence.changed("distinct"); setDistinctText(e.target.value); }} placeholder="灰肺病人" /></label>
         <label className="asset-prompt-field"><span>不可随镜头漂移的属性（每行一条）</span>
-          <textarea value={locksText} onChange={(e) => setLocksText(e.target.value)}
+          <textarea value={locksText} onChange={(e) => { draftFence.changed("locks"); setLocksText(e.target.value); }}
             placeholder="剑全长约 90 厘米，剑身与剑柄比例 4:1；相对人物身高保持一致" /></label>
       </div>
 
@@ -659,6 +730,19 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
           </button>
         </section>
         {briefNote && <div className="prompt-write-note">{briefNote}</div>}
+        {pendingBriefResult && <button disabled={busy !== ""} onClick={() => {
+          briefReadOnly.current = false;
+          briefReads.current = { prompt: draftFence.capture("prompt"), negative: draftFence.capture("negative") };
+          setBriefJob(pendingBriefResult); setPendingBriefResult(null);
+        }}>继续处理原任务结果</button>}
+        {deferredBrief && <details className="prompt-write-note">
+          <summary>查看已完成的资产设定（未覆盖手动修改）</summary>
+          <textarea readOnly aria-label="待载入的资产设定" value={deferredBrief.prompt} />
+          <textarea readOnly aria-label="待载入的资产负向约束" value={deferredBrief.negativePrompt} />
+          <button onClick={() => acceptBriefResult(deferredBrief, "已按你的选择载入完成结果。", {
+            prompt: draftFence.capture("prompt", true), negative: draftFence.capture("negative", true),
+          })}>载入资产设定（替换当前输入）</button>
+        </details>}
         <div className="asset-generation-head">
           <div>
             <span className="prompt-engine-kicker">ASSET GENERATION</span>
@@ -709,7 +793,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
         </div>
         <label className="asset-category-editor">
           <span>三级分类</span>
-          <select value={assetCategory} onChange={(e) => setAssetCategory(e.target.value as AssetCategory)}>
+          <select value={assetCategory} onChange={(e) => { draftFence.changed("category"); setAssetCategory(e.target.value as AssetCategory); }}>
             {categoryOptionsFor(item.kind).map((value) => (
               <option key={value} value={value}>{ASSET_CATEGORY_META[value].label} · {ASSET_CATEGORY_META[value].description}</option>
             ))}
@@ -717,12 +801,12 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
         </label>
         <label className="asset-prompt-field">
           <span>正向生图提示词</span>
-          <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)}
+          <textarea value={prompt} onChange={(e) => { draftFence.changed("prompt"); setPrompt(e.target.value); }}
             placeholder="描述这个资产的外观：年龄、发型、服装、材质、光线…" />
         </label>
         <label className="asset-prompt-field">
           <span>负向约束</span>
-          <textarea className="asset-negative-prompt" value={negativePrompt} onChange={(e) => setNegativePrompt(e.target.value)}
+          <textarea className="asset-negative-prompt" value={negativePrompt} onChange={(e) => { draftFence.changed("negative"); setNegativePrompt(e.target.value); }}
             placeholder="需要排除的风格、元素、结构错误和不希望出现的内容…" />
         </label>
         {hasUnsavedDesign && (

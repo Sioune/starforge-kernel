@@ -10,9 +10,9 @@ process.env.KERNEL_BGM_DIR = join(directory, "bgm");
 process.env.KERNEL_DISTRIBUTION_POSTERS_DIR = join(directory, "posters");
 for (const key of ["KERNEL_BACKGROUND_AUTOMATION_ENABLED", "KERNEL_DISTRIBUTION_AUTOMATION_ENABLED", "KERNEL_JIMENG_AUTO_TAKEOVER"]) process.env[key] = "0";
 const { db, get, run, ASSET_DIR, projectAssetDir, toJson } = await import("../db.ts");
-const { createDrama, createEpisode, createShot, createShotAsset } = await import("../domain.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, selectAsset } = await import("../domain.ts");
 const { api } = await import("../api.ts");
-const { recapPlan } = await import("../assembly/recap.ts");
+const { queueRecapRender } = await import("../assembly/recap.ts");
 const { BGM_DIR } = await import("../assembly/feature-bgm.ts");
 const { performanceSnapshot } = await import("./metrics.ts");
 const { captureObservedProcess } = await import("../runtime/process-watchdog.ts");
@@ -39,11 +39,15 @@ function fixture() {
   run(`INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,status,output_path,srt_path,ass_path,created_at,updated_at)
     VALUES(?,?,?,'succeeded',?,?,?,?,?)`, subtitle, asm, render, file, file, file, at, at);
   for (const kind of ["recap", "preview"] as const) {
-    const plan = recapPlan(episode.id, kind); assert.ok(plan.ok);
-    const manifest = { version: 2, dramaId: drama.id, episodeId: episode.id, sourceEpisodeId: plan.source.id,
-      assetIds: plan.frames.map(f => f.asset_id), coverPath: plan.cover?.path ?? null };
-    run(`INSERT INTO assembly_recaps(id,drama_id,episode_id,kind,source_episode_id,status,source_manifest_json,output_path,created_at,updated_at)
-      VALUES(?,?,?,?,?,'succeeded',?,?,?,?)`, `rec_${n}_${kind}`, drama.id, episode.id, kind, plan.source.id, toJson(manifest), file, at, at);
+    const sourceShot = createShot({ episodeId: kind === "recap" ? previous.id : next.id, code: "SH001", title: "来源镜" });
+    const source = write(join(directory, String(n), `${kind}-source.png`));
+    const image = createShotAsset({ dramaId: drama.id, shotId: sourceShot.id, kind: "image", mime: "image/png",
+      path: source, bytes: content.length, sha256: `${n}-${kind}` });
+    selectAsset(sourceShot.id, image.id);
+    const queued = queueRecapRender(episode.id, kind, { coverMs: 0 });
+    assert.ok(queued.ok, JSON.stringify(queued));
+    // Test HTTP reads of an output independently of its unchanged source file.
+    run("UPDATE assembly_recaps SET status='succeeded',output_path=? WHERE id=?", file, queued.segment.id);
   }
   const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", path: file, mime: "video/mp4", bytes: content.length, sha256: `read${n}` });
   const evidence = write(join(ASSET_DIR, "assembly-director", asm, "analysis", "frame.jpg"));

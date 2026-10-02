@@ -41,6 +41,7 @@ import {
   saveAssemblySnapshot,
 } from "../assembly/assembly.ts";
 import { assemblyDirectorInputVersion, runSafeAssemblyDirector } from "../assembly/advisor.ts";
+import { assemblyRenderInputCurrent } from "../assembly/render-input-version.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
 import { getKeyframeImageQc, keyframeQcAccepted, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
@@ -58,12 +59,12 @@ import { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATE
   safetyPresentationGuard } from "../shots/image-safety-adaptation.ts";
 import { activeVideoFeedback, videoFeedbackContext, videoPromptReadiness, videoSourceSignature, videoStory } from "../shots/video-prompt-contract.ts";
 import { autoReviewAllowsProgress, skippedAutoReview, runAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
-import { keyframeRepairEvidence, requiresAssetCorrection, requiresShotReplan, structuredRepairContext, type ReviewRepairEvidence } from "../workflow/review-repair.ts";
+import { keyframeRepairEvidence, keyframeRequiresStrategyChange, requiresAssetCorrection, structuredRepairContext, type ReviewRepairEvidence } from "../workflow/review-repair.ts";
 import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
 import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts";
-import { mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
+import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
   mountedReconciliationAuditRequest, parseMountedReconciliation, parseMountedReconciliationAudit,
   applyMountedReconciliation, type MountedReconciliationContext, type MountedReconciliationReport } from "../assets/mounted-asset-reconciliation.ts";
 import { propAppearanceContext, propAppearanceCurrent, propAppearanceRequest, propAppearanceAuditRequest,
@@ -77,7 +78,7 @@ import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scen
 import { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, needsMountedEvidenceAudit, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
 import { parseStrategyAudit, strategyAuditRequest, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
-import { recoverVideoPromptJob, videoPromptTransportFailure, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
+import { recoverVideoPromptJob, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
 import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue, type RecoveryIssue } from "./recovery-policy.ts";
 import { fairShotOrder, shotDependencyWait } from "./shot-scheduler.ts";
 import { aggregateRetryLedger } from "./retry-ledger.ts";
@@ -87,6 +88,7 @@ import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } fr
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
   generateAssemblySubtitles,
+  assemblySubtitleRenderInputVersion,
   getAssemblySubtitleTrack,
   queueAssemblySubtitleRender,
 } from "../assembly/subtitles.ts";
@@ -187,6 +189,10 @@ type PipelineResumeAudit = {
 };
 type PipelineState = {
   shotSchedulerVersion?: 1;
+  /** Only an explicit episode resume may release this episode-owned cancellation. */
+  episodeCancellation?: { version: 1; runId: string; cancelledAt: string; previousStatus: "running" | "attention";
+    originalActiveJobId?: string | null };
+  episodeCancellationResume?: { runId: string; cancelledAt: string; resumedAt: string };
   shotCheckpointResume?: ShotCheckpointResumeOptions & { resumedAt: string; previousError: { code: string; message: string } | null };
   shotResumeFence?: ShotResumeFence;
   keyframeGateSignature?: string;
@@ -195,6 +201,7 @@ type PipelineState = {
   dependencyWait?: { shotId: string; reason: string };
   videoPromptRepairs?: Record<string, { sourceSignature: string; attempts: number; feedback: string }>;
   videoPromptWorkflows?: Record<string, { id: string; jobId?: string; phase: "writing" | "audit" | "saving" }>;
+  /** Read-only legacy cooldown; new failures use recoveryIssues, never this exhausted budget. */
   videoPromptTransportRetry?: { attempts: number; retryAt: string; code: string; message: string };
   activeAction?: string;
   activeTargetId?: string;
@@ -202,6 +209,7 @@ type PipelineState = {
   pendingVideoIdentityQcAssetId?: string;
   /** 原视频任务回收的持久化检查点，绝不用于重新提交生成。 */
   videoRecovery?: VideoRecoveryCheckpoint;
+  /** Read-only legacy cooldown; new selection failures use recoveryIssues. */
   videoSelectionRetryAt?: string;
   assetPhases?: Record<string, AssetPhase>;
   assetBriefFeedback?: Record<string, string>;
@@ -209,6 +217,8 @@ type PipelineState = {
   activeRecoveryKey?: string;
   propEvidenceAudits?: Record<string, { inputSignature: string; attempts: number; status: string }>;
   renderAttempts?: Partial<Record<"render-master" | "render-subtitles", number>>;
+  /** Persist failures per effective input; switching back cannot replenish a spent budget. */
+  subtitleRenderRetries?: { inputVersion: string; attemptsByInput: Record<string, number> };
   assemblyRepairVersions?: string[];
   /** Original run checkpoint: one real QC per changed input, never a generated replacement. */
   assemblyQcRecovery?: { inputVersion: string; checkedAt: string; status: "failed" | "rechecking" | "passed";
@@ -587,6 +597,8 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
       continue;
     }
     if (pipelineLaneById.has(current.id)) continue;
+    // A result/input change is not authorization to revive a cancelled checkpoint.
+    if (current.status === "cancelled") continue;
     const childState = pipelineState(current);
     const frontier = shotFrontier(parent, shot, childState);
     const signature = current.status === "attention" ? shotCheckpointSignature(shot) : undefined;
@@ -640,21 +652,24 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
   const gateWaiting = incomplete.filter((child) => child.stage === "keyframe-review" && child.status === "paused");
   const blocked = incomplete.filter((child) => child.status === "attention");
   const active = incomplete.filter((child) => child.status === "running");
+  const cancelled = incomplete.filter((child) => child.status === "cancelled");
   const gated = shouldStopAtKeyframeGate(pipelineConfig(parent).executionMode!, pipelineConfig(parent).runScope!);
   if (gated && gateWaiting.length === incomplete.length) {
     updatePipeline(parent, { status: "paused", stage: "keyframe-review", state: { ...state, completionTarget: "keyframes" },
       activeJobId: null, progress: BASE_PROGRESS["keyframe-review"], error: null, finishedAt: nowIso(),
       message: `阶段一完成：${shots.length} 镜关键帧成果已备齐；请人工确认全部优选后继续，尚未开始新的生视频。` });
   } else {
-    const hasIndependentWork = active.some((child) => child.stage !== "generate-keyframes" || Boolean(child.active_job_id)
+    const independent = active.filter((child) => child.stage !== "generate-keyframes" || Boolean(child.active_job_id)
       || !shotDependencyWait(child.stage, withReadContext(() => sceneRelation(child.scope_shot_id!)), false));
-    const allBlocked = blocked.length > 0 && !hasIndependentWork;
+    const dependencyWaiting = active.length - independent.length;
+    const allBlocked = (blocked.length > 0 || cancelled.length > 0) && !independent.length;
     const stage = incomplete.map((child) => child.stage).sort((a, b) => BASE_PROGRESS[a] - BASE_PROGRESS[b])[0];
     const firstError = blocked[0] ? fromJson<{ code: string; message: string } | null>(blocked[0].error_json, null) : null;
     const progress = children.reduce((sum, child) => sum + (child.status === "completed" ? BASE_PROGRESS["create-assembly"] : child.progress), 0) / children.length;
     updatePipeline(parent, { status: allBlocked ? "attention" : "running", stage, state, activeJobId: null, progress,
-      error: allBlocked ? firstError ?? { code: "SHOT_DEPENDENCIES_BLOCKED", message: "剩余镜头等待已隔离依赖；未跳过、未放行总装" } : null,
-      message: `${children.length - incomplete.length}/${children.length} 镜视频完成；${active.length} 镜独立推进，${blocked.length} 镜待修复，${gateWaiting.length} 镜等待整集关键帧确认。${allBlocked ? "可自动推进的镜头已处理，剩余真实阻断需修复后继续。" : "无依赖镜头可跨阶段并行；不跳过质量门禁。"}${incomplete.length === 1 ? ` ${incomplete[0].message}` : ""}` });
+      error: allBlocked ? firstError ?? (cancelled.length ? { code: "PIPELINE_CANCELLED_CHECKPOINTS", message: `${cancelled.length} 个有效分镜仍已取消；需明确恢复本集取消检查点，尚未派发生成任务` }
+        : { code: "SHOT_DEPENDENCIES_BLOCKED", message: "剩余镜头等待已隔离依赖；未跳过、未放行总装" }) : null,
+      message: `${gated ? `${children.filter(child => usableSelectedAsset(child.scope_shot_id!, "image")).length}/${children.length} 镜关键帧已优选` : `${children.length - incomplete.length}/${children.length} 镜视频完成`}；${independent.length} 镜独立推进，${dependencyWaiting} 镜等待前镜，${blocked.length} 镜待修复，${gateWaiting.length} 镜等待整集关键帧确认${cancelled.length ? `，${cancelled.length} 镜已取消` : ""}。${allBlocked ? "当前无可独立推进工作，请处理显示的阻断或取消状态。" : "按各镜原检查点推进，依赖等待和审核进展见逐镜任务。"}${incomplete.length === 1 ? ` ${incomplete[0].message}` : ""}` });
   }
   return rowForEpisode(parent.episode_id);
 }
@@ -668,7 +683,7 @@ function updatePipeline(row: PipelineRow, patch: {
   message?: string;
   error?: { code: string; message: string } | null;
   finishedAt?: string | null;
-}): void {
+}, ownerStatus: EpisodePipelineStatus = "running"): void {
   let state = patch.state ?? pipelineState(row);
   if (row.scope_shot_id && patch.status === "attention") {
     const shot = getShot(row.scope_shot_id);
@@ -697,7 +712,7 @@ function updatePipeline(row: PipelineRow, patch: {
             updated_at=?, finished_at=?
       WHERE id=? AND run_id=? AND status=?${row.scope_shot_id ? ` AND EXISTS (
         SELECT 1 FROM episode_pipelines p WHERE p.id=${table}.parent_pipeline_id
-          AND p.run_id=${table}.run_id AND p.status='running')` : ""}`,
+          AND p.run_id=${table}.run_id AND p.status=?)` : ""}`,
     patch.status ?? row.status,
     patch.stage ?? row.stage,
     toJson(state),
@@ -708,6 +723,7 @@ function updatePipeline(row: PipelineRow, patch: {
     nowIso(),
     patch.finishedAt === undefined ? row.finished_at : patch.finishedAt,
     row.id, row.run_id, row.status,
+    ...(row.scope_shot_id ? [ownerStatus] : []),
   );
   if (Number(written.changes) > 0) {
     const observed = reloadPipeline(row);
@@ -757,11 +773,17 @@ class PipelineApiError extends Error {
   constructor(code: string, message: string, retryable?: boolean) {
     super(message);
     this.code = code;
-    this.retryable = retryable;
+    this.retryable = typeof retryable === "boolean" ? retryable : undefined;
   }
 }
 
 const pipelineOperationContext = new AsyncLocalStorage<PipelineRow>();
+
+/** Keep unavailable audits distinct from valid content rejection. */
+function unavailableAuditError(review: AutoReviewResult, fallbackCode: string, fallbackMessage: string): PipelineApiError {
+  return new PipelineApiError(review.errorCode ?? fallbackCode,
+    review.skippedReason || review.feedback || fallbackMessage, review.retryable);
+}
 
 async function apiCall<T>(
   baseUrl: string,
@@ -802,13 +824,14 @@ async function apiCall<T>(
       `${method} ${path} 本机接口未返回完整 JSON（${response.status}）`);
   }) as {
     ok?: boolean;
-    error?: { code?: string; message?: string };
+    error?: { code?: string; message?: string; retryable?: boolean };
   } | null;
   if (!payload || typeof payload !== "object") throw new PipelineApiError("PIPELINE_API_INVALID_RESPONSE", `${method} ${path} 本机接口返回空结果`);
   if (!response.ok || payload?.ok === false) {
     throw new PipelineApiError(
       payload?.error?.code ?? `HTTP_${response.status}`,
       payload?.error?.message ?? `流水线请求失败（${response.status}）`,
+      payload?.error?.retryable,
     );
   }
   if (method !== "GET" && owner) {
@@ -912,7 +935,6 @@ function clearActiveState(row: PipelineRow, state: PipelineState): PipelineState
 
 const MAX_TARGET_RETRIES = 3;
 const MAX_VIDEO_PROMPT_REWRITES = 2;
-const MAX_VIDEO_PROMPT_TRANSPORT_RETRIES = 8;
 /** 同一轮流水线最多两次重新规划；每次必须真正改写四格输入才可再次付费生图。 */
 const MAX_KEYFRAME_AUTO_REPLANS = 2;
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
@@ -1009,7 +1031,7 @@ function currentKeyframeBlocks(state: PipelineState, shots: Shot[]): NonNullable
   const legacyShot = legacy && shots.find((shot) => shot.id === legacy.shotId);
   if (legacyShot && !usableSelectedAsset(legacyShot.id, "image")
     && legacy.remediationSignature === keyframeInputSignature(legacyShot)
-    && (legacy.consecutive >= 2 || ["空间关系", "状态演化"].includes(legacy.category) || requiresShotReplan(legacy.repairEvidence) || requiresAssetCorrection(legacy.repairEvidence))) {
+    && (legacy.consecutive >= 2 || keyframeRequiresStrategyChange(legacy.category, legacy.repairEvidence))) {
     blocks[legacyShot.id] ??= { ...keyframeBlock(legacyShot, legacy.category,
       `此前${legacy.category}硬门禁连续 ${legacy.consecutive} 次未通过；输入未实质变化，禁止重复付费生图。`),
       repairEvidence: legacy.repairEvidence, candidateAssetId: legacy.repairEvidence?.sourceAssetId, blockedAt: "legacy" };
@@ -1079,6 +1101,13 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
     // Transport/model execution failures did not produce a new creative plan. Re-run the
     // same text request after technical backoff without consuming another content attempt.
     const technicalError = active.technicalError ?? (execution?.job.status === "failed" ? execution.job.error : undefined);
+    // Legacy CODEX_RUN_FAILED receipts also represented permanent configuration errors.
+    // Recognize their existing configuration evidence before generic transport fallback.
+    // A guarded explicit resume supplies its own technicalError to replay the
+    // original text once after configuration repair; do not reinterpret that old message.
+    const configuration = !active.technicalError && technicalError ? codexConfigurationError(technicalError.message) : undefined;
+    if (technicalError && (configuration || ["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(technicalError.code)))
+      throw new PipelineApiError(configuration?.code ?? technicalError.code, configuration?.message ?? technicalError.message, false);
     if (execution && technicalError && isTransientTechnicalFailure(technicalError.code, technicalError.retryable)) {
       const issueKey = `replan:${active.shotId}`;
       const previous = state.recoveryIssues?.[issueKey];
@@ -1118,10 +1147,6 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
       return true;
     }
     if (execution?.job.status === "failed" && execution.job.error?.retryable === false) {
-      const configuration = codexConfigurationError(execution.job.error.message);
-      if (configuration || ["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(execution.job.error.code))
-        throw new PipelineApiError(configuration?.code ?? execution.job.error.code,
-          configuration?.message ?? execution.job.error.message, false);
       const key = `replan:${active.shotId}`;
       const issue = planRecoveryIssue({ key, runId: row.run_id, inputVersion: active.inputSignature,
         code: execution.job.error.code, message: execution.job.error.message, retryable: false }, state.recoveryIssues?.[key]);
@@ -1367,7 +1392,7 @@ type PipelineJob = {
   status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   progress?: number | null;
   output?: { assetId?: string | null } | null;
-  error?: { code?: string; message?: string } | null;
+  error?: { code?: string; message?: string; retryable?: boolean } | null;
 };
 
 /** A remote submission is a paid side effect. A local timeout does not prove that Jimeng failed. */
@@ -1413,7 +1438,12 @@ async function automaticallySelectVideo(baseUrl: string, row: PipelineRow, shot:
     await apiCall(baseUrl, "POST", `/api/shots/${shot.id}/assets/${assetId}/select`);
   } catch (error) {
     if (error instanceof PipelineApiError && error.code === "ASSET_REJECTED") throw error;
-    throw new PipelineApiError("VIDEO_RESULT_SELECTION_FAILED", error instanceof Error ? error.message : String(error));
+    // Selection is a local write against the original file, never a generation retry.
+    // Preserve the underlying failure classification instead of losing network errors
+    // in a generic wrapper that used to stop after three attempts.
+    throw new PipelineApiError("VIDEO_RESULT_SELECTION_FAILED", error instanceof PipelineApiError
+      ? `${error.code}：${error.message}` : String(error),
+      error instanceof PipelineApiError && isTransientTechnicalFailure(error.code, error.retryable));
   }
   const next = clearActiveState(row, pipelineState(latest));
   next.retryAttempts = { ...next.retryAttempts };
@@ -1433,7 +1463,8 @@ function ensureSucceededJob(job: PipelineJob): void {
     }
     const safetyRefusal = ["CODEX_IMAGE_FILE_MISSING", "CODEX_IMAGE_RUN_FAILED"].includes(job.error?.code ?? "")
       && isSelfHarmExecutionImageRefusal(job.error?.message ?? "");
-    throw new PipelineApiError(safetyRefusal ? "IMAGE_SAFETY_REFUSED" : job.error?.code ?? "PIPELINE_JOB_FAILED", job.error?.message ?? "后台任务失败");
+    throw new PipelineApiError(safetyRefusal ? "IMAGE_SAFETY_REFUSED" : job.error?.code ?? "PIPELINE_JOB_FAILED", job.error?.message ?? "后台任务失败",
+      safetyRefusal ? undefined : job.error?.retryable);
   }
 }
 
@@ -1593,14 +1624,11 @@ function auditEpisodeProgress(
           missing.push("同步最新优选视频到总装");
         } else {
           preserved.push("现有总装 EDL");
-          const assemblyUpdated = Date.parse(assembly!.updatedAt) || 0;
-          const currentEdlHash = createHash("sha256").update(assemblyRow.edl_json).digest("hex");
           const currentRenders = assembly!.renders.filter((render) =>
-            render.sourceEdlHash
-              ? render.sourceEdlHash === currentEdlHash
-              : (Date.parse(render.finishedAt ?? render.startedAt ?? render.createdAt) || 0) >= assemblyUpdated - 2_000
+            masterRenderVersionMatches(assemblyRow.id, render)
           );
-          const activeRender = currentRenders.find((render) => render.status === "queued" || render.status === "running");
+          // Even a stale active attempt must settle before a replacement can own the resources.
+          const activeRender = assembly!.renders.find((render) => render.status === "queued" || render.status === "running");
           const masterRender = currentRenders.find((render) =>
             render.status === "succeeded" && Boolean(render.outputPath && existsSync(render.outputPath))
           );
@@ -1733,7 +1761,7 @@ async function tickResplit(baseUrl: string, row: PipelineRow, config: EpisodePip
     return;
   }
   if (task.status !== "succeeded" || !task.plan) {
-    throw new PipelineApiError(task.error?.code ?? "RESPLIT_FAILED", task.error?.message ?? "拆镜没有返回可用方案");
+    throw new PipelineApiError(task.error?.code ?? "RESPLIT_FAILED", task.error?.message ?? "拆镜没有返回可用方案", task.error?.retryable);
   }
   const applied = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/resplit/apply`, {
     minSeconds: config.minSeconds,
@@ -1790,7 +1818,7 @@ async function tickMountCurrent(baseUrl: string, row: PipelineRow, config: Episo
     return;
   }
   if (task.status !== "succeeded" || !task.plan) {
-    throw new PipelineApiError(task.error?.code ?? "MOUNT_FAILED", task.error?.message ?? "资产分析没有返回可用方案");
+    throw new PipelineApiError(task.error?.code ?? "MOUNT_FAILED", task.error?.message ?? "资产分析没有返回可用方案", task.error?.retryable);
   }
   const applied = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/mount-assets/apply`, { plan: task.plan });
   advance(
@@ -1935,6 +1963,15 @@ function returnToAssetPreparation(row: PipelineRow, shot: Shot, itemIds: string[
     message: `${shot.code} 检测到 ${itemIds.length} 个已挂载资产未就绪，自动返回设定、候选生成和审核批准；补齐后继续原检查点，不提交本镜付费任务。` });
 }
 
+function startMountedIdentityInventory(row: PipelineRow, config: EpisodePipelineConfig, shots: Shot[]): boolean {
+  if (row.active_job_id || pipelineState(row).assetDiscovery) return false;
+  const shot = shots.find(candidate => !hasInFlightKeyframeWork(candidate.id)
+    && assetCoverageBasis(candidate.id) !== "current" && mountedIdentityInventoryNeeded(candidate.id));
+  if (!shot) return false;
+  startRuntimeAssetDiscovery(row, config, shot, "同类型已有挂载与未使用自动草稿并存，先完整清点身份再准备图片；不按名称相似自动合并", "inventory");
+  return true;
+}
+
 function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot, trigger: string, purpose: "repair" | "inventory" = "repair", candidateAssetId?: string): void {
   assertPipelineTextRoute(config);
   const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, getProfile(config.textProfileId)?.adapter === "codex-agent");
@@ -2054,7 +2091,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       : needsMountedEvidenceAudit(pending.input, pending.proposal)
         ? mountedEvidenceAuditRequest(pending.input, pending.proposal)
       : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!)
-    : assetDiscoveryRequest(pending.input);
+    : assetDiscoveryRequest(pending.input, receiptRequest.options?.assetDiscoveryPolicyVersion === 2 ? 2 : 1);
   if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
     || execution.request.options?.taskRole !== expectedRequest.options?.taskRole
     || (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
@@ -2204,6 +2241,22 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     return;
   }
   if (!report) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "缺少对应原步骤的报告，不应用其他输出", false);
+  // A legacy name-only refusal cannot reach the existing evidence audit because
+  // its entities list is empty. Reconsider once under the current proposal policy,
+  // preserving the old receipt. No aliases, mounts, QC or paid generation change.
+  // Current-policy refusals and independent audit denials are never reset here.
+  if (report.decision === "needs-decision" && !pending.proposal && !pending.reconciliation && !pending.appearance
+    && pending.input.purpose === "inventory" && pending.input.mounted?.length
+    && (receiptRequest.options?.assetDiscoveryPolicyVersion ?? 1) === 1) {
+    const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+      request: assetDiscoveryRequest(pending.input), retryOfJobId: execution.job.id,
+      idempotencyKey: `asset-discovery-policy-v2:${row.run_id}:${execution.job.id}` });
+    if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+    updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state, activeRecoveryKey: undefined,
+      assetDiscovery: { input: pending.input } },
+      message: `${shot.code} 旧名称疑义转入新版出场对应提案；随后独立核验，不登记全剧别名、不重复生图` });
+    return;
+  }
   const reports = { ...state.assetDiscoveryReports, [shot.id]: { inputSignature: pending.input.inputSignature,
     jobId: pending.reconciliation?.context.inventoryJobId ?? execution.job.id, report } };
   if (pending.reconciliation && reconciliationProposal) {
@@ -2227,6 +2280,20 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     try {
       const removed = applyMountedReconciliation(reconciliation.context, reconciliationProposal,
         reconciliation.proposalJobId!, execution.job.id);
+      if (reconciliation.context.version === 2) {
+        // An identity repair of a refused inventory is NOT full coverage. Rebuild
+        // the actual post-repair request and let the ordinary inventory/preparation
+        // gates decide what is still missing. Commit refs and this handoff together.
+        const input = assetDiscoveryInput(shot.id, pending.input.trigger, "inventory");
+        const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+          request: assetDiscoveryRequest(input), idempotencyKey: `mounted-reconciliation-inventory:${row.run_id}:${execution.job.id}` });
+        if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+        const remainingReports = { ...state.assetDiscoveryReports }; delete remainingReports[shot.id];
+        updatePipeline(row, { activeJobId: created.job.id, error: null,
+          state: { ...state, activeRecoveryKey: undefined, assetDiscovery: { input }, assetDiscoveryReports: remainingReports },
+          message: `${shot.code} 独立核验后整理 ${removed} 条重复引用，正在按实际挂载重新完整清点；尚未批准或生图` });
+        db.exec("RELEASE pipeline_mounted_reconciliation"); return;
+      }
       recordAssetCoverageBasis(shot.id, `mounted-reconciliation:${execution.job.id}`);
       updatePipeline(row, { activeJobId: null, error: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined,
         assetDiscoveryReports: { ...reports, [shot.id]: { inputSignature: pending.input.inputSignature,
@@ -2240,6 +2307,18 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", error instanceof Error ? error.message : String(error), false);
     }
     return;
+  }
+  if (report.decision === "needs-decision" && pending.input.purpose === "inventory"
+    && !pending.proposal && !pending.appearance) {
+    const context = mountedReconciliationContext(shot.id, report, execution.job.id);
+    if (context) {
+      const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+        request: mountedReconciliationRequest(context), idempotencyKey: `mounted-reconciliation:${row.run_id}:${context.signature}` });
+      if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+      updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state, assetDiscoveryReports: reports,
+        assetDiscovery: { ...pending, invalidJobId: undefined, outputRepair: undefined, reconciliation: { context } } },
+        message: `${shot.code} 清点疑义进入人物/道具局部身份分析；原挂载保留，未重复补建或生图` }); return;
+    }
   }
   if (needsMountedEvidenceAudit(currentInput, report) && !pending.proposal) {
     const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
@@ -2408,7 +2487,7 @@ async function auditShotPrompt(
       ].join("\n"),
   });
   if (target === "video" && review.status === "skipped") {
-    throw new PipelineApiError("VIDEO_PROMPT_AUDIT_UNAVAILABLE", review.skippedReason ?? "视频提示词审核暂不可用，未放行付费生成。");
+    throw unavailableAuditError(review, "VIDEO_PROMPT_AUDIT_UNAVAILABLE", "视频提示词审核暂不可用，未放行付费生成。");
   }
   return review;
 }
@@ -2436,9 +2515,10 @@ export async function auditAssetImage(config: EpisodePipelineConfig, item: NonNu
 }
 
 async function applyAssetBrief(baseUrl: string, itemId: string, result: any, review?: AutoReviewResult, feedbackSignature?: string): Promise<void> {
-  if (review && !autoReviewAllowsProgress(review, { allowPolicySkip: true }))
-    throw new PipelineApiError(review.status === "fail" ? "ASSET_BRIEF_REVIEW_FAILED" : "ASSET_AUDIT_UNAVAILABLE",
-      review.skippedReason || [review.feedback, ...review.issues].filter(Boolean).join("；"));
+  if (review && !autoReviewAllowsProgress(review, { allowPolicySkip: true })) {
+    if (review.status === "skipped") throw unavailableAuditError(review, "ASSET_AUDIT_UNAVAILABLE", "资产设定审核暂不可用，保留原设定重审");
+    throw new PipelineApiError("ASSET_BRIEF_REVIEW_FAILED", [review.feedback, ...review.issues].filter(Boolean).join("；"));
+  }
   const issue = assetBriefFeedbackIssue(itemId, feedbackSignature);
   if (issue) throw new PipelineApiError(issue.code, issue.message);
   const item = getAssetItem(itemId);
@@ -2462,6 +2542,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
   }
   const state = pipelineState(row);
   if (state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
+  if (startMountedIdentityInventory(row, config, pendingShots)) return;
   if (startPropAppearance(row, config, pendingShots)) return;
   const skipped = skippedTargetIds(state);
   const pendingIds = new Set(pendingShots.map((shot) => shot.id));
@@ -2569,7 +2650,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
       return;
     }
     if (task.status !== "succeeded" || !task.result) {
-      throw new PipelineApiError(task.error?.code ?? "ASSET_BRIEF_FAILED", task.error?.message ?? `「${target.title}」资产设定失败`);
+      throw new PipelineApiError(task.error?.code ?? "ASSET_BRIEF_FAILED", task.error?.message ?? `「${target.title}」资产设定失败`, task.error?.retryable);
     }
     await finishBrief(task.result, task.feedbackSignature);
     return;
@@ -2584,7 +2665,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
         if (!current || current.run_id !== row.run_id || current.status !== "running") return;
         if (review.status === "skipped" && !autoReviewAllowsProgress(review, {
           allowPolicySkip: config.autoReviewEnabled === false, allowCapabilitySkip: config.automationMode === "deepseek",
-        })) throw new PipelineApiError("ASSET_AUDIT_UNAVAILABLE", review.skippedReason ?? "资产图片审核暂不可用，保留原候选重审");
+        })) throw unavailableAuditError(review, "ASSET_AUDIT_UNAVAILABLE", "资产图片审核暂不可用，保留原候选重审");
         if (review.status === "fail") {
           const reason = [review.feedback, ...review.issues].filter(Boolean).join("；") || "自动审核未通过";
           await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/reject`, { assetId: existingCandidate.id, reason });
@@ -2619,7 +2700,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
     if (!current || current.run_id !== row.run_id || current.status !== "running") return;
     if (imageReview.status === "skipped" && !autoReviewAllowsProgress(imageReview, {
       allowPolicySkip: config.autoReviewEnabled === false, allowCapabilitySkip: config.automationMode === "deepseek",
-    })) throw new PipelineApiError("ASSET_AUDIT_UNAVAILABLE", imageReview.skippedReason ?? "资产图片审核暂不可用，保留原候选重审");
+    })) throw unavailableAuditError(imageReview, "ASSET_AUDIT_UNAVAILABLE", "资产图片审核暂不可用，保留原候选重审");
     if (imageReview.status === "fail") {
       const reason = [imageReview.feedback, ...imageReview.issues].filter(Boolean).join("；") || "自动审核未通过";
       await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/reject`, { assetId, reason });
@@ -2692,7 +2773,7 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
     const review = audit?.status === "completed" ? audit.review
       : await auditShotPrompt(config, current, "video", result.prompt, []);
     if (config.autoReviewEnabled !== false && review.status === "skipped") {
-      throw new PipelineApiError("VIDEO_PROMPT_AUDIT_UNAVAILABLE", review.skippedReason ?? "文字审核不可用，候选保留，未放行生视频");
+      throw unavailableAuditError(review, "VIDEO_PROMPT_AUDIT_UNAVAILABLE", "文字审核不可用，候选保留，未放行生视频");
     }
     if (source !== sourceOf(getShot(shot.id)!)) {
       updatePipeline(row, { activeJobId: null, state: clearActiveState(row, pipelineState(row)), message: `${shot.code} 审核期间依据变化，将按新版本重写` });
@@ -2754,7 +2835,7 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
       updatePipeline(row, { activeJobId: null, state: clearActiveState(row, state), message: `${shot.code} 依据变化，重新发起文字写作` });
       return;
     }
-    throw new PipelineApiError(task.error?.code ?? "PROMPT_FAILED", task.error?.message ?? "视频提示词没有返回可用结果");
+    throw new PipelineApiError(task.error?.code ?? "PROMPT_FAILED", task.error?.message ?? "视频提示词没有返回可用结果", task.error?.retryable);
   }
   await finish(task.result);
 }
@@ -2854,7 +2935,7 @@ async function tickPromptStage(
     return;
   }
   if (task.status !== "succeeded" || !task.result?.prompt) {
-    throw new PipelineApiError(task.error?.code ?? "PROMPT_FAILED", task.error?.message ?? `${shot.code} 提示词没有返回可用结果`);
+    throw new PipelineApiError(task.error?.code ?? "PROMPT_FAILED", task.error?.message ?? `${shot.code} 提示词没有返回可用结果`, task.error?.retryable);
   }
   const review = await auditShotPrompt(config, shot, target, task.result.prompt, task.result.panels ?? []);
   const finalPrompt = reviewedPrompt(task.result.prompt, review);
@@ -2984,6 +3065,7 @@ async function tickGenerationStage(
         updatePipeline(row, { message: `${dependencyShot.code} 原生图任务 ${original.id} 尚在途，等待原任务终态；不补图、不覆盖原任务` }); return;
       }
       const missing = listShotAssetRefs(dependencyShot.id).filter(ref => !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath));
+      if (startMountedIdentityInventory(row, config, [dependencyShot])) return;
       const repairable = repairableMountedAssets(dependencyShot);
       if (repairable.length) { returnToAssetPreparation(row, dependencyShot, repairable); return; }
       const episode = getEpisode(dependencyShot.episodeId);
@@ -3123,10 +3205,10 @@ async function tickGenerationStage(
     return;
   }
   if (capability === "image" && !row.active_job_id && state.keyframeHardFailure?.shotId === shot.id
-    && (state.keyframeHardFailure.consecutive >= 2 || ["空间关系", "状态演化"].includes(state.keyframeHardFailure.category)
-      || requiresShotReplan(state.keyframeHardFailure.repairEvidence))) {
+    && (state.keyframeHardFailure.consecutive >= 2
+      || keyframeRequiresStrategyChange(state.keyframeHardFailure.category, state.keyframeHardFailure.repairEvidence))) {
     if (state.keyframeHardFailure.remediationSignature === keyframeInputSignature(shot)) {
-       throw new PipelineApiError((["空间关系", "状态演化"].includes(state.keyframeHardFailure.category) || requiresShotReplan(state.keyframeHardFailure.repairEvidence))
+       throw new PipelineApiError(keyframeRequiresStrategyChange(state.keyframeHardFailure.category, state.keyframeHardFailure.repairEvidence)
         ? "KEYFRAME_STRATEGY_CHANGE_REQUIRED" : "KEYFRAME_REMEDIATION_REQUIRED",
         `${shot.code} ${state.keyframeHardFailure.category}硬错误已出现 ${state.keyframeHardFailure.consecutive} 次；分镜机位、关系参考或正式资产尚未实质改变，拒绝再次付费生图。仅追加自动质检文字不算策略改变。`);
     }
@@ -3180,6 +3262,7 @@ async function tickGenerationStage(
       }
     }
     if (capability === "image") {
+      if (startMountedIdentityInventory(row, config, [shot])) return;
       // Known mounted drafts already have a confirmed dependency. Prepare them
       // first; a full inventory receipt is still required before shot generation.
       const repairable = repairableMountedAssets(shot);
@@ -3399,7 +3482,7 @@ async function tickGenerationStage(
           ...pipelineState(row),
           keyframeHardFailure: { shotId: shot.id, category, consecutive, repairEvidence, remediationSignature: keyframeInputSignature(latestShot) },
         } });
-        const needsStrategyChange = requiresShotReplan(repairEvidence) || requiresAssetCorrection(repairEvidence) || category === "空间关系" || category === "状态演化";
+        const needsStrategyChange = keyframeRequiresStrategyChange(category, repairEvidence);
         throw new PipelineApiError(needsStrategyChange ? "KEYFRAME_STRATEGY_CHANGE_REQUIRED"
           : consecutive >= 2 ? "KEYFRAME_REPEAT_HARD_GATE" : "KEYFRAME_IMAGE_REVIEW_FAILED",
           `${shot.code} 关键帧总图${category}硬门禁连续 ${consecutive} 次未通过；${needsStrategyChange || consecutive >= 2
@@ -3887,6 +3970,7 @@ async function tickAssemblyPackage(row: PipelineRow): Promise<void> {
 
   let packaging = state.packaging;
   if (!packaging) throw new PipelineApiError("ASSEMBLY_PACKAGE_STATE_MISSING", "总装包装状态没有正确保存");
+  if (refreshChangedPackaging(row, state)) return;
   const pending: string[] = [];
   const failed: string[] = [];
   for (const [kind, id] of Object.entries(packaging.segmentIds) as [RecapKind, string][]) {
@@ -3923,7 +4007,33 @@ async function tickAssemblyPackage(row: PipelineRow): Promise<void> {
 function masterRenderVersionMatches(assemblyId: string, render: ReturnType<typeof getAssemblyRender>): boolean {
   const source = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", assemblyId);
   return Boolean(source && render?.assemblyId === assemblyId && render.sourceEdlHash
-    && render.sourceEdlHash === createHash("sha256").update(source.edl_json).digest("hex"));
+    && render.sourceEdlHash === createHash("sha256").update(source.edl_json).digest("hex")
+    && assemblyRenderInputCurrent(assemblyId, render.sourceInputVersion));
+}
+
+/** Refresh only enabled, provably outdated local packaging. No model generation,
+ * no silent removal of selected packaging, and no revival of cancelled work. */
+function refreshChangedPackaging(row: PipelineRow, state: PipelineState): boolean {
+  if (!state.assemblyId) return false;
+  const flags = get<{ include_recap: number; include_preview: number }>(
+    "SELECT include_recap,include_preview FROM assemblies WHERE id=?", state.assemblyId);
+  let waiting = false;
+  for (const kind of ["recap", "preview"] as const) {
+    if (!(kind === "recap" ? flags?.include_recap : flags?.include_preview)) continue;
+    const segment = getRecapSegment(row.episode_id, kind);
+    if (!segment) continue;
+    if (["paused", "cancelled"].includes(segment.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
+      "片头片尾已暂停或取消，不能因输入换版自动恢复");
+    if (["queued", "running"].includes(segment.status)) { waiting = true; continue; }
+    const changed = (segment.status === "succeeded" && segment.stale)
+      || (segment.status === "failed" && segment.error?.message.includes("ASSEMBLY_INPUT_CHANGED"));
+    if (!changed) continue;
+    const queued = queueRecapRender(row.episode_id, kind);
+    if (!queued.ok) throw new PipelineApiError("ASSEMBLY_PACKAGE_INPUT_BLOCKED", queued.error);
+    waiting = true;
+  }
+  if (waiting) updatePipeline(row, { message: "等待当前版本的前情回顾/下集预告；过期包装已按最新输入重排，不重复生成分镜" });
+  return waiting;
 }
 
 function currentMasterReady(state: PipelineState): boolean {
@@ -4009,11 +4119,18 @@ async function tickGenerateSubtitles(row: PipelineRow): Promise<void> {
   const assemblyId = state.assemblyId;
   if (subtitleRecoveryBlocked(row, state)) return;
   if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
+  if (refreshChangedPackaging(row, state)) return;
   const existing = getAssemblySubtitleTrack(assemblyId);
   if (existing && existing.sourceRenderId === state.masterRenderId && !existing.stale) {
     state = { ...state, subtitleTrackId: existing.id };
     updatePipeline(row, { state, message: `已恢复字幕轨 ${existing.id}` });
   } else {
+    // Before overwriting a legacy track, bind its old counter to the old effective
+    // inputs. The new source/text then starts its own budget, not the spent old one.
+    if (existing && !state.subtitleRenderRetries) {
+      const oldVersion = assemblySubtitleRenderInputVersion(assemblyId);
+      if (oldVersion) state = subtitleRetryState(state, oldVersion);
+    }
     const generated = generateAssemblySubtitles(assemblyId, state.masterRenderId);
     if (!generated.ok) throw new PipelineApiError("SUBTITLE_GENERATE_BLOCKED", generated.error);
     state = { ...state, subtitleTrackId: generated.track.id };
@@ -4026,29 +4143,82 @@ async function tickGenerateSubtitles(row: PipelineRow): Promise<void> {
   advance(row, "render-subtitles", `字幕底稿已就绪，共 ${track.cues.length} 条；准备生成字幕成片`, state);
 }
 
+function subtitleRetryState(state: PipelineState, inputVersion: string): PipelineState {
+  const prior = state.subtitleRenderRetries;
+  const attempts = prior ? prior.attemptsByInput[inputVersion] ?? 0 : state.renderAttempts?.["render-subtitles"] ?? 0;
+  return { ...state, renderAttempts: { ...state.renderAttempts, "render-subtitles": attempts },
+    subtitleRenderRetries: { inputVersion, attemptsByInput: { ...prior?.attemptsByInput, [inputVersion]: attempts } } };
+}
+
+let subtitleRetryScanAfterId = "";
+/** Input fixes may wake an automatic exhausted burn, never an explicit cancellation.
+ * Only bounded local reads run here; rendering still uses the fair media lane. */
+function reconcileSubtitleRetryAttention(): void {
+  const batch = (after: string, limit: number, through?: string) => all<PipelineRow>(`SELECT * FROM episode_pipelines
+    WHERE status='attention' AND stage='render-subtitles' AND active_job_id IS NULL AND json_valid(error_json)
+      AND json_extract(error_json,'$.code')='RENDER_RETRY_EXHAUSTED' AND id>?
+      ${through === undefined ? "" : "AND id<=?"} ORDER BY id LIMIT ?`,
+    ...(through === undefined ? [after, limit] : [after, through, limit]));
+  const cursor = subtitleRetryScanAfterId, rows = batch(cursor, 16);
+  if (rows.length < 16 && cursor) rows.push(...batch("", 16 - rows.length, cursor));
+  subtitleRetryScanAfterId = rows.at(-1)?.id ?? "";
+  for (const row of rows) {
+    if (pipelineLaneById.has(row.id)) continue;
+    const state = pipelineState(row), prior = state.subtitleRenderRetries;
+    if (!prior || !state.assemblyId || state.episodeCancellation?.runId === row.run_id) continue;
+    const track = get<{ id: string; status: string; episode_id: string }>(`SELECT s.id,s.status,a.episode_id
+      FROM assembly_subtitle_tracks s JOIN assemblies a ON a.id=s.assembly_id WHERE s.assembly_id=?`, state.assemblyId);
+    if (!track || track.id !== state.subtitleTrackId || track.episode_id !== row.episode_id
+      || ["paused", "cancelled", "queued", "running"].includes(track.status)) continue;
+    const master = state.masterRenderId ? getAssemblyRender(state.masterRenderId) : undefined;
+    if (!master || master.assemblyId !== state.assemblyId || ["paused", "cancelled"].includes(master.status)) continue;
+    let version: string | undefined;
+    try { version = assemblySubtitleRenderInputVersion(state.assemblyId); }
+    catch { continue; } // A missing/invalid packaging dependency is not a repaired input.
+    if (!version || version === prior.inputVersion || (prior.attemptsByInput[version] ?? 0) >= MAX_TARGET_RETRIES) continue;
+    updatePipeline(row, { status: "running", finishedAt: null,
+      message: "检测到字幕/母版或包装输入已实际修正，接回原渲染检查点；保留各版本失败次数，不重新生成分镜" });
+  }
+}
+
 async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
   reconcileMediaQueueOwners("subtitle-render", row.id);
-  const state = pipelineState(row);
+  let state = pipelineState(row);
   if (!state.assemblyId || !state.subtitleTrackId) {
     throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "流水线缺少字幕轨编号");
   }
+  const assemblyId = state.assemblyId;
   if (subtitleRecoveryBlocked(row, state)) return;
   if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
+  if (refreshChangedPackaging(row, state)) return;
   let track = getAssemblySubtitleTrack(state.assemblyId);
   if (!track || track.id !== state.subtitleTrackId) throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "字幕轨不存在");
   if (["paused", "cancelled"].includes(track.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
     "字幕任务仍受原流水线暂停/取消约束，未消费失败重试次数；请核对原任务所属运行");
   if (track.stale) throw new PipelineApiError("SUBTITLE_TRACK_STALE", "总装 EDL 已变化，字幕轨需要重新生成");
-  if (track.status === "draft" || track.status === "failed") {
+  if (track.status === "draft" || track.status === "failed" || (track.status === "succeeded" && track.renderStale)) {
+    const inputVersion = assemblySubtitleRenderInputVersion(state.assemblyId);
+    if (!inputVersion) throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "字幕有效输入不存在");
+    const previouslyQueued = state.subtitleRenderRetries
+      ? Object.hasOwn(state.subtitleRenderRetries.attemptsByInput, inputVersion)
+      : (state.renderAttempts?.["render-subtitles"] ?? 0) > 0;
+    state = subtitleRetryState(state, inputVersion);
+    // Persist even on exhaustion so a later actual repair can be distinguished
+    // from saving the same draft or merely restarting this process.
     const attempts = state.renderAttempts?.["render-subtitles"] ?? 0;
-    if (track.status === "failed" && attempts >= MAX_TARGET_RETRIES) throw new PipelineApiError("RENDER_RETRY_EXHAUSTED",
-      `字幕成片已实际重试 ${attempts} 次仍失败，保留字幕与失败原因：${track.error?.message ?? "渲染失败"}`);
-    const retrying = track.status === "failed";
-    const queued = queueAssemblySubtitleRender(state.assemblyId);
+    if (attempts >= MAX_TARGET_RETRIES) {
+      updatePipeline(row, { state });
+      throw new PipelineApiError("RENDER_RETRY_EXHAUSTED",
+        `字幕成片已实际重试 ${attempts} 次仍失败，保留字幕与失败原因：${track.error?.message ?? "渲染失败"}`);
+    }
+    const retrying = track.status === "failed" || previouslyQueued;
+    const queued = queueAssemblySubtitleRender(assemblyId);
     if (!queued.ok) throw new PipelineApiError("SUBTITLE_RENDER_BLOCKED", queued.error);
     track = queued.track;
+    const nextAttempts = attempts + (retrying ? 1 : 0);
     updatePipeline(row, { state: { ...state, renderAttempts: { ...state.renderAttempts,
-      "render-subtitles": attempts + (retrying ? 1 : 0) } },
+      "render-subtitles": nextAttempts }, subtitleRenderRetries: { inputVersion,
+        attemptsByInput: { ...state.subtitleRenderRetries!.attemptsByInput, [inputVersion]: nextAttempts } } },
       message: `字幕成片已进入渲染队列：${track.id}${retrying ? `（重试 ${attempts + 1}/${MAX_TARGET_RETRIES}）` : ""}` });
     return;
   }
@@ -4077,7 +4247,12 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   const master = getAssemblyRender(state.masterRenderId);
   const subtitle = getAssemblySubtitleTrack(state.assemblyId);
   if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
+  if (refreshChangedPackaging(row, state)) return;
   const masterReady = master?.status === "succeeded" && Boolean(master.outputPath);
+  if (subtitle?.status === "succeeded" && subtitle.renderStale && !subtitle.stale) {
+    advance(row, "render-subtitles", "字幕或包装输入已更新，保留字幕稿并重做当前成片；不重复生成分镜", state);
+    return;
+  }
   const subtitleReady = subtitle?.id === state.subtitleTrackId && subtitle.status === "succeeded" && subtitle.files.video;
   const subtitleStale = subtitle?.stale ?? true;
   if (!assembly || !assembly.qc?.ok || !masterReady || !subtitleReady || subtitleStale) {
@@ -4326,10 +4501,19 @@ export function pauseEpisodePipeline(episodeId: string): ReturnType<typeof getEp
 export function cancelEpisodePipeline(episodeId: string): ReturnType<typeof getEpisodePipeline> {
   const row = rowForEpisode(episodeId);
   if (!row) return null;
+  db.exec("SAVEPOINT episode_cancel");
+  try {
   if (row.active_job_id) cancelQueuedJob(row.active_job_id);
   for (const child of shotRows(row)) {
     // Shared asset preparation belongs to all referencing episodes, not the cancelling one.
     if (child.active_job_id && child.stage !== "prepare-assets") cancelQueuedJob(child.active_job_id);
+    if (child.status === "running" || child.status === "attention") {
+      const cancelledAt = nowIso();
+      updatePipeline(child, { status: "cancelled", finishedAt: cancelledAt,
+        state: { ...pipelineState(child), episodeCancellation: { version: 1, runId: row.run_id,
+          cancelledAt, previousStatus: child.status, originalActiveJobId: child.active_job_id } },
+        message: "本镜随整集取消，原任务、成果和修复预算保留；明确重启本集后从原检查点复核" }, row.status);
+    }
   }
   updatePipeline(row, {
     status: "cancelled",
@@ -4339,6 +4523,8 @@ export function cancelEpisodePipeline(episodeId: string): ReturnType<typeof getE
     finishedAt: nowIso(),
   });
   reconcileMediaQueueOwners(undefined, row.id);
+  db.exec("RELEASE episode_cancel");
+  } catch (error) { db.exec("ROLLBACK TO episode_cancel; RELEASE episode_cancel"); throw error; }
   return getEpisodePipeline(episodeId);
 }
 
@@ -4529,6 +4715,36 @@ function restoreLegacyReplanForResume(row: PipelineRow, state: PipelineState, pr
   return state;
 }
 
+/** A proved configuration failure has no text result to collect. An explicit
+ * resume may replay that exact owned analysis, preserving all content budgets. */
+function restoreAssetDiscoveryConfigurationForResume(row: PipelineRow, state: PipelineState,
+  config: EpisodePipelineConfig): PipelineState {
+  if (row.status !== "attention" || !state.assetDiscovery || state.keyframeRemediationJob
+    || state.activeAction !== "asset-discovery" || !row.active_job_id) return state;
+  const execution = getJobExecution(row.active_job_id);
+  const pending = state.assetDiscovery, shot = getShot(pending.input.shotId);
+  const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  const receipt = get<{ output_json: string | null }>("SELECT output_json FROM jobs WHERE id=?", row.active_job_id);
+  if (!execution || execution.job.status !== "failed" || execution.job.capability !== "text"
+    || execution.job.targetType !== "shot" || execution.job.targetId !== pending.input.shotId
+    || !shot || shot.episodeId !== row.episode_id || (row.scope_shot_id && row.scope_shot_id !== shot.id)
+    || ![config.textProfileId, reviewProfileFor(config, true)].includes(execution.job.profileId)
+    || !execution.job.error || !codexConfigurationError(execution.job.error.message)
+    || !receipt || (receipt.output_json !== null && !["", "null"].includes(receipt.output_json.trim()))
+    || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
+    || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)) return state;
+  const current = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
+    pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable);
+  if (current.inputSignature !== pending.input.inputSignature
+    || (pending.reconciliation && !mountedReconciliationCurrent(pending.reconciliation.context))
+    || (pending.appearance && !propAppearanceCurrent(pending.appearance.context))) return state;
+  const key = `configuration-text:${execution.job.id}`;
+  const issue = planRecoveryIssue({ key, runId: row.run_id, inputVersion: current.inputSignature,
+    code: "TEXT_CONFIGURATION_RESUME", retryable: true, message: execution.job.error.message }, state.recoveryIssues?.[key]);
+  return { ...state, activeRecoveryKey: key, recoveryIssues: { ...state.recoveryIssues,
+    [key]: { ...issue, nextCheckAt: nowIso() } } };
+}
+
 /** Explicitly resume one current attention checkpoint. No episode rescan,
  * configuration replacement, budget reset, selection or task creation. */
 export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions) {
@@ -4568,7 +4784,7 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
       message: `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` } : {}),
       state: { ...parentState, shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [...allowed].sort() } } });
     updatePipeline(child, { status: "running", finishedAt: null, error: null,
-      state: { ...state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
+      state: { ...restoreAssetDiscoveryConfigurationForResume(child, state, pipelineConfig(parent)), shotCheckpointResume: { ...options, resumedAt: nowIso(),
         previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
       message: "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
     const written = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
@@ -4583,6 +4799,15 @@ export function resumeEpisodePipeline(
   episodeId: string,
   options: EpisodePipelineResumeOptions = {},
 ): ReturnType<typeof getEpisodePipeline> {
+  db.exec("SAVEPOINT episode_resume");
+  try {
+    const result = resumeEpisodePipelineWork(episodeId, options);
+    db.exec("RELEASE episode_resume");
+    return result;
+  } catch (error) { db.exec("ROLLBACK TO episode_resume; RELEASE episode_resume"); throw error; }
+}
+
+function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineResumeOptions): ReturnType<typeof getEpisodePipeline> {
   const row = rowForEpisode(episodeId);
   if (!row) return null;
   if (pipelineLaneById.has(row.id) || shotRows(row).some((child) => pipelineLaneById.has(child.id))) throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY",
@@ -4647,7 +4872,7 @@ export function resumeEpisodePipeline(
   }
   run("UPDATE episode_pipelines SET config_json=?, updated_at=? WHERE id=? AND run_id=? AND status=?",
     toJson(nextConfig), nowIso(), row.id, row.run_id, row.status);
-  let state = pipelineState(row);
+  let state = restoreAssetDiscoveryConfigurationForResume(row, pipelineState(row), nextConfig);
   if (state.shotSchedulerVersion !== 1) {
     const restored = restoreLegacyReplanForResume(row, state, nextConfig.textProfileId);
     if (restored !== state) {
@@ -4671,10 +4896,23 @@ export function resumeEpisodePipeline(
       message: reconciledMessage || "已按最新通道恢复各镜原检查点；已提交任务只回收，未通过镜头不计完成" });
     const resumed = rowForEpisode(episodeId)!;
     for (const child of shotRows(resumed)) {
+      const shot = child.scope_shot_id ? getShot(child.scope_shot_id) : undefined;
+      if (!shot || shot.episodeId !== episodeId) continue; // deleted/replaced checkpoints remain tombstones
       const initialChildState = pipelineState(child);
-      let childState = restoreLegacyReplanForResume(child, initialChildState, nextConfig.textProfileId);
+      const cancellation = initialChildState.episodeCancellation;
+      const restoreCancellation = child.status === "cancelled" && cancellation?.version === 1
+        && cancellation.runId === resumed.run_id && ["running", "attention"].includes(cancellation.previousStatus);
+      if (child.status === "cancelled" && !restoreCancellation) continue;
+      let childState = restoreAssetDiscoveryConfigurationForResume(child,
+        restoreLegacyReplanForResume(child, initialChildState, nextConfig.textProfileId), nextConfig);
       let jobId = child.active_job_id;
-      if (childState !== initialChildState) jobId = childState.keyframeRemediationJob!.jobId;
+      if (restoreCancellation && !jobId && cancellation?.originalActiveJobId) {
+        const originalJob = getJobExecution(cancellation.originalActiveJobId)?.job;
+        if (originalJob && ((originalJob.targetType === "shot" && originalJob.targetId === shot.id)
+          || (originalJob.targetType === "asset-item" && listShotAssetRefs(shot.id).some(ref => ref.itemId === originalJob.targetId))))
+          jobId = originalJob.id; // original receipt, including a cancelled call; never requeue it here
+      }
+      if (childState !== initialChildState && childState.keyframeRemediationJob) jobId = childState.keyframeRemediationJob.jobId;
       if (jobId && superseded.includes(jobId)) {
         jobId = null;
         childState = { ...clearActiveState(child, childState), assetDiscovery: undefined };
@@ -4687,8 +4925,18 @@ export function resumeEpisodePipeline(
           [issue.key]: { ...issue, nextCheckAt: nowIso() } } };
       }
       run("UPDATE episode_shot_pipelines SET config_json=? WHERE id=? AND run_id=?", toJson(nextConfig), child.id, child.run_id);
-      if (child.status === "attention") updatePipeline(child, { status: "running", state: childState, activeJobId: jobId, error: null,
-        message: "用户续跑：保留本镜内容修复预算与原任务，从检查点复核" });
+      if (restoreCancellation) {
+        childState = { ...childState, episodeCancellation: undefined,
+          episodeCancellationResume: { runId: resumed.run_id, cancelledAt: cancellation!.cancelledAt, resumedAt: nowIso() } };
+        const frontier = shotFrontier(resumed, shot, childState);
+        // Keep an unfinished repair in its original phase; concrete completed results may move ahead.
+        const stage = ["keyframe-review", "create-assembly"].includes(frontier) ? frontier : child.stage;
+        const status = stage === "create-assembly" ? "completed" : stage === "keyframe-review" ? "paused" : "running";
+        updatePipeline(child, { status, stage, state: childState, activeJobId: jobId, error: null,
+          finishedAt: status === "completed" ? nowIso() : null,
+          message: "用户重启本集：已恢复整集取消的原检查点，保留成果、原回执和质量修复预算" });
+      } else if (child.status === "attention") updatePipeline(child, { status: "running", state: childState, activeJobId: jobId, error: null,
+        finishedAt: null, message: "用户续跑：保留本镜内容修复预算与原任务，从检查点复核" });
       else if (jobId !== child.active_job_id || childState !== initialChildState)
         updatePipeline(child, { state: childState, activeJobId: jobId });
     }
@@ -4786,6 +5034,7 @@ export function resumeEpisodePipeline(
     recoveryIssues: state.recoveryIssues,
     propEvidenceAudits: state.propEvidenceAudits,
     renderAttempts: state.renderAttempts,
+    subtitleRenderRetries: state.subtitleRenderRetries,
     assemblyRepairVersions: state.assemblyRepairVersions,
     keyframeEvidenceMigrations: state.keyframeEvidenceMigrations,
     keyframeBlocks: preservedBlocks, keyframeCandidates: state.keyframeCandidates,
@@ -5038,6 +5287,9 @@ export type PipelineExecutionItem = {
   skippedCount: number;
   error: { code: string; message: string } | null;
   updatedAt: string;
+  checkpoints?: Array<{ id: string; shotCode: string; status: EpisodePipelineStatus; stage: EpisodePipelineStage;
+    stageLabel: string; lane: PipelineLane; laneLabel: string; progress: number; message: string;
+    activeJobId: string | null; error: { code: string; message: string } | null; updatedAt: string }>;
 };
 
 const PIPELINE_LANES: PipelineLane[] = ["planning", "assets", "prompt", "image", "video", "assembly"];
@@ -5067,6 +5319,16 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
     const drama = episode ? getDrama(episode.dramaId) : undefined;
     const state = pipelineState(row);
     const lane = pipelineLaneForStage(row.stage);
+    const validShotIds = new Set(state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage)
+      ? listShots(row.episode_id).map(shot => shot.id) : []);
+    const checkpoints = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row)
+      .filter(child => validShotIds.has(child.scope_shot_id!) && ["running", "paused", "attention"].includes(child.status))
+      .map(child => ({ id: child.id, shotCode: getShot(child.scope_shot_id!)!.code,
+        status: row.status === "paused" ? "paused" as const : row.status === "attention" && child.status === "running" ? "attention" as const : child.status, stage: child.stage,
+        stageLabel: STAGE_LABELS[child.stage], lane: pipelineLaneForStage(child.stage), laneLabel: PIPELINE_LANE_LABELS[pipelineLaneForStage(child.stage)],
+        progress: child.progress, message: row.status === "paused" ? `整集已暂停；${child.message}`
+          : row.status === "attention" && child.status === "running" ? `整集等待处理；${child.message}` : child.message, activeJobId: child.active_job_id,
+        error: fromJson<{ code: string; message: string } | null>(child.error_json, null), updatedAt: child.updated_at })) : [];
     if (row.status === "running") {
       const nodes = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row).filter((child) => child.status === "running"
         && shotResumeScopeAllows(state, row.run_id, child.id)) : [row];
@@ -5095,6 +5357,7 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
       skippedCount: Object.keys(state.skippedTasks ?? {}).length,
       error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
       updatedAt: row.updated_at,
+      checkpoints,
     };
   });
 
@@ -5240,10 +5503,14 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
         }
       }
     }
-    if (recovery?.code === "VIDEO_PROMPT_AUDIT_UNAVAILABLE" && row.active_job_id && state.activeTargetId) {
+    if (recovery?.category === "technical" && row.stage === "write-video-prompts"
+      && row.active_job_id && state.activeTargetId) {
       const parent = getJobExecution(row.active_job_id);
-      const audit = (parent?.job.output as { meta?: { videoPromptAudit?: { prompt?: string } } } | null)?.meta?.videoPromptAudit;
-      if (audit?.prompt) videoPromptAuditTask(row.active_job_id, state.activeTargetId, audit.prompt, reviewProfileFor(config), { restart: true });
+      const audit = (parent?.job.output as { meta?: { videoPromptAudit?: { prompt?: string; review?: AutoReviewResult } } } | null)?.meta?.videoPromptAudit;
+      // Routing follows the persisted operation, not a wrapper error code. A
+      // provider's precise code must survive without disabling original review recovery.
+      if (audit?.prompt && audit.review?.status === "skipped" && audit.review.retryable === true)
+        videoPromptAuditTask(row.active_job_id, state.activeTargetId, audit.prompt, reviewProfileFor(config), { restart: true });
     }
     if (row.stage === "resplit") await tickResplit(baseUrl, row, config);
     else if (row.stage === "mount-assets") await tickMount(baseUrl, row, config);
@@ -5297,11 +5564,19 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
         message: `${label} 原图像调用不能自动认领；保留原任务和检查点，不进入通用重画或跳过：${message}` });
       return { did: true, pipelineId: latest.id, detail: `original image needs evidence: ${code}` };
     }
+    // Explicit terminal provider/transport failures must not fall through to
+    // generic retry/skip. Content gates retain their dedicated repair routing.
+    if (retryable === false && !NON_RETRYABLE_TARGET_ERRORS.has(code)) {
+      updatePipeline(latest, { status: "attention", error: { code, message },
+        message: `${label} 当前错误明确不可重试；原任务、候选和检查点保留，不循环重试或跳过：${message}` });
+      return { did: true, pipelineId: latest.id, detail: `explicit non-retryable: ${code}` };
+    }
     const replayableTechnical = isTransientTechnicalFailure(code, retryable)
       && (!failedJob || failedJob.job.status !== "failed" || failedJob.job.capability === "text");
     const originalImageRecovery = Boolean(failedJob?.job.capability === "image"
       && ["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(code));
-    if ((retryable !== false && isReviewTechnicalFailure(code)) || replayableTechnical || originalImageRecovery) {
+    if ((retryable !== false && isReviewTechnicalFailure(code)) || replayableTechnical || originalImageRecovery
+      || (code === "VIDEO_RESULT_SELECTION_FAILED" && retryable === true)) {
       const issueKey = key || `${latest.stage}:review`;
       const previousIssue = state.recoveryIssues?.[issueKey];
       const issue = planRecoveryIssue({ key: issueKey, runId: latest.run_id,
@@ -5309,7 +5584,7 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
           : latest.active_job_id ?? `${targetId}:${latest.stage}`), code, message, retryable }, previousIssue);
       updatePipeline(latest, { status: "running",
         state: { ...state, activeRecoveryKey: issueKey, recoveryIssues: { ...state.recoveryIssues, [issueKey]: issue } },
-        message: `${label} 技术异常，原候选与检查点保留；${issue.status === "waiting_provider" ? "快速恢复预算已用完，转低频等待服务恢复" : "退避后继续原步骤"}，不重复付费生成：${message}`,
+        message: `${label} 技术异常，${code === "VIDEO_RESULT_SELECTION_FAILED" ? "原视频保留" : "原候选与检查点保留"}；${issue.attempts.technical >= 3 ? "快速恢复预算已用完，转低频等待服务恢复" : "退避后继续原步骤"}，不重复付费生成：${message}`,
         error: null });
       return { did: true, pipelineId: latest.id, detail: `review-original ${issue.attempts.technical}: ${code}` };
     }
@@ -5317,32 +5592,10 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     // 视频文字链的技术恢复不能丢弃父任务、重写正文或进入通用“重试后跳过”。
     // 内容/取消/审核耗尽等终态保留检查点交待处理；只有真实内容失败才由本阶段改写。
     if (latest.stage === "write-video-prompts") {
-      if (videoPromptTransportFailure(code)) {
-        const attempts = (state.videoPromptTransportRetry?.attempts ?? 0) + 1;
-        const exhausted = attempts >= MAX_VIDEO_PROMPT_TRANSPORT_RETRIES;
-        updatePipeline(latest, { status: exhausted ? "attention" : "running",
-          state: { ...state, videoPromptTransportRetry: { attempts, code, message,
-            retryAt: new Date(Date.now() + Math.min(60_000, 2_000 * 2 ** (attempts - 1))).toISOString() } },
-          message: `${label} 原提示词与审核检查点保留；${exhausted ? "本机接口持续不可用，请修复连接后继续" : "正在恢复本机连接，只重试当前步骤"}，不会重写或跳过：${message}`,
-          error: exhausted ? { code, message } : null });
-        return { did: true, pipelineId: latest.id, detail: `video prompt transport retry ${attempts}` };
-      }
       updatePipeline(latest, { status: "attention",
         message: `${label} 视频提示词检查点保留，处理后继续原任务；未跳过、未重新提交视频：${message}`,
         error: { code, message } });
       return { did: true, pipelineId: latest.id, detail: `video prompt attention: ${code}` };
-    }
-
-    if (code === "VIDEO_RESULT_SELECTION_FAILED") {
-      const attempts = state.retryAttempts?.[key]?.code === code ? nextAttempts : 1;
-      updatePipeline(latest, { status: attempts >= 3 ? "attention" : "running",
-        state: { ...state, videoSelectionRetryAt: new Date(Date.now() + attempts * 20_000).toISOString(),
-          retryAttempts: { ...state.retryAttempts, [key]: {
-            attempts, stage: latest.stage, action, targetId: targetId ?? "", code, message, updatedAt: nowIso(),
-          } } },
-        message: `${label} 原视频保留；自动优选接口暂时失败，${attempts >= 3 ? "请修复接口后续跑" : "稍后重试优选"}，不会重新生成或跳过此镜：${message}`,
-        error: attempts >= 3 ? { code, message } : null });
-      return { did: true, pipelineId: latest.id, detail: "retry original video selection" };
     }
 
     if (NON_RETRYABLE_TARGET_ERRORS.has(code)) {
@@ -5577,6 +5830,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   }
   recoverVideoAttention();
   reconcileAssemblyQcAttention();
+  reconcileSubtitleRetryAttention();
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention' AND json_extract(state_json,'$.shotSchedulerVersion')=1")) {

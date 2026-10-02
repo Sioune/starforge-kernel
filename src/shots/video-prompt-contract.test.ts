@@ -16,6 +16,9 @@ const { api } = await import("../api.ts");
 const { upsertProfile, getProfile } = await import("../providers/registry.ts");
 const { tick: tickWorker, getJobExecution, recoverInterruptedLocalJobs } = await import("../engine/runner.ts");
 const { tickVideoPromptAudits } = await import("./video-prompt-audit.ts");
+const { videoPromptAuditTask } = await import("./video-prompt-audit.ts");
+const { PENDING_VIDEO_AUDIT_PREDICATE } = await import("../performance/input-revision.ts");
+const { withJobBusinessOwner } = await import("../engine/job-business-owner.ts");
 const { runAutoReview } = await import("../workflow/auto-review.ts");
 const { getEpisodePipeline, startEpisodePipeline, tickEpisodePipelines } = await import("../pipeline/episode-pipeline.ts");
 
@@ -474,6 +477,20 @@ test("视频文字证据复核只重审原候选，后台重试保留具体要�
   assert.equal(jobs.filter(job => JSON.parse(job.input_json).options.taskRole === "video-prompt-audit").length, 2);
 });
 
+for (const [code, retry] of [["HTTP_408", true], ["PROVIDER_ACCOUNT_BUSY", true],
+  ["CODEX_INVALID_OUTPUT_SCHEMA", false], ["CUSTOM_TIMEOUT_POLICY_DENIED", false]] as const)
+test(`视频审核旧回执遵循统一分类：${code}`, async () => {
+  const f = await codexCandidate();
+  const first = videoPromptAuditTask(f.jobId, f.shot.id, output, "text-codex-local");
+  assert.equal(first.status, "pending"); if (first.status !== "pending") return;
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code, message: "旧回执无显式标记" }), first.job.id);
+  const next = videoPromptAuditTask(f.jobId, f.shot.id, output, "text-codex-local");
+  assert.equal(next.status, retry ? "pending" : "completed");
+  if (next.status === "pending") assert.notEqual(next.job.id, first.job.id);
+  else { assert.equal(next.review.retryable, false); assert.equal(next.review.errorCode, code); }
+  assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=? AND capability!='text'", f.shot.id)!.n, 0);
+});
+
 test("技术超时仅重试审核，页面关闭也恢复；不占内容返工预算、不生成媒体", async () => {
   const f = await codexCandidate();
   const first = await (await api.request(f.path, { method: "POST" })).json() as any;
@@ -525,4 +542,99 @@ test("独立审核中参考图变化，旧审核通过也不放行或重写旧�
   assert.match(result.error.message, /写作期间|依据|参考/u);
   assert.equal(getShot(f.shot.id)?.videoPrompt, "");
   assert.equal(get<{ n: number }>("SELECT count(*) AS n FROM jobs WHERE target_id=?", f.shot.id)!.n, 2);
+});
+
+test("依据变更终结旧待审索引，只取消准确归属的排队审核，历史候选保留", async () => {
+  const f = await codexCandidate();
+  const pending = await (await api.request(f.path, { method: "POST" })).json() as any;
+  const original = getJobExecution(f.jobId)!.job.output!.text;
+  updateShot(f.shot.id, { prompt: "确认分镜已经改为关门" });
+  tickVideoPromptAudits();
+  assert.equal(get<{ n: number }>(`SELECT COUNT(*) n FROM jobs WHERE id=? AND ${PENDING_VIDEO_AUDIT_PREDICATE}`, f.jobId)!.n, 0);
+  assert.equal(getJobExecution(pending.auditJob.id)!.job.status, "cancelled");
+  const settled = (getJobExecution(f.jobId)!.job.output as any).meta.videoPromptAudit.review;
+  assert.equal(settled.errorCode, "VIDEO_PROMPT_SOURCE_CHANGED"); assert.equal(settled.retryable, false);
+  const before = getJobExecution(f.jobId);
+  for (let pass = 0; pass < 20; pass++) tickVideoPromptAudits();
+  assert.deepEqual(getJobExecution(f.jobId), before);
+  assert.equal(getJobExecution(f.jobId)!.job.output!.text, original);
+  assert.equal(getShot(f.shot.id)!.videoPrompt, "");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, 2);
+});
+
+test("依据变化时已在执行的原审核不伪造取消，晚到结果只留历史不复活待审", async () => {
+  const f = await codexCandidate();
+  const pending = await (await api.request(f.path, { method: "POST" })).json() as any;
+  run("UPDATE jobs SET status='running' WHERE id=?", pending.auditJob.id);
+  updateShot(f.shot.id, { prompt: "新的确认剧情不再开门" });
+  tickVideoPromptAudits();
+  assert.equal(getJobExecution(pending.auditJob.id)!.job.status, "running");
+  assert.equal(get<{ n: number }>(`SELECT COUNT(*) n FROM jobs WHERE id=? AND ${PENDING_VIDEO_AUDIT_PREDICATE}`, f.jobId)!.n, 0);
+  completeAudit(pending.auditJob.id); tickVideoPromptAudits();
+  assert.equal((getJobExecution(f.jobId)!.job.output as any).meta.videoPromptAudit.review.errorCode, "VIDEO_PROMPT_SOURCE_CHANGED");
+  assert.equal(getShot(f.shot.id)!.videoPrompt, "");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, 2);
+});
+
+test("后台审核重试继承原代次，暂停不派发，取消结案且不复活审核", async () => {
+  const f = await codexCandidate();
+  const pipeline = startEpisodePipeline(f.episode.id, { resplitPolicy: "continue", textProfileId: "text-codex-local", automationMode: "codex" })!;
+  const owner = { pipelineId: pipeline.id, runId: pipeline.runId };
+  const request = getJobExecution(f.jobId)!.request;
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...request, options: { ...request.options, pipelineOwner: owner } }), f.jobId);
+  const first = withJobBusinessOwner(owner, () => videoPromptAuditTask(f.jobId, f.shot.id, output, "text-codex-local"));
+  assert.equal(first.status, "pending"); if (first.status !== "pending") return;
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "fixture" }), first.job.id);
+  run("UPDATE episode_pipelines SET status='paused' WHERE id=?", pipeline.id);
+  const count = get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n;
+  tickVideoPromptAudits();
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, count);
+  run("UPDATE episode_pipelines SET status='running' WHERE id=?", pipeline.id);
+  tickVideoPromptAudits();
+  const retryId = (getJobExecution(f.jobId)!.job.output as any).meta.videoPromptAudit.jobId;
+  assert.notEqual(retryId, first.job.id);
+  assert.deepEqual(getJobExecution(retryId)!.request.options!.pipelineOwner, owner);
+  run("UPDATE episode_pipelines SET status='cancelled' WHERE id=?", pipeline.id);
+  tickVideoPromptAudits();
+  assert.equal(getJobExecution(retryId)!.job.status, "cancelled");
+  assert.equal(get<{ n: number }>(`SELECT COUNT(*) n FROM jobs WHERE id=? AND ${PENDING_VIDEO_AUDIT_PREDICATE}`, f.jobId)!.n, 0);
+  for (let pass = 0; pass < 5; pass++) tickVideoPromptAudits();
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, count + 1);
+  assert.equal(getShot(f.shot.id)!.videoPrompt, "");
+});
+
+test("旧审核指针损坏不能取消其他分镜的排队任务", async () => {
+  const f = await codexCandidate(), other = await codexCandidate();
+  await api.request(f.path, { method: "POST" });
+  const otherPending = await (await api.request(other.path, { method: "POST" })).json() as any;
+  const saved = getJobExecution(f.jobId)!.job.output as any;
+  run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ ...saved, meta: { ...saved.meta, videoPromptAudit: {
+    ...saved.meta.videoPromptAudit, jobId: otherPending.auditJob.id } } }), f.jobId);
+  updateShot(f.shot.id, { prompt: "本镜已经变更" }); tickVideoPromptAudits();
+  assert.equal(getJobExecution(otherPending.auditJob.id)!.job.status, "queued");
+  assert.equal(get<{ n: number }>(`SELECT COUNT(*) n FROM jobs WHERE id=? AND ${PENDING_VIDEO_AUDIT_PREDICATE}`, f.jobId)!.n, 0);
+});
+
+test("新运行代次不接回旧审核；无归属的人工审核不继承后台调用者", async () => {
+  const owned = await codexCandidate(), manual = await codexCandidate();
+  const pipeline = startEpisodePipeline(owned.episode.id, { resplitPolicy: "continue", automationMode: "codex" })!;
+  const owner = { pipelineId: pipeline.id, runId: pipeline.runId };
+  const request = getJobExecution(owned.jobId)!.request;
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...request, options: { ...request.options, pipelineOwner: owner } }), owned.jobId);
+  const original = withJobBusinessOwner(owner, () => videoPromptAuditTask(owned.jobId, owned.shot.id, output, "text-codex-local"));
+  const independent = videoPromptAuditTask(manual.jobId, manual.shot.id, output, "text-codex-local");
+  assert.equal(original.status, "pending"); assert.equal(independent.status, "pending");
+  if (original.status !== "pending" || independent.status !== "pending") return;
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_TIMEOUT", message: "fixture" }), independent.job.id);
+  run("UPDATE episode_pipelines SET run_id=? WHERE id=?", `${pipeline.runId}-new`, pipeline.id);
+  withJobBusinessOwner(owner, () => tickVideoPromptAudits());
+  assert.equal(getJobExecution(original.job.id)!.job.status, "cancelled");
+  assert.equal((getJobExecution(owned.jobId)!.job.output as any).meta.videoPromptAudit.review.errorCode, "PIPELINE_JOB_CANCELLED");
+  const retryId = (getJobExecution(manual.jobId)!.job.output as any).meta.videoPromptAudit.jobId;
+  assert.notEqual(retryId, independent.job.id);
+  assert.equal(getJobExecution(retryId)!.request.options?.pipelineOwner, undefined);
+  completeAudit(retryId); tickVideoPromptAudits();
+  assert.equal((getJobExecution(manual.jobId)!.job.output as any).meta.videoPromptAudit.review.status, "pass");
+  assert.equal(getShot(owned.shot.id)!.videoPrompt, "");
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", owned.shot.id)!.n, 2);
 });

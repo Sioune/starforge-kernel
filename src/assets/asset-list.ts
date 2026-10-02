@@ -3,7 +3,7 @@ import { all, get } from "../db.ts";
 
 export type AssetListFilter = {
   dramaId: string; kind?: string; category?: string; itemType?: string;
-  status?: string; pending?: boolean; q?: string; limit?: number; cursor?: string;
+  status?: string; pending?: boolean; q?: string; entityKey?: string; limit?: number; cursor?: string;
 };
 export class AssetCursorError extends Error {}
 /** Whitelisted display fields. Prompts/specs and execution readiness stay in detail. */
@@ -13,6 +13,11 @@ export function listAssetSummaries(filter: AssetListFilter, paged = true) {
   for (const [key, column] of [["kind", "kind"], ["category", "category"], ["itemType", "item_type"], ["status", "status"]] as const) {
     if (filter[key]) { clauses.push(`i.${column}=?`); params.push(filter[key]); }
   }
+  // Same identity as the navigation/deep link, not a fuzzy name match. Do not
+  // trim or interpret wildcard characters in a confirmed entity identifier.
+  if (filter.entityKey !== undefined) {
+    clauses.push("COALESCE(NULLIF(i.entity_code,''),i.entity_name)=?"); params.push(filter.entityKey);
+  }
   if (filter.pending) clauses.push("i.status<>'approved'");
   if (filter.q?.trim()) {
     clauses.push("(i.uid LIKE ? ESCAPE '\\' OR i.title LIKE ? ESCAPE '\\' OR i.entity_name LIKE ? ESCAPE '\\')");
@@ -21,7 +26,7 @@ export function listAssetSummaries(filter: AssetListFilter, paged = true) {
   }
   const where = clauses.join(" AND ");
   const scope = createHash("sha256").update(JSON.stringify(params)).digest("hex").slice(0, 24);
-  const filteredTotal = get<{ n: number }>(`SELECT COUNT(*) n FROM asset_items i WHERE ${where}`, ...params)!.n;
+  const filtered = get<{ n: number; approved: number }>(`SELECT COUNT(*) n,COALESCE(SUM(i.status='approved'),0) approved FROM asset_items i WHERE ${where}`, ...params)!;
   const totals = get<{ total: number; approved: number }>(
     "SELECT COUNT(*) total, COALESCE(SUM(status='approved'),0) approved FROM asset_items WHERE drama_id=?", filter.dramaId)!;
   const categories=all<{category:string;n:number}>("SELECT category,COUNT(*) n FROM asset_items WHERE drama_id=? GROUP BY category",filter.dramaId);
@@ -61,7 +66,7 @@ export function listAssetSummaries(filter: AssetListFilter, paged = true) {
     id: d.id, role: d.role, required: Boolean(d.required), dependsOnId: d.dependsOnId,
     upstream: { uid: d.uid, title: d.title, status: d.status, approvedAssetId: d.approvedAssetId },
   })) })),
-    nextCursor, filteredTotal, totals, categories, view: "summary" as const };
+    nextCursor, filteredTotal: filtered.n, filteredApproved: filtered.approved, totals, categories, view: "summary" as const };
 }
 
 export function assetNavigation(dramaId: string) {

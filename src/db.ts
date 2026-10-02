@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { measuredSql, memoHit } from "./performance/metrics.ts";
 import { installInputRevision, installPendingAuditIndex } from "./performance/input-revision.ts";
+import { installCostRevision } from "./performance/cost-revision.ts";
+import { installAssetNavigationRevision } from "./performance/asset-navigation-revision.ts";
+import { installClosedWaitRevision } from "./performance/closed-wait-revision.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -153,6 +156,10 @@ ensureColumn("assets", "asset_item_id", "asset_item_id TEXT");
 
 // 资产库三级分类：旧数据按种类迁移到稳妥的默认分类，后续可在详情页调整。
 ensureColumn("asset_items", "category", "category TEXT NOT NULL DEFAULT ''");
+// Capture only legacy rows without an explicit category before filling defaults.
+// A modern fresh database must finish this migration even while still empty;
+// otherwise its first restart would reclassify newly authored/manual categories.
+db.exec("CREATE TEMP TABLE pending_asset_categories AS SELECT id FROM asset_items WHERE category = ''");
 db.exec(`UPDATE asset_items
   SET category = CASE kind
     WHEN 'character' THEN 'character-supporting'
@@ -163,14 +170,14 @@ db.exec(`UPDATE asset_items
   END
   WHERE category = ''`);
 db.exec("CREATE INDEX IF NOT EXISTS idx_asset_items_category ON asset_items (drama_id, kind, category, status)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_asset_items_entity_key ON asset_items (drama_id, kind, COALESCE(NULLIF(entity_code,''),entity_name))");
 
 // 首次启用三级分类时，结合全剧剧本出现集数与实际分镜引用频率，
 // 为旧资产做一次保守归类。只运行一次，之后尊重用户在详情页的手工调整。
 const assetCategoryMigration = db.prepare(
   "SELECT value_json FROM app_settings WHERE key = 'asset_category_v1'",
 ).get() as { value_json: string } | undefined;
-const existingAssetItems = db.prepare("SELECT COUNT(*) AS count FROM asset_items").get() as { count: number };
-if (!assetCategoryMigration && existingAssetItems.count > 0) {
+if (!assetCategoryMigration) {
   db.exec(`UPDATE asset_items SET category = CASE kind
     WHEN 'character' THEN CASE
       WHEN (SELECT COUNT(DISTINCT e.id) FROM episodes e
@@ -213,11 +220,12 @@ if (!assetCategoryMigration && existingAssetItems.count > 0) {
     END
     WHEN 'visual-system' THEN 'visual-system'
     ELSE category
-  END`);
+  END WHERE id IN (SELECT id FROM pending_asset_categories)`);
   db.prepare(
     "INSERT INTO app_settings (key, value_json, updated_at) VALUES ('asset_category_v1', ?, ?)",
   ).run(JSON.stringify({ completed: true, strategy: "script-and-reference-frequency" }), new Date().toISOString());
 }
+db.exec("DROP TABLE pending_asset_categories");
 
 // 一部漫剧统一一个画面比例（视频与关键帧总图都用它），默认 3:4 竖屏：
 // 发布到短视频平台时上下留出评论/点赞等功能区。
@@ -359,6 +367,8 @@ ensureColumn("assembly_edl_history", "status", "status TEXT NOT NULL DEFAULT 'dr
 ensureColumn("assembly_edl_history", "qc_json", "qc_json TEXT NOT NULL DEFAULT '{}'");
 // 新渲染记录绑定精确 EDL 指纹；旧记录在续跑扫描中用完成时间兼容判断。
 ensureColumn("assembly_renders", "source_edl_hash", "source_edl_hash TEXT NOT NULL DEFAULT ''");
+ensureColumn("assembly_renders", "source_input_version", "source_input_version TEXT NOT NULL DEFAULT ''");
+ensureColumn("assembly_subtitle_tracks", "source_input_version", "source_input_version TEXT NOT NULL DEFAULT ''");
 
 // 排队任务可人工置顶；只影响尚未开始的同类任务，运行中的任务不抢占。
 ensureColumn("jobs", "priority", "priority INTEGER NOT NULL DEFAULT 0");
@@ -389,6 +399,9 @@ ensureColumn("distribution_tasks", "platform_options_json", "platform_options_js
 
 installInputRevision(db);
 installPendingAuditIndex(db);
+installCostRevision(db);
+installAssetNavigationRevision(db);
+installClosedWaitRevision(db);
 // Do not retain the startup timeout on the synchronous request-path connection.
 // Absorb brief cross-process commits, but surface persistent locks to callers.
 db.exec("PRAGMA busy_timeout = 100");

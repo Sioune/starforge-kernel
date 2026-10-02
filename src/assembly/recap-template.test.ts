@@ -161,6 +161,8 @@ test("真实字幕成片拼接带包装的片头片尾，时长包含两次分�
   const { createHash } = await import("node:crypto");
   const hash = createHash("sha256").update(get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id='asm_ep_tpl2'")!.edl_json).digest("hex");
   run("INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,created_at,finished_at) VALUES('rnd_tpl','asm_ep_tpl2','succeeded',?,2000,?,?,?)", master, hash, stamp, stamp);
+  const { assemblyRenderInputVersion } = await import("./render-input-version.ts");
+  run("UPDATE assembly_renders SET source_input_version=? WHERE id='rnd_tpl'", assemblyRenderInputVersion("asm_ep_tpl2"));
   const cues = [{ id: "cue_tpl", kind: "narration", speaker: "", text: "正片测试", startMs: 100, endMs: 1500, shotId: "shot_ep_tpl2", shotCode: "SH001" }];
   run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES('str_tpl','asm_ep_tpl2','rnd_tpl',?,'draft',?,'{}',?,?)", hash, toJson(cues), stamp, stamp);
   assert.equal(queueAssemblySubtitleRender("asm_ep_tpl2").ok, true);

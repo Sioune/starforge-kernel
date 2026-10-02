@@ -71,7 +71,7 @@ test("总装候选聚合与旧逐条结果完全相同，包括空剧集",()=>{
     assemblyId:null,assemblyStatus:null,shotCount:shots.length,selectedVideoCount:shots.filter(s=>selectedAssets(s.id,"video")).length,missingCodes:shots.filter(s=>!selectedAssets(s.id,"video")).map(s=>s.code)};}));
   assert.deepEqual(listAssemblyCandidates(),expected);
 });
-test("费用缓存按数据库版本失效，历史快照和币种不变",()=>{
+test("费用缓存按计价事实版本失效，历史快照和币种不变",()=>{
   const now=new Date().toISOString();
   run("INSERT INTO jobs(id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,cost_micros,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
     "job_perf_cost","image","test",JSON.stringify({label:"旧价格",pricing:{currency:"CNY"}}),"shot",shot.id,"{}","queued",120,now);
