@@ -13,3 +13,10 @@ export function codexRuntimeEnv(env = process.env): Record<string, string> | und
   return { ...child, HTTP_PROXY: configured, HTTPS_PROXY: configured, http_proxy: configured, https_proxy: configured,
     NO_PROXY: noProxy, no_proxy: noProxy };
 }
+
+/** The PowerShell wrapper and its Codex descendants must share the same proxy
+ * policy as SDK calls. Otherwise Windows repeatedly reprovisions the shared
+ * offline sandbox between an empty port set and the configured proxy port. */
+export function jimengControllerEnv(kind: "codex-agent" | "deepseek-compatible", env = process.env) {
+  return kind === "codex-agent" ? codexRuntimeEnv(env) : undefined;
+}

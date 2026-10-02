@@ -28,6 +28,7 @@ import { reconcileMediaQueueOwners } from "./runtime/media-queue-owner.ts";
 import { refreshProviderOwnerIdentities } from "./engine/provider-account-lease.ts";
 import { reserveJimengTakeover, jimengTakeoverAction, recordJimengWorkerHealth } from "./providers/takeover-owner.ts";
 import { launchReservedJimengTakeover } from "./providers/takeover-launch.ts";
+import { jimengControllerEnv } from "./providers/codex-runtime-env.ts";
 import { createJimengTakeoverPump } from "./providers/takeover-pump.ts";
 import { fileURLToPath } from "node:url";
 import { createFairWorkPump } from "./runtime/fair-work-pump.ts";
@@ -319,6 +320,7 @@ async function startJimengTakeover(
       return spawn(powershell, args, {
         cwd: projectDir,
         windowsHide: true,
+        env: jimengControllerEnv(controller.kind),
         stdio: ["pipe", "pipe", "pipe"],
       });
     },
