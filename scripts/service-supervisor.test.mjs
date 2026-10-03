@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -32,8 +32,8 @@ async function fixture(t, behavior = '') {
     args: [resolve(import.meta.dirname, 'fixtures/service-test-host.mjs'), String(port), behavior], port,
     healthUrl: `http://127.0.0.1:${port}/health`, intervalMs: 200, startupSettleMs: 100, healthTimeoutMs: 500, stableMs: 1000, minBackoffMs: 500, maxBackoffMs: 4000 }));
   const c = loadConfig(path), s = store(c), supervisors = [];
-  const launch = () => {
-    const child = spawn(process.execPath, [resolve(import.meta.dirname, 'service-supervisor.mjs'), path], { windowsHide: true, stdio: 'ignore' });
+  const launch = (entry = resolve(import.meta.dirname, 'service-supervisor.mjs')) => {
+    const child = spawn(process.execPath, [entry, path], { windowsHide: true, stdio: 'ignore' });
     supervisors.push(child); return child;
   };
   const health = async () => { const r = await fetch(c.healthUrl, { signal: AbortSignal.timeout(500) }); return await r.json(); };
@@ -49,6 +49,15 @@ async function fixture(t, behavior = '') {
   return { c, s, launch, health, path, directory };
 }
 const windows = { skip: process.platform !== 'win32', timeout: 90000 };
+
+test('production junction path executes supervisor CLI rather than silently exiting', windows, async t => {
+  const f = await fixture(t);
+  const link = join(f.directory, 'current');
+  symlinkSync(import.meta.dirname, link, 'junction');
+  await setDesired(f.s, 'running'); f.launch(join(link, 'service-supervisor.mjs'));
+  await until(f.health);
+  assert.ok(f.s.get('child')?.pid);
+});
 
 test('maintenance defaults stopped and start/stop intent persists', windows, async t => {
   const f = await fixture(t);
