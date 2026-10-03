@@ -51,6 +51,7 @@ if (dirty && !process.argv.includes("--allow-dirty")) {
   throw new Error("Working tree is dirty. Commit the release or rerun with --allow-dirty for local verification only.");
 }
 const sourceFingerprint = releaseSourceFingerprint(root);
+if (process.platform === 'win32') run(process.execPath, ['scripts/patch-codex-windows-hide.mjs', '--check']);
 
 const npmCli = process.env.npm_execpath
   ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
@@ -63,6 +64,7 @@ run(process.execPath, [
   "web/src/task-result-read.test.ts",
   "scripts/release-source-fingerprint.test.mjs",
   "scripts/service-supervisor.test.mjs",
+  "scripts/background-launch.test.mjs",
   "src/db.test.ts",
   "src/performance/performance-stages.test.ts",
   "src/performance/cost-revision.test.ts",

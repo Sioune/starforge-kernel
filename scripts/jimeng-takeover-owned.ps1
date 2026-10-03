@@ -10,6 +10,7 @@ param(
   [string]$ProfileDir = 'chrome-profile'
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'start-no-console-process.ps1')
 
 # Startup handshake: no Chrome, network task mutation or model invocation before durable PID binding.
 # A server crash before the READY line closes stdin: an unregistered wrapper exits harmlessly.
@@ -123,10 +124,10 @@ If details are insufficient, report the uncertainty; do not propose or execute a
   Set-Content -LiteralPath $PromptPath -Value $Prompt -Encoding utf8
   $OutPath = Join-Path $OutputDir "collect-$AttemptId.out.log"
   $ErrPath = Join-Path $OutputDir "collect-$AttemptId.err.log"
-  $CodexArgs = @('exec', '--skip-git-repo-check', '-C', ('"' + $ProjectRoot + '"'), '-m', $Model, '-s', 'read-only', '-')
-  $ControllerProcess = Start-Process -FilePath $Codex -ArgumentList $CodexArgs -WorkingDirectory $ProjectRoot `
-    -WindowStyle Hidden -RedirectStandardInput $PromptPath -RedirectStandardOutput $OutPath -RedirectStandardError $ErrPath -PassThru
-  $ControllerProcess.WaitForExit()
+  $CodexArgs = @('exec', '--skip-git-repo-check', '-C', $ProjectRoot, '-m', $Model, '-s', 'read-only', '-')
+  $ControllerProcess = Start-NoConsoleProcess -FilePath $Codex -Arguments $CodexArgs -WorkingDirectory $ProjectRoot `
+    -InputPath $PromptPath -OutputPath $OutPath -ErrorPath $ErrPath
+  Wait-NoConsoleProcess -Child $ControllerProcess
   if ($ControllerProcess.ExitCode -ne 0) { exit $ControllerProcess.ExitCode }
 }
 
