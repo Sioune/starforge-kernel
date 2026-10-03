@@ -56,7 +56,7 @@ test('production junction path executes supervisor CLI rather than silently exit
   symlinkSync(import.meta.dirname, link, 'junction');
   await setDesired(f.s, 'running'); f.launch(join(link, 'service-supervisor.mjs'));
   await until(f.health);
-  assert.ok(f.s.get('child')?.pid);
+  await until(() => f.s.get('child')?.pid);
 });
 
 test('maintenance defaults stopped and start/stop intent persists', windows, async t => {

@@ -46,7 +46,7 @@ $listeners=@(Get-NetTCPConnection -State Listen -LocalPort ([int]$env:SF_PROBE_P
 @{processes=$rows; listeners=$listeners} | ConvertTo-Json -Compress -Depth 4
 `;
   const { stdout } = await exec(c.powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
-    windowsHide: true, timeout: 15000, maxBuffer: 512000,
+    windowsHide: true, timeout: c.probeTimeoutMs ?? 30000, maxBuffer: 512000,
     env: { ...process.env, SF_PROBE_PIDS: pids.join(','), SF_PROBE_OWNED: includeOwned ? '1' : '0', SF_PROBE_MARKER: c.marker, SF_PROBE_PORT: String(c.port) },
   });
   return JSON.parse(stdout.replace(/^\uFEFF/, '').trim());
