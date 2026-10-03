@@ -1,0 +1,76 @@
+// Prompt equality describes content, not ownership of a paid generation.
+export function selectGenerationRecord(task, records) {
+  const attempt = task.submissionAttempt;
+  if (!attempt || attempt.jobId !== task.id || attempt.promptSha256 !== task.promptSha256)
+    throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 缺少本任务提交身份，不能按相同提示词回收历史视频；请人工核对原任务");
+  const bound = task.boundRecord;
+  if (bound) assertBoundRecord(task, bound);
+  const unique = new Map();
+  for (const record of records) {
+    if (!record.recordKey) continue;
+    if (bound ? record.recordKey !== bound.recordKey
+      : attempt.baselineRecordKeys.includes(record.recordKey)) continue;
+    const prior = unique.get(record.recordKey);
+    const score = value => (value.videos ?? []).filter(video => video.duration > 0 && video.readyState > 0).length;
+    if (!prior || score(record) > score(prior)) unique.set(record.recordKey, record);
+  }
+  if (unique.size > 1) throw new Error("JIMENG_RESULT_AMBIGUOUS: 本次提交出现多个新结果，禁止自动取历史片或任意一片");
+  return [...unique.values()][0] ?? null;
+}
+
+export function assertSubmissionAttempt(task, attempt) {
+  const fail = () => { throw new Error("JIMENG_SUBMISSION_IDENTITY_INVALID: 提交身份与当前任务不一致或已被替换"); };
+  if (!attempt || attempt.version !== 1 || attempt.jobId !== task.id || !/^[a-f0-9-]{16,64}$/i.test(attempt.nonce ?? "")
+    || attempt.promptSha256 !== task.promptSha256 || !Array.isArray(attempt.baselineRecordKeys)
+    || attempt.baselineRecordKeys.length > 10000 || attempt.baselineRecordKeys.some(key => typeof key !== "string" || !key || key.length > 256)
+    || !Array.isArray(attempt.referenceSha256s) || JSON.stringify(attempt.referenceSha256s) !== JSON.stringify(task.referenceImages.map(ref => ref.sha256))
+    || attempt.referenceSha256s.some(hash => !/^[a-f0-9]{64}$/u.test(hash ?? ""))
+    || !Number.isFinite(Date.parse(attempt.startedAt)) || Date.parse(attempt.startedAt) < Date.parse(task.createdAt)
+    || Date.parse(attempt.startedAt) > Date.now() + 60000 || typeof attempt.pageUrl !== "string") fail();
+  if (task.submissionAttempt && JSON.stringify(task.submissionAttempt) !== JSON.stringify(attempt)) fail();
+  try { if (new URL(attempt.pageUrl).origin !== "https://jimeng.jianying.com") fail(); } catch { fail(); }
+}
+
+export async function beginGenerationSubmission({ task, baselineRecordKeys, pageUrl, getTask, persist, click, nonce }) {
+  const current = await getTask();
+  if (current.submissionAttempt || current.submittedAt
+    || !["awaiting_confirmation", "auto_confirming"].includes(current.state))
+    throw new Error("JIMENG_ALREADY_SUBMITTED: 只允许当前未提交检查点点击一次生成");
+  const attempt = { version: 1, jobId: task.id, nonce, promptSha256: task.promptSha256,
+    referenceSha256s: task.referenceImages.map(ref => ref.sha256), baselineRecordKeys,
+    startedAt: new Date().toISOString(), pageUrl };
+  assertSubmissionAttempt(task, attempt);
+  const saved = await persist(attempt);
+  if (saved?.submissionAttempt?.nonce !== nonce) throw new Error("提交身份未持久保存，未点击生成");
+  const latest = await getTask();
+  if (latest.submissionAttempt?.nonce !== nonce || latest.submittedAt
+    || !["awaiting_confirmation", "auto_confirming"].includes(latest.state))
+    throw new Error("提交前任务已变化，未点击生成");
+  await click();
+  return attempt;
+}
+
+export function assertBoundRecord(task, bound) {
+  const attempt = task.submissionAttempt;
+  if (!attempt || !bound || !bound.recordKey || typeof bound.recordKey !== "string" || bound.recordKey.length > 256
+    || bound.submissionNonce !== attempt.nonce || attempt.baselineRecordKeys.includes(bound.recordKey)
+    || (task.boundRecord && JSON.stringify(task.boundRecord) !== JSON.stringify(bound)))
+    throw new Error("JIMENG_RESULT_IDENTITY_MISMATCH: 结果不属于当前提交，拒绝复用历史视频");
+}
+
+export async function openBoundResultDownload(page, record, targetVideo, click) {
+  // Close any stale detail BEFORE opening the current card, even if Download is already visible.
+  await page.keyboard.press("Escape");
+  const card = page.locator(`[data-generated-record-key="${record.recordKey}"] [class*="video-card-container-"]:visible`).first();
+  if (!(await card.count())) throw new Error("本任务结果卡尚未挂载");
+  const video = card.locator("video").first();
+  await click((await video.count()) ? video : card);
+  const dialog = page.locator('[role="dialog"]:visible, [class*="modal-wrapper-"]:visible').filter({ has: page.locator("video") }).last();
+  await dialog.waitFor({ state: "visible", timeout: 30000 });
+  const sources = await dialog.locator("video").evaluateAll(videos => videos.map(video => video.src || video.currentSrc));
+  if (!targetVideo.src || !sources.includes(targetVideo.src))
+    throw new Error("JIMENG_DOWNLOAD_IDENTITY_MISMATCH: 当前详情不是本任务结果，拒绝下载上一条视频");
+  const download = dialog.locator("button:visible").filter({ hasText: /^下载$/ }).first();
+  await download.waitFor({ state: "visible", timeout: 30000 });
+  return download;
+}

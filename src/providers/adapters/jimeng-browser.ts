@@ -3,7 +3,9 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import type { AdapterContext, AdapterResult, ProviderAdapter, SyncOutput, WorkerRequest } from "../types.ts";
-import { ASSET_DIR } from "../../db.ts";
+import { ASSET_DIR, get } from "../../db.ts";
+import { assertSubmissionAttempt, assertBoundRecord, type SubmissionAttempt, type BoundRecord, type ResultSource } from "../../../tools/jimeng/scripts/generation-identity.mjs";
+export type { SubmissionAttempt, BoundRecord, ResultSource } from "../../../tools/jimeng/scripts/generation-identity.mjs";
 import { assetPath, sha256Hex } from "./shared.ts";
 import type { AutomationMode } from "../../shared/automation-mode.ts";
 import { isJimengAutoTakeoverEnabled, localKernelApiBaseUrl } from "../../runtime.ts";
@@ -218,6 +220,10 @@ export type JimengBrowserTask = {
   priority: number;
   prioritizedAt?: string;
   submittedAt?: string;
+  /** Persisted before the potentially paid click; never infer this from prompt equality. */
+  submissionAttempt?: SubmissionAttempt;
+  boundRecord?: BoundRecord;
+  resultSource?: ResultSource;
   estimatedCredits?: number;
   confirmationPolicy: JimengConfirmationPolicy;
   confirmationDecision?: JimengConfirmationDecision;
@@ -297,6 +303,7 @@ export function isJimengLeaseActive(task: JimengBrowserTask, at = Date.now()): b
 /** 任务包已经落盘、但网页尚未开始操作，才属于可安全调整顺序的内部队列。 */
 export function isJimengTaskQueuePending(task: JimengBrowserTask): boolean {
   return task.state === "awaiting_browser"
+    && !task.submissionAttempt
     && task.automation.checkpoint === "task_created"
     && !task.automation.workPageFingerprint
     && !isJimengLeaseActive(task);
@@ -591,7 +598,7 @@ export function resetJimengBrowserTask(id: string): JimengResetResult {
   if (!current) return { ok: false, reason: "not_found" };
   if (isJimengLeaseActive(current)) return { ok: false, reason: "locked", task: current };
   const submitted = Boolean(
-    current.submittedAt
+    current.submissionAttempt || current.submittedAt
     || checkpointRank(current.automation.checkpoint) >= checkpointRank("submitted")
     || ["submitted", "awaiting_collection", "collecting_result", "completed"].includes(current.state),
   );
@@ -777,7 +784,7 @@ export async function prepareJimengBrowserTaskReferences(id: string, leaseToken:
   const current = getJimengBrowserTask(id);
   if (!current || !verifyJimengLease(current, leaseToken)) throw new Error("即梦参考准备没有有效工作位租约");
   // Submitted jobs are collection-only; do not touch their original upload directory.
-  if (current.submittedAt || ["submitted", "awaiting_collection", "collecting_result"].includes(current.state)
+  if (current.submissionAttempt || current.submittedAt || ["submitted", "awaiting_collection", "collecting_result"].includes(current.state)
     || current.referenceImages.every((ref) => ref.uploadPath && existsSync(ref.uploadPath))) return current;
   return withMediaWork("jimeng-legacy-references", id, leaseToken, async (progress) => {
     const references: JimengBrowserReference[] = [];
@@ -791,7 +798,7 @@ export async function prepareJimengBrowserTaskReferences(id: string, leaseToken:
     }
     const latest = getJimengBrowserTask(id);
     if (!latest || !verifyJimengLease(latest, leaseToken) || latest.state === "paused" || JIMENG_TERMINAL_STATES.includes(latest.state)
-      || latest.submittedAt || JSON.stringify(latest.referenceImages.map(({ uploadPath, ...ref }) => ref)) !== JSON.stringify(current.referenceImages.map(({ uploadPath, ...ref }) => ref)))
+      || latest.submissionAttempt || latest.submittedAt || JSON.stringify(latest.referenceImages.map(({ uploadPath, ...ref }) => ref)) !== JSON.stringify(current.referenceImages.map(({ uploadPath, ...ref }) => ref)))
       throw new Error("JIMENG_INPUT_CHANGED：参考准备期间任务已变化，不覆盖新任务");
     return saveTask({ ...latest, referenceImages: references, updatedAt: new Date().toISOString() });
   });
@@ -911,10 +918,14 @@ export function updateJimengBrowserTask(
     promptHash?: string;
     workPageFingerprint?: string;
     interferenceDetectedAt?: string;
+    submissionAttempt?: SubmissionAttempt;
+    boundRecord?: BoundRecord;
+    resultSource?: ResultSource;
   },
 ): JimengBrowserTask | undefined {
   const current = getJimengBrowserTask(id);
   if (!current) return undefined;
+  validateJimengGenerationPatch(current, patch);
   const definedPatch = Object.fromEntries(
     Object.entries(patch).filter(([, value]) => value !== undefined),
   ) as typeof patch;
@@ -948,6 +959,22 @@ export function updateJimengBrowserTask(
   delete definedPatch.workPageFingerprint;
   delete definedPatch.interferenceDetectedAt;
   return saveTask({ ...current, ...definedPatch, resultCallback, automation, updatedAt: new Date().toISOString() });
+}
+
+export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource }): void {
+  if (patch.submissionAttempt) assertSubmissionAttempt(current, patch.submissionAttempt);
+  const next = { ...current, submissionAttempt: patch.submissionAttempt ?? current.submissionAttempt };
+  if (patch.boundRecord) {
+    assertBoundRecord(next, patch.boundRecord);
+    const reused = listJimengBrowserTasks(false, task => task.id !== current.id && task.boundRecord?.recordKey === patch.boundRecord!.recordKey);
+    if (reused.length) throw new Error("JIMENG_RESULT_ALREADY_OWNED: 此网页结果已属于另一生成任务");
+  }
+  if (patch.resultSource) {
+    const bound = patch.boundRecord ?? current.boundRecord;
+    if (!bound || patch.resultSource.recordKey !== bound.recordKey || patch.resultSource.submissionNonce !== bound.submissionNonce
+      || !/^[a-f0-9]{64}$/u.test(patch.resultSource.sha256))
+      throw new Error("JIMENG_RESULT_IDENTITY_MISMATCH: 回收来源与本任务绑定结果不一致");
+  }
 }
 
 export function verifyJimengResultCallbackToken(task: JimengBrowserTask, token: string): boolean {
@@ -1044,6 +1071,15 @@ async function finishJimengDownloadedResult(
   resultPath: string,
   remoteMediaUrl?: string,
 ): Promise<JimengBrowserTask> {
+  if (current.submissionAttempt) {
+    validateJimengGenerationPatch(current, { resultSource: current.resultSource });
+    if (!current.resultSource || !current.boundRecord) throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 本次回收缺少结果归属证据");
+    const hash = sha256Hex(await readFile(resultPath));
+    if (hash !== current.resultSource.sha256) throw new Error("JIMENG_RESULT_HASH_MISMATCH: 下载文件与回收证据不符");
+    const previous = get<{ id: string }>("SELECT id FROM assets WHERE kind='video' AND sha256=? LIMIT 1", hash);
+    const completed = listJimengBrowserTasks(false, task => task.id !== current.id && task.state === "completed" && task.resultSource?.sha256 === hash);
+    if (previous || completed.length) throw new Error("JIMENG_STALE_RESULT: 本次文件与已有视频完全相同，拒绝把旧片登记为新生成；只重试原任务回收，不重新付费提交");
+  }
   const validation = await withMediaWork("jimeng-result-validation", current.id, resultPath,
     async (progress) => { progress("核验落盘视频规格"); return validateJimengVideoFile(resultPath, current.options); });
   if (!validation.ok) {
@@ -1051,7 +1087,8 @@ async function finishJimengDownloadedResult(
     throw new Error(validation.error ?? "即梦视频质量校验失败");
   }
   const latest = getJimengBrowserTask(current.id);
-  if (!latest || latest.state !== "collecting_result" || latest.resultCollectionStartedAt !== current.resultCollectionStartedAt)
+  if (!latest || latest.state !== "collecting_result" || latest.resultCollectionStartedAt !== current.resultCollectionStartedAt
+    || JSON.stringify(latest.resultSource) !== JSON.stringify(current.resultSource))
     throw new Error("JIMENG_RESULT_SUPERSEDED：回收期间任务状态已变化，原文件已保留，不覆盖新状态");
   const completed = updateJimengBrowserTask(current.id, {
     state: "completed",
@@ -1180,6 +1217,7 @@ export async function replaceJimengBrowserTaskReferences(
 ): Promise<JimengBrowserTask | undefined> {
   const current = getJimengBrowserTask(id);
   if (!current) return undefined;
+  if (current.submissionAttempt || current.submittedAt) throw new Error("JIMENG_ALREADY_SUBMITTED: 提交意图已保存，不允许替换原参考图");
   const referenceImages = await buildTaskReferences(id, references);
   const latest = getJimengBrowserTask(id);
   if (!latest || latest.updatedAt !== current.updatedAt) throw new Error("JIMENG_INPUT_CHANGED：参考准备期间任务已更新，不覆盖新配置");
@@ -1216,6 +1254,12 @@ async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<Adap
   const automationMode: AutomationMode = request.options?.jimengAutomationMode === "deepseek" ? "deepseek" : "codex";
   if (!ctx.jobId) {
     return { ok: false, error: { code: "JIMENG_JOB_ID_MISSING", message: "即梦网页适配器缺少本机任务 id" } };
+  }
+  const existing = getJimengBrowserTask(ctx.jobId);
+  if (existing) {
+    if (existing.promptSha256 !== sha256Hex(Buffer.from(request.prompt, "utf8")))
+      return { ok: false, error: { code: "JIMENG_INPUT_CHANGED", message: "同一任务已存在不可变输入，不能覆盖原提交；修改内容须创建新任务", retryable: false } };
+    return { ok: true, output: { taskId: existing.id } }; // Lost adapter acknowledgement is not a fresh generation.
   }
   if (!isJimengAutoTakeoverEnabled()) {
     return {
@@ -1290,6 +1334,7 @@ async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<Adap
       createdAt: now,
     }),
   };
+  if (getJimengBrowserTask(ctx.jobId)) return { ok: true, output: { taskId: ctx.jobId } };
   saveTask(task);
   ctx.log("即梦网页任务包已就绪，等待浏览器自动化接管", { taskId: task.id, references: task.referenceImages.length });
   return { ok: true, output: { taskId: task.id } };

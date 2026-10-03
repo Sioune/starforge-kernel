@@ -1,6 +1,6 @@
 if (process.env.STARFORGE_TAKEOVER_TEST !== 'isolated') throw new Error('Test fixture only');
-if (process.argv[2] !== 'watch') throw new Error('Submitted fixture must only watch');
-console.log(JSON.stringify({ fixture: 'collect', pid: process.pid, args: process.argv.slice(2) }));
+if (process.argv[2] !== 'watch' && process.env.STARFORGE_TEST_DETERMINISTIC !== '1') throw new Error('Submitted fixture must only watch');
+console.log(JSON.stringify({ fixture: process.argv[2] === 'watch' ? 'collect' : process.argv[2], pid: process.pid, args: process.argv.slice(2) }));
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 if (process.env.STARFORGE_TEST_WATCH_HOLD === '1') {

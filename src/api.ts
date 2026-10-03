@@ -170,6 +170,10 @@ import {
   type JimengBrowserTaskState,
   type JimengWorkerSlot,
   type JimengGenerationSettingsAudit,
+  type SubmissionAttempt,
+  type BoundRecord,
+  type ResultSource,
+  validateJimengGenerationPatch,
   type JimengModelAudit,
   type JimengBrowserUploadAudit,
 } from "./providers/adapters/jimeng-browser.ts";
@@ -4110,12 +4114,17 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     promptHash?: string;
     workPageFingerprint?: string;
     interferenceDetectedAt?: string;
+    submissionAttempt?: SubmissionAttempt;
+    boundRecord?: BoundRecord;
+    resultSource?: ResultSource;
   };
   const current = getJimengBrowserTask(c.req.param("id"));
   if (!current) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
   if (isJimengLeaseActive(current) && !verifyJimengLease(current, body.leaseToken ?? "")) {
     return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该即梦任务已锁定，拒绝无租约的页面状态改动");
   }
+  try { validateJimengGenerationPatch(current, body); }
+  catch (error) { return fail(c as never, 409, "JIMENG_GENERATION_IDENTITY_INVALID", error instanceof Error ? error.message : String(error)); }
   const allowedStates: JimengBrowserTaskState[] = ["awaiting_browser", "filling", "auto_confirming", "awaiting_confirmation", "submitted", "awaiting_collection", "collecting_result", "blocked_setup", "blocked_interference", "awaiting_manual", "paused", "cancelled", "completed", "failed"];
   const allowedCheckpoints: JimengAutomationCheckpoint[] = ["task_created", "page_opened", "model_selected", "references_uploaded", "prompt_filled", "submitted", "conversation_renamed", "result_watch_installed", "result_detected", "result_collected"];
   if (body.state && !allowedStates.includes(body.state)) {
@@ -4150,6 +4159,9 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
   }
   if (body.state === "completed" && !body.resultPath) {
     return fail(c as never, 400, "JIMENG_RESULT_REQUIRED", "完成即梦任务时必须提供下载视频路径");
+  }
+  if (body.state === "completed" && current.submissionAttempt) {
+    return fail(c as never, 409, "JIMENG_RESULT_CALLBACK_REQUIRED", "本任务必须通过原文件回收接口核验结果归属，不能直接把路径写成成功");
   }
   if (body.selectedModel != null && body.selectedModel.trim() !== current.browserModel) {
     return fail(
@@ -4322,6 +4334,9 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     promptHash: body.promptHash,
     workPageFingerprint: body.workPageFingerprint,
     interferenceDetectedAt: body.interferenceDetectedAt,
+    submissionAttempt: body.submissionAttempt,
+    boundRecord: body.boundRecord,
+    resultSource: body.resultSource,
   });
   if (!task) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
   return c.json({ ok: true, task });

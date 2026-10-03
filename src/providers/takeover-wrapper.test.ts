@@ -17,7 +17,7 @@ after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); }
 const wrapper = fileURLToPath(new URL("../../scripts/jimeng-takeover-owned.ps1", import.meta.url));
 const fixture = fileURLToPath(new URL("./fixtures/takeover/start-takeover.ps1", import.meta.url));
 
-async function harness(response: (read: number) => unknown, job = "job_fixture") {
+async function harness(response: (read: number) => unknown, job = "job_fixture", deterministic = false) {
   let reads = 0, cdp = 0;
   const server = createServer((req, res) => {
     res.setHeader("Content-Type", "application/json");
@@ -29,10 +29,11 @@ async function harness(response: (read: number) => unknown, job = "job_fixture")
   const address = server.address(); assert.ok(address && typeof address === "object");
   const child = spawn(powershellExecutable("KERNEL_JIMENG_POWERSHELL"), ["-NoProfile", "-NonInteractive", "-File", wrapper,
     "-AttemptId", "jta_fixture-1", "-TakeoverScript", fixture, "-JobId", job,
+    ...(deterministic ? ["-DeterministicScript", fileURLToPath(new URL("./fixtures/takeover/chrome-takeover.mjs", import.meta.url))] : []),
     "-ControllerMode", "DeepSeekCompatible", "-KernelApi", `http://127.0.0.1:${address.port}`,
     "-CdpPort", String(address.port), "-WorkerSlot", "A", "-ProfileDir", "isolated-test-profile"],
   { windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
-    env: { ...process.env, STARFORGE_TAKEOVER_TEST: "isolated", STARFORGE_TEST_NODE: process.execPath } });
+    env: { ...process.env, STARFORGE_TAKEOVER_TEST: "isolated", STARFORGE_TEST_NODE: process.execPath, STARFORGE_TEST_DETERMINISTIC: deterministic ? '1' : '0' } });
   let output = "", errors = "";
   child.stdout.on("data", chunk => { output += String(chunk); });
   child.stderr.on("data", chunk => { errors += String(chunk); });
@@ -47,6 +48,15 @@ async function harness(response: (read: number) => unknown, job = "job_fixture")
 }
 const active = (job = "job_fixture") => ({ task: { id: job, workerSlot: "A", state: "awaiting_browser", automation: { checkpoint: "task_created" } } });
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+test("生产同款确定性入口：新任务prepare/submit，已有提交意图只能watch，不调用可写智能体", { timeout: 30000 }, async () => {
+  for (const action of ['prepare', 'submit', 'collect'] as const) {
+    const h = await harness(() => ({ task: { ...active().task,
+      ...(action === 'submit' ? { state: 'awaiting_confirmation' } : action === 'collect' ? { submissionAttempt: { nonce: 'intent-before-click' } } : {}) } }), 'job_fixture', true);
+    try { h.ready(); assert.equal((await h.exited)[0], 0, h.state().errors); assert.match(h.state().output, new RegExp(`"fixture":"${action}"`)); assert.equal(h.state().reads, 3); }
+    finally { await h.close(); }
+  }
+});
 
 test("真实wrapper未获READY就遇父管道关闭，不读API不启动控制器", { timeout: 20_000 }, async () => {
   const h = await harness(() => active());

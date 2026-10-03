@@ -11,7 +11,7 @@ export type TakeoverProcessProbe =
   | { state: "unknown"; reason: string };
 export type TakeoverWorker = { slot: JimengWorkerSlot; cdpPort: number; profileDir: string };
 export type TakeoverAction = "prepare" | "submit" | "collect";
-export type TakeoverTask = Pick<JimengBrowserTask, "id" | "state" | "workerSlot" | "submittedAt" | "automation" | "confirmationDecision">;
+export type TakeoverTask = Pick<JimengBrowserTask, "id" | "state" | "workerSlot" | "submittedAt" | "submissionAttempt" | "automation" | "confirmationDecision">;
 export type TakeoverDependencies = {
   now?: () => number;
   probeProcess?: (pid: number) => Promise<TakeoverProcessProbe>;
@@ -84,7 +84,7 @@ export function probeTakeoverProcess(pid: number): Promise<TakeoverProcessProbe>
 
 const submittedCheckpoints = new Set(["submitted", "conversation_renamed", "result_watch_installed", "result_detected", "result_collected"]);
 export function hasJimengSubmission(task: TakeoverTask): boolean {
-  return Boolean(task.submittedAt || submittedCheckpoints.has(task.automation.checkpoint)
+  return Boolean(task.submissionAttempt || task.submittedAt || submittedCheckpoints.has(task.automation.checkpoint)
     || ["submitted", "awaiting_collection", "collecting_result", "completed"].includes(task.state));
 }
 

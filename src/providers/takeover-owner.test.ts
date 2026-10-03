@@ -204,7 +204,7 @@ test("wrapper先等READY，Chrome与控制器Job隔离；submitted分支不调�
   assert.ok(wrapper.indexOf("$ReadyLine = [Console]::ReadLine()") < wrapper.indexOf("Invoke-RestMethod"));
   assert.ok(wrapper.indexOf("start-chrome.ps1") < wrapper.indexOf("$ControllerJobHandle ="));
   assert.match(wrapper, /JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE/u);
-  assert.match(wrapper, /if \(-not \$Submitted\) \{[\s\S]*& \$OriginalScript[\s\S]*-SkipChromeStart/u);
+  assert.match(wrapper, /if \(-not \$Submitted -and -not \$DeterministicScript\) \{[\s\S]*& \$OriginalScript[\s\S]*-SkipChromeStart/u);
   const collectionBranch = wrapper.split("# Submitted means collection only")[1]!;
   assert.doesNotMatch(collectionBranch, /& \$OriginalScript/u);
   assert.match(collectionBranch, /& \$Node \$WatchScript watch --jobId/u);

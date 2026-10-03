@@ -43,7 +43,7 @@ export function existingVideoJob(shotId: string): string | undefined {
   // A user's cancellation must not resurrect an earlier candidate/submission.
   if (latest.status === "cancelled") return latest.id;
   if (["queued", "running", "succeeded"].includes(latest.status)
-    || getJimengBrowserTask(latest.id)?.submittedAt) return latest.id;
+    || getJimengBrowserTask(latest.id)?.submittedAt || getJimengBrowserTask(latest.id)?.submissionAttempt) return latest.id;
   return undefined;
 }
 
@@ -57,7 +57,7 @@ export function supersedeQueuedVideoJobs(episodeId: string, profileId: string, m
     const task = getJimengBrowserTask(job.id);
     const snapshot = fromJson<{ adapter?: string; config?: { model?: string } }>(job.profile_snapshot_json, {});
     if (task) {
-      if (snapshot.adapter !== "jimeng-browser" || task.submittedAt || task.automation.uploadedReferenceCount > 0
+      if (snapshot.adapter !== "jimeng-browser" || task.submissionAttempt || task.submittedAt || task.automation.uploadedReferenceCount > 0
         || !isJimengTaskQueuePending(task) || (job.remote_task_id && job.remote_task_id !== task.id)) continue;
     } else if (job.status !== "queued" || job.remote_task_id) continue;
     const input = fromJson<{ options?: { browserModel?: string } }>(job.input_json, {});
@@ -97,7 +97,7 @@ export function reconcileVideoResult(
     return { status: "blocked", message: "原视频已被人工驳回，不能自动优选" };
   const checkpoint = previous?.jobId === jobId ? { ...previous }
     : { jobId, firstSeenAt: nowIso(), attempts: 0 };
-  if (!task?.submittedAt) {
+  if (!task?.submittedAt && !task?.submissionAttempt) {
     if (["queued", "running"].includes(job.status))
       return { status: "waiting", checkpoint, message: "原视频任务仍在执行，继续等待原结果" };
     return { status: "blocked", message: assetId ? videoCandidateIssue(shot, assetId, jobId)! : "生成任务缺少可回收的原视频产物" };

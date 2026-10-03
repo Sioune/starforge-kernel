@@ -308,6 +308,7 @@ async function startJimengTakeover(
         "-File", fileURLToPath(new URL("../scripts/jimeng-takeover-owned.ps1", import.meta.url)),
         "-AttemptId", reservation.attemptId,
         "-TakeoverScript", script,
+        "-DeterministicScript", fileURLToPath(new URL("../tools/jimeng/scripts/chrome-takeover.mjs", import.meta.url)),
         "-JobId", jobId,
         "-ControllerMode", controller.kind === "codex-agent" ? "Codex" : "DeepSeekCompatible",
         ...(controller.kind === "codex-agent" ? ["-Model", JIMENG_CODEX_TAKEOVER_MODEL] : []),

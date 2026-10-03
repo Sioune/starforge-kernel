@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory = $true)][ValidatePattern('^jta_[A-Za-z0-9-]+$')][string]$AttemptId,
   [Parameter(Mandatory = $true)][string]$TakeoverScript,
+  [string]$DeterministicScript = '',
   [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$JobId,
   [ValidateSet('Codex', 'DeepSeekCompatible')][string]$ControllerMode = 'Codex',
   [string]$Model = 'gpt-5.6-sol',
@@ -31,7 +32,7 @@ function Test-ActiveBoundTask($CurrentTask) {
   return $true
 }
 function Test-SubmittedTask($CurrentTask) {
-  return [bool]$CurrentTask.submittedAt -or [string]$CurrentTask.state -in @('submitted', 'awaiting_collection', 'collecting_result') -or
+  return [bool]$CurrentTask.submissionAttempt -or [bool]$CurrentTask.submittedAt -or [string]$CurrentTask.state -in @('submitted', 'awaiting_collection', 'collecting_result') -or
     [string]$CurrentTask.automation.checkpoint -in @('submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected')
 }
 
@@ -94,7 +95,7 @@ if (-not (Test-ActiveBoundTask $Task)) { exit 0 }
 if ($Submitted -and -not (Test-SubmittedTask $Task)) { throw 'Submission evidence disappeared; refusing to prepare again.' }
 $Submitted = Test-SubmittedTask $Task
 
-if (-not $Submitted) {
+if (-not $Submitted -and -not $DeterministicScript) {
   # Existing pre-submission controller/configuration is passed through unchanged.
   & $OriginalScript -JobId $JobId -ControllerMode $ControllerMode -Model $Model -KernelApi $KernelApi `
     -CdpPort $CdpPort -WorkerSlot $WorkerSlot -ProfileDir $ProfileDir -SkipChromeStart
@@ -104,6 +105,10 @@ if (-not $Submitted) {
 # Submitted means collection only, even if an obsolete task state says filling.
 # Do not call the legacy Codex prompt containing prepare/submit instructions for this phase.
 $WatchScript = Join-Path $ScriptDir 'chrome-takeover.mjs'
+if ($DeterministicScript) {
+  $WatchScript = (Resolve-Path -LiteralPath $DeterministicScript -ErrorAction Stop).Path
+  $env:STARFORGE_JIMENG_BROWSER_ROOT = $ProjectRoot
+}
 if ($ControllerMode -eq 'Codex') {
   $PinnedCodex = Join-Path (Split-Path -Parent $PSScriptRoot) 'node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe'
   $Codex = if ($env:KERNEL_JIMENG_CODEX_PATH) { $env:KERNEL_JIMENG_CODEX_PATH } else { $PinnedCodex }
@@ -114,11 +119,11 @@ if ($ControllerMode -eq 'Codex') {
   $PromptPath = Join-Path $WorkDir "collect-$AttemptId.txt"
   $Prompt = @"
 This is the Codex collection-only controller for Starforge Jimeng task $JobId, worker $WorkerSlot.
-The kernel has verified submission evidence: state=$($Task.state), checkpoint=$($Task.automation.checkpoint), submittedAt=$($Task.submittedAt).
+The kernel checkpoint is state=$($Task.state), checkpoint=$($Task.automation.checkpoint), submittedAt=$($Task.submittedAt).
 The existing browser model is $($Task.browserModel). Preserve this task and its account/profile; do not reconfigure it.
 Review this checkpoint and reply with a short acknowledgement that only the existing submitted result may be watched/collected.
 Do not call any tools, run shell commands, open a browser, create conversations, upload, prepare, submit, click generation or spend credits.
-After your acknowledgement, the deterministic wrapper itself runs exactly the existing watch command to collect the original result.
+After your acknowledgement, the deterministic wrapper alone executes the appropriate verified checkpoint. Never edit its code or invent a submission from an older same-prompt record.
 If details are insufficient, report the uncertainty; do not propose or execute a fresh submission.
 "@
   Set-Content -LiteralPath $PromptPath -Value $Prompt -Encoding utf8
@@ -134,6 +139,12 @@ If details are insufficient, report the uncertainty; do not propose or execute a
 # Re-read immediately before collection. A user cancellation is never overridden by a stale launch.
 $LatestResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
 if (-not (Test-ActiveBoundTask $LatestResponse.task)) { exit 0 }
+if ($DeterministicScript -and -not (Test-SubmittedTask $LatestResponse.task)) {
+  $Action = if ([string]$LatestResponse.task.state -in @('awaiting_confirmation', 'auto_confirming')) { 'submit' } else { 'prepare' }
+  $Node = (Get-Command node -ErrorAction Stop).Source
+  & $Node $WatchScript $Action --jobId $JobId --kernelApi $KernelApi --cdpUrl $CdpUrl --workerSlot $WorkerSlot --profileDir $ProfileDir
+  exit $LASTEXITCODE
+}
 if (-not (Test-SubmittedTask $LatestResponse.task)) { throw 'Submission evidence disappeared; refusing collection on an unverified task.' }
 $Node = (Get-Command node -ErrorAction Stop).Source
 & $Node $WatchScript watch --jobId $JobId --kernelApi $KernelApi --cdpUrl $CdpUrl --workerSlot $WorkerSlot --profileDir $ProfileDir
