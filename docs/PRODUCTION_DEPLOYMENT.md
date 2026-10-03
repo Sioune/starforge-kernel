@@ -82,7 +82,7 @@ SDK 内置 CLI 与桌面 CLI 可能版本不同。若当前账号的桌面默认
 
 `KERNEL_CODEX_PROXY_URL` 同时传给 Codex 即梦 A/B 接管的 PowerShell 宿主及其后代，包括只回收原任务的路径；DeepSeek 接管保持原环境。避免共享 `CODEX_HOME` 的调用在无代理端口和已配置端口之间反复重建 Windows 沙箱。不得通过关闭沙箱、直接修改安装标记或自动接受管理员授权解决。已有标记不一致时仍可能需要一次正常初始化；其他外部 Codex 客户端的不同配置不在本补丁保证范围内。
 
-本机计划任务可用 PowerShell 的 `-NoProfile -NonInteractive -WindowStyle Hidden -File C:\Starforge\current\scripts\start-production-hidden.ps1` 启动。脚本同步等待 Node 并传递退出码，保留计划任务的失败重启能力，避免普通可见终端成为生产宿主。切换前备份任务定义和生产环境；保留原触发器、身份及三个自动化开关原值。进程中断退出码只能证明服务被中断，不能据此认定沙箱安装是直接原因。
+本机服务使用独立隐藏保活宿主和每分钟兜底计划任务，详见 [服务保活与维护停机](SERVICE_LIVENESS.md)。旧 `start-production-hidden.ps1` 已禁用，它不能保证子进程停机，禁止再作为计划任务入口。发布前必须持久设置维护停止并核实端口消失，不能仅停止计划任务；恢复运行时显式设置 running。切换前备份任务定义和生产环境；保留原身份及三个自动化开关原值。进程中断退出码只能证明服务被中断，不能据此认定沙箱安装是直接原因。
 
 ## 3. 构建候选版本
 
