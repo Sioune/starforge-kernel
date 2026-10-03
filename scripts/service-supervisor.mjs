@@ -1,7 +1,7 @@
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync, readFileSync, appendFileSync, existsSync, renameSync, openSync, closeSync, statSync } from 'node:fs';
+import { mkdirSync, readFileSync, appendFileSync, existsSync, renameSync, openSync, closeSync, statSync, realpathSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
@@ -183,7 +183,7 @@ export async function run(c) {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(resolve(process.argv[1]))).href) {
   const c = loadConfig(resolve(process.argv[2]));
   const action = process.argv[3] ?? 'run';
   if (action === 'run') await run(c);
