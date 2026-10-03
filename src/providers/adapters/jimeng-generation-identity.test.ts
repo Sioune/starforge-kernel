@@ -38,6 +38,7 @@ test('真实 API 保存提交身份、结果绑定和来源；错误归属不能
   assert.equal((await patch({ submissionAttempt: { ...attempt, nonce: 'ffffffff-1234-1234-1234-123456789abc' } })).status, 409);
   assert.equal((await patch({ boundRecord: { ...boundRecord, recordKey: 'other' } })).status, 409);
   assert.equal((await patch({ resultSource: { ...resultSource, recordKey: 'old' } })).status, 409);
+  for (const key of ['submissionAttempt', 'boundRecord', 'resultSource']) assert.equal((await patch({ [key]: null })).status, 409);
   const second = await fixture(); updateJimengBrowserTask(second.task.id, { submissionAttempt: second.attempt });
   assert.throws(() => updateJimengBrowserTask(second.task.id, { boundRecord: { ...boundRecord, submissionNonce: second.attempt.nonce } }), /ALREADY_OWNED/);
 });

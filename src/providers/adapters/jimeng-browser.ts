@@ -962,6 +962,10 @@ export function updateJimengBrowserTask(
 }
 
 export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource }): void {
+  for (const key of ["submissionAttempt", "boundRecord", "resultSource"] as const) {
+    if (Object.hasOwn(patch, key) && patch[key] !== undefined && (!patch[key] || typeof patch[key] !== "object" || Array.isArray(patch[key])))
+      throw new Error("JIMENG_SUBMISSION_IDENTITY_INVALID: 不能清除或伪造已保存的提交/结果身份");
+  }
   if (patch.submissionAttempt) assertSubmissionAttempt(current, patch.submissionAttempt);
   const next = { ...current, submissionAttempt: patch.submissionAttempt ?? current.submissionAttempt };
   if (patch.boundRecord) {

@@ -15,7 +15,7 @@ const win = process.platform === 'win32';
 const directory = mkdtempSync(join(tmpdir(), 'starforge-no-console-'));
 const probe = join(directory, 'probe.exe'), launcher = join(directory, 'guardian.exe');
 const pwsh = powershellExecutable();
-test.after(() => rmSync(directory, { recursive: true, force: true }));
+test.after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
 if (win) {
   const compiler = join(process.env.WINDIR, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
   for (const [source, output, target] of [['scripts/fixtures/no-console-probe.cs', probe, 'exe'], ['scripts/background-launcher.cs', launcher, 'winexe']]) {

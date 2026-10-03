@@ -13,6 +13,7 @@ test('同提示词重生是新任务：旧卡留在基线，本任务持久保�
   await beginGenerationSubmission(input);
   assert.equal(writes, 1); assert.equal(clicks, 1);
   assert.equal(selectGenerationRecord(current, [record('old')]), null);
+  assert.equal(selectGenerationRecord(current, [{ ...record('new'), referenceCount: 0 }, { ...record('new'), referenceCount: 1 }]).referenceCount, 1);
   assert.equal(selectGenerationRecord(current, [record('old'), record('new')]).recordKey, 'new');
   await assert.rejects(beginGenerationSubmission(input), /ALREADY_SUBMITTED/);
   assert.equal(clicks, 1);

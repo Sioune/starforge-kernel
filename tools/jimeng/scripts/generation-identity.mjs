@@ -11,7 +11,8 @@ export function selectGenerationRecord(task, records) {
     if (bound ? record.recordKey !== bound.recordKey
       : attempt.baselineRecordKeys.includes(record.recordKey)) continue;
     const prior = unique.get(record.recordKey);
-    const score = value => (value.videos ?? []).filter(video => video.duration > 0 && video.readyState > 0).length;
+    const score = value => (value.videos ?? []).filter(video => video.duration > 0 && video.readyState > 0).length * 10
+      + Number(value.referenceCount === task.referenceImages.length);
     if (!prior || score(record) > score(prior)) unique.set(record.recordKey, record);
   }
   if (unique.size > 1) throw new Error("JIMENG_RESULT_AMBIGUOUS: 本次提交出现多个新结果，禁止自动取历史片或任意一片");
