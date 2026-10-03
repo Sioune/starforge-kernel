@@ -68,9 +68,39 @@ export async function openBoundResultDownload(page, record, targetVideo, click) 
   await click((await video.count()) ? video : card);
   const dialog = page.locator('[role="dialog"]:visible, [class*="modal-wrapper-"]:visible').filter({ has: page.locator("video") }).last();
   await dialog.waitFor({ state: "visible", timeout: 30000 });
-  const sources = await dialog.locator("video").evaluateAll(videos => videos.map(video => video.src || video.currentSrc));
-  if (!targetVideo.src || !sources.includes(targetVideo.src))
-    throw new Error("JIMENG_DOWNLOAD_IDENTITY_MISMATCH: 当前详情不是本任务结果，拒绝下载上一条视频");
+  // Preview/detail use different transcoded objects and signed URLs on Jimeng.
+  // Validate the detail's active record key, not its CDN host or URL signature.
+  // Only inspect props on the video's local component chain inside this dialog;
+  // the global history/store can contain every old record and is not evidence.
+  let matched = false;
+  const deadline = Date.now() + 10000;
+  do {
+    const identity = await dialog.evaluate(element => {
+      const videos = [...element.querySelectorAll("video")];
+      const recordKeys = new Set();
+      for (const video of videos) {
+        let node = video, firstFiber;
+        while (node && element.contains(node)) {
+          const fiberKey = Object.keys(node).find(key => key.startsWith("__reactFiber$"));
+          if (fiberKey) { firstFiber = node[fiberKey]; break; }
+          node = node.parentElement;
+        }
+        for (let fiber = firstFiber, index = 0; fiber && index < 24; fiber = fiber.return, index++) {
+          if (fiber.stateNode instanceof Element && !element.contains(fiber.stateNode)) break;
+          for (const key of [fiber.memoizedProps?.uniqueKey, fiber.memoizedProps?.id])
+            if (typeof key === "string" && /^[a-f0-9-]{36}$/i.test(key)) recordKeys.add(key);
+        }
+      }
+      return { recordKeys: [...recordKeys], sources: videos.map(video => video.currentSrc || video.src).filter(Boolean) };
+    });
+    if (identity.recordKeys.length) {
+      if (identity.recordKeys.length !== 1 || identity.recordKeys[0] !== record.recordKey) break;
+      matched = identity.sources.length > 0;
+    } else matched = Boolean(targetVideo.src && identity.sources.includes(targetVideo.src));
+    if (matched) break;
+    await page.waitForTimeout(200);
+  } while (Date.now() < deadline);
+  if (!matched) throw new Error("JIMENG_DOWNLOAD_IDENTITY_MISMATCH: 当前详情不是本任务结果，拒绝下载上一条视频");
   const download = dialog.locator("button:visible").filter({ hasText: /^下载$/ }).first();
   await download.waitFor({ state: "visible", timeout: 30000 });
   return download;

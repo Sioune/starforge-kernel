@@ -58,6 +58,25 @@ test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打�
     await page.setContent(`<div data-generated-record-key="new"><div class="video-card-container-test" onclick="document.querySelector('[role=dialog]').style.display='block';document.querySelector('#detail').src=window.wrong?'https://example.invalid/old.mp4':'https://example.invalid/new.mp4'"><video src="https://example.invalid/new.mp4"></video></div></div><div role="dialog"><video id="detail" src="https://example.invalid/old.mp4"></video><button onclick="window.downloads=(window.downloads||0)+1">下载</button></div><script>document.addEventListener('keydown',event=>{if(event.key==='Escape')document.querySelector('[role=dialog]').style.display='none'})</script>`);
     const download = await openBoundResultDownload(page, { recordKey: 'new' }, { src: 'https://example.invalid/new.mp4' }, element => element.click());
     await download.click(); assert.equal(await page.evaluate(() => window.downloads), 1);
+    await page.evaluate(() => {
+      const detail = document.querySelector('#detail');
+      detail.__reactFiber$test = { memoizedProps: {}, stateNode: detail, return: { memoizedProps: { uniqueKey: '12345678-1234-1234-1234-123456789abc' }, return: null } };
+      document.querySelector('[data-generated-record-key]').setAttribute('data-generated-record-key', '12345678-1234-1234-1234-123456789abc');
+      window.wrong = true;
+    });
+    // The platform's detail may use another transcode; a local active UUID is
+    // decisive. A global unrelated store must not count as ownership.
+    const transcoded = await openBoundResultDownload(page, { recordKey: '12345678-1234-1234-1234-123456789abc' }, { src: 'https://example.invalid/new.mp4' }, element => element.click());
+    assert.ok(await transcoded.isVisible());
+    await page.evaluate(() => {
+      const detail = document.querySelector('#detail');
+      detail.parentElement.__reactFiber$test = detail.__reactFiber$test;
+      delete detail.__reactFiber$test;
+    });
+    assert.ok(await (await openBoundResultDownload(page, { recordKey: '12345678-1234-1234-1234-123456789abc' }, { src: 'https://example.invalid/new.mp4' }, element => element.click())).isVisible());
+    await page.evaluate(() => { document.querySelector('#detail').parentElement.__reactFiber$test.return.memoizedProps.uniqueKey = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'; document.querySelector('[data-generated-record-key]').setAttribute('data-generated-record-key', 'new'); });
+    await assert.rejects(openBoundResultDownload(page, { recordKey: 'new' }, { src: 'https://example.invalid/old.mp4' }, element => element.click()), /DOWNLOAD_IDENTITY_MISMATCH/);
+    await page.evaluate(() => { delete document.querySelector('#detail').parentElement.__reactFiber$test; });
     await page.evaluate(() => { window.wrong = true; });
     await assert.rejects(openBoundResultDownload(page, { recordKey: 'new' }, { src: 'https://example.invalid/new.mp4' }, element => element.click()), /DOWNLOAD_IDENTITY_MISMATCH/);
     assert.equal(await page.evaluate(() => window.downloads), 1);

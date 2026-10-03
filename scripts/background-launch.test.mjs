@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Codex } from '@openai/codex-sdk';
@@ -15,7 +16,12 @@ const win = process.platform === 'win32';
 const directory = mkdtempSync(join(tmpdir(), 'starforge-no-console-'));
 const probe = join(directory, 'probe.exe'), launcher = join(directory, 'guardian.exe');
 const pwsh = powershellExecutable();
-test.after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }));
+// Aborted SDK child pipes can close on the following I/O turn. Synchronous
+// retries block that turn and keep the Windows executable/output handles open.
+test.after(async () => {
+  await new Promise(resolve => setTimeout(resolve, 100));
+  await rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+});
 if (win) {
   const compiler = join(process.env.WINDIR, 'Microsoft.NET/Framework64/v4.0.30319/csc.exe');
   for (const [source, output, target] of [['scripts/fixtures/no-console-probe.cs', probe, 'exe'], ['scripts/background-launcher.cs', launcher, 'winexe']]) {
