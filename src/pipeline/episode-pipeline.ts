@@ -189,10 +189,11 @@ type PipelineResumeAudit = {
 };
 type PipelineState = {
   shotSchedulerVersion?: 1;
+  resumedSelectedKeyframe?: { assetId: string };
   /** Only an explicit episode resume may release this episode-owned cancellation. */
   episodeCancellation?: { version: 1; runId: string; cancelledAt: string; previousStatus: "running" | "attention";
     originalActiveJobId?: string | null };
-  episodeCancellationResume?: { runId: string; cancelledAt: string; resumedAt: string };
+  episodeCancellationResume?: { runId: string; cancelledAt: string; resumedAt: string; source?: "legacy-bulk-cancel" };
   shotCheckpointResume?: ShotCheckpointResumeOptions & { resumedAt: string; previousError: { code: string; message: string } | null };
   shotResumeFence?: ShotResumeFence;
   keyframeGateSignature?: string;
@@ -2961,6 +2962,24 @@ async function tickGenerationStage(
   const state = pipelineState(row);
   // Reconcile recovered media BEFORE pre-submission checks. Lost pointers / late callbacks
   // must not turn a completed paid task into attention, another submission, or a skipped shot.
+  if (capability === "image" && state.resumedSelectedKeyframe && !row.active_job_id) {
+    const shot = shots[0], image = shot && selectedAssets(shot.id, "image");
+    if (!shot || image?.id !== state.resumedSelectedKeyframe.assetId || !existsSync(image.path)) {
+      const next = { ...state }; delete next.resumedSelectedKeyframe;
+      updatePipeline(row, { state: next, message: "续跑期间优选图已变化，按当前原检查点重新核对" }); return;
+    }
+    const profileId = reviewProfileFor(config, true);
+    if (!profileId) throw new PipelineApiError("KEYFRAME_IMAGE_QC_UNAVAILABLE", "原优选图跨镜质检已过期，需配置审核通道或人工复核；不重新生图");
+    updatePipeline(row, { message: `${shot.code} 正在更新原优选图跨镜质检；不重放旧生图或资产发现任务` });
+    const qc = await runKeyframeImageQc(shot.id, image.id, { profileId });
+    const owner = reloadPipeline(row);
+    if (!owner || owner.status !== "running" || selectedAssets(shot.id, "image")?.id !== image.id) return;
+    if (qc.status === "running" || qc.status === "pending") return;
+    if (!keyframeQcAccepted(qc)) throw new PipelineApiError(qc.error?.code ?? "KEYFRAME_IMAGE_REVIEW_FAILED",
+      `${shot.code} 原优选图重审未通过：${qc.error?.message ?? "请复核当前图"}`, qc.status === "error");
+    const next = { ...pipelineState(owner) }; delete next.resumedSelectedKeyframe;
+    updatePipeline(owner, { state: next, message: `${shot.code} 原优选图跨镜质检已更新，继续当前成果` }); return;
+  }
   if (capability === "image" && state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
   if (capability === "image" && startPropAppearance(row, config, shots)) return;
   if (capability === "video") {
@@ -4899,7 +4918,16 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
       const shot = child.scope_shot_id ? getShot(child.scope_shot_id) : undefined;
       if (!shot || shot.episodeId !== episodeId) continue; // deleted/replaced checkpoints remain tombstones
       const initialChildState = pipelineState(child);
-      const cancellation = initialChildState.episodeCancellation;
+      // The pre-receipt bulk-cancel operation left an explicit durable marker,
+      // but no episodeCancellation JSON. Only this accepted whole-episode resume
+      // may adopt it; unmarked/individual cancellations remain protected.
+      const legacyBulkCancel = child.status === "cancelled" && child.run_id === resumed.run_id
+        && !initialChildState.episodeCancellation && Boolean(child.finished_at)
+        && child.message === "用户明确取消全部生产旧任务；原成果、内容及历史检查点保留，不再自动续跑。";
+      const cancellation = initialChildState.episodeCancellation ?? (legacyBulkCancel ? {
+        version: 1 as const, runId: resumed.run_id, cancelledAt: child.finished_at!,
+        previousStatus: "running" as const, originalActiveJobId: child.active_job_id,
+      } : undefined);
       const restoreCancellation = child.status === "cancelled" && cancellation?.version === 1
         && cancellation.runId === resumed.run_id && ["running", "attention"].includes(cancellation.previousStatus);
       if (child.status === "cancelled" && !restoreCancellation) continue;
@@ -4927,10 +4955,36 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
       run("UPDATE episode_shot_pipelines SET config_json=? WHERE id=? AND run_id=?", toJson(nextConfig), child.id, child.run_id);
       if (restoreCancellation) {
         childState = { ...childState, episodeCancellation: undefined,
-          episodeCancellationResume: { runId: resumed.run_id, cancelledAt: cancellation!.cancelledAt, resumedAt: nowIso() } };
+          episodeCancellationResume: { runId: resumed.run_id, cancelledAt: cancellation!.cancelledAt, resumedAt: nowIso(),
+            ...(legacyBulkCancel ? { source: "legacy-bulk-cancel" as const } : {}) } };
         const frontier = shotFrontier(resumed, shot, childState);
-        // Keep an unfinished repair in its original phase; concrete completed results may move ahead.
-        const stage = ["keyframe-review", "create-assembly"].includes(frontier) ? frontier : child.stage;
+        const originalJob = jobId ? getJobExecution(jobId)?.job : undefined;
+        const originalStillExecuting = originalJob && ["queued", "running"].includes(originalJob.status);
+        const preVideoCheckpoint = ["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "keyframe-review"].includes(child.stage);
+        const selectedImage = selectedAssets(shot.id, "image");
+        const staleSelectedImage = preVideoCheckpoint && selectedImage && existsSync(selectedImage.path)
+          && getKeyframeImageQc(selectedImage.id)?.status === "stale" && !originalStillExecuting;
+        const keyframePhaseComplete = preVideoCheckpoint
+          && ["write-video-prompts", "generate-videos"].includes(frontier)
+          && Boolean(usableSelectedAsset(shot.id, "image")) && !originalStillExecuting;
+        // A usable human-selected image completes the old image checkpoint, not
+        // its historical failed repair. Never detach an in-flight original call.
+        const stage = ["keyframe-review", "create-assembly"].includes(frontier) || keyframePhaseComplete ? frontier
+          : staleSelectedImage ? "generate-keyframes" : child.stage;
+        if (keyframePhaseComplete || staleSelectedImage) {
+          childState = clearActiveState(child, childState);
+          delete childState.blockedInputSignature; delete childState.dependencyWait;
+          delete childState.assetDiscovery; delete childState.keyframeRemediationJob;
+          if (childState.keyframeHardFailure?.shotId === shot.id) delete childState.keyframeHardFailure;
+          childState.keyframeBlocks = Object.fromEntries(Object.entries(childState.keyframeBlocks ?? {}).filter(([id]) => id !== shot.id));
+          // Preserve retry/content budgets and old evidence; mark only superseded
+          // pre-video recovery issues as resolved by the actual selected result.
+          childState.recoveryIssues = Object.fromEntries(Object.entries(childState.recoveryIssues ?? {}).map(([key, issue]) => [key,
+            ["prepare-assets:", "write-keyframe-prompts:", "generate-keyframes:"].some(prefix => key.startsWith(prefix))
+              ? { ...issue, status: "resolved", resolvedAt: nowIso(), nextCheckAt: undefined } : issue]));
+          jobId = null;
+          if (!keyframePhaseComplete && staleSelectedImage) childState.resumedSelectedKeyframe = { assetId: selectedImage!.id };
+        }
         const status = stage === "create-assembly" ? "completed" : stage === "keyframe-review" ? "paused" : "running";
         updatePipeline(child, { status, stage, state: childState, activeJobId: jobId, error: null,
           finishedAt: status === "completed" ? nowIso() : null,

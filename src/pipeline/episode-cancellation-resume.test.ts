@@ -17,7 +17,7 @@ globalThis.fetch = async () => { assert.fail("恢复检查点不能调用供应�
 afterEach(() => run("UPDATE episode_pipelines SET status='paused'"));
 after(() => { globalThis.fetch = originalFetch; db.close(); rmSync(dir, { recursive: true, force: true }); });
 
-type Row = { id: string; run_id: string; status: string; stage: string; state_json: string; active_job_id: string | null };
+type Row = { id: string; scope_shot_id: string; run_id: string; status: string; stage: string; state_json: string; active_job_id: string | null };
 function fixture(status = "running", states = ["running", "attention", "running"]) {
   const drama = createDrama({ title: "整集取消续跑隔离" });
   const ep = createEpisode({ dramaId: drama.id, code: "E05", title: "恢复原检查点" });
@@ -87,6 +87,79 @@ test("过期轮次的取消来源不能授权恢复当前分镜", () => {
     version: 1, runId: "old-run", cancelledAt: "2026-09-29", previousStatus: "running" } }), c.id);
   assert.equal(resumeEpisodePipeline(f.ep.id)!.status, "attention");
   assert.equal(children(f)[0].status, "cancelled");
+});
+
+test("旧批量取消在明确重启本集后接回人工补齐关键帧，不影响其他取消集、不新建任务", () => {
+  const f = fixture("attention", ["cancelled", "cancelled"]), other = fixture("cancelled", ["cancelled"]);
+  const marker = "用户明确取消全部生产旧任务；原成果、内容及历史检查点保留，不再自动续跑。";
+  for (const c of [...children(f), ...children(other)]) run("UPDATE episode_shot_pipelines SET message=?,finished_at='2026-10-01T05:14:47Z' WHERE id=?", marker, c.id);
+  for (const s of f.shots) {
+    const path = join(dir, `${s.id}.png`); writeFileSync(path, "human-keyframe");
+    const a = createShotAsset({ dramaId: f.drama.id, shotId: s.id, kind: "image", mime: "image/png", path, bytes: 14, sha256: s.id });
+    selectAsset(s.id, a.id);
+  }
+  const foreign = children(other), jobs = fingerprint("jobs"), assets = fingerprint("assets");
+  const result = startEpisodePipeline(f.ep.id, { executionMode: "end-to-end" })!;
+  assert.equal(result.status, "running"); assert.equal(result.stage, "write-video-prompts");
+  assert.equal(result.runId, f.p.runId);
+  for (const c of children(f)) {
+    assert.equal(c.stage, "write-video-prompts"); assert.equal(c.status, "running");
+    const state = JSON.parse(c.state_json);
+    assert.equal(state.episodeCancellationResume.source, "legacy-bulk-cancel");
+    assert.equal(state.retryAttempts.exact.attempts, 2);
+    assert.equal(state.keyframeRemediationAttempts[c.scope_shot_id].attempts, 2);
+    assert.equal(state.keyframeHardFailure, undefined);
+  }
+  assert.deepEqual(children(other), foreign); assert.deepEqual(fingerprint("jobs"), jobs);
+  assert.deepEqual(fingerprint("assets"), assets);
+  const restored = children(f); startEpisodePipeline(f.ep.id, { executionMode: "end-to-end" });
+  assert.deepEqual(children(f), restored);
+});
+
+test("现代整集取消后人工补图也应前移，不重放失败生图检查点", () => {
+  const f = fixture("running", ["attention"]); cancelEpisodePipeline(f.ep.id);
+  const s = f.shots[0], path = join(dir, `${s.id}.png`); writeFileSync(path, "human-keyframe");
+  selectAsset(s.id, createShotAsset({ dramaId: f.drama.id, shotId: s.id, kind: "image", mime: "image/png", path, bytes: 14, sha256: s.id }).id);
+  assert.equal(resumeEpisodePipeline(f.ep.id, { executionMode: "end-to-end" })!.stage, "write-video-prompts");
+  assert.equal(children(f)[0].stage, "write-video-prompts");
+});
+
+test("补图后的续跑不丢弃仍在执行的原生图任务，不放行缺失的优选文件", () => {
+  const f = fixture("running", ["running", "running"]);
+  const jobId = newId("job");
+  run(`INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+    VALUES(?,?,'image','image-codex-local','{}','shot',?,'{}','running','2026-10-01')`, jobId, f.drama.id, f.shots[0].id);
+  run("UPDATE episode_shot_pipelines SET active_job_id=? WHERE scope_shot_id=?", jobId, f.shots[0].id);
+  cancelEpisodePipeline(f.ep.id);
+  for (const [i, s] of f.shots.entries()) {
+    const path = join(dir, `${s.id}.png`); if (!i) writeFileSync(path, "human-keyframe");
+    selectAsset(s.id, createShotAsset({ dramaId: f.drama.id, shotId: s.id, kind: "image", mime: "image/png", path, bytes: 14, sha256: s.id }).id);
+  }
+  const jobs = fingerprint("jobs"); resumeEpisodePipeline(f.ep.id, { executionMode: "end-to-end" });
+  const active = children(f).find(c => c.scope_shot_id === f.shots[0].id)!;
+  assert.equal(active.stage, "generate-keyframes"); assert.equal(active.active_job_id, jobId);
+  assert.equal(children(f).find(c => c.scope_shot_id === f.shots[1].id)!.stage, "generate-keyframes");
+  assert.deepEqual(fingerprint("jobs"), jobs);
+});
+
+test("优选图跨镜报告过期时接回原图重审，不重放旧资产发现也不假放行", () => {
+  const f = fixture("running", ["attention"]), s = f.shots[0], c = children(f)[0];
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson({ ...JSON.parse(c.state_json),
+    activeAction: "asset-discovery", assetDiscovery: { obsolete: true } }), c.id);
+  cancelEpisodePipeline(f.ep.id);
+  const path = join(dir, `${s.id}.png`); writeFileSync(path, "human-keyframe");
+  const a = createShotAsset({ dramaId: f.drama.id, shotId: s.id, kind: "image", mime: "image/png", path, bytes: 14, sha256: s.id });
+  selectAsset(s.id, a.id);
+  run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,error_json,references_json,profile_id,created_at,updated_at)
+    VALUES(?,?,'passed',?,NULL,'[]','text-codex-local','2026-10-01','2026-10-01')`, a.id, s.id,
+    toJson({ version: "keyframe-image-qc-v3", continuitySignature: "old-input", findings: [] }));
+  const jobs = fingerprint("jobs"); resumeEpisodePipeline(f.ep.id, { executionMode: "end-to-end" });
+  const restored = children(f)[0], state = JSON.parse(restored.state_json);
+  assert.equal(restored.stage, "generate-keyframes"); assert.equal(restored.active_job_id, null);
+  assert.deepEqual(state.resumedSelectedKeyframe, { assetId: a.id });
+  assert.equal(state.assetDiscovery, undefined); assert.equal(state.activeAction, undefined);
+  assert.equal(state.keyframeRemediationAttempts[s.id].attempts, 2);
+  assert.deepEqual(fingerprint("jobs"), jobs);
 });
 
 test("旧取消清掉指针后仍接回本镜原付费回执，不复活已取消 Job 或覆盖其他镜任务", () => {
