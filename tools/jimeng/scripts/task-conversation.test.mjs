@@ -68,12 +68,12 @@ test('隔离 DOM 命名：从创作进入，仅改新独立对话；共享默认
     await assert.rejects(renameFreshTaskConversation(page, task, witness, { isCurrent: async () => false }), /INPUT_CHANGED/);
     assert.equal(await page.evaluate(() => menuOpens), opens, 'cancelled task does not open menu');
     const paid = { ...task, submissionAttempt: { nonce: 'original-nonce' }, boundRecord: { recordKey: 'original-uuid', submissionNonce: 'original-nonce' } };
-    await page.evaluate(() => { const record=document.createElement('div'); record.dataset.generatedRecordKey='original-uuid';document.body.append(record); });
+    await page.evaluate(() => { const record=document.createElement('div'); record.dataset.generatedRecordKey='original-uuid';record.textContent='Original generated video';document.body.append(record); });
     const paidProof = await renameFreshTaskConversation(page, paid, witness, { afterSubmission: true });
     assert.equal(paidProof.recordKey, 'original-uuid');
     assert.equal(paidProof.submissionNonce, 'original-nonce');
     assert.equal(paidProof.name, renamed.name);
-    await page.evaluate(() => { const record=document.createElement('div');record.dataset.generatedRecordKey='foreign-uuid';document.body.append(record); });
+    await page.evaluate(() => { const record=document.createElement('div');record.dataset.generatedRecordKey='foreign-uuid';record.textContent='Foreign generated video';document.body.append(record); });
     await assert.rejects(renameFreshTaskConversation(page, paid, witness, { afterSubmission: true }), /EXISTING_RECORDS/);
     await page.evaluate(() => { document.querySelector('.workspace-row-active-test span').textContent='默认创作'; });
     await assert.rejects(verifyNamedTaskConversation(page, task, paidProof), /CONVERSATION_CHANGED/);
@@ -139,6 +139,11 @@ test('复用编辑器的异步清空不误报历史污染；真正历史、取�
   await setup(false);
   await assert.rejects(startFreshTaskConversation(page,task,{freshnessTimeout:300}),/CREATE_NOT_FRESH/);
   assert.equal(await page.locator('[data-generated-record-key]').count(),1,'History never deleted by automation');
+  await page.evaluate(()=>{const cached=document.createElement('section');cached.style.display='none';document.querySelector('[data-generated-record-key]').replaceWith(cached);cached.innerHTML='<div data-generated-record-key="cached-original">Hidden original video</div>';});
+  await startFreshTaskConversation(page,task,{freshnessTimeout:300});
+  assert.equal(await page.locator('[data-generated-record-key]').count(),1,'Hidden route cache is retained, never deleted');
+  await page.evaluate(()=>{document.querySelector('section[style]').style.display='block';document.querySelector('section[style]').style.position='absolute';document.querySelector('section[style]').style.top='5000px';});
+  await assert.rejects(startFreshTaskConversation(page,task,{freshnessTimeout:300}),/CREATE_NOT_FRESH/,'Offscreen but rendered history is still a foreign record');
   await setup(); let checks=0;
   await assert.rejects(startFreshTaskConversation(page,task,{isCurrent:async()=>++checks<3,freshnessTimeout:1500}),/INPUT_CHANGED/);
   await assert.rejects(startFreshTaskConversation(page,{...task,submissionAttempt:{nonce:'paid'}}),/ALREADY_SUBMITTED/);

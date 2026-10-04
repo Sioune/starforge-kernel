@@ -3,6 +3,19 @@ const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const rows = page => page.locator('[class*="workspace-row-"]:visible');
 const exactRow = (page, name) => rows(page).filter({ hasText: new RegExp(`^\\s*${escaped(name)}\\s*$`, 'u') });
 
+// Jimeng keeps the prior workspace mounted in a hidden route cache. Only
+// rendered cards belong to the current surface; offscreen rendered history
+// still counts, but display:none ancestors and visibility:hidden do not.
+function currentRenderedRecordKeys(expectEmpty = false) {
+  const keys = [...new Set([...document.querySelectorAll('[data-generated-record-key]')]
+    .filter(record => {
+      const rect = record.getBoundingClientRect(), style = getComputedStyle(record);
+      return !record.querySelector('.ProseMirror') && rect.width > 0 && rect.height > 0
+        && style.visibility !== 'hidden' && style.visibility !== 'collapse';
+    }).map(record => record.getAttribute('data-generated-record-key')).filter(Boolean))];
+  return expectEmpty ? keys.length === 0 : keys;
+}
+
 export function taskConversationTitle(task, dramaTitle = '') {
   if (!/^job_[A-Za-z0-9_-]+$/u.test(task.id ?? '')) throw new Error('Invalid original task ID');
   const suffix = ` · ${task.id}`;
@@ -68,16 +81,14 @@ export async function startFreshTaskConversation(page, task, { isCurrent = async
   // first submission. Never rename the pinned shared default in that case.
   // The editor is reused immediately while the old conversation clears
   // asynchronously. Its visibility alone is not a completed navigation.
-  await page.waitForFunction(() => ![...document.querySelectorAll('[data-generated-record-key]')]
-    .some(record => !record.querySelector('.ProseMirror')), null, { timeout: freshnessTimeout }).catch(() => {
+  await page.waitForFunction(currentRenderedRecordKeys, true, { timeout: freshnessTimeout }).catch(() => {
       throw new Error('JIMENG_CREATE_NOT_FRESH: 创作入口仍展示历史生成记录');
     });
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   return { version: 1, jobId: task.id, beforeNames, createdAt: new Date().toISOString(), desiredName, reused: false };
 }
 
-const generatedKeys = page => page.evaluate(() => [...new Set([...document.querySelectorAll('[data-generated-record-key]')]
-  .filter(record => !record.querySelector('.ProseMirror')).map(record => record.getAttribute('data-generated-record-key')).filter(Boolean))]);
+const generatedKeys = page => page.evaluate(currentRenderedRecordKeys);
 
 export async function verifyNamedTaskConversation(page, task, proof) {
   const name = persistedTaskConversationTitle(task);
