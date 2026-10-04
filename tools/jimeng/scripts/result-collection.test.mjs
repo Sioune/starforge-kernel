@@ -145,7 +145,7 @@ test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟�
       <button onclick="window.paid++">生成</button><script>window.paid=1;window.names=[];
       setTimeout(()=>{history.replaceState({},'', '?workspace=original-new');document.querySelector('aside').innerHTML+='<div class="workspace-row-test workspace-row-active-test"><span>古装剧情分镜拍摄要求</span><button aria-label="更多" onclick="document.querySelector(\\'#menu\\').hidden=false"></button></div>';},450);
       setTimeout(()=>{document.querySelector('#feed').innerHTML='<div class="video-record-test" data-generated-record-key="late-original"><p class="prompt-vizNeD">${original.prompt}</p></div>';},1200);
-      function rename(){document.querySelector('#dialog').innerHTML='<input maxlength="50" value="古装剧情分镜拍摄要求" onkeydown="if(event.key===\\'Enter\\')save(this.value)">'}
+      function rename(){document.querySelector('.workspace-row-active-test span').innerHTML='<input maxlength="50" value="古装剧情分镜拍摄要求" onkeydown="if(event.key===\\'Enter\\')save(this.value)">'}
       function save(name){names.push(name);document.querySelector('.workspace-row-active-test span').textContent=name;document.querySelector('#dialog').innerHTML='';document.querySelector('#menu').hidden=true;}</script>` }));
     await page.goto(original.submissionAttempt.pageUrl);
     const attemptBefore = JSON.stringify(original.submissionAttempt), patches=[];

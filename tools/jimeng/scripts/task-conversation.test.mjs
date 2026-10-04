@@ -32,7 +32,7 @@ test('隔离 DOM 命名：从创作进入，仅改新独立对话；共享默认
     await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
       <button onclick="create()">创作</button><aside><div class="workspace-row-test workspace-row-active-test">默认创作</div><div class="workspace-row-test">别的任务</div></aside>
       <section id="editor" contenteditable="true"></section><section id="menu" hidden><button onclick="rename()">重命名</button><button onclick="window.deleted=true">删除</button></section><section id="dialog"></section>
-      <script>window.deleted=false;window.saved=[];window.menuOpens=0;function create(){document.querySelectorAll('.workspace-row-active-test').forEach(row=>row.classList.remove('workspace-row-active-test'));const row=document.createElement('div');row.className='workspace-row-test workspace-row-active-test';row.innerHTML='<span>新对话</span><button aria-label="更多" onclick="menuOpens++;document.querySelector(\\'#menu\\').hidden=false"><svg><circle/></svg></button>';document.querySelector('aside').append(row);history.replaceState({},'', '?workspace=owned-A');}function rename(){document.querySelector('#dialog').innerHTML='<input maxlength="50" value="新对话" onkeydown="if(event.key===\\'Enter\\')save(this.value)">';}function save(name){saved.push(name);document.querySelector('.workspace-row-active-test span').textContent=name;document.querySelector('#dialog').innerHTML='';document.querySelector('#menu').hidden=true;}</script>` }));
+      <script>window.deleted=false;window.saved=[];window.menuOpens=0;window.inlineRename=false;function create(){document.querySelectorAll('.workspace-row-active-test').forEach(row=>row.classList.remove('workspace-row-active-test'));const row=document.createElement('div');row.className='workspace-row-test workspace-row-active-test';row.innerHTML='<span>新对话</span><button aria-label="更多" onclick="menuOpens++;document.querySelector(\\'#menu\\').hidden=false"><svg><circle/></svg></button>';document.querySelector('aside').append(row);history.replaceState({},'', '?workspace=owned-A');}function rename(){const field='<input maxlength="50" value="新对话" onkeydown="if(event.key===\\'Enter\\')save(this.value)">';document.querySelector(inlineRename?'.workspace-row-active-test span':'#dialog').innerHTML=field;}function save(name){saved.push(name);document.querySelector('.workspace-row-active-test span').textContent=name;document.querySelector('#dialog').innerHTML='';document.querySelector('#menu').hidden=true;}</script>` }));
     await page.goto('https://jimeng.jianying.com/ai-tool/generate');
     const fixture = await page.content();
     const pageB = await browser.newPage();
@@ -40,6 +40,7 @@ test('隔离 DOM 命名：从创作进入，仅改新独立对话；共享默认
     await pageB.goto('https://jimeng.jianying.com/ai-tool/generate');
     const taskB = { id: 'job_B1234567', conversationTitle: '垃圾星 E34 SH003 另一个任务', workerSlot: 'B' };
     const witnessB = await startFreshTaskConversation(pageB, taskB);
+    await pageB.evaluate(() => { inlineRename=true; });
     const witness = await startFreshTaskConversation(page, task);
     assert.deepEqual(witness.beforeNames, ['默认创作', '别的任务']);
     const [renamed, renamedB] = await Promise.all([renameFreshTaskConversation(page, task, witness), renameFreshTaskConversation(pageB, taskB, witnessB)]);

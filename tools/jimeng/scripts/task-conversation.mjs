@@ -119,9 +119,21 @@ export async function renameFreshTaskConversation(page, task, witness, { dramaTi
   const input = matches[0];
   const maximum = Number(await input.getAttribute('maxlength'));
   if (maximum > 0 && desiredName.length > maximum) throw new Error('JIMENG_RENAME_TITLE_LIMIT: 平台标题长度不足以保留原任务唯一编号');
-  if (!await isCurrent() || normalize(await active.innerText()) !== originalName) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+  const ownsEditor = async expectedValue => {
+    if (!await isCurrent() || page.url() !== url.href || await active.count() !== 1
+      || normalize(await input.inputValue()) !== expectedValue) return false;
+    // Jimeng edits the title in place. The row's title text disappears while
+    // its input is mounted, which is not a task/input change. Modal variants
+    // still require the unchanged active title; foreign row inputs never pass.
+    const rowOwnership = await input.evaluate(element => {
+      const row = element.closest('[class*="workspace-row-"]');
+      return row ? String(row.className).includes('workspace-row-active-') : null;
+    });
+    return rowOwnership === true || (rowOwnership === null && normalize(await active.innerText()) === originalName);
+  };
+  if (!await ownsEditor(originalName)) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   await input.fill(desiredName);
-  if (!await isCurrent()) { await input.press('Escape'); throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED'); }
+  if (!await ownsEditor(desiredName)) { await input.press('Escape'); throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED'); }
   await input.press('Enter');
   await exactRow(page, desiredName).and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
   if (await exactRow(page, desiredName).count() !== 1 || page.url() !== url.href) throw new Error('JIMENG_RENAME_NOT_VERIFIED');
