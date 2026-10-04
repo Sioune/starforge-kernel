@@ -2,6 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runObservedProcess } from "./process-watchdog.ts";
 
+test("failed media process preserves the filter cause before cascading encoder errors within a bounded log", async () => {
+  const script = "process.stderr.write('x'.repeat(12000)+'\\nFirst input timebase does not match second input timebase\\n'+Array.from({length:12},(_,i)=>'encoder cascade '+i).join('\\n'));process.exitCode=22";
+  await assert.rejects(runObservedProcess(process.execPath, ["-e", script], { timeoutMs: 5000, idleTimeoutMs: 5000 }), (error: Error) => {
+    assert.match(error.message, /First input timebase does not match/u);
+    assert.match(error.message, /encoder cascade 11/u);
+    assert.ok(error.message.length <= 8000);
+    return true;
+  });
+});
+
 test("idle media worker is terminated without blocking the event loop, and its slot can be reused", async () => {
   let ticks = 0;
   const pulse = setInterval(() => ticks++, 10);

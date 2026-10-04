@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 const directory = mkdtempSync(join(tmpdir(), "starforge-media-runtime-"));
 process.env.KERNEL_DATA_DIR = directory;
 const { db, get, run, nowIso, toJson } = await import("../db.ts");
-const { FFMPEG_EXECUTABLE } = await import("../system-tools.ts");
+const { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } = await import("../system-tools.ts");
 const { captureObservedProcess } = await import("../runtime/process-watchdog.ts");
 const { listMediaWork } = await import("../runtime/media-work.ts");
 const { runQc, autoTrimAssembly, repairAssemblyOutOfRange, getAssembly, saveAssemblySnapshot, queueAssemblyRender, tickAssemblyRender } = await import("./assembly.ts");
@@ -68,6 +68,25 @@ test("QC 期间人工保存新 EDL，旧报告不能覆盖新版本", async () =
   await assert.rejects(pending, /ASSEMBLY_INPUT_CHANGED/u);
   assert.equal(getAssembly(f.id)?.clips[0].sourceOutMs, 1500);
   assert.equal(getAssembly(f.id)?.status, "draft");
+});
+
+test("硬切和淡入淡出交错的变速总装统一时间基准并生成可解码音视频", async () => {
+  const f = fixture();
+  const speeds = [1, 1, 1.08, 1.15, 1];
+  const clips = speeds.map((speed, index) => ({ ...f.clips[0], id: `mixed-${index}`, speed,
+    transitionIn: index === 2 || index === 4 ? { type: "fade" as const, durationMs: 240 } : { type: "hard-cut" as const, durationMs: 0 } }));
+  assert.ok(saveAssemblySnapshot(f.id, { clips }).ok);
+  assert.equal((await runQc(f.id))?.ok, true);
+  const queued = await queueAssemblyRender(f.id); assert.ok(queued.ok);
+  const result = await tickAssemblyRender();
+  assert.equal(result.status, "succeeded", get<{ error_json: string }>("SELECT error_json FROM assembly_renders WHERE id=?", queued.render.id)?.error_json);
+  const receipt = get<{ output_path: string }>("SELECT output_path FROM assembly_renders WHERE id=?", queued.render.id)!;
+  const probe = JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
+    ["-v", "error", "-show_streams", "-show_format", "-of", "json", receipt.output_path], { timeoutMs: 30_000 })).stdout);
+  assert.ok(probe.streams.some((stream: { codec_type: string }) => stream.codec_type === "video"));
+  assert.ok(probe.streams.some((stream: { codec_type: string }) => stream.codec_type === "audio"));
+  const expected = speeds.reduce((sum, speed) => sum + 2 / speed, 0) - 0.48;
+  assert.ok(Math.abs(Number(probe.format.duration) - expected) < 0.2, `expected ${expected}, got ${probe.format.duration}`);
 });
 
 test("技术修剪期间人工修改 EDL，旧检测不得写回", async () => {

@@ -1070,7 +1070,8 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     const start = (item.sourceInMs / 1000).toFixed(3);
     const end = (item.sourceOutMs / 1000).toFixed(3);
     filters.push(
-      `[${index}:v]trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${item.speed},scale=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:force_original_aspect_ratio=decrease,pad=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${assemblyRow.fps},format=yuv420p[v${index}]`,
+      // concat emits AVTB; normalize every clip so later xfade also accepts a hard-cut prefix.
+      `[${index}:v]trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${item.speed},scale=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:force_original_aspect_ratio=decrease,pad=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${assemblyRow.fps},format=yuv420p,settb=AVTB[v${index}]`,
     );
     if (item.probe.hasAudio) {
       filters.push(

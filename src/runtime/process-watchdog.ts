@@ -93,7 +93,8 @@ export async function runObservedProcess(executable: string, args: string[], opt
       } catch (error) { failure ??= error instanceof Error ? error : new Error(String(error)); }
       if (failure) reject(failure);
       else if (code === 0) resolve();
-      else reject(new Error(stderr.trim().split("\n").slice(-6).join(" ") || `媒体进程退出码 ${code}`));
+      // Keep the bounded diagnostic buffer: encoder EOF messages can hide an earlier filter failure.
+      else reject(new Error(stderr.trim().replace(/\r\n/gu, "\n") || `媒体进程退出码 ${code}`));
     });
     });
     context?.assertCurrent();
