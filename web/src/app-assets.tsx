@@ -2,6 +2,7 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "r
 import { startPolling } from "./polling.ts";
 import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
 import { assetStoryControls, assetStoryIssueFromError, type AssetStoryIssue } from "./asset-story-controls.ts";
+import { assetCandidateSetupLocked } from "./asset-candidate-access.ts";
 import { type AssetListItem } from "./api.ts";
 import { api, type AssetCandidate, type AssetCategory, type AssetItem, type Job, type AssetEvent, type Rejection } from "./api.ts";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -602,6 +603,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
   }
 
   const genOk = data?.generation.ok ?? false;
+  const candidateSetupLocked = assetCandidateSetupLocked(data);
   const blockedBy = data?.generation.error;
   const hasUnsavedDesign = prompt !== item.prompt || negativePrompt !== item.negativePrompt || assetCategory !== item.category;
   let savedContinuity = { aliases: [] as string[], distinctFrom: [] as string[], locks: [] as string[] };
@@ -761,7 +763,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
             </button>
             <label className="asset-generation-engine">
               <span>候选图引擎</span>
-              <select value={imageProfileId} disabled={busy !== "" || briefJob !== null || item.status === "generating"} onChange={(e) => setImageProfileId(e.target.value)}>
+              <select value={imageProfileId} disabled={candidateSetupLocked || busy !== "" || briefJob !== null || item.status === "generating"} onChange={(e) => setImageProfileId(e.target.value)}>
                 <option value="">自动选择资产候选生图引擎</option>
                 {automationMode === "codex" && !allowedImageProfiles.some((profile) => profile.id === "image-codex-local") && (
                   <option value="image-codex-local">Codex · 资产候选生图智能体</option>
@@ -774,7 +776,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
                 ))}
               </select>
             </label>
-            <button className="primary" disabled={busy !== "" || briefJob !== null || !genOk || item.status === "generating" || hasUnsavedDesign || hasUnsavedContinuity} onClick={() => void generate()}>
+            <button className="primary" disabled={candidateSetupLocked || busy !== "" || briefJob !== null || !genOk || item.status === "generating" || hasUnsavedDesign || hasUnsavedContinuity} onClick={() => void generate()}>
               {item.status === "generating"
                 ? (imageUsesCodex ? "Codex 任务执行中…" : "候选生成中…")
                 : busy === "gen"
@@ -785,7 +787,9 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
         </div>
         <div className={`asset-generation-mode${imageUsesCodex ? " is-codex" : ""}`}>
           <span className="prompt-engine-pulse" />
-          {imageUsesCodex
+          {candidateSetupLocked
+            ? "候选生成尚未启用：请先点击上方「AI 完善并自动批准」。完成后自动开放候选图引擎与生成按钮。"
+            : imageUsesCodex
             ? "使用当前 Codex 登录态和内置生图能力，任务在本机后台执行，结果自动回写候选区。"
             : imageProfileId
               ? "使用指定 API 生图组合，原有参考图、历史规避与候选审核机制保持不变。"

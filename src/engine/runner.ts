@@ -14,7 +14,7 @@ import type {
 import { mimeForPath, sha256Hex } from "../providers/adapters/shared.ts";
 import { getAsset, getDrama, getEpisode, getShot } from "../domain.ts";
 import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
-import { approveAssetDesignBrief, approveAssetItem, assetBriefFeedbackIssue, composeAssetDesignFeedback, getAssetItem } from "../assets/asset-items.ts";
+import { approveAssetDesignBrief, approveAssetItem, assetBriefFeedbackIssue, checkAssetBriefForGeneration, composeAssetDesignFeedback, getAssetItem } from "../assets/asset-items.ts";
 import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
 import { applyShotPromptResult } from "../shots/prompt-writer.ts";
 import { existsSync, mkdirSync, renameSync } from "node:fs";
@@ -387,6 +387,14 @@ function createOwnedJob(input: CreateJobInput): CreateJobResult {
   // createJob 全程同步；查重与 INSERT 之间不会被同一 Node 进程中的另一轮询请求插入。
   const reusable = findReusableJob(input);
   if (reusable) return { ok: true, job: publicJob(reusable) };
+
+  // 不仅 HTTP /generate：所有内部调用、重试和脚本创建候选任务也必须先完成 AI 设定。
+  if (input.targetType === "asset-item" && input.capability === "image") {
+    const item = getAssetItem(input.targetId);
+    if (!item) return { ok: false, error: { code: "ITEM_NOT_FOUND", message: "资产条目不存在" } };
+    const gate = checkAssetBriefForGeneration(item);
+    if (!gate.ok) return { ok: false, error: { code: "ASSET_BRIEF_APPROVAL_REQUIRED", message: gate.error } };
+  }
 
   const selection = resolveProfile({
     capability: input.capability,
@@ -1119,6 +1127,16 @@ export async function tick(
   heartbeat?.unref();
   let disposeContext = () => {};
   try {
+    // 执行前再核对一次，保护旧版本遗留的未提交任务；已提交任务仍回收原结果，不重投。
+    if (startedNow && job.target_type === "asset-item" && job.capability === "image") {
+      const item = getAssetItem(job.target_id);
+      const gate = item && checkAssetBriefForGeneration(item);
+      if (!gate || !gate.ok) {
+        const message = gate ? gate.error : "资产条目不存在";
+        failJob(job, gate ? "ASSET_BRIEF_APPROVAL_REQUIRED" : "ITEM_NOT_FOUND", message);
+        return { did: true, jobId: job.id, status: "failed", detail: message };
+      }
+    }
     const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
     if (!profile) {
       failJob(job, "PROFILE_SNAPSHOT_MISSING", "任务里的组合快照损坏，无法复现当时的接入方式");

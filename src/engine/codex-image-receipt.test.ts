@@ -12,7 +12,7 @@ const previousCodexHome = process.env.CODEX_HOME;
 process.env.CODEX_HOME = join(directory, "codex-home");
 const { db, get, all, run, projectAssetDir } = await import("../db.ts");
 const { createDrama, createEpisode, createShot } = await import("../domain.ts");
-const { createAssetItem } = await import("../assets/asset-items.ts");
+const { createAssetItem, approveAssetDesignBrief } = await import("../assets/asset-items.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { createJob, getJob, tick, recoverInterruptedLocalJobs, reconcileOriginalCodexImageJob } = await import("./runner.ts");
 const { beginCodexImageReceipt, recordCodexImageEvent, recordCodexImageRefusal, recoverCodexImageOutput, codexImageUnsubmittedRetry } = await import("./codex-image-receipt.ts");
@@ -31,6 +31,7 @@ let serial = 0;
 function fixture() {
   const drama = createDrama({ title: `图像回执${++serial}`, enginePreferences: { automationMode: "codex" } });
   const item = createAssetItem({ dramaId: drama.id, kind: "prop", entityCode: "SWORD", entityName: "短剑", itemType: "prop-master", title: "短剑", prompt: "完整短剑" });
+  approveAssetDesignBrief(item.id, { prompt: "完整短剑", profileLabel: "回执测试设定" });
   const request: WorkerRequest = { prompt: "完整短剑", options: { taskKind: "asset-candidate", taskRole: "asset-candidate-image", autoApprove: false } };
   const created = createJob({ capability: "image", profileId: profile.id, targetType: "asset-item", targetId: item.id, request }); assert.ok(created.ok);
   const context: AdapterContext = { profile, jobId: created.job.id, jobAttempt: 1, dataDir: projectAssetDir(drama.id),

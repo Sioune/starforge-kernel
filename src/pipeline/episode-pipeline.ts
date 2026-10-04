@@ -2685,6 +2685,20 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
       return;
     }
     const { job } = await apiCall<{ job: PipelineJob }>(baseUrl, "GET", `/api/jobs/${row.active_job_id}`);
+    // 旧版遗留的未提交候选任务被新门禁拦住时，自动回到设定阶段，而不是要求人工解锁。
+    // 仅认本系统执行前门禁的明确错误，已提交或其它生成失败仍保留原恢复边界。
+    if (job.status === "failed" && job.error?.code === "ASSET_BRIEF_APPROVAL_REQUIRED"
+        && workflow?.status === "brief-required"
+        && get<{ id: string }>(`SELECT id FROM jobs WHERE id=? AND target_type='asset-item'
+          AND target_id=? AND capability='image' AND remote_task_id IS NULL`, row.active_job_id, target.id)) {
+      const current = reloadPipeline(row);
+      if (!current || current.run_id !== row.run_id || current.status !== "running") return;
+      updatePipeline(current, { activeJobId: null, error: null,
+        state: { ...clearActiveState(current, pipelineState(current)),
+          assetPhases: { ...pipelineState(current).assetPhases, [target.id]: "brief" } },
+        message: `「${target.title}」尚未完成 AI 设定，自动先完善，再生成候选；原未提交任务记录保留` });
+      return;
+    }
     ensureSucceededJob(job);
     if (job.status === "queued" || job.status === "running") {
       updatePipeline(row, { message: `正在生成资产候选：${target.title}` });

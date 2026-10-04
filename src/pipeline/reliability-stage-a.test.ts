@@ -15,7 +15,7 @@ const { getAdapter } = await import("../providers/adapters/index.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { api } = await import("../api.ts");
 const { startEpisodePipeline, tickEpisodePipelines, getEpisodePipeline, getPipelineExecutionSnapshot } = await import("./episode-pipeline.ts");
-const { getJobExecution } = await import("../engine/runner.ts");
+const { getJobExecution, tick } = await import("../engine/runner.ts");
 upsertProfile({ id: "text-codex-local", label: "text", capability: "text", adapter: "codex-agent", config: {} });
 upsertProfile({ id: "image-codex-local", label: "image", capability: "image", adapter: "codex-image-agent", config: {} });
 upsertProfile({ id: "text-deepseek", label: "deepseek", capability: "text", adapter: "deepseek-chat", config: {} });
@@ -64,6 +64,58 @@ test("流水线设定候选读回不提前批准；取消任务也不能批准",
   assert.equal((await (await api.request(`/asset-items/${f.item.id}/design-brief/${queued.job.id}`, { method: "POST" })).json() as any).status, "cancelled");
 });
 
+test("自动流程中人工粗稿或导入 AI 字段不能跳过新资产的完善阶段", async () => {
+  const f = fixture(); forwardLocalApi();
+  const spec = JSON.parse(getAssetItem(f.item.id)!.specJson);
+  run("UPDATE asset_items SET prompt=?,spec_json=? WHERE id=?", brief.prompt, toJson({ ...spec, aiDesignBrief: brief }), f.item.id);
+  startEpisodePipeline(f.episode.id, {});
+  run("UPDATE episode_pipelines SET stage='prepare-assets' WHERE episode_id=?", f.episode.id);
+  await step();
+  const jobId = getEpisodePipeline(f.episode.id)!.activeJobId!;
+  const job = getJobExecution(jobId)!;
+  assert.equal(get<{ capability: string }>("SELECT capability FROM jobs WHERE id=?", jobId)?.capability, "text");
+  assert.equal(job.request.options?.assetBriefTask, true);
+  assert.equal(job.request.options?.assetBriefDeferredApproval, true);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='image'", f.item.id)?.n, 0);
+});
+
+test("旧未完善生图任务被门禁拦住后自动先完善；已有提交编号不授权重投", async () => {
+  for (const alreadySubmitted of [false, true]) {
+    const f = fixture(); forwardLocalApi();
+    const initialSpec = f.item.specJson;
+    approveAssetDesignBrief(f.item.id, brief);
+    const queued = await post(`/asset-items/${f.item.id}/generate`, {});
+    assert.ok(queued.job?.id);
+    run("UPDATE asset_items SET spec_json=? WHERE id=?", initialSpec, f.item.id);
+    startEpisodePipeline(f.episode.id, {});
+    run("UPDATE episode_pipelines SET stage='prepare-assets' WHERE episode_id=?", f.episode.id);
+    await step();
+    assert.equal(getEpisodePipeline(f.episode.id)?.activeJobId, queued.job.id);
+    if (alreadySubmitted) {
+      run("UPDATE jobs SET status='failed',remote_task_id='paid-original',error_json=? WHERE id=?",
+        toJson({ code: "ASSET_BRIEF_APPROVAL_REQUIRED", message: "不能据此重投已付费任务" }), queued.job.id);
+    } else {
+      await tick(undefined, "codex-asset-image");
+      assert.equal(getJobExecution(queued.job.id)?.job.error?.code, "ASSET_BRIEF_APPROVAL_REQUIRED");
+    }
+    await step();
+    if (alreadySubmitted) {
+      assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
+      assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='text'", f.item.id)?.n, 0);
+    } else {
+      assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
+      assert.equal(getEpisodePipeline(f.episode.id)?.activeJobId, null);
+      await step();
+      const next = getJobExecution(getEpisodePipeline(f.episode.id)!.activeJobId!)!;
+      assert.equal(next.request.options?.assetBriefTask, true);
+      assert.equal(getJobExecution(queued.job.id)?.job.status, "failed", "原任务记录保留，不复活或重投");
+    }
+    assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='image'", f.item.id)?.n, 1);
+    run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
+    run("UPDATE jobs SET status='cancelled' WHERE target_id=? AND status IN ('queued','running')", f.item.id);
+  }
+});
+
 test("资产设计稿真实失败返回改稿而非批准；反馈进入下一次设计任务", async () => {
   const f = fixture(); forwardLocalApi();
   adapter.run = async () => ({ ok: true, output: { kind: "text", text: toJson({ status: "fail", score: 70,
@@ -84,7 +136,7 @@ test("资产设计稿真实失败返回改稿而非批准；反馈进入下一�
   const next = getJobExecution(getEpisodePipeline(f.episode.id)!.activeJobId!)!;
   assert.match(next.request.prompt, /恢复已确认黑发/);
   assert.equal(next.request.options?.assetBriefDeferredApproval, true);
-  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability='image'")?.n, 0);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability='image' AND target_id=?", f.item.id)?.n, 0);
 });
 
 test("审核技术超时保留同一候选任务；恢复只重审，不耗内容或付费预算", async () => {
