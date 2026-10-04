@@ -49,6 +49,24 @@ test("同任务和同工作位双重互斥；A占用不阻塞B", async () => {
   assert.equal(listJimengTakeoverOwners().length, 2);
 });
 
+test("未提交准备失败仅等一分钟恢复；已提交回收保留原退避与付款守卫", async () => {
+  const r = runtime();
+  const first = await reserve(task(), A, r.deps);
+  finishJimengTakeover(first, { exitCode: 1, error: 'first image upload failed' }, r.deps);
+  r.advance(60001);
+  const resumed = await reserve(task(), A, r.deps);
+  assert.equal(resumed.action, 'prepare');
+  finishJimengTakeover(resumed, { exitCode: 0 }, r.deps);
+  const submitted = task('job_submitted', { submittedAt: 'original', state: 'awaiting_collection' });
+  const collection = await reserve(submitted, A, r.deps);
+  finishJimengTakeover(collection, { exitCode: 1, error: 'result not ready' }, r.deps);
+  r.advance(60001);
+  const denied = await reserveJimengTakeover(submitted, A, r.deps);
+  assert.equal(denied.ok, false);
+  if (!denied.ok) assert.equal(denied.reason, 'cooldown');
+  assert.equal(jimengTakeoverAction(submitted), 'collect');
+});
+
 test("真实OS子进程持有原任务：重复接管拒绝、B继续、退出后仅回收原任务", { timeout: 30_000 }, async () => {
   const child = spawn(process.execPath, ["--input-type=module", "-e",
     `process.stdin.setEncoding('utf8'); let input=''; process.stdin.on('data', c=>{input+=c; if(input.includes('STARFORGE_JIMENG_READY:')) process.stdout.write('READY\\n');}); setInterval(()=>{},1000);`],

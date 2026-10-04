@@ -19,10 +19,15 @@ export async function launchReservedJimengTakeover(reservation: TakeoverReservat
   let child: ChildProcessWithoutNullStreams | undefined;
   let closed = false, ready = false;
   let launchError: string | undefined;
+  let stderrTail = "";
   const report = (error: unknown) => { try { deps.onError?.(error); } catch { /* logging cannot change ownership */ } };
   const finish = (code: number | null) => {
-    const error = launchError ?? (!ready ? "接管进程在READY握手前退出，未启动网页执行" : undefined);
-    const outcome: Outcome = { exitCode: error ? null : code, ...(error ? { error } : {}) };
+    const structuredErrors = stderrTail.match(/\{\s*"ok"\s*:\s*false,\s*"error"\s*:\s*"(?:\\.|[^"\\])*"\s*\}/g);
+    let controllerError: string | undefined;
+    try { if (structuredErrors?.length) controllerError = String(JSON.parse(structuredErrors.at(-1)!).error).slice(0, 1200); } catch {}
+    const error = launchError ?? (!ready ? "接管进程在READY握手前退出，未启动网页执行"
+      : code !== 0 ? controllerError ?? `接管进程异常退出（代码 ${code ?? "未知"}）` : undefined);
+    const outcome: Outcome = { exitCode: launchError || !ready ? null : code, ...(error ? { error } : {}) };
     try {
       if ((deps.finish ?? finishJimengTakeover)(reservation, outcome)) deps.onFinished?.(outcome);
     } catch (error) { report(error); } // OS-death recovery remains authoritative if persistence failed.
@@ -34,7 +39,10 @@ export async function launchReservedJimengTakeover(reservation: TakeoverReservat
     child.on("close", code => { closed = true; finish(code); });
     child.stdin.on("error", error => { launchError = error.message; report(error); });
     for (const [stream, stderr] of [[child.stdout, false], [child.stderr, true]] as const) {
-      stream.on("data", chunk => { try { deps.onOutput?.(String(chunk).trim(), stderr); } catch (error) { report(error); } });
+      stream.on("data", chunk => {
+        if (stderr) stderrTail = (stderrTail + String(chunk)).slice(-16384);
+        try { deps.onOutput?.(String(chunk).trim(), stderr); } catch (error) { report(error); }
+      });
     }
     if (!child.pid) throw new Error("没有取得接管子进程ID");
     const binding = await (deps.bind ?? bindJimengTakeoverProcess)(reservation, child.pid);

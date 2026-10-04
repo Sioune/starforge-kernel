@@ -111,7 +111,8 @@ export function validateJimengTakeoverWorkers(workers: TakeoverWorker[]): string
 }
 const reservationFor = (row: AttemptRow): TakeoverReservation => ({ attemptId: row.id, taskId: row.task_id,
   worker: fromJson(row.worker_json, {} as TakeoverWorker), action: row.action, attempt: row.attempt, ownerToken: row.owner_token });
-const backoff = (failureStreak: number) => Math.min(30 * 60_000, 5 * 60_000 * 2 ** Math.min(10, Math.max(0, failureStreak - 1)));
+const backoff = (failureStreak: number, action: TakeoverAction) => action === "prepare" ? 60_000
+  : Math.min(30 * 60_000, 5 * 60_000 * 2 ** Math.min(10, Math.max(0, failureStreak - 1)));
 
 /** Only the captured attempt token may finish this record; late exits cannot unlock a newer owner. */
 export function finishJimengTakeover(reservation: TakeoverReservation, outcome: { exitCode: number | null; error?: string }, deps: TakeoverDependencies = {}): boolean {
@@ -122,7 +123,7 @@ export function finishJimengTakeover(reservation: TakeoverReservation, outcome: 
   const at = nowFor(deps), failures = outcome.exitCode === 0 ? 0 : row.failure_streak + 1;
   return Boolean(run(`UPDATE jimeng_takeover_attempts SET status='finished',exit_code=?,error=?,failure_streak=?,
     updated_at=?,finished_at=?,cooldown_until=? WHERE id=? AND owner_token=? AND status IN ${ACTIVE}`,
-    outcome.exitCode, outcome.error ?? null, failures, at, at, failures ? at + backoff(failures) : 0,
+    outcome.exitCode, outcome.error ?? null, failures, at, at, failures ? at + backoff(failures, row.action) : 0,
     row.id, reservation.ownerToken).changes);
 }
 
@@ -145,7 +146,7 @@ export async function recoverJimengTakeoverOwners(deps: TakeoverDependencies = {
     const at = nowFor(deps), failures = row.failure_streak + 1;
     recovered += Number(run(`UPDATE jimeng_takeover_attempts SET status='finished',exit_code=NULL,error=?,failure_streak=?,
       updated_at=?,finished_at=?,cooldown_until=? WHERE id=? AND owner_token=? AND status=? AND child_pid IS ? AND child_birth IS ?`,
-      "原接管进程已退出或 PID 已复用；保留原网页任务与提交标记，退避后恢复原检查点", failures, at, at, at + backoff(failures),
+      "原接管进程已退出或 PID 已复用；保留原网页任务与提交标记，退避后恢复原检查点", failures, at, at, at + backoff(failures, row.action),
       row.id, row.owner_token, row.status, row.child_pid, row.child_birth).changes);
   }));
   return recovered;

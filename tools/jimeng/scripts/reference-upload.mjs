@@ -1,0 +1,168 @@
+// Only operate the unique visible composer. Never invoke private React callbacks
+// or a native desktop dialog shared by the two independent browser workers.
+export async function referenceComposer(page) {
+  const scope = page.locator('[data-content-generator-references="true"]:visible');
+  if (await scope.count() !== 1) throw new Error('JIMENG_UPLOAD_SCOPE_UNCERTAIN: 未唯一定位当前可见参考图编辑器');
+  return scope;
+}
+
+export async function readVisibleReferenceSnapshot(page) {
+  const scope = await referenceComposer(page);
+  return scope.evaluate(scope => {
+    const items = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')];
+    return items.filter(item => !items.some(other => other !== item && item.contains(other))).flatMap((item, domIndex) => {
+      const image = item.querySelector('img');
+      const src = image?.currentSrc || image?.src || '';
+      if (!image || !src) return [];
+      return [{ domIndex, dataIndex: Number(item.getAttribute('data-index') ?? domIndex), src,
+        alt: image.alt || '', ready: image.complete && image.naturalWidth > 0,
+        uploading: !!item.querySelector('[role="progressbar"], [class*="uploading"], [class*="loading-"]') }];
+    }); // Keep duplicate cards: deduplicating by URL would hide a broken upload.
+  });
+}
+
+export async function clearOwnedReferenceImages(page, { isCurrent = async () => true } = {}) {
+  const check = async () => { if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED'); };
+  let removed = 0;
+  for (let attempt = 0; attempt < 120; attempt++) {
+    await check();
+    const before = (await readVisibleReferenceSnapshot(page)).length;
+    if (!before) return { removed };
+    const scope = await referenceComposer(page);
+    await check();
+    const clicked = await scope.evaluate(scope => {
+      const items = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')];
+      const item = items.filter(item => !items.some(other => other !== item && item.contains(other)))
+        .reverse().find(item => item.querySelector('img') && item.querySelector('[class*="remove-button-"]'));
+      const button = item?.querySelector('[class*="remove-button-"]');
+      if (!button) return false;
+      button.click();
+      return true;
+    });
+    if (!clicked) throw new Error('发现旧参考图，但没有找到对应删除按钮；拒绝在脏 composer 上继续上传');
+    const deadline = Date.now() + 10000;
+    let current = before;
+    while (current >= before && Date.now() < deadline) {
+      await check();
+      await page.waitForTimeout(200);
+      current = (await readVisibleReferenceSnapshot(page)).length;
+    }
+    if (current >= before) throw new Error(`删除旧参考图后 DOM 数量仍为 ${current}`);
+    removed++;
+  }
+  throw new Error('清理旧参考图超过安全次数限制');
+}
+
+export async function uploadReferenceFiles(paths, {
+  select, read, clear, audit, progress = async () => {}, isCurrent = async () => true,
+  wait, now = Date.now, timeoutMs = 60000, settleMs = 1500,
+}) {
+  const check = async () => { if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED'); };
+  const settled = async (expected, mode) => {
+    const deadline = now() + timeoutMs;
+    let signature = '', since = now(), reported = -1, heartbeat = 0;
+    while (now() < deadline) {
+      await check();
+      const snapshot = await read();
+      if (!snapshot) throw new Error('JIMENG_UPLOAD_CONTEXT_LOST: 上传时编辑器上下文已变化');
+      if (snapshot.length > expected) throw new Error(`JIMENG_UPLOAD_EXTRA_REFERENCES: ${snapshot.length}/${expected}`);
+      const next = JSON.stringify(snapshot.map(item => [item.src, item.ready, item.uploading]));
+      if (next !== signature) { signature = next; since = now(); }
+      if (reported !== snapshot.length || now() - heartbeat >= 10000) {
+        reported = snapshot.length; heartbeat = now();
+        await progress({ uploaded: reported, expected, mode, phase: 'uploading' });
+      }
+      if (snapshot.length === expected && snapshot.every(item => item.ready !== false && !item.uploading)
+        && now() - since >= settleMs) return;
+      await wait(500);
+    }
+    throw new Error(`JIMENG_REFERENCE_UPLOAD_TIMEOUT: ${mode} 上传超时，${(await read())?.length ?? 0}/${expected}`);
+  };
+  await check();
+  await clear();
+  await progress({ uploaded: 0, expected: paths.length, mode: 'batch', phase: 'cleared' });
+  let index = 0, fallback = '';
+  while (index < paths.length) {
+    await check();
+    const end = Math.min(paths.length, index + (paths.length <= 9 ? paths.length : 6));
+    try {
+      await select(paths.slice(index, end), 'filechooser');
+      await settled(end, 'batch');
+      index = end;
+    } catch (error) {
+      await check(); // Cancellation/input changes must not enter an alternate upload.
+      fallback = String(error?.message || error);
+      const snapshot = await read();
+      if (!snapshot || snapshot.length > paths.length) throw error;
+      const partial = snapshot.length ? await audit(snapshot.length) : null;
+      if (partial?.orderVerified && partial.uniqueCount === snapshot.length && partial.duplicateCount === 0) index = snapshot.length;
+      else { await clear(); index = 0; }
+      break;
+    }
+  }
+  if (index < paths.length) {
+    await progress({ uploaded: index, expected: paths.length, mode: 'serial', phase: 'fallback', reason: fallback });
+    // A genuine alternate DOM input path, not the same private callback again.
+    for (; index < paths.length; index++) {
+      await check();
+      await select([paths[index]], 'html-input');
+      await settled(index + 1, 'serial');
+    }
+  }
+  const result = await audit(paths.length);
+  if (!result.orderVerified || result.uniqueCount !== paths.length || result.duplicateCount !== 0)
+    throw new Error(`JIMENG_REFERENCE_ORDER_INVALID: ${result.reason || '参考图数量、唯一性或顺序不符'}`);
+  await progress({ uploaded: paths.length, expected: paths.length, mode: fallback ? 'serial' : 'batch', phase: 'verified' });
+  return { count: paths.length, uploadMode: fallback ? 'serial' : 'batch', audit: { ...result, batchFallbackReason: fallback },
+    resumedFrom: 0, uploadedThisRun: paths.length };
+}
+
+export async function chooseReferenceFilesStandard(page, paths, {
+  transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000,
+} = {}) {
+  if (!paths.length) throw new Error('JIMENG_UPLOAD_FILES_EMPTY');
+  const scope = await referenceComposer(page);
+  const current = async () => {
+    if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED: 原任务、租约或提交状态已变化，停止上传');
+    await referenceComposer(page);
+  };
+  await current();
+  if (transport === 'html-input') {
+    const input = scope.locator('input[type="file"]');
+    if (await input.count() !== 1) throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE: 当前编辑器没有唯一的标准文件输入，不能盲选其他编辑器');
+    await current();
+    await input.setInputFiles(paths, { timeout: timeoutMs });
+  } else {
+    const control = scope.locator('[id*="-reference-upload-"]:visible');
+    if (await control.count() !== 1) throw new Error('JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口不唯一');
+    // Attach the listener first. Observe its rejection even when clicking fails.
+    const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
+    chooserPending.catch(() => {});
+    await control.click({ timeout: timeoutMs });
+    const chooser = await chooserPending;
+    await current();
+    const handle = chooser.element();
+    const belongs = await handle.evaluate(element => {
+      const scope = element.closest('[data-content-generator-references="true"]');
+      if (scope) { const box = scope.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(scope).visibility !== 'hidden'; }
+      // Some upload components create an ephemeral input under body. It is
+      // accepted only as the chooser produced by the uniquely scoped click.
+      return element.tagName === 'INPUT' && element.type === 'file';
+    });
+    if (!belongs) throw new Error('JIMENG_UPLOAD_CHOOSER_MISMATCH: 文件选择器不属于当前编辑器');
+    await chooser.setFiles(paths, { timeout: timeoutMs });
+  }
+  await current();
+}
+
+export function preparationFailurePatch(task, error) {
+  if (!task || task.submissionAttempt || task.submittedAt || task.boundRecord
+    || ['submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected'].includes(task.automation?.checkpoint)
+    || !['filling', 'blocked_setup', 'blocked_interference'].includes(task.state)) return null;
+  const exhausted = task.automation.stageAttempt >= task.automation.maxStageAttempts;
+  const reason = String(error?.message || error).slice(0, 1200);
+  return {
+    state: exhausted ? 'awaiting_manual' : 'blocked_interference',
+    error: `提交前准备失败：${reason}。${exhausted ? '已用尽自动恢复次数；保留原任务和素材，等待处理，其他队列继续。' : '约 1 分钟后从原任务自动恢复；尚未付费提交。'}`,
+  };
+}

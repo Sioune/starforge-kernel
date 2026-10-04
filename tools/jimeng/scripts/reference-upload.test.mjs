@@ -1,0 +1,117 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch } from './reference-upload.mjs';
+
+test('真实标准文件选择器：忽略隐藏旧编辑器；A/B 独立上传 7/10 张，不触发付费', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true });
+  try {
+    const fixture = `<div hidden data-content-generator-references="true"><button id="old-reference-upload-0">旧上传</button><input type="file" multiple></div>
+      <div data-content-generator-references="true" id="active"><button id="new-reference-upload-0" onclick="document.querySelector('#files').click()">上传</button><input id="files" hidden type="file" multiple onchange="for(const file of this.files){const item=document.createElement('div');item.className='reference-item-test';const image=document.createElement('img');const reader=new FileReader();reader.onload=()=>image.src=reader.result;reader.readAsDataURL(file);image.alt=file.name;item.append(image);document.querySelector('#active').append(item);}this.value=''"/></div>
+      <button onclick="window.payments++">生成</button><script>window.payments=0;window.internalCalls=0;document.querySelector('#old-reference-upload-0').__reactFiber$old={memoizedProps:{multiple:true,onChange:()=>internalCalls++}};</script>`;
+    const pages = await Promise.all([browser.newPage(), browser.newPage()]);
+    await Promise.all(pages.map(page => page.setContent(fixture)));
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII=', 'base64');
+    const files = count => Array.from({ length: count }, (_, index) => ({ name: `${String(index + 1).padStart(2, '0')}-reference.png`, mimeType: 'image/png', buffer: png }));
+    await Promise.all([chooseReferenceFilesStandard(pages[0], files(7)), chooseReferenceFilesStandard(pages[1], files(10))]);
+    for (const [index, page] of pages.entries()) {
+      await page.waitForFunction(expected => document.querySelectorAll('#active img').length === expected
+        && [...document.querySelectorAll('#active img')].every(image => image.complete && image.naturalWidth > 0), index ? 10 : 7, { timeout: 5000 });
+      const refs = await readVisibleReferenceSnapshot(page);
+      assert.equal(refs.length, index ? 10 : 7);
+      assert.deepEqual(refs.map(item => item.alt), files(index ? 10 : 7).map(file => file.name));
+      assert.equal(await page.evaluate(() => internalCalls + payments), 0);
+      assert.equal(await page.locator('[hidden][data-content-generator-references] img').count(), 0);
+    }
+    await chooseReferenceFilesStandard(pages[0], files(1), { transport: 'html-input' });
+    await pages[0].waitForFunction(() => document.querySelectorAll('#active img').length === 8 && [...document.querySelectorAll('#active img')].every(image => image.src));
+    assert.equal((await readVisibleReferenceSnapshot(pages[0])).length, 8, 'duplicate cards are not hidden by URL deduplication');
+    await assert.rejects(chooseReferenceFilesStandard(pages[0], files(1), { isCurrent: async () => false }), /INPUT_CHANGED/);
+    await pages[0].evaluate(() => document.querySelector('[hidden][data-content-generator-references]').hidden = false);
+    await assert.rejects(chooseReferenceFilesStandard(pages[0], files(1)), /SCOPE_UNCERTAIN/);
+    await pages[0].evaluate(() => {
+      document.querySelector('#old-reference-upload-0').parentElement.hidden = true;
+      for (const item of document.querySelectorAll('#active .reference-item-test')) {
+        const button = document.createElement('button'); button.className = 'remove-button-test';
+        button.onclick = () => item.remove(); item.append(button);
+      }
+      const old = document.createElement('div'); old.className = 'reference-item-test';
+      old.innerHTML = '<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII="><button class="remove-button-test">remove</button>';
+      document.querySelector('#old-reference-upload-0').parentElement.append(old);
+    });
+    let clearChecks = 0;
+    await assert.rejects(clearOwnedReferenceImages(pages[0], { isCurrent: async () => ++clearChecks < 3 }), /INPUT_CHANGED/);
+    assert.equal((await readVisibleReferenceSnapshot(pages[0])).length, 7, 'cancellation stops before deleting a second attachment');
+    assert.equal((await clearOwnedReferenceImages(pages[0])).removed, 7);
+    assert.equal(await pages[0].locator('[hidden][data-content-generator-references] img').count(), 1, 'hidden old composer is never cleared');
+    assert.equal((await readVisibleReferenceSnapshot(pages[1])).length, 10, 'other browser worker is untouched');
+  } finally { await browser.close(); }
+});
+
+function harness({ batchUploads = 0, current = () => true, auditValid = true } = {}) {
+  let time = 10000, refs = [], clears = 0;
+  const calls = [], progress = [];
+  return { calls, progress, clears: () => clears,
+    deps: {
+      now: () => time, wait: async ms => { time += ms; }, timeoutMs: 2000, settleMs: 500,
+      isCurrent: current,
+      clear: async () => { refs = []; clears++; },
+      read: async () => refs.map(src => ({ src, ready: true })),
+      select: async (paths, transport) => {
+        calls.push({ paths, transport });
+        refs.push(...(transport === 'filechooser' ? paths.slice(0, batchUploads) : paths));
+      },
+      audit: async count => ({ orderVerified: auditValid && refs.length === count && refs.every((src, index) => src === `file${index}`),
+        uniqueCount: new Set(refs).size, duplicateCount: refs.length - new Set(refs).size, reason: 'order mismatch' }),
+      progress: async item => progress.push(item),
+    },
+  };
+}
+
+test('批量失败真的切换标准输入逐张上传；有序已上传前缀不重复上传', async () => {
+  for (const batchUploads of [0, 2]) {
+    const h = harness({ batchUploads });
+    const result = await uploadReferenceFiles(['file0', 'file1', 'file2'], h.deps);
+    assert.equal(result.count, 3); assert.equal(result.uploadMode, 'serial');
+    assert.equal(h.calls.filter(call => call.transport === 'filechooser').length, 1);
+    assert.deepEqual(h.calls.filter(call => call.transport === 'html-input').map(call => call.paths[0]),
+      batchUploads ? ['file2'] : ['file0', 'file1', 'file2']);
+    assert.equal(h.clears(), batchUploads ? 1 : 2);
+    assert.match(result.audit.batchFallbackReason, /TIMEOUT/);
+  }
+});
+
+test('正常批量上传、不确定顺序、取消、备用输入不可用均有界处理', async () => {
+  const normal = harness({ batchUploads: 10 });
+  assert.equal((await uploadReferenceFiles(['file0', 'file1'], normal.deps)).uploadMode, 'batch');
+  const invalid = harness({ batchUploads: 2, auditValid: false });
+  await assert.rejects(uploadReferenceFiles(['file0', 'file1'], invalid.deps), /ORDER_INVALID/);
+  let checks = 0;
+  const cancelled = harness({ current: () => ++checks < 3 });
+  await assert.rejects(uploadReferenceFiles(['file0'], cancelled.deps), /INPUT_CHANGED/);
+  assert.equal(cancelled.calls.filter(call => call.transport === 'html-input').length, 0);
+  const missing = harness();
+  missing.deps.select = async (_, mode) => { missing.calls.push(mode); if (mode === 'html-input') throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE'); };
+  await assert.rejects(uploadReferenceFiles(['file0'], missing.deps), /INPUT_UNAVAILABLE/);
+  assert.deepEqual(missing.calls, ['filechooser', 'html-input']);
+});
+
+test('提交前失败可恢复且有次数上限；已提交/取消/人工任务不被改写', () => {
+  const task = { state: 'filling', automation: { stageAttempt: 1, maxStageAttempts: 3 } };
+  assert.equal(preparationFailurePatch(task, new Error('first image failed')).state, 'blocked_interference');
+  assert.match(preparationFailurePatch(task, 'first image failed').error, /first image failed/);
+  assert.equal(preparationFailurePatch({ ...task, automation: { stageAttempt: 3, maxStageAttempts: 3 } }, 'failed').state, 'awaiting_manual');
+  for (const patch of [{ submittedAt: 'original' }, { submissionAttempt: {} }, { boundRecord: {} }, { state: 'cancelled' }, { state: 'awaiting_manual' }])
+    assert.equal(preparationFailurePatch({ ...task, ...patch }, 'late failure'), null);
+});
+
+test('生产准备链路不调用 React 内部上传或读取不存在的 manager 为零；失败写回在释放前', () => {
+  const source = readFileSync(new URL('./chrome-takeover.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(source, /chooseReferenceFilesFiber|resolveJimengModuleObjectId|_videoGeneratorManager/);
+  assert.doesNotMatch(source.slice(source.indexOf('async function clearReferenceImages'), source.indexOf('async function uploadReferences')), /scopes\[0\]|reader\.clear/);
+  assert.match(source, /isCurrent: isCurrentUpload/);
+  assert.match(source, /preparationFailurePatch\(latest, error\)/);
+  assert.ok(source.lastIndexOf('preparationFailurePatch(latest, error)') < source.lastIndexOf('/release`'));
+  assert.match(source, /clearInterval\(preparationHeartbeat\)/);
+});

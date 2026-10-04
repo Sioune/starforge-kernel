@@ -71,6 +71,25 @@ test("同位重复绑定及停用工作位不迁移，空位只取未绑定任�
   assert.equal(api.getJimengBrowserTask(b.id)?.workerSlot, "B");
 });
 
+test("准备自动恢复耗尽转人工后释放队首，后续任务继续，原任务素材与工作位不变", async () => {
+  const a = await task('A'), b = await task('B'), next = await task();
+  const { preparationFailurePatch } = await import('../../tools/jimeng/scripts/reference-upload.mjs');
+  const started: string[] = [];
+  const pump = setup([a, b, next], async t => {
+    started.push(t.id);
+    if (t.id === a.id) {
+      const current = { ...t, state: 'filling', automation: { ...t.automation, stageAttempt: 3, maxStageAttempts: 3 } };
+      api.updateJimengBrowserTask(t.id, preparationFailurePatch(current, 'reference upload failed')!);
+    } else api.updateJimengBrowserTask(t.id, { state: 'completed' });
+  });
+  pump.pump(); await pump.drain(); pump.pump(); await pump.drain();
+  assert.deepEqual(started, [a.id, b.id, next.id]);
+  assert.equal(api.getJimengBrowserTask(a.id)?.state, 'awaiting_manual');
+  assert.equal(api.getJimengBrowserTask(a.id)?.workerSlot, 'A');
+  assert.deepEqual(api.getJimengBrowserTask(a.id)?.referenceImages, a.referenceImages);
+  assert.equal(api.getJimengBrowserTask(next.id)?.workerSlot, 'A');
+});
+
 test("快照后取消、暂停或转人工，不启动旧任务", async () => {
   for (const state of ["cancelled", "paused", "awaiting_manual"] as const) {
     const a = await task("A");

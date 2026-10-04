@@ -44,6 +44,16 @@ function fakeChild() {
   return { child, input: () => input, kills: () => kills, close: (code: number | null = 0) => child.emit("close", code) };
 }
 
+test("网页准备失败的结构化错误跨输出块保留，不再只落 exitCode", async () => {
+  const reservation = await reserve(), c = controls(), fake = fakeChild();
+  await launchReservedJimengTakeover(reservation, { ...c, isCurrent: () => true, spawn: () => fake.child });
+  (fake.child.stderr as PassThrough).write('{\n  "ok": false,\n  "error": "JIMENG_REFERENCE_');
+  (fake.child.stderr as PassThrough).write('UPLOAD_TIMEOUT: batch 0/7"\n}\n');
+  fake.close(1);
+  assert.equal(c.finished[0]?.exitCode, 1);
+  assert.equal(c.finished[0]?.error, "JIMENG_REFERENCE_UPLOAD_TIMEOUT: batch 0/7");
+});
+
 test("预约后同步配置/启动异常会结案退避，B仍继续，原提交任务之后仍只collect", async () => {
   const reservation = await reserve(), c = controls();
   assert.equal(await launchReservedJimengTakeover(reservation, { ...c, isCurrent: () => true,

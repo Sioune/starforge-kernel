@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace } from "./result-collection.mjs";
 import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from "./task-conversation.mjs";
+import { readVisibleReferenceSnapshot, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -363,8 +364,7 @@ async function ensureNewConversation(page, task, kernelApi, jobId) {
   const stable = await waitForPageStable(page);
   let references = await safeReferenceSnapshot(page);
   if (references && references.length > 0) {
-    const reader = await createJimengStateReader(page).catch(() => null);
-    try { await clearReferenceImages(page, reader); } finally { await reader?.close(); }
+    await clearReferenceImages(page);
     references = await safeReferenceSnapshot(page);
   }
   if (references === null || references.length > 0) {
@@ -613,99 +613,24 @@ async function configureSettings(page, task) {
   };
 }
 async function referenceSnapshot(page) {
-  return page.evaluate(() => {
-    const visible = (element) => {
-      const style = getComputedStyle(element);
-      const rect = element.getBoundingClientRect();
-      return style.visibility !== "hidden" && style.display !== "none" && rect.width > 0 && rect.height > 0;
-    };
-    const scopes = [...document.querySelectorAll('[data-content-generator-references="true"]')];
-    const scope = scopes.find(visible) ?? scopes[0];
-    if (!scope) return [];
-    const items = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')]
-      .map((item, domIndex) => {
-        const image = item.querySelector("img");
-        const src = image?.currentSrc || image?.src || "";
-        if (!image || !src) return null;
-        return {
-          domIndex,
-          dataIndex: Number(item.getAttribute("data-index") ?? domIndex),
-          src,
-          alt: image.getAttribute("alt") ?? "",
-        };
-      })
-      .filter(Boolean);
-    return [...new Map(items.map((item) => [item.src, item])).values()];  });
+  return readVisibleReferenceSnapshot(page);
 }
 
 async function safeReferenceSnapshot(page) {
-  try {
-    return await referenceSnapshot(page);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/Execution context was destroyed|frame was detached|Target closed|Cannot find context/i.test(message)) {
-      await page.waitForTimeout(750).catch(() => {});
-      return null;
-    }
+  try { return await referenceSnapshot(page); }
+  catch (error) {
+    if (/Execution context was destroyed|frame was detached|Target closed|Cannot find context/i.test(String(error))) return null;
     throw error;
   }
 }
 
-async function resolveJimengModuleObjectId(cdp) {
-  const evaluated = await cdp.send("Runtime.evaluate", { expression: `(() => { const control = document.querySelector('[data-content-generator-references="true"] [id*="-reference-upload-"]'); if (!control) return null; const key = Object.keys(control).find((name) => name.startsWith('__reactFiber$')); let fiber = key ? control[key] : null; while (fiber) { const props = fiber.memoizedProps; if (props && typeof props.onChange === "function" && props.multiple === true) return props.onChange; fiber = fiber.return; } return null; })()`, returnByValue: false });
-  const functionId = evaluated.result?.objectId;
-  if (!functionId) throw new Error("即梦参考状态：未找到 onChange 闭包");
-  const functionProps = await cdp.send("Runtime.getProperties", { objectId: functionId, ownProperties: false });
-  const scopesId = functionProps.internalProperties?.find((item) => item.name === "[[Scopes]]")?.value?.objectId;
-  if (!scopesId) throw new Error("即梦参考状态：未找到函数作用域");
-  const scopes = await cdp.send("Runtime.getProperties", { objectId: scopesId, ownProperties: true });
-  for (const scope of scopes.result.filter((item) => /^\d+$/.test(item.name))) {
-    const scopeId = scope.value?.objectId;
-    if (!scopeId) continue;
-    const vars = await cdp.send("Runtime.getProperties", { objectId: scopeId, ownProperties: true });
-    const module = vars.result.find((item) => item.name === "n" && item.value?.objectId);
-    if (module) return module.value.objectId;
-  }
-  throw new Error("即梦参考状态：未找到模块闭包");
-}
-async function createJimengStateReader(page) {
-  const cdp = await page.context().newCDPSession(page);
-  let moduleObjectId = "";
-  async function moduleId() { if (moduleObjectId) return moduleObjectId; moduleObjectId = await resolveJimengModuleObjectId(cdp); return moduleObjectId; }
-  async function read() { try { const objectId = await moduleId(); const response = await cdp.send("Runtime.callFunctionOn", { objectId, functionDeclaration: `function () { const manager = this._videoGeneratorManager; const omni = manager?.omniReferenceManager; const refs = Array.isArray(omni?.data?.references) ? omni.data.references : []; return { source: "app-state", totalCount: refs.length, uploading: refs.some((item) => item?._uploading === true), refs: refs.map((item) => ({ id: String(item?.id || ""), name: String(item?.name || item?.file?.name || ""), type: String(item?.type || ""), uploadStatus: String(item?.uploadStatus || ""), url: String(item?.url || item?.uri || "") })) }; }`, returnByValue: true, awaitPromise: true }); if (!response.result?.value) throw new Error("即梦参考状态：模块返回为空"); return response.result.value; } catch (error) { moduleObjectId = ""; throw error; } }
-  async function clear() { const objectId = await moduleId(); const response = await cdp.send("Runtime.callFunctionOn", { objectId, functionDeclaration: `async function () { const omni = this._videoGeneratorManager?.omniReferenceManager; const refs = Array.isArray(omni?.data?.references) ? [...omni.data.references] : []; if (refs.length > 0) await omni.removeReferenceResources(refs); return { removed: refs.length, remaining: Array.isArray(omni?.data?.references) ? omni.data.references.length : 0 }; }`, returnByValue: true, awaitPromise: true }); return response.result?.value || { removed: 0, remaining: 0 }; }
-  return { read, clear, close: async () => { await cdp.detach().catch(() => {}); } };
-}
-async function readJimengReferenceState(page) { const reader = await createJimengStateReader(page); try { return await reader.read(); } finally { await reader.close(); } }
 async function remoteReferenceAudit(page, expectedCount) {
-  try {
-    const state = await readJimengReferenceState(page);
-    const refs = Array.isArray(state.refs) ? state.refs : [];
-    const fingerprints = refs.map((item) => createHash("sha256").update(String(item.id || item.name || item.url)).digest("hex"));
-    const uniqueCount = new Set(fingerprints).size;
-    return { expectedCount, receivedCount: refs.length, uniqueCount, duplicateCount: refs.length - uniqueCount, fingerprints, fingerprintMode: "app-state", order: refs.map((item) => item.name), verifiedAt: new Date().toISOString() };
-  } catch {}
-  let urls = [];
-  for (let attempt = 0; attempt < 600; attempt += 1) {
-    urls = await page.evaluate(() => [...new Set(
-      [...document.querySelectorAll('[data-content-generator-references="true"] [class*="reference-item-"] img, [data-content-generator-references="true"] [class*="reference-EKnjfr"] img')]
-        .map((image) => image.currentSrc || image.src)
-        .filter((src) => /^(?:https?:|blob:)/.test(src) && (/^blob:/.test(src) || /dreamina-sign\.byteimg\.com|byteimg\.com/i.test(src))),
-    )]);
-    if (!expectedCount || urls.length >= expectedCount) break;
-    await page.waitForTimeout(500);
-  }
-  const fingerprints = urls.map((url) => createHash("sha256").update(url.split("?")[0]).digest("hex"));
+  const snapshot = await referenceSnapshot(page);
+  const fingerprints = snapshot.map(item => createHash("sha256").update(item.src.split("?")[0]).digest("hex"));
   const uniqueCount = new Set(fingerprints).size;
-  return {
-    expectedCount,
-    receivedCount: urls.length,
-    uniqueCount,
-    duplicateCount: urls.length - uniqueCount,
-    fingerprints,
-    fingerprintMode: "remote-url",
-    verifiedAt: new Date().toISOString(),
-  };
+  return { expectedCount, receivedCount: snapshot.length, uniqueCount,
+    duplicateCount: snapshot.length - uniqueCount, fingerprints, fingerprintMode: "remote-url",
+    verifiedAt: new Date().toISOString() };
 }
 
 async function generationProgress(page) {
@@ -741,9 +666,13 @@ async function visualFingerprints(page, sources) {
     async function fingerprint(source) {
       const image = new Image();
       image.decoding = "async";
+      if (/^https?:/i.test(source)) image.crossOrigin = "anonymous";
       image.src = source;
       if (typeof image.decode === "function") {
-        await image.decode();
+        let timeout;
+        try { await Promise.race([image.decode(), new Promise((_, reject) => {
+          timeout = setTimeout(() => reject(new Error("reference image decode timed out")), 20000);
+        })]); } finally { clearTimeout(timeout); }
       } else {
         await new Promise((resolve, reject) => {
           image.onload = resolve;
@@ -831,39 +760,13 @@ function visualDistance(left, right) {
 }
 
 async function auditReferenceOrder(page, paths, localFingerprints, reader = null) {
-  const appState = reader ? await reader.read().catch(() => null) : await readJimengReferenceState(page).catch(() => null);
   const base = {
-    expectedCount: paths.length,
-    receivedCount: appState?.totalCount ?? 0,
-    uniqueCount: 0,
-    duplicateCount: 0,
-    fingerprints: paths.map((filePath) => createHash("sha256").update(readFileSync(filePath)).digest("hex")),
-    fingerprintMode: "visual-ahash+dhash-v1",
-    orderVerified: false,
-    expectedOrder: paths.map((_, index) => index + 1),
-    order: [],
-    matching: [],
+    expectedCount: paths.length, receivedCount: 0, uniqueCount: 0, duplicateCount: 0,
+    fingerprints: paths.map(filePath => createHash("sha256").update(readFileSync(filePath)).digest("hex")),
+    fingerprintMode: "visual-ahash+dhash-v1", orderVerified: false,
+    expectedOrder: paths.map((_, index) => index + 1), order: [], matching: [],
     verifiedAt: new Date().toISOString(),
   };
-  if (appState) {
-    const expectedNames = paths.map((filePath) => basename(filePath, extname(filePath)));
-    const actualNames = appState.refs.map((item) => String(item.name || "").replace(/\.(jpe?g|png|webp|bmp|gif|tiff?)$/i, ""));
-    const order = actualNames.map((name) => {
-      const index = expectedNames.indexOf(name);
-      return index >= 0 ? index + 1 : 0;
-    });
-    const orderVerified = actualNames.length === expectedNames.length && actualNames.every((name, index) => name === expectedNames[index]);
-    return {
-      ...base,
-      receivedCount: appState.totalCount,
-      uniqueCount: new Set(appState.refs.map((item) => item.id || item.name)).size,
-      duplicateCount: appState.totalCount - new Set(appState.refs.map((item) => item.id || item.name)).size,
-      fingerprintMode: "app-state+file-name",
-      order,
-      orderVerified,
-      reason: orderVerified ? "" : `即梦内部参考顺序为 ${actualNames.join(", ")}，期望 ${expectedNames.join(", ")}`,
-    };
-  }
   let snapshot = await safeReferenceSnapshot(page);
   if (snapshot === null) {
     await page.waitForTimeout(1_000);
@@ -928,330 +831,24 @@ async function auditReferenceOrder(page, paths, localFingerprints, reader = null
   };
 }
 
-async function clearReferenceImages(page, reader = null) {
-  if (reader) {
-    try {
-      const state = await reader.read();
-      if (state.totalCount === 0) return { removed: 0, source: 'app-state' };
-    } catch {}
-  }
-  if (reader) {
-    try {
-      const result = await reader.clear();
-      if (result.remaining === 0) return { removed: result.removed, source: "app-state" };
-    } catch {}
-  }
-  let removed = 0;
-  for (let attempt = 0; attempt < 120; attempt += 1) {
-    const snapshot = await safeReferenceSnapshot(page);
-    if (snapshot === null) continue;
-    const before = snapshot.length;
-    if (before === 0) return { removed };
-    const clicked = await page.evaluate(() => {
-      const scopes = [...document.querySelectorAll('[data-content-generator-references="true"]')];
-      const scope = scopes.find((candidate) => {
-        const rect = candidate.getBoundingClientRect();
-        return getComputedStyle(candidate).display !== "none" && rect.width > 0 && rect.height > 0;
-      }) ?? scopes[0];
-      if (!scope) return false;
-      const candidates = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')]
-        .filter((candidate) => candidate.querySelector("img") && !candidate.parentElement?.closest('[class*="reference-item-"]'));
-      const item = candidates.reverse().find((candidate) => candidate.querySelector('[class*="remove-button-"]'));
-      const remove = item?.querySelector('[class*="remove-button-"]');
-      if (!remove) return false;
-      remove.click();
-      return true;
-    });
-    if (!clicked) throw new Error("发现旧参考图，但没有找到对应删除按钮；拒绝在脏 composer 上继续上传");
-    const deadline = Date.now() + 10_000;
-    let current = before;
-    while (current >= before && Date.now() < deadline) {
-      await page.waitForTimeout(200);
-      const next = await safeReferenceSnapshot(page);
-      if (next !== null) current = next.length;
-    }
-    if (current >= before) throw new Error(`删除旧参考图后 DOM 数量仍为 ${current}`);
-    removed += 1;
-  }
-  throw new Error("清理旧参考图超过安全次数限制");
+async function clearReferenceImages(page, isCurrent) {
+  return clearOwnedReferenceImages(page, { isCurrent });
 }
-async function waitForReferenceCount(page, expectedCount, onProgress, mode, timeoutMs = 120_000, reader = null) {
-  const deadline = Date.now() + timeoutMs;
-  let lastCount = -1;
-  while (Date.now() < deadline) {
-    const state = reader ? await reader.read().catch(() => null) : null;
-    const snapshot = state ? null : await safeReferenceSnapshot(page);
-    if (!state && snapshot === null) continue;
-    const count = state ? state.totalCount : snapshot.length;
-    if (count !== lastCount) {
-      lastCount = count;
-      await onProgress({ uploaded: count, expected: expectedCount, mode, phase: "uploading" });
-    }
-    if (count >= expectedCount) return count;
-    await page.waitForTimeout(250);
-  }
-  const state = reader ? await reader.read().catch(() => null) : null;
-  const snapshot = state ? null : await safeReferenceSnapshot(page);
-  const count = state ? state.totalCount : (snapshot?.length ?? lastCount);
-  throw new Error(`${mode} 上传超时：${count}/${expectedCount}`);
-}
-
-function randomInteger(minimum, maximum) {
-  return Math.floor(Math.random() * (maximum - minimum + 1)) + minimum;
-}
-
-async function humanPause(page, minimum = 700, maximum = 1_800) {
-  await page.waitForTimeout(randomInteger(minimum, maximum));
-}
-
-async function humanHover(page, locator) {
-  await locator.scrollIntoViewIfNeeded().catch(() => {});
-  const box = await locator.boundingBox();
-  if (!box) return null;
-  const x = box.x + box.width * (0.35 + Math.random() * 0.3);
-  const y = box.y + box.height * (0.35 + Math.random() * 0.3);
-  const startX = box.x + box.width * (0.1 + Math.random() * 0.2);
-  const startY = box.y + box.height * (0.1 + Math.random() * 0.2);
-  await page.mouse.move(startX, startY, { steps: randomInteger(5, 12) });
-  await page.mouse.move(x, y, { steps: randomInteger(3, 8) });
-  await page.mouse.move(x + randomInteger(-2, 2), y + randomInteger(-2, 2), { steps: 2 });
-  await page.mouse.move(x, y, { steps: 2 });
-  await humanPause(page, 450, 1_100);
-  return { x, y };
-}
-
-async function chooseReferenceFilesNative(page, paths) {
-  const folder = dirname(paths[0]);
-  const names = paths.map((filePath) => basename(filePath));
-  const cdp = await page.context().newCDPSession(page);
-  try {
-    await cdp.send("Page.enable");
-    await cdp.send("Runtime.enable");
-    await cdp.send("Page.bringToFront");
-    await cdp.send("Page.setInterceptFileChooserDialog", { enabled: false });
-    const root = page.locator('[data-content-generator-references="true"]:visible').last();
-    const control = root.locator('[id*="-reference-upload-"]:visible').first();
-    if (!(await control.count())) throw new Error("没有找到可见的参考图上传控件");
-    await humanHover(page, control);
-    const box = await control.boundingBox();
-    if (!box) throw new Error("无法取得参考图上传控件坐标");
-    const x = box.x + box.width / 2;
-    const y = box.y + box.height / 2;
-    await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "none" });
-    await page.waitForTimeout(350);
-    await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x, y, button: "left", clickCount: 1 });
-    await page.waitForTimeout(120);
-    await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
-    await page.waitForTimeout(800);
-    execFileSync("powershell.exe", [
-      "-NoProfile", "-ExecutionPolicy", "Bypass",
-      "-File", join(ROOT, "scripts", "native-select-files.ps1"),
-      "-Folder", folder,
-      "-NamesCsv", names.join(","),
-    ], { encoding: "utf8", timeout: 120_000, windowsHide: true });
-  } finally {
-    await cdp.detach().catch(() => {});
-  }
-}
-
-async function chooseReferenceFilesFiber(page, paths) {
-  const cdp = await page.context().newCDPSession(page);
-  const inputId = "__starforge-jimeng-upload-input";
-  try {
-    await cdp.send("Runtime.enable");
-    const callback = await cdp.send("Runtime.evaluate", {
-      expression: `(() => {
-        const control = document.querySelector('[data-content-generator-references="true"] [id*="-reference-upload-"]');
-        if (!control) return null;
-        const key = Object.keys(control).find((name) => name.startsWith('__reactFiber$'));
-        let fiber = key ? control[key] : null;
-        while (fiber) {
-          const props = fiber.memoizedProps;
-          if (props && typeof props.onChange === "function" && props.multiple === true) return props.onChange;
-          fiber = fiber.return;
-        }
-        return null;
-      })()`,
-      returnByValue: false,
-    });
-    const callbackId = callback.result?.objectId;
-    if (!callbackId) throw new Error("即梦上传桥：未找到参考图 onChange 回调");
-    const input = await cdp.send("Runtime.evaluate", {
-      expression: `(() => {
-        let input = document.getElementById(${JSON.stringify(inputId)});
-        if (!input) {
-          input = document.createElement('input');
-          input.type = 'file';
-          input.multiple = true;
-          input.id = ${JSON.stringify(inputId)};
-          input.style.position = 'fixed';
-          input.style.left = '-10000px';
-          input.setAttribute('aria-hidden', 'true');
-          document.body.appendChild(input);
-        }
-        input.value = '';
-        return input;
-      })()`,
-      returnByValue: false,
-    });
-    const inputObjectId = input.result?.objectId;
-    if (!inputObjectId) throw new Error("即梦上传桥：无法创建临时文件输入");
-    await page.locator(`#${inputId}`).setInputFiles(paths);
-    const invoked = await cdp.send("Runtime.callFunctionOn", {
-      objectId: callbackId,
-      functionDeclaration: "async function(input){ return this(Array.from(input.files)); }",
-      arguments: [{ objectId: inputObjectId }],
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (invoked.exceptionDetails) {
-      throw new Error(`即梦上传桥回调失败：${invoked.exceptionDetails.text ?? "unknown error"}`);
-    }
-  } finally {
-    await page.evaluate((id) => document.getElementById(id)?.remove(), inputId).catch(() => {});
-    await cdp.detach().catch(() => {});
-  }
-}
-async function chooseReferenceFiles(page, control, paths) {
-  const point = await humanHover(page, control);
-  const chooserPromise = page.waitForEvent("filechooser", { timeout: 20_000 });
-  if (point) await page.mouse.move(point.x, point.y, { steps: 2 });
-  await control.click({ force: true });
-  const chooser = await chooserPromise;
-  await humanPause(page, 350, 900);
-  await chooser.setFiles(paths);
-}
-
-async function waitForUploadIdle(page, expectedCount, onProgress, mode, timeoutMs = 45_000, reader = null) {
-  const deadline = Date.now() + timeoutMs;
-  let lastCount = -1;
-  let stableSince = Date.now();
-  while (Date.now() < deadline) {
-    const state = reader ? await reader.read().catch(() => null) : null;
-    const snapshot = state ? null : await safeReferenceSnapshot(page);
-    const count = state ? state.totalCount : snapshot?.length;
-    if (typeof count === "number") {
-      if (count !== lastCount) {
-        lastCount = count;
-        stableSince = Date.now();
-        await onProgress({ uploaded: count, expected: expectedCount, mode, phase: "uploading" });
-      }
-      if (lastCount >= expectedCount && Date.now() - stableSince >= 4_000) return lastCount;
-    }
-    await page.waitForTimeout(500);
-  }
-  const state = reader ? await reader.read().catch(() => null) : null;
-  const snapshot = state ? null : await safeReferenceSnapshot(page);
-  throw new Error(`${mode} 上传后等待队列空闲超时：${state ? state.totalCount : (snapshot?.length ?? lastCount)}/${expectedCount}`);
-}
-
 async function uploadReferences(page, task, options = {}) {
-  const onProgress = typeof options.onProgress === "function" ? options.onProgress : async () => {};
-  const paths = task.referenceImages.map((item) => item.uploadPath).filter(Boolean);
+  const paths = task.referenceImages.map(item => item.uploadPath).filter(Boolean);
   if (paths.length !== task.referenceImages.length) throw new Error("任务包存在缺失的 uploadPath");
-  if (paths.length === 0) {
-    return { count: 0, uploadMode: "none", audit: await remoteReferenceAudit(page, 0), resumedFrom: 0, uploadedThisRun: 0 };
-  }
-
-  const reader = await createJimengStateReader(page).catch(() => null);
-  try {
+  if (!paths.length) return { count: 0, uploadMode: "none", audit: await remoteReferenceAudit(page, 0), resumedFrom: 0, uploadedThisRun: 0 };
   const localFingerprints = await localVisualFingerprints(page, paths);
-  await clearReferenceImages(page, reader);
-  await onProgress({ uploaded: 0, expected: paths.length, mode: "human-batch", phase: "cleared" });
-
-  const uploadChunk = async (filePaths, expectedAfter, mode, chunkNumber) => {
-    const root = page.locator('[data-content-generator-references="true"]:visible').last();
-    const control = root.locator('[id*="-reference-upload-"]:visible').first();
-    if (!(await control.count())) throw new Error("没有找到可见的参考图上传控件");
-    await chooseReferenceFilesFiber(page, filePaths);
-    await waitForReferenceCount(page, expectedAfter, onProgress, mode, 180_000, reader);
-    await waitForPageStable(page);
-    const settledCount = await waitForUploadIdle(page, expectedAfter, onProgress, mode, 180_000, reader);
-    if (settledCount !== expectedAfter) {
-      throw new Error(`${mode} 第 ${chunkNumber} 组稳定计数为 ${settledCount}，本组期望 ${expectedAfter}`);
-    }
-    await humanPause(page, 1_600, 3_200);
-  };
-
-  let batchFallbackReason = "";
-  let index = 0;
-  let chunkNumber = 0;
-  let consecutiveFailures = 0;
-  const maxChunkAttempts = Math.max(6, paths.length * 2);
-  while (index < paths.length && chunkNumber < maxChunkAttempts) {
-    chunkNumber += 1;
-    const batchSize = paths.length <= 9 ? paths.length : Math.min(randomInteger(6, 7), paths.length - index);
-    const batchEnd = index + batchSize;
-    try {
-      await uploadChunk(paths.slice(index, batchEnd), batchEnd, "human-batch", chunkNumber);
-      index = batchEnd;
-      consecutiveFailures = 0;
-      if (index < paths.length) await humanPause(page, 2_200, 4_500);
-      continue;
-    } catch (error) {
-      batchFallbackReason = error instanceof Error ? error.message : String(error);
-      await humanPause(page, 1_800, 3_800);
-    }
-
-    const state = reader ? await reader.read().catch(() => null) : null;
-    const snapshot = state ? null : await safeReferenceSnapshot(page);
-    const currentCount = state ? state.totalCount : (snapshot?.length ?? 0);
-    if (currentCount > 0 && currentCount <= paths.length) {
-      const prefixAudit = await auditReferenceOrder(
-        page,
-        paths.slice(0, currentCount),
-        localFingerprints.slice(0, currentCount),
-        reader,
-      ).catch(() => null);
-      if (prefixAudit?.orderVerified) {
-        index = currentCount;
-        consecutiveFailures = 0;
-        await onProgress({ uploaded: index, expected: paths.length, mode: "human-batch", phase: "resumed" });
-        if (index >= paths.length) break;
-        continue;
-      }
-    }
-
-    consecutiveFailures += 1;
-    if (currentCount < index) {
-      await clearReferenceImages(page, reader).catch(() => {});
-      index = 0;
-    }
-    if (consecutiveFailures >= 3) break;
-  }
-
-  if (index >= paths.length) {
-    const audit = await auditReferenceOrder(page, paths, localFingerprints, reader);
-    if (!audit.orderVerified) throw new Error(`人类式分组上传顺序校验失败：${audit.reason}`);
-    await onProgress({ uploaded: paths.length, expected: paths.length, mode: "human-batch", phase: "verified" });
-    return {
-      count: paths.length,
-      uploadMode: "human-batch",
-      audit,
-      resumedFrom: 0,
-      uploadedThisRun: paths.length,
-    };
-  }
-
-  await clearReferenceImages(page, reader);
-  await onProgress({ uploaded: 0, expected: paths.length, mode: "serial", phase: "fallback", reason: batchFallbackReason });
-  for (let index = 0; index < paths.length; index += 1) {
-    await uploadChunk([paths[index]], index + 1, "serial", index + 1);
-  }
-  const audit = await auditReferenceOrder(page, paths, localFingerprints, reader);
-  if (!audit.orderVerified) throw new Error(`逐张上传顺序校验失败：${audit.reason}`);
-  audit.batchFallbackReason = batchFallbackReason;
-  await onProgress({ uploaded: paths.length, expected: paths.length, mode: "serial", phase: "verified" });
-  return {
-    count: paths.length,
-    uploadMode: "serial",
-    audit,
-    resumedFrom: 0,
-    uploadedThisRun: paths.length,
-  };
-  } finally {
-    await reader?.close();
-  }
+  const isCurrent = options.isCurrent || (async () => true);
+  return uploadReferenceFiles(paths, {
+    isCurrent,
+    select: (files, transport) => chooseReferenceFilesStandard(page, files, { transport, isCurrent }),
+    read: () => safeReferenceSnapshot(page),
+    clear: () => clearReferenceImages(page, isCurrent),
+    audit: count => auditReferenceOrder(page, paths.slice(0, count), localFingerprints.slice(0, count)),
+    progress: options.onProgress,
+    wait: ms => page.waitForTimeout(ms),
+  });
 }
 async function fillPrompt(page, prompt) {
   const selector = "textarea:visible, [contenteditable='true']:visible";
@@ -1455,6 +1052,16 @@ async function main() {
   }
   const { browser, page } = await connectPage(cdpUrl);
   let leaseToken = "";
+  let preparationHeartbeat;
+  const isCurrentUpload = async () => {
+    const latest = await getTask(kernelApi, jobId);
+    return !latest.submissionAttempt && !latest.submittedAt && !latest.boundRecord
+      && !["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(latest.state)
+      && latest.workerSlot === task.workerSlot && latest.promptSha256 === task.promptSha256
+      && latest.automation?.lease?.token === leaseToken
+      && Date.parse(latest.automation.lease.expiresAt) > Date.now()
+      && JSON.stringify(latest.referenceImages) === JSON.stringify(task.referenceImages);
+  };
   try {
     if (command === "login") {
       await page.goto("https://jimeng.jianying.com/ai-tool/login", { waitUntil: "domcontentloaded", timeout: 60_000 });
@@ -1664,6 +1271,7 @@ async function main() {
         ? { ...task, referenceImages: task.referenceImages.slice(0, requestedLimit) }
         : task;
       const result = await uploadReferences(page, uploadTask, {
+        isCurrent: isCurrentUpload,
         onProgress: async (progress) => console.log(JSON.stringify({ jobId, referenceUpload: progress })),
       });
       leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
@@ -1993,6 +1601,12 @@ async function main() {
     }
     const claimed = await acquireLease(kernelApi, jobId, task);
     leaseToken = claimed.leaseToken;
+    preparationHeartbeat = setInterval(() => {
+      if (leaseToken) jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/heartbeat`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ leaseToken, leaseSeconds: 600 }),
+      }).catch(() => {});
+    }, 60_000);
     await openGeneratePage(page, task);
     const conversation = await ensureNewConversation(page, task, kernelApi, jobId);
     Object.assign(task, (await patchTask(kernelApi, jobId, leaseToken, { conversationWitness: conversation.witness })).task);
@@ -2017,6 +1631,7 @@ async function main() {
       automationCheckpoint: "model_selected",
     });
     const uploadResult = await uploadReferences(page, task, {
+      isCurrent: isCurrentUpload,
       onProgress: async ({ uploaded, expected, mode, phase }) => {
         await patchTask(kernelApi, jobId, leaseToken, {
           ...(nonRegressingState ? {} : { state: "filling" }),
@@ -2090,6 +1705,15 @@ async function main() {
     }, null, 2));
   } catch (error) {
     if (leaseToken) {
+      if (!["submit", "watch", "recover-submitted"].includes(command)) {
+        try {
+          const latest = await getTask(kernelApi, jobId);
+          if (latest.automation?.lease?.token === leaseToken) {
+            const failure = preparationFailurePatch(latest, error);
+            if (failure) await patchTask(kernelApi, jobId, leaseToken, failure);
+          }
+        } catch {} // A cancelled task or a superseded lease is never overwritten.
+      }
       try {
         await jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/release`, {
           method: "POST",
@@ -2100,6 +1724,7 @@ async function main() {
     }
     throw error;
   } finally {
+    clearInterval(preparationHeartbeat);
     await browser.close();
   }
 }
