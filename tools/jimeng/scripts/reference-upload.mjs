@@ -12,11 +12,11 @@ export async function expandReferencePanel(page, { isCurrent = async () => true 
   const scope = await referenceComposer(page);
   // The stacked composer mounts only the first/last preview, not the full list.
   // First reveal its normal UI expand entry, then open the materials panel.
-  if (await scope.getByRole('button', { name: '收起素材面板', exact: true }).count()) return;
+  if (await scope.getByRole('button', { name: '收起素材面板', exact: true }).and(page.locator(':visible')).count()) return;
   const stacked = scope.locator('[class*="collapsed-more-entry-"]');
-  if (!await stacked.count()) return; // Empty or truly one attachment.
   const trigger = scope.locator('[class*="reference-group-hover-trigger-"]');
   let expand = scope.locator('[class*="expand-entry-"]');
+  if (!await stacked.count() && !await expand.count()) return; // Empty or truly one attachment.
   if (!await expand.count()) {
     if (await trigger.count() !== 1) throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 附件展开入口不唯一');
     await check();

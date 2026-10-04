@@ -35,6 +35,7 @@ test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/
             remove.onclick=()=>{refs=refs.filter(n=>n!==i);render()};container.append(remove);root.append(outer);
           }
         }render();</script>`);
+      if (total !== 5) await page.evaluate(() => { stage=1;render(); });
       assert.equal((await readVisibleReferenceSnapshot(page, { expand: false })).length, 2);
       const snapshot = await readVisibleReferenceSnapshot(page);
       assert.equal(snapshot.length, total);
