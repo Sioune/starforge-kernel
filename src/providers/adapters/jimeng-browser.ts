@@ -13,6 +13,7 @@ import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE, PYTHON_EXECUTABLE } from "../../
 import { FileTaskIndex } from "../../performance/file-task-index.ts";
 import { captureObservedProcess, ProcessWatchdogError } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
+import { isJimengTakeoverTaskCoolingDown } from "../takeover-owner.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -502,11 +503,18 @@ export function claimJimengBrowserTask(
     return { ok: false, reason: "wrong_worker", task: current };
   }
   if (isJimengLeaseActive(current)) return { ok: false, reason: "locked", task: current };
+  if (current.workerSlot && listJimengBrowserTasks().some(task => task.id !== current.id
+    && task.workerSlot === current.workerSlot && isJimengLeaseActive(task))) {
+    return { ok: false, reason: "locked", task: current };
+  }
   if (isJimengTaskQueuePending(current)) {
     const next = listJimengBrowserTasks()
       .filter((task) => task.state !== "completed" && task.state !== "failed" && task.state !== "cancelled" && task.state !== "awaiting_manual" && task.state !== "paused")
       // 双工作位各自维护 FIFO。A 正在执行时，不能阻止 B 领取自己的队首任务。
       .filter((task) => current.workerSlot ? task.workerSlot === current.workerSlot : !task.workerSlot)
+      // The scheduler may reuse an idle slot while its old task backs off.
+      // The claim-time FIFO must apply the same rule or it rejects that head.
+      .filter((task) => !isJimengTakeoverTaskCoolingDown(task.id))
       .sort(compareJimengAutomationQueue)[0];
     if (next && next.id !== current.id) return { ok: false, reason: "not_next", task: current };
   }

@@ -153,6 +153,7 @@ run(process.execPath, [
   "src/providers/adapters/mock-media-runtime.test.ts",
   "src/providers/takeover-owner.test.ts",
   "src/providers/takeover-pump.test.ts",
+  "src/providers/takeover-cooldown.test.ts",
   "src/providers/takeover-wrapper.test.ts",
   "src/providers/takeover-launch.test.ts",
   "src/providers/takeover-crash-runtime.test.ts",

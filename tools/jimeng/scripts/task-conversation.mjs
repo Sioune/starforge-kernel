@@ -55,8 +55,12 @@ export async function startFreshTaskConversation(page, task, { isCurrent = async
     return { version: 1, jobId: task.id, beforeNames, createdAt: new Date().toISOString(), desiredName, reused: true };
   }
   if (receipt) throw new Error('JIMENG_CONVERSATION_NOT_FOUND: 已命名原对话暂不可见，只恢复原对话，不重复新建');
-  const create = page.getByText('创作', { exact: true }).and(page.locator(':visible'));
-  if (await create.count() !== 1) throw new Error('JIMENG_CREATE_ENTRY_UNCERTAIN: 未唯一定位截图确认的创作入口');
+  // The home-page headline also contains an exact “创作” span. It is text,
+  // not the navigation action; never use a global text match as a click target.
+  const create = page.getByRole('button', { name: '创作', exact: true }).and(page.locator(':visible'));
+  await create.first().waitFor({ state: 'visible', timeout: 20000 }).catch(() => {});
+  const createCount = await create.count();
+  if (createCount !== 1) throw new Error(`JIMENG_CREATE_ENTRY_UNCERTAIN: 创作按钮匹配 ${createCount} 个，未唯一定位截图确认的创作入口`);
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   await create.click({ timeout: 8000, noWaitAfter: true });
   await page.locator("[contenteditable='true']:visible").last().waitFor({ state: 'visible', timeout: 20000 });

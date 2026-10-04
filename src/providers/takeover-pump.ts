@@ -1,5 +1,5 @@
 import { compareJimengAutomationQueue, isJimengLeaseActive, type JimengBrowserTask, type JimengWorkerSlot } from "./adapters/jimeng-browser.ts";
-import { jimengTakeoverAction, validateJimengTakeoverWorkers, type TakeoverWorker } from "./takeover-owner.ts";
+import { isJimengTakeoverTaskCoolingDown, jimengTakeoverAction, validateJimengTakeoverWorkers, type TakeoverWorker } from "./takeover-owner.ts";
 
 type Dependencies = {
   workers: TakeoverWorker[];
@@ -22,14 +22,20 @@ export function createJimengTakeoverPump(deps: Dependencies) {
       const enabled = new Set(deps.workers.map(worker => worker.slot));
       const assigned = new Map<JimengWorkerSlot, JimengBrowserTask>();
       const unassigned: JimengBrowserTask[] = [];
-      for (const task of deps.list().filter(task => jimengTakeoverAction(task) !== null).sort(compareJimengAutomationQueue)) {
+      const occupied = new Set<JimengWorkerSlot>();
+      const snapshot = deps.list();
+      // A living HTTP lease anywhere in this slot still owns the page, even
+      // if another record would otherwise become this round's runnable head.
+      for (const task of snapshot) if (task.workerSlot && isJimengLeaseActive(task)) occupied.add(task.workerSlot);
+      for (const task of snapshot.filter(task => jimengTakeoverAction(task) !== null
+        && !isJimengTakeoverTaskCoolingDown(task.id)).sort(compareJimengAutomationQueue)) {
         if (!task.workerSlot) unassigned.push(task);
         else if (enabled.has(task.workerSlot) && !assigned.has(task.workerSlot)) assigned.set(task.workerSlot, task);
         // Duplicate/disabled bindings wait in their original slot. Never move an
         // existing conversation into a different Chrome profile to fill a vacancy.
       }
       for (const worker of deps.workers) {
-        if (starting.has(worker.slot)) continue;
+        if (starting.has(worker.slot) || occupied.has(worker.slot)) continue;
         let task = assigned.get(worker.slot);
         while (!task && unassigned.length) {
           const next = unassigned.shift()!;
@@ -40,7 +46,9 @@ export function createJimengTakeoverPump(deps: Dependencies) {
         const taskId = task.id;
         const work = Promise.resolve().then(async () => {
           const latest = deps.get(taskId);
-          if (!latest || latest.workerSlot !== worker.slot || !jimengTakeoverAction(latest) || isJimengLeaseActive(latest)) return;
+          if (!latest || latest.workerSlot !== worker.slot || !jimengTakeoverAction(latest) || isJimengLeaseActive(latest)
+            || isJimengTakeoverTaskCoolingDown(latest.id)) return;
+          if (deps.list().some(other => other.workerSlot === worker.slot && isJimengLeaseActive(other))) return;
           await deps.start(latest, worker);
         }).catch(error => deps.onError(error, worker.slot)).finally(() => {
           if (starting.get(worker.slot) === work) starting.delete(worker.slot);

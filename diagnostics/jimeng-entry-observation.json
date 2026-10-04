@@ -1,0 +1,101 @@
+[
+  {
+    "port": 9222,
+    "url": "https://jimeng.jianying.com/ai-tool/home?type=video",
+    "exactCount": 2,
+    "matches": [
+      {
+        "tag": "SPAN",
+        "cls": "navigation-item-label-n_Wvnm",
+        "html": "<span class=\"navigation-item-label-n_Wvnm\" aria-hidden=\"false\">创作</span>"
+      },
+      {
+        "tag": "SPAN",
+        "cls": "accent-nG0YwP",
+        "html": "<span class=\"accent-nG0YwP\">创作</span>"
+      }
+    ],
+    "navigation": [
+      {
+        "text": "创作",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      },
+      {
+        "text": "探索",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      },
+      {
+        "text": "资产",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      },
+      {
+        "text": "主体",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      }
+    ],
+    "dialogs": []
+  },
+  {
+    "port": 9223,
+    "url": "https://jimeng.jianying.com/ai-tool/generate?workspace=22857802170380",
+    "exactCount": 1,
+    "matches": [
+      {
+        "tag": "SPAN",
+        "cls": "navigation-item-label-n_Wvnm",
+        "html": "<span class=\"navigation-item-label-n_Wvnm\" aria-hidden=\"false\">创作</span>"
+      }
+    ],
+    "navigation": [
+      {
+        "text": "创作",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      },
+      {
+        "text": "探索",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      },
+      {
+        "text": "资产",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      },
+      {
+        "text": "主体",
+        "cls": "navigation-item-zRsSwH",
+        "rect": {
+          "width": 216,
+          "height": 36
+        }
+      }
+    ],
+    "dialogs": []
+  }
+]

@@ -102,3 +102,26 @@ test('生产控制器命名贯穿新建、提交与原任务回收；预付费�
   assert.match(nameFunction, /current\.automation\?\.lease\?\.token !== leaseToken/);
   assert.match(nameFunction, /afterSubmission.*second submission/s);
 });
+
+test('首页正文的创作文字不冒充按钮；延迟加载、重复按钮、取消均有界处理', {timeout:30000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();
+  await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:`
+   <h1>今天想要<span>创作</span>什么？</h1><aside><div class="workspace-row-fixture">默认创作</div></aside>
+   <section contenteditable="true"></section><script>window.created=0;window.paid=0;
+   setTimeout(()=>{const b=document.createElement('button');b.innerHTML='<span>创作</span>';b.onclick=()=>{created++;history.replaceState({},'', '?workspace=new-owned');};document.body.append(b);},300);</script>`}));
+  await page.goto('https://jimeng.jianying.com/ai-tool/home?type=video');
+  const t={id:'job_home_creation',conversationTitle:'凤阙九死 E06SH005'};
+  const witness=await startFreshTaskConversation(page,t);
+  assert.equal(witness.jobId,t.id);assert.equal(await page.evaluate(()=>created),1);
+  assert.equal(await page.getByText('创作',{exact:true}).and(page.locator(':visible')).count(),2,'Actual home-page failure reproduced');
+  assert.equal(await page.evaluate(()=>paid),0);
+  await page.evaluate(()=>document.body.append(document.querySelector('button').cloneNode(true)));
+  await assert.rejects(startFreshTaskConversation(page,t),/创作按钮匹配 2 个/);
+  assert.equal(await page.evaluate(()=>created),1,'Ambiguity never clicks');
+  await assert.rejects(startFreshTaskConversation(page,t,{isCurrent:async()=>false}),/INPUT_CHANGED/);
+  assert.equal(await page.evaluate(()=>created),1,'Cancellation never clicks');
+ }finally{await browser.close();}
+});

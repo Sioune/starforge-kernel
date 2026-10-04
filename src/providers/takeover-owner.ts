@@ -114,6 +114,15 @@ const reservationFor = (row: AttemptRow): TakeoverReservation => ({ attemptId: r
 const backoff = (failureStreak: number, action: TakeoverAction) => action === "prepare" ? 60_000
   : Math.min(30 * 60_000, 5 * 60_000 * 2 ** Math.min(10, Math.max(0, failureStreak - 1)));
 
+/** A finished attempt's retry deadline belongs to its task, not its Chrome
+ * slot. Inspecting it neither releases an owner nor changes the original task. */
+export function isJimengTakeoverTaskCoolingDown(taskId: string, now = Date.now()): boolean {
+  ensureTakeoverOwnerSchema();
+  const previous = get<{ cooldown_until: number }>(
+    "SELECT cooldown_until FROM jimeng_takeover_attempts WHERE task_id=? ORDER BY attempt DESC LIMIT 1", taskId);
+  return Boolean(previous && previous.cooldown_until > now);
+}
+
 /** Only the captured attempt token may finish this record; late exits cannot unlock a newer owner. */
 export function finishJimengTakeover(reservation: TakeoverReservation, outcome: { exitCode: number | null; error?: string }, deps: TakeoverDependencies = {}): boolean {
   ensureTakeoverOwnerSchema();

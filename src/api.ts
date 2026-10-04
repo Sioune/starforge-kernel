@@ -3935,7 +3935,7 @@ api.post("/browser-automation/jimeng/tasks/:id/claim", async (c) => {
   }
   if (result.reason === "not_found") return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
   if (result.reason === "locked") {
-    return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该即梦任务正由另一个自动化回合接管，请等待租约释放");
+    return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该任务或所属即梦工作位正由另一个自动化回合接管，请等待租约释放");
   }
   if (result.reason === "not_next") {
     return fail(c as never, 409, "JIMENG_TASK_NOT_NEXT", "该任务尚未轮到接管；请先处理队列中置顶或更早的任务");
