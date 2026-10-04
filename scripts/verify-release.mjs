@@ -183,6 +183,7 @@ run(process.execPath, [
   "src/shots/keyframe-strategy-audit.test.ts",
   "src/pipeline/pipeline-resume-config.test.ts",
   "src/pipeline/episode-cancellation-resume.test.ts",
+  "src/pipeline/cancelled-prompt-resume.test.ts",
   "src/pipeline/video-prompt-recovery.test.ts",
   "src/pipeline/asset-preparation-recovery.test.ts",
   "src/pipeline/recovery-policy.test.ts",

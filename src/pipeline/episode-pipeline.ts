@@ -194,6 +194,8 @@ type PipelineState = {
   episodeCancellation?: { version: 1; runId: string; cancelledAt: string; previousStatus: "running" | "attention";
     originalActiveJobId?: string | null };
   episodeCancellationResume?: { runId: string; cancelledAt: string; resumedAt: string; source?: "legacy-bulk-cancel" };
+  /** Accepted explicit resume of a never-started TEXT prompt, retaining its cancelled receipt. */
+  cancelledPromptResumes?: Record<string, { jobId: string; target: "keyframe" | "video"; resumedAt: string }>;
   shotCheckpointResume?: ShotCheckpointResumeOptions & { resumedAt: string; previousError: { code: string; message: string } | null };
   shotResumeFence?: ShotResumeFence;
   keyframeGateSignature?: string;
@@ -2761,8 +2763,10 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
     videoModel: config.jimengModel, videoProfileId: config.videoProfileId, reviewFeedback: feedback,
   });
   if (!prepared.ok) throw new PipelineApiError(prepared.error.code, prepared.error.message);
+  const promptResume = state.cancelledPromptResumes?.[shot.id];
   const workflowId = videoPromptWorkflowId(row.run_id, shot.id, prepared.request.videoSourceSignature,
-    repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id].attempts : 0);
+    repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id].attempts : 0)
+    + (promptResume?.target === "video" ? `:resume:${promptResume.jobId}` : "");
   const checkpoint = (phase: "writing" | "audit" | "saving", jobId = row.active_job_id): boolean => {
     const latest = reloadPipeline(row);
     if (!latest || latest.status !== "running" || latest.run_id !== row.run_id) return false;
@@ -2817,7 +2821,8 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
     const mode = assertPipelineTextRoute(config);
     const existing = recoverVideoPromptJob({ shotId: shot.id, profileId: config.textProfileId, workflowId,
       sourceSignature: prepared.request.videoSourceSignature, manifest: prepared.request.videoReferenceManifest,
-      model: prepared.request.videoModel, feedback, notBefore: row.created_at });
+      model: prepared.request.videoModel, feedback,
+      notBefore: promptResume?.target === "video" ? promptResume.resumedAt : row.created_at });
     if (existing) {
       if (!checkpoint("writing", existing)) return;
       updatePipeline(row, { message: `${shot.code} 已接回原视频提示词任务，将继续原审核/保存，不重新写作` });
@@ -2936,6 +2941,8 @@ async function tickPromptStage(
     const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/shots/${shot.id}/write-prompt/codex`, {
       target,
       profileId: config.textProfileId,
+      promptResumeId: state.cancelledPromptResumes?.[shot.id]?.target === target
+        ? `${row.run_id}:${row.id}:${state.cancelledPromptResumes[shot.id]!.jobId}` : undefined,
     });
     setActiveJob(row, activeJobIdFrom(queued), `${target}-prompt`, shot.id, `正在编写 ${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词`);
     return;
@@ -4778,6 +4785,40 @@ function restoreAssetDiscoveryConfigurationForResume(row: PipelineRow, state: Pi
     [key]: { ...issue, nextCheckAt: nowIso() } } };
 }
 
+/** Only called by accepted explicit resume operations, never polling/recovery.
+ * A cancelled, never-dispatched prompt has no result to collect. Detach that
+ * exact owned TEXT receipt so the normal stage writes current input once;
+ * keep all media tasks, original jobs, content budgets and review gates. */
+function resumeCancelledPrompt(row: PipelineRow, state: PipelineState, jobId: string | null): { state: PipelineState; jobId: string | null } {
+  const unchanged = { state, jobId };
+  const target = row.stage === "write-keyframe-prompts" ? "keyframe"
+    : row.stage === "write-video-prompts" ? "video" : undefined;
+  if (!target || !jobId || state.activeAction !== `${target}-prompt` || !state.activeTargetId) return unchanged;
+  const shot = getShot(state.activeTargetId), execution = getJobExecution(jobId);
+  const receipt = get<{ attempt: number; started_at: string | null; remote_task_id: string | null; output_json: string | null;
+    finished_at: string | null }>("SELECT attempt,started_at,remote_task_id,output_json,finished_at FROM jobs WHERE id=?", jobId);
+  const options = execution?.request.options;
+  const owner = options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (!shot || shot.episodeId !== row.episode_id || (row.scope_shot_id && row.scope_shot_id !== shot.id)
+    || execution?.job.status !== "cancelled" || execution.job.capability !== "text"
+    || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
+    || options?.promptTarget !== target || options.taskRole !== `${target}-prompt-writing`
+    || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
+    || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)
+    || !receipt || receipt.attempt !== 0 || receipt.started_at || receipt.remote_task_id || receipt.output_json || !receipt.finished_at)
+    return unchanged;
+  const next = clearActiveState(row, state);
+  delete next.blockedInputSignature;
+  const workflows = { ...next.videoPromptWorkflows };
+  if (target === "video") delete workflows[shot.id];
+  return { jobId: null, state: { ...next, videoPromptWorkflows: workflows,
+    cancelledPromptResumes: { ...next.cancelledPromptResumes, [shot.id]: { jobId, target, resumedAt: nowIso() } },
+    recoveryIssues: Object.fromEntries(Object.entries(next.recoveryIssues ?? {}).map(([key, issue]) => [key,
+      issue.code === "CODEX_JOB_CANCELLED" && key === `${row.stage}:${shot.id}:blocked`
+        ? { ...issue, status: "resolved" as const, resolvedAt: nowIso(), nextCheckAt: undefined } : issue])),
+  } };
+}
+
 /** Explicitly resume one current attention checkpoint. No episode rescan,
  * configuration replacement, budget reset, selection or task creation. */
 export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions) {
@@ -4816,8 +4857,10 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
     updatePipeline(parent, { ...(parent.status === "attention" ? { status: "running" as const, error: null, finishedAt: null,
       message: `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` } : {}),
       state: { ...parentState, shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [...allowed].sort() } } });
-    updatePipeline(child, { status: "running", finishedAt: null, error: null,
-      state: { ...restoreAssetDiscoveryConfigurationForResume(child, state, pipelineConfig(parent)), shotCheckpointResume: { ...options, resumedAt: nowIso(),
+    const promptResume = resumeCancelledPrompt(child,
+      restoreAssetDiscoveryConfigurationForResume(child, state, pipelineConfig(parent)), child.active_job_id);
+    updatePipeline(child, { status: "running", finishedAt: null, error: null, activeJobId: promptResume.jobId,
+      state: { ...promptResume.state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
         previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
       message: "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
     const written = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
@@ -4966,6 +5009,11 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
         if (issue) childState = { ...childState, recoveryIssues: { ...childState.recoveryIssues,
           [issue.key]: { ...issue, nextCheckAt: nowIso() } } };
       }
+      if (restoreCancellation || child.status === "attention") {
+        const promptResume = resumeCancelledPrompt(child, childState, jobId);
+        childState = promptResume.state;
+        jobId = promptResume.jobId;
+      }
       run("UPDATE episode_shot_pipelines SET config_json=? WHERE id=? AND run_id=?", toJson(nextConfig), child.id, child.run_id);
       if (restoreCancellation) {
         childState = { ...childState, episodeCancellation: undefined,
@@ -5071,6 +5119,9 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。
   const scanned = auditEpisodeProgress(episodeId, "continue");
+  const promptResume = resumeCancelledPrompt(row, state, activeJobId);
+  state = promptResume.state;
+  activeJobId = promptResume.jobId;
   // The generation stage reconnects the original task, including a recovered unselected
   // result. Resume must not reject it just because active_job_id was lost.
   const currentShots = listShots(episodeId);
@@ -5098,6 +5149,7 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
     skippedTasks: state.skippedTasks,
     partialCompletion: state.partialCompletion,
     videoPromptRepairs: state.videoPromptRepairs,
+    cancelledPromptResumes: state.cancelledPromptResumes,
     assetBriefFeedback: state.assetBriefFeedback,
     recoveryIssues: state.recoveryIssues,
     propEvidenceAudits: state.propEvidenceAudits,

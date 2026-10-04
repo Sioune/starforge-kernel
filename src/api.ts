@@ -3290,7 +3290,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   if (automationModeForShotId(shot.id) !== "codex") return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是 Codex 纯血，不能创建 Codex 提示词任务；请使用 DeepSeek 提示词通路。");
   const body = (await c.req.json().catch(() => ({}))) as {
-    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean; videoPromptWorkflowId?: string;
+    target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean; videoPromptWorkflowId?: string; promptResumeId?: string;
   };
   const target: PromptTarget | null = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
@@ -3323,7 +3323,9 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
     profileId,
     activeTaskKey: `prompt-writing:${shot.id}:${target}:${profileId}:${promptRevision}`,
     idempotencyKey: target === "video" && body.pipelineTextReview && body.videoPromptWorkflowId
-      ? `pipeline-video-prompt:${body.videoPromptWorkflowId}:${profileId}:${promptRevision}` : undefined,
+      ? `pipeline-video-prompt:${body.videoPromptWorkflowId}:${profileId}:${promptRevision}`
+      : target === "keyframe" && typeof body.promptResumeId === "string" && body.promptResumeId.trim()
+        ? `pipeline-keyframe-prompt-resume:${body.promptResumeId}:${profileId}:${promptRevision}` : undefined,
     request: {
       prompt: request.prompt,
       referenceImages: target === "video" && profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
