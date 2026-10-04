@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
+import { resumePromptResult } from "./prompt-result-tracking.ts";
 import { startPolling } from "./polling.ts";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
@@ -244,7 +245,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           setBusyKind("");
           setPendingPromptResult({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
           setCodexPromptJob({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
-          setCurrentNote("已找到原任务，尚无当前版本的已处理结果。查看页面不会启动审核或修复；自动化由后台继续，手动任务可在下方继续处理。");
+          setCurrentNote("原任务结果尚未完成交接。查看页面不会启动审核或修复；可在下方继续处理已有结果，不必重新写作。自动化仅在原流水线仍运行时继续。");
           return;
         }
         const focusResult = () => window.requestAnimationFrame(() => {
@@ -490,7 +491,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           // Continue observing GET receipts: the background owner may finish
           // without any user action. Pending is not a terminal/manual stop.
           setBusyKind(""); setPendingPromptResult(codexPromptJob);
-          setCurrentNote("已找到原任务，尚无当前版本的已处理结果。查看页面不会启动审核或修复；自动化由后台继续，手动任务可继续处理。");
+          setCurrentNote("原任务结果尚未完成交接。查看页面不会启动审核或修复；可继续处理已有结果，不必重新写作。自动化仅在原流水线仍运行时继续。");
           return;
         }
         setPendingPromptResult(null);
@@ -1290,7 +1291,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         </div>
         {keyframeWriteNote && <div className="prompt-write-note">{keyframeWriteNote}</div>}
         {pendingPromptResult?.target === "keyframe" && <button disabled={Boolean(busyKind)} onClick={() => {
-          setCodexPromptJob({ ...pendingPromptResult, readOnly: false, draftRead: draftFence.capture("keyframe") });
+          setCodexPromptJob(resumePromptResult(pendingPromptResult, draftFence));
           setPendingPromptResult(null); setBusyKind("write-kf");
         }}>继续处理原任务结果</button>}
         <ErrorLine text={keyframeError} />
@@ -1548,7 +1549,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         {videoWriteNote && <div className="prompt-write-note">{videoWriteNote}</div>}
         <ErrorLine text={videoError} />
         {pendingPromptResult?.target === "video" && <button disabled={Boolean(busyKind)} onClick={() => {
-          setCodexPromptJob({ ...pendingPromptResult, readOnly: false, draftRead: draftFence.capture("video") });
+          setCodexPromptJob(resumePromptResult(pendingPromptResult, draftFence));
           setPendingPromptResult(null); setBusyKind("write-video");
         }}>继续处理原任务结果</button>}
         {videoAuditRetryJobId && <button disabled={Boolean(busyKind)} onClick={async () => {

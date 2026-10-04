@@ -5,6 +5,7 @@ import { getShot } from "../domain.ts";
 import { cancelQueuedJob, createJob, getJobExecution, type PublicJob } from "../engine/runner.ts";
 import { jobBusinessOwnerDisposition, withJobBusinessOwner, type JobBusinessOwner } from "../engine/job-business-owner.ts";
 import { getProfile } from "../providers/registry.ts";
+import type { ProviderProfile } from "../providers/types.ts";
 import { autoReviewRequest, parseAutoReview, type AutoReviewResult } from "../workflow/auto-review.ts";
 import { planShotReferences } from "./reference-plan.ts";
 import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
@@ -26,6 +27,31 @@ export type VideoPromptAuditTask =
 
 function stateOf(job: PublicJob): AuditState | undefined {
   return (job.output as { meta?: { videoPromptAudit?: AuditState } } | null)?.meta?.videoPromptAudit;
+}
+function auditKey(shot: NonNullable<ReturnType<typeof getShot>>, prompt: string, profile: ProviderProfile,
+  sourceOptions?: { videoPromptModel?: string; videoReferenceManifest?: string }): string {
+  return sha256Hex(toJson({ version: AUDIT_VERSION,
+    source: videoSourceSignature(shot, sourceOptions?.videoPromptModel, sourceOptions?.videoReferenceManifest),
+    prompt, profileId: profile.id, adapter: profile.adapter, config: profile.config }));
+}
+
+/** Read an already persisted pass only. Never settle, retry or create an audit from a page read. */
+export function readPassedVideoPromptAudit(parentId: string, shotId: string, prompt: string, profileId: string): AutoReviewResult | undefined {
+  const parent = getJobExecution(parentId), shot = getShot(shotId), profile = getProfile(profileId);
+  if (!parent || parent.job.status !== "succeeded" || parent.job.targetId !== shotId || !shot || profile?.capability !== "text") return;
+  const state = stateOf(parent.job);
+  if (!state || state.version !== AUDIT_VERSION || state.review?.status !== "pass" || state.profileId !== profileId
+    || state.key !== auditKey(shot, prompt, profile, parent.request.options)) return;
+  const child = state.jobId ? getJobExecution(state.jobId) : undefined;
+  if (child?.job.status !== "succeeded" || child.job.targetId !== shotId
+    || child.request.options?.taskRole !== "video-prompt-audit"
+    || child.request.options.videoPromptAuditParentJobId !== parentId) return;
+  if (child.job.output?.kind !== "text") return;
+  const review = parseAutoReview(child.job.output.text ?? "", child.job.profileLabel,
+    child.request.options?.reviewContractVersion === REVIEW_CONTRACT_VERSION
+      ? { kind: "video-prompt", imageCount: child.request.referenceImages?.length ?? 0 } : undefined);
+  if (review.status !== "pass" || toJson(review) !== toJson(state.review)) return;
+  return state.review;
 }
 function persist(parentId: string, state: AuditState): void {
   const parent = getJobExecution(parentId);
@@ -61,9 +87,7 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
     return { status: "completed", review: unavailable("AUDIT_INPUT_MISSING", "审核任务、分镜或文本组合不存在") };
   }
   const sourceOptions = parent.request.options as { videoPromptModel?: string; videoReferenceManifest?: string } | undefined;
-  const key = sha256Hex(toJson({ version: AUDIT_VERSION,
-    source: videoSourceSignature(shot, sourceOptions?.videoPromptModel, sourceOptions?.videoReferenceManifest),
-    prompt, profileId, adapter: profile.adapter, config: profile.config }));
+  const key = auditKey(shot, prompt, profile, sourceOptions);
   const previous = stateOf(parent.job);
   let state: AuditState = previous?.version === AUDIT_VERSION && previous.key === key
     ? previous : { version: AUDIT_VERSION, key, attempt: 0, round: 0, prompt, profileId };

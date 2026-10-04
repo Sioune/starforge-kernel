@@ -375,6 +375,47 @@ async function codexCandidate() {
   return { ...f, jobId: queued.job.id, path: `/shots/${f.shot.id}/write-prompt/codex/${queued.job.id}` };
 }
 
+test("已完成复审的手动候选切页恢复：父子 GET 都返回正文，不推进、不写库、不新增任务", async () => {
+  const f = await codexCandidate();
+  const pending = await (await api.request(f.path, { method: "POST" })).json() as any;
+  const childPath = `/shots/${f.shot.id}/write-prompt/codex/${pending.auditJob.id}`;
+  // The user can continue while the audit is still queued, then leave the page.
+  await api.request(childPath, { method: "POST" });
+  completeAudit(pending.auditJob.id);
+  tickVideoPromptAudits();
+  const before = toJson(all("SELECT * FROM jobs WHERE target_id=? ORDER BY id", f.shot.id));
+  const receipts = toJson(all("SELECT * FROM job_result_receipts ORDER BY job_id"));
+  for (const path of [f.path, childPath]) {
+    const restored = await (await api.request(path)).json() as any;
+    assert.equal(restored.status, "succeeded", toJson(restored));
+    assert.equal(restored.job.id, f.jobId);
+    assert.equal(restored.result.prompt, output);
+  }
+  assert.equal(toJson(all("SELECT * FROM jobs WHERE target_id=? ORDER BY id", f.shot.id)), before);
+  assert.equal(toJson(all("SELECT * FROM job_result_receipts ORDER BY job_id")), receipts);
+  assert.equal(getShot(f.shot.id)?.videoPrompt, "", "manual save remains a separate action");
+  const continued = await (await api.request(childPath, { method: "POST" })).json() as any;
+  assert.equal(continued.status, "succeeded");
+  const receipt = get<{ response_json: string }>("SELECT response_json FROM job_result_receipts WHERE job_id=?", f.jobId)!;
+  assert.equal(JSON.parse(receipt.response_json).status, "succeeded", "child command closes the writer receipt");
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=?", f.shot.id).length, 2);
+  const originalProfile = getProfile("text-codex-local")!;
+  upsertProfile({ ...originalProfile, config: { ...originalProfile.config, reasoningEffort: "low" } });
+  assert.equal((await (await api.request(childPath)).json() as any).result, undefined, "changed audit configuration invalidates cached pass");
+  upsertProfile(originalProfile);
+  completeAudit(pending.auditJob.id, false);
+  assert.equal((await (await api.request(f.path)).json() as any).result, undefined, "changed child evidence invalidates cached pass");
+  completeAudit(pending.auditJob.id);
+  const other = fixture().shot;
+  assert.equal((await api.request(childPath.replace(f.shot.id, other.id))).status, 404);
+  updateShot(f.shot.id, { prompt: "人工已经修改剧情依据" });
+  for (const path of [f.path, childPath]) {
+    const stale = await (await api.request(path)).json() as any;
+    assert.equal(stale.status, "pending");
+    assert.equal(stale.result, undefined);
+  }
+});
+
 test("新审核缺结构化证据只重审原候选；不重写、不消耗内容次数、不生成媒体", async () => {
   const f = await codexCandidate();
   const pending = await (await api.request(f.path, { method: "POST" })).json() as any;

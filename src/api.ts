@@ -61,7 +61,7 @@ import {
 } from "./shots/keyframe-refine.ts";
 import { sanitizeStyleAgainstContract } from "./shots/style-guard.ts";
 import { compactVideoSafety, recordVideoRepairScope, validVideoRepairScope, videoPromptReadiness, videoPromptStamp, videoSourceSignature, type VideoRepairScope } from "./shots/video-prompt-contract.ts";
-import { videoPromptAuditTask } from "./shots/video-prompt-audit.ts";
+import { readPassedVideoPromptAudit, videoPromptAuditTask } from "./shots/video-prompt-audit.ts";
 import { isExternalUploadedVideo, removeExternalUploadedVideo, VideoUploadRemovalError } from "./shots/video-upload-management.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest,
@@ -249,10 +249,26 @@ api.use("/episodes/:id/pipeline/*", async (c, next) => {
     detail: { stage: pipeline.stage, status: pipeline.status } });
 });
 
+// Audit links are aliases of the writer, not a second result workflow. Validate
+// both targets before sharing its receipt or the advancing command's single-flight.
+function promptResultExecution(jobId: string, shotId: string) {
+  const requested = getJobExecution(jobId);
+  if (!requested || requested.job.targetType !== "shot" || requested.job.targetId !== shotId) return;
+  const parentId = requested.request.options?.videoPromptAuditParentJobId;
+  if (!parentId) return requested;
+  if (requested.request.options?.taskRole !== "video-prompt-audit" || typeof parentId !== "string") return;
+  const parent = getJobExecution(parentId);
+  return parent?.job.targetType === "shot" && parent.job.targetId === shotId
+    && parent.request.options?.promptTarget === "video" ? parent : undefined;
+}
+
 for (const path of ["/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/design-brief/:jobId",
   "/episodes/:id/mount-assets/codex/:jobId", "/episodes/:id/resplit/codex/:jobId"]) {
   const expectedType = path.startsWith("/asset-items/") ? "asset-item" : path.startsWith("/episodes/") ? "episode" : "shot";
   const taskRole = path.includes("/mount-assets/") ? "asset-mount" : path.includes("/resplit/") ? "episode-resplit" : undefined;
+  const promptResult = path.startsWith("/shots/");
+  const resultJob = (jobId: string, targetId: string) => promptResult
+    ? promptResultExecution(jobId, targetId)?.job : getJob(jobId);
   const matchesTaskRole = (jobId: string) => {
     if (!taskRole) return true;
     const stored = getJobExecution(jobId), options = stored?.request.options;
@@ -263,20 +279,34 @@ for (const path of ["/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/de
   };
   api.use(path, async (c, next) => {
     if (c.req.method !== "POST") return next();
-    const job = getJob(c.req.param("jobId")!);
+    const job = resultJob(c.req.param("jobId")!, c.req.param("id")!);
     if (!job || job.targetType !== expectedType || job.targetId !== c.req.param("id") || !matchesTaskRole(job.id))
       return fail(c as never, 404, "JOB_NOT_FOUND", "该对象的任务不存在");
     if (taskRole && ["queued", "running", "cancelled", "failed"].includes(job.status))
       return c.json({ ok: true, status: job.status, job, error: job.error });
-    return reconcileResultOnce(c.req.param("jobId")!, async () => { await next(); return c.res; });
+    return reconcileResultOnce(job.id, async () => { await next(); return c.res; });
   });
   api.get(path, (c) => {
-    const job = getJob(c.req.param("jobId")!);
+    const job = resultJob(c.req.param("jobId")!, c.req.param("id")!);
     if (!job || job.targetType !== expectedType || job.targetId !== c.req.param("id") || !matchesTaskRole(job.id))
       return fail(c as never, 404, "JOB_NOT_FOUND", "该对象的任务不存在");
     if (["queued", "running", "cancelled", "failed"].includes(job.status))
       return c.json({ ok: true, status: job.status, job, error: job.error });
-    const receipt = readResultReceipt(job.id);
+    let receipt = readResultReceipt(job.id);
+    if (promptResult) {
+      const options = getJobExecution(job.id)?.request.options as CodexPromptJobOptions | undefined;
+      // A passed manual candidate is a read result, not permission to save or
+      // generate. Recover it even when the last command receipt said running.
+      if (options?.promptTarget === "video" && options.videoFeedbackAudit && job.output?.kind === "text") {
+        const parsed = parseShotPromptOutput(job.targetId, "video", job.output.text ?? "", job.profileLabel,
+          options.videoReferenceManifest, options.videoPromptModel, undefined, options.videoSourceSignature);
+        if (parsed.ok && readPassedVideoPromptAudit(job.id, job.targetId, parsed.result.prompt, job.profileId))
+          return c.json({ ok: true, status: "succeeded", target: "video", job, result: parsed.result });
+        // Profile or child audit changes can invalidate a pass without changing
+        // the writer/shot receipt version. Do not fall back to that old success.
+        if (receipt?.status === "succeeded") receipt = undefined;
+      }
+    }
     return c.json(receipt ?? { ok: true, status: "pending", job, needsReconciliation: true,
       note: "结果尚未推进；只读查询不会启动审核、批准或创建新任务。" });
   });
@@ -3335,10 +3365,7 @@ api.post("/shots/:id/write-prompt/codex/:jobId/retry-audit", (c) => {
 api.post("/shots/:id/write-prompt/codex/:jobId", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
-  let stored = getJobExecution(c.req.param("jobId"));
-  // 独立审核任务只返回审核 JSON；页面恢复时必须回到原写作任务，不得误当提示词解析。
-  const auditParent = (stored?.request.options as CodexPromptJobOptions | undefined)?.videoPromptAuditParentJobId;
-  if (auditParent && stored?.job.targetId === shot.id) stored = getJobExecution(auditParent);
+  const stored = promptResultExecution(c.req.param("jobId"), shot.id);
   if (!stored || stored.job.targetId !== shot.id) {
     return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这个分镜的 Codex 提示词任务");
   }
