@@ -11,7 +11,7 @@ const task = () => ({ id: 'job_current', prompt: '完整且很长的视频提示
     startedAt: new Date().toISOString(), pageUrl: 'https://jimeng.jianying.com/ai-tool/generate' },
   boundRecord: { recordKey: 'current', submissionNonce: '12345678-1234-1234-1234-123456789abc' } });
 
-test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；不取同文旧片、编辑器或加载动画副本', { timeout: 30000 }, async () => {
+test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；不取同文旧片、编辑器或加载动画副本', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
@@ -40,13 +40,13 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
     // Production legacy tasks have a generic URL and no real workspace witness.
     const html = `<button class="workspace-row-test workspace-row-active-test" onclick="load('old')">默认创作</button>
       <button class="workspace-row-test" onclick="load('current')">原提交会话</button><section id="feed"></section>
-      <script>window.visits=[];function load(key){visits.push(key);document.querySelector('#feed').innerHTML='<div data-generated-record-key="'+key+'"><p>折叠的提示词</p><video src="https://example.invalid/'+key+'.mp4"></video></div>';}load('old');</script>`;
+      <script>window.visits=[];function load(key){visits.push(key);document.querySelectorAll('button.workspace-row-test').forEach(row=>row.classList.toggle('workspace-row-active-test',row.textContent===(key==='old'?'默认创作':'原提交会话')));document.querySelector('#feed').innerHTML='<div data-generated-record-key="'+key+'"><p>折叠的提示词</p><video src="https://example.invalid/'+key+'.mp4"></video></div>';}load('old');</script>`;
     await page.unroute('https://jimeng.jianying.com/**');
     await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: html }));
     assert.equal(await restoreGenerationWorkspace(page, task()), true);
     assert.ok((await page.evaluate(() => window.visits)).includes('current'));
     assert.equal((await readTaskGenerationRecords(page, task()))[0].recordKey, 'current');
-    assert.equal(await readSubmissionWorkspaceName(page), '默认创作');
+    assert.equal(await readSubmissionWorkspaceName(page), '原提交会话');
     const unknown = task(); delete unknown.boundRecord;
     await assert.rejects(restoreGenerationWorkspace(page, unknown), /WORKSPACE_NOT_FOUND/);
     assert.deepEqual(await page.evaluate(() => window.visits), ['old'], 'unbound must not scan same-prompt histories');
@@ -55,6 +55,33 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
     assert.deepEqual(await page.evaluate(() => window.visits), ['old', 'current']);
     await assert.rejects(restoreGenerationWorkspace(page, { ...task(), submissionAttempt: { ...task().submissionAttempt, pageUrl: 'https://example.invalid/' } }), /不属于即梦/);
     assert.equal(await page.evaluate(() => window.visits.join(',')), 'old,current');
+  } finally { await browser.close(); }
+});
+
+test('真实分组恢复：默认创作慢加载、列表重排与历史查找失败均不滞留旧分组', { timeout: 120000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  try {
+    const page = await browser.newPage();
+    let mode = 'slow';
+    await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
+      <aside><div class="workspace-row-test" onclick="load(this)">默认创作</div><div class="workspace-row-test workspace-row-active-test" onclick="load(this)">最早的分组</div></aside><section id="feed"></section>
+      <script>window.visits=[];window.mode=${JSON.stringify(mode)};function load(row){const name=row.textContent.trim();visits.push(name);document.querySelectorAll('.workspace-row-test').forEach(item=>item.classList.toggle('workspace-row-active-test',item===row));document.querySelector('#feed').innerHTML='';document.querySelector('aside').prepend(row);if(mode==='slow'&&name==='默认创作')setTimeout(()=>document.querySelector('#feed').innerHTML='<div data-generated-record-key="current">已完成</div>',1200);else if(name==='最早的分组')document.querySelector('#feed').innerHTML='<div data-generated-record-key="old">同文旧片</div>';}</script>` }));
+    const original = task();
+    original.submissionAttempt.workspaceName = '默认创作';
+    assert.equal(await restoreGenerationWorkspace(page, original), true, 'must wait beyond old 600 ms and stay in original feed');
+    assert.deepEqual(await page.evaluate(() => window.visits), ['默认创作']);
+    assert.equal(await readSubmissionWorkspaceName(page), '默认创作');
+    mode = 'pending';
+    assert.equal(await restoreGenerationWorkspace(page, original), false);
+    assert.deepEqual(await page.evaluate(() => window.visits), ['默认创作'], 'known original pending result must not search unrelated conversations');
+    const legacy = task();
+    assert.equal(await restoreGenerationWorkspace(page, legacy), false);
+    assert.deepEqual(await page.evaluate(() => window.visits), ['默认创作', '最早的分组', '默认创作']);
+    assert.equal(await readSubmissionWorkspaceName(page), '默认创作', 'failed search must return to default, not oldest conversation');
+    legacy.automation = { workPageFingerprint: 'https://jimeng.jianying.com/ai-tool/generate?workspace=0' };
+    assert.equal(await restoreGenerationWorkspace(page, legacy), false);
+    assert.deepEqual(await page.evaluate(() => window.visits), ['默认创作'], 'original workspace witness avoids repeated historical wandering');
   } finally { await browser.close(); }
 });
 

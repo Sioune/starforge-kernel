@@ -51,6 +51,7 @@ export async function restoreGenerationWorkspace(page, task) {
   if (url.origin !== 'https://jimeng.jianying.com') throw new Error('原提交会话不属于即梦');
   await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(1500);
+  const searchDeadline = Date.now() + 90000; // Bounded below the durable worker lease; never wander indefinitely.
   const readBound = async () => {
     if (!task.boundRecord || !(await readTaskGenerationRecords(page, task)).length) return false;
     await page.evaluate(key => {
@@ -63,17 +64,29 @@ export async function restoreGenerationWorkspace(page, task) {
   };
   if (await readBound()) return true;
   const rows = () => page.locator('[class*="workspace-row-"]:visible');
-  const names = async () => (await rows().allTextContents()).map(text => text.trim());
+  const names = async () => (await rows().allInnerTexts()).map(text => text.trim());
+  const exactRow = name => rows().filter({ hasText: new RegExp(`^\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'u') });
+  const settleBound = async () => {
+    // React marks the selected conversation before its asynchronous feed loads.
+    // A fixed 600 ms sleep was shorter than production feed requests.
+    const deadline = Math.min(Date.now() + 8000, searchDeadline);
+    do {
+      if (await readBound()) return true;
+      await page.waitForTimeout(250);
+    } while (Date.now() < deadline);
+    return false;
+  };
   const visit = async name => {
-    const currentNames = await names();
-    const matches = currentNames.flatMap((value, index) => value === name ? [index] : []);
-    if (matches.length !== 1) return false; // Duplicate titles are not a stable locator.
-    await rows().nth(matches[0]).click({ timeout: 8000, noWaitAfter: true });
-    await page.waitForTimeout(600);
-    if (!task.boundRecord) return true;
-    if (await readBound()) return true;
+    const row = exactRow(name);
+    if (await row.count() !== 1) return { located: false, found: false };
+    // Never keep a list index across a render: the sidebar can reorder/shrink.
+    await row.click({ timeout: 8000, noWaitAfter: true });
+    await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
+    if (await readSubmissionWorkspaceName(page) !== name) throw new Error('JIMENG_WORKSPACE_SWITCH_FAILED: 原会话切换未确认');
+    if (!task.boundRecord) return { located: true, found: true };
+    if (await settleBound()) return { located: true, found: true };
     // Histories may be virtualized. Load older records without touching composer.
-    if (task.boundRecord) for (let index = 0; index < 4; index++) {
+    if (task.boundRecord) for (let index = 0; index < 4 && Date.now() < searchDeadline; index++) {
       const moved = await page.evaluate(() => {
         const record = document.querySelector('[data-generated-record-key]');
         for (let node = record?.parentElement; node && node !== document.body; node = node.parentElement) {
@@ -86,23 +99,39 @@ export async function restoreGenerationWorkspace(page, task) {
       });
       if (!moved) break;
       await page.waitForTimeout(400);
-      if (await readBound()) return true;
+      if (await settleBound()) return { located: true, found: true };
     }
-    return false;
+    return { located: true, found: false };
   };
   const hints = [task.submissionAttempt.workspaceName, task.automation?.dedicatedSessionName].filter(Boolean);
-  for (const hint of hints) if (await visit(hint)) return true;
+  for (const hint of hints) {
+    const result = await visit(hint);
+    if (result.found) return true;
+    if (result.located && hint === task.submissionAttempt.workspaceName) return false;
+  }
   // An unbound submission may only visit its persisted workspace, not discover
   // an arbitrary fresh same-prompt record elsewhere in the account.
   if (!task.boundRecord) throw new Error('JIMENG_WORKSPACE_NOT_FOUND: 未绑定结果且无法定位已保存的原会话，只回收原任务，不重新生成');
+  // Older packages have no real workspace name. Default is the observed original
+  // submission conversation, not the fictional automation session title.
+  const defaultResult = await visit('默认创作');
+  if (defaultResult.found) return true;
+  if (task.automation?.workPageFingerprint) {
+    const witness = new URL(task.automation.workPageFingerprint, url);
+    if (defaultResult.located && witness.origin === url.origin && witness.searchParams.get('workspace') === '0') return false;
+  }
   const more = page.getByText('更多', { exact: true });
   if (await more.count() === 1 && await more.isVisible()) {
     await more.click({ timeout: 8000, noWaitAfter: true });
     await page.waitForTimeout(400);
   }
   for (const name of [...new Set(await names())].slice(0, 32)) {
-    if (hints.includes(name)) continue;
-    if (await visit(name)) return true;
+    if (Date.now() >= searchDeadline) break;
+    if (hints.includes(name) || name === '默认创作') continue;
+    if ((await visit(name)).found) return true;
   }
+  // A failed bounded legacy search must not strand the watcher in the oldest
+  // unrelated conversation. Keep watching the default feed by original UUID.
+  if (defaultResult.located) await visit('默认创作');
   return false;
 }
