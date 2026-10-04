@@ -125,3 +125,22 @@ test('首页正文的创作文字不冒充按钮；延迟加载、重复按钮�
   assert.equal(await page.evaluate(()=>created),1,'Cancellation never clicks');
  }finally{await browser.close();}
 });
+
+test('复用编辑器的异步清空不误报历史污染；真正历史、取消和已提交仍拦截', {timeout:30000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();
+  const task={id:'job_async_fresh',conversationTitle:'凤阙 E06SH005'};
+  const setup=async(remove=true)=>page.setContent(`<button onclick="window.created++;${remove ? "setTimeout(()=>document.querySelector('[data-generated-record-key]').remove(),250)" : ''}">创作</button><section contenteditable="true"></section><div data-generated-record-key="old-result">历史视频</div><script>window.created=0</script>`);
+  await setup();
+  await startFreshTaskConversation(page,task,{freshnessTimeout:1500});
+  assert.equal(await page.evaluate(()=>created),1);
+  await setup(false);
+  await assert.rejects(startFreshTaskConversation(page,task,{freshnessTimeout:300}),/CREATE_NOT_FRESH/);
+  assert.equal(await page.locator('[data-generated-record-key]').count(),1,'History never deleted by automation');
+  await setup(); let checks=0;
+  await assert.rejects(startFreshTaskConversation(page,task,{isCurrent:async()=>++checks<3,freshnessTimeout:1500}),/INPUT_CHANGED/);
+  await assert.rejects(startFreshTaskConversation(page,{...task,submissionAttempt:{nonce:'paid'}}),/ALREADY_SUBMITTED/);
+ }finally{await browser.close();}
+});

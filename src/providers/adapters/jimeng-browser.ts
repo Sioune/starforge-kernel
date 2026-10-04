@@ -14,6 +14,7 @@ import { FileTaskIndex } from "../../performance/file-task-index.ts";
 import { captureObservedProcess, ProcessWatchdogError } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
 import { isJimengTakeoverTaskCoolingDown } from "../takeover-owner.ts";
+import { canResumeJimengPreparation } from "../../shared/jimeng-recovery.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -89,6 +90,7 @@ export type JimengAutomationProgress = {
   conversationWorkspace?: JimengConversationWorkspace;
   interferenceDetectedAt?: string;
   lease?: JimengAutomationLease;
+  preparationResumes?: Array<{ at: string; previousError: string; previousAttempts: number }>;
 };
 
 export type JimengConversationWitness = {
@@ -377,7 +379,7 @@ export function cancelQueuedJimengBrowserTask(id: string, reason = "用户在网
 
 export type JimengTaskControlResult =
   | { ok: true; task: JimengBrowserTask }
-  | { ok: false; reason: "not_found" | "terminal" | "not_paused" | "cannot_pause"; task?: JimengBrowserTask };
+  | { ok: false; reason: "not_found" | "terminal" | "not_paused" | "cannot_pause" | "stale" | "locked"; task?: JimengBrowserTask };
 
 const JIMENG_TERMINAL_STATES: JimengBrowserTaskState[] = ["completed", "failed", "cancelled"];
 const JIMENG_PAUSABLE_STATES: JimengBrowserTaskState[] = [
@@ -410,10 +412,15 @@ export function pauseJimengBrowserTask(id: string): JimengTaskControlResult {
   };
 }
 
-export function resumeJimengBrowserTask(id: string): JimengTaskControlResult {
+export function resumeJimengBrowserTask(id: string, expectedUpdatedAt?: string): JimengTaskControlResult {
   const current = getJimengBrowserTask(id);
   if (!current) return { ok: false, reason: "not_found" };
-  if (current.state !== "paused") return { ok: false, reason: "not_paused", task: current };
+  const preparation = canResumeJimengPreparation(current);
+  if (current.state !== "paused" && !preparation) return { ok: false, reason: "not_paused", task: current };
+  if (preparation && (!expectedUpdatedAt || current.updatedAt !== expectedUpdatedAt)) return { ok: false, reason: "stale", task: current };
+  if (isJimengLeaseActive(current) || (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
+    && get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", current.id, current.workerSlot ?? '')))
+    return { ok: false, reason: "locked", task: current };
   const resumeState = current.pausedFromState && !JIMENG_TERMINAL_STATES.includes(current.pausedFromState)
     ? current.pausedFromState
     : "awaiting_browser";
@@ -423,10 +430,12 @@ export function resumeJimengBrowserTask(id: string): JimengTaskControlResult {
     task: saveTask({
       ...current,
       // 原会话和持久接管归属仍绑定原工作位；续跑排队，不跨 Profile 迁移。
-      state: resumeState,
+      state: preparation ? "awaiting_browser" : resumeState,
       pausedFromState: undefined,
       pausedAt: undefined,
       error: "",
+      ...(preparation ? { automation: { ...current.automation, stageAttempt: 0, lease: undefined,
+        preparationResumes: [...(current.automation.preparationResumes ?? []), { at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt }] } } : {}),
       updatedAt: now,
     }),
   };

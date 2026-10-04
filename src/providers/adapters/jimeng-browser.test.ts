@@ -9,6 +9,52 @@ process.env.KERNEL_DATA_DIR = testDataDir;
 
 const { assignJimengWorkerSlot, canManuallyResolveJimengTask, expectedJimengVideoPixels, getJimengBrowserTask, jimengBrowserAdapter, jimengResolutionForModel, jimengVisibleModelKey, normalizeJimengBrowserModel, updateJimengBrowserTask, validateJimengGenerationPatch } = await import("./jimeng-browser.ts");
 const { db } = await import("../../db.ts");
+const { resumeJimengBrowserTask, claimJimengBrowserTask, releaseJimengBrowserTask } = await import('./jimeng-browser.ts');
+const { canResumeJimengPreparation } = await import('../../shared/jimeng-recovery.ts');
+
+test('创作入口技术拦停仅显式按原版本恢复；付费、风控、人工裁决和旧请求均不复活', async()=>{
+ const id='job_preparation_resume';
+ const previous=process.env.KERNEL_JIMENG_AUTO_TAKEOVER;process.env.KERNEL_JIMENG_AUTO_TAKEOVER='1';
+ try{await jimengBrowserAdapter.submit!({profile:{id:'video-jimeng-browser',label:'隔离',capability:'video',adapter:'jimeng-browser',enabled:true,priority:1,config:{model:'Seedance 2.5 (样片模式)'},transfer:{dataClasses:['prompt'],payloadShape:'multipart'},features:{}},jobId:id,dataDir:testDataDir,fetch,signal:new AbortController().signal,log:()=>{}},{prompt:'原提示词',referenceImages:[]});}
+ finally{if(previous===undefined)delete process.env.KERNEL_JIMENG_AUTO_TAKEOVER;else process.env.KERNEL_JIMENG_AUTO_TAKEOVER=previous;}
+ for(let i=0;i<3;i++){
+  updateJimengBrowserTask(id,{state:'blocked_interference'});
+  const claim=claimJimengBrowserTask(id,'isolated-controller');assert.equal(claim.ok,true);
+  if(claim.ok)releaseJimengBrowserTask(id,claim.leaseToken);
+ }
+ const blocked=updateJimengBrowserTask(id,{state:'awaiting_manual',error:'提交前准备失败：JIMENG_CREATE_ENTRY_UNCERTAIN: 未唯一定位截图确认的创作入口。已用尽自动恢复次数'})!;
+ assert.equal(canResumeJimengPreparation(blocked),true);
+ assert.equal(resumeJimengBrowserTask(id).ok,false);
+ assert.equal(resumeJimengBrowserTask(id,'stale').ok,false);
+ const resumed=resumeJimengBrowserTask(id,blocked.updatedAt);
+ assert.equal(resumed.ok,true);
+ if(!resumed.ok)return;
+ assert.equal(resumed.task.state,'awaiting_browser');
+ assert.equal(resumed.task.automation.stageAttempt,0);
+ assert.equal(resumed.task.promptSha256,blocked.promptSha256);
+ assert.equal(resumed.task.automation.preparationResumes?.[0]?.previousAttempts,3);
+ assert.equal(resumeJimengBrowserTask(id,blocked.updatedAt).ok,false,'Repeated POST is not another budget reset');
+ for(const patch of [{submittedAt:new Date().toISOString()},{submissionAttempt:{}},{boundRecord:{}},{state:'cancelled'},{state:'paused'},{error:'用户要求人工处理'},{error:'提交前准备失败：平台风控拒绝'},{automation:{checkpoint:'submitted'}}]){
+  assert.equal(canResumeJimengPreparation({...blocked,...patch}),false);
+ }
+ const lease=claimJimengBrowserTask(id,'still-alive');assert.equal(lease.ok,true);
+ const leased=updateJimengBrowserTask(id,{state:'awaiting_manual',error:blocked.error})!;
+ assert.equal(resumeJimengBrowserTask(id,leased.updatedAt).ok,false,'Live lease never overlaps');
+ if(lease.ok)releaseJimengBrowserTask(id,lease.leaseToken);
+ const latest=getJimengBrowserTask(id)!;
+ const profile={id:'video-jimeng-browser',label:'隔离',adapter:'jimeng-browser',capability:'video'};
+ db.prepare("INSERT INTO jobs(id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,remote_task_id,created_at) VALUES (?,'video','video-jimeng-browser',?,'shot','fixture-shot',?,'running',?,?)").run(id,JSON.stringify(profile),JSON.stringify({prompt:'原提示词',options:{pipelineOwner:{pipelineId:'missing-parent',runId:'old-run'}}}),id,new Date().toISOString());
+ const {api}=await import('../../api.ts');
+ const post=(body:unknown)=>api.request(`/browser-automation/jimeng/tasks/${id}/resume`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+ assert.equal((await post({expectedUpdatedAt:latest.updatedAt})).status,409,'Cancelled/missing parent stays cancelled');
+ db.prepare("UPDATE jobs SET input_json=? WHERE id=?").run(JSON.stringify({prompt:'原提示词'}),id);
+ const view=await api.request(`/jobs/${id}`);const displayed=await view.json() as {job:{status:string;browserAttention:boolean;browserError:string}};
+ assert.equal(displayed.job.status,'running','DB status not rewritten for display');assert.equal(displayed.job.browserAttention,true);assert.equal(displayed.job.browserError,blocked.error);
+ assert.equal(getJimengBrowserTask(id)?.state,'awaiting_manual','GET does not resume');
+ assert.equal((await post({expectedUpdatedAt:'old-page'})).status,409);
+ assert.equal((await post({expectedUpdatedAt:latest.updatedAt})).status,202);
+ assert.equal((await post({expectedUpdatedAt:latest.updatedAt})).status,409,'Lost response cannot repeatedly reset budget');
+});
 
 after(() => {
   db.close();

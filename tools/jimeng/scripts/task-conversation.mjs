@@ -33,7 +33,7 @@ export function persistedTaskConversationTitle(task, dramaTitle = '') {
   return taskConversationTitle(task, dramaTitle);
 }
 
-export async function startFreshTaskConversation(page, task, { isCurrent = async () => true } = {}) {
+export async function startFreshTaskConversation(page, task, { isCurrent = async () => true, freshnessTimeout = 8000 } = {}) {
   if (task.submissionAttempt || task.submittedAt || task.boundRecord) throw new Error('JIMENG_ALREADY_SUBMITTED: 已付费任务不新建或搬动对话');
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   const beforeNames = (await rows(page).allInnerTexts()).map(normalize);
@@ -66,7 +66,13 @@ export async function startFreshTaskConversation(page, task, { isCurrent = async
   await page.locator("[contenteditable='true']:visible").last().waitFor({ state: 'visible', timeout: 20000 });
   // Blank creation pages may not materialize a sidebar conversation until the
   // first submission. Never rename the pinned shared default in that case.
-  if ((await generatedKeys(page)).length) throw new Error('JIMENG_CREATE_NOT_FRESH: 创作入口仍展示历史生成记录');
+  // The editor is reused immediately while the old conversation clears
+  // asynchronously. Its visibility alone is not a completed navigation.
+  await page.waitForFunction(() => ![...document.querySelectorAll('[data-generated-record-key]')]
+    .some(record => !record.querySelector('.ProseMirror')), null, { timeout: freshnessTimeout }).catch(() => {
+      throw new Error('JIMENG_CREATE_NOT_FRESH: 创作入口仍展示历史生成记录');
+    });
+  if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   return { version: 1, jobId: task.id, beforeNames, createdAt: new Date().toISOString(), desiredName, reused: false };
 }
 

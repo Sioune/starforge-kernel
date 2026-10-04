@@ -5,6 +5,7 @@ import { startPolling } from "./polling.ts";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
+import { canResumeJimengPreparation } from "../../src/shared/jimeng-recovery.ts";
 import { useManagementConfirmation, useAsync, useEnginePreference, JIMENG_VIDEO_MODELS, ProjectScopeContext, profilesForMode, stripClientReferenceManifests, Crumbs, ErrorLine, engineProfileLabel, RejectionRemediationNotice, ReferencePackingPreviewCard, JobRow, AssetCard, RejectionListCard } from "./app-shared.tsx";
 import { PropContinuityCard, AssetRefPanel, ReferencePanel } from "./app-episode.tsx";
 
@@ -1102,7 +1103,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     setJimengControlBusy("resume");
     setJimengTaskError("");
     try {
-      const result = await api.resumeJimengTask(jimengTask.id);
+      const result = await api.resumeJimengTask(jimengTask.id, jimengTask.updatedAt);
       setJimengTask(result.task);
       reload();
     } catch (e) {
@@ -1466,14 +1467,14 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
                   {jimengManualResolveBusy ? "正在核验并继续…" : preferredVideoFitsJimengTask ? "确认已人工处理" : preferredVideo ? "优选视频过旧，请重传本次结果" : "等待优选视频"}
                 </button>
               )}
-              {jimengTask.state === "paused" ? (
+              {jimengTask.state === "paused" || canResumeJimengPreparation(jimengTask) ? (
                 <button
                   className="jimeng-task-pause"
                   type="button"
                   disabled={jimengControlBusy !== ""}
                   onClick={() => void resumeJimengTask()}
                 >
-                  {jimengControlBusy === "resume" ? "恢复中…" : "恢复自动化"}
+                  {jimengControlBusy === "resume" ? "恢复中…" : "恢复原任务自动化"}
                 </button>
               ) : jimengCanPause && (
                 <button

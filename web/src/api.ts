@@ -430,6 +430,7 @@ export type Job = {
   pinned: boolean; prioritizedAt: string | null;
   /** 即梦任务包已创建但网页尚未接管；此时数据库层可能已经显示 running。 */
   queuePending?: boolean; queueLabel?: string | null;
+  browserAttention?: boolean; browserError?: string;
   createdAt: string; finishedAt: string | null;
 };
 export type JimengBrowserTask = {
@@ -1185,8 +1186,8 @@ export const api = {
     ),
   pauseJimengTask: (id: string) =>
     call<{ ok: boolean; task: JimengBrowserTask }>("POST", `/api/browser-automation/jimeng/tasks/${id}/pause`),
-  resumeJimengTask: (id: string) =>
-    call<{ ok: boolean; task: JimengBrowserTask }>("POST", `/api/browser-automation/jimeng/tasks/${id}/resume`),
+  resumeJimengTask: (id: string, expectedUpdatedAt?: string) =>
+    call<{ ok: boolean; task: JimengBrowserTask }>("POST", `/api/browser-automation/jimeng/tasks/${id}/resume`, { expectedUpdatedAt }),
   cancelJimengTask: (id: string, reason?: string) =>
     call<{ ok: boolean; task: JimengBrowserTask; job: Job | null }>("POST", `/api/browser-automation/jimeng/tasks/${id}/cancel`, { reason }),
   selectAsset: (shotId: string, assetId: string) =>

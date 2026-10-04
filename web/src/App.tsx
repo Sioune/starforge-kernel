@@ -255,7 +255,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
             logicalJobs.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled"),
           );
           const nextFeedKey = [...nextActiveJobs, ...nextCompletedJobs]
-            .map((job) => `${job.id}:${job.status}:${job.progress ?? ""}:${job.pinned ? 1 : 0}`)
+            .map((job) => `${job.id}:${job.status}:${job.progress ?? ""}:${job.pinned ? 1 : 0}:${job.browserAttention ? 1 : 0}:${job.browserError ?? ''}`)
             .join("|");
           if (nextFeedKey !== jobFeedKeyRef.current) {
             jobFeedKeyRef.current = nextFeedKey;
@@ -532,7 +532,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
                       <div className="job-running-item-head">
                         <strong>{jobResultLabel(job)}</strong>
                         {job.pinned && <span className="job-priority-badge">已置顶</span>}
-                        <span className={`job-running-status ${job.queuePending ? "queued" : job.status}`}>{job.queuePending ? (job.queueLabel ?? "排队中") : job.status === "queued" ? "排队中" : "执行中"}</span>
+                        <span className={`job-running-status ${job.browserAttention ? "failed" : job.queuePending ? "queued" : job.status}`} title={job.browserError}>{job.browserAttention ? '需要处理' : job.queuePending ? (job.queueLabel ?? "排队中") : job.status === "queued" ? "排队中" : "执行中"}</span>
                       </div>
                       <div className="job-running-target">{job.targetLabel ?? `任务目标 ${job.targetId}`}</div>
                       <div className="job-running-meta">

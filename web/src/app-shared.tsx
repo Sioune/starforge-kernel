@@ -607,7 +607,7 @@ export function JobRow({ job }: { job: Job }) {
   const [currentJob, setCurrentJob] = useState(job);
   const [cancelling, setCancelling] = useState(false);
   useEffect(() => setCurrentJob(job), [job]);
-  const tag = currentJob.status === "succeeded" ? "ok"
+  const tag = currentJob.browserAttention ? "warn" : currentJob.status === "succeeded" ? "ok"
     : currentJob.status === "failed" ? "err"
     : currentJob.status === "running" ? "accent" : "warn";
   const cancel = async () => {
@@ -643,12 +643,12 @@ export function JobRow({ job }: { job: Job }) {
             {currentJob.status === "failed" ? "查看原因" : "审核结果"}
           </a>
         )}
-        {currentJob.status === "running" && currentJob.progress != null && (
+        {currentJob.status === "running" && !currentJob.browserAttention && currentJob.progress != null && (
           <span className="meta">{Math.round(currentJob.progress * 100)}%</span>
         )}
-        <span className={`tag ${tag}`}>{currentJob.status}</span>
+        <span className={`tag ${tag}`}>{currentJob.browserAttention ? "需要处理" : currentJob.status}</span>
       </span>
-      {currentJob.error && <span className="meta">{currentJob.error.message.slice(0, 120)}</span>}
+      {(currentJob.browserError || currentJob.error) && <span className="meta">{(currentJob.browserError || currentJob.error?.message || '').slice(0, 180)}</span>}
     </div>
   );
 }
