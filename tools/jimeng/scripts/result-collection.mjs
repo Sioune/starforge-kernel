@@ -51,7 +51,13 @@ export async function restoreGenerationWorkspace(page, task) {
   const workspace = task.automation?.conversationWorkspace;
   const ownedWorkspace = workspace?.version === 1 && workspace.jobId === task.id && workspace.name?.endsWith(` · ${task.id}`)
     && (!workspace.recordKey || (workspace.recordKey === task.boundRecord?.recordKey && workspace.submissionNonce === task.submissionAttempt.nonce));
-  const url = new URL(ownedWorkspace ? workspace.pageUrl : task.submissionAttempt.pageUrl);
+  let originalUrl = task.submissionAttempt.pageUrl;
+  if (task.boundRecord && task.automation?.workPageFingerprint) {
+    const observed = new URL(task.automation.workPageFingerprint, originalUrl);
+    if (observed.origin === 'https://jimeng.jianying.com' && observed.searchParams.get('workspace')
+      && observed.searchParams.get('workspace') !== '0') originalUrl = observed.href;
+  }
+  const url = new URL(ownedWorkspace ? workspace.pageUrl : originalUrl);
   if (url.origin !== 'https://jimeng.jianying.com') throw new Error('原提交会话不属于即梦');
   await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(1500);
@@ -107,7 +113,9 @@ export async function restoreGenerationWorkspace(page, task) {
     }
     return { located: true, found: false };
   };
-  const hints = [ownedWorkspace ? workspace.name : undefined, task.submissionAttempt.workspaceName, task.automation?.dedicatedSessionName].filter(Boolean);
+  const witness = task.automation?.conversationWitness;
+  const witnessedName = task.boundRecord && witness?.jobId === task.id && witness.desiredName?.endsWith(` · ${task.id}`) ? witness.desiredName : undefined;
+  const hints = [ownedWorkspace ? workspace.name : undefined, witnessedName, task.submissionAttempt.workspaceName, task.automation?.dedicatedSessionName].filter(Boolean);
   for (const hint of hints) {
     const result = await visit(hint);
     if (result.found) return true;

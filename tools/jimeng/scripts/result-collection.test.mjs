@@ -67,6 +67,12 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
     assert.equal(await restoreGenerationWorkspace(page, named), true);
     assert.equal(new URL(page.url()).searchParams.get('workspace'), 'named');
     assert.equal(JSON.stringify(named.submissionAttempt), attemptBefore, 'rename does not rewrite paid attempt');
+    const receiptLost = { ...named, automation: {
+      workPageFingerprint: named.automation.conversationWorkspace.pageUrl,
+      conversationWitness: { jobId: named.id, desiredName: named.automation.conversationWorkspace.name },
+    } };
+    assert.equal(await restoreGenerationWorkspace(page, receiptLost), true, 'lost rename acknowledgement restores original observed workspace/UUID');
+    assert.equal(new URL(page.url()).searchParams.get('workspace'), 'named');
   } finally { await browser.close(); }
 });
 
