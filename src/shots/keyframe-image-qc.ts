@@ -490,14 +490,15 @@ async function executeKeyframeImageQc(
   if (existing && !options.force && (existing.manualReview?.valid
     || ["passed", "warning", "failed"].includes(existing.status) && !needsEvidenceReview(existing.report?.findings))) return existing;
   const previousRow = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
-  const previousExecution = fromJson<{ _execution?: QcExecution }>(previousRow?.report_json, {})._execution;
+  const previousState = fromJson<{ _execution?: QcExecution; sceneBackgroundVersion?: string }>(previousRow?.report_json, {});
+  const previousExecution = previousState._execution;
   if (existing?.status === "running" && hasLiveForeignOwner(previousExecution)) return existing;
   const profileId = options.profileId ?? "text-codex-local";
   const evidence = generationEvidence(asset.id);
   const previousSignature = continuityContext(shot, asset).signature;
   // Explicit reinspection must not revoke an unchanged legacy human decision by merely
   // changing the hash format. Preserve that decision's original binding until input changes.
-  const backgroundVersion = !existing?.manualReview?.valid || existing.report?.sceneBackgroundVersion === SCENE_BACKGROUND_VERSION
+  const backgroundVersion = !existing?.manualReview?.valid || previousState.sceneBackgroundVersion === SCENE_BACKGROUND_VERSION
     ? SCENE_BACKGROUND_VERSION : undefined;
   const continuity = continuityContext(shot, asset, Boolean(backgroundVersion));
   const evidenceFollowup = existing?.error?.inputSignature === previousSignature ? existing.error.findings

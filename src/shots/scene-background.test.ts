@@ -185,3 +185,20 @@ test("不因升级批量作废历史通过报告；只有主动新审才升级�
   assert.equal((await runKeyframeImageQc(f.shot.id, f.image.id)).status, "passed");
   assert.equal(keyframeContinuitySignature(f.shot.id, f.image.id), signature);
 });
+
+test("新审核技术异常后人工采纳，再次自检保留决定和新版输入绑定", async () => {
+  const f = fixture();
+  adapter.run = async () => ({ ok: false, error: { code: "CODEX_TIMEOUT", message: "模拟技术超时", retryable: true } });
+  const errored = await runKeyframeImageQc(f.shot.id, f.image.id);
+  assert.equal(errored.status, "error");
+  assert.equal(errored.report, null);
+  const approved = reviewKeyframeManually(f.shot.id, f.image.id, { decision: "approve", confirmed: true,
+    reason: "人工核验图片可用", expectedSignature: errored.reviewSignature });
+  const reviewed = await runKeyframeImageQc(f.shot.id, f.image.id, { force: true });
+  assert.equal(reviewed.status, "error");
+  assert.equal(reviewed.reviewSignature, approved.qc.reviewSignature);
+  assert.ok(reviewed.manualReview?.valid);
+  assert.ok(keyframeQcAccepted(reviewed));
+  updateShot(f.shot.id, { specJson: toJson({ camera: "新的机位和场景" }) });
+  assert.equal(getKeyframeImageQc(f.image.id)?.manualReview?.valid, false);
+});
