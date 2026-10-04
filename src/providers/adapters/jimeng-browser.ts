@@ -84,8 +84,18 @@ export type JimengAutomationProgress = {
   generationSettingsAudit?: JimengGenerationSettingsAudit;
   promptHash?: string;
   workPageFingerprint?: string;
+  conversationWitness?: JimengConversationWitness;
+  conversationWorkspace?: JimengConversationWorkspace;
   interferenceDetectedAt?: string;
   lease?: JimengAutomationLease;
+};
+
+export type JimengConversationWitness = {
+  version: 1; jobId: string; beforeNames: string[]; desiredName: string; createdAt: string; reused: boolean;
+};
+export type JimengConversationWorkspace = {
+  version: 1; jobId: string; name: string; pageUrl: string; verifiedAt: string;
+  recordKey?: string; submissionNonce?: string;
 };
 
 export const DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS = 300;
@@ -181,7 +191,7 @@ export type JimengBrowserTask = {
   controller?: JimengTakeoverController;
   /** 从首次接管到结果回传固定绑定，防止两个浏览器工作页串单。 */
   workerSlot?: JimengWorkerSlot;
-  /** 即梦左侧对话标题，提交后由网页接管程序自动重命名。 */
+  /** 新任务的剧名/集号/镜号；网页独立对话再追加完整任务 ID。 */
   conversationTitle: string;
   prompt: string;
   /** 接管程序回写提示词时必须核对该哈希，防止页面被人工改动后继续提交。 */
@@ -917,6 +927,8 @@ export function updateJimengBrowserTask(
     generationSettingsAudit?: JimengGenerationSettingsAudit;
     promptHash?: string;
     workPageFingerprint?: string;
+    conversationWitness?: JimengConversationWitness;
+    conversationWorkspace?: JimengConversationWorkspace;
     interferenceDetectedAt?: string;
     submissionAttempt?: SubmissionAttempt;
     boundRecord?: BoundRecord;
@@ -939,6 +951,7 @@ export function updateJimengBrowserTask(
   const checkpointChanged = nextCheckpoint !== current.automation.checkpoint;
   const automation: JimengAutomationProgress = {
     ...current.automation,
+    dedicatedSessionName: definedPatch.conversationWorkspace?.name ?? current.automation.dedicatedSessionName,
     checkpoint: nextCheckpoint,
     checkpointAt: checkpointChanged ? new Date().toISOString() : current.automation.checkpointAt,
     uploadedReferenceCount: definedPatch.uploadedReferenceCount ?? current.automation.uploadedReferenceCount,
@@ -947,6 +960,8 @@ export function updateJimengBrowserTask(
     generationSettingsAudit: definedPatch.generationSettingsAudit ?? current.automation.generationSettingsAudit,
     promptHash: definedPatch.promptHash ?? current.automation.promptHash,
     workPageFingerprint: definedPatch.workPageFingerprint ?? current.automation.workPageFingerprint,
+    conversationWitness: definedPatch.conversationWitness ?? current.automation.conversationWitness,
+    conversationWorkspace: definedPatch.conversationWorkspace ?? current.automation.conversationWorkspace,
     interferenceDetectedAt: definedPatch.interferenceDetectedAt ?? current.automation.interferenceDetectedAt,
   };
   delete definedPatch.resultWatchInstalledAt;
@@ -957,11 +972,39 @@ export function updateJimengBrowserTask(
   delete definedPatch.generationSettingsAudit;
   delete definedPatch.promptHash;
   delete definedPatch.workPageFingerprint;
+  delete definedPatch.conversationWitness;
+  delete definedPatch.conversationWorkspace;
   delete definedPatch.interferenceDetectedAt;
   return saveTask({ ...current, ...definedPatch, resultCallback, automation, updatedAt: new Date().toISOString() });
 }
 
-export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource }): void {
+export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource; conversationWitness?: JimengConversationWitness; conversationWorkspace?: JimengConversationWorkspace }): void {
+  for (const key of ['conversationWitness', 'conversationWorkspace'] as const) {
+    if (patch[key] !== undefined && (!patch[key] || typeof patch[key] !== 'object' || Array.isArray(patch[key])))
+      throw new Error('JIMENG_CONVERSATION_WORKSPACE_INVALID: 不能清除已保存的对话身份');
+  }
+  const witness = patch.conversationWitness;
+  if (witness && (witness.version !== 1 || witness.jobId !== current.id || !Array.isArray(witness.beforeNames)
+    || witness.beforeNames.length > 10000 || witness.beforeNames.some(name => typeof name !== 'string' || name.length > 256)
+    || typeof witness.desiredName !== 'string' || !witness.desiredName.endsWith(` · ${current.id}`)
+    || witness.desiredName.length > 50 || !Number.isFinite(Date.parse(witness.createdAt))
+    || typeof witness.reused !== 'boolean'
+    || ((current.submissionAttempt || current.submittedAt) && JSON.stringify(witness) !== JSON.stringify(current.automation.conversationWitness))))
+    throw new Error('JIMENG_CONVERSATION_WITNESS_INVALID: 不得替换已提交任务的对话来源');
+  const workspace = patch.conversationWorkspace;
+  if (workspace) {
+    let validUrl = false;
+    try { const url = new URL(workspace.pageUrl); validUrl = url.origin === 'https://jimeng.jianying.com' && url.searchParams.get('workspace') !== '0'; } catch { /* reject malformed receipt */ }
+    const bound = patch.boundRecord ?? current.boundRecord;
+    const original = current.automation.conversationWorkspace;
+    if (workspace.version !== 1 || workspace.jobId !== current.id || typeof workspace.name !== 'string'
+      || !workspace.name.endsWith(` · ${current.id}`) || workspace.name.length > 50
+      || !Number.isFinite(Date.parse(workspace.verifiedAt)) || !validUrl
+      || (original && (original.name !== workspace.name || original.pageUrl !== workspace.pageUrl))
+      || ((current.submissionAttempt || current.submittedAt) && (!bound || workspace.recordKey !== bound.recordKey
+        || workspace.submissionNonce !== current.submissionAttempt?.nonce)))
+      throw new Error('JIMENG_CONVERSATION_WORKSPACE_INVALID: 独立对话回执必须属于本任务原结果');
+  }
   for (const key of ["submissionAttempt", "boundRecord", "resultSource"] as const) {
     if (Object.hasOwn(patch, key) && patch[key] !== undefined && (!patch[key] || typeof patch[key] !== "object" || Array.isArray(patch[key])))
       throw new Error("JIMENG_SUBMISSION_IDENTITY_INVALID: 不能清除或伪造已保存的提交/结果身份");

@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "n
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace } from "./result-collection.mjs";
+import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from "./task-conversation.mjs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -353,24 +354,12 @@ async function waitForPageStable(page, timeoutMs = 30_000) {
   throw new Error(`页面在 ${Math.round(timeoutMs / 1000)} 秒内未稳定，拒绝开始上传参考图`);
 }
 
-async function ensureNewConversation(page) {
-  let button = page.locator('button[aria-label="新建对话"]:visible').last();
-  const buttonDeadline = Date.now() + 20_000;
-  while (!(await button.count()) && Date.now() < buttonDeadline) {
-    await page.waitForTimeout(300);
-    button = page.locator('button[aria-label="新建对话"]:visible').last();
-  }
-  if (!(await button.count())) {
-    throw new Error("没有找到“新建对话”按钮；为避免复用脏 composer，已拒绝继续上传");
-  }
-  // The 2026 Jimeng shell keeps a long-lived navigation/request open after
-  // creating a conversation. Waiting for Playwright's implicit navigation
-  // completion can therefore time out even though the new composer is ready.
-  // The explicit editor visibility and stability checks below are the source
-  // of truth for this transition.
-  await button.click({ force: true, noWaitAfter: true });
-  await page.waitForTimeout(1_500);
-  await page.locator("[contenteditable='true']:visible").last().waitFor({ state: "visible", timeout: 20_000 });
+async function ensureNewConversation(page, task, kernelApi, jobId) {
+  const witness = await startFreshTaskConversation(page, task, { isCurrent: async () => {
+    const current = await getTask(kernelApi, jobId);
+    assertUnsubmittedTask(current);
+    return current.promptSha256 === task.promptSha256 && current.workerSlot === task.workerSlot;
+  } });
   const stable = await waitForPageStable(page);
   let references = await safeReferenceSnapshot(page);
   if (references && references.length > 0) {
@@ -381,7 +370,36 @@ async function ensureNewConversation(page) {
   if (references === null || references.length > 0) {
     throw new Error(`新建对话后参考图区域未清空（${references?.length ?? "unknown"}），拒绝在旧任务残留上上传`);
   }
-  return { reused: false, url: page.url(), stableUrl: stable.url, referenceCount: references.length };
+  return { reused: witness.reused, witness, url: page.url(), stableUrl: stable.url, referenceCount: references.length };
+}
+
+async function nameTaskConversation(page, task, kernelApi, jobId, leaseToken, afterSubmission = false) {
+  const witness = task.automation?.conversationWitness;
+  if (!witness || task.automation?.conversationWorkspace) return;
+  try {
+    const workspace = await renameFreshTaskConversation(page, task, witness, {
+      afterSubmission,
+      isCurrent: async () => {
+        const current = await getTask(kernelApi, jobId);
+        if (current.id !== task.id || current.promptSha256 !== task.promptSha256 || current.workerSlot !== task.workerSlot
+          || current.automation?.lease?.token !== leaseToken
+          || JSON.stringify(current.referenceImages) !== JSON.stringify(task.referenceImages)
+          || ["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(current.state)) return false;
+        if (afterSubmission) return current.boundRecord?.recordKey === task.boundRecord?.recordKey
+          && current.submissionAttempt?.nonce === task.submissionAttempt?.nonce;
+        return !current.submissionAttempt && !current.submittedAt && !current.boundRecord;
+      },
+    });
+    const updated = await patchTask(kernelApi, jobId, leaseToken, { conversationWorkspace: workspace,
+      conversationRenamedAt: workspace.verifiedAt, remoteUrl: workspace.pageUrl, workPageFingerprint: workspace.pageUrl });
+    Object.assign(task, updated.task);
+  } catch (error) {
+    await page.keyboard.press("Escape").catch(() => {});
+    // Some creation pages expose the ordinary conversation only after payment.
+    // Naming failures after payment NEVER cause a second submission or suppress collection.
+    if (!afterSubmission && !/JIMENG_CONVERSATION_NOT_CREATED|JIMENG_SHARED_WORKSPACE/.test(String(error))) throw error;
+    console.log(JSON.stringify({ jobId, conversationNaming: "pending", afterSubmission, reason: String(error) }));
+  }
 }
 
 async function submitReadiness(page) {
@@ -1633,11 +1651,13 @@ async function main() {
       const claimed = await acquireLease(kernelApi, jobId, task);
       leaseToken = claimed.leaseToken;
       await openGeneratePage(page, task);
+      const conversation = await ensureNewConversation(page, task, kernelApi, jobId);
+      Object.assign(task, (await patchTask(kernelApi, jobId, leaseToken, { conversationWitness: conversation.witness })).task);
       const selectedMode = await selectMode(page);
       const modelAudit = await selectModel(page, task.browserModel);
       const selectedSettings = await configureSettings(page, task);
       await waitForPageStable(page);
-      const conversation = await ensureNewConversation(page);
+      await nameTaskConversation(page, task, kernelApi, jobId, leaseToken);
       await waitForPageStable(page);
       const requestedLimit = options.limit == null ? task.referenceImages.length : Math.max(1, Math.floor(Number(options.limit)));
       const uploadTask = requestedLimit < task.referenceImages.length
@@ -1690,16 +1710,23 @@ async function main() {
       }
       // Durable intent BEFORE the first potentially paid click. A crash may only collect this attempt.
       assertUnsubmittedTask(await getTask(kernelApi, jobId));
+      await nameTaskConversation(page, task, kernelApi, jobId, leaseToken);
+      if (task.automation?.conversationWorkspace) await verifyNamedTaskConversation(page, task, task.automation.conversationWorkspace);
       const baselineRecordKeys = await page.evaluate(() => [...new Set(
         [...document.querySelectorAll("[data-generated-record-key]")]
           .filter(record => !record.querySelector(".ProseMirror"))
           .map(record => record.getAttribute("data-generated-record-key")).filter(Boolean)
       )]);
+      if (task.automation?.conversationWitness && baselineRecordKeys.length)
+        throw new Error("JIMENG_CREATE_NOT_FRESH: 任务新对话已混入生成记录，禁止向历史或另一线程分组付费提交");
       const workspaceName = await readSubmissionWorkspaceName(page);
       const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: randomUUID(),
         getTask: () => getTask(kernelApi, jobId),
         persist: async (submissionAttempt) => (await patchTask(kernelApi, jobId, leaseToken, { submissionAttempt, generationSettingsAudit: selectedSettings })).task,
-        click: () => submit.click(),
+        click: async () => {
+          if (task.automation?.conversationWorkspace) await verifyNamedTaskConversation(page, task, task.automation.conversationWorkspace);
+          await submit.click();
+        },
       });
       await page.waitForTimeout(1_500);
       const creditAfter = await readCreditInfo(page);
@@ -1730,7 +1757,7 @@ async function main() {
       const submittedAt = new Date().toISOString();
       const freshMatches = await hasSubmittedRecord(page, task.prompt);
       const newRecord = selectGenerationRecord({ ...task, submissionAttempt }, freshMatches.exactHits ?? []);
-      await patchTask(kernelApi, jobId, leaseToken, {
+      const submitted = await patchTask(kernelApi, jobId, leaseToken, {
         state: "submitted",
         submittedAt,
         ...(newRecord ? { boundRecord: { recordKey: newRecord.recordKey, handoffKey: newRecord.handoffKey, submissionNonce: submissionAttempt.nonce } } : {}),
@@ -1744,6 +1771,8 @@ async function main() {
         automationCheckpoint: "submitted",
         workPageFingerprint: page.url(),
       });
+      Object.assign(task, submitted.task);
+      if (task.boundRecord) await nameTaskConversation(page, task, kernelApi, jobId, leaseToken, true);
       leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
       console.log(JSON.stringify({
         ok: true,
@@ -1807,6 +1836,7 @@ async function main() {
       let recordMisses = 0;
       let lastRehydrateAt = 0;
       let sawMatchedRecord = false;
+      let conversationNamingAttempted = false;
       const expectedReferenceCount = task.referenceImages.length;
       const readExactRecord = () => readTaskGenerationRecords(page, task);
       try {
@@ -1840,6 +1870,10 @@ async function main() {
               await rehydrateResultList(page, task);
             }
             continue;
+          }
+          if (!conversationNamingAttempted && task.boundRecord) {
+            conversationNamingAttempted = true;
+            await nameTaskConversation(page, task, kernelApi, jobId, leaseToken, true);
           }
           recordMisses = 0;
           sawMatchedRecord = true;
@@ -1960,13 +1994,15 @@ async function main() {
     const claimed = await acquireLease(kernelApi, jobId, task);
     leaseToken = claimed.leaseToken;
     await openGeneratePage(page, task);
-    const conversation = await ensureNewConversation(page);
+    const conversation = await ensureNewConversation(page, task, kernelApi, jobId);
+    Object.assign(task, (await patchTask(kernelApi, jobId, leaseToken, { conversationWitness: conversation.witness })).task);
     await waitForPageStable(page);
     const selectedMode = await selectMode(page);
     const modelAudit = await selectModel(page, task.browserModel);
     const selectedModel = modelAudit.selectorText;
     let selectedSettings = await configureSettings(page, task);
     await waitForPageStable(page);
+    await nameTaskConversation(page, task, kernelApi, jobId, leaseToken);
     const nonRegressingState = ["awaiting_confirmation", "submitted", "awaiting_collection", "collecting_result", "completed"].includes(task.state);
     await patchTask(kernelApi, jobId, leaseToken, {
       ...(nonRegressingState ? {} : { state: "filling" }),

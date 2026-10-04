@@ -47,7 +47,11 @@ export async function readSubmissionWorkspaceName(page) {
 // same UUID in this worker's account; unrelated prompts can never authorize a take.
 export async function restoreGenerationWorkspace(page, task) {
   if (!task.submissionAttempt) throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED: 缺少原提交身份，拒绝猜测会话');
-  const url = new URL(task.submissionAttempt.pageUrl);
+  // A verified rename has its own receipt. The paid submission remains immutable.
+  const workspace = task.automation?.conversationWorkspace;
+  const ownedWorkspace = workspace?.version === 1 && workspace.jobId === task.id && workspace.name?.endsWith(` · ${task.id}`)
+    && (!workspace.recordKey || (workspace.recordKey === task.boundRecord?.recordKey && workspace.submissionNonce === task.submissionAttempt.nonce));
+  const url = new URL(ownedWorkspace ? workspace.pageUrl : task.submissionAttempt.pageUrl);
   if (url.origin !== 'https://jimeng.jianying.com') throw new Error('原提交会话不属于即梦');
   await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(1500);
@@ -103,11 +107,11 @@ export async function restoreGenerationWorkspace(page, task) {
     }
     return { located: true, found: false };
   };
-  const hints = [task.submissionAttempt.workspaceName, task.automation?.dedicatedSessionName].filter(Boolean);
+  const hints = [ownedWorkspace ? workspace.name : undefined, task.submissionAttempt.workspaceName, task.automation?.dedicatedSessionName].filter(Boolean);
   for (const hint of hints) {
     const result = await visit(hint);
     if (result.found) return true;
-    if (result.located && hint === task.submissionAttempt.workspaceName) return false;
+    if (result.located && (hint === task.submissionAttempt.workspaceName || (ownedWorkspace && hint === workspace.name))) return false;
   }
   // An unbound submission may only visit its persisted workspace, not discover
   // an arbitrary fresh same-prompt record elsewhere in the account.

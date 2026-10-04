@@ -55,6 +55,18 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
     assert.deepEqual(await page.evaluate(() => window.visits), ['old', 'current']);
     await assert.rejects(restoreGenerationWorkspace(page, { ...task(), submissionAttempt: { ...task().submissionAttempt, pageUrl: 'https://example.invalid/' } }), /不属于即梦/);
     assert.equal(await page.evaluate(() => window.visits.join(',')), 'old,current');
+    const named = task();
+    named.submissionAttempt.workspaceName = '默认创作';
+    named.automation = { conversationWorkspace: { version: 1, jobId: named.id, name: `🤖 E05 SH003 · ${named.id}`,
+      pageUrl: 'https://jimeng.jianying.com/ai-tool/generate?workspace=named', recordKey: named.boundRecord.recordKey,
+      submissionNonce: named.submissionAttempt.nonce } };
+    await page.unroute('https://jimeng.jianying.com/**');
+    await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body:
+      `<div class="workspace-row-test">默认创作</div><div class="workspace-row-test workspace-row-active-test">${named.automation.conversationWorkspace.name}</div><div data-generated-record-key="current">本任务原片</div>` }));
+    const attemptBefore = JSON.stringify(named.submissionAttempt);
+    assert.equal(await restoreGenerationWorkspace(page, named), true);
+    assert.equal(new URL(page.url()).searchParams.get('workspace'), 'named');
+    assert.equal(JSON.stringify(named.submissionAttempt), attemptBefore, 'rename does not rewrite paid attempt');
   } finally { await browser.close(); }
 });
 

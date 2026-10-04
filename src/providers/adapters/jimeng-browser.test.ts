@@ -7,12 +7,37 @@ import { after, test } from "node:test";
 const testDataDir = mkdtempSync(join(tmpdir(), "starforge-jimeng-resolve-"));
 process.env.KERNEL_DATA_DIR = testDataDir;
 
-const { assignJimengWorkerSlot, canManuallyResolveJimengTask, expectedJimengVideoPixels, getJimengBrowserTask, jimengBrowserAdapter, jimengResolutionForModel, jimengVisibleModelKey, normalizeJimengBrowserModel } = await import("./jimeng-browser.ts");
+const { assignJimengWorkerSlot, canManuallyResolveJimengTask, expectedJimengVideoPixels, getJimengBrowserTask, jimengBrowserAdapter, jimengResolutionForModel, jimengVisibleModelKey, normalizeJimengBrowserModel, updateJimengBrowserTask, validateJimengGenerationPatch } = await import("./jimeng-browser.ts");
 const { db } = await import("../../db.ts");
 
 after(() => {
   db.close();
   rmSync(testDataDir, { recursive: true, force: true });
+});
+
+test('独立命名回执单独保存，不覆盖付费提交；其他任务、默认组或无原结果的回执拒绝', async () => {
+  const previous = process.env.KERNEL_JIMENG_AUTO_TAKEOVER;
+  process.env.KERNEL_JIMENG_AUTO_TAKEOVER = '1';
+  try { await jimengBrowserAdapter.submit!({
+    profile: { id: 'video-jimeng-browser', label: '隔离测试', capability: 'video', adapter: 'jimeng-browser', enabled: true,
+      priority: 1, config: { model: 'Seedance 2.5 (样片模式)' }, transfer: { dataClasses: ['prompt'], payloadShape: 'multipart' }, features: {} },
+    jobId: 'job_conversation_test', dataDir: testDataDir, fetch, signal: new AbortController().signal, log: () => {},
+  }, { prompt: '只测试任务包及命名回执', referenceImages: [], options: { browserModel: 'Seedance 2.5 (样片模式)' } }); }
+  finally { if (previous === undefined) delete process.env.KERNEL_JIMENG_AUTO_TAKEOVER; else process.env.KERNEL_JIMENG_AUTO_TAKEOVER = previous; }
+  const task = getJimengBrowserTask('job_conversation_test');
+  assert.ok(task);
+  const witness = { version: 1 as const, jobId: task.id, beforeNames: ['默认创作'], desiredName: `🤖 E05 SH003 · ${task.id}`, createdAt: new Date().toISOString(), reused: false };
+  const workspace = { version: 1 as const, jobId: task.id, name: witness.desiredName, pageUrl: 'https://jimeng.jianying.com/ai-tool/generate?workspace=owned-A', verifiedAt: new Date().toISOString() };
+  const saved = updateJimengBrowserTask(task.id, { conversationWitness: witness, conversationWorkspace: workspace, conversationRenamedAt: workspace.verifiedAt });
+  assert.deepEqual(saved?.automation.conversationWorkspace, workspace);
+  assert.equal(saved?.submissionAttempt, undefined, 'naming cannot masquerade as paid submission');
+  assert.equal(saved?.automation.checkpoint, 'task_created');
+  assert.equal(saved?.browserModel, task.browserModel);
+  assert.throws(() => validateJimengGenerationPatch(task, { conversationWorkspace: { ...workspace, jobId: 'job_foreign' } }), /WORKSPACE_INVALID/);
+  assert.throws(() => validateJimengGenerationPatch(task, { conversationWorkspace: { ...workspace, pageUrl: 'https://jimeng.jianying.com/ai-tool/generate?workspace=0' } }), /WORKSPACE_INVALID/);
+  const paid = { ...saved!, submittedAt: new Date().toISOString() };
+  assert.throws(() => validateJimengGenerationPatch(paid, { conversationWorkspace: workspace }), /WORKSPACE_INVALID/);
+  assert.throws(() => validateJimengGenerationPatch(paid, { conversationWitness: { ...witness, beforeNames: [] } }), /WITNESS_INVALID/);
 });
 
 test("需要人工处理与超时失败的任务都允许人工结案", () => {

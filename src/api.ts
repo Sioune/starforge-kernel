@@ -4140,6 +4140,8 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     generationSettingsAudit?: JimengGenerationSettingsAudit;
     promptHash?: string;
     workPageFingerprint?: string;
+    conversationWitness?: import('./providers/adapters/jimeng-browser.ts').JimengConversationWitness;
+    conversationWorkspace?: import('./providers/adapters/jimeng-browser.ts').JimengConversationWorkspace;
     interferenceDetectedAt?: string;
     submissionAttempt?: SubmissionAttempt;
     boundRecord?: BoundRecord;
@@ -4360,6 +4362,8 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     generationSettingsAudit: body.generationSettingsAudit,
     promptHash: body.promptHash,
     workPageFingerprint: body.workPageFingerprint,
+    conversationWitness: body.conversationWitness,
+    conversationWorkspace: body.conversationWorkspace,
     interferenceDetectedAt: body.interferenceDetectedAt,
     submissionAttempt: body.submissionAttempt,
     boundRecord: body.boundRecord,
@@ -4661,7 +4665,7 @@ api.post("/shots/:id/generate", async (c) => {
           faceGridPreprocess: requestedProfile?.adapter === "jimeng-browser" ? false : Boolean(shotDrama?.faceGridEnabled),
           omittedCharacterReferenceCount: referencePlan.omittedCharacterReferences.length,
           omittedCharacterReferenceUids: referencePlan.omittedCharacterReferences.map((ref) => ref.uid).filter(Boolean),
-          jimengConversationTitle: `${shotEpisode?.code ?? "未知集"} ${shot.code} ${shot.title}`.trim(),
+          jimengConversationTitle: `${shotDrama?.title ?? ""} ${shotEpisode?.code ?? "未知集"} ${shot.code} ${shot.title}`.trim(),
           ...(requestedProfile?.adapter === "jimeng-browser"
             ? {
                 generationMode: "视频生成",
