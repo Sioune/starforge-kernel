@@ -52,10 +52,16 @@ export async function restoreGenerationWorkspace(page, task) {
   const ownedWorkspace = workspace?.version === 1 && workspace.jobId === task.id && workspace.name?.endsWith(` · ${task.id}`)
     && (!workspace.recordKey || (workspace.recordKey === task.boundRecord?.recordKey && workspace.submissionNonce === task.submissionAttempt.nonce));
   let originalUrl = task.submissionAttempt.pageUrl;
-  if (task.boundRecord && task.automation?.workPageFingerprint) {
+  const creationWitness = task.automation?.conversationWitness;
+  const witnessedCreation = creationWitness?.jobId === task.id && creationWitness.desiredName?.endsWith(` · ${task.id}`);
+  let observedIndependentWorkspace = false;
+  if ((task.boundRecord || witnessedCreation) && task.automation?.workPageFingerprint) {
     const observed = new URL(task.automation.workPageFingerprint, originalUrl);
     if (observed.origin === 'https://jimeng.jianying.com' && observed.searchParams.get('workspace')
-      && observed.searchParams.get('workspace') !== '0') originalUrl = observed.href;
+      && observed.searchParams.get('workspace') !== '0') {
+      originalUrl = observed.href;
+      observedIndependentWorkspace = Boolean(witnessedCreation);
+    }
   }
   const url = new URL(ownedWorkspace ? workspace.pageUrl : originalUrl);
   if (url.origin !== 'https://jimeng.jianying.com') throw new Error('原提交会话不属于即梦');
@@ -73,6 +79,10 @@ export async function restoreGenerationWorkspace(page, task) {
     return true;
   };
   if (await readBound()) return true;
+  // The first result can appear after the submission response was saved. Stay
+  // in the original observed private workspace, never bind same-prompt history
+  // after switching back to a stale shared-default label.
+  if (!task.boundRecord && observedIndependentWorkspace) return true;
   const rows = () => page.locator('[class*="workspace-row-"]:visible');
   const names = async () => (await rows().allInnerTexts()).map(text => text.trim());
   const exactRow = name => rows().filter({ hasText: new RegExp(`^\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'u') });

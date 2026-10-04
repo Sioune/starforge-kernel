@@ -73,6 +73,9 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
     } };
     assert.equal(await restoreGenerationWorkspace(page, receiptLost), true, 'lost rename acknowledgement restores original observed workspace/UUID');
     assert.equal(new URL(page.url()).searchParams.get('workspace'), 'named');
+    const notBoundYet = { ...receiptLost }; delete notBoundYet.boundRecord;
+    assert.equal(await restoreGenerationWorkspace(page, notBoundYet), true, 'unbound original private workspace must not switch into default history');
+    assert.equal(new URL(page.url()).searchParams.get('workspace'), 'named');
   } finally { await browser.close(); }
 });
 
