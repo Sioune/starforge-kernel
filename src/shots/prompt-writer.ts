@@ -15,6 +15,7 @@ import { currentSafetyAdaptation, safetyPresentationGuard } from "./image-safety
 import { compactVideoSafety, stripVideoSystemBlocks, videoFeedbackContext, videoSourceSignature, videoStoryContext, videoPromptStamp } from "./video-prompt-contract.ts";
 import { videoPromptAudioIssues } from "./video-prompt-audio.ts";
 import { productionReviewRules } from "../workflow/review-rules.ts";
+import { sceneBackgroundPrompt, stripSceneBackgroundPrompt } from "./scene-background.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -201,7 +202,8 @@ export const SYSTEM_KEYFRAME = `你是漫剧分镜的关键帧设计师。为这
    四格合起来要能看出完整的剧情走向——**不是越多越好，也不是越少越好，就是四格**。
    这一镜最终只交付**一张图片**，四段内容必须同时存在于同一张 2×2 总图中，不能生成四张独立图片。
 2. 四格中的每个角色都必须保持各自的身份、脸型、发型、服装和体型一致；多个角色之间禁止互换或融合特征。
-   四格保持同一场景、同一光线与画风，差别只在动作、位置、表情与构图的推进。
+   每个连续场景段内保持同一空间结构与光线逻辑，差别在动作、位置、表情与构图的推进；已确认的切场、时空转换或环境变化须按原位置执行，不强求四格同一背景。
+   固定机位连续动作共用背景设计；换机位只改变合理透视、视差与遮挡，不重新设计门窗、家具布局。以该段首格为基准，不因背景误差擅自新增转场。
 3. 画布与成片**同比例**（见下方"成片画面比例"）。因为是 2×2 四宫格、且每格与成片同比例，
    所以**拼合后的总图比例也与成片一致**，可直接作为视频生成的起点，不会有比例错位。
 4. 关键帧总图绝不生成字幕。即使上下文含有对白或旁白，也只能用人物口型、表情、动作与镜头反应表达，禁止把台词或旁白写进画面。
@@ -228,6 +230,7 @@ export const SYSTEM_KEYFRAME = `你是漫剧分镜的关键帧设计师。为这
 export const SYSTEM_VIDEO = `你是漫剧视频导演，只写动态执行提示词，不写生图提示词。
 依据当前已确认分镜、对白和时长独立写作。优选图确定视觉形象及四个先后状态：左上First→右上过渡→左下过渡→右下Last，不是等长四段。
 不复述关键帧生图提示词、四格文字或生图修正历史；参考画面与剧情冲突必须报告，不凭像素或旧图修正新增剧情。
+场景连续性由系统统一前置约束，正文不重复此区块。确认切场之外不把参考格背景差异演成环境变化；合理运镜视差和剧情环境运动保留。
 通常200–400字，复杂对白可更长，绝不为长度目标删对白或截断因果动作。
 使用2–3个自然动作阶段，必要时4个，标题【0-3秒｜准备/接触】等；从0连续覆盖完整时长，不必逐格标签或等分。
 写清谁受何触发、接触/作用方向、过程、可见结局，保留确认机位和转场，不擅自强制单一连续镜头。
@@ -364,7 +367,8 @@ export function buildCompositeKeyframePrompt(aspectRatio: string, panels: ShotPa
   return [
     "只生成一张完整的图片，不要生成四张独立图片、不要输出图片组或拼贴预览。",
     `画布整体比例固定为 ${aspectRatio}，采用严格的 2×2 等分四宫格排版；每格也保持 ${aspectRatio} 比例，四格之间用细白线分隔。`,
-    "四格表现同一个分镜中按时间连续推进的四个状态；每个人物跨四格必须保持各自的脸型、发型、服装与体型，多个角色之间禁止互换或融合特征，同时保持同一场景、同一光线与画风，只改变动作、位置、表情和构图。",
+    "四格表现同一个分镜中按时间顺序推进的四个状态；每个人物保持各自身份、脸型、发型与体型，同场景服装一致，多个角色之间禁止互换或融合特征，画风一致。每个连续场景段内空间结构与光线逻辑一致，只改变动作、位置、表情和构图；确认切场或时空转换另建该段背景，不强求四格同一场景。",
+    sceneBackgroundPrompt("keyframe"),
     `左上（First，起始画面）：${panels[0].description}`,
     `右上（过渡1，第一个关键推进）：${panels[1].description}`,
     `左下（过渡2，第二个关键推进）：${panels[2].description}`,
@@ -613,7 +617,7 @@ export function stripManagedVideoPrompt(prompt: string): string {
     .replace(/\n?【人物实体数量锁定（系统强制）】[\s\S]*?(?=\n【|$)/gu, "")
     .replace(/\n?【人物语义身份锁定（系统强制）】[\s\S]*?(?=\n【|$)/gu, "")
     .replace(/\n?【人物认知任务（系统规划）】[\s\S]*?(?=\n【|$)/gu, "");
-  return stripVideoSystemBlocks(stripAvoidBlock(withoutCountContract)).trim();
+  return stripSceneBackgroundPrompt(stripVideoSystemBlocks(stripAvoidBlock(withoutCountContract))).trim();
 }
 
 type PromptWriterResult =
@@ -679,6 +683,7 @@ export function prepareShotPromptRequest(
   const prompt = target === "video" ? [
     productionReviewRules("video-prompt"),
     productionContractContext(drama), videoStoryContext(shot, aspectRatio),
+    sceneBackgroundPrompt("video"),
     options.videoModel ? "# 视频模型\n" + options.videoModel : "",
     "# 优选图读取规则\n只读取实际提供的图像。四格顺序为左上→右上→左下→右下，不等于等长时间段。没有视觉能力时依据确认分镜和参考映射，不宣称看到了像素。",
     videoReferenceManifest, compactVideoSafety(videoReferencePlan?.characterNames ?? []),
@@ -689,6 +694,7 @@ export function prepareShotPromptRequest(
   ].filter(Boolean).join("\n") : [
     productionReviewRules("keyframe-prompt"),
     productionContractContext(drama), "# 本镜内容", shotContext(shot, aspectRatio),
+    sceneBackgroundPrompt("keyframe"),
     "# 本镜已挂载的资产", assets.text, cognitionBlock, imageReferenceContract, avoidBlock, qcFeedbackBlock,
     safetyPresentationGuard(shot),
     "# 任务\n逐格写清四个连续状态，汇总一张2×2关键帧总图。",

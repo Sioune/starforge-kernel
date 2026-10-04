@@ -61,6 +61,7 @@ import {
 } from "./shots/keyframe-refine.ts";
 import { sanitizeStyleAgainstContract } from "./shots/style-guard.ts";
 import { compactVideoSafety, recordVideoRepairScope, validVideoRepairScope, videoPromptReadiness, videoPromptStamp, videoSourceSignature, type VideoRepairScope } from "./shots/video-prompt-contract.ts";
+import { withSceneBackgroundPrompt } from "./shots/scene-background.ts";
 import { readPassedVideoPromptAudit, videoPromptAuditTask } from "./shots/video-prompt-audit.ts";
 import { isExternalUploadedVideo, removeExternalUploadedVideo, VideoUploadRemovalError } from "./shots/video-upload-management.ts";
 import {
@@ -3117,7 +3118,7 @@ function buildKeyframeLayoutNote(aspectRatio: string): string {
     `- 只生成一张完整图片，禁止生成四张独立图片或图片组；画布比例 ${aspectRatio}` +
       "（每格比例与成片一致，因此拼合后的总图比例也是该比例）",
     "- 四格位置语义固定：左上 = First（起始画面）／右上 = 过渡状态1／左下 = 过渡状态2／右下 = Last（结束画面）",
-    "- 四格中的每个人物必须保持各自的身份、脸型、发型、服装与体型；多个角色之间禁止互换或融合特征，同时保持同一场景、同一光线与画风",
+    "- 四格中的每个人物保持各自身份、脸型、发型与体型，同场景服装一致；禁止互换或融合特征，画风一致。每个连续场景段内保持空间结构与光线逻辑，确认切场或时空转换按原剧情执行，不强求四格同一背景",
     "- 四格之间用细白线分隔",
     "- 关键帧总图绝不出现字幕：禁止对白文字、台词文字、旁白文字、对话框、文字气泡、说明条、片名、时间码和面板标签；对白与旁白只通过人物口型、表情、动作和镜头反应表达",
     "- 只有剧情明确要求、且真实存在于标牌、屏幕或道具上的文字可以出现；除此之外不出现文字、编号、箭头、水印或品牌标识",
@@ -4620,13 +4621,13 @@ api.post("/shots/:id/generate", async (c) => {
     : "";
   const withLegend =
     capability === "image"
-      ? basePrompt + buildKeyframeLayoutNote(dramaAspect) +
+      ? withSceneBackgroundPrompt(basePrompt, "keyframe") + buildKeyframeLayoutNote(dramaAspect) +
         buildImageReferenceContract(allRefs) + continuityBlock +
         (readiness?.visualContract ? `\n${readiness.visualContract}` : "") +
         (relation?.mode === "continuous" ? `\n【无缝承接硬约束】第一张参考图是 ${relation.previousShotCode} 已优选关键帧的右下 Last 裁切，不是本镜四格总图。本镜左上 First 必须承接其中可见的空间位置、人物身份/服装/数量、道具尺寸和剧情状态；之后三格按本镜剧情推进。仅参考模式按确认分镜机位作画；若另有首帧像素锁定，以该约束为准，系统会直接复制承接帧。不得跳过本镜后续动作。` : "") +
         (relation?.mode === "review" && relation.source === "inferred" ? `\n【场景承接未证实】${relation.previousShotCode} 与本镜是否同场景尚无可靠证据。本镜按独立镜头设计，不复制上一镜的构图、站位或临时服装状态；同一人物及道具的稳定身份、形制与固定属性仍必须一致。` : "") + avoidBlock + "\n" + safetyPresentationGuard(shot)
       : capability === "video"
-        ? promptWithoutManualManifest + videoCharacterCountContract
+        ? withSceneBackgroundPrompt(promptWithoutManualManifest, "video") + videoCharacterCountContract
         : basePrompt;
 
   // Only an already adapted safety-refused shot gets this lint, not unrelated generation.

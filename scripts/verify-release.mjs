@@ -114,6 +114,7 @@ run(process.execPath, [
   "src/shared/assembly-advice.test.ts",
   "src/shots/style-guard.test.ts",
   "src/shots/scene-continuity.test.ts",
+  "src/shots/scene-background.test.ts",
   "src/shots/keyframe-readiness.test.ts",
   "src/shots/keyframe-panels.test.ts",
   "src/shots/keyframe-first-frame.test.ts",

@@ -12,6 +12,8 @@ import type { ReferencePackingPreview } from "./reference-packer.ts";
 import { buildImageReferenceContract, planShotReferences, type GenerationReference } from "./reference-plan.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
+import { sceneBackgroundPrompt, stripSceneBackgroundPrompt } from "./scene-background.ts";
+import { videoStory } from "./video-prompt-contract.ts";
 
 /**
  * 关键帧「带历史驳回档案精修」。
@@ -298,9 +300,11 @@ export function buildKeyframeRefinePrompt(input: {
   const archivedLines = plan.archivedWithoutImage.flatMap((entry) => [
     `- 第 ${entry.version} 版（未附图）：${entry.reasons.join("；") || "无记录"}`,
   ]);
-  const original = input.shot.keyframePrompt.trim();
+  const original = stripSceneBackgroundPrompt(input.shot.keyframePrompt);
   return [
     "【本图是「精修关键帧总图」，不是重新生成】",
+    sceneBackgroundPrompt("keyframe"),
+    `当前已确认分镜（切场/机位依据，优先于旧图设计）：${JSON.stringify(videoStory(input.shot))}`,
     `本次提交的逻辑参考共 ${input.referenceCount} 项；其中前 ${plan.history.length} 项是这个分镜的历史关键帧版本（按时间从旧到新），每项的驳回原因与编号一一对应（若文末有系统打包附件清单，以清单里的附件编号为准）：`,
     ...historyLines(plan),
     archivedLines.length > 0 ? "更早的历史版本（未附图，但同样不得重犯）：" : "",
@@ -313,7 +317,7 @@ export function buildKeyframeRefinePrompt(input: {
     "",
     "# 必须保持（与底图一致，不得改动）",
     "- 2×2 四宫格布局与细白线分隔；四格语义固定：左上 First／右上 过渡状态1／左下 过渡状态2／右下 Last，四格的时间顺序与剧情内容不变",
-    "- 四格中人物的身份、数量、脸型、发型、服装、体型与彼此相对位置不变；场景结构、机位与构图、光线方向、画风与色调不变",
+    "- 未被点名的问题区域中，人物身份、数量、脸型、发型、服装、体型、站位、场景结构、机位、构图、光线、画风与色调不变；明确被点名的背景结构错误允许局部纠正，不连带重画人物",
     "- 未被驳回点名的区域保持原样；宁可少改，也不要顺手重画其它格子",
     "- 四格中只有被驳回点名的格子允许发生变化；其它格必须与底图保持像素级一致（人物身份、姿态、构图、光线、道具位置都不许重画）",
     plan.extraReasons.length > 0 ? "# 其它必须处理的驳回要求" : "",
@@ -344,9 +348,11 @@ export function buildPanelRefinePrompt(input: {
   const base = input.plan.history.find((entry) => entry.isBase) ?? input.plan.history[input.plan.history.length - 1]!;
   const reasons = [...input.plan.history.flatMap((entry) => entry.reasons), ...input.plan.extraReasons];
   const label = panelLabel(input.panel);
-  const original = input.shot.keyframePrompt.trim();
+  const original = stripSceneBackgroundPrompt(input.shot.keyframePrompt);
   return [
     `【本次只精修一个分格：${label}】`,
+    sceneBackgroundPrompt("panel"),
+    `当前已确认分镜（切场/机位依据，优先于旧图设计）：${JSON.stringify(videoStory(input.shot))}`,
     `本次共 ${input.referenceCount} 项参考。第 1 项是底图里「${label}」这一格的裁切放大图：请以它为基础，只重画这一格的画面。`,
     ...input.plan.history.map((entry) => `紧接着的历史档案：第 ${entry.referenceIndex + 1} 项 = ${entry.label}（整版总图，仅供避免历史错误，不要照抄整图布局）`),
     `本次整版底图 = ${base.label}；其余三格不会被重画，系统会把这一格的结果原位贴回底图。`,

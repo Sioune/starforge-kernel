@@ -11,7 +11,7 @@ export const REVIEW_RULES: readonly Rule[] = [
   { id: "ASSET_FORM", kinds: allKinds, severity: "error", condition: "已明确指定形制、材质、相对尺寸或服装且有可比较证据",
     requirement: "不得明确违背已确认资产属性；未规定绝对尺寸不能新增厘米要求，视频正文不必复述参考图外貌" },
   { id: "CONTINUITY", kinds: ["keyframe-prompt", "keyframe-image", "video-prompt", "video-image"], severity: "error", condition: "同一时空公共实体有已确认前后状态或可读的对照图",
-    requirement: "不得无剧情依据改变公共实体身份、服装或道具状态；新时空不继承临时状态，证据不足只能提醒" },
+    requirement: "不得无剧情依据改变公共实体身份、服装或道具状态；同一连续场景段的主要建筑、门窗及固定陈设空间关系不得无依据突变。正常透视、视差、遮挡、环境运动及确认切场不算漂移；纹理、细小装饰或证据不足只能提醒。新时空不继承临时状态" },
   { id: "KEYFRAME_LAYOUT", kinds: ["keyframe-prompt", "keyframe-image"], severity: "error", condition: "本次要求固定2×2四宫格总图",
     requirement: "左上First、右上过渡1、左下过渡2、右下Last；合法细分隔线不能判为非法拼贴" },
   { id: "UNWANTED_TEXT", kinds: ["asset-image", "keyframe-image", "video-image"], severity: "error", condition: "实际图像出现剧情无关文字、水印、说明标签，且不是已确认剧情道具文本",

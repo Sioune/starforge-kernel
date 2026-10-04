@@ -12,6 +12,7 @@ import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { REVIEW_CONTRACT_VERSION, needsEvidenceReview, type ReviewFinding } from "../workflow/review-rules.ts";
 import { videoFeedbackContext, videoSourceSignature, videoStory } from "./video-prompt-contract.ts";
 import { isTransientTechnicalFailure } from "../pipeline/recovery-policy.ts";
+import { sceneBackgroundPrompt } from "./scene-background.ts";
 
 // 正文边界改变后重审原候选，不沿用由旧系统风格追加导致的否决。
 const AUDIT_VERSION = 3;
@@ -127,6 +128,7 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
     imagePaths: profile.adapter === "codex-agent"
       ? [...new Set(refs.references.flatMap((ref) => ref.path ? [ref.path] : []))] : undefined,
     rubric: [
+      sceneBackgroundPrompt("video"),
       "视频正文独立简洁，只写动作、运镜、完整逐字对白及原始时段。",
       "2–4个自然因果阶段连续覆盖时长，四格仅表示先后视觉状态，不要求等分；不改变确认分镜的机位与切换。",
       "已确认分镜和优选图优先于审核建议；feedback也必须遵守原起幅、机位和切换，不得建议先建立全景再切近景等未经确认的新切镜。",

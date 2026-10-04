@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { ASSET_DIR, all, db, fromJson, get, newId, nowIso, run, toJson, requestMemo } from "../db.ts";
-import { getAsset, getEpisode, getShot, selectAsset, type Asset, type Shot } from "../domain.ts";
+import { getAsset, getDrama, getEpisode, getShot, selectAsset, type Asset, type Shot } from "../domain.ts";
 import { getAssetItem, listAssetItems, listRejections } from "../assets/asset-items.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { assetContinuityLines } from "../assets/continuity-contract.ts";
@@ -12,6 +12,8 @@ import { invokeText } from "../engine/invoke.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { carriesAdjacentState } from "./scene-continuity.ts";
+import { sceneBackgroundPrompt, SCENE_BACKGROUND_REVIEW, SCENE_BACKGROUND_VERSION } from "./scene-background.ts";
+import { videoStory, videoStoryContext } from "./video-prompt-contract.ts";
 import { safetyPresentationGuard } from "./image-safety-adaptation.ts";
 import { firstFramePlan, validateFirstFrameSnapshot, type FirstFrameSnapshot } from "./keyframe-first-frame.ts";
 import { getProfile } from "../providers/registry.ts";
@@ -37,6 +39,7 @@ export type KeyframeImageQcReport = {
   previousShot?: string | null;
   propVisualEvidence?: PropVisualEvidence;
   reviewContractVersion?: string;
+  sceneBackgroundVersion?: string;
   findings?: ReviewFinding[];
 };
 
@@ -268,13 +271,19 @@ export function keyframeContinuityPreview(shotId: string) {
   };
 }
 
-function continuityContext(shot: Shot, asset: Asset) {
-  return requestMemo(`continuityContext:${shot.id}:${asset.id}`, () => {
+function continuityContext(shot: Shot, asset: Asset, includeBackgroundStory = false) {
+  return requestMemo(`continuityContext:${shot.id}:${asset.id}:${includeBackgroundStory}`, () => {
   const { previous, prior, shared, adjacent, anchors } = previousShotContext(shot);
   const items = listShotAssetRefs(shot.id).map((ref) => getAssetItem(ref.itemId))
     .filter((item): item is NonNullable<ReturnType<typeof getAssetItem>> => Boolean(item));
   const locks = assetContinuityLines(items);
   const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
+  // Grandfather untouched historical reports; new audits bind the full confirmed scene/camera
+  // context they read, so editing only structured story fields also makes those reports stale.
+  const backgroundAware = includeBackgroundStory || get<{ version: string | null }>(
+    `SELECT CASE WHEN json_valid(report_json) THEN json_extract(report_json,'$.sceneBackgroundVersion') END AS version
+     FROM keyframe_image_qc WHERE asset_id=?`, asset.id
+  )?.version === SCENE_BACKGROUND_VERSION;
   const origin = asset.jobId ? get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", asset.jobId) : null;
   const handoff = fromJson<WorkerRequest>(origin?.input_json ?? "{}", { prompt: "" }).options?.keyframeFirstFrameReuse as
     { sourceShotId?: string; sourceAssetId?: string; sourceFileSha256?: string } | undefined;
@@ -287,6 +296,7 @@ function continuityContext(shot: Shot, asset: Asset) {
       anchor.shot.keyframe_prompt, anchor.entities, anchor.adjacent,
     ]),
     shotContract: [shot.prompt, shot.keyframePrompt, shot.keyframePanels],
+    ...(backgroundAware ? { sceneBackgroundVersion: SCENE_BACKGROUND_VERSION, sceneBackgroundStory: videoStory(shot) } : {}),
     sceneContinuity: spec.sceneContinuity,
     // Omit new fields for legacy candidates, so installing the feature does not invalidate existing QC.
     ...(spec.keyframeFirstFrame ? { firstFrameMode: spec.keyframeFirstFrame } : {}),
@@ -484,11 +494,16 @@ async function executeKeyframeImageQc(
   if (existing?.status === "running" && hasLiveForeignOwner(previousExecution)) return existing;
   const profileId = options.profileId ?? "text-codex-local";
   const evidence = generationEvidence(asset.id);
-  const continuity = continuityContext(shot, asset);
-  const evidenceFollowup = existing?.error?.inputSignature === continuity.signature ? existing.error.findings
-    : existing?.report?.continuitySignature === continuity.signature && needsEvidenceReview(existing.report.findings) ? existing.report.findings
-    : previousExecution?.inputSignature === continuity.signature ? previousExecution.evidenceFollowup : undefined;
-  const sameInput = existing?.error?.inputSignature === continuity.signature || previousExecution?.inputSignature === continuity.signature;
+  const previousSignature = continuityContext(shot, asset).signature;
+  // Explicit reinspection must not revoke an unchanged legacy human decision by merely
+  // changing the hash format. Preserve that decision's original binding until input changes.
+  const backgroundVersion = !existing?.manualReview?.valid || existing.report?.sceneBackgroundVersion === SCENE_BACKGROUND_VERSION
+    ? SCENE_BACKGROUND_VERSION : undefined;
+  const continuity = continuityContext(shot, asset, Boolean(backgroundVersion));
+  const evidenceFollowup = existing?.error?.inputSignature === previousSignature ? existing.error.findings
+    : existing?.report?.continuitySignature === previousSignature && needsEvidenceReview(existing.report.findings) ? existing.report.findings
+    : previousExecution?.inputSignature === previousSignature ? previousExecution.evidenceFollowup : undefined;
+  const sameInput = existing?.error?.inputSignature === previousSignature || previousExecution?.inputSignature === previousSignature;
   const outputCorrection = sameInput ? existing?.error?.code === "KEYFRAME_IMAGE_QC_INVALID" ? existing.error.message
     : existing?.error?.outputCorrection ?? previousExecution?.outputCorrection : undefined;
   const startedAt = nowIso();
@@ -502,7 +517,7 @@ async function executeKeyframeImageQc(
      ON CONFLICT(asset_id) DO UPDATE SET status='running', report_json=excluded.report_json, error_json=NULL, references_json=excluded.references_json,
        profile_id=excluded.profile_id, updated_at=excluded.updated_at, finished_at=NULL
        WHERE keyframe_image_qc.status<>'running' OR keyframe_image_qc.report_json=?`,
-    asset.id, shot.id, toJson({ _execution: execution }), toJson(evidence.references), profileId, startedAt, startedAt,
+    asset.id, shot.id, toJson({ _execution: execution, sceneBackgroundVersion: backgroundVersion }), toJson(evidence.references), profileId, startedAt, startedAt,
     previousRow?.status === "running" ? previousRow.report_json : "",
   );
   if (!Number(claim.changes)) return getKeyframeImageQc(assetId)!;
@@ -552,14 +567,16 @@ async function executeKeyframeImageQc(
   const prompt = [
     `审核分镜 ${shot.code}《${shot.title}》的关键帧总图。图1是候选图；${hasSheet ? "图2是本次生成实际传入的全部物理参考图联系表。" : "本次没有可读取的参考图联系表。"}`,
     structuredReviewInstructions("keyframe-image", images.length, "hardIssues"),
+    sceneBackgroundPrompt("keyframe"), SCENE_BACKGROUND_REVIEW,
+    videoStoryContext(shot, getDrama(getEpisode(shot.episodeId)!.dramaId)?.aspectRatio ?? "3:4"),
     evidenceReviewContext(evidenceFollowup),
     reviewOutputCorrectionContext(outputCorrection),
     "每项硬错误必须包含 image:1 的候选图具体格位与实际观察；仅提示词、规则或参考图不能证明候选画面错误。overall 必须与 findings 一致：有 error 才 fail，只有 warning 则 warning，无 error/warning 则 pass。",
     "唯一合法版式：一张完整的 3:4 或项目指定比例画布，内部为固定 2×2 四宫格；左上 First、右上过渡1、左下过渡2、右下 Last。四格之间的细白线或细中性色分隔线是合法结构，不得把它误判为拼贴框或分屏。",
-    "硬门禁仅包括：不是单张2×2四宫格；出现剧情无关文字/字幕/面板标签/水印；核心人物数量或身份明显错误、同一人物分身；关键剧情状态明显缺失；与实际参考图中的核心资产发生明确冲突；与紧邻上一镜公共实体的服装、配饰、道具尺寸或状态发生清晰且无剧情依据的跳变；与同实体上次出现镜头的稳定身份、道具形制、材质或相对尺寸发生明确冲突。",
+    "硬门禁仅包括：不是单张2×2四宫格；出现剧情无关文字/字幕/面板标签/水印；核心人物数量或身份明显错误、同一人物分身；关键剧情状态明显缺失；与实际参考图中的核心资产发生明确冲突；同一连续场景段内有清晰候选格位证据证明主要建筑、门窗或固定家具空间关系无依据突变；与紧邻上一镜公共实体的服装、配饰、道具尺寸或状态发生清晰且无剧情依据的跳变；与同实体上次出现镜头的稳定身份、道具形制、材质或相对尺寸发生明确冲突。",
     "以下只记 warning，不得判 fail：轻微构图、景别、视线、手势、机位、动作力度或非实体连续性的尾帧衔接仍可优化，但四个剧情状态已经成立。不要凭不可见细节猜测资产不一致。",
     "资产判断必须以附带的本次实际参考图及其清单为准。清单已经声明提供的资产，不得再声称‘未提供参考图’；只有候选画面明确违背参考图时才可判硬失败。",
-    "关键帧是状态图，不要求四格形成逐帧动画；要求剧情推进可读、身份和场景连续。",
+    "关键帧是状态图，不要求四格形成逐帧动画；要求剧情推进可读、身份及每个连续场景段内空间结构连续，已确认切场不作同背景要求。",
     ...propAppearanceReviewLines(shot.id),
     continuity.anchors.length
       ? continuity.anchors.map((anchor, index) => anchor.adjacent
@@ -623,6 +640,7 @@ async function executeKeyframeImageQc(
       feedback: findingSummary.feedback,
       findings,
       reviewContractVersion: REVIEW_CONTRACT_VERSION,
+      sceneBackgroundVersion: backgroundVersion,
       overall,
       score: Math.max(0, Math.min(100, rawScore > 0 && rawScore <= 1 ? rawScore * 100 : rawScore)),
       version: "keyframe-image-qc-v3",
