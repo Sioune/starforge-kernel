@@ -144,6 +144,7 @@ run(process.execPath, [
   "src/providers/adapters/jimeng-media-runtime.test.ts",
   "src/providers/adapters/jimeng-generation-identity.test.ts",
   "tools/jimeng/scripts/generation-identity.test.mjs",
+  "tools/jimeng/scripts/result-collection.test.mjs",
   "src/providers/adapters/provider-media-runtime.test.ts",
   "src/providers/adapters/mock-media-runtime.test.ts",
   "src/providers/takeover-owner.test.ts",

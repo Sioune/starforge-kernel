@@ -11,7 +11,8 @@ export function selectGenerationRecord(task, records) {
     if (bound ? record.recordKey !== bound.recordKey
       : attempt.baselineRecordKeys.includes(record.recordKey)) continue;
     const prior = unique.get(record.recordKey);
-    const score = value => (value.videos ?? []).filter(video => video.duration > 0 && video.readyState > 0).length * 10
+    const score = value => (value.videos ?? []).filter(video => video.duration > 0 && video.readyState > 0
+      && !/record-loading-animation|\/jimeng\/static\/media\//i.test(video.src ?? '')).length * 10
       + Number(value.referenceCount === task.referenceImages.length);
     if (!prior || score(record) > score(prior)) unique.set(record.recordKey, record);
   }
@@ -27,19 +28,21 @@ export function assertSubmissionAttempt(task, attempt) {
     || !Array.isArray(attempt.referenceSha256s) || JSON.stringify(attempt.referenceSha256s) !== JSON.stringify(task.referenceImages.map(ref => ref.sha256))
     || attempt.referenceSha256s.some(hash => !/^[a-f0-9]{64}$/u.test(hash ?? ""))
     || !Number.isFinite(Date.parse(attempt.startedAt)) || Date.parse(attempt.startedAt) < Date.parse(task.createdAt)
-    || Date.parse(attempt.startedAt) > Date.now() + 60000 || typeof attempt.pageUrl !== "string") fail();
+    || Date.parse(attempt.startedAt) > Date.now() + 60000 || typeof attempt.pageUrl !== "string"
+    || (attempt.workspaceName !== undefined && (typeof attempt.workspaceName !== 'string'
+      || !attempt.workspaceName.trim() || attempt.workspaceName.length > 256))) fail();
   if (task.submissionAttempt && JSON.stringify(task.submissionAttempt) !== JSON.stringify(attempt)) fail();
   try { if (new URL(attempt.pageUrl).origin !== "https://jimeng.jianying.com") fail(); } catch { fail(); }
 }
 
-export async function beginGenerationSubmission({ task, baselineRecordKeys, pageUrl, getTask, persist, click, nonce }) {
+export async function beginGenerationSubmission({ task, baselineRecordKeys, pageUrl, workspaceName, getTask, persist, click, nonce }) {
   const current = await getTask();
   if (current.submissionAttempt || current.submittedAt
     || !["awaiting_confirmation", "auto_confirming"].includes(current.state))
     throw new Error("JIMENG_ALREADY_SUBMITTED: 只允许当前未提交检查点点击一次生成");
   const attempt = { version: 1, jobId: task.id, nonce, promptSha256: task.promptSha256,
     referenceSha256s: task.referenceImages.map(ref => ref.sha256), baselineRecordKeys,
-    startedAt: new Date().toISOString(), pageUrl };
+    startedAt: new Date().toISOString(), pageUrl, ...(workspaceName ? { workspaceName } : {}) };
   assertSubmissionAttempt(task, attempt);
   const saved = await persist(attempt);
   if (saved?.submissionAttempt?.nonce !== nonce) throw new Error("提交身份未持久保存，未点击生成");

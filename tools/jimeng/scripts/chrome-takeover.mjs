@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
+import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace } from "./result-collection.mjs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -276,9 +277,8 @@ async function clickWithoutInterception(locator) {
  */
 async function rehydrateResultList(page, task) {
   if (task.submissionAttempt) {
-    await page.goto(task.submissionAttempt.pageUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await page.waitForTimeout(2500);
-    return; // Never search unrelated workspaces for a same-prompt historical take.
+    await restoreGenerationWorkspace(page, task);
+    return; // Search other history only by the persisted nonce-bound result UUID.
   }
   await page.reload({ waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
   await page.waitForTimeout(2_500);
@@ -1695,7 +1695,8 @@ async function main() {
           .filter(record => !record.querySelector(".ProseMirror"))
           .map(record => record.getAttribute("data-generated-record-key")).filter(Boolean)
       )]);
-      const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), nonce: randomUUID(),
+      const workspaceName = await readSubmissionWorkspaceName(page);
+      const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: randomUUID(),
         getTask: () => getTask(kernelApi, jobId),
         persist: async (submissionAttempt) => (await patchTask(kernelApi, jobId, leaseToken, { submissionAttempt, generationSettingsAudit: selectedSettings })).task,
         click: () => submit.click(),
@@ -1763,9 +1764,8 @@ async function main() {
       if (!task.submissionAttempt) throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 不能凭同文旧片或 --force 伪造本任务提交；请人工核对");
       const claimed = await acquireLease(kernelApi, jobId, task);
       leaseToken = claimed.leaseToken;
-      await openGeneratePage(page, { ...task, remoteUrl: task.submissionAttempt.pageUrl });
-      const matches = await hasSubmittedRecord(page, task.prompt);
-      const record = selectGenerationRecord(task, matches.exactHits ?? []);
+      await restoreGenerationWorkspace(page, task);
+      const record = selectGenerationRecord(task, await readTaskGenerationRecords(page, task));
       if (!record) throw new Error("本次提交的新结果尚未出现，仅继续等待原任务；不重新付费");
       await patchTask(kernelApi, jobId, leaseToken, {
         ...(!task.submittedAt ? { state: "submitted", submittedAt: task.submissionAttempt.startedAt } : {}),
@@ -1783,7 +1783,7 @@ async function main() {
         await patchTask(kernelApi, jobId, leaseToken, { state: "awaiting_manual", error: "历史任务缺少提交身份，必须人工核对原结果；不会按相同提示词回收旧片，也不会重新付费提交" });
         throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 请人工核对历史任务原结果");
       }
-      await openGeneratePage(page, { ...task, remoteUrl: task.submissionAttempt.pageUrl });
+      await restoreGenerationWorkspace(page, task);
       const timeoutMs = Number(options.timeoutMs ?? 900_000);
       if (task.state === "collecting_result" && !task.remoteMediaUrl && !task.resultPath) {
         await patchTask(kernelApi, jobId, leaseToken, {
@@ -1807,41 +1807,8 @@ async function main() {
       let recordMisses = 0;
       let lastRehydrateAt = 0;
       let sawMatchedRecord = false;
-      const expectedPrompt = String(task.prompt ?? "").replace(/\s+/gu, "");
       const expectedReferenceCount = task.referenceImages.length;
-      const readExactRecord = () => page.evaluate(({ expectedPrompt: promptText, expectedReferenceCount: referenceCount }) => {
-        const normalize = (value) => String(value ?? "").replace(/\s+/gu, "");
-        const records = [...document.querySelectorAll('[data-generated-record-key]')]
-          .filter((element) => /video-record|image-record/.test(String(element.className ?? "")));
-        const candidates = [];
-        for (let recordIndex = 0; recordIndex < records.length; recordIndex += 1) {
-          const record = records[recordIndex];
-          const recordText = normalize(record.textContent);
-          const visiblePrompt = normalize(record.querySelector('[class*="prompt-vizNeD"], [class*="prompt-value-container-"]')?.textContent);
-          const exact = visiblePrompt === promptText
-            || recordText.includes(promptText)
-            || [...record.querySelectorAll("span, p, div")].some((element) => normalize(element.textContent) === promptText);
-          if (!exact || record.querySelector(".ProseMirror")) continue;
-          const referenceStyle = record.querySelector('[class*="record-reference-"]')?.getAttribute("style") || "";
-          const refs = Number(referenceStyle.match(/--reference-count:\s*(\d+)/)?.[1] ?? 0);
-          const videos = [...record.querySelectorAll("video")].map((video, videoIndex) => ({
-            videoIndex,
-            src: video.currentSrc || video.src || "",
-            duration: Number(video.duration || 0),
-            readyState: Number(video.readyState || 0),
-          })).filter((video) => /^https?:|^blob:/.test(video.src));
-          candidates.push({
-            recordIndex,
-            recordKey: record.getAttribute("data-generated-record-key") || "",
-            handoffKey: record.getAttribute("data-generated-record-handoff-key") || "",
-            promptMatch: "exact",
-            referenceCount: refs,
-            expectedReferenceCount: referenceCount,
-            videos,
-          });
-        }
-        return candidates;
-      }, { expectedPrompt, expectedReferenceCount });
+      const readExactRecord = () => readTaskGenerationRecords(page, task);
       try {
         while (Date.now() < deadline) {
           await page.waitForTimeout(3_000);
@@ -1879,7 +1846,7 @@ async function main() {
           if (record.ambiguous) {
             throw new Error(`任务提示词全文与参考图数量命中多个结果卡，拒绝自动选择：${JSON.stringify(record.candidates)}`);
           }
-          if (record.referenceCount !== expectedReferenceCount) {
+          if (!task.boundRecord && record.referenceCount !== expectedReferenceCount) {
             throw new Error(`精确提示词记录参考图数量为 ${record.referenceCount}，期望 ${expectedReferenceCount}`);
           }
           const resultVideos = record.videos.filter((video) =>
@@ -1979,7 +1946,7 @@ async function main() {
         }
         const message = sawMatchedRecord
           ? `等待 ${Math.round(timeoutMs / 1000)} 秒仍未取得可下载的即梦原文件：记录卡已出现但始终没有可播放的视频（已自动重载页面重挂播放器）。请打开即梦页面确认；若已经出片，下载后在分镜里上传并设为优选，再点“确认已人工处理”结案，不必重新生成。`
-          : `等待 ${Math.round(timeoutMs / 1000)} 秒仍未找到与任务提示词完全一致的即梦记录卡（已自动重载页面并逐个工作区查找）。请人工确认该任务是否提交到了其它会话，或直接重试。`;
+          : `等待 ${Math.round(timeoutMs / 1000)} 秒仍未找到本次提交的即梦结果${task.boundRecord ? `（编号 ${task.boundRecord.recordKey}）` : ""}；已按原会话和结果身份查找，只重试原任务回收，禁止重新付费生成。`;
         await patchTask(kernelApi, jobId, leaseToken, {
           state: task.submittedAt ? "awaiting_collection" : "awaiting_manual",
           error: message,

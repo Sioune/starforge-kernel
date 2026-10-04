@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { readFileSync } from 'node:fs';
+import { readTaskGenerationRecords, restoreGenerationWorkspace, readSubmissionWorkspaceName } from './result-collection.mjs';
+import { selectGenerationRecord, beginGenerationSubmission } from './generation-identity.mjs';
+
+const task = () => ({ id: 'job_current', prompt: '完整且很长的视频提示词，包含台词及全部参考图映射', promptSha256: 'a'.repeat(64),
+  referenceImages: [{ sha256: 'b'.repeat(64) }], createdAt: new Date(Date.now() - 1000).toISOString(),
+  submissionAttempt: { version: 1, jobId: 'job_current', nonce: '12345678-1234-1234-1234-123456789abc',
+    promptSha256: 'a'.repeat(64), baselineRecordKeys: ['old'], referenceSha256s: ['b'.repeat(64)],
+    startedAt: new Date().toISOString(), pageUrl: 'https://jimeng.jianying.com/ai-tool/generate' },
+  boundRecord: { recordKey: 'current', submissionNonce: '12345678-1234-1234-1234-123456789abc' } });
+
+test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；不取同文旧片、编辑器或加载动画副本', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  try {
+    const page = await browser.newPage();
+    await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<html></html>' }));
+    await page.route('https://example.invalid/**', route => route.abort());
+    await page.goto(task().submissionAttempt.pageUrl);
+    await page.setContent(`<div data-generated-record-key="old" class="video-record-test"><p>${task().prompt}</p><video src="https://example.invalid/old.mp4"></video></div>
+      <div data-generated-record-key="current" class="changed-platform-class"><p>完整且很长…</p><video src="https://example.invalid/jimeng/static/media/record-loading-animation.mp4"></video></div>
+      <div data-generated-record-key="current" class="video-record-test"><p>完整且很长…</p><video src="https://example.invalid/current.mp4"></video></div>
+      <div data-generated-record-key="current"><div class="ProseMirror">${task().prompt}</div><video src="https://example.invalid/composer.mp4"></video></div>`);
+    await page.evaluate(() => {
+      for (const video of document.querySelectorAll('video')) {
+        Object.defineProperty(video, 'duration', { value: 11 }); Object.defineProperty(video, 'readyState', { value: 4 });
+      }
+    });
+    const records = await readTaskGenerationRecords(page, task());
+    assert.equal(records.length, 2);
+    assert.ok(records.every(record => record.recordKey === 'current' && record.promptMatch === 'bound-record'));
+    assert.equal(selectGenerationRecord(task(), records).videos[0].src, 'https://example.invalid/current.mp4');
+    const unbound = task(); delete unbound.boundRecord;
+    assert.equal(selectGenerationRecord(unbound, await readTaskGenerationRecords(page, unbound)), null);
+    await page.evaluate(() => document.querySelectorAll('[data-generated-record-key="current"]').forEach(element => element.remove()));
+    assert.equal(selectGenerationRecord(task(), await readTaskGenerationRecords(page, task())), null);
+
+    // Production legacy tasks have a generic URL and no real workspace witness.
+    const html = `<button class="workspace-row-test workspace-row-active-test" onclick="load('old')">默认创作</button>
+      <button class="workspace-row-test" onclick="load('current')">原提交会话</button><section id="feed"></section>
+      <script>window.visits=[];function load(key){visits.push(key);document.querySelector('#feed').innerHTML='<div data-generated-record-key="'+key+'"><p>折叠的提示词</p><video src="https://example.invalid/'+key+'.mp4"></video></div>';}load('old');</script>`;
+    await page.unroute('https://jimeng.jianying.com/**');
+    await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: html }));
+    assert.equal(await restoreGenerationWorkspace(page, task()), true);
+    assert.ok((await page.evaluate(() => window.visits)).includes('current'));
+    assert.equal((await readTaskGenerationRecords(page, task()))[0].recordKey, 'current');
+    assert.equal(await readSubmissionWorkspaceName(page), '默认创作');
+    const unknown = task(); delete unknown.boundRecord;
+    await assert.rejects(restoreGenerationWorkspace(page, unknown), /WORKSPACE_NOT_FOUND/);
+    assert.deepEqual(await page.evaluate(() => window.visits), ['old'], 'unbound must not scan same-prompt histories');
+    const persisted = { ...unknown, submissionAttempt: { ...unknown.submissionAttempt, workspaceName: '原提交会话' } };
+    await restoreGenerationWorkspace(page, persisted);
+    assert.deepEqual(await page.evaluate(() => window.visits), ['old', 'current']);
+    await assert.rejects(restoreGenerationWorkspace(page, { ...task(), submissionAttempt: { ...task().submissionAttempt, pageUrl: 'https://example.invalid/' } }), /不属于即梦/);
+    assert.equal(await page.evaluate(() => window.visits.join(',')), 'old,current');
+  } finally { await browser.close(); }
+});
+
+test('新提交持久记录真实会话；同原任务恢复不再次点击生成', async () => {
+  let current = { ...task(), state: 'awaiting_confirmation' }; delete current.submissionAttempt; delete current.boundRecord;
+  let clicks = 0;
+  const input = { task: current, baselineRecordKeys: ['old'], pageUrl: task().submissionAttempt.pageUrl,
+    workspaceName: '原提交会话', nonce: task().submissionAttempt.nonce, getTask: async () => current,
+    persist: async submissionAttempt => (current = { ...current, submissionAttempt }), click: async () => clicks++ };
+  await beginGenerationSubmission(input);
+  assert.equal(current.submissionAttempt.workspaceName, '原提交会话');
+  await assert.rejects(beginGenerationSubmission(input), /ALREADY_SUBMITTED/);
+  assert.equal(clicks, 1);
+});
+
+test('生产控制器回收及原任务恢复共用身份读取/会话定位；无全字文本门禁或误导重生提示', () => {
+  const source = readFileSync(new URL('./chrome-takeover.mjs', import.meta.url), 'utf8');
+  assert.match(source, /const readExactRecord = \(\) => readTaskGenerationRecords\(page, task\)/);
+  assert.match(source, /await restoreGenerationWorkspace\(page, task\)/);
+  assert.match(source, /workspaceName, nonce: randomUUID\(\)/);
+  assert.doesNotMatch(source, /未找到与任务提示词完全一致/);
+});
