@@ -1,3 +1,5 @@
+import { selectGenerationRecord } from './generation-identity.mjs';
+
 // This function is serialized into the browser. Only read rendered records;
 // never treat a composer, a loading animation or same-prompt history as a result.
 export function readGenerationRecords({ expectedPrompt, boundRecordKey, expectedReferenceCount }) {
@@ -41,6 +43,53 @@ export async function readSubmissionWorkspaceName(page) {
   if (await active.count() !== 1) return undefined;
   const name = (await active.innerText()).trim();
   return name && name.length <= 256 ? name : undefined;
+}
+
+// Immediately after this task's original paid click, the SPA may still show
+// its blank home/composer for several seconds. Capture the asynchronous handoff
+// BEFORE releasing the worker and before any history navigation. No extra click,
+// no scan of same-prompt history, no mutation of the immutable paid attempt.
+export async function captureSubmittedConversation(page, task, { persist, isCurrent, timeoutMs = 30000, intervalMs = 500 } = {}) {
+  if (!task.submissionAttempt || task.submissionAttempt.jobId !== task.id) throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED');
+  const witness = task.automation?.conversationWitness;
+  const witnessed = witness?.version === 1 && witness.jobId === task.id && Array.isArray(witness.beforeNames)
+    && witness.desiredName?.endsWith(` · ${task.id}`);
+  const deadline = Date.now() + timeoutMs;
+  let observedUrl;
+  do {
+    if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 原提交归属或状态已改变');
+    const record = selectGenerationRecord(task, await readTaskGenerationRecords(page, task));
+    const patch = {};
+    const url = new URL(page.url());
+    if (url.origin !== 'https://jimeng.jianying.com') throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 已离开原提交页面');
+    if (observedUrl && observedUrl !== url.href) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 提交后原会话被切换');
+    const name = await readSubmissionWorkspaceName(page);
+    const workspaceId = url.searchParams.get('workspace');
+    const owned = task.automation?.conversationWorkspace;
+    const privateObserved = workspaceId && workspaceId !== '0' && name && name !== '默认创作'
+      && (owned?.pageUrl === url.href || (witnessed && (!witness.beforeNames.includes(name) || name === witness.desiredName)));
+    if (privateObserved) {
+      observedUrl = url.href;
+      if (task.automation?.workPageFingerprint !== observedUrl) patch.workPageFingerprint = observedUrl;
+    }
+    // While the sidebar/feed settles, an old selected title may still be on
+    // screen. Do not bind its matching history card as this new paid result.
+    if (record && !task.boundRecord && (!witnessed || privateObserved)) patch.boundRecord = { recordKey: record.recordKey,
+      handoffKey: record.handoffKey, submissionNonce: task.submissionAttempt.nonce };
+    if (Object.keys(patch).length) {
+      if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+      const saved = await persist(patch);
+      if (saved?.id !== task.id || saved.submissionAttempt?.nonce !== task.submissionAttempt.nonce
+        || (patch.boundRecord && saved.boundRecord?.recordKey !== patch.boundRecord.recordKey)
+        || (patch.workPageFingerprint && saved.automation?.workPageFingerprint !== patch.workPageFingerprint))
+        throw new Error('JIMENG_SUBMISSION_HANDOFF_NOT_SAVED: 原会话或结果身份保存失败，仅回收不重新提交');
+      Object.assign(task, saved);
+    }
+    if (task.boundRecord && (!witnessed || observedUrl)) return { bound: true, pageUrl: observedUrl };
+    if (Date.now() >= deadline) break;
+    await page.waitForTimeout(Math.min(intervalMs, Math.max(1, deadline - Date.now())));
+  } while (Date.now() <= deadline);
+  return { bound: Boolean(task.boundRecord), pageUrl: observedUrl, pending: true };
 }
 
 // Navigating history does not submit anything. Once bound, search only for the

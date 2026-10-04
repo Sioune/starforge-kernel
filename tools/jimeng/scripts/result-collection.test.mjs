@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { readTaskGenerationRecords, restoreGenerationWorkspace, readSubmissionWorkspaceName } from './result-collection.mjs';
+import { readTaskGenerationRecords, restoreGenerationWorkspace, readSubmissionWorkspaceName, captureSubmittedConversation } from './result-collection.mjs';
 import { selectGenerationRecord, beginGenerationSubmission } from './generation-identity.mjs';
 
 const task = () => ({ id: 'job_current', prompt: '完整且很长的视频提示词，包含台词及全部参考图映射', promptSha256: 'a'.repeat(64),
@@ -124,4 +124,77 @@ test('生产控制器回收及原任务恢复共用身份读取/会话定位；�
   assert.match(source, /await restoreGenerationWorkspace\(page, task\)/);
   assert.match(source, /workspaceName, nonce: randomUUID\(\)/);
   assert.doesNotMatch(source, /未找到与任务提示词完全一致/);
+  const submit = source.slice(source.indexOf('const submitted = await patchTask'), source.indexOf('if (command === "recover-submitted")'));
+  assert.ok(submit.indexOf('captureSubmittedConversation') < submit.indexOf('releaseLease'), 'capture delayed result before release');
+  assert.match(submit, /current\.submissionAttempt\?\.nonce === submissionAttempt\.nonce/);
+});
+
+test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟到原UUID并命名；不再点击生成', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const { renameFreshTaskConversation } = await import('./task-conversation.mjs');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  try {
+    const page = await browser.newPage();
+    const original = task(); delete original.boundRecord;
+    original.conversationTitle = '凤阙九死 E06 SH006 第九次变化';
+    original.automation = { conversationWitness: { version: 1, jobId: original.id, beforeNames: ['默认创作', '旧剧情分组'],
+      desiredName: `🤖 凤阙九死 E06SH006 · ${original.id}`, createdAt: new Date().toISOString(), reused: false },
+      workPageFingerprint: 'https://jimeng.jianying.com/ai-tool/generate' };
+    await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
+      <aside><div class="workspace-row-test">默认创作</div></aside><section id="feed"></section><section id="menu" hidden><button onclick="rename()">重命名</button></section><section id="dialog"></section>
+      <button onclick="window.paid++">生成</button><script>window.paid=1;window.names=[];
+      setTimeout(()=>{history.replaceState({},'', '?workspace=original-new');document.querySelector('aside').innerHTML+='<div class="workspace-row-test workspace-row-active-test"><span>古装剧情分镜拍摄要求</span><button aria-label="更多" onclick="document.querySelector(\\'#menu\\').hidden=false"></button></div>';},450);
+      setTimeout(()=>{document.querySelector('#feed').innerHTML='<div class="video-record-test" data-generated-record-key="late-original"><p class="prompt-vizNeD">${original.prompt}</p></div>';},1200);
+      function rename(){document.querySelector('#dialog').innerHTML='<input maxlength="50" value="古装剧情分镜拍摄要求" onkeydown="if(event.key===\\'Enter\\')save(this.value)">'}
+      function save(name){names.push(name);document.querySelector('.workspace-row-active-test span').textContent=name;document.querySelector('#dialog').innerHTML='';document.querySelector('#menu').hidden=true;}</script>` }));
+    await page.goto(original.submissionAttempt.pageUrl);
+    const attemptBefore = JSON.stringify(original.submissionAttempt), patches=[];
+    const persist = async patch => {
+      patches.push(patch); if(patch.boundRecord) original.boundRecord=patch.boundRecord;
+      if(patch.workPageFingerprint) original.automation.workPageFingerprint=patch.workPageFingerprint;
+      return original;
+    };
+    const result = await captureSubmittedConversation(page, original, { persist, isCurrent: async () => true, timeoutMs: 3500, intervalMs: 50 });
+    assert.equal(result.bound, true);
+    assert.ok(patches[0].workPageFingerprint.endsWith('workspace=original-new'));
+    assert.equal(original.boundRecord.recordKey, 'late-original');
+    assert.equal(original.boundRecord.submissionNonce, original.submissionAttempt.nonce);
+    const receipt = await renameFreshTaskConversation(page, original, original.automation.conversationWitness, { afterSubmission: true });
+    assert.equal(receipt.name, `🤖 凤阙九死 E06SH006 · ${original.id}`);
+    assert.deepEqual(await page.evaluate(()=>names), [receipt.name]);
+    assert.equal(await page.evaluate(()=>paid),1);
+    assert.equal(JSON.stringify(original.submissionAttempt),attemptBefore);
+    assert.equal(await restoreGenerationWorkspace(page, original),true,'original URL remains recoverable even if rename receipt response is lost');
+
+    await page.goto(original.submissionAttempt.pageUrl);
+    await assert.rejects(captureSubmittedConversation(page, original, { persist: async()=>{throw new Error('must not persist');}, isCurrent: async()=>false, timeoutMs:1 }), /INPUT_CHANGED/);
+    const unbound=task();delete unbound.boundRecord;
+    await page.setContent('<div class="workspace-row-test workspace-row-active-test">默认创作</div>');
+    const pending=await captureSubmittedConversation(page, unbound, { persist: async()=>{throw new Error('must not guess');}, isCurrent: async()=>true, timeoutMs:1 });
+    assert.equal(pending.pending,true);assert.equal(pending.pageUrl,undefined);assert.equal(unbound.boundRecord,undefined);
+    const notSaved=task();delete notSaved.boundRecord;
+    await page.setContent(`<div class="video-record-test" data-generated-record-key="new"><p>${notSaved.prompt}</p></div>`);
+    await assert.rejects(captureSubmittedConversation(page, notSaved, { persist: async()=>notSaved, isCurrent: async()=>true, timeoutMs:1 }), /HANDOFF_NOT_SAVED/);
+
+    const historyTask=task(); delete historyTask.boundRecord;
+    historyTask.automation={conversationWitness:{...original.automation.conversationWitness,beforeNames:['旧剧情分组']}};
+    await page.evaluate(()=>history.replaceState({},'', '?workspace=old-workspace'));
+    await page.setContent(`<div class="workspace-row-test workspace-row-active-test">旧剧情分组</div><div class="video-record-test" data-generated-record-key="unrelated-new"><p>${historyTask.prompt}</p></div>`);
+    const historical=await captureSubmittedConversation(page,historyTask,{persist:async()=>{throw new Error('must not bind history');},isCurrent:async()=>true,timeoutMs:1});
+    assert.equal(historical.pending,true);assert.equal(historyTask.boundRecord,undefined);assert.equal(historical.pageUrl,undefined);
+
+    const ambiguous=task();delete ambiguous.boundRecord;
+    await page.setContent(`<div class="video-record-test" data-generated-record-key="one"><p>${ambiguous.prompt}</p></div><div class="video-record-test" data-generated-record-key="two"><p>${ambiguous.prompt}</p></div>`);
+    await assert.rejects(captureSubmittedConversation(page,ambiguous,{persist:async()=>{throw new Error('must not guess');},isCurrent:async()=>true,timeoutMs:1}),/RESULT_AMBIGUOUS/);
+
+    const switched=task();delete switched.boundRecord;
+    switched.automation={conversationWitness:original.automation.conversationWitness};
+    await page.evaluate(()=>history.replaceState({},'', '?workspace=first-new'));
+    await page.setContent('<div class="workspace-row-test workspace-row-active-test">新提交对话</div>');
+    await assert.rejects(captureSubmittedConversation(page,switched,{isCurrent:async()=>true,timeoutMs:1000,intervalMs:1,persist:async patch=>{
+      switched.automation.workPageFingerprint=patch.workPageFingerprint;
+      await page.evaluate(()=>history.replaceState({},'', '?workspace=other'));
+      return switched;
+    }}),/INPUT_CHANGED/);
+  } finally { await browser.close(); }
 });

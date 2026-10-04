@@ -4666,7 +4666,8 @@ api.post("/shots/:id/generate", async (c) => {
           faceGridPreprocess: requestedProfile?.adapter === "jimeng-browser" ? false : Boolean(shotDrama?.faceGridEnabled),
           omittedCharacterReferenceCount: referencePlan.omittedCharacterReferences.length,
           omittedCharacterReferenceUids: referencePlan.omittedCharacterReferences.map((ref) => ref.uid).filter(Boolean),
-          jimengConversationTitle: `${shotDrama?.title ?? ""} ${shotEpisode?.code ?? "未知集"} ${shot.code} ${shot.title}`.trim(),
+          jimengConversationTitle: `${shotDrama?.title ?? ""} ${shotEpisode?.code ?? "未知集"}${shot.code}`.trim(),
+          jimengConversationIdentity: { version: 1, dramaTitle: shotDrama?.title ?? "", episodeCode: shotEpisode?.code ?? "", shotCode: shot.code },
           ...(requestedProfile?.adapter === "jimeng-browser"
             ? {
                 generationMode: "视频生成",

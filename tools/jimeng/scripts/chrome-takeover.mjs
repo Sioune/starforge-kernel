@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
-import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace } from "./result-collection.mjs";
+import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from "./task-conversation.mjs";
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
@@ -1372,6 +1372,24 @@ async function main() {
         workPageFingerprint: page.url(),
       });
       Object.assign(task, submitted.task);
+      // The first visible card/private URL often arrives after the old fixed
+      // two-second wait. Do not hand off an unbound generic home URL to watch.
+      const handoff = await captureSubmittedConversation(page, task, {
+        isCurrent: async () => {
+          const current = await getTask(kernelApi, jobId);
+          return current.id === task.id && current.submissionAttempt?.nonce === submissionAttempt.nonce
+            && current.promptSha256 === task.promptSha256 && current.workerSlot === task.workerSlot
+            && current.automation?.lease?.token === leaseToken
+            && !["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(current.state)
+            && JSON.stringify(current.referenceImages) === JSON.stringify(task.referenceImages);
+        },
+        persist: async patch => (await patchTask(kernelApi, jobId, leaseToken, patch)).task,
+      });
+      console.log(JSON.stringify({ jobId, submissionHandoff: handoff }));
+      if (handoff.pending) await patchTask(kernelApi, jobId, leaseToken, {
+        error: handoff.pageUrl ? "已保存原会话，等待原视频记录出现；只回收，不重新付费提交"
+          : "原提交已保存，但平台尚未返回独立会话地址及结果编号；等待核对原结果，不重新付费提交",
+      });
       if (task.boundRecord) await nameTaskConversation(page, task, kernelApi, jobId, leaseToken, true);
       leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
       console.log(JSON.stringify({

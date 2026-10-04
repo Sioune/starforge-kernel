@@ -1,17 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { taskConversationTitle, startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from './task-conversation.mjs';
+import { taskConversationTitle, persistedTaskConversationTitle, startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from './task-conversation.mjs';
 
 test('对话名称保留剧集镜号和完整任务编号；同镜重生和多剧不共名', () => {
   const task = { id: 'job_A1234567', conversationTitle: 'E05 SH003 供出茶楼' };
   const name = taskConversationTitle(task, '凤阙九死');
-  assert.match(name, /凤阙九死 E05 SH003/u);
+  assert.match(name, /凤阙九死 E05SH003/u);
+  assert.doesNotMatch(name, /供出茶楼/u);
   assert.ok(name.endsWith(task.id));
   assert.notEqual(name, taskConversationTitle({ ...task, id: 'job_B1234567' }, '凤阙九死'));
   assert.notEqual(name, taskConversationTitle(task, '流放垃圾星'));
   assert.ok(taskConversationTitle({ ...task, conversationTitle: '镜头'.repeat(100) }).length <= 50);
-  assert.match(taskConversationTitle({ ...task, conversationTitle: `${'超长剧名'.repeat(20)} E34 SH007 结尾` }), /E34 SH007/u);
+  assert.match(taskConversationTitle({ ...task, conversationTitle: `${'超长剧名'.repeat(20)} E34 SH007 结尾` }), /E34SH007/u);
+  const structured = { ...task, conversationTitle: '模型给出的剧情标题', options: { jimengConversationIdentity: {
+    version: 1, dramaTitle: '凤阙九死', episodeCode: 'E01', shotCode: 'SH005' } } };
+  assert.equal(taskConversationTitle(structured), '🤖 凤阙九死 E01SH005 · job_A1234567');
+  assert.doesNotMatch(taskConversationTitle(structured), /剧情标题/);
+  assert.doesNotMatch(taskConversationTitle({ ...task, conversationTitle: '剧情'.repeat(80) }), /剧情/);
+  const legacyName = '🤖 凤阙九死 E05 SH003 供出茶楼 · job_A1234567';
+  assert.equal(persistedTaskConversationTitle({ ...task, automation: { conversationWitness: { jobId: task.id, desiredName: legacyName } } }), legacyName);
+  assert.equal(persistedTaskConversationTitle({ ...task, automation: { conversationWitness: { jobId: 'job_foreign', desiredName: legacyName } } }), taskConversationTitle(task));
 });
 
 test('隔离 DOM 命名：从创作进入，仅改新独立对话；共享默认/历史/已付费拒绝', { timeout: 30000 }, async () => {
@@ -68,6 +77,15 @@ test('隔离 DOM 命名：从创作进入，仅改新独立对话；共享默认
     await page.evaluate(() => { document.querySelector('.workspace-row-active-test span').textContent='默认创作'; });
     await assert.rejects(verifyNamedTaskConversation(page, task, paidProof), /CONVERSATION_CHANGED/);
     await assert.rejects(renameFreshTaskConversation(page, paid, witness, { afterSubmission: true }), /SHARED_WORKSPACE/);
+    const legacyName = '🤖 凤阙九死 E05 SH003 供出茶楼 · job_A1234567';
+    const legacyWitness = { ...witness, desiredName: legacyName };
+    const legacy = { ...paid, automation: { conversationWitness: legacyWitness } };
+    await page.evaluate(() => {
+      document.querySelector('.workspace-row-active-test span').textContent='新对话';
+      document.querySelector('[data-generated-record-key="foreign-uuid"]').remove();
+    });
+    assert.equal((await renameFreshTaskConversation(page, legacy, legacyWitness, { afterSubmission: true })).name, legacyName,
+      'historical paid witness remains valid; do not reinterpret its immutable name');
     assert.equal(await page.evaluate(() => deleted), false);
   } finally { await browser.close(); }
 });

@@ -994,7 +994,7 @@ export function validateJimengGenerationPatch(current: JimengBrowserTask, patch:
   const workspace = patch.conversationWorkspace;
   if (workspace) {
     let validUrl = false;
-    try { const url = new URL(workspace.pageUrl); validUrl = url.origin === 'https://jimeng.jianying.com' && url.searchParams.get('workspace') !== '0'; } catch { /* reject malformed receipt */ }
+    try { const url = new URL(workspace.pageUrl); validUrl = url.origin === 'https://jimeng.jianying.com' && Boolean(url.searchParams.get('workspace')) && url.searchParams.get('workspace') !== '0'; } catch { /* reject malformed receipt */ }
     const bound = patch.boundRecord ?? current.boundRecord;
     const original = current.automation.conversationWorkspace;
     if (workspace.version !== 1 || workspace.jobId !== current.id || typeof workspace.name !== 'string'

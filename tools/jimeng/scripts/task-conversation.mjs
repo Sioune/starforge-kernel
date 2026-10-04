@@ -9,17 +9,35 @@ export function taskConversationTitle(task, dramaTitle = '') {
   // The full task ID must survive truncation: retries and different dramas may
   // share episode/shot labels, but never share the conversation ownership label.
   const available = Math.max(0, 50 - suffix.length - 3);
-  const label = normalize(`${dramaTitle} ${task.conversationTitle ?? ''}`);
-  const parts = label.match(/^(.*?)\b(E\d+\s+SH\d+)\b\s*(.*)$/u);
-  const compact = parts ? `${parts[1].slice(0, Math.max(0, available - parts[2].length - 1)).trim()} ${parts[2]} ${parts[3]}`.trim() : label;
+  const identity = task.options?.jimengConversationIdentity;
+  const label = normalize(task.conversationTitle);
+  const parts = label.match(/^(.*?)\b(E\d+)\s*(SH\d+)\b/iu);
+  const structured = identity?.version === 1 && /^E\d+$/iu.test(identity.episodeCode ?? '') && /^SH\d+$/iu.test(identity.shotCode ?? '');
+  const codes = structured ? `${identity.episodeCode}${identity.shotCode}`.toUpperCase() : parts ? `${parts[2]}${parts[3]}`.toUpperCase() : '';
+  const drama = normalize(dramaTitle || (structured ? identity.dramaTitle : parts?.[1]));
+  // Only identity, never the plot caption. Keep codes and the complete job ID
+  // even when the drama name needs shortening to fit the platform limit.
+  const compact = codes ? `${drama.slice(0, Math.max(0, available - codes.length - 1)).trim()} ${codes}`.trim() : '视频任务';
   return `🤖 ${compact.slice(0, available)}${suffix}`;
+}
+
+export function persistedTaskConversationTitle(task, dramaTitle = '') {
+  // Existing witnesses are immutable. An upgrade must not invalidate or rename
+  // a paid conversation just because the new naming convention is shorter.
+  const witness = task.automation?.conversationWitness;
+  const saved = task.automation?.conversationWorkspace;
+  for (const receipt of [saved, witness]) {
+    const name = receipt === witness ? receipt?.desiredName : receipt?.name;
+    if (receipt?.jobId === task.id && typeof name === 'string' && name.length <= 50 && name.endsWith(` · ${task.id}`)) return name;
+  }
+  return taskConversationTitle(task, dramaTitle);
 }
 
 export async function startFreshTaskConversation(page, task, { isCurrent = async () => true } = {}) {
   if (task.submissionAttempt || task.submittedAt || task.boundRecord) throw new Error('JIMENG_ALREADY_SUBMITTED: 已付费任务不新建或搬动对话');
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   const beforeNames = (await rows(page).allInnerTexts()).map(normalize);
-  const desiredName = taskConversationTitle(task);
+  const desiredName = persistedTaskConversationTitle(task);
   const receipt = task.automation?.conversationWorkspace;
   if (receipt) {
     if (receipt.jobId !== task.id || receipt.name !== desiredName || new URL(receipt.pageUrl).origin !== 'https://jimeng.jianying.com')
@@ -52,7 +70,7 @@ const generatedKeys = page => page.evaluate(() => [...new Set([...document.query
   .filter(record => !record.querySelector('.ProseMirror')).map(record => record.getAttribute('data-generated-record-key')).filter(Boolean))]);
 
 export async function verifyNamedTaskConversation(page, task, proof) {
-  const name = taskConversationTitle(task);
+  const name = persistedTaskConversationTitle(task);
   if (!proof || proof.jobId !== task.id || proof.name !== name || page.url() !== proof.pageUrl
     || await exactRow(page, name).count() !== 1
     || await exactRow(page, name).and(page.locator('[class*="workspace-row-active-"]')).count() !== 1)
@@ -66,15 +84,16 @@ export async function renameFreshTaskConversation(page, task, witness, { dramaTi
   if (paid && (!task.boundRecord || task.boundRecord.submissionNonce !== task.submissionAttempt?.nonce))
     throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED: 提交后命名必须绑定本任务原结果');
   if (witness?.jobId !== task.id || witness.version !== 1 || !Array.isArray(witness.beforeNames)) throw new Error('JIMENG_CONVERSATION_WITNESS_REQUIRED');
-  if (witness.desiredName !== taskConversationTitle(task, dramaTitle)) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+  if (witness.desiredName !== persistedTaskConversationTitle(task, dramaTitle)) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   const url = new URL(page.url());
   if (url.origin !== 'https://jimeng.jianying.com') throw new Error('原任务对话不属于即梦');
+  if (!url.searchParams.get('workspace')) throw new Error('JIMENG_CONVERSATION_NOT_CREATED: 独立会话地址尚未形成，稍后再命名');
   const active = rows(page).and(page.locator('[class*="workspace-row-active-"]'));
   if (await active.count() !== 1) throw new Error('JIMENG_CONVERSATION_NOT_CREATED: 尚未形成独立对话，不能仅凭空编辑器认定隔离完成');
   const originalName = normalize(await active.innerText());
   if (!originalName || originalName === '默认创作' || url.searchParams.get('workspace') === '0')
     throw new Error('JIMENG_SHARED_WORKSPACE: 禁止给共享默认创作改名或冒充独立任务对话');
-  const desiredName = taskConversationTitle(task, dramaTitle);
+  const desiredName = persistedTaskConversationTitle(task, dramaTitle);
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   const recordKeys = await generatedKeys(page);
   if (paid ? !recordKeys.includes(task.boundRecord.recordKey) || recordKeys.some(key => key !== task.boundRecord.recordKey) : recordKeys.length > 0)

@@ -35,6 +35,7 @@ test('独立命名回执单独保存，不覆盖付费提交；其他任务、�
   assert.equal(saved?.browserModel, task.browserModel);
   assert.throws(() => validateJimengGenerationPatch(task, { conversationWorkspace: { ...workspace, jobId: 'job_foreign' } }), /WORKSPACE_INVALID/);
   assert.throws(() => validateJimengGenerationPatch(task, { conversationWorkspace: { ...workspace, pageUrl: 'https://jimeng.jianying.com/ai-tool/generate?workspace=0' } }), /WORKSPACE_INVALID/);
+  assert.throws(() => validateJimengGenerationPatch(task, { conversationWorkspace: { ...workspace, pageUrl: 'https://jimeng.jianying.com/ai-tool/generate' } }), /WORKSPACE_INVALID/);
   const paid = { ...saved!, submittedAt: new Date().toISOString() };
   assert.throws(() => validateJimengGenerationPatch(paid, { conversationWorkspace: workspace }), /WORKSPACE_INVALID/);
   assert.throws(() => validateJimengGenerationPatch(paid, { conversationWitness: { ...witness, beforeNames: [] } }), /WITNESS_INVALID/);
