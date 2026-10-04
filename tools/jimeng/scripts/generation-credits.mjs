@@ -8,7 +8,11 @@ export async function readGenerationCreditInfo(page) {
     };
     const text = element => String(element?.textContent ?? '').replace(/\s+/g, ' ').trim();
     const number = element => /^\d+(?:\.\d+)?$/.test(text(element)) ? Number(text(element)) : null;
-    const editors = [...document.querySelectorAll('[data-create-mode-generator="active"]')].filter(visible);
+    // Jimeng's active transition marker uses display:contents: its own box is
+    // zero-sized even while the toolbar and actual price are visibly rendered.
+    const editors = [...document.querySelectorAll('[data-create-mode-generator="active"]')]
+      .filter(editor => visible(editor) || (getComputedStyle(editor).display === 'contents'
+        && [...editor.querySelectorAll('[class*="actual-credits-"]')].some(visible)));
     const prices = selector => editors.length === 1 ? [...editors[0].querySelectorAll(selector)].filter(visible).map(number).filter(n => n !== null) : [];
     const actual = prices('[class*="actual-credits-"]');
     const dialogs = [...document.querySelectorAll('[role="dialog"], [class*="modal-wrapper-"]')].filter(visible)

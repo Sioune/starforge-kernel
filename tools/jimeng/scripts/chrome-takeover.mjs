@@ -201,7 +201,7 @@ async function pageSnapshot(page, label) {
       creditElements: [...document.querySelectorAll('[class*="actual-credits-"], [class*="original-credits-"]')]
         .filter(visible).map(element => ({ text: text(element), ancestors: (() => {
           const result = []; for (let node = element; node && result.length < 7; node = node.parentElement)
-            result.push({ tag: node.tagName, className: String(node.className), attributes: [...node.attributes].map(a => [a.name, a.value]) });
+            result.push({ tag: node.tagName, className: String(node.className), width: node.getBoundingClientRect().width, height: node.getBoundingClientRect().height, display: getComputedStyle(node).display, attributes: [...node.attributes].map(a => [a.name, a.value]) });
           return result;
         })() })),
       generatedRecords: [...document.querySelectorAll('[data-generated-record-key]')]
