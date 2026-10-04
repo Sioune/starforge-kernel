@@ -3,7 +3,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace } from "./result-collection.mjs";
 import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from "./task-conversation.mjs";
-import { readVisibleReferenceSnapshot, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
+import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
+import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -195,6 +196,14 @@ async function pageSnapshot(page, label) {
       referenceControls: [...document.querySelectorAll('[data-content-generator-references="true"] [id*="-reference-upload-"]')]
         .filter(visible)
         .map((element) => ({ tag: element.tagName, id: element.id, text: text(element) })),
+      referenceEditors: [...document.querySelectorAll('[data-content-generator-references="true"]')]
+        .filter(visible).map(element => ({ html: element.outerHTML.slice(0, 30000) })),
+      creditElements: [...document.querySelectorAll('[class*="actual-credits-"], [class*="original-credits-"]')]
+        .filter(visible).map(element => ({ text: text(element), ancestors: (() => {
+          const result = []; for (let node = element; node && result.length < 7; node = node.parentElement)
+            result.push({ tag: node.tagName, className: String(node.className), attributes: [...node.attributes].map(a => [a.name, a.value]) });
+          return result;
+        })() })),
       generatedRecords: [...document.querySelectorAll('[data-generated-record-key]')]
         .filter((element) => /video-record|image-record/.test(String(element.className ?? "")))
         .map((record) => ({
@@ -242,7 +251,7 @@ async function pageSnapshot(page, label) {
         })),
     };
   });
-  const remoteReferences = await remoteReferenceAudit(page, 0);
+  const remoteReferences = await remoteReferenceAudit(page, 0, { expand: false });
   const generation = await generationProgress(page);
   const screenshot = join(OUTPUT_DIR, `${label}-${Date.now()}.png`);
   await page.screenshot({ path: screenshot, fullPage: false, timeout: 30_000 }).catch(() => {});
@@ -616,16 +625,16 @@ async function referenceSnapshot(page) {
   return readVisibleReferenceSnapshot(page);
 }
 
-async function safeReferenceSnapshot(page) {
-  try { return await referenceSnapshot(page); }
+async function safeReferenceSnapshot(page, options = {}) {
+  try { return await readVisibleReferenceSnapshot(page, options); }
   catch (error) {
     if (/Execution context was destroyed|frame was detached|Target closed|Cannot find context/i.test(String(error))) return null;
     throw error;
   }
 }
 
-async function remoteReferenceAudit(page, expectedCount) {
-  const snapshot = await referenceSnapshot(page);
+async function remoteReferenceAudit(page, expectedCount, options = {}) {
+  const snapshot = await readVisibleReferenceSnapshot(page, options);
   const fingerprints = snapshot.map(item => createHash("sha256").update(item.src.split("?")[0]).digest("hex"));
   const uniqueCount = new Set(fingerprints).size;
   return { expectedCount, receivedCount: snapshot.length, uniqueCount,
@@ -843,7 +852,7 @@ async function uploadReferences(page, task, options = {}) {
   return uploadReferenceFiles(paths, {
     isCurrent,
     select: (files, transport) => chooseReferenceFilesStandard(page, files, { transport, isCurrent }),
-    read: () => safeReferenceSnapshot(page),
+    read: () => safeReferenceSnapshot(page, { isCurrent }),
     clear: () => clearReferenceImages(page, isCurrent),
     audit: count => auditReferenceOrder(page, paths.slice(0, count), localFingerprints.slice(0, count)),
     progress: options.onProgress,
@@ -925,32 +934,6 @@ async function auditPrompt(page, prompt) {
     expectedCanonicalSha256: createHash("sha256").update(expectedCanonical, "utf8").digest("hex"),
     area: chosenArea,
   };
-}
-
-async function readCreditInfo(page) {
-  return page.evaluate(() => {
-    const toNumber = (text) => {
-      const normalized = String(text ?? "").replace(/[^\d.]/g, "");
-      const value = Number(normalized);
-      return Number.isFinite(value) && value > 0 ? value : null;
-    };
-    const textOf = (element) => String(element?.textContent ?? "").replace(/\s+/g, " ").trim();
-    const actual = [...document.querySelectorAll('[class*="actual-credits-"]')].map((element) => toNumber(textOf(element))).filter((value) => value != null);
-    const original = [...document.querySelectorAll('[class*="original-credits-"]')].map((element) => toNumber(textOf(element))).filter((value) => value != null);
-    const labelled = [...document.body.innerText.matchAll(/(\d+(?:\.\d+)?)\s*积分/g)].map((match) => Number(match[1]));
-    const dialogTexts = [...document.querySelectorAll('[role="dialog"], [class*="modal-"], [class*="dialog-"]')]
-      .filter((element) => { const rect = element.getBoundingClientRect(); return rect.width > 0 && rect.height > 0; })
-      .map((element) => String(element.textContent ?? "").replace(/\s+/g, " ").trim().slice(0, 200))
-      .filter(Boolean)
-      .slice(0, 5);
-    return {
-      actualCredits: [...new Set(actual)],
-      originalCredits: [...new Set(original)],
-      labelledCredits: labelled.slice(0, 20),
-      maxActualCredits: actual.length ? Math.max(...actual) : null,
-      dialogTexts,
-    };
-  });
 }
 
 async function hasSubmittedRecord(page, prompt) {
@@ -1070,7 +1053,16 @@ async function main() {
       return;
     }
     if (command === "inspect") {
-      await openGeneratePage(page, task);
+      // Read the current page without disturbing a running worker's composer.
+      if (options.noNavigate !== "1") await openGeneratePage(page, task);
+      if (options.noNavigate === "1" && [options.configureSettings, options.openSettings, options.openDuration].includes("1"))
+        throw new Error("只读 inspect 不允许修改编辑器设置");
+      if (options.openReferences === "1") {
+        const latest = await getTask(kernelApi, jobId);
+        if (!['paused', 'awaiting_confirmation'].includes(latest.state) || latest.automation?.lease || latest.submissionAttempt || latest.submittedAt)
+          throw new Error("展开诊断只能使用无执行租约、未提交的暂停或待确认原任务");
+        await expandReferencePanel(page);
+      }
       let settingsDebug = null;
       let durationDebug = null;
       let configuredSettings = null;
@@ -1306,8 +1298,8 @@ async function main() {
       // Same prompt may intentionally generate a new take. Only this job's intent fences payment.
       const duplicateCheck = await hasSubmittedRecord(page, task.prompt);
       const maxCredits = Number(task.confirmationPolicy?.maxCreditsPerVideo ?? 300);
-      const creditBefore = await readCreditInfo(page);
-      const preClickCredits = Math.max(creditBefore.maxActualCredits ?? 0, ...(creditBefore.labelledCredits.length ? creditBefore.labelledCredits : [0]));
+      const creditBefore = await readGenerationCreditInfo(page);
+      const preClickCredits = requiredGenerationCredits(creditBefore, { requirePrice: true });
       if (preClickCredits > maxCredits) {
         await patchTask(kernelApi, jobId, leaseToken, {
           state: "awaiting_confirmation",
@@ -1337,8 +1329,8 @@ async function main() {
         },
       });
       await page.waitForTimeout(1_500);
-      const creditAfter = await readCreditInfo(page);
-      const dialogCredits = Math.max(creditAfter.maxActualCredits ?? 0, ...(creditAfter.labelledCredits.length ? creditAfter.labelledCredits : [0]));
+      const creditAfter = await readGenerationCreditInfo(page);
+      const dialogCredits = requiredGenerationCredits(creditAfter);
       const requiredCredits = Math.max(preClickCredits, dialogCredits);
       if (requiredCredits > maxCredits) {
         await patchTask(kernelApi, jobId, leaseToken, {

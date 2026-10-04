@@ -3,6 +3,56 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch } from './reference-upload.mjs';
 
+test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/10 张，正确删除内层按钮', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true });
+  try {
+    for (const total of [5, 7, 10]) {
+      const page = await browser.newPage();
+      await page.setContent(`<div hidden data-content-generator-references="true"><img id="historical"></div>
+        <div data-content-generator-references="true" id="active"></div><button onclick="payments++">生成</button>
+        <script>
+        window.payments=0; window.expansions=0; window.refs=Array.from({length:${total}},(_,i)=>i); window.stage=0;
+        const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII=';
+        function render(){
+          const root=document.querySelector('#active'); root.innerHTML='';
+          if(stage===2){
+            const close=document.createElement('button'); close.setAttribute('aria-label','收起素材面板'); close.onclick=()=>{stage=0;render()}; root.append(close);
+            const tab=document.createElement('button'); tab.setAttribute('role','tab'); tab.textContent='图片 ('+refs.length+')';root.append(tab);
+          }else if(refs.length>1){
+            const trigger=document.createElement('div'); trigger.className='reference-group-hover-trigger-KA069I';trigger.textContent='展开堆叠';
+            trigger.onclick=()=>{stage=1;render()};root.append(trigger);
+            const entry=document.createElement('div');entry.className=stage===1?'reference-EKnjfr expand-entry-Hzgjne':'collapsed-more-entry-Os2eiu';
+            entry.textContent='展开素材面板';entry.onclick=()=>{stage=2;expansions++;render()};root.append(entry);
+          }
+          const shown=stage===2?refs:refs.length>1?[refs[0],refs.at(-1)]:refs;
+          for(const i of shown){
+            const outer=document.createElement('div');outer.className=stage===2?'item-m17hHx':'reference-item-XrDz6P';outer.dataset.index=i;
+            const inner=document.createElement('div');inner.className='reference-EKnjfr';outer.append(inner);
+            const image=document.createElement('img');image.src=png;image.alt='image'+i;inner.append(image);
+            const container=document.createElement('div');container.className='remove-button-container-T39yFR';inner.append(container);
+            const remove=document.createElement('div');remove.className='remove-button-SmtmHl';remove.textContent='删除';
+            remove.onclick=()=>{refs=refs.filter(n=>n!==i);render()};container.append(remove);root.append(outer);
+          }
+        }render();</script>`);
+      assert.equal((await readVisibleReferenceSnapshot(page, { expand: false })).length, 2);
+      const snapshot = await readVisibleReferenceSnapshot(page);
+      assert.equal(snapshot.length, total);
+      assert.deepEqual(snapshot.map(item => item.alt), Array.from({ length: total }, (_, i) => `image${i}`));
+      assert.equal(await page.evaluate(() => expansions), 1);
+      await readVisibleReferenceSnapshot(page);
+      assert.equal(await page.evaluate(() => expansions), 1, 'already expanded must not toggle closed');
+      await page.getByRole('button', { name: '收起素材面板' }).click();
+      await assert.rejects(readVisibleReferenceSnapshot(page, { isCurrent: async () => false }), /INPUT_CHANGED/);
+      assert.equal(await page.evaluate(() => stage), 0, 'cancel before any expansion');
+      assert.equal((await clearOwnedReferenceImages(page)).removed, total);
+      assert.equal(await page.evaluate(() => refs.length + payments), 0);
+      assert.equal(await page.locator('#historical').count(), 1);
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
 test('真实标准文件选择器：忽略隐藏旧编辑器；A/B 独立上传 7/10 张，不触发付费', { timeout: 30000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true });
@@ -40,8 +90,9 @@ test('真实标准文件选择器：忽略隐藏旧编辑器；A/B 独立上传 
       old.innerHTML = '<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII="><button class="remove-button-test">remove</button>';
       document.querySelector('#old-reference-upload-0').parentElement.append(old);
     });
-    let clearChecks = 0;
-    await assert.rejects(clearOwnedReferenceImages(pages[0], { isCurrent: async () => ++clearChecks < 3 }), /INPUT_CHANGED/);
+    await assert.rejects(clearOwnedReferenceImages(pages[0], {
+      isCurrent: async () => await pages[0].locator('#active img').count() === 8,
+    }), /INPUT_CHANGED/);
     assert.equal((await readVisibleReferenceSnapshot(pages[0])).length, 7, 'cancellation stops before deleting a second attachment');
     assert.equal((await clearOwnedReferenceImages(pages[0])).removed, 7);
     assert.equal(await pages[0].locator('[hidden][data-content-generator-references] img').count(), 1, 'hidden old composer is never cleared');

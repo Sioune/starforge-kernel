@@ -6,7 +6,33 @@ export async function referenceComposer(page) {
   return scope;
 }
 
-export async function readVisibleReferenceSnapshot(page) {
+export async function expandReferencePanel(page, { isCurrent = async () => true } = {}) {
+  const check = async () => { if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED'); };
+  await check();
+  const scope = await referenceComposer(page);
+  // The stacked composer mounts only the first/last preview, not the full list.
+  // First reveal its normal UI expand entry, then open the materials panel.
+  if (await scope.getByRole('button', { name: '收起素材面板', exact: true }).count()) return;
+  const stacked = scope.locator('[class*="collapsed-more-entry-"]');
+  if (!await stacked.count()) return; // Empty or truly one attachment.
+  const trigger = scope.locator('[class*="reference-group-hover-trigger-"]');
+  let expand = scope.locator('[class*="expand-entry-"]');
+  if (!await expand.count()) {
+    if (await trigger.count() !== 1) throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 附件展开入口不唯一');
+    await check();
+    await trigger.click({ timeout: 5000 });
+  }
+  expand = scope.locator('[class*="expand-entry-"]');
+  await expand.waitFor({ state: 'visible', timeout: 5000 });
+  if (await expand.count() !== 1) throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 完整素材面板入口不唯一');
+  await check();
+  await expand.click({ timeout: 5000 });
+  await scope.getByRole('button', { name: '收起素材面板', exact: true }).waitFor({ state: 'visible', timeout: 5000 });
+  await check();
+}
+
+export async function readVisibleReferenceSnapshot(page, options = {}) {
+  if (options.expand !== false) await expandReferencePanel(page, options);
   const scope = await referenceComposer(page);
   return scope.evaluate(scope => {
     const items = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')];
@@ -26,15 +52,16 @@ export async function clearOwnedReferenceImages(page, { isCurrent = async () => 
   let removed = 0;
   for (let attempt = 0; attempt < 120; attempt++) {
     await check();
-    const before = (await readVisibleReferenceSnapshot(page)).length;
+    const before = (await readVisibleReferenceSnapshot(page, { isCurrent })).length;
     if (!before) return { removed };
     const scope = await referenceComposer(page);
     await check();
     const clicked = await scope.evaluate(scope => {
       const items = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')];
+      const removeSelector = '[class*="remove-button-"]:not([class*="remove-button-container-"])';
       const item = items.filter(item => !items.some(other => other !== item && item.contains(other)))
-        .reverse().find(item => item.querySelector('img') && item.querySelector('[class*="remove-button-"]'));
-      const button = item?.querySelector('[class*="remove-button-"]');
+        .reverse().find(item => item.querySelector('img') && item.querySelector(removeSelector));
+      const button = item?.querySelector(removeSelector);
       if (!button) return false;
       button.click();
       return true;
@@ -45,7 +72,7 @@ export async function clearOwnedReferenceImages(page, { isCurrent = async () => 
     while (current >= before && Date.now() < deadline) {
       await check();
       await page.waitForTimeout(200);
-      current = (await readVisibleReferenceSnapshot(page)).length;
+      current = (await readVisibleReferenceSnapshot(page, { isCurrent })).length;
     }
     if (current >= before) throw new Error(`删除旧参考图后 DOM 数量仍为 ${current}`);
     removed++;
@@ -127,6 +154,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     await referenceComposer(page);
   };
   await current();
+  await expandReferencePanel(page, { isCurrent });
   if (transport === 'html-input') {
     const input = scope.locator('input[type="file"]');
     if (await input.count() !== 1) throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE: 当前编辑器没有唯一的标准文件输入，不能盲选其他编辑器');
