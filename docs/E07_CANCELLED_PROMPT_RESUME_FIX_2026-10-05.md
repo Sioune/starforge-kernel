@@ -24,6 +24,8 @@ GET/结果 POST、后台普通扫描不会因本修复自动解除取消。单�
 
 - 原取消结果读写接口、整集取消恢复、单镜范围、视频文字回收及本修复的隔离回归通过；涵盖重复请求、返回丢失、执行证据、身份错配和取消竞争。
 - 类型检查通过。
+- 完整 `npm run release:verify` 于 2026-10-05 05:35:33（北京时间）通过，运行代码提交 `0317dd3edf169f636096b2f22fd2c88c2e24a3b8`，1335 项回归全部通过；类型检查、前端构建及合同/脚本审计通过。源码指纹 `fbd4f844f3c44e8fde2fa2adfaddcaa71b01083e62fc78123669b7f9e86dd9e0`（448 文件）。日志 `C:\Users\赵元章\AppData\Local\Temp\starforge-e07-release-verify-20261005.log`。
+- 随后的文档补充只更新当前生产基线与验证记录，运行代码不变。正式发布须按手册对最终发布提交重新验证，不把旧 manifest 改写为新提交的证明。
 - `node scripts/validate-e07-cancelled-prompts.mjs C:/Starforge/shared/data/kernel.sqlite`：生产只读备份，设置独立 KERNEL_DATA_DIR 后才导入 Kernel；禁止供应商网络访问。
 - 真实副本 SH001/SH004 精确续跑均只生成一条新 TEXT 排队记录；旧 jobs、全部资产/分镜/资产条目、其他镜头与其他剧集检查点逐行不变。
 - 副本证据：`C:\Users\赵元章\AppData\Local\Temp\starforge-e07-prompt-resume-XmuZ6y\evidence.json`。
@@ -31,6 +33,8 @@ GET/结果 POST、后台普通扫描不会因本修复自动解除取消。单�
 
 ## 发布与实际恢复
 
-当前候选同时含交接中尚未发布的资产 AI 设定前置和母版时间基准修复，不能未说明地混入生产。按照 PRODUCTION_DEPLOYMENT.md / SERVICE_LIVENESS.md 固定候选、完整 release verification、独立 release、数据库/配置/保活/外置脚本备份、关闭三个开关、维护停机和只读验收。
+2026-10-05 05:26（北京时间）重新核对发现，交接后生产已发布资产 AI 设定前置和母版时间基准两项修复：current 指向 `asset-brief-master-20261005-release`，提交 `20524847512e925fa262a1e741e310afe12d53ea`。发布记录为 `C:\Starforge\shared\backups\asset-master-2052484\RELEASE.md`。这替代交接时两项尚未发布的状态；生产 E07 原任务仍停在上述错误，未被本轮续跑。
+
+逐文件比对当前生产与本候选的 src/web/scripts，差异只有本次提示词续跑代码、两份验证脚本及新增回归测试。后续发布只增加本修复，不重新宣称两项旧功能是本次新上线内容。按照 PRODUCTION_DEPLOYMENT.md / SERVICE_LIVENESS.md 固定候选、完整 release verification、独立 release、数据库/配置/保活/外置脚本备份、关闭三个开关、维护停机和只读验收。
 
 生产应用修复后，只在明确授权下对当前 E07 两个原 attention 节点调用精确单镜续跑；先重新读取 run/checkpoint/updatedAt，禁止复用本文的旧更新时间。保留其他待处理镜、其他剧集和已有平台提交。E07 尚有资产依赖阻断，应单独处理，不能批量恢复历史流水线。
