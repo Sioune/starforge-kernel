@@ -42,7 +42,7 @@ export function recordMountedStoryEvidence(input: AssetDiscoveryInput, proposal:
   const shot = getShot(input.shotId);
   if (!shot || confirmedAssetStory(shot) !== input.confirmed
     || assetDiscoveryInput(input.shotId, input.trigger, input.purpose, input.formal?.candidate.id,
-      input.formal?.visualAvailable).inputSignature !== input.inputSignature)
+      input.formal?.visualAvailable, input.mountedTargetIds).inputSignature !== input.inputSignature)
     throw new Error("确认剧情或实体来源已变化，旧出场核验不得写入");
   const approval = { signature: sourceSignature(shot.id), input, proposal, auditJobId };
   approvedItemIds(shot.id, approval);

@@ -281,6 +281,7 @@ type PipelineState = {
     appearance?: { context: PropAppearanceContext; plan?: PropAppearancePlan; proposalJobId?: string };
     outputRepair?: AssetOutputRepair };
   mountedEvidenceScopeUpgrade?: { fromJobId: string; toJobId: string; upgradedAt: string };
+  assetDiscoveryScopeRepair?: { fromJobId: string; fromInputSignature: string; inputSignature: string; upgradedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
   keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
@@ -611,6 +612,22 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     // Completed/failed work is reconsidered only after a real input/output change, not every tick.
     const removedResult = current.status === "completed" && !actualVideo;
     if ((actualVideo && current.status !== "completed") || gateReleased || changedBlockedInput || removedResult) {
+      if (changedBlockedInput && childState.assetDiscovery && !actualVideo && !gateReleased && !removedResult) {
+        // Shared asset approval may wake a failed text checkpoint. Its original
+        // discovery receipt still belongs to the stage; clearing only the job
+        // pointer leaves a dangling checkpoint and falsely resolves its outage.
+        const execution = current.active_job_id ? getJobExecution(current.active_job_id) : undefined;
+        const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+        if (execution?.job.capability === "text" && execution.job.targetType === "shot" && execution.job.targetId === shot.id
+          && execution.job.status !== "cancelled" && childState.assetDiscovery.input.shotId === shot.id
+          && owner?.pipelineId === parent.id && owner.runId === parent.run_id && owner.shotNodeId === current.id) {
+          const nextState = { ...childState, activeRecoveryKey: undefined };
+          delete nextState.blockedInputSignature;
+          updatePipeline(current, { status: "running", state: nextState, error: null, finishedAt: null,
+            message: `${shot.code} 实际依赖已变化，保留原资产文字回执继续核对；不清任务指针或提前记成功` });
+        }
+        continue;
+      }
       const nextState = clearActiveState(current, childState);
       delete nextState.blockedInputSignature; delete nextState.dependencyWait;
       nextState.recoveryIssues = Object.fromEntries(Object.entries(nextState.recoveryIssues ?? {}).map(([key, issue]) => [key,
@@ -1984,8 +2001,8 @@ function routeMountedDependency(row: PipelineRow, config: EpisodePipelineConfig,
     return true;
   }
   if (action === "inventory") {
-    startRuntimeAssetDiscovery(row, config, shot,
-      "已挂载参考未就绪且剧情称呼待核，自动核验本镜出场对应；通过后准备原资产并继续原检查点", "inventory");
+    startRuntimeAssetDiscovery(row, config, shot, MOUNTED_DEPENDENCY_TRIGGER,
+      assetCoverageBasis(shot.id) === "current" ? "mounted" : "inventory");
     return true;
   }
   if (action === "unavailable") throw new PipelineApiError("ASSET_REFERENCE_UNAVAILABLE",
@@ -2022,9 +2039,40 @@ function startMountedIdentityInventory(row: PipelineRow, config: EpisodePipeline
   return true;
 }
 
-function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot, trigger: string, purpose: "repair" | "inventory" = "repair", candidateAssetId?: string): void {
+const MOUNTED_DEPENDENCY_TRIGGER = "已挂载参考未就绪且剧情称呼待核，自动核验本镜出场对应；通过后准备原资产并继续原检查点";
+function mountedStoryTargets(shot: Shot): string[] {
+  return [...new Set(listShotAssetRefs(shot.id).filter(ref =>
+    propAssetPreparationIssue(ref.itemId, new Set([shot.id]))?.code === "PROP_STORY_INTRODUCTION_UNCONFIRMED")
+    .map(ref => ref.itemId))].sort();
+}
+/** The previous dependency route accidentally expanded a valid inventory into
+ * a new whole-shot plan. Correct only that owned, settled machine checkpoint. */
+function mountedScopeRepairJobId(row: PipelineRow): string | undefined {
+  const pending = pipelineState(row).assetDiscovery;
+  if (!pending || pending.input.purpose !== "inventory" || pending.input.trigger !== MOUNTED_DEPENDENCY_TRIGGER
+    || pending.proposal || pending.reconciliation || pending.appearance
+    || !["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "write-video-prompts", "generate-videos"].includes(row.stage)) return;
+  const jobId = row.active_job_id ?? pending.invalidJobId ?? pending.outputRepair?.sourceJobId;
+  const shot = getShot(pending.input.shotId), execution = jobId ? getJobExecution(jobId) : undefined;
+  if (!shot || !execution || execution.job.status !== "succeeded" || execution.job.capability !== "text"
+    || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
+    || assetCoverageBasis(shot.id) !== "current" || inspectPropContinuity(shot.id).length
+    || !mountedStoryTargets(shot).length) return;
+  if (!row.active_job_id && get<{ n: number }>(`SELECT COUNT(*) n FROM jobs WHERE target_type='shot' AND target_id=?
+    AND capability='text' AND status IN ('queued','running') AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=?
+    AND json_extract(input_json,'$.options.pipelineOwner.runId')=?`, shot.id, row.parent_pipeline_id ?? row.id, row.run_id)?.n) return;
+  const owner = execution.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  const current = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose);
+  return owner?.pipelineId === (row.parent_pipeline_id ?? row.id) && owner.runId === row.run_id
+    && owner.shotNodeId === (row.scope_shot_id ? row.id : undefined)
+    && current.inputSignature === pending.input.inputSignature
+    && Boolean(assetDiscoveryReceiptInput(execution.request, current)) ? jobId : undefined;
+}
+
+function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot, trigger: string, purpose: "repair" | "inventory" | "mounted" = "repair", candidateAssetId?: string): void {
   assertPipelineTextRoute(config);
-  const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, getProfile(config.textProfileId)?.adapter === "codex-agent");
+  const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, getProfile(config.textProfileId)?.adapter === "codex-agent",
+    purpose === "mounted" ? mountedStoryTargets(shot) : undefined);
   const lineage = `asset-discovery:${row.run_id}:${shot.id}:`;
   // Permanent idempotency also finds cancelled jobs. A→B→A route changes, or
   // changing a shot away and back, must not reconnect an invalidated request.
@@ -2038,7 +2086,8 @@ function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineCon
   if (!originalInput) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产清点原请求与当前确认分镜不匹配；没有重复提交或套用其他结果", false);
   updatePipeline(row, { activeJobId: created.job.id, state: { ...clearActiveState(row, pipelineState(row)),
     activeAction: "asset-discovery", activeTargetId: shot.id, assetDiscovery: { input: originalInput } },
-    message: `${shot.code} 正在按确认剧情重新发现缺失实体并核对已有草稿；先核验来源，不提交分镜付费生成` });
+    message: purpose === "mounted" ? `${shot.code} 正在核验原挂载的剧情短称；保留有效清点，不扩大补建或改稿`
+      : `${shot.code} 正在按确认剧情重新发现缺失实体并核对已有草稿；先核验来源，不提交分镜付费生成` });
 }
 
 function startPropAppearance(row: PipelineRow, config: EpisodePipelineConfig, shots: Shot[]): boolean {
@@ -2083,7 +2132,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     clear("缺资产分析已被删除分镜或人工优选替代，旧结果不再写入"); return;
   }
   const currentInput = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
-    pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable);
+    pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
   if (currentInput.inputSignature !== pending.input.inputSignature
     || (pending.reconciliation && !mountedReconciliationCurrent(pending.reconciliation.context))
     || (pending.appearance && !propAppearanceCurrent(pending.appearance.context))
@@ -2115,6 +2164,20 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   }
   if (execution.job.status !== "succeeded") throw new PipelineApiError(execution.job.error?.code ?? "ASSET_DISCOVERY_FAILED",
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
+  if (pending.input.purpose === "mounted" && assetCoverageBasis(shot.id) !== "current") {
+    clear("原完整清点依据已变化，局部挂载核验不计完整覆盖；下一轮重新清点当前确认剧情"); return;
+  }
+  if (mountedScopeRepairJobId(row)) {
+    const fromInputSignature = pending.input.inputSignature;
+    updatePipeline(row, { state: { ...state, activeRecoveryKey: undefined } });
+    row = reloadPipeline(row)!;
+    startRuntimeAssetDiscovery(row, pipelineConfig(row), shot, MOUNTED_DEPENDENCY_TRIGGER, "mounted");
+    const fresh = reloadPipeline(row)!;
+    updatePipeline(fresh, { state: { ...pipelineState(fresh), assetDiscoveryScopeRepair: {
+      fromJobId: execution.job.id, fromInputSignature, inputSignature: pipelineState(fresh).assetDiscovery!.input.inputSignature,
+      upgradedAt: nowIso() } }, message: `${shot.code} 原完整清点仍有效，名称核验已收回原挂载范围；旧报告保留，不新增实体或清空预算` });
+    return;
+  }
   const receiptRequest = assetOutputBaseRequest(execution.request);
   if (!receiptRequest) throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产报告修复回执的原请求或诊断封装不匹配，保留原检查点", false);
   if (!pending.proposal && !pending.reconciliation && !pending.appearance) {
@@ -2416,7 +2479,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     return;
   }
   if (report.decision === "covered") {
-    const context = mountedReconciliationContext(shot.id, report, pending.proposalJobId ?? execution.job.id);
+    const context = pending.input.purpose === "mounted" ? undefined
+      : mountedReconciliationContext(shot.id, report, pending.proposalJobId ?? execution.job.id);
     if (context) {
       const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
         request: mountedReconciliationRequest(context),
@@ -2431,9 +2495,19 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       // Approval progress may change currentInput's readiness/library status,
       // but the independent receipt belongs to its immutable original request.
       recordMountedStoryEvidence(pending.input, report, execution.job.id);
-    recordAssetCoverageBasis(shot.id, `inventory:${execution.job.id}`);
+    if (pending.input.purpose !== "mounted") recordAssetCoverageBasis(shot.id, `inventory:${execution.job.id}`);
+    const scopeRepair = state.assetDiscoveryScopeRepair;
+    if (pending.input.purpose === "mounted" && pending.proposal && scopeRepair?.inputSignature === pending.input.inputSignature) {
+      state = { ...state, recoveryIssues: Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
+        issue.runId === row.run_id && issue.inputVersion === scopeRepair.fromInputSignature
+          && issue.code === "ASSET_DISCOVERY_INVALID" && issue.status !== "resolved"
+          ? { ...issue, status: "resolved", nextCheckAt: undefined, resolvedAt: nowIso(),
+            resolutionEvidence: "original-analysis-recovered", resolutionJobId: execution.job.id } : issue])) };
+    }
     updatePipeline(row, { activeJobId: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined,
-      assetDiscoveryReports: reports }, message: `${shot.code} 已按最新确认剧情清点，必要实体均已挂载；下一步仍核对实际资产就绪，不重复分析同一版输入` });
+      assetDiscoveryReports: reports }, message: pending.input.purpose === "mounted"
+        ? `${shot.code} 原挂载剧情短称已独立核验，继续原资产准备；未重新认证完整覆盖或批准图片`
+        : `${shot.code} 已按最新确认剧情清点，必要实体均已挂载；下一步仍核对实际资产就绪，不重复分析同一版输入` });
     // A full inventory can cover the visible story yet leave unrelated/ambiguous
     // drafts mounted. Reconsuming that same successful receipt cannot prove their
     // use and was an endless running loop. Do not invent aliases or approve them.
@@ -4821,7 +4895,7 @@ function restoreAssetDiscoveryConfigurationForResume(row: PipelineRow, state: Pi
     || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
     || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)) return state;
   const current = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
-    pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable);
+    pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
   if (current.inputSignature !== pending.input.inputSignature
     || (pending.reconciliation && !mountedReconciliationCurrent(pending.reconciliation.context))
     || (pending.appearance && !propAppearanceCurrent(pending.appearance.context))) return state;
@@ -5569,7 +5643,7 @@ function reconcileAvailableCheckpointEvidence(row: PipelineRow): PipelineRow {
     && active?.job.status === "succeeded" && active.job.output?.kind === "text") {
     const pending = state.assetDiscovery;
     const current = assetDiscoveryInput(pending.input.shotId, pending.input.trigger, pending.input.purpose,
-      pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable);
+      pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
     if (current.inputSignature === pending.input.inputSignature) {
       try {
         parseAssetDiscovery(active.job.output.text ?? "", current, true);
@@ -5967,6 +6041,18 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
     const live = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", parent.id);
     if (!live || live.run_id !== parent.run_id || live.status !== parent.status || live.state_json !== parent.state_json) continue;
     const children = shotRows(parent);
+    const scoped = (children.length ? children : [parent]).filter(row =>
+      ["running", "attention"].includes(row.status) && !pipelineLaneById.has(row.id)
+      && (!row.scope_shot_id || shotResumeScopeAllows(pipelineState(parent), parent.run_id, row.id))
+      && (row.status === "running" || ["ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", "ASSET_DISCOVERY_JOB_MISSING"]
+        .includes(fromJson<{ code?: string }>(row.error_json, {}).code ?? ""))
+      && mountedScopeRepairJobId(row));
+    if (scoped.length && children.length && parent.status === "attention") updatePipeline(parent,
+      { status: "running", error: null, finishedAt: null, message: "原资产覆盖有效，自动修正补资产核验的扩大范围，随后继续原检查点" });
+    for (const row of scoped) updatePipeline(row, { status: "running", error: null, finishedAt: null,
+      activeJobId: mountedScopeRepairJobId(row),
+      state: { ...pipelineState(row), activeRecoveryKey: undefined },
+      message: "名称核验返回原挂载范围；旧报告和修复次数保留，尚未计为核验通过" });
     const repairs = (children.length ? children : [parent]).flatMap(row => {
       if (pipelineLaneById.has(row.id) || (row.scope_shot_id && !shotResumeScopeAllows(pipelineState(parent), row.run_id, row.id))) return [];
       const repair = legacyEvidenceRecovery(row);

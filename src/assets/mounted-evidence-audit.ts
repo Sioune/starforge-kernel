@@ -6,6 +6,7 @@ import { parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryRepor
 /** Separate text receipt for current-shot canonical names quoted as short mentions.
  * No aliases or story edits are applied. Only already mounted inventory is eligible. */
 export function needsMountedEvidenceAudit(input: AssetDiscoveryInput, report: AssetDiscoveryReport): boolean {
+  if (input.purpose === "mounted" && report.decision === "covered") return true;
   let visible: string[] = [];
   try {
     const story = JSON.parse(input.confirmed) as { description?: unknown; narrative?: {
@@ -25,7 +26,7 @@ export function needsMountedEvidenceAudit(input: AssetDiscoveryInput, report: As
     // full inventory may identify the on-screen "thick ledger" from context,
     // but that mapping still needs an independent receipt before preparation.
     // Otherwise covered is repeatedly reconsumed while the prop gate rejects it.
-    return input.purpose === "inventory" && report.decision === "covered" && entity.kind === "prop"
+    return ["inventory", "mounted"].includes(input.purpose ?? "") && report.decision === "covered" && entity.kind === "prop"
       && !visible.some(text => names.some(name => text.includes(name)));
   });
 }

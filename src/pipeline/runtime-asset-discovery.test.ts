@@ -119,6 +119,7 @@ for (const stage of ["prepare-assets", "write-keyframe-prompts", "generate-keyfr
       await step(); let row = checkpoint(f.episode.id);
       assert.equal(row.status, "running"); assert.equal(row.stage, stage);
       assert.equal(row.state.activeAction, "asset-discovery");
+      assert.equal(row.state.assetDiscovery.input.purpose, "mounted");
       const inventoryId = row.active_job_id;
       finish(inventoryId, { decision: "covered", reason: "两件原道具以本镜短称出场，已挂载但图片待准备", corrections: [],
         entities: items.map(item => ({ kind: "prop", name: item.entityName, quote: first, visual: "原书案上独立纸质物件", reason: "本镜实际可见" })) });
@@ -160,6 +161,132 @@ for (const stage of ["prepare-assets", "write-keyframe-prompts", "generate-keyfr
     } finally {globalThis.fetch=original;}
   });
 }
+
+function mountedScopeFixture() {
+  const f = fixture("空景"), first = "书案上，信与按年份排列的记录摊开，木盒和房门留在原位。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+  const items = ["第一封神秘来信", "十年密档"].map((entityName, index) => {
+    const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: `BOUNDED${index}`, entityName,
+      itemType: "prop-master", title: entityName });
+    addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); return item;
+  });
+  recordAssetCoverageBasis(f.shot.id, "inventory:original-complete");
+  const proposal = { decision: "covered", reason: "只核验原挂载，固定陈设不扩大补建", corrections: [],
+    entities: items.map(item => ({ kind: "prop", name: item.entityName, quote: first, visual: "原纸质道具", reason: "本镜实际可见" })) };
+  return { ...f, first, items, proposal };
+}
+
+test("有效完整清点后的挂载用途核验拒绝新增实体，不改原完整覆盖，必须独立核验", async () => {
+  const f = mountedScopeFixture(); await step(); let row = checkpoint(f.episode.id);
+  const input = row.state.assetDiscovery.input;
+  const coverage = get<any>("SELECT * FROM shot_asset_coverage WHERE shot_id=?", f.shot.id);
+  assert.equal(input.purpose, "mounted"); assert.deepEqual(input.mountedTargetIds, f.items.map(item => item.id).sort());
+  assert.deepEqual(codexOutputSchemaIssues(requestOf(row.active_job_id).options.codexOutputSchema), []);
+  const expanded = { ...f.proposal, entities: [...f.proposal.entities, { kind: "prop", name: "木盒", quote: f.first,
+    visual: "可见木盒", reason: "额外陈设" }] };
+  assert.throws(() => parseAssetDiscovery(toJson(expanded), input, true), /指定挂载名单/);
+  assert.throws(() => parseAssetDiscovery(toJson({ ...f.proposal, decision: "mount" }), input, true), /不能扩展/);
+  assert.throws(() => parseAssetDiscovery(toJson({ ...f.proposal, entities: [] }), input, true), /指定挂载名单/);
+  assert.throws(() => parseAssetDiscovery(toJson(f.proposal), input), /逐字出场/);
+  const original = row.active_job_id; finish(original, f.proposal); await step(); row = checkpoint(f.episode.id);
+  assert.equal(requestOf(row.active_job_id).options.taskRole, "mounted-asset-evidence-audit");
+  for (const item of f.items) assert.equal(mountedPropIntroductionApproved(f.shot.id, item.id), false);
+  finish(row.active_job_id, { approved: true, reason: "信和记录对应指定两个原挂载", checks:
+    f.items.map(item => ({ kind: "prop", name: item.entityName, valid: true, evidence: f.first })) });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "running"); assert.equal(row.state.assetDiscovery, undefined);
+  for (const item of f.items) assert.equal(mountedPropIntroductionApproved(f.shot.id, item.id), true);
+  assert.deepEqual(get<any>("SELECT * FROM shot_asset_coverage WHERE shot_id=?", f.shot.id), coverage,
+    "局部核验不能重新认证完整清点");
+  assert.equal(listShotAssetRefs(f.shot.id).length, 2); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
+for (const status of ["running", "attention", "detached", "foreign", "cancelled-receipt", "paused", "cancelled"]) test(`旧补资产扩大范围 ${status} 只纠正原自动范围，派发不算恢复成功`, async () => {
+  const f = mountedScopeFixture(); await step(); let row = checkpoint(f.episode.id);
+  run("UPDATE jobs SET status='cancelled' WHERE id=?", row.active_job_id); // Fixture represents a pre-scope-release checkpoint.
+  const input = assetDiscoveryInput(f.shot.id, row.state.assetDiscovery.input.trigger, "inventory");
+  const legacy = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local",
+    request: { ...assetDiscoveryRequest(input), options: { ...assetDiscoveryRequest(input).options,
+      pipelineOwner: { pipelineId: row.parent_pipeline_id, runId: row.run_id, shotNodeId: row.id } } },
+    idempotencyKey: `legacy-expanded:${f.shot.id}` }); assert.ok(legacy.ok);
+  finish(legacy.job.id, { ...f.proposal, decision: "mount" });
+  const key = "generate-keyframes:asset-discovery:" + f.shot.id;
+  const issue = { key, runId: row.run_id, inputVersion: input.inputSignature, code: "ASSET_DISCOVERY_INVALID",
+    message: "旧完整报告把短称挂载问题扩大成新挂载", category: "technical", action: "poll-original", status: "waiting_provider",
+    attempts: { technical: 3, content: 1, paid: 0 }, firstSeenAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    nextCheckAt: "2099-01-01T00:00:00Z" };
+  const detached = ["detached", "foreign", "cancelled-receipt"].includes(status);
+  const savedStatus = detached ? "attention" : status;
+  if (status === "foreign") {
+    const request = requestOf(legacy.job.id); request.options.pipelineOwner.runId = "another-run";
+    run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), legacy.job.id);
+  }
+  if (status === "cancelled-receipt") run("UPDATE jobs SET status='cancelled' WHERE id=?", legacy.job.id);
+  run(`UPDATE ${row.table} SET status=?,stage='generate-keyframes',active_job_id=?,state_json=?,error_json=? WHERE id=?`, savedStatus,
+    detached ? null : legacy.job.id, toJson({ activeAction: "asset-discovery", activeTargetId: f.shot.id, assetDiscovery: { input, invalidJobId: legacy.job.id },
+      activeRecoveryKey: key, recoveryIssues: { [key]: issue } }),
+    toJson({ code: detached ? "ASSET_DISCOVERY_JOB_MISSING" : "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", message: issue.message }), row.id);
+  run("UPDATE episode_pipelines SET status=? WHERE id=?", savedStatus, row.parent_pipeline_id);
+  await step(); row = checkpoint(f.episode.id);
+  if (["foreign", "cancelled-receipt"].includes(status)) {
+    assert.equal(row.status, "attention"); assert.equal(row.active_job_id, null);
+    assert.equal(row.state.assetDiscoveryScopeRepair, undefined); assert.deepEqual(row.state.recoveryIssues[key], issue); return;
+  }
+  if (["paused", "cancelled"].includes(status)) {
+    assert.equal(row.status, status); assert.equal(row.active_job_id, legacy.job.id); assert.deepEqual(row.state.recoveryIssues[key], issue); return;
+  }
+  assert.equal(row.status, "running"); assert.equal(row.state.assetDiscovery.input.purpose, "mounted");
+  assert.equal(row.state.assetDiscoveryScopeRepair.fromJobId, legacy.job.id);
+  assert.deepEqual(row.state.recoveryIssues[key], issue, "新派发不能把旧技术故障记成成功或清预算");
+  finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id);
+  const auditId = row.active_job_id;
+  finish(auditId, { approved: true, reason: "按当前剧情独立核验原指定物件", checks:
+    f.items.map(item => ({ kind: "prop", name: item.entityName, valid: true, evidence: f.first })) });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.state.recoveryIssues[key].status, "resolved"); assert.equal(row.state.recoveryIssues[key].resolutionJobId, auditId);
+  assert.deepEqual(row.state.recoveryIssues[key].attempts, issue.attempts);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 2); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+});
+
+test("局部挂载核验期间确认剧情变化不能认证完整覆盖或应用迟到核验", async () => {
+  const f = mountedScopeFixture(); await step(); let row = checkpoint(f.episode.id);
+  const original = row.active_job_id;
+  finish(original, f.proposal); await step(); row = checkpoint(f.episode.id); const auditId = row.active_job_id;
+  finish(auditId, { approved: true, reason: "原输入物件成立", checks:
+    f.items.map(item => ({ kind: "prop", name: item.entityName, valid: true, evidence: f.first })) });
+  const changed = "房门关闭，人物离开，纸页不再可见。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", changed, toJson({ firstFrame: changed, lastFrame: changed }), f.shot.id);
+  await step(); assert.equal(assetCoverageBasis(f.shot.id), "stale");
+  for (const item of f.items) assert.equal(mountedPropIntroductionApproved(f.shot.id, item.id), false);
+  assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
+
+test("局部挂载核验期间共享资产就绪保留原文字回执，未通过的报告不因唤醒记成功", async () => {
+  const f = mountedScopeFixture(); await step(); let row = checkpoint(f.episode.id);
+  const original = row.active_job_id, input = row.state.assetDiscovery.input;
+  finish(original, { ...f.proposal, entities: [] }); // An actual invalid successful text receipt remains immutable.
+  const key = `generate-keyframes:asset-discovery:${f.shot.id}`;
+  const issue = { key, runId: row.run_id, inputVersion: input.inputSignature, code: "ASSET_DISCOVERY_INVALID",
+    message: "原指定名单遗漏", category: "technical", action: "poll-original", status: "waiting_provider",
+    attempts: { technical: 3, content: 0, paid: 0 }, firstSeenAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
+    nextCheckAt: "2099-01-01T00:00:00Z" };
+  run(`UPDATE ${row.table} SET status='attention',stage='generate-keyframes',state_json=?,error_json=? WHERE id=?`,
+    toJson({ activeAction: "asset-discovery", activeTargetId: f.shot.id, assetDiscovery: { input, invalidJobId: original },
+      blockedInputSignature: "original-signature-before-shared-reference-ready", activeRecoveryKey: key, recoveryIssues: { [key]: issue } }),
+    toJson({ code: "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", message: issue.message }), row.id);
+  run("UPDATE episode_pipelines SET status='attention' WHERE id=?", row.parent_pipeline_id);
+  const item = f.items[0]!;
+  approveAssetDesignBrief(item.id, { prompt: "原信件形制：古代纸质，暖黄色纸面，原墨迹，不改变剧情和身份。" });
+  const path = join(directory, `${item.id}-shared-ready.png`); writeFileSync(path, "existing valid candidate");
+  const asset = createShotAsset({ dramaId: f.drama.id, shotId: f.shot.id, kind: "image", mime: "image/png", path, bytes: 24, sha256: item.id });
+  run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?", item.id, asset.id);
+  assert.equal(approveAssetItem(item.id, asset.id).ok, true);
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(row.status, "running"); assert.equal(row.stage, "generate-keyframes"); assert.equal(row.active_job_id, original);
+  assert.equal(row.state.assetDiscovery.input.purpose, "mounted"); assert.deepEqual(row.state.recoveryIssues[key], issue);
+  assert.equal(count(f.shot.id), 1); assert.equal(mountedPropIntroductionApproved(f.shot.id, item.id), false);
+});
 
 for(const status of ["attention","paused","cancelled"])test(`旧缺资产 ${status} 按保存自动意图接回且保护明确暂停/取消`,async()=>{
   const f=fixture("空景");
