@@ -643,10 +643,14 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
     finally { setUpscaleBusy(false); }
   };
+  const awaitingFinal = Boolean(upscale?.mode === "upscale" && upscale.upload && !upscale.finalReady
+    && subtitle?.status !== "paused" && subtitle?.status !== "cancelled");
   useEffect(() => {
-    if (!activeSubtitle) return;
-    return startPolling(loadSubtitles, 2000, false);
-  }, [assemblyId, subtitle?.id, subtitle?.status]);
+    if (!activeSubtitle && !awaitingFinal) return;
+    // The upload response can precede the pipeline's next tick/queue claim.
+    // Keep observing this handoff so the page follows the actual final render.
+    return startPolling(() => Promise.all([loadSubtitles(), loadUpscale()]), 2000, false);
+  }, [assemblyId, subtitle?.id, subtitle?.status, awaitingFinal]);
 
   const selectedIndex = clips.findIndex((clip) => clip.id === selectedId);
   const selected = clips[selectedIndex];
