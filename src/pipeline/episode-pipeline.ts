@@ -1011,7 +1011,7 @@ function keyframeExecutionRetryReady(state: PipelineState, shot: Shot): boolean 
     && canRetryKeyframeExecution(currentKeyframeRound(state, shot.id), keyframeInputSignature(shot),
       candidateId,
       review?.report.decision === "rewrite-prompt" && input?.inputSignature === review.inputSignature
-        && input?.purpose === "repair" && input.formal?.candidate.id === candidateId && input.formal.visualAvailable === true,
+        && input?.purpose === "repair" && input.formal?.candidate.id === candidateId && input.formal?.visualAvailable === true,
       state.keyframeStrategyAudits?.[shot.id]?.report));
 }
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
