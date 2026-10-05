@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, test } from "node:test";
@@ -25,6 +25,7 @@ const { assetCoverageBasis, recordAssetCoverageBasis } = await import("../assets
 const { propAssetPreparationIssue } = await import("../shots/prop-continuity.ts");
 const { inspectPropContinuity } = await import("../shots/prop-continuity.ts");
 const { mountedPropIntroductionApproved } = await import("../assets/mounted-story-evidence.ts");
+const { getKeyframeImageQc, keyframeContinuitySignature, reviewKeyframeManually } = await import("../shots/keyframe-image-qc.ts");
 const { needsMountedEvidenceAudit, mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } = await import("../assets/mounted-evidence-audit.ts");
 const { createJob } = await import("../engine/runner.ts");
 const { getProfile, upsertProfile } = await import("../providers/registry.ts");
@@ -92,6 +93,19 @@ for (const stage of ["prepare-assets", "write-keyframe-prompts", "generate-keyfr
       addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); return item;
     });
     recordAssetCoverageBasis(f.shot.id,"inventory:earlier-complete-receipt");
+    if(stage==="write-video-prompts"||stage==="generate-videos"){
+      const path=join(directory,`${f.shot.id}-manual.png`);
+      copyFileSync(new URL("../../web/public/starforge-hero.png",import.meta.url),path);
+      const image=createShotAsset({dramaId:f.drama.id,shotId:f.shot.id,kind:"image",mime:"image/png",path,bytes:100,sha256:f.shot.id});
+      const at=new Date().toISOString(),report={version:"keyframe-image-qc-v3",overall:"fail",score:40,
+        summary:"原审核误判，用户确认原画面",hardIssues:["原误判"],warnings:[],feedback:"",checkedAt:at,referenceManifest:"",
+        continuitySignature:keyframeContinuitySignature(f.shot.id,image.id)};
+      run(`INSERT INTO keyframe_image_qc (asset_id,shot_id,status,report_json,error_json,references_json,profile_id,created_at,updated_at,finished_at)
+        VALUES (?,?,?, ?,NULL,'[]','text-codex-local',?,?,?)`,image.id,f.shot.id,"failed",toJson(report),at,at,at);
+      reviewKeyframeManually(f.shot.id,image.id,{decision:"approve",reason:"用户逐格确认此原画面",confirmed:true,
+        expectedSignature:getKeyframeImageQc(image.id)!.reviewSignature});
+      assert.equal(getKeyframeImageQc(image.id)!.manualReview?.valid,true);
+    }
     run("UPDATE episode_pipelines SET stage=? WHERE episode_id=?", stage, f.episode.id);
     // Simulate a persisted checkpoint already in this phase. Lazy migration of
     // a new parent correctly chooses prepare-assets from its actual frontier.

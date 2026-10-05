@@ -2076,7 +2076,9 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   const selected = shot && usableSelectedAsset(shot.id, "image");
   const clear = (message: string) => updatePipeline(row, { activeJobId: null,
     state: { ...clearActiveState(row, state), assetDiscovery: undefined }, message });
-  if (!shot || (selected && getKeyframeImageQc(selected.id)?.manualReview?.valid)) {
+  const manualFrameSupersedesDiscovery = selected && getKeyframeImageQc(selected.id)?.manualReview?.valid
+    && ["write-keyframe-prompts", "generate-keyframes"].includes(row.stage);
+  if (!shot || manualFrameSupersedesDiscovery) {
     if (row.active_job_id) cancelQueuedJob(row.active_job_id);
     clear("缺资产分析已被删除分镜或人工优选替代，旧结果不再写入"); return;
   }
