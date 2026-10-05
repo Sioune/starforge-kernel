@@ -70,6 +70,91 @@ async function step() {
 }
 const report = (name: string, quote: string, kind = "character") => ({ decision: "mount", reason: "确认画面明确出场，需要稳定参考",
   entities: [{ name, kind, quote, reason: "本镜可见", visual: `${name}沿用确认造型，设计具体外形` }] });
+function mixedInventoryFixture() {
+  const f=fixture("空景"),first="文书库过道内，查档纸页平放在书案上。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?",first,toJson({firstFrame:first,lastFrame:first}),f.shot.id);
+  const item=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"PAPER",entityName:"书案上的调查纸页",itemType:"prop-master",title:"调查纸页"});
+  addShotAssetRef({shotId:f.shot.id,itemId:item.id});
+  const proposal={decision:"mount",reason:"调查纸页以短称出场，新增实际可见地点",corrections:[],entities:[
+    {kind:"prop",name:item.entityName,quote:"查档纸页平放在书案上",visual:"沿用原纸页形制",reason:"原挂载物件的短称"},
+    {kind:"location",name:"文书库过道",quote:"文书库过道内",visual:"宫中文书库的过道",reason:"确认画面实际可见且未挂载"}]};
+  return {...f,item,first,proposal};
+}
+test("混合完整清点的原挂载短称只能提案，须匹配独立回执才补新实体",()=>{
+  const f=mixedInventoryFixture(),input=assetDiscoveryInput(f.shot.id,"完整清点","inventory");
+  const parsed=parseAssetDiscovery(toJson(f.proposal),input,true);
+  assert.throws(()=>parseAssetDiscovery(toJson(f.proposal),input),/逐字出场依据/);
+  assert.equal(assetDiscoveryPlan(input,parsed).ok,false);
+  const request=mountedEvidenceAuditRequest(input,parsed),job=createJob({capability:"text",targetType:"shot",targetId:f.shot.id,profileId:"text-codex-local",request});
+  assert.ok(job.ok);
+  assert.ok(!request.prompt.includes('"name":"文书库过道","quote"'),"独立检查名单仅含原挂载短称");
+  finish(job.job.id,{approved:true,reason:"可见查档纸页与原挂载纸页用途和位置对应",checks:[{kind:"prop",name:f.item.entityName,valid:true,evidence:f.first}]});
+  const plan=assetDiscoveryPlan(input,parsed,undefined,job.job.id);assert.ok(plan.ok);
+  assert.equal(plan.plan.newEntities.length,1);assert.equal(plan.plan.newEntities[0]!.name,"文书库过道");
+  assert.ok(plan.plan.shots[0]!.entities.some(e=>e.matchedItemId===f.item.id&&!e.needsCreate));
+  assert.equal(count(f.shot.id,"image"),0);assert.equal(listAssetItems({dramaId:f.drama.id}).length,1);
+});
+for(const bad of ["unmounted","dialogue-only","unknown-quote","foreign-receipt","tampered-inventory"]) test(`混合完整清点不能绕过原挂载来源或独立回执：${bad}`,()=>{
+  const f=mixedInventoryFixture(),input=assetDiscoveryInput(f.shot.id,"完整清点","inventory");
+  if(bad==="unmounted")input.mounted=[];
+  if(bad==="dialogue-only") {input.confirmed=toJson({narrative:{firstFrame:"空景",lastFrame:"空景",dialogue:[{line:"查档纸页平放在书案上"}]}});}
+  if(bad==="unknown-quote")f.proposal.entities[0]!.quote="另一张纸正在燃烧";
+  if(!["foreign-receipt","tampered-inventory"].includes(bad))assert.throws(()=>parseAssetDiscovery(toJson(f.proposal),input,true),/逐字出场依据/);
+  else {
+    const parsed=parseAssetDiscovery(toJson(f.proposal),input,true),other=createShot({episodeId:f.episode.id,code:"SH002",title:"外来",prompt:f.first});
+    const job=createJob({capability:"text",targetType:"shot",targetId:bad==="foreign-receipt"?other.id:f.shot.id,profileId:"text-codex-local",request:mountedEvidenceAuditRequest(input,parsed)});assert.ok(job.ok);
+    finish(job.job.id,{approved:true,reason:"外来回执",checks:[{kind:"prop",name:f.item.entityName,valid:true,evidence:f.first}]});
+    if(bad==="tampered-inventory")parsed.entities[1]!.visual+="；改动原完整提案";
+    assert.equal(assetDiscoveryPlan(input,parsed,undefined,job.job.id).ok,false);
+  }
+  assert.equal(listAssetItems({dramaId:f.drama.id}).length,1);assert.equal(count(f.shot.id,"image"),0);
+});
+for(const disposition of ["approved","denied","paused","cancelled","foreign-owner","changed-story"]) test(`旧混合清点耗尽保留原回执与预算，仅独立通过后继续：${disposition}`,async()=>{
+  await step();const f=mixedInventoryFixture();await step();await step();
+  let row=checkpoint(f.episode.id);assert.equal(row.state.assetDiscovery?.input.purpose,"inventory");
+  const input=row.state.assetDiscovery.input;
+  // Establish a real exhausted legacy checkpoint through the same bounded output
+  // repair path, including its actual blocked signature and immutable envelopes.
+  const invalid={...f.proposal,entities:f.proposal.entities.map((e,i)=>i?e:{...e,quote:"非确认剧情引文"})};
+  for(let i=0;i<=3;i++) {
+    finish(row.active_job_id,invalid);await step();row=checkpoint(f.episode.id);
+    if(i<3){due(row);await step();row=checkpoint(f.episode.id);}
+  }
+  assert.equal(row.status,"attention");const originalJobId=row.active_job_id,key=`generate-keyframes:${f.shot.id}:blocked`;
+  // Seed the valid historical output previously rejected by the old decoder.
+  finish(originalJobId,f.proposal);row.state.recoveryIssues[key].attempts={technical:3,content:2,paid:1};
+  row.state.keyframeRemediationAttempts={[f.shot.id]:{inputSignature:keyframeInputSignature(getShot(f.shot.id)!),attempts:2}};
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`,toJson(row.state),row.id);
+  if(disposition==="paused")pauseEpisodePipeline(f.episode.id);
+  if(disposition==="cancelled")cancelEpisodePipeline(f.episode.id);
+  if(disposition==="foreign-owner") {
+    const request=JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?",originalJobId)!.input_json);
+    request.options.pipelineOwner.runId="another-run";run("UPDATE jobs SET input_json=? WHERE id=?",toJson(request),originalJobId);
+  }
+  if(disposition==="changed-story")run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?","纸页已消失",toJson({firstFrame:"空景",lastFrame:"空景"}),f.shot.id);
+  const textBefore=count(f.shot.id);await step();await step();row=checkpoint(f.episode.id);
+  if(!["approved","denied"].includes(disposition)) {
+    if(disposition==="changed-story") {
+      assert.ok(count(f.shot.id)<=textBefore+1,"真实改稿只能重新清点当前输入，不能执行旧挂载核验");
+      assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND json_extract(input_json,'$.options.taskRole')='mounted-asset-evidence-audit'",f.shot.id)!.n,0);
+    } else assert.equal(count(f.shot.id),textBefore);
+    assert.equal(listAssetItems({dramaId:f.drama.id}).length,1);
+    assert.notEqual(row.state.recoveryIssues[key].status,"resolved");return;
+  }
+  assert.ok(row.state.assetDiscovery.proposal);assert.equal(row.state.assetDiscoveryInventoryRecovery.fromJobId,originalJobId);
+  assert.equal(row.state.recoveryIssues[key].status,"needs_decision");
+  const auditJobId=row.active_job_id;assert.notEqual(auditJobId,originalJobId);
+  finish(auditJobId,{approved:disposition==="approved",reason:"根据确认画面核对纸页用途与对应关系",checks:[{kind:"prop",name:f.item.entityName,valid:disposition==="approved",evidence:f.first}]});
+  await step();row=checkpoint(f.episode.id);
+  assert.equal(getShot(f.shot.id)!.prompt,f.first);assert.equal(count(f.shot.id,"image"),0);assert.equal(count(f.shot.id,"video"),0);
+  assert.deepEqual(row.state.recoveryIssues[key].attempts,{technical:3,content:2,paid:1});
+  if(disposition==="approved") {
+    assert.equal(row.state.recoveryIssues[key].status,"resolved");assert.equal(row.state.recoveryIssues[key].resolutionJobId,auditJobId);
+    assert.equal(listAssetItems({dramaId:f.drama.id}).length,2);assert.ok(listShotAssetRefs(f.shot.id).some(ref=>ref.itemId===f.item.id));
+    assert.equal(getAssetItem(f.item.id)!.status,"draft");assert.equal(mountedPropIntroductionApproved(f.shot.id,f.item.id),false,"补挂不虚构当前资产批准");
+  } else {assert.notEqual(row.state.recoveryIssues[key].status,"resolved");assert.equal(listAssetItems({dramaId:f.drama.id}).length,1);}
+  assert.equal(input.inputSignature,row.state.assetDiscoveryInventoryRecovery.inputSignature);
+});
 function finish(id: string, value: unknown) {
   run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: typeof value === "string" ? value : toJson(value) }), id);
 }

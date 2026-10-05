@@ -9,6 +9,8 @@ import { episodeMountingInputSignature, planEpisodeMountingFromOutput, type Epis
 import { inspectPropContinuity } from "../shots/prop-continuity.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
+import { get, fromJson } from "../db.ts";
+import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
 import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, SCENE_BINDINGS_SCHEMA,
   assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
 import { formalCorrectionContext, formalCorrectionReferences, validateFormalCorrections, FORMAL_CORRECTIONS_SCHEMA,
@@ -192,7 +194,8 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
         // mounts an asset, or creates a global alias on its own.
         const types = entity.kind === "character" ? ["identity-face", "stage-outfit"]
           : [entity.kind === "prop" ? "prop-master" : "location-master"];
-        if (!proposeMountedEvidence || !["inventory", "mounted"].includes(input.purpose ?? "") || report.decision !== "covered"
+        if (!proposeMountedEvidence || !["inventory", "mounted"].includes(input.purpose ?? "")
+          || !(report.decision === "covered" || (input.purpose === "inventory" && report.decision === "mount"))
           || report.bindings?.length
           || input.library.some(item => item.kind === entity.kind && names.includes(item.name)
             && item.distinctFrom?.some(name => entity.quote.includes(name)))
@@ -224,14 +227,26 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
 }
 
 /** Builds only this shot's plan; no DB mutation or payment. Existing atomic mounting performs reuse/alias/variant checks again. */
-export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDiscoveryReport, bindingAuditJobId?: string):
+export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDiscoveryReport, bindingAuditJobId?: string,
+  mountedAuditJobId?: string):
   { ok: true; plan: EpisodeMountPlan } | { ok: false; code: string; message: string } {
   const latest = assetDiscoveryInput(input.shotId, input.trigger, input.purpose, input.formal?.candidate.id, input.formal?.visualAvailable, input.mountedTargetIds);
   if (latest.inputSignature !== input.inputSignature) return { ok: false, code: "ASSET_DISCOVERY_STALE", message: "确认分镜或挂载已变化，旧资产分析不再应用" };
   if (report.decision !== "mount") return { ok: false, code: "ASSET_DISCOVERY_DECISION", message: report.reason };
   // Registered aliases can change while the text model is running. Revalidate
   // against the current library without invalidating unrelated concurrent additions.
-  try { parseAssetDiscovery(JSON.stringify(report), latest); }
+  try {
+    if (mountedAuditJobId) {
+      const job = get<{status:string;target_type:string;target_id:string;capability:string;input_json:string;output_json:string}>(
+        "SELECT status,target_type,target_id,capability,input_json,output_json FROM jobs WHERE id=?",mountedAuditJobId);
+      const output = fromJson<{kind?:string;text?:string}>(job?.output_json??"{}",{});
+      if (!job || job.status!=="succeeded" || job.capability!=="text" || job.target_type!=="shot" || job.target_id!==input.shotId
+        || !mountedEvidenceAuditReceiptMatches(fromJson<WorkerRequest>(job.input_json,{prompt:""}),input,report)
+        || output.kind!=="text" || !parseMountedEvidenceAudit(output.text??"",input,report).approved)
+        throw new Error("原挂载短称没有匹配的独立成功回执");
+    }
+    parseAssetDiscovery(JSON.stringify(report), latest, Boolean(mountedAuditJobId));
+  }
   catch { return { ok: false, code: "ASSET_DISCOVERY_STALE", message: "实体来源或登记别名已变化，旧资产分析需重新核对" }; }
   const approval = report.bindings?.length && latest.scene
     ? { context: latest.scene, bindings: report.bindings, auditJobId: bindingAuditJobId ?? "" } : undefined;
