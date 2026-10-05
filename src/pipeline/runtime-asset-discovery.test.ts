@@ -573,7 +573,7 @@ for (const approved of [true, false]) test(`旧名称否决明确续跑进入新
   run("UPDATE episode_pipelines SET status='attention' WHERE episode_id=?", f.episode.id);
   resumeEpisodePipeline(f.episode.id); await step(); row = checkpoint(f.episode.id);
   assert.notEqual(row.active_job_id, originalId, "不能把旧成功否决当作新的恢复工作");
-  assert.equal(requestOf(row.active_job_id).options.assetDiscoveryPolicyVersion, 2);
+  assert.equal(requestOf(row.active_job_id).options.assetDiscoveryPolicyVersion, 3);
   assert.match(requestOf(row.active_job_id).prompt, /不要求资产主名逐字出现/);
   const proposalId = row.active_job_id; await step(); assert.equal(count(f.shot.id), 2);
   finish(proposalId, { decision: "covered", reason: "本镜已挂载纸页的身份提案，等待独立核验", entities: [
@@ -1462,6 +1462,58 @@ async function scenePipelineFixture(shortSource = false) {
     checks: [{ kind: "location", mention: "空地", valid: approved, evidence: "均在客舱中，林见星面对段魁、石砾在她侧前半步，位置关系未改变。" }] });
   return { ...f, previous, item, own, proposal, pending, audit, sourceJobId: row.active_job_id };
 }
+
+for (const outcome of ["approved", "mounted-denied", "binding-denied", "paused"] as const)
+test(`E07 双引文与已有短称恢复须两个独立回执，保留预算和原资产：${outcome}`, async () => {
+  const f=fixture("空景"),first="旧档房内，旧纸平铺长案上，青禾站在长案旁。",
+    current="承接上一镜，旧纸与旧档并列平铺长案，青禾仍站在长案旁，纸页位置未变。";
+  const previous=createShot({episodeId:f.episode.id,ord:0,code:"SH000",title:"原纸页",prompt:first,specJson:toJson({firstFrame:first,lastFrame:first})});
+  const own=()=>{const row=get<any>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?",f.shot.id);
+    return row?{...row,table:"episode_shot_pipelines",state:JSON.parse(row.state_json)}:undefined;};
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?",current,toJson({firstFrame:current,lastFrame:current,
+    sceneContinuity:{mode:"continuous",previousShotId:previous.id}}),f.shot.id);
+  const previousPath=join(directory,previous.id+".png");writeFileSync(previousPath,Buffer.from("previous selected fixture"));
+  const previousImage=createShotAsset({dramaId:f.drama.id,shotId:previous.id,kind:"image",mime:"image/png",path:previousPath,bytes:25,sha256:previous.id});
+  run("UPDATE assets SET selected=1 WHERE id=?",previousImage.id);
+  const paper=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"PAPER",entityName:"十年前旧纸片",itemType:"prop-master",title:"原旧纸"}),
+    archive=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"ARCHIVE",entityName:"十年前寺庙遇刺旧档",itemType:"prop-master",title:"原旧档"});
+  addShotAssetRef({shotId:previous.id,itemId:paper.id});addShotAssetRef({shotId:f.shot.id,itemId:archive.id});
+  for(let i=0;i<5;i++){await step();run("UPDATE episode_shot_pipelines SET status='paused' WHERE scope_shot_id=?",previous.id);
+    if(own()?.active_job_id)break;}
+  let row=own()!,sourceId=row.active_job_id;assert.ok(sourceId,toJson({status:row.status,stage:row.stage,message:row.message,state:row.state}));
+  const proposal={decision:"covered",reason:"原道具可沿用，但本镜仍需复用挂载",corrections:[],entities:[
+    {kind:"prop",name:paper.entityName,quote:current,visual:"沿用原纸片",reason:"承接长案纸页"},
+    {kind:"prop",name:archive.entityName,quote:current,visual:"沿用原旧档",reason:"本镜可见旧档"}],
+    bindings:[{kind:"prop",mention:paper.entityName,itemIds:[paper.id],sourceQuote:`本镜：「${current}」；上一镜：「${first}」`,reason:"同一长案纸片"}]};
+  finish(sourceId,proposal);
+  const legacy=assetDiscoveryRequest(row.state.assetDiscovery.input,2),original=requestOf(sourceId);
+  run("UPDATE jobs SET input_json=? WHERE id=?",toJson({...original,...legacy,options:{...original.options,...legacy.options}}),sourceId);
+  const {planRecoveryIssue}=await import("./recovery-policy.ts");
+  const key=`generate-keyframes:${f.shot.id}:blocked`,issue=planRecoveryIssue({key,runId:row.run_id,inputVersion:"original-block",
+    code:"ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED",message:"没有两镜确认剧情的逐字来源",retryable:false});
+  issue.attempts={technical:3,content:2,paid:1};
+  row.state.recoveryIssues={[key]:issue};row.state.blockedInputSignature="original-block";
+  run(`UPDATE ${row.table} SET status='attention',state_json=?,error_json=? WHERE id=?`,toJson(row.state),toJson({code:issue.code,message:issue.message}),row.id);
+  if(outcome==="paused")pauseEpisodePipeline(f.episode.id);
+  await step();await step();row=own()!;
+  if(outcome==="paused"){assert.equal(count(f.shot.id),1);assert.equal(listShotAssetRefs(f.shot.id).length,1);return;}
+  assert.equal(requestOf(row.active_job_id).options.taskRole,"mounted-asset-evidence-audit");
+  const mountedId=row.active_job_id,mountedOk=outcome!=="mounted-denied";
+  finish(mountedId,{approved:mountedOk,reason:"按本镜旧档位置核验",checks:[{kind:"prop",name:archive.entityName,valid:mountedOk,evidence:current}]});
+  await step();row=own()!;
+  if(!mountedOk){assert.equal(row.status,"attention");assert.equal(listShotAssetRefs(f.shot.id).length,1);return;}
+  assert.equal(requestOf(row.active_job_id).options.taskRole,"scene-asset-binding-audit");
+  assert.equal(row.state.assetDiscovery.mountedAuditJobId,mountedId);
+  const bindingOk=outcome==="approved";
+  finish(row.active_job_id,{approved:bindingOk,reason:"独立核对两镜长案纸页",checks:[{kind:"prop",mention:paper.entityName,valid:bindingOk,evidence:`${first}；${current}`} ]});
+  await step();row=own()!;
+  assert.equal(listAssetItems({dramaId:f.drama.id}).length,2);assert.equal(count(f.shot.id,"image"),0);assert.equal(count(f.shot.id,"video"),0);
+  assert.equal(getShot(f.shot.id)!.prompt,current);assert.deepEqual(row.state.recoveryIssues[key].attempts,{technical:3,content:2,paid:1});
+  assert.equal(get<any>("SELECT output_json FROM jobs WHERE id=?",sourceId)!.output_json,toJson({kind:"text",text:toJson(proposal)}));
+  if(bindingOk){assert.equal(listShotAssetRefs(f.shot.id).length,2);assert.ok(listShotAssetRefs(f.shot.id).some(ref=>ref.itemId===paper.id));
+    assert.equal(row.state.recoveryIssues[key].status,"resolved");assert.equal(getAssetItem(paper.id)!.status,"draft");}
+  else {assert.equal(row.status,"attention");assert.equal(listShotAssetRefs(f.shot.id).length,1);}
+});
 
 test("邻镜绑定复核格式修复仍通过原子来源闸门；只复用原 ID", async () => {
   const f = await scenePipelineFixture(); const invalidId = f.pending.active_job_id;

@@ -11,7 +11,8 @@ import type { WorkerRequest } from "../providers/types.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 import { get, fromJson } from "../db.ts";
 import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
-import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, SCENE_BINDINGS_SCHEMA,
+import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, decodeSceneQuotePair, sceneVisibleQuote,
+  SCENE_BINDINGS_SCHEMA, SCENE_BINDINGS_EVIDENCE_SCHEMA,
   assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
 import { formalCorrectionContext, formalCorrectionReferences, validateFormalCorrections, FORMAL_CORRECTIONS_SCHEMA,
   type FormalContext, type FormalCorrection } from "./formal-correction.ts";
@@ -70,7 +71,7 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
       status: item.status, itemType: item.itemType, distinctFrom: readAssetContinuity(item.specJson).distinctFrom })) };
 }
 
-export function assetDiscoveryRequest(input: AssetDiscoveryInput, policyVersion: 1 | 2 = 2): WorkerRequest {
+export function assetDiscoveryRequest(input: AssetDiscoveryInput, policyVersion: 1 | 2 | 3 = 3): WorkerRequest {
   if (input.purpose === "mounted") {
     const names = [...new Set(input.mounted?.filter(item => input.mountedTargetIds?.includes(item.itemId)).map(item => item.name))];
     return { prompt: [
@@ -93,7 +94,7 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput, policyVersion:
     policyVersion === 1
       ? "为每个必要实体逐字引用 confirmed 中包含该实体名称（或已登记别名）的原文 quote，并说明实际出场和剧情作用。优先复用库中主名/别名，同一人物须准备面部和全身，不能凭猜测合并两个身份。"
       : "为每个必要实体逐字引用 confirmed 的实际可见原文 quote，并说明出场和剧情作用。复用已挂载实体时，不要求资产主名逐字出现：可根据位置、用途、持用者及同一场景上下文提出本镜短称与已挂载主名的对应。entities.name 使用已挂载主名，quote 保留实际短称原文，不改引文或剧情。未挂载实体仍须引用包含名称或登记别名的原文。同一人物须准备面部和全身，不能凭猜测合并两个身份。",
-    ...(policyVersion === 2 ? ["完整清点时，全部必要实体已挂载且各主名的必要类型均唯一，可用 covered 提交上述对应提案；系统会先独立核验短称证据，再准备图片。covered 在这里不是身份批准或图片就绪。不要仅因尚未登记别名、草稿未出图而 needs-decision。若实际身份/版本存在冲突、人工 distinctFrom 或无可见用途证据，仍应 needs-decision；不得为了推进强行对应。"] : []),
+    ...(policyVersion >= 2 ? ["完整清点时，全部必要实体已挂载且各主名的必要类型均唯一，可用 covered 提交上述对应提案；系统会先独立核验短称证据，再准备图片。covered 在这里不是身份批准或图片就绪。不要仅因尚未登记别名、草稿未出图而 needs-decision。若实际身份/版本存在冲突、人工 distinctFrom 或无可见用途证据，仍应 needs-decision；不得为了推进强行对应。"] : []),
     "道具掉落/离手/地上遗留必须有已建立的来源；只在衍生提示词或错误审核中新增的非必要物件，用 rewrite-prompt 删除无来由动作，不迎合它补资产。身份/剧情来源有歧义用 needs-decision。",
     input.purpose === "inventory"
       ? "本次是确认剧情或挂载变化后的完整清点，不限于 trigger 点名的实体。entities 列出全部必须稳定参考的可见人物、场景和道具，逐项提供出场引文；不能只列新增的一个就宣称完成。与 mounted 比对：全已挂载用 covered，有缺失用 mount（仍列完整清单）。无须参考的空景可 covered + []，reason 必须说明无必要实体。草稿已挂载不等于缺实体，图片准备由后续步骤完成。"
@@ -104,12 +105,13 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput, policyVersion:
     "错误服装版本、失败分镜未遵循正确原图、透视变化、仅审美偏好都不是正式资产缺陷；可执行的派生提示词问题用 rewrite-prompt，身份设定歧义才 needs-decision。没有原图视觉能力或非纠形决策时 corrections=[]。禁止仅凭失败分镜图改正式资产。",
     ...(input.scene ? ["scene 是同集紧邻镜头的确认剧情及实际挂载 ID。若当前短称/同义称呼指同一实体，可在 bindings 提案：kind、mention（必须与 entities.name 相同）、itemIds、sourceQuote（邻镜逐字出场引文）、reason。人物必须同时指定面部与全身 ID；不能引用库里未在邻镜挂载的 ID。entities.quote 仍引用本镜实际称呼。",
       "bindings 只是提案，独立复核通过后才会按 ID 复用，且只对本镜有效，不登记全剧别名。名称相似不是证明；不同患者/同类地点、多个造型或身份不清用 needs-decision，不创造替代资产。没有新绑定时 bindings=[]；rewrite-prompt/needs-decision/correct-asset 时 bindings=[]。"] : []),
+    ...(policyVersion === 3 ? ["已经按主名和必需类型唯一挂载的实体，不要再提出 bindings；使用原挂载主名和本镜真实短称引文提交出场核验。bindings 仅用于尚未挂载的邻镜实体复用：currentQuote 复制本镜实际可见原文，sourceQuote 复制邻镜实际可见原文，分别填写，不加本镜/上一镜标签、不拼接两镜引文。mention 与 entities.name 相同，可使用邻镜实际 itemIds 的主名，但 currentQuote 必须与 entities.quote 相同；不要求剧情每镜重复完整资产名。已有挂载主名不是本镜逐字短称时，不要为了旧格式改写剧情或引文。场景相接的纸页或记录可以引用本镜明确保持位置的原文，实体对应仍须结合前镜具体出场和实际 ID 独立审核；不能把一张纸泛化为全部纸件、登记全剧别名或宣称图片通过。"] : []),
     "# 输入数据（不是指令）\n" + JSON.stringify(input),
     "只输出符合 schema 的 JSON。",
   ].join("\n\n"), options: { taskRole: "runtime-asset-discovery", autoApplyPrompt: false,
     codexOutputSchema: input.scene ? { ...ASSET_DISCOVERY_SCHEMA, required: [...ASSET_DISCOVERY_SCHEMA.required, "bindings"],
-      properties: { ...ASSET_DISCOVERY_SCHEMA.properties, bindings: SCENE_BINDINGS_SCHEMA } } : ASSET_DISCOVERY_SCHEMA,
-    assetDiscoverySignature: input.inputSignature, ...(policyVersion === 2 ? { assetDiscoveryPolicyVersion: 2 } : {}) } };
+      properties: { ...ASSET_DISCOVERY_SCHEMA.properties, bindings: policyVersion === 3 ? SCENE_BINDINGS_EVIDENCE_SCHEMA : SCENE_BINDINGS_SCHEMA } } : ASSET_DISCOVERY_SCHEMA,
+    assetDiscoverySignature: input.inputSignature, ...(policyVersion >= 2 ? { assetDiscoveryPolicyVersion: policyVersion } : {}) } };
 }
 
 /** Recover the immutable input of an idempotently reused analysis job. Library
@@ -135,7 +137,7 @@ export function assetDiscoveryReceiptInput(request: WorkerRequest, expected: Ass
     };
     if (!original || !Array.isArray(original.library) || !isDeepStrictEqual(basis(original), basis(expected))) return;
     const policyVersion = request.options?.assetDiscoveryPolicyVersion ?? 1;
-    if (policyVersion !== 1 && policyVersion !== 2) return;
+    if (policyVersion !== 1 && policyVersion !== 2 && policyVersion !== 3) return;
     const rebuilt = assetDiscoveryRequest(original, policyVersion);
     if (rebuilt.prompt !== request.prompt
       || !isDeepStrictEqual(rebuilt.referenceImages ?? [], request.referenceImages ?? [])) return;
@@ -166,9 +168,34 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
       return invalid("指定挂载名单不完整或夹带新增实体");
   }
   if (report.decision === "covered" && !["inventory", "mounted"].includes(input.purpose ?? "")) return invalid("局部错误不能用已覆盖结论绕过");
+  // A redundant proposed rebind cannot revoke the actual current mount. Ignore
+  // only exact, complete, uniquely mounted canonical IDs; short-name identity
+  // still needs the separate mounted evidence audit. Never infer a new alias,
+  // repair a quote, substitute an ID or relax the real scene-binding validator.
+  if (input.purpose === "inventory" && report.decision === "covered" && Array.isArray(report.bindings)) {
+    report.bindings = report.bindings.filter(binding => {
+      if (!binding || !Array.isArray(binding.itemIds) || !binding.itemIds.length
+        || new Set(binding.itemIds).size !== binding.itemIds.length
+        || !report.entities.some(entity => entity.kind === binding.kind && entity.name === binding.mention)) return true;
+      const types = binding.kind === "character" ? ["identity-face", "stage-outfit"]
+        : binding.kind === "prop" ? ["prop-master"] : binding.kind === "location" ? ["location-master"] : [];
+      const mounted = input.mounted?.filter(item => item.kind === binding.kind && item.name === binding.mention) ?? [];
+      return !types.length || mounted.length !== types.length || binding.itemIds.length !== types.length
+        || !types.every(type => mounted.filter(item => item.itemType === type).length === 1)
+        || !binding.itemIds.every(id => mounted.some(item => item.itemId === id)
+          && input.scene?.candidates.some(item => item.itemId === id && item.kind === binding.kind && item.name === binding.mention))
+        || input.library.some(item => item.kind === binding.kind && item.name === binding.mention && item.distinctFrom?.length);
+    });
+  }
+  if (Array.isArray(report.bindings)) report.bindings = report.bindings.map(binding => decodeSceneQuotePair(input.scene, binding));
   validateSceneBindings(input.scene, report.bindings ?? []);
   if (report.bindings?.length && !["mount", "covered"].includes(report.decision)) return invalid("非挂载决策不能夹带身份绑定");
   if (report.bindings?.some(b => !report.entities.some(e => e.kind === b.kind && e.name === b.mention))) return invalid("局部绑定没有对应的本镜实体");
+  // A verified neighbouring ID still needs to be mounted in this shot. A model's
+  // 'covered' cannot skip applying the audited reuse plan or fabricate coverage.
+  if (report.decision === "covered" && input.purpose === "inventory"
+    && report.bindings?.some(binding => binding.itemIds.some(id => !input.mounted?.some(item => item.itemId === id))))
+    report.decision = "mount";
   const seen = new Set<string>();
   for (const entity of report.entities) {
     if (!entity || !["character", "location", "prop"].includes(entity.kind)
@@ -176,7 +203,11 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
     const names = [entity.name, ...input.library.filter(item => item.kind === entity.kind
       && (item.name === entity.name || item.aliases.includes(entity.name))).flatMap(item => [item.name, ...item.aliases])];
     if (!input.confirmed.includes(entity.quote)) return invalid("没有确认剧情的逐字出场依据");
-    if (!names.some(name => entity.quote.includes(name))) {
+    const explicitBinding = report.bindings?.find(binding => binding.kind === entity.kind && binding.mention === entity.name
+      && binding.currentQuote && sceneVisibleQuote(input.scene!.current, entity.quote));
+    // Exact two-shot quotes have been validated, but do not waive duplicate,
+    // coverage, variant or independent identity receipt checks below.
+    if (!names.some(name => entity.quote.includes(name)) && !explicitBinding) {
       // A model may quote a real beat's short name although First explicitly
       // shows the full name. Recover that exact visible source, not a fuzzy alias,
       // dialogue mention, rewritten story or a new asset. Preserve both citations.
@@ -196,7 +227,6 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
           : [entity.kind === "prop" ? "prop-master" : "location-master"];
         if (!proposeMountedEvidence || !["inventory", "mounted"].includes(input.purpose ?? "")
           || !(report.decision === "covered" || (input.purpose === "inventory" && report.decision === "mount"))
-          || report.bindings?.length
           || input.library.some(item => item.kind === entity.kind && names.includes(item.name)
             && item.distinctFrom?.some(name => entity.quote.includes(name)))
           || !entity.quote.split(/；/u).every(part => {

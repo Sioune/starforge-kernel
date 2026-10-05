@@ -18,6 +18,8 @@ const { propAssetStoryIssue, inspectPropContinuity } = await import("../shots/pr
 const { codexOutputSchemaIssues } = await import("../providers/codex-output-schema.ts");
 const { createJob } = await import("../engine/runner.ts");
 const { schedulingRead } = await import("../pipeline/scheduling-reads.ts");
+const { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches } = await import("./mounted-evidence-audit.ts");
+const { recordMountedStoryEvidence, mountedPropIntroductionApproved, mountedStoryEvidenceDependencies } = await import("./mounted-story-evidence.ts");
 const { shotSchedulingDependencies } = await import("../pipeline/scheduling-dependencies.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -78,6 +80,94 @@ function shortSourceFixture() {
     entities: [{ kind: "prop" as const, name: "匣子", quote: current, visual: "沿用原容器", reason: "太监继续托持" }] };
   return { ...f, first: previous, current, name: "证物匣", mention: "匣子", input, bindings, report };
 }
+
+test("E07 已挂载主名不因模型重复绑定被撤销，原两镜引文只交独立出场审核", () => {
+  const f = shortSourceFixture();
+  addShotAssetRef({ shotId: f.shot.id, itemId: f.items[0]!.id });
+  const input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  const raw = { decision: "covered", reason: "已有主名资产，实际画面使用短称", corrections: [],
+    entities: [{ ...f.report.entities[0]!, name: f.name }],
+    bindings: [{ ...f.bindings[0]!, mention: f.name, sourceQuote: `本镜：「${f.current}」；上一镜：「${f.first}」` }] };
+  assert.equal(input.confirmed.includes(f.name), false);
+  const parsed = parseAssetDiscovery(toJson(raw), input, true);
+  assert.deepEqual(parsed.bindings, []);
+  assert.equal(parsed.entities[0]!.quote, f.current);
+  assert.equal(raw.bindings.length, 1, "原报告未改写");
+  assert.throws(() => parseAssetDiscovery(toJson(raw), input), /逐字出场/);
+  const notApproved = assetDiscoveryPlan(input, parsed);
+  assert.equal(notApproved.ok, false, "冗余绑定忽略不是身份或图片批准");
+  const request = mountedEvidenceAuditRequest(input, parsed);
+  assert.equal(request.options!.mountedEvidenceAuditVersion, 3);
+  assert.ok(request.prompt.includes(JSON.stringify(input.scene)), "带入同集紧邻原文和实际 ID");
+  assert.equal(mountedEvidenceAuditReceiptMatches(request, input, parsed), true);
+  for (const version of [1, 2] as const) {
+    const old = mountedEvidenceAuditRequest(input, parsed, version);
+    assert.equal(mountedEvidenceAuditReceiptMatches(old, input, parsed), true, "旧回执可原样验证");
+  }
+  const altered = { ...input, scene: { ...input.scene!, previous: "换成另一只匣子", signature: "changed" } };
+  assert.equal(mountedEvidenceAuditReceiptMatches(request, altered, parsed), false);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 1);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 1);
+  assert.deepEqual(localSceneAliases(f.shot.id, f.items[0]!.id), []);
+});
+
+test("冗余挂载解码不接管外来 ID、不补挂缺失实体、不删身份冲突、不改伪造剧情引文", () => {
+  const f = shortSourceFixture(), other = fixture("prop");
+  const raw = { decision: "covered", reason: "已有主名资产", corrections: [],
+    entities: [{ ...f.report.entities[0]!, name: f.name }],
+    bindings: [{ ...f.bindings[0]!, mention: f.name, sourceQuote: `本镜：「${f.current}」；上一镜：「${f.first}」` }] };
+  const proposed = parseAssetDiscovery(toJson(raw), f.input, true);
+  assert.equal(proposed.decision, "mount", "尚未挂载时只能进入复用审核，不能宣称已覆盖");
+  assert.equal(assetDiscoveryPlan(f.input, proposed).ok, false);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  addShotAssetRef({ shotId: f.shot.id, itemId: f.items[0]!.id });
+  const input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  assert.throws(() => parseAssetDiscovery(toJson({ ...raw, bindings: [{ ...raw.bindings[0]!, itemIds: [other.items[0]!.id] }] }), input, true), /实际挂载/);
+  assert.throws(() => parseAssetDiscovery(toJson({ ...raw, entities: [{ ...raw.entities[0]!, quote: "虚构的画面" }] }), input, true), /逐字出场/);
+  run("UPDATE asset_items SET spec_json=? WHERE id=?", toJson({ continuity: { distinctFrom: ["匣子"] } }), f.items[0]!.id);
+  assert.throws(() => parseAssetDiscovery(toJson(raw), assetDiscoveryInput(f.shot.id, "完整清点", "inventory"), true), /不同实体/);
+});
+
+test("两镜引文格式解码不改原报告、剧情或 ID，必须独立审核才能复用且可撤销", () => {
+  const f=shortSourceFixture();
+  const report={decision:"covered",reason:"沿用邻镜道具",corrections:[],entities:[{...f.report.entities[0]!,name:f.name}],
+    bindings:[{...f.bindings[0]!,mention:f.name,sourceQuote:`本镜：「${f.current}」；上一镜：「${f.first}」`}]};
+  const original=toJson(report),parsed=parseAssetDiscovery(original,f.input,true);
+  assert.equal(parsed.decision,"mount");
+  assert.equal(parsed.bindings![0]!.currentQuote,f.current);assert.equal(parsed.bindings![0]!.sourceQuote,f.first);
+  assert.equal(toJson(report),original);
+  assert.equal(assetDiscoveryPlan(f.input,parsed).ok,false);
+  const bindings=parsed.bindings!;
+  const approved=createJob({capability:"text",targetType:"shot",targetId:f.shot.id,profileId:"text-codex-local",
+    request:sceneBindingAuditRequest(f.input.scene!,bindings)});assert.ok(approved.ok);
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"text",text:toJson({approved:true,reason:"连续同一太监托持",
+    checks:[{kind:"prop",mention:f.name,valid:true,evidence:`前镜：${f.first}；本镜：${f.current}，同一托持位置与原 ID。`}]})}),approved.job.id);
+  const plan=assetDiscoveryPlan(f.input,parsed,approved.job.id);assert.ok(plan.ok,plan.ok?"":plan.message);
+  const result=applyEpisodeMounting(plan.plan);assert.equal(result.createdItems,0);assert.equal(result.addedRefs,1);
+  assert.equal(propAssetStoryIssue(f.items[0]!.id)?.shotIds.includes(f.shot.id)??false,false,"独立批准只证明本镜出场，不能批准前镜或图片");
+  assert.equal(getShot(f.shot.id)!.prompt,f.current);assert.equal(getAssetItem(f.items[0]!.id)!.status,"draft");
+  assert.equal(getAssetItem(f.items[0]!.id)!.specJson.includes('"aliases"'),false);
+  run("UPDATE jobs SET status='failed' WHERE id=?",approved.job.id);
+  assert.ok(propAssetStoryIssue(f.items[0]!.id)?.shotIds.includes(f.shot.id));
+});
+
+test("E07 跨镜短称出场核验随前镜改稿、挂载变动失效，旧两版回执保持可核验", () => {
+  const f=shortSourceFixture();addShotAssetRef({shotId:f.shot.id,itemId:f.items[0]!.id});
+  const input=assetDiscoveryInput(f.shot.id,"挂载出场","inventory");
+  const proposal=parseAssetDiscovery(toJson({decision:"covered",reason:"连续托持原匣子",corrections:[],bindings:[],
+    entities:[{...f.report.entities[0]!,name:f.name}]}),input,true);
+  const request=mountedEvidenceAuditRequest(input,proposal),job=createJob({capability:"text",targetType:"shot",targetId:f.shot.id,profileId:"text-codex-local",request});assert.ok(job.ok);
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"text",text:toJson({approved:true,reason:"两镜同一太监连续托持",
+    checks:[{kind:"prop",name:f.name,valid:true,evidence:`${f.first}；${f.current}`} ]})}),job.job.id);
+  recordMountedStoryEvidence(input,proposal,job.job.id);
+  let calls=0;const read=()=>schedulingRead(`adjacent-proof:${f.shot.id}`,()=>{calls++;return mountedPropIntroductionApproved(f.shot.id,f.items[0]!.id);},()=>mountedStoryEvidenceDependencies(f.shot.id));
+  assert.equal(read(),true);assert.equal(read(),true);assert.equal(calls,1);
+  updateShot(f.previous.id,{prompt:"太监换成另一只匣子",specJson:toJson({firstFrame:"太监换成另一只匣子",lastFrame:"太监换成另一只匣子"})});
+  assert.equal(read(),false);assert.equal(calls,2);
+  updateShot(f.previous.id,{prompt:f.first,specJson:toJson({firstFrame:f.first,lastFrame:f.first})});assert.equal(read(),true);
+  const ref=listShotAssetRefs(f.previous.id)[0]!;removeShotAssetRef(f.previous.id,ref.id);assert.equal(read(),false);
+  assert.equal(getAssetItem(f.items[0]!.id)!.status,"draft");
+});
 
 test("E06 匣子/证物匣：两镜逐字短称仅能进入独立审核，不要求引文先登记全名", () => {
   const f = shortSourceFixture();

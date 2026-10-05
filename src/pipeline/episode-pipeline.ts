@@ -286,6 +286,7 @@ type PipelineState = {
     originalError: { code: string; message: string; retryable?: boolean }; originalBlockedIssue?: RecoveryIssue }>;
   keyframeStrategyAudits?: Record<string, { proposalJobId: string; auditJobId: string; report: StrategyAuditReport }>;
   assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string;
+    mountedAuditJobId?: string;
     reconciliation?: { context: MountedReconciliationContext; proposal?: MountedReconciliationReport; proposalJobId?: string };
     appearance?: { context: PropAppearanceContext; plan?: PropAppearancePlan; proposalJobId?: string };
     outputRepair?: AssetOutputRepair };
@@ -729,6 +730,11 @@ function updatePipeline(row: PipelineRow, patch: {
       issue.nextCheckAt = undefined;
       issue.attempts.content = row.stage === "write-video-prompts" ? state.videoPromptRepairs?.[row.scope_shot_id]?.attempts ?? 0
         : row.stage === "generate-keyframes" ? state.keyframeRemediationAttempts?.[row.scope_shot_id]?.attempts ?? 0 : 0;
+      const recovered=state.assetDiscoveryInventoryRecovery,prior=state.recoveryIssues?.[key];
+      if(recovered?.inputSignature===state.assetDiscovery?.input.inputSignature
+        && recovered?.blockedInputSignature && prior?.inputVersion===recovered.blockedInputSignature && prior.runId===row.run_id)
+        issue.attempts={technical:Math.max(issue.attempts.technical,prior.attempts.technical),
+          content:Math.max(issue.attempts.content,prior.attempts.content),paid:Math.max(issue.attempts.paid,prior.attempts.paid)};
       state = { ...state, recoveryIssues: { ...state.recoveryIssues, [key]: issue } };
     }
   }
@@ -2127,8 +2133,10 @@ function mountedInventoryRepairJobId(row: PipelineRow): string | undefined {
       || candidateOwner.shotNodeId!==owner.shotNodeId || !assetDiscoveryReceiptInput(candidate.request,current)) return;
     try {
       const report=parseAssetDiscovery(candidate.job.output?.kind==="text"?candidate.job.output.text??"":"",current,true);
-      if(report.decision!=="mount" || !needsMountedEvidenceAudit(current,report)) return;
-      mountedEvidenceAuditRequest(current,report);
+      if(!["mount","covered"].includes(report.decision)) return;
+      if(needsMountedEvidenceAudit(current,report)) mountedEvidenceAuditRequest(current,report);
+      else if(report.bindings?.length) sceneBindingAuditRequest(current.scene!,report.bindings);
+      else return;
       return candidate.job.id;
     } catch {
       const repair=candidate.request.options?.assetDiscoveryOutputRepair as AssetOutputRepair|undefined;
@@ -2141,6 +2149,36 @@ function mountedInventoryRepairJobId(row: PipelineRow): string | undefined {
       candidate=prior;
     }
   }
+}
+
+/** Reopen one owned pre-v3 machine audit with genuinely new adjacent source
+ * context. The old negative receipt, budgets and checkpoints remain untouched;
+ * the new independent audit can still deny. A v3 denial is never retried here. */
+function mountedAdjacentRepairJobId(row: PipelineRow): string | undefined {
+  const state=pipelineState(row),pending=state.assetDiscovery,config=pipelineConfig(row);
+  if(row.status!=="attention" || config.executionMode!=="end-to-end" || config.runScope!=="production"
+    || !["prepare-assets","write-keyframe-prompts","generate-keyframes","write-video-prompts","generate-videos"].includes(row.stage)
+    || fromJson<{code?:string}>(row.error_json,{}).code!=="ASSET_DISCOVERY_DECISION"
+    || !pending?.proposal || !pending.input.scene || pending.reconciliation || pending.appearance
+    || pending.mountedAuditJobId || !row.active_job_id || state.mountedEvidenceScopeUpgrade?.fromJobId===row.active_job_id) return;
+  const execution=getJobExecution(row.active_job_id),shot=getShot(pending.input.shotId);
+  if(!execution || !shot || execution.job.status!=="succeeded" || execution.job.capability!=="text"
+    || execution.job.targetType!=="shot" || execution.job.targetId!==shot.id
+    || execution.request.options?.taskRole!=="mounted-asset-evidence-audit"
+    || ![1,2].includes(Number(execution.request.options?.mountedEvidenceAuditVersion??1))
+    || hasInFlightKeyframeWork(shot.id) || existingVideoJob(shot.id) || usableSelectedAsset(shot.id,"video")) return;
+  const owner=execution.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+  if(owner?.pipelineId!==(row.parent_pipeline_id??row.id) || owner.runId!==row.run_id
+    || owner.shotNodeId!==(row.scope_shot_id?row.id:undefined)) return;
+  const current=assetDiscoveryInput(shot.id,pending.input.trigger,pending.input.purpose,
+    pending.input.formal?.candidate.id,pending.input.formal?.visualAvailable,pending.input.mountedTargetIds);
+  if(current.inputSignature!==pending.input.inputSignature || current.scene?.signature!==pending.input.scene.signature
+    || !mountedEvidenceAuditReceiptMatches(execution.request,pending.input,pending.proposal)) return;
+  try {
+    if(parseMountedEvidenceAudit(execution.job.output?.kind==="text"?execution.job.output.text??"":"",
+      pending.input,pending.proposal).approved) return;
+  } catch {return;}
+  return execution.job.id;
 }
 
 /** Close only the original machine refusal after its owned independent
@@ -2308,10 +2346,11 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     : pending.proposal
     ? pending.proposal.decision === "correct-asset"
       ? formalCorrectionAuditRequest(pending.input.formal!, pending.proposal.corrections!)
-      : needsMountedEvidenceAudit(pending.input, pending.proposal)
+      : needsMountedEvidenceAudit(pending.input, pending.proposal) && !pending.mountedAuditJobId
         ? mountedEvidenceAuditRequest(pending.input, pending.proposal)
       : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!)
-    : assetDiscoveryRequest(pending.input, receiptRequest.options?.assetDiscoveryPolicyVersion === 2 ? 2 : 1);
+    : assetDiscoveryRequest(pending.input, receiptRequest.options?.assetDiscoveryPolicyVersion === 3 ? 3
+      : receiptRequest.options?.assetDiscoveryPolicyVersion === 2 ? 2 : 1);
   if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
     || execution.request.options?.taskRole !== expectedRequest.options?.taskRole
     || (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
@@ -2320,14 +2359,14 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     || toJson(execution.request.referenceImages ?? []) !== toJson(expectedRequest.referenceImages ?? []))
     throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
   if (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
-    && execution.request.options?.mountedEvidenceAuditVersion !== 2) {
+    && Number(execution.request.options?.mountedEvidenceAuditVersion ?? 1) < (pending.input.scene ? 3 : 2)) {
     let legacyApproved = false;
     try { legacyApproved = parseMountedEvidenceAudit(execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "",
       pending.input, pending.proposal).approved; } catch { /* New exact schema/scope, never fabricate an approval. */ }
     if (!legacyApproved) {
       const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
         request: mountedEvidenceAuditRequest(pending.input, pending.proposal), retryOfJobId: execution.job.id,
-        idempotencyKey: `mounted-evidence-scope-v2:${row.run_id}:${pending.proposalJobId}` });
+        idempotencyKey: `mounted-evidence-scope-v${pending.input.scene ? 3 : 2}:${row.run_id}:${pending.proposalJobId}` });
       if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
       updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state, activeRecoveryKey: undefined,
         mountedEvidenceScopeUpgrade: { fromJobId: execution.job.id, toJobId: created.job.id, upgradedAt: nowIso() },
@@ -2362,7 +2401,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
         const audit = parseFormalCorrectionAudit(raw, currentInput.formal!, proposal.corrections!);
         report = audit.approved ? proposal : { decision: "rewrite-prompt", entities: [],
           reason: `正式资产独立复核否决纠形：${audit.reason}；保留原正式资产，改为核对派生分镜及参考使用方式。` };
-      } else if (needsMountedEvidenceAudit(currentInput, proposal)) {
+      } else if (needsMountedEvidenceAudit(currentInput, proposal) && !pending.mountedAuditJobId) {
         const audit = parseMountedEvidenceAudit(raw, currentInput, proposal);
         report = audit.approved ? proposal : { decision: "needs-decision", entities: [],
           reason: `本镜已挂载实体独立核验未通过：${audit.reason}；没有合并、新建或批准任何资产。` };
@@ -2558,6 +2597,16 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       assetDiscovery: { ...pending, input: currentInput, proposal: report, proposalJobId: execution.job.id } },
       message: `${shot.code} 正在独立核验邻镜实体 ID 与本镜称呼；只做局部复用，不合并全剧别名，不重复生图` }); return;
   }
+  if (pending.proposal && report.bindings?.length && needsMountedEvidenceAudit(currentInput,report)
+    && !pending.mountedAuditJobId && execution.request.options?.taskRole === "mounted-asset-evidence-audit") {
+    const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+      request: sceneBindingAuditRequest(pending.input.scene!,report.bindings),
+      idempotencyKey: `scene-asset-binding-audit:${row.run_id}:${pending.proposalJobId}:${execution.job.id}` });
+    if (!created.ok) throw new PipelineApiError(created.error.code,created.error.message);
+    updatePipeline(row,{activeJobId:created.job.id,state:{...state,assetDiscovery:{...pending,mountedAuditJobId:execution.job.id}},
+      message:`${shot.code} 原挂载出场核验已完成，继续独立核验邻镜复用 ID；未补建或生成图片`});
+    return;
+  }
   if (report.decision === "correct-asset") {
     if (!pending.proposal) {
       const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
@@ -2629,7 +2678,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       message: `${shot.code} 缺口来自派生提示词新增内容，改为文字重规划，不补建资产：${report.reason}` }); return;
   }
   const planned = assetDiscoveryPlan(pending.input, report, pending.proposal?.bindings?.length ? execution.job.id : undefined,
-    pending.proposal && needsMountedEvidenceAudit(pending.input,report) ? execution.job.id : undefined);
+    pending.mountedAuditJobId ?? (pending.proposal && needsMountedEvidenceAudit(pending.input,report) ? execution.job.id : undefined));
   if (!planned.ok) throw new PipelineApiError(planned.code, planned.message, false);
   let result: ReturnType<typeof applyEpisodeMounting>;
   try { result = applyEpisodeMounting(planned.plan); }
@@ -2639,7 +2688,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     throw new PipelineApiError("ASSET_DISCOVERY_NO_CHANGE", "缺口分析未找到未挂载或未就绪实体；不能用重复建库处理已有正式资产的形制问题", false);
   const recovered=state.assetDiscoveryInventoryRecovery;
   if(recovered && recovered.fromJobId===pending.proposalJobId && recovered.inputSignature===pending.input.inputSignature
-    && needsMountedEvidenceAudit(pending.input,report)) {
+    && (needsMountedEvidenceAudit(pending.input,report) || report.bindings?.length)) {
     state={...state,recoveryIssues:Object.fromEntries(Object.entries(state.recoveryIssues??{}).map(([key,issue])=>[key,
       issue.runId===row.run_id && issue.code==="ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED" && issue.status==="needs_decision"
         && key.endsWith(`:${shot.id}:blocked`) && issue.inputVersion===recovered.blockedInputSignature
@@ -6195,19 +6244,20 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
     const scoped = (children.length ? children : [parent]).filter(row =>
       ["running", "attention"].includes(row.status) && !pipelineLaneById.has(row.id)
       && (!row.scope_shot_id || shotResumeScopeAllows(pipelineState(parent), parent.run_id, row.id))
-      && (row.status === "running" || ["ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", "ASSET_DISCOVERY_JOB_MISSING"]
+      && (row.status === "running" || ["ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", "ASSET_DISCOVERY_JOB_MISSING", "ASSET_DISCOVERY_DECISION"]
         .includes(fromJson<{ code?: string }>(row.error_json, {}).code ?? ""))
-      && (mountedScopeRepairJobId(row) || mountedInventoryRepairJobId(row)));
+      && (mountedScopeRepairJobId(row) || mountedInventoryRepairJobId(row) || mountedAdjacentRepairJobId(row)));
     if (scoped.length && children.length && parent.status === "attention") updatePipeline(parent,
       { status: "running", error: null, finishedAt: null, message: "原资产覆盖有效，自动修正补资产核验的扩大范围，随后继续原检查点" });
     for (const row of scoped) {
-      const mixed=mountedInventoryRepairJobId(row),state=pipelineState(row);
+      const mixed=mountedInventoryRepairJobId(row),adjacent=mountedAdjacentRepairJobId(row),state=pipelineState(row);
       updatePipeline(row, { status: "running", error: null, finishedAt: null,
-        activeJobId: mixed??mountedScopeRepairJobId(row),
+        activeJobId: mixed??adjacent??mountedScopeRepairJobId(row),
         state: { ...state, activeRecoveryKey: undefined, ...(mixed?{assetDiscoveryInventoryRecovery:{fromJobId:mixed,
           latestJobId:row.active_job_id??state.assetDiscovery!.invalidJobId,
           inputSignature:state.assetDiscovery!.input.inputSignature,blockedInputSignature:state.blockedInputSignature,reconnectedAt:nowIso()}}:{}) },
-        message: mixed?"原完整清点的挂载短称转独立核验；原报告与次数保留，尚未补挂或计为通过"
+        message: adjacent?"原出场否决保留，补入同集紧邻原文后独立核验；未批准身份、图片或重置次数"
+          :mixed?"原完整清点的挂载短称转独立核验；原报告与次数保留，尚未补挂或计为通过"
           :"名称核验返回原挂载范围；旧报告和修复次数保留，尚未计为核验通过" });
     }
     const repairs = (children.length ? children : [parent]).flatMap(row => {

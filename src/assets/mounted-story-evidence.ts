@@ -7,6 +7,7 @@ import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from ".
 import { assetDiscoveryInput, assetDiscoveryReceiptInput, parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryReport } from "./runtime-asset-discovery.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 import type { WorkerRequest } from "../providers/types.ts";
+import { sceneAssetContext, sceneBindingDependencies } from "./scene-asset-binding.ts";
 
 type Approval = { signature: string; input: AssetDiscoveryInput; proposal: AssetDiscoveryReport; auditJobId: string };
 
@@ -32,6 +33,9 @@ function approvedItemIds(shotId: string, approval: Approval): Set<string> {
     || !mountedEvidenceAuditReceiptMatches(request, approval.input, approval.proposal)
     || output.kind !== "text" || !parseMountedEvidenceAudit(output.text ?? "", approval.input, approval.proposal).approved)
     throw new Error("本镜实体出场没有匹配的独立成功核验回执");
+  if (request.options?.mountedEvidenceAuditVersion === 3 && approval.input.scene
+    && sceneAssetContext(shotId)?.signature !== approval.input.scene.signature)
+    throw new Error("邻镜确认剧情或实际挂载已变化，旧跨镜出场核验不得继续使用");
   return new Set(approval.proposal.entities.filter(entity => entity.kind === "prop")
     .flatMap(entity => approval.input.mounted?.filter(item => item.kind === entity.kind && item.name === entity.name)
       .map(item => item.itemId) ?? []));
@@ -115,5 +119,12 @@ export function historicalMountedStoryAudit(shotId: string, inputSignature: stri
 export function mountedStoryEvidenceDependencies(shotId: string): string[] {
   const shot = getShot(shotId);
   const approval = shot && fromJson<{ mountedStoryEvidence?: Approval }>(shot.specJson, {}).mountedStoryEvidence;
-  return approval && typeof approval.auditJobId === "string" ? [`row:jobs:${approval.auditJobId}`] : [];
+  if (!approval || typeof approval.auditJobId !== "string") return [];
+  const keys=[`row:jobs:${approval.auditJobId}`];
+  const job=get<{input_json:string}>("SELECT input_json FROM jobs WHERE id=?",approval.auditJobId);
+  if(approval.input.scene && fromJson<WorkerRequest>(job?.input_json??"{}",{prompt:""}).options?.mountedEvidenceAuditVersion===3){
+    keys.push(`episode-shots:${approval.input.episodeId}`,`shot:${approval.input.scene.previousShotId}`,
+      ...approval.input.scene.candidates.map(item=>`item:${item.itemId}`),...sceneBindingDependencies(approval.input.scene.previousShotId));
+  }
+  return [...new Set(keys)];
 }

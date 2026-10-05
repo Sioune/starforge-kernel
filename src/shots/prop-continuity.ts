@@ -6,7 +6,7 @@ import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot }
 import { getAssetItem, listAssetItems, referencingShots } from "../assets/asset-items.ts";
 import { listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
 import { readAssetContinuity } from "../assets/continuity-contract.ts";
-import { localSceneAliases } from "../assets/scene-asset-binding.ts";
+import { localSceneAliases, localSceneBindings } from "../assets/scene-asset-binding.ts";
 import { getKeyframeImageQc } from "./keyframe-image-qc.ts";
 import { sceneRelation } from "./scene-continuity.ts";
 import { PROP_STATES, type PropState, type PropPanel } from "./prop-state-evidence.ts";
@@ -312,6 +312,8 @@ export function propAssetStoryIssue(itemId: string): { shotIds: string[]; shotCo
     const shot = getShot(ref.shotId);
     if (!shot || propContinuityApproval(shot.id).approved) return false;
     if (mountedPropIntroductionApproved(shot.id, itemId)) return false;
+    if (localSceneBindings(shot.id).some(binding => binding.kind === "prop" && binding.currentQuote
+      && binding.itemIds.includes(itemId))) return false; // Current exact-quote introduction with an independently validated receipt.
     return ![...names, ...localSceneAliases(shot.id, itemId)].some(name => shot.prompt.includes(name)
       || shot.keyframePrompt.includes(name)
       || shot.keyframePanels.some((panel) => panel.description.includes(name)))
