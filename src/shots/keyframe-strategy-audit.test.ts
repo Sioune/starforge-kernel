@@ -7,12 +7,26 @@ import type { StrategyAuditInput } from "./keyframe-strategy-audit.ts";
 import { strategyReport } from "./fixtures/strategy-audit.ts";
 const directory = mkdtempSync(join(tmpdir(), "starforge-strategy-audit-"));
 process.env.KERNEL_DATA_DIR = directory;
-const { parseStrategyAudit, strategyAuditRequest } = await import("./keyframe-strategy-audit.ts");
+const { parseStrategyAudit, strategyAuditRequest, legacyStrategyAuditInput } = await import("./keyframe-strategy-audit.ts");
 const { db } = await import("../db.ts");
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
 const input: StrategyAuditInput = { confirmed: "通风口逐格关闭，末格保持关闭", before: ["终端独占画面"],
   after: ["斜侧中景，终端与完全关闭的风口同框"], references: "已有客舱参考", issues: [{ id: "F1", description: "末格风口不可辨" }] };
+test("完整生图正文为逐字证据来源，共同约束不必每格重复，旧格式仍可精确恢复",()=>{
+  const full={...input,beforePrompt:"原四格正文",afterPrompt:"四格保持固定折痕和右下缺角"};
+  const req=strategyAuditRequest(full);
+  assert.equal(req.options?.strategyAuditVersion,"keyframe-strategy-audit-v2");
+  assert.match(req.prompt,/after:prompt/u);
+  const report=strategyReport(full);
+  report.changes[0]!.after={source:"after:prompt",quote:"固定折痕和右下缺角"};
+  assert.equal(parseStrategyAudit(JSON.stringify(report),full).verdict,"changed");
+  report.changes[0]!.after.quote="不存在的缺角描述";
+  assert.throws(()=>parseStrategyAudit(JSON.stringify(report),full));
+  const old={...input,before:["前1","前2","前3","前4"],after:["后1","后2","后3","后4"]};
+  assert.deepEqual(legacyStrategyAuditInput(strategyAuditRequest(old)),old);
+  assert.equal(legacyStrategyAuditInput(req),undefined);
+});
 test("独立策略请求要求逐义比较，不把同义词或自夸当作改变，不自动回写", () => {
   const request = strategyAuditRequest(input);
   for (const text of ["换同义词", "不生成新剧情", "before:1", "after:1", "末格风口不可辨", "已有客舱参考"]) assert.ok(request.prompt.includes(text));

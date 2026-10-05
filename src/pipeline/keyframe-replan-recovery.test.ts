@@ -8,7 +8,7 @@ import { strategyReport } from "../shots/fixtures/strategy-audit.ts";
 const directory = mkdtempSync(join(tmpdir(), "starforge-replan-recovery-"));
 process.env.KERNEL_DATA_DIR = directory;
 const { db, get, run, toJson } = await import("../db.ts");
-const { createDrama, createEpisode, createShot, createShotAsset, getShot, selectedAssets } = await import("../domain.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, getShot, updateShot, selectedAssets } = await import("../domain.ts");
 const { getKeyframeImageQc, keyframeContinuitySignature, reviewKeyframeManually } = await import("../shots/keyframe-image-qc.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { upsertProfile } = await import("../providers/registry.ts");
@@ -52,6 +52,38 @@ function completeAudit(row: ReturnType<typeof checkpoint>, verdict: "changed" | 
   assert.ok(input);
   run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson(strategyReport(input, verdict)) }), row.active_job_id);
 }
+test("旧逐格否决只接回原方案完整正文核验一次，保持次数及原回执；新否决不循环",async()=>{
+  const f=fixture();
+  const panels=["左上","右上","左下","右下"].map((position,i)=>({position,role:["First","过渡1","过渡2","Last"][i],description:`第${i+1}格终端独占画面`}));
+  updateShot(f.shot.id,{keyframePanels:panels});
+  let row={...get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?",f.episode.id),table:"episode_pipelines",state:JSON.parse(get<any>("SELECT state_json FROM episode_pipelines WHERE episode_id=?",f.episode.id).state_json)};
+  row.state.keyframeBlocks[f.shot.id].inputSignature=keyframeInputSignature(getShot(f.shot.id)!);
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`,toJson(row.state),row.id);
+  await step();row=checkpoint(f.episode.id);
+  const proposalId=row.active_job_id;
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"text",text:toJson({panels:panels.map(p=>({...p,description:p.description+"，云层完全散开"})),prompt:"所有格保持固定折痕"})}),proposalId);
+  await step();row=checkpoint(f.episode.id);
+  const {strategyAuditRequest}=await import("../shots/keyframe-strategy-audit.ts");
+  const oldInput={...row.state.keyframeRemediationJob.validationInput};delete oldInput.beforePrompt;delete oldInput.afterPrompt;
+  const originalRequest=JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?",row.active_job_id).input_json);
+  const oldRequest=strategyAuditRequest(oldInput);oldRequest.options={...oldRequest.options,pipelineOwner:originalRequest.options.pipelineOwner};
+  run("UPDATE jobs SET input_json=? WHERE id=?",toJson(oldRequest),row.active_job_id);
+  const oldAuditId=row.active_job_id;completeAudit(row,"equivalent");await step();
+  row=checkpoint(f.episode.id);row.state.keyframeRemediationAttempts[f.shot.id].attempts=2;
+  run(`UPDATE ${row.table} SET status='attention',error_json=?,state_json=? WHERE id=?`,toJson({code:"KEYFRAME_REPAIR_REQUIRED"}),toJson(row.state),row.id);
+  run("UPDATE episode_pipelines SET status='attention' WHERE episode_id=?",f.episode.id);
+  await step();row=checkpoint(f.episode.id);
+  assert.equal(row.state.keyframeRemediationAttempts[f.shot.id].attempts,2);
+  assert.equal(row.state.keyframeRemediationJob.proposalJobId,proposalId);
+  assert.ok(row.state.keyframeRemediationJob.validationInput.afterPrompt.includes("所有格保持固定折痕"));
+  assert.equal(row.state.keyframeStrategyContextRecoveries[f.shot.id].oldAuditJobId,oldAuditId);
+  assert.equal(count(f.shot.id,"image"),0);
+  const original=get<any>("SELECT input_json,output_json FROM jobs WHERE id=?",oldAuditId);
+  completeAudit(row,"equivalent");await step();await step();
+  assert.deepEqual(get<any>("SELECT input_json,output_json FROM jobs WHERE id=?",oldAuditId),original);
+  assert.equal(count(f.shot.id),3);
+  assert.equal(checkpoint(f.episode.id).state.keyframeRemediationAttempts[f.shot.id].attempts,2);
+});
 async function proposed() {
   const f = fixture(); await step();
   const row = checkpoint(f.episode.id);

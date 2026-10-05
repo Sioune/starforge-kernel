@@ -779,7 +779,14 @@ export function parseShotPromptOutput(
         },
       };
     }
+    // The model's shared four-panel constraints are part of the generated plan.
+    // Dropping them silently loses prop identity details that are intentionally
+    // stated once for all visible panels rather than copied into each panel.
+    const sharedPrompt = typeof parsed.prompt === "string" ? parsed.prompt.trim() : "";
+    const sharedSubtitleIssue = sharedPrompt && keyframeSubtitleInstructionIssue(sharedPrompt);
+    if (sharedSubtitleIssue) return { ok: false, error: { code: "KEYFRAME_SUBTITLE_FORBIDDEN", message: sharedSubtitleIssue } };
     const rawPrompt = buildCompositeKeyframePrompt(context.aspectRatio, normalized.panels)
+      + (sharedPrompt ? "\n【四格共同生成约束】\n" + sharedPrompt + "\n" : "")
       + context.cognitionBlock + context.imageReferenceContract + context.avoidBlock
       + (keyframeQcFeedbackOverride ?? context.keyframeQcFeedbackBlock) + "\n" + safetyPresentationGuard(context.shot);
     const prompt = sanitizeShotPromptStyle(context.shot, rawPrompt);

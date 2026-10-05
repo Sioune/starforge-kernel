@@ -39,6 +39,15 @@ const modelOutput = JSON.stringify({ panels: [
   { position: "右下", role: "Last", description: "新娘穿过宫门，回头看向身后逐渐关闭的门。" },
 ] });
 
+test("四格共同道具约束进入实际生图正文，不能被只取 panels 丢掉", () => {
+  const output={...JSON.parse(modelOutput),prompt:"所有可见格的纸件严格保持窄长比例、固定折痕和阅读方向右下永久缺角；无字幕。"};
+  const parsed=parseShotPromptOutput(otherShot.id,"keyframe",JSON.stringify(output));
+  assert.ok(parsed.ok);
+  if(parsed.ok)assert.match(parsed.result.prompt,/所有可见格的纸件严格保持窄长比例、固定折痕和阅读方向右下永久缺角/u);
+  const forbidden=parseShotPromptOutput(otherShot.id,"keyframe",JSON.stringify({...output,prompt:"在画面下方添加对白字幕"}));
+  assert.equal(forbidden.ok,false);
+});
+
 test("手动关键帧自检问题进入重新写作输入与最终可复制的生图提示词", () => {
   recordQc(otherShot.id, "failed", "2026-09-28T01:00:00.000Z", ["守卫盔甲颜色错误"]);
   recordQc(shot.id, "failed", "2026-09-28T02:00:00.000Z", ["左下突然出现凤冠，前镜没有"], ["右下宫门位置不清"]);

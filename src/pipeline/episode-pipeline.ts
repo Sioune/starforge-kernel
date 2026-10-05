@@ -77,7 +77,7 @@ import { assetOutputBaseRequest, assetOutputDiagnostic, assetOutputRepairRequest
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
 import { sceneBindingAuditRequest, parseSceneBindingAudit } from "../assets/scene-asset-binding.ts";
 import { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, needsMountedEvidenceAudit, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
-import { parseStrategyAudit, strategyAuditRequest, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
+import { parseStrategyAudit, strategyAuditRequest, legacyStrategyAuditInput, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { recoverVideoPromptJob, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
 import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue, type RecoveryIssue } from "./recovery-policy.ts";
@@ -285,6 +285,7 @@ type PipelineState = {
     contentAttemptsBefore: number; contentAttemptsAfter: number; resumedAt: string;
     originalError: { code: string; message: string; retryable?: boolean }; originalBlockedIssue?: RecoveryIssue }>;
   keyframeStrategyAudits?: Record<string, { proposalJobId: string; auditJobId: string; report: StrategyAuditReport }>;
+  keyframeStrategyContextRecoveries?: Record<string, { oldAuditJobId: string; auditJobId: string; at: string }>;
   assetDiscovery?: { input: AssetDiscoveryInput; invalidJobId?: string; proposal?: AssetDiscoveryReport; proposalJobId?: string;
     mountedAuditJobId?: string;
     reconciliation?: { context: MountedReconciliationContext; proposal?: MountedReconciliationReport; proposalJobId?: string };
@@ -565,7 +566,7 @@ function scopedInitialState(parent: PipelineRow, shot: Shot, inheritActive: bool
   const state = pipelineState(parent);
   const next = inheritActive ? { ...state } : clearActiveState(parent, state);
   for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts",
-    "videoPromptRepairs", "videoPromptWorkflows", "keyframeStrategyAudits", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
+    "videoPromptRepairs", "videoPromptWorkflows", "keyframeStrategyAudits", "keyframeStrategyContextRecoveries", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
     if (state[key]) (next as Record<string, unknown>)[key] = Object.fromEntries(Object.entries(state[key]!).filter(([id]) => id === shot.id));
   }
   next.keyframeHardFailure = state.keyframeHardFailure?.shotId === shot.id ? state.keyframeHardFailure : undefined;
@@ -668,7 +669,7 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
   state.retryAttempts = aggregateRetryLedger(state.retryAttempts, children.map(child => ({
     shotId: child.scope_shot_id!, attempts: pipelineState(child).retryAttempts,
   })));
-  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts", "skippedTasks", "keyframeStrategyAudits", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
+  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts", "skippedTasks", "keyframeStrategyAudits", "keyframeStrategyContextRecoveries", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
     const merged = Object.assign({}, ...children.map((child) => pipelineState(child)[key] ?? {}));
     if (Object.keys(merged).length) (state as Record<string, unknown>)[key] = merged;
     else delete state[key];
@@ -1119,6 +1120,66 @@ function keyframeRemediationEvidence(shotId: string, fallback: string): string {
   return [fallback, report.feedback, ...(report.hardIssues ?? []), report.summary].filter(Boolean).join("；");
 }
 
+function strategyConfirmedSource(shot: Shot): string {
+  const rawSpec=fromJson<Record<string,unknown>>(shot.specJson,{});
+  const confirmedSpec=Object.fromEntries(["logline","firstFrame","beats","performance","camera","dialogue","narration","lastFrame","focusCharacters","manualPrompt"]
+    .filter(key=>rawSpec[key]!==undefined).map(key=>[key,rawSpec[key]]));
+  return shot.prompt+"\n确认分镜设定："+toJson(confirmedSpec)+"\n场景承接："+toJson(sceneRelation(shot.id));
+}
+
+/** A v1 audit did not see the effective shared prompt. Recheck the SAME owned
+ * proposal once, retaining every creative/media counter and the old verdict.
+ * This is not a quality approval or another paid submission. */
+async function reconnectStrategyContext(yieldIfBusy:()=>Promise<void>|undefined):Promise<void> {
+  for(const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention') AND stage='generate-keyframes'")) {
+    await yieldIfBusy();
+    const config=pipelineConfig(parent);
+    if(config.executionMode!=="end-to-end" || config.runScope!=="production") continue;
+    for(const row of shotRows(parent).length?shotRows(parent):[parent]) {
+      const state=pipelineState(row),shot=row.scope_shot_id?getShot(row.scope_shot_id):pipelineShots(row)[0];
+      if(!shot || row.status!=="attention" || row.stage!=="generate-keyframes" || row.active_job_id || pipelineLaneById.has(row.id)
+        || state.keyframeRemediationJob || state.assetDiscovery || state.assetRepair || state.skippedTasks?.[shot.id]
+        || !shotResumeScopeAllows(pipelineState(parent),parent.run_id,row.id) || hasInFlightKeyframeWork(shot.id)
+        || usableSelectedAsset(shot.id,"image") || usableSelectedAsset(shot.id,"video")) continue;
+      const block=state.keyframeBlocks?.[shot.id],saved=state.keyframeStrategyAudits?.[shot.id];
+      if(!block || block.category===IMAGE_SAFETY_CATEGORY || !saved || saved.report.verdict==="changed" || saved.report.verdict==="conflict"
+        || state.keyframeStrategyContextRecoveries?.[shot.id] || fromJson<{code?:string}>(row.error_json,{}).code!=="KEYFRAME_REPAIR_REQUIRED") continue;
+      const audit=getJobExecution(saved.auditJobId),proposal=getJobExecution(saved.proposalJobId);
+      if(!audit || !proposal || audit.job.status!=="succeeded" || proposal.job.status!=="succeeded" || audit.job.targetId!==shot.id || proposal.job.targetId!==shot.id) continue;
+      const owned=[audit,proposal].every(e=>{
+        const owner=e.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+        return owner?.pipelineId===(row.parent_pipeline_id??row.id) && owner.runId===row.run_id && owner.shotNodeId===(row.scope_shot_id?row.id:undefined);
+      });
+      const old=legacyStrategyAuditInput(audit.request),prepared=prepareShotPromptRequest(shot.id,"keyframe");
+      if(!owned || !old || !prepared.ok || old.confirmed!==strategyConfirmedSource(shot)
+        || old.references!==prepared.request.imageReferenceContract || JSON.stringify(old.before)!==JSON.stringify(shot.keyframePanels.map(p=>p.description))) continue;
+      // A later authored/generation task owns any newer plan and cannot be stolen.
+      if(all<{input_json:string}>("SELECT input_json FROM jobs WHERE target_id=? AND created_at>?",shot.id,audit.job.createdAt)
+        .some(j=>["keyframe-prompt-writing","keyframe-strategy-audit","keyframe-image"].includes(fromJson<{options?:{taskRole?:string}}>(j.input_json,{}).options?.taskRole??""))) continue;
+      const parsed=parseShotPromptOutput(shot.id,"keyframe",proposal.job.output?.kind==="text"?proposal.job.output.text??"":"",proposal.job.profileLabel);
+      if(!parsed.ok || JSON.stringify(old.after)!==JSON.stringify(parsed.result.panels?.map(p=>p.description))) continue;
+      const input:StrategyAuditInput={...old,beforePrompt:shot.keyframePrompt,afterPrompt:parsed.result.prompt,
+        ...(state.assetDiscoveryReports?.[shot.id]?.report.decision==="rewrite-prompt"?{issues:[{id:"F1",description:state.assetDiscoveryReports[shot.id]!.report.reason}]}:{})};
+      const request=strategyAuditRequest(input);
+      request.options={...request.options,pipelineOwner:audit.request.options?.pipelineOwner};
+      db.exec("SAVEPOINT strategy_context_reconnect");
+      try {
+      updatePipeline(row,{status:"running",error:null,finishedAt:null});
+      if(parent.id!==row.id) updatePipeline(parent,{status:"running",error:null,finishedAt:null});
+      const created=createJob({capability:"text",targetType:"shot",targetId:shot.id,profileId:config.textProfileId,request,
+        idempotencyKey:`keyframe-context-v2:${row.run_id}:${audit.job.id}`});
+      if(!created.ok) { db.exec("ROLLBACK TO strategy_context_reconnect; RELEASE strategy_context_reconnect");continue; }
+      updatePipeline(row,{status:"running",error:null,finishedAt:null,activeJobId:created.job.id,state:{...state,
+        keyframeStrategyContextRecoveries:{...state.keyframeStrategyContextRecoveries,[shot.id]:{oldAuditJobId:audit.job.id,auditJobId:created.job.id,at:nowIso()}},
+        keyframeRemediationJob:{shotId:shot.id,inputSignature:keyframeInputSignature(shot),jobId:created.job.id,proposalJobId:proposal.job.id,validationInput:input}},
+        message:`${shot.code} 接回原改稿，核验实际完整生成约束及最新问题；保留原次数，未重复生图`});
+      if(parent.id!==row.id && parent.status==="attention") updatePipeline(parent,{status:"running",error:null,finishedAt:null,message:"已接回原关键帧方案的完整约束核验"});
+      db.exec("RELEASE strategy_context_reconnect");
+      } catch(error) { db.exec("ROLLBACK TO strategy_context_reconnect; RELEASE strategy_context_reconnect"); throw error; }
+    }
+  }
+}
+
 /** 付费生图被硬门禁挡住时，先限次重写四格机位/状态，而不是原样续跑或只追加审核文字。 */
 function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipelineConfig,
   blocks: NonNullable<PipelineState["keyframeBlocks"]>): boolean {
@@ -1286,6 +1347,8 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
                 + "\n场景承接：" + toJson(sceneRelation(shot.id)),
               before: shot.keyframePanels.length ? shot.keyframePanels.map(p => p.description) : [shot.keyframePrompt || shot.prompt],
               after: panels.map(p => p.description), references: prepared.request.imageReferenceContract,
+              beforePrompt: shot.keyframePrompt || buildCompositeKeyframePrompt(prepared.request.aspectRatio,shot.keyframePanels),
+              afterPrompt: parsed.result.prompt,
               issues: blocks[shot.id]?.repairEvidence?.findings.length
                 ? blocks[shot.id]!.repairEvidence!.findings.map((finding, i) => ({ id: `F${i + 1}`, description: toJson(finding) }))
                 : [{ id: "F1", description: blocks[shot.id]?.reason ?? "原关键帧硬门禁未通过" }],
@@ -1386,7 +1449,7 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
     `# 前后镜状态（已优选的画面不能擅自推翻）\n${neighbours.map((candidate) => `${candidate.code}：${candidate.prompt}；已优选图=${Boolean(usableSelectedAsset(candidate.id, "image"))}；四格=${JSON.stringify(candidate.keyframePanels)}`).join("\n")}`,
   ].join("\n\n") : [prepared.request.prompt,
     "# 关键帧硬门禁自动修复（必须真正改变四格内容、机位或状态安排）",
-    `${target.shotCode} 上一版已被否决：${structuredRepairContext(target.repairEvidence) || keyframeRemediationEvidence(shot.id, target.reason)}`,
+    `${target.shotCode} 上一版已被否决：${structuredRepairContext(target.repairEvidence) || (state.assetDiscoveryReports?.[shot.id]?.report.decision === "rewrite-prompt" ? target.reason : keyframeRemediationEvidence(shot.id, target.reason))}`,
     attempts[shot.id]?.lastError ? `# 上次重规划未通过的原因（必须修复）\n${attempts[shot.id]!.lastError}` : "",
     state.assetDiscoveryReports?.[shot.id]?.report.decision === "rewrite-prompt"
       ? `# 缺资产复核改判（不要迎合错误提示词补资产）\n${state.assetDiscoveryReports[shot.id]!.report.reason}` : "",
@@ -5480,6 +5543,7 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
     keyframeReplanRecoveries: state.keyframeReplanRecoveries,
     keyframeSafetyAttempts: state.keyframeSafetyAttempts,
     keyframeStrategyAudits: state.keyframeStrategyAudits,
+    keyframeStrategyContextRecoveries: state.keyframeStrategyContextRecoveries,
     assetDiscovery: state.assetDiscovery,
     assetDiscoveryReports: state.assetDiscoveryReports,
     keyframeRemediationJob: obsoleteRemediation ? undefined : state.keyframeRemediationJob,
@@ -6463,6 +6527,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   reconcileSubtitleRetryAttention();
   await reconnectLegacyDependencySkips(yieldIfBusy);
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
+  await reconnectStrategyContext(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
   await reconcileScopedDependencyResolutions(yieldIfBusy);
   await reconcilePassedKeyframeSelections(yieldIfBusy);
