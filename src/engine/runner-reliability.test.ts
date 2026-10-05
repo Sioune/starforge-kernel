@@ -384,3 +384,49 @@ test('账号名额全部占用仍能结束原平台拒绝；不触碰其它执�
     assert.equal(all<{count:number}>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=?",shot.id)[0].count,1);
   } finally {releaseProviderLease(first);releaseProviderLease(second);}
 });
+
+
+test('人工等待/暂停不请求轮询名额，同通道后续原任务立即获得调度', async()=>{
+  const {createShot}=await import('../domain.ts');const {ASSET_DIR}=await import('../db.ts');
+  const {mkdirSync,writeFileSync}=await import('node:fs');const {getJimengBrowserTask}=await import('../providers/adapters/jimeng-browser.ts');
+  const f=fixture();const dir=join(ASSET_DIR,'jimeng-browser','tasks');mkdirSync(dir,{recursive:true});
+  const ids=[];
+  for(const [index,state] of ['awaiting_manual','paused','awaiting_confirmation','submitted'].entries()){
+    const shot=createShot({episodeId:f.a.id,code:'SH'+index,title:state});
+    const c=createJob({capability:'video',profileId:f.video.id,targetType:'shot',targetId:shot.id,request:{prompt:'原输入',referenceImages:[]}});assert.ok(c.ok);ids.push(c.job.id);
+    run("UPDATE jobs SET status='running',remote_task_id=?,attempt=1 WHERE id=?",c.job.id,c.job.id);
+    writeFileSync(join(dir,c.job.id+'.json'),JSON.stringify({id:c.job.id,jobId:c.job.id,state,confirmationDecision:state==='awaiting_confirmation'?'manual_required':undefined,options:{},referenceImages:[],createdAt:new Date().toISOString()}));
+  }
+  const calls:string[]=[];browser.poll=async(_ctx,id)=>{calls.push(id);return {ok:true,output:{done:false,progress:0.5}}};
+  await tick(undefined,'browser-automation');await tick(undefined,'browser-automation');
+  assert.deepEqual(calls,[ids[3],ids[3]]);assert.equal(listProviderLeaseRequests().length,0);
+  assert.deepEqual(ids.slice(0,3).map(id=>getJimengBrowserTask(id)?.state),['awaiting_manual','paused','awaiting_confirmation']);
+  assert.equal(all('SELECT id FROM jobs WHERE profile_id=?',f.video.id).length,4,'No replacement paid Jobs');
+});
+
+test('修复后的上传路径仅自动接回未提交原任务一次；保留次数、输入与 owner，暂停/取消不复活',async()=>{
+  const {createShot}=await import('../domain.ts');const {ASSET_DIR}=await import('../db.ts');const {mkdirSync,writeFileSync}=await import('node:fs');
+  const {getJimengBrowserTask,updateJimengBrowserTask}=await import('../providers/adapters/jimeng-browser.ts');
+  const f=fixture(),shot=createShot({episodeId:f.a.id,code:'SH001',title:'上传恢复'});const parent='upload-owner-'+serial,owner={pipelineId:parent,runId:'original-run'};
+  run("INSERT INTO episode_pipelines(id,episode_id,run_id,status,created_at,updated_at) VALUES (?,?,?,'paused','now','now')",parent,f.a.id,owner.runId);
+  // Fixture represents an already admitted original job, not a fresh job under a paused owner.
+  const c=createJob({capability:'video',profileId:f.video.id,targetType:'shot',targetId:shot.id,request:{prompt:'原输入',referenceImages:[],options:{pipelineOwner:owner}}});
+  assert.ok(c.ok);const id=c.job.id;run("UPDATE jobs SET status='running',remote_task_id=?,attempt=1,cost_micros=123 WHERE id=?",id,id);
+  const before=get<{input_json:string,profile_snapshot_json:string}>('SELECT input_json,profile_snapshot_json FROM jobs WHERE id=?',id)!;
+  const dir=join(ASSET_DIR,'jimeng-browser','tasks');mkdirSync(dir,{recursive:true});const error='提交前准备失败：JIMENG_UPLOAD_INPUT_UNAVAILABLE: 缺少固定输入框。已用尽自动恢复次数';
+  writeFileSync(join(dir,id+'.json'),JSON.stringify({id,jobId:id,state:'awaiting_manual',error,workerSlot:'B',options:{},referenceImages:[],promptSha256:'a'.repeat(64),createdAt:new Date().toISOString(),confirmationPolicy:{mode:'auto-below-limit',maxCreditsPerVideo:300},automation:{checkpoint:'model_selected',stageAttempt:3,maxStageAttempts:3}}));
+  let polls=0;browser.poll=async()=>{polls++;return {ok:true,output:{done:false}}};
+  const background=process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED,takeover=process.env.KERNEL_JIMENG_AUTO_TAKEOVER;
+  try{
+    process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED='1';process.env.KERNEL_JIMENG_AUTO_TAKEOVER='1';
+    await tick(undefined,'browser-automation');assert.equal(getJimengBrowserTask(id)?.state,'awaiting_manual');assert.equal(polls,0);
+    run("UPDATE episode_pipelines SET status='running' WHERE id=?",parent);
+    await tick(undefined,'browser-automation');const repaired=getJimengBrowserTask(id)!;
+    assert.equal(repaired.state,'awaiting_browser');assert.equal(repaired.automation.stageAttempt,3);assert.equal(repaired.workerSlot,'B');assert.equal(repaired.automation.uploadRepair?.previousError,error);assert.equal(polls,1);
+    updateJimengBrowserTask(id,{state:'awaiting_manual',error});await tick(undefined,'browser-automation');assert.equal(polls,1,'Repair exhaustion does not repeat or acquire a seat');
+    assert.equal(getJimengBrowserTask(id)?.state,'awaiting_manual');assert.deepEqual(get('SELECT input_json,profile_snapshot_json FROM jobs WHERE id=?',id),before);
+    assert.equal(getJob(id)?.costMicros,123);assert.equal(getJob(id)?.attempt,1);
+    for(const state of ['paused','cancelled'] as const){updateJimengBrowserTask(id,{state});await tick(undefined,'browser-automation');assert.equal(getJimengBrowserTask(id)?.state,state);assert.equal(polls,1);}
+    assert.equal(all('SELECT id FROM jobs WHERE target_id=?',shot.id).length,1);
+  }finally{process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED=background;if(takeover===undefined)delete process.env.KERNEL_JIMENG_AUTO_TAKEOVER;else process.env.KERNEL_JIMENG_AUTO_TAKEOVER=takeover;}
+});

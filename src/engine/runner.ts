@@ -1,5 +1,6 @@
 import { ASSET_DIR, ROOT, all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
-import { getJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
+import { getJimengBrowserTask, repairJimengUploadPreparation } from "../providers/adapters/jimeng-browser.ts";
+import { isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { getAdapter } from "../providers/adapters/index.ts";
 import { resolveProfile, resolveSecretValue } from "../providers/registry.ts";
@@ -1065,7 +1066,21 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
   };
   const reservePoll = (): ReservedJob | undefined => {
     const remoteJobs = all<JobRecord>("SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at,id");
-    const running = remoteJobs.filter(job => !reconcileJimengPlatformFailure(job.id));
+    const running = remoteJobs.filter(job => {
+      if (reconcileJimengPlatformFailure(job.id)) return false;
+      const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
+      if (profile?.adapter !== 'jimeng-browser' || job.remote_task_id !== job.id) return true;
+      let task = getJimengBrowserTask(job.id);
+      if (task && job.capability === 'video' && job.target_type === 'shot'
+        && businessOwnerDisposition(job) === 'runnable' && !inFlightJobIds.has(job.id)
+        && !listProviderLeases().some(lease => lease.task_id === job.id)
+        && repairJimengUploadPreparation(job.id)) task = getJimengBrowserTask(job.id);
+      if (task && isJimengPollingDormant(task)) {
+        cancelProviderLeaseRequest(job.id);
+        return false;
+      }
+      return true;
+    });
     const runningIds = new Set(running.map((job) => job.id));
     for (const id of asyncPollAt.keys()) if (!runningIds.has(id)) asyncPollAt.delete(id);
     const candidates = running.filter((job) => !inFlightJobIds.has(job.id) && laneHasCapacity(workerLaneForJob(job)) && (!lane || workerLaneForJob(job) === lane))

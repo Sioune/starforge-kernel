@@ -15,7 +15,7 @@ import { FileTaskIndex } from "../../performance/file-task-index.ts";
 import { captureObservedProcess, ProcessWatchdogError } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
 import { isJimengTakeoverTaskCoolingDown } from "../takeover-owner.ts";
-import { canResumeJimengPreparation } from "../../shared/jimeng-recovery.ts";
+import { canResumeJimengPreparation, canRepairJimengUploadPreparation, JIMENG_UPLOAD_REPAIR_VERSION } from "../../shared/jimeng-recovery.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -92,6 +92,7 @@ export type JimengAutomationProgress = {
   interferenceDetectedAt?: string;
   lease?: JimengAutomationLease;
   preparationResumes?: Array<{ at: string; previousError: string; previousAttempts: number }>;
+  uploadRepair?: { version: string; at: string; previousError: string; previousAttempts: number };
 };
 
 export type JimengConversationWitness = {
@@ -440,6 +441,20 @@ export function resumeJimengBrowserTask(id: string, expectedUpdatedAt?: string):
       updatedAt: now,
     }),
   };
+}
+
+/** Caller must verify the original Job and business owner are still runnable.
+ * No submission evidence is cleared and no existing attempt counter is reset. */
+export function repairJimengUploadPreparation(id: string): boolean {
+  const current = getJimengBrowserTask(id);
+  if (!isJimengAutoTakeoverEnabled() || !current || !canRepairJimengUploadPreparation(current) || isJimengLeaseActive(current)) return false;
+  if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
+    && get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", id, current.workerSlot ?? '')) return false;
+  const now = new Date().toISOString();
+  saveTask({ ...current, state: 'awaiting_browser', error: '', updatedAt: now,
+    automation: { ...current.automation, uploadRepair: { version: JIMENG_UPLOAD_REPAIR_VERSION,
+      at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt } } });
+  return true;
 }
 
 export function cancelJimengBrowserTask(id: string, reason = "用户取消了网页自动化任务"): JimengTaskControlResult {

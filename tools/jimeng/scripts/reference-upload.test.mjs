@@ -182,3 +182,27 @@ test('提交前技术失败写回有界恢复；支付意图、人工预算与�
     assert.equal(preparationFailurePatch({ ...task, ...patch }, error, 'submit'), null);
   assert.equal(preparationFailurePatch(task, new Error('页面预计需要 500 积分，超过自动确认上限 300'), 'submit'), null);
 });
+
+test('12 张参考图首批 6 张成功、后批失败且只有临时 chooser 时，逐张补齐保留原前缀', {timeout:30000}, async()=>{
+  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+  try{
+    const page=await browser.newPage();
+    await page.setContent('<div hidden data-content-generator-references="true"><input type="file" multiple></div><div data-content-generator-references="true" id="active"><button id="active-reference-upload-0">上传</button></div><button onclick="payments++">生成</button><script>window.payments=0;window.picks=[];document.querySelector("#active-reference-upload-0").onclick=()=>{const f=document.createElement("input");f.type="file";f.multiple=true;f.hidden=true;document.body.append(f);f.onchange=()=>{picks.push([...f.files].map(x=>x.name));for(const file of f.files){const img=document.createElement("img");img.alt=file.name;document.querySelector("#active").append(img)}f.remove()};f.click()};</script>');
+    const files=Array.from({length:12},(_,i)=>({name:'reference'+i+'.png',mimeType:'image/png',buffer:Buffer.from('image'+i)}));
+    let batches=0,clears=0;
+    const read=async()=>await page.locator('#active img').evaluateAll(imgs=>imgs.map(img=>({src:img.alt,ready:true,uploading:false})));
+    const result=await uploadReferenceFiles(files,{
+      select:async(paths,mode)=>{if(mode==='filechooser'&&++batches===2)throw Error('JIMENG_REFERENCE_UPLOAD_TIMEOUT: second batch');await chooseReferenceFilesStandard(page,paths,{transport:mode});},
+      read,clear:async()=>{clears++;await page.locator('#active img').evaluateAll(imgs=>imgs.forEach(img=>img.remove()));},
+      audit:async count=>{const refs=await read();return {orderVerified:refs.length===count&&refs.every((r,i)=>r.src===files[i].name),uniqueCount:new Set(refs.map(r=>r.src)).size,duplicateCount:0};},
+      wait:ms=>page.waitForTimeout(ms),settleMs:0,
+    });
+    assert.equal(result.count,12);assert.equal(result.uploadMode,'serial');assert.equal(clears,1);
+    const picked=await page.evaluate(()=>picks);assert.deepEqual(picked.map(x=>x.length),[6,1,1,1,1,1,1]);
+    assert.deepEqual(picked.flat(),files.map(x=>x.name));assert.equal(await page.evaluate(()=>payments),0);
+    assert.equal(await page.locator('#active input').count(),0);
+    await page.evaluate(()=>{for(let i=0;i<2;i++){const f=document.createElement('input');f.type='file';document.querySelector('#active').append(f)}});
+    await assert.rejects(chooseReferenceFilesStandard(page,[files[0]],{transport:'html-input'}),/INPUT_UNAVAILABLE/);
+  }finally{await browser.close()}
+});

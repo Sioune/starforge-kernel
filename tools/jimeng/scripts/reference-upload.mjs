@@ -157,7 +157,13 @@ export async function chooseReferenceFilesStandard(page, paths, {
   await expandReferencePanel(page, { isCurrent });
   if (transport === 'html-input') {
     const input = scope.locator('input[type="file"]');
-    if (await input.count() !== 1) throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE: 当前编辑器没有唯一的标准文件输入，不能盲选其他编辑器');
+    const count = await input.count();
+    // Jimeng creates and removes its chooser input under body. After a partial
+    // batch there may be no persistent input at all. Reopen the owned chooser
+    // for ONE file; keep the verified prefix instead of restarting the batch.
+    if (count === 0 && paths.length === 1)
+      return chooseReferenceFilesStandard(page, paths, { transport: 'filechooser', isCurrent, timeoutMs });
+    if (count !== 1) throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE: 当前编辑器没有唯一的标准文件输入，不能盲选其他编辑器');
     await current();
     await input.setInputFiles(paths, { timeout: timeoutMs });
   } else {

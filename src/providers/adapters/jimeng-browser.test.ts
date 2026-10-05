@@ -145,3 +145,14 @@ test("选择样片模式只建立 480P 网页任务包，不触发提交", async
     else process.env.KERNEL_JIMENG_AUTO_TAKEOVER = previous;
   }
 });
+
+
+test('上传技术修复限定未付费自动准备；提交身份、人工确认、平台拒绝与已有修复标记均保留',async()=>{
+ const {canRepairJimengUploadPreparation,JIMENG_UPLOAD_REPAIR_VERSION}=await import('../../shared/jimeng-recovery.ts');
+ const base={state:'awaiting_manual',error:'提交前准备失败：JIMENG_UPLOAD_INPUT_UNAVAILABLE: 原输入缺失',confirmationPolicy:{mode:'auto-below-limit'},automation:{checkpoint:'model_selected'}};
+ assert.equal(canRepairJimengUploadPreparation(base),true);
+ for(const patch of [{state:'paused'},{state:'cancelled'},{state:'failed'},{submittedAt:'paid'}, {submissionAttempt:{}},{boundRecord:{}},
+  {confirmationDecision:'manual_required'},{confirmationPolicy:{mode:'manual'}},{error:'即梦明确拒绝此镜：平台规则'},
+  {error:'等待人工批准费用'},{automation:{checkpoint:'submitted'}},
+  {automation:{...base.automation,uploadRepair:{version:JIMENG_UPLOAD_REPAIR_VERSION}}}])assert.equal(canRepairJimengUploadPreparation({...base,...patch}),false);
+});

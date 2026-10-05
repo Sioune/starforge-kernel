@@ -2,6 +2,7 @@ import { type TaskCenterStatus, DISTRIBUTION_STATUS_LABEL, distributionPlatformL
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask } from "./api.ts";
 import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
+import { mergeTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { createProgressiveFeed, feedTask } from "./progressive-feed.ts";
 import { RuntimeWorkPanel } from "./runtime-work.tsx";
 import { collapseLogicalJobs, jobResultLabel, jobTargetHref, completedJobAction, queuePriorityCompare, Crumbs } from "./app-shared.tsx";
@@ -129,13 +130,23 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
     setLoading(true); setError(""); setSyncedAt(null);
     const loaded = () => setLoading(false);
     const feed = createProgressiveFeed([
-      feedTask("进行中任务", signal => api.jobSummaries(100,"active",dramaId,{signal}), value => {
-        setJobs(current => [...value.jobs, ...current.filter(job => job.status !== "queued" && job.status !== "running")]); loaded();
-      }),
-      feedTask("完成记录", signal => api.jobHistoryPage(dramaId,undefined,{signal}), value => {
-        setJobs(current => [...current.filter(job => job.status === "queued" || job.status === "running"), ...value.jobs]); loaded();
-        if (!history.expanded) setHistoryCursor(value.nextCursor);
-        else setOlderJobs(current => [...new Map([...current,...value.jobs].map(job => [job.id,job])).values()]);
+      feedTask("后台任务", async signal => {
+        const [active, completed] = await Promise.allSettled([
+          api.jobSummaries(100,"active",dramaId,{signal}),
+          api.jobHistoryPage(dramaId,undefined,{signal}),
+        ]);
+        return { active, completed };
+      }, ({ active, completed }) => {
+        setJobs(current => mergeTaskJobSnapshots(current,
+          active.status === 'fulfilled' ? active.value.jobs : undefined,
+          completed.status === 'fulfilled' ? completed.value.jobs : undefined));
+        loaded();
+        if (completed.status === 'fulfilled') {
+          if (!history.expanded) setHistoryCursor(completed.value.nextCursor);
+          else setOlderJobs(current => [...new Map([...current,...completed.value.jobs].map(job => [job.id,job])).values()]);
+        }
+        const failures = [active,completed].filter(result => result.status === 'rejected');
+        if (failures.length) throw new Error(failures.map(result => String(result.reason)).join('；'));
       }),
       feedTask("总装渲染", signal => api.assemblyRenderFeed(100,dramaId,{signal}), value => { setRenders(value.renders); loaded(); }),
       feedTask("字幕任务", signal => api.assemblySubtitleFeed(100,dramaId,{signal}), value => { setSubtitleTracks(value.tracks); loaded(); }),
@@ -196,7 +207,9 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
       title: jobResultLabel(job),
       target: job.targetLabel ?? `任务目标 ${job.targetId}`,
       category: taskCenterCategory(job),
-      status: job.browserAttention ? "attention" : job.queuePending ? "queued" : job.status,
+      status: ['queued','running'].includes(job.status)
+        ? job.browserAttention ? "attention" : job.queuePending ? "queued" : job.status
+        : job.status,
       progress: job.progress,
       createdAt: job.createdAt,
       finishedAt: job.finishedAt,

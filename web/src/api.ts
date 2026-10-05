@@ -419,6 +419,7 @@ export type VideoIdentityQc = {
   finishedAt: string | null;
 };
 export type Job = {
+  attempt?: number;
   id: string; dramaId: string | null; dramaTitle: string | null; capability: string; profileLabel: string; adapter: string; status: "queued" | "running" | "succeeded" | "failed" | "cancelled"; progress: number | null;
   workerLane: "codex-keyframe-image" | "codex-asset-image" | "codex-asset-brief" | "codex-keyframe-prompt" | "codex-video-prompt" | "codex-prompt-writing" | "codex-episode-resplit" | "codex-asset-mount" | "codex-analysis" | "browser-automation" | "external";
   workerLaneLabel: string;
