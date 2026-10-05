@@ -282,7 +282,7 @@ type PipelineState = {
     outputRepair?: AssetOutputRepair };
   mountedEvidenceScopeUpgrade?: { fromJobId: string; toJobId: string; upgradedAt: string };
   assetDiscoveryScopeRepair?: { fromJobId: string; fromInputSignature: string; inputSignature: string; upgradedAt: string };
-  assetDiscoveryInventoryRecovery?: { fromJobId: string; inputSignature: string; blockedInputSignature?: string; reconnectedAt: string };
+  assetDiscoveryInventoryRecovery?: { fromJobId: string; latestJobId?: string; inputSignature: string; blockedInputSignature?: string; reconnectedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
   keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
@@ -299,6 +299,7 @@ type PipelineState = {
   retryAttempts?: Record<string, { attempts: number; stage: string; action: string; targetId: string; code: string; message: string; updatedAt: string }>;
   stageRetryAttempts?: Record<string, number>;
   skippedTasks?: Record<string, { targetId: string; label: string; stage: string; action: string; code: string; message: string; attempts: number; skippedAt: string }>;
+  legacyDependencySkipRecoveries?: Record<string, { original: NonNullable<PipelineState["skippedTasks"]>[string]; runId: string; recoveredAt: string }>;
   partialCompletion?: boolean;
 };
 
@@ -2080,7 +2081,8 @@ function mountedInventoryRepairJobId(row: PipelineRow): string | undefined {
     || fromJson<{code?:string}>(row.error_json,{}).code!=="ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED"
     || !pending || pending.input.purpose!=="inventory" || pending.proposal || pending.reconciliation || pending.appearance) return;
   const jobId=row.active_job_id??pending.invalidJobId;
-  if(!jobId || state.assetDiscoveryInventoryRecovery?.fromJobId===jobId) return;
+  if(!jobId || state.assetDiscoveryInventoryRecovery?.fromJobId===jobId
+    || state.assetDiscoveryInventoryRecovery?.latestJobId===jobId) return;
   const execution=getJobExecution(jobId),shot=getShot(pending.input.shotId);
   if(!execution || !shot || execution.job.status!=="succeeded" || execution.job.capability!=="text"
     || execution.job.targetType!=="shot" || execution.job.targetId!==shot.id || inspectPropContinuity(shot.id).length
@@ -2093,12 +2095,34 @@ function mountedInventoryRepairJobId(row: PipelineRow): string | undefined {
   if(get<{n:number}>(`SELECT COUNT(*) n FROM jobs WHERE target_type='shot' AND target_id=? AND capability='text'
     AND status IN ('queued','running') AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=?
     AND json_extract(input_json,'$.options.pipelineOwner.runId')=?`,shot.id,owner.pipelineId,row.run_id)?.n) return;
-  try {
-    const report=parseAssetDiscovery(execution.job.output?.kind==="text"?execution.job.output.text??"":"",current,true);
-    if(report.decision!=="mount" || !needsMountedEvidenceAudit(current,report)) return;
-    mountedEvidenceAuditRequest(current,report); // validates the exact subset without an execution
-    return jobId;
-  } catch { return; }
+  // Walk only the sealed bounded repair chain. An earlier report can become
+  // expressible after a decoder fix while a later repair added an invalid binding.
+  // A valid negative/latest recommendation, foreign owner or altered source ends
+  // the search; no unrelated historical report or new model call is substituted.
+  let candidate=execution;
+  const visited=new Set<string>();
+  for(let depth=0;depth<=MAX_ASSET_OUTPUT_REPAIRS;depth++) {
+    if(visited.has(candidate.job.id)) return;visited.add(candidate.job.id);
+    const candidateOwner=candidate.request.options?.pipelineOwner as typeof owner;
+    if(candidate.job.status!=="succeeded" || candidate.job.capability!=="text" || candidate.job.targetType!=="shot"
+      || candidate.job.targetId!==shot.id || candidateOwner?.pipelineId!==owner.pipelineId || candidateOwner.runId!==row.run_id
+      || candidateOwner.shotNodeId!==owner.shotNodeId || !assetDiscoveryReceiptInput(candidate.request,current)) return;
+    try {
+      const report=parseAssetDiscovery(candidate.job.output?.kind==="text"?candidate.job.output.text??"":"",current,true);
+      if(report.decision!=="mount" || !needsMountedEvidenceAudit(current,report)) return;
+      mountedEvidenceAuditRequest(current,report);
+      return candidate.job.id;
+    } catch {
+      const repair=candidate.request.options?.assetDiscoveryOutputRepair as AssetOutputRepair|undefined;
+      if(!repair || repair.inputSignature!==current.inputSignature || !assetOutputBaseRequest(candidate.request)) return;
+      const prior=getJobExecution(repair.sourceJobId);
+      if(!prior || prior.job.createdAt>candidate.job.createdAt) return;
+      try {
+        if(assetOutputDiagnostic(prior.request,current.inputSignature,prior.job.id,"验证原修复链","").baseRequestHash!==repair.baseRequestHash) return;
+      } catch {return;}
+      candidate=prior;
+    }
+  }
 }
 
 /** Close only the original machine refusal after its owned independent
@@ -6101,7 +6125,7 @@ function legacyEvidenceRecovery(row: PipelineRow): { state: PipelineState; activ
 
 async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
   for (const parent of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status IN ('running','attention')
-    AND stage IN ('generate-keyframes','generate-videos')`)) {
+    AND stage IN ('prepare-assets','write-keyframe-prompts','generate-keyframes','write-video-prompts','generate-videos')`)) {
     await yieldIfBusy();
     const live = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", parent.id);
     if (!live || live.run_id !== parent.run_id || live.status !== parent.status || live.state_json !== parent.state_json) continue;
@@ -6119,6 +6143,7 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
       updatePipeline(row, { status: "running", error: null, finishedAt: null,
         activeJobId: mixed??mountedScopeRepairJobId(row),
         state: { ...state, activeRecoveryKey: undefined, ...(mixed?{assetDiscoveryInventoryRecovery:{fromJobId:mixed,
+          latestJobId:row.active_job_id??state.assetDiscovery!.invalidJobId,
           inputSignature:state.assetDiscovery!.input.inputSignature,blockedInputSignature:state.blockedInputSignature,reconnectedAt:nowIso()}}:{}) },
         message: mixed?"原完整清点的挂载短称转独立核验；原报告与次数保留，尚未补挂或计为通过"
           :"名称核验返回原挂载范围；旧报告和修复次数保留，尚未计为核验通过" });
@@ -6140,6 +6165,83 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
  * intent. No explicit resume, new run, content budget reset or media retry is
  * needed to discover/prepare references; human pause/cancel and audit denials
  * remain outside this narrowly scoped migration. */
+/** Retire only obsolete machine skips for dependencies/schema-incomplete briefs.
+ * Archive the full original record and every retry ledger. Normal preparation,
+ * visual QC and submitted-result recovery still decide the next actual work. */
+async function reconnectLegacyDependencySkips(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
+  const codes=new Set(["KEYFRAME_PREVIOUSLY_SKIPPED","VIDEO_PREVIOUSLY_SKIPPED","ASSET_PREPARATION_EXHAUSTED"]);
+  for(const snapshot of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    await yieldIfBusy();
+    const parent=reloadPipeline(snapshot);
+    if(!parent || parent.run_id!==snapshot.run_id || !["running","attention"].includes(parent.status)
+      || pipelineConfig(parent).executionMode!=="end-to-end" || pipelineConfig(parent).runScope!=="production") continue;
+    const children=shotRows(parent),rows=[parent,...children];
+    for(const before of rows) {
+      let row=reloadPipeline(before);
+      if(!row || row.run_id!==parent.run_id || !["running","attention","completed"].includes(row.status)
+        || pipelineLaneById.has(row.id)
+        || (row.scope_shot_id && !shotResumeScopeAllows(pipelineState(parent),parent.run_id,row.id))) continue;
+      const settled=resolvedLegacyDependencySkipState(row);
+      if(settled){updatePipeline(row,{state:settled});row=reloadPipeline(row)!;}
+      if(row.status==="completed" || row.active_job_id || !SHOT_WORK_STAGES.has(row.stage)) continue;
+      const state=pipelineState(row),error=fromJson<{code?:string}>(row.error_json,{});
+      if(state.keyframeHardFailure || state.keyframeRemediationJob || Object.keys(state.keyframeBlocks??{}).length
+        || Object.keys(state.propContinuityBlocks??{}).length
+        || (row.status==="attention" && !codes.has(error.code??""))) continue;
+      const shots=pipelineShots(row).filter(shot=>!row.scope_shot_id || shot.id===row.scope_shot_id);
+      const permitted=shots.filter(shot=>!hasInFlightKeyframeWork(shot.id) && !existingVideoJob(shot.id)
+        && !submittedJimengJobWithoutVideo(shot.id) && (!children.length || children.some(child=>
+          child.scope_shot_id===shot.id && child.run_id===parent.run_id
+          && !["paused","cancelled"].includes(child.status) && shotResumeScopeAllows(pipelineState(parent),parent.run_id,child.id))));
+      const refs=permitted.flatMap(shot=>listShotAssetRefs(shot.id));
+      const validRef=(id:string)=>{const item=getAssetItem(id);return item && item.status!=="archived"
+        && (!item.dramaId || item.dramaId===getEpisode(row.episode_id)?.dramaId);};
+      const recoveries={...state.legacyDependencySkipRecoveries},skipped={...state.skippedTasks};
+      let changed=false;
+      for(const [key,record] of Object.entries(skipped)) {
+        const asset=record.stage==="prepare-assets" && record.action==="asset-brief" && record.code==="ASSET_BRIEF_INCOMPLETE"
+          && refs.some(ref=>ref.itemId===record.targetId) && validRef(record.targetId);
+        const shot=permitted.find(shot=>shot.id===record.targetId);
+        const dependency=record.stage==="generate-keyframes" && record.action==="keyframe-image" && record.code==="ASSET_REF_NOT_READY"
+          && shot && listShotAssetRefs(shot.id).length>0 && listShotAssetRefs(shot.id).every(ref=>validRef(ref.itemId));
+        if(!asset && !dependency) continue;
+        if(recoveries[key] && (recoveries[key].runId!==row.run_id || toJson(recoveries[key].original)!==toJson(record))) continue;
+        recoveries[key]??={original:record,runId:row.run_id,recoveredAt:nowIso()};delete skipped[key];changed=true;
+      }
+      if(!changed) continue;
+      const next:PipelineState={...state,skippedTasks:skipped,legacyDependencySkipRecoveries:recoveries,
+        partialCompletion:Boolean(Object.keys(skipped).length || Object.keys(state.keyframeBlocks??{}).length
+          || Object.keys(state.propContinuityBlocks??{}).length)};
+      next.recoveryIssues=Object.fromEntries(Object.entries(state.recoveryIssues??{}).map(([key,issue])=>[key,
+        issue.runId===row.run_id && issue.status==="needs_decision" && codes.has(issue.code)
+          ? {...issue,category:"dependency" as const,action:"prepare-dependency" as const,status:"waiting_dependency" as const,nextCheckAt:nowIso()}
+          : issue]));
+      const wake=row.status==="attention" && codes.has(error.code??"");
+      updatePipeline(row,{state:next,...(wake?{status:"running" as const,error:null,finishedAt:null}:{}),
+        message:"旧版机器依赖跳过已接回原检查点；原记录和次数留存，按实际资产与质检结果继续，不把跳过算作完成"});
+    }
+  }
+}
+
+function resolvedLegacyDependencySkipState(row:PipelineRow):PipelineState|undefined {
+  const state=pipelineState(row),history=Object.values(state.legacyDependencySkipRecoveries??{}).filter(r=>r.runId===row.run_id);
+  if(!history.length) return;
+  const migratedAt=Math.max(...history.map(r=>Date.parse(r.recoveredAt)));
+  const shots=pipelineShots(row);
+  const ready=(code:string)=>code==="ASSET_PREPARATION_EXHAUSTED"
+    ? shots.every(shot=>listShotAssetRefs(shot.id).every(ref=>ref.ready&&ref.resolvedPath&&existsSync(ref.resolvedPath)))
+    : code==="KEYFRAME_PREVIOUSLY_SKIPPED"
+      ? shots.every(shot=>usableSelectedAsset(shot.id,"image")||usableSelectedAsset(shot.id,"video"))
+      : code==="VIDEO_PREVIOUSLY_SKIPPED" && shots.every(shot=>usableSelectedAsset(shot.id,"video"));
+  let changed=false;
+  const recoveryIssues=Object.fromEntries(Object.entries(state.recoveryIssues??{}).map(([key,issue])=>{
+    if(issue.runId!==row.run_id || issue.status!=="waiting_dependency" || Date.parse(issue.updatedAt)>migratedAt || !ready(issue.code)) return [key,issue];
+    changed=true;return [key,{...issue,status:"resolved" as const,resolvedAt:nowIso(),nextCheckAt:undefined,
+      resolutionEvidence:issue.code==="ASSET_PREPARATION_EXHAUSTED"?"approved-asset-present" as const:"original-result-recovered" as const}];
+  }));
+  return changed?{...state,recoveryIssues}:undefined;
+}
+
 async function reconnectAutomaticDependencies(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
   for (const snapshot of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
     await yieldIfBusy();
@@ -6208,6 +6310,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   recoverVideoAttention();
   reconcileAssemblyQcAttention();
   reconcileSubtitleRetryAttention();
+  await reconnectLegacyDependencySkips(yieldIfBusy);
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
   await reconcileScopedDependencyResolutions(yieldIfBusy);

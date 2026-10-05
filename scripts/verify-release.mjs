@@ -186,6 +186,7 @@ run(process.execPath, [
   "src/pipeline/cancelled-prompt-resume.test.ts",
   "src/pipeline/video-prompt-recovery.test.ts",
   "src/pipeline/asset-preparation-recovery.test.ts",
+  "src/pipeline/legacy-dependency-skip-recovery.test.ts",
   "src/pipeline/recovery-policy.test.ts",
   "src/pipeline/execution-metrics.test.ts",
   "src/pipeline/manual-interventions.test.ts",

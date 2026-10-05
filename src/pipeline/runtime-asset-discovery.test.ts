@@ -109,9 +109,13 @@ for(const bad of ["unmounted","dialogue-only","unknown-quote","foreign-receipt",
   }
   assert.equal(listAssetItems({dramaId:f.drama.id}).length,1);assert.equal(count(f.shot.id,"image"),0);
 });
-for(const disposition of ["approved","denied","paused","cancelled","foreign-owner","changed-story"]) test(`旧混合清点耗尽保留原回执与预算，仅独立通过后继续：${disposition}`,async()=>{
+for(const disposition of ["approved","approved-prepare","approved-prior-repair","prior-foreign-owner","prior-changed-request","latest-denial","denied","paused","cancelled","foreign-owner","changed-story"]) test(`旧混合清点耗尽保留原回执与预算，仅独立通过后继续：${disposition}`,async()=>{
   await step();const f=mixedInventoryFixture();await step();await step();
   let row=checkpoint(f.episode.id);assert.equal(row.state.assetDiscovery?.input.purpose,"inventory");
+  if(disposition==="approved-prepare") {
+    run(`UPDATE ${row.table} SET stage='prepare-assets' WHERE id=?`,row.id);
+    run("UPDATE episode_pipelines SET stage='prepare-assets' WHERE episode_id=?",f.episode.id);row=checkpoint(f.episode.id);
+  }
   const input=row.state.assetDiscovery.input;
   // Establish a real exhausted legacy checkpoint through the same bounded output
   // repair path, including its actual blocked signature and immutable envelopes.
@@ -120,20 +124,28 @@ for(const disposition of ["approved","denied","paused","cancelled","foreign-owne
     finish(row.active_job_id,invalid);await step();row=checkpoint(f.episode.id);
     if(i<3){due(row);await step();row=checkpoint(f.episode.id);}
   }
-  assert.equal(row.status,"attention");const originalJobId=row.active_job_id,key=`generate-keyframes:${f.shot.id}:blocked`;
+  assert.equal(row.status,"attention");let originalJobId=row.active_job_id;const latestJobId=row.active_job_id,key=`${row.stage}:${f.shot.id}:blocked`;
+  if(disposition==="approved-prior-repair" || disposition.startsWith("prior-") || disposition==="latest-denial") {
+    originalJobId=JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?",latestJobId)!.input_json).options.assetDiscoveryOutputRepair.sourceJobId;
+  }
   // Seed the valid historical output previously rejected by the old decoder.
   finish(originalJobId,f.proposal);row.state.recoveryIssues[key].attempts={technical:3,content:2,paid:1};
   row.state.keyframeRemediationAttempts={[f.shot.id]:{inputSignature:keyframeInputSignature(getShot(f.shot.id)!),attempts:2}};
   run(`UPDATE ${row.table} SET state_json=? WHERE id=?`,toJson(row.state),row.id);
   if(disposition==="paused")pauseEpisodePipeline(f.episode.id);
   if(disposition==="cancelled")cancelEpisodePipeline(f.episode.id);
-  if(disposition==="foreign-owner") {
+  if(disposition==="foreign-owner" || disposition==="prior-foreign-owner") {
     const request=JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?",originalJobId)!.input_json);
     request.options.pipelineOwner.runId="another-run";run("UPDATE jobs SET input_json=? WHERE id=?",toJson(request),originalJobId);
   }
+  if(disposition==="prior-changed-request") {
+    const request=JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?",originalJobId)!.input_json);
+    request.prompt+="改过原请求";run("UPDATE jobs SET input_json=? WHERE id=?",toJson(request),originalJobId);
+  }
+  if(disposition==="latest-denial")finish(latestJobId,{decision:"needs-decision",reason:"实际物件身份不明，不能对应原挂载",entities:[],corrections:[],bindings:[]});
   if(disposition==="changed-story")run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?","纸页已消失",toJson({firstFrame:"空景",lastFrame:"空景"}),f.shot.id);
   const textBefore=count(f.shot.id);await step();await step();row=checkpoint(f.episode.id);
-  if(!["approved","denied"].includes(disposition)) {
+  if(!["approved","approved-prepare","approved-prior-repair","denied"].includes(disposition)) {
     if(disposition==="changed-story") {
       assert.ok(count(f.shot.id)<=textBefore+1,"真实改稿只能重新清点当前输入，不能执行旧挂载核验");
       assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND json_extract(input_json,'$.options.taskRole')='mounted-asset-evidence-audit'",f.shot.id)!.n,0);
@@ -142,13 +154,16 @@ for(const disposition of ["approved","denied","paused","cancelled","foreign-owne
     assert.notEqual(row.state.recoveryIssues[key].status,"resolved");return;
   }
   assert.ok(row.state.assetDiscovery.proposal);assert.equal(row.state.assetDiscoveryInventoryRecovery.fromJobId,originalJobId);
+  assert.equal(row.state.assetDiscoveryInventoryRecovery.latestJobId,latestJobId);
+  if(disposition==="approved-prior-repair")assert.deepEqual(JSON.parse(get<any>("SELECT output_json FROM jobs WHERE id=?",latestJobId)!.output_json),{kind:"text",text:toJson(invalid)},"较新无效回执保留原字节");
   assert.equal(row.state.recoveryIssues[key].status,"needs_decision");
   const auditJobId=row.active_job_id;assert.notEqual(auditJobId,originalJobId);
-  finish(auditJobId,{approved:disposition==="approved",reason:"根据确认画面核对纸页用途与对应关系",checks:[{kind:"prop",name:f.item.entityName,valid:disposition==="approved",evidence:f.first}]});
+  const approved=disposition.startsWith("approved");
+  finish(auditJobId,{approved,reason:"根据确认画面核对纸页用途与对应关系",checks:[{kind:"prop",name:f.item.entityName,valid:approved,evidence:f.first}]});
   await step();row=checkpoint(f.episode.id);
   assert.equal(getShot(f.shot.id)!.prompt,f.first);assert.equal(count(f.shot.id,"image"),0);assert.equal(count(f.shot.id,"video"),0);
   assert.deepEqual(row.state.recoveryIssues[key].attempts,{technical:3,content:2,paid:1});
-  if(disposition==="approved") {
+  if(approved) {
     assert.equal(row.state.recoveryIssues[key].status,"resolved");assert.equal(row.state.recoveryIssues[key].resolutionJobId,auditJobId);
     assert.equal(listAssetItems({dramaId:f.drama.id}).length,2);assert.ok(listShotAssetRefs(f.shot.id).some(ref=>ref.itemId===f.item.id));
     assert.equal(getAssetItem(f.item.id)!.status,"draft");assert.equal(mountedPropIntroductionApproved(f.shot.id,f.item.id),false,"补挂不虚构当前资产批准");
