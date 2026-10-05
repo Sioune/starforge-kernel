@@ -3,8 +3,21 @@ export const KEYFRAME_ROUND_IMAGES = 2;
 export const KEYFRAME_ROUND_REPLANS = 4;
 export type KeyframeRound = {
   id: string; startedAt: string; replanBaseline: number;
+  executionRetry?: { sourceAssetId: string; sourceJobId: string; auditJobId: string; reason: string };
   generations: Array<{ jobId: string; inputSignature: string; assetId?: string; qc?: "passed" | "warning" | "failed" }>;
 };
+/** An already valid plan may fail during rendering. Keep it, reject the weaker
+ * proposal, and allow exactly the remaining owned image attempt with QC feedback. */
+export function canRetryKeyframeExecution(round: KeyframeRound | undefined, signature: string,
+  candidateId: string | undefined, assetsReviewed: boolean,
+  audit: { verdict: string; invariants: Array<{ status: string }> } | undefined): boolean {
+  const first = round?.generations[0];
+  return Boolean(round && !round.executionRetry && round.generations.length === 1
+    && first?.qc === "failed" && first.assetId === candidateId && candidateId
+    && first.inputSignature === signature && assetsReviewed
+    && audit && ["equivalent", "uncertain"].includes(audit.verdict)
+    && audit.invariants.length === 3 && audit.invariants.every(item => item.status === "preserved"));
+}
 export function newKeyframeRound(id: string, at: string, replans: number): KeyframeRound {
   return { id, startedAt: at, replanBaseline: replans, generations: [] };
 }

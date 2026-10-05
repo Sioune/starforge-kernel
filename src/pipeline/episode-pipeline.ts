@@ -1,5 +1,5 @@
 import { KEYFRAME_ROUND_IMAGES, KEYFRAME_ROUND_REPLANS, newKeyframeRound, canReplanKeyframe,
-  recordKeyframeGeneration, recordKeyframeQc, keyframeRoundFailed, type KeyframeRound } from "./keyframe-round.ts";
+  recordKeyframeGeneration, recordKeyframeQc, keyframeRoundFailed, canRetryKeyframeExecution, type KeyframeRound } from "./keyframe-round.ts";
 import { createHash } from "node:crypto";
 import { reconcileMediaQueueOwners } from "../runtime/media-queue-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -998,7 +998,17 @@ function keyframeRoundForHumanResume(row: PipelineRow, state: PipelineState, sho
   if (row.status !== "attention" || row.stage !== "generate-keyframes"
     || !["KEYFRAME_REPAIR_REQUIRED", "KEYFRAME_IMAGE_ROUND_EXHAUSTED", "KEYFRAME_REPEAT_HARD_GATE", "KEYFRAME_STRATEGY_CHANGE_REQUIRED", "KEYFRAME_REMEDIATION_REQUIRED"].includes(code ?? "")
     || (row.active_job_id && active?.status !== "succeeded")) return state;
+  const shot = getShot(shotId);
+  if (shot && keyframeExecutionRetryReady(state, shot)) return state;
   return withKeyframeRound(state, shotId, newKeyframeRound(newId("kround"), nowIso(), state.keyframeRemediationAttempts?.[shotId]?.attempts ?? 0));
+}
+function keyframeExecutionRetryReady(state: PipelineState, shot: Shot): boolean {
+  const review = state.assetDiscoveryReports?.[shot.id];
+  return Boolean(shot.keyframePrompt && shot.keyframePanels.length === 4
+    && canRetryKeyframeExecution(currentKeyframeRound(state, shot.id), keyframeInputSignature(shot),
+      state.keyframeBlocks?.[shot.id]?.candidateAssetId ?? currentKeyframeRound(state, shot.id)?.generations[0]?.assetId,
+      review?.report.decision === "rewrite-prompt" && review.inputSignature === keyframeInputSignature(shot),
+      state.keyframeStrategyAudits?.[shot.id]?.report));
 }
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
   if (timeoutRetries <= 0) return undefined;
@@ -1204,6 +1214,37 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
   const active = state.keyframeRemediationJob;
   const attempts = { ...(state.keyframeRemediationAttempts ?? {}) };
   const safetyAttempts = { ...(state.keyframeSafetyAttempts ?? {}) };
+  if (!active) {
+    const target = Object.values(blocks).find(block => {
+      const shot = getShot(block.shotId);
+      return block.category !== IMAGE_SAFETY_CATEGORY && shot && keyframeExecutionRetryReady(state, shot);
+    });
+    if (target) {
+      const shot = getShot(target.shotId)!;
+      const round = currentKeyframeRound(state, shot.id)!;
+      const candidateId = target.candidateAssetId ?? round.generations[0]!.assetId!;
+      const review = state.assetDiscoveryReports![shot.id]!;
+      const audit = state.keyframeStrategyAudits![shot.id]!;
+      const qc = getKeyframeImageQc(candidateId);
+      const correction = review.report.reason + "\n" + (qc?.report?.summary ?? target.reason);
+      const saved = updateShot(shot.id, { keyframePrompt: shot.keyframePrompt
+        + "\n\n# 本轮第二次渲染：纠正上一张实际画面的执行偏差\n"
+        + "保持上述原四格、已确认剧情和正式参考。上一张候选质检失败，不是新的形制或剧情参考；不要复制其错误。\n"
+        + correction });
+      if (!saved) return false;
+      const nextBlocks = { ...blocks }; delete nextBlocks[shot.id];
+      const retryAttempts = { ...state.retryAttempts };
+      delete retryAttempts[retryKeyFor("generate-keyframes", "keyframe-image", shot.id)];
+      state = withKeyframeRound(state, shot.id, { ...round, executionRetry: {
+        sourceAssetId: candidateId, sourceJobId: round.generations[0]!.jobId,
+        auditJobId: audit.auditJobId, reason: correction } });
+      updatePipeline(row, { activeJobId: null, error: null, state: { ...state,
+        keyframeBlocks: nextBlocks, retryAttempts, keyframeRemediationJob: undefined,
+        keyframeHardFailure: undefined },
+        message: `${shot.code} 已核验为候选执行偏差；保留原有效四格与正式资产，按质检反馈生成本轮第二张，仍须独立质检` });
+      return true;
+    }
+  }
   if (active) {
     const preferred = usableSelectedAsset(active.shotId, "image");
     if (preferred && getKeyframeImageQc(preferred.id)?.manualReview?.valid) {

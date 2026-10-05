@@ -10,13 +10,14 @@ const { db, get, run, toJson, newId, nowIso } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, updateShot } = await import("../domain.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { keyframeContinuitySignature } = await import("../shots/keyframe-image-qc.ts");
-const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature } = await import("./episode-pipeline.ts");
+const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature, resumeEpisodeShotPipeline } = await import("./episode-pipeline.ts");
 const originalFetch = globalThis.fetch;
 after(() => { globalThis.fetch = originalFetch; db.close(); rmSync(dir, { recursive: true, force: true }); });
 test("真实流水线首张失败继续方案修正；第二张质检失败立即给出人工介入检查点，不再空等或提交第三张", async () => {
   const drama = createDrama({ title: "两次图片质检", enginePreferences: { automationMode: "codex" } });
   const ep = createEpisode({ dramaId: drama.id, code: "E07", title: "SH007", sourceScript: "空房间，机位逐渐推进。" });
   const shot = createShot({ episodeId: ep.id, code: "SH007", title: "空景", prompt: "空房间，机位逐渐推进。", keyframePrompt: "等分四宫格，空房间。" });
+  updateShot(shot.id, { keyframePanels: ["左上", "右上", "左下", "右下"].map((position, i) => ({ position, role: ["First", "过渡1", "过渡2", "Last"][i]!, description: "空房间，原确认机位" })) });
   const p = startEpisodePipeline(ep.id, { executionMode: "end-to-end" })!;
   run("UPDATE episode_pipelines SET stage='generate-keyframes',state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), p.id);
   getEpisodePipeline(ep.id, true);
@@ -60,7 +61,29 @@ test("真实流水线首张失败继续方案修正；第二张质检失败立�
   assert.ok(child().active_job_id, "旧的两次文字修正不能阻断本轮第二张候选之前的修正");
   assert.equal(get<{ capability: string }>("SELECT capability FROM jobs WHERE id=?", child().active_job_id)?.capability, "text");
   state = JSON.parse(child().state_json);
-  updateShot(shot.id, { keyframePrompt: "已改为另一机位的四宫格" });
+  const originalShot = getShot(shot.id)!;
+  state.keyframeRemediationJob = undefined;
+  state.assetDiscoveryReports = { [shot.id]: { inputSignature: keyframeInputSignature(originalShot), jobId: "asset-review", report: {
+    decision: "rewrite-prompt", entities: [], reason: "正式资产及原机位正确，候选画面偏离原空间要求" } } };
+  state.keyframeStrategyAudits = { [shot.id]: { proposalJobId: "proposal", auditJobId: "audit", report: {
+    verdict: "uncertain", summary: "原方案已正确，改稿重复要求", changes: [], coverage: [],
+    invariants: ["story", "identity", "continuity"].map(key => ({ key, status: "preserved", reason: "原约束保留", evidence: [] })) } } };
+  run("UPDATE episode_shot_pipelines SET status='attention',error_json=?,active_job_id=NULL,state_json=? WHERE id=?",
+    toJson({ code: "KEYFRAME_REPAIR_REQUIRED", message: "原方案正确，第二次未执行" }), toJson(state), childId);
+  const snapshot = get<{ updated_at: string }>("SELECT updated_at FROM episode_shot_pipelines WHERE id=?", childId)!;
+  resumeEpisodeShotPipeline(ep.id, shot.id, { runId: p.runId, checkpointId: childId, checkpointUpdatedAt: snapshot.updated_at });
+  assert.equal(JSON.parse(child().state_json).keyframeRounds[shot.id].length, 1, "恢复剩余一次，不能另开一轮重置预算");
+  await tick();
+  state = JSON.parse(child().state_json);
+  assert(state.keyframeRounds[shot.id][0].executionRetry, JSON.stringify(state));
+  assert.equal(state.keyframeRounds[shot.id][0].executionRetry.sourceJobId, currentJob);
+  assert.equal(state.keyframeRounds[shot.id][0].generations.length, 1);
+  assert.deepEqual(state.keyframeBlocks, {});
+  assert.equal(getShot(shot.id)!.prompt, originalShot.prompt);
+  assert.equal(getShot(shot.id)!.specJson, originalShot.specJson);
+  assert.deepEqual(getShot(shot.id)!.keyframePanels, originalShot.keyframePanels);
+  assert(getShot(shot.id)!.keyframePrompt.startsWith(originalShot.keyframePrompt));
+  assert.match(getShot(shot.id)!.keyframePrompt, /纠正上一张实际画面的执行偏差/);
   candidate(2, state); await tick();
   state = JSON.parse(child().state_json);
   assert.equal(child().status, "attention");
