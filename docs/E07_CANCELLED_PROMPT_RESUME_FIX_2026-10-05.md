@@ -33,6 +33,8 @@ GET/结果 POST、后台普通扫描不会因本修复自动解除取消。单�
 
 ## 发布与实际恢复
 
+用户随后明确确认发布本修复，并仅恢复 E07 SH001/SH004。发布候选从当前生产 `57b3446d10fadd96b4c23fd8130030dbed623763`（`video-visible-workspace-20261005-release`）独立检出后移植本修复，保留交接后发布的即梦未提交准备停滞恢复和可见会话归属修复；开发原目录的未提交诊断变化未纳入候选。
+
 2026-10-05 05:26（北京时间）重新核对发现，交接后生产已发布资产 AI 设定前置和母版时间基准两项修复：current 指向 `asset-brief-master-20261005-release`，提交 `20524847512e925fa262a1e741e310afe12d53ea`。发布记录为 `C:\Starforge\shared\backups\asset-master-2052484\RELEASE.md`。这替代交接时两项尚未发布的状态；生产 E07 原任务仍停在上述错误，未被本轮续跑。
 
 逐文件比对当前生产与本候选的 src/web/scripts，差异只有本次提示词续跑代码、两份验证脚本及新增回归测试。后续发布只增加本修复，不重新宣称两项旧功能是本次新上线内容。按照 PRODUCTION_DEPLOYMENT.md / SERVICE_LIVENESS.md 固定候选、完整 release verification、独立 release、数据库/配置/保活/外置脚本备份、关闭三个开关、维护停机和只读验收。
