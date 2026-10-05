@@ -205,3 +205,30 @@ test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟�
     }}),/INPUT_CHANGED/);
   } finally { await browser.close(); }
 });
+
+test('原记录明确拒绝立即终止；错记录、未完成副本、真实视频和提示词引述仍等待', { timeout: 90000 }, async () => {
+  const { readBoundResultRefusal } = await import('./platform-failure.mjs');
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true });
+  try {
+    const page = await browser.newPage(); await page.route('**/*', route => route.abort());
+    const text = '你上传的图片不符合平台规则，请修改后重试';
+    const card = body => '<div data-generated-record-key="current" data-generated-record-handoff-key="handoff">'+body+'</div>';
+    const rejected = '<div class="error-tips-PkDrXW"><div class="error-tips-text-EZGM86">'+text+'</div><button>重新编辑</button><button>重新生成</button></div>';
+    const read = async html => { await page.setContent(html); return page.evaluate(readBoundResultRefusal, { recordKey: 'current', handoffKey: 'handoff' }); };
+    assert.equal((await read(card(rejected))).code, 'JIMENG_REFERENCE_POLICY_REJECTED');
+    assert.equal((await read(card('<div data-ccfmp-feed-data-status="error">生成的视频里包含受版权保护元素</div>'))).code, 'JIMENG_VIDEO_COPYRIGHT_REJECTED');
+    for (const [name,html] of [
+      ['wrong record',card(rejected).replace('key="current"','key="other"')],
+      ['wrong handoff',card(rejected).replace('key="handoff"','key="other"')],
+      ['hidden', '<section style="display:none">'+card(rejected)+'</section>'],
+      ['composer', '<section class="ProseMirror">'+card(rejected)+'</section>'],
+      ['quoted prompt', card('<div class="prompt-value-container-test">'+rejected+'</div>')],
+      ['unknown provider error', card(rejected.replace(text,'网络错误，请稍后重试'))],
+      ['pending copy', card(rejected)+card('<div data-ccfmp-feed-data-status="processing">生成中</div>')],
+      ['playable copy', card(rejected)+card('<video src="https://example.invalid/current.mp4"></video>')],
+      ['pending animation', card(rejected)+card('<div class="generating-test">生成中</div>')],
+      ['hidden refusal with visible pending', '<section style="display:none">'+card(rejected)+'</section>'+card('生成中')],
+    ]) assert.equal(await read(html), null, name);
+  } finally { await browser.close(); }
+});

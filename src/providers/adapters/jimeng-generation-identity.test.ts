@@ -59,3 +59,32 @@ test('真实文件回收：同一原任务幂等；其他任务同一文件拒�
   assert.equal(getJimengBrowserTask(second.task.id)!.state, 'awaiting_collection');
   const third = await collect(different); assert.equal((await third.result).state, 'completed');
 });
+
+test('明确平台拒绝由原身份映射为不可重试；真实 PATCH 即刻同步生产任务且保留付费记录', async () => {
+  const { reconcileJimengPlatformFailure } = await import('../../engine/runner.ts');
+  const { jimengPlatformFailure } = await import('../../../tools/jimeng/scripts/platform-failure.mjs');
+  const f = await fixture();
+  const error = '即梦明确拒绝此镜：你上传的图片不符合平台规则，请修改后重试。原记录没有可下载视频，已结束回收等待。';
+  const boundRecord = { recordKey: 'record-'+f.task.id, handoffKey: 'original-handoff', submissionNonce: f.attempt.nonce };
+  updateJimengBrowserTask(f.task.id, { state: 'submitted', submittedAt: f.attempt.startedAt, submissionAttempt: f.attempt, boundRecord });
+  db.prepare(`INSERT INTO jobs(id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,attempt,remote_task_id,cost_micros,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(f.task.id, 'video', 'p', JSON.stringify({adapter:'jimeng-browser'}), 'shot', 'original-shot', '{"paidInput":"unchanged"}', 'running', 2, f.task.id, 108000, f.task.createdAt);
+  const original = db.prepare('SELECT * FROM jobs WHERE id=?').get(f.task.id)!;
+  const response = await api.request('/browser-automation/jimeng/tasks/'+f.task.id, { method:'PATCH', headers:{'content-type':'application/json'}, body:JSON.stringify({state:'failed',error}) });
+  assert.equal(response.status,200);
+  const current = db.prepare('SELECT * FROM jobs WHERE id=?').get(f.task.id)!;
+  assert.equal(current.status,'failed');assert.equal(JSON.parse(current.error_json as string).code,'JIMENG_REFERENCE_POLICY_REJECTED');
+  for(const key of ['id','input_json','remote_task_id','cost_micros','attempt','output_json']) assert.equal(current[key],original[key],key);
+  const receipt=getJimengBrowserTask(f.task.id)!;assert.deepEqual(receipt.submissionAttempt,f.attempt);assert.deepEqual(receipt.boundRecord,boundRecord);
+  assert.equal(reconcileJimengPlatformFailure(f.task.id),false,'idempotent terminal sync');
+  assert.equal(jimengPlatformFailure(receipt)?.retryable,false);
+  const polled=await jimengBrowserAdapter.poll!({} as never,f.task.id);assert.equal(polled.ok,false);if(!polled.ok)assert.equal(polled.error.code,'JIMENG_REFERENCE_POLICY_REJECTED');
+  for(const task of [{...receipt,state:'awaiting_collection'}, {...receipt,boundRecord:undefined}, {...receipt,error:'回收超时'},
+    {...receipt,boundRecord:{...boundRecord,submissionNonce:'wrong'}}, {...receipt,submissionAttempt:{...f.attempt,jobId:'other'}}])
+    assert.equal(jimengPlatformFailure(task),undefined);
+  for(const status of ['cancelled','succeeded','queued']) {
+    db.prepare('UPDATE jobs SET status=? WHERE id=?').run(status,f.task.id);assert.equal(reconcileJimengPlatformFailure(f.task.id),false);
+    assert.equal(db.prepare('SELECT status FROM jobs WHERE id=?').get(f.task.id)!.status,status);
+  }
+  db.prepare("UPDATE jobs SET status='running',remote_task_id='other' WHERE id=?").run(f.task.id);assert.equal(reconcileJimengPlatformFailure(f.task.id),false);
+});

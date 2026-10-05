@@ -218,6 +218,8 @@ run(process.execPath, ["scripts/audit-distribution-platforms.mjs", "--check-runt
 run(process.execPath, [npmCli, "run", "build:web"]);
 
 for (const script of [
+  "tools/jimeng/scripts/platform-failure.mjs",
+  "tools/jimeng/scripts/chrome-takeover.mjs",
   "scripts/audit-distribution-platforms.mjs",
   "scripts/audit-api-contract.mjs",
   "scripts/audit-environment-boundaries.mjs",

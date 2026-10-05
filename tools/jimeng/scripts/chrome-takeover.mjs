@@ -4,6 +4,7 @@ import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmiss
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
+import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
@@ -1505,22 +1506,13 @@ async function main() {
           );
           const targetVideo = resultVideos.find((video) => video.readyState > 0 && video.duration > 0) ?? resultVideos.find((video) => video.src);
           if (!targetVideo) {
-            const remoteFailure = await page.evaluate((recordKey) => {
-              const copies = [...document.querySelectorAll("[data-generated-record-key]")]
-                .filter((element) => element.getAttribute("data-generated-record-key") === recordKey);
-              const statusNodes = copies.flatMap((element) => [...element.querySelectorAll("[data-ccfmp-feed-data-status]")]);
-              return {
-                copyrightBlocked: statusNodes.some((element) => element.getAttribute("data-ccfmp-feed-data-status") === "error"
-                  && /生成的视频里包含受版权保护元素/u.test(element.textContent ?? "")),
-                otherResultPending: statusNodes.some((element) => element.getAttribute("data-ccfmp-feed-data-status") !== "error")
-                  || copies.some((element) => Boolean(element.querySelector('[class*="record-loading-animation"], [class*="generating"], [class*="progress"]'))),
-              };
-            }, record.recordKey);
-            if (remoteFailure.copyrightBlocked && !remoteFailure.otherResultPending) {
-              const message = "即梦明确拒绝此镜：生成的视频里包含受版权保护元素。请检查本镜提示词与参考图的版权风险，修改输入并人工确认后再决定是否重新提交；系统不会重复生成。";
-              await patchTask(kernelApi, jobId, leaseToken, { state: "failed", error: message,
+            const remoteFailure = await page.evaluate(readBoundResultRefusal, {
+              recordKey: record.recordKey, handoffKey: task.boundRecord?.handoffKey,
+            });
+            if (remoteFailure) {
+              await patchTask(kernelApi, jobId, leaseToken, { state: "failed", error: remoteFailure.message,
                 automationCheckpoint: "result_watch_installed" });
-              throw new Error(message);
+              throw new Error(remoteFailure.message);
             }
             videoMisses += 1;
             if (videoMisses >= rehydrateAfterMisses && Date.now() - lastRehydrateAt >= rehydrateCooldownMs) {

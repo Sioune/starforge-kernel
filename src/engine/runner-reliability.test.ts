@@ -355,3 +355,32 @@ test("公平调度状态独立于队列/回收轮转；没有另一类工作时�
   assert.equal(scheduler.prefersPoll("text"), false);
   scheduler.noteKind("browser", "poll"); assert.equal(scheduler.prefersPoll("browser"), false);
 });
+
+test('账号名额全部占用仍能结束原平台拒绝；不触碰其它执行租约和付费任务', async () => {
+  const { createShot } = await import('../domain.ts');
+  const { ASSET_DIR } = await import('../db.ts');
+  const { mkdirSync, writeFileSync } = await import('node:fs');
+  const { getJimengBrowserTask, updateJimengBrowserTask } = await import('../providers/adapters/jimeng-browser.ts');
+  const f=fixture(), shot=createShot({episodeId:f.a.id,code:'SH001',title:'原平台拒绝'});
+  const first=tryAcquireProviderLease(f.video,{ownerId:'fixture-active-one',taskId:'other-one'});
+  const second=tryAcquireProviderLease(f.video,{ownerId:'fixture-active-two',taskId:'other-two'});
+  assert.ok(first);assert.ok(second);
+  const created=createJob({capability:'video',profileId:f.video.id,targetType:'shot',targetId:shot.id,request:{prompt:'原输入',referenceImages:[],options:{durationSeconds:1,browserModel:'Seedance 2.5'}}});
+  assert.ok(created.ok);const id=created.job.id;
+  const taskDir=join(ASSET_DIR,'jimeng-browser','tasks');mkdirSync(taskDir,{recursive:true});
+  writeFileSync(join(taskDir,id+'.json'),JSON.stringify({id,jobId:id,state:'submitted',createdAt:new Date().toISOString(),
+    options:{},referenceImages:[],promptSha256:'a'.repeat(64)}));
+  const task=getJimengBrowserTask(id)!;
+  const nonce='12345678-1234-1234-1234-123456789abc';
+  updateJimengBrowserTask(id,{state:'failed',submittedAt:new Date().toISOString(),
+    submissionAttempt:{version:1,jobId:id,nonce,promptSha256:task.promptSha256,referenceSha256s:[],baselineRecordKeys:[],startedAt:new Date().toISOString(),pageUrl:'https://jimeng.jianying.com/ai-tool/generate'},
+    boundRecord:{recordKey:'original-'+id,submissionNonce:nonce},error:'即梦明确拒绝此镜：你上传的图片不符合平台规则，请修改后重试。'});
+  run("UPDATE jobs SET status='running',remote_task_id=?,attempt=1 WHERE id=?",id,id);
+  let polls=0;browser.poll=async()=>{polls++;throw Error('No provider call for terminal receipt');};
+  try {
+    await tick(undefined,'browser-automation');
+    assert.equal(getJob(id)?.status,'failed');assert.equal(getJob(id)?.error?.code,'JIMENG_REFERENCE_POLICY_REJECTED');assert.equal(polls,0);
+    assert.deepEqual(listProviderLeases().map(lease=>lease.id).sort(),[first.id,second.id].sort());
+    assert.equal(all<{count:number}>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=?",shot.id)[0].count,1);
+  } finally {releaseProviderLease(first);releaseProviderLease(second);}
+});

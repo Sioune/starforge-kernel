@@ -37,7 +37,7 @@ import { thumbnail } from "./media/thumbnails.ts";
 import { measureApi, performanceSnapshot } from "./performance/metrics.ts";
 import { captureObservedProcess } from "./runtime/process-watchdog.ts";
 import { FFPROBE_EXECUTABLE, inspectSystemTools } from "./system-tools.ts";
-import { cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
+import { reconcileJimengPlatformFailure, cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
 import {
   isBackgroundAutomationEnabled,
   isDistributionAutomationEnabled,
@@ -4381,6 +4381,7 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     resultSource: body.resultSource,
   });
   if (!task) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  if (task.state === "failed") reconcileJimengPlatformFailure(task.id);
   return c.json({ ok: true, task });
 });
 

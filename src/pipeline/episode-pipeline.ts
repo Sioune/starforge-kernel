@@ -7,6 +7,7 @@ import { schedulingRead, schedulingYield } from "./scheduling-reads.ts";
 import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDependencies } from "./scheduling-dependencies.ts";
 import { measureBackground } from "../performance/metrics.ts";
 import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
+import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { cancelQueuedJob } from "../engine/runner.ts";
 import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../engine/runner.ts";
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
@@ -1447,7 +1448,11 @@ function recoverVideoAttention(): void {
     if (!shot) continue;
     const jobId = existingVideoJob(shot.id) ?? submittedJimengJobWithoutVideo(shot.id)!;
     const result = reconcileVideoResult(shot, jobId, state.videoRecovery);
-    if (result.status === "blocked") continue;
+    if (result.status === "blocked") {
+      if (result.code) updatePipeline(row, { message: result.message,
+        error: { code: result.code, message: result.message } });
+      continue;
+    }
     updatePipeline(row, { status: "running", activeJobId: jobId,
       state: { ...state, activeAction: "video", activeTargetId: shot.id,
         ...(result.status === "waiting" ? { videoRecovery: result.checkpoint } : {}) },
@@ -1485,7 +1490,10 @@ function ensureSucceededJob(job: PipelineJob): void {
     throw new PipelineApiError("PIPELINE_JOB_CANCELLED", "流水线等待的后台任务已被取消，流水线已暂停等待处理");
   }
   if (job.status === "failed") {
-    if (getJimengBrowserTask(job.id)?.submittedAt) {
+    const browserTask = getJimengBrowserTask(job.id);
+    const platformFailure = jimengPlatformFailure(browserTask);
+    if (platformFailure) throw new PipelineApiError(platformFailure.code, platformFailure.message, false);
+    if (browserTask?.submittedAt) {
       throw new PipelineApiError("JIMENG_SUBMITTED_RESULT_UNRESOLVED",
         `即梦任务 ${job.id} 已提交，回收失败不代表生成失败。请只读核对网页结果并回收原文件；禁止自动重投。${job.error?.message ? `详情：${job.error.message}` : ""}`);
     }
@@ -3235,8 +3243,8 @@ async function tickGenerationStage(
       if (jobId && !preSubmissionFailure) {
         const result = reconcileVideoResult(recovered, jobId, state.videoRecovery);
         if (result.status === "blocked") throw new PipelineApiError(
-          getJimengBrowserTask(jobId)?.submittedAt ? "JIMENG_SUBMITTED_RESULT_UNRESOLVED" : "VIDEO_RESULT_UNRESOLVED",
-          `${recovered.code} 原任务 ${jobId}：${result.message}`);
+          result.code ?? (getJimengBrowserTask(jobId)?.submittedAt ? "JIMENG_SUBMITTED_RESULT_UNRESOLVED" : "VIDEO_RESULT_UNRESOLVED"),
+          `${recovered.code} 原任务 ${jobId}：${result.message}`, result.retryable);
         if (result.status === "waiting") {
           updatePipeline(row, { activeJobId: jobId,
             state: { ...state, activeAction: "video", activeTargetId: recovered.id, videoRecovery: result.checkpoint },
@@ -3911,7 +3919,7 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
           message: `${task.shotCode} ${result.message}` });
         return;
       }
-      if (result.status === "blocked") throw new PipelineApiError("JIMENG_SUBMITTED_RESULT_UNRESOLVED", result.message, false);
+      if (result.status === "blocked") throw new PipelineApiError(result.code ?? "JIMENG_SUBMITTED_RESULT_UNRESOLVED", result.message, false);
     }
     ensureSucceededJob(job);
     const asset = job.output?.assetId ? getAsset(job.output.assetId) : undefined;

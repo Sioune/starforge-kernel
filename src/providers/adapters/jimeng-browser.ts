@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import type { AdapterContext, AdapterResult, ProviderAdapter, SyncOutput, WorkerRequest } from "../types.ts";
 import { ASSET_DIR, get } from "../../db.ts";
 import { assertSubmissionAttempt, assertBoundRecord, type SubmissionAttempt, type BoundRecord, type ResultSource } from "../../../tools/jimeng/scripts/generation-identity.mjs";
+import { jimengPlatformFailure } from "../../../tools/jimeng/scripts/platform-failure.mjs";
 export type { SubmissionAttempt, BoundRecord, ResultSource } from "../../../tools/jimeng/scripts/generation-identity.mjs";
 import { assetPath, sha256Hex } from "./shared.ts";
 import type { AutomationMode } from "../../shared/automation-mode.ts";
@@ -1432,7 +1433,7 @@ async function poll(ctx: AdapterContext, taskId: string): Promise<AdapterResult<
     }
   }
   if (task.state === "failed") {
-    return { ok: false, error: { code: "JIMENG_BROWSER_FAILED", message: task.error || "即梦网页自动化失败" } };
+    return { ok: false, error: jimengPlatformFailure(task) ?? { code: "JIMENG_BROWSER_FAILED", message: task.error || "即梦网页自动化失败" } };
   }
   if (task.state !== "completed") {
     const progress = task.state === "collecting_result" ? 0.9

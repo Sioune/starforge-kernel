@@ -4,6 +4,7 @@ import { getAsset, getEpisode, type Shot } from "../domain.ts";
 import { listRejections } from "../assets/asset-items.ts";
 import { cancelQueuedJob, cancelReservedJimengJob, getJob, type JobRecord } from "../engine/runner.ts";
 import { getProfile } from "../providers/registry.ts";
+import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { cancelQueuedJimengBrowserTask, getJimengBrowserTask, isJimengTaskQueuePending, updateJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
 
 export type VideoRecoveryCheckpoint = {
@@ -15,7 +16,7 @@ export type VideoRecoveryCheckpoint = {
 type RecoveryResult =
   | { status: "ready"; assetId: string }
   | { status: "waiting"; message: string; checkpoint: VideoRecoveryCheckpoint }
-  | { status: "blocked"; message: string };
+  | { status: "blocked"; message: string; code?: string; retryable?: boolean };
 
 /** File presence/ownership only, not creative or AI quality review. */
 export function videoCandidateIssue(shot: Shot, assetId: string, jobId?: string): string | undefined {
@@ -84,6 +85,8 @@ export function reconcileVideoResult(
     return { status: "blocked", message: "原任务不存在或分镜归属不匹配" };
   if (job.status === "cancelled") return { status: "blocked", message: "原视频任务已被取消，请人工决定是否重新制作" };
   const task = getJimengBrowserTask(jobId);
+  const platformFailure = jimengPlatformFailure(task);
+  if (platformFailure) return { status: "blocked", ...platformFailure };
   if (task && ["paused", "cancelled", "awaiting_manual"].includes(task.state))
     return { status: "blocked", message: "原即梦任务已暂停、取消或要求人工处理，不自动覆盖该决定" };
   const assetId = (job.output as { assetId?: string } | null)?.assetId;

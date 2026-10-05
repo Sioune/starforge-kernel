@@ -1,4 +1,6 @@
 import { ASSET_DIR, ROOT, all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { getJimengBrowserTask } from "../providers/adapters/jimeng-browser.ts";
+import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { getAdapter } from "../providers/adapters/index.ts";
 import { resolveProfile, resolveSecretValue } from "../providers/registry.ts";
 import { publishReferenceImage } from "../reference-host.ts";
@@ -737,7 +739,7 @@ function failJob(job: JobRecord, code: string, message: string) {
     job.id,
     job.attempt,
   );
-  if (!Number(changed.changes)) return;
+  if (!Number(changed.changes)) return false;
   // 资产生成失败退回草稿；过期文字结果不改变目标状态，避免打断后续新生图。
   if (job.target_type === "asset-item" && code !== "ASSET_BRIEF_FEEDBACK_CHANGED") {
     run(
@@ -746,6 +748,21 @@ function failJob(job: JobRecord, code: string, message: string) {
       job.target_id,
     );
   }
+  return true;
+}
+
+/** A proven terminal browser receipt needs no provider execution slot to settle. */
+export function reconcileJimengPlatformFailure(jobId: string): boolean {
+  const job = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
+  if (!job || job.status !== "running" || job.capability !== "video" || job.target_type !== "shot"
+    || job.remote_task_id !== job.id) return false;
+  const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
+  if (profile?.adapter !== "jimeng-browser") return false;
+  const failure = jimengPlatformFailure(getJimengBrowserTask(job.id));
+  if (!failure) return false;
+  if (!failJob(job, failure.code, failure.message)) return false;
+  cancelProviderLeaseRequest(job.id);
+  return true;
 }
 
 function makeContext(
@@ -1047,7 +1064,8 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
     return undefined;
   };
   const reservePoll = (): ReservedJob | undefined => {
-    const running = all<JobRecord>("SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at,id");
+    const remoteJobs = all<JobRecord>("SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at,id");
+    const running = remoteJobs.filter(job => !reconcileJimengPlatformFailure(job.id));
     const runningIds = new Set(running.map((job) => job.id));
     for (const id of asyncPollAt.keys()) if (!runningIds.has(id)) asyncPollAt.delete(id);
     const candidates = running.filter((job) => !inFlightJobIds.has(job.id) && laneHasCapacity(workerLaneForJob(job)) && (!lane || workerLaneForJob(job) === lane))
