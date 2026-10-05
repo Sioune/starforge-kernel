@@ -7,9 +7,13 @@ import { newKeyframeRound, recordKeyframeGeneration } from "./keyframe-round.ts"
 const dir = mkdtempSync(join(tmpdir(), "starforge-image-round-"));
 process.env.KERNEL_DATA_DIR = dir;
 const { db, get, run, toJson, newId, nowIso } = await import("../db.ts");
-const { createDrama, createEpisode, createShot, createShotAsset, getShot, updateShot } = await import("../domain.ts");
+const { createDrama, createEpisode, createShot, createShotAsset, createUploadedAsset, getShot, updateShot } = await import("../domain.ts");
+const { createAssetItem } = await import("../assets/asset-items.ts");
+const { addShotAssetRef } = await import("../assets/shot-refs.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { keyframeContinuitySignature } = await import("../shots/keyframe-image-qc.ts");
+const { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryCurrentReceiptInput } = await import("../assets/runtime-asset-discovery.ts");
+const { createJob, getJobExecution } = await import("../engine/runner.ts");
 const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature, resumeEpisodeShotPipeline } = await import("./episode-pipeline.ts");
 const originalFetch = globalThis.fetch;
 after(() => { globalThis.fetch = originalFetch; db.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -18,6 +22,13 @@ test("真实流水线首张失败继续方案修正；第二张质检失败立�
   const ep = createEpisode({ dramaId: drama.id, code: "E07", title: "SH007", sourceScript: "空房间，机位逐渐推进。" });
   const shot = createShot({ episodeId: ep.id, code: "SH007", title: "空景", prompt: "空房间，机位逐渐推进。", keyframePrompt: "等分四宫格，空房间。" });
   updateShot(shot.id, { keyframePanels: ["左上", "右上", "左下", "右下"].map((position, i) => ({ position, role: ["First", "过渡1", "过渡2", "Last"][i]!, description: "空房间，原确认机位" })) });
+  const originalPath = join(dir, "formal-room.png");
+  copyFileSync(new URL("../../web/public/starforge-hero.png", import.meta.url), originalPath);
+  const item = createAssetItem({ dramaId: drama.id, kind: "location", entityName: "空房间", entityCode: "ROOM", itemType: "location-master", title: "空房间", prompt: "空房间" });
+  const formal = createUploadedAsset({ dramaId: drama.id, kind: "image", mime: "image/png", path: originalPath, bytes: 1, sha256: "formal-room" });
+  run("UPDATE assets SET asset_item_id=? WHERE id=?", item.id, formal.id);
+  run("UPDATE asset_items SET status='approved',approved_asset_id=? WHERE id=?", formal.id, item.id);
+  assert(addShotAssetRef({ shotId: shot.id, itemId: item.id }).ok);
   const p = startEpisodePipeline(ep.id, { executionMode: "end-to-end" })!;
   run("UPDATE episode_pipelines SET stage='generate-keyframes',state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), p.id);
   getEpisodePipeline(ep.id, true);
@@ -63,7 +74,16 @@ test("真实流水线首张失败继续方案修正；第二张质检失败立�
   state = JSON.parse(child().state_json);
   const originalShot = getShot(shot.id)!;
   state.keyframeRemediationJob = undefined;
-  state.assetDiscoveryReports = { [shot.id]: { inputSignature: keyframeInputSignature(originalShot), jobId: "asset-review", report: {
+  const discoveryInput = assetDiscoveryInput(shot.id, "空间构图不符", "repair", state.keyframeRounds[shot.id][0].generations[0].assetId, true);
+  const request = assetDiscoveryRequest(discoveryInput);
+  assert(assetDiscoveryCurrentReceiptInput(request));
+  updateShot(shot.id, { videoPrompt: "复核后派生输入发生变化" });
+  assert.equal(assetDiscoveryCurrentReceiptInput(request), undefined, "不能套用旧复核结果");
+  updateShot(shot.id, { videoPrompt: originalShot.videoPrompt });
+  const reviewJob = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: p.config.textProfileId, request });
+  assert(reviewJob.ok);run("UPDATE jobs SET status='succeeded' WHERE id=?", reviewJob.job.id);
+  assert(assetDiscoveryCurrentReceiptInput(getJobExecution(reviewJob.job.id)!.request));
+  state.assetDiscoveryReports = { [shot.id]: { inputSignature: discoveryInput.inputSignature, jobId: reviewJob.job.id, report: {
     decision: "rewrite-prompt", entities: [], reason: "正式资产及原机位正确，候选画面偏离原空间要求" } } };
   state.keyframeStrategyAudits = { [shot.id]: { proposalJobId: "proposal", auditJobId: "audit", report: {
     verdict: "uncertain", summary: "原方案已正确，改稿重复要求", changes: [], coverage: [],

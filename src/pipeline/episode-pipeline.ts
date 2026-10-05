@@ -73,7 +73,7 @@ import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedRe
 import { propAppearanceContext, propAppearanceCurrent, propAppearanceRequest, propAppearanceAuditRequest,
   parsePropAppearance, parsePropAppearanceAudit, applyPropAppearance,
   type PropAppearanceContext, type PropAppearancePlan } from "../assets/prop-appearance.ts";
-import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
+import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryCurrentReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { assetOutputBaseRequest, assetOutputDiagnostic, assetOutputRepairRequest, MAX_ASSET_OUTPUT_REPAIRS,
   type AssetOutputRepair } from "../assets/asset-discovery-output-repair.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
@@ -1004,10 +1004,14 @@ function keyframeRoundForHumanResume(row: PipelineRow, state: PipelineState, sho
 }
 function keyframeExecutionRetryReady(state: PipelineState, shot: Shot): boolean {
   const review = state.assetDiscoveryReports?.[shot.id];
+  const execution = review && getJobExecution(review.jobId);
+  const input = execution?.job.status === "succeeded" ? assetDiscoveryCurrentReceiptInput(execution.request) : undefined;
+  const candidateId = state.keyframeBlocks?.[shot.id]?.candidateAssetId ?? currentKeyframeRound(state, shot.id)?.generations[0]?.assetId;
   return Boolean(shot.keyframePrompt && shot.keyframePanels.length === 4
     && canRetryKeyframeExecution(currentKeyframeRound(state, shot.id), keyframeInputSignature(shot),
-      state.keyframeBlocks?.[shot.id]?.candidateAssetId ?? currentKeyframeRound(state, shot.id)?.generations[0]?.assetId,
-      review?.report.decision === "rewrite-prompt" && review.inputSignature === keyframeInputSignature(shot),
+      candidateId,
+      review?.report.decision === "rewrite-prompt" && input?.inputSignature === review.inputSignature
+        && input?.purpose === "repair" && input.formal?.candidate.id === candidateId && input.formal.visualAvailable === true,
       state.keyframeStrategyAudits?.[shot.id]?.report));
 }
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
