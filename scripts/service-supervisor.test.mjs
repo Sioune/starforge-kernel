@@ -5,7 +5,14 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:net';
-import { loadConfig, store, setDesired, sameProcess, delay, probe, ownedProcesses } from './service-supervisor.mjs';
+import { loadConfig, store, setDesired, sameProcess, delay, probe, ownedProcesses, netstatListenerPids } from './service-supervisor.mjs';
+
+test('native TCP table matches exact IPv4/IPv6 listener ports and rejects malformed ownership',()=>{
+  const rows=' TCP 127.0.0.1:8788 0.0.0.0:0 LISTENING 12\n TCP [::]:8788 [::]:0 LISTENING 13\n TCP 127.0.0.1:18788 0.0.0.0:0 LISTENING 14\n TCP 127.0.0.1:8788 127.0.0.1:55111 ESTABLISHED 12\n UDP 0.0.0.0:8788 *:* 15';
+  assert.deepEqual(netstatListenerPids(rows,8788),[12,13]);
+  assert.throws(()=>netstatListenerPids('TCP wrong row',8788));
+  assert.throws(()=>netstatListenerPids('TCP 127.0.0.1:8788 0.0.0.0:0 LISTENING unknown',8788));
+});
 
 test('process identity requires PID + birth + complete command (no PID reuse)', () => {
   const a = { pid: 10, birth: '100', command: 'node server owner=1' };

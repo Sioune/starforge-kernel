@@ -34,6 +34,17 @@ export function store(c) {
 }
 
 // Only local OS metadata is inspected. Never read business DB, env secrets or task payloads.
+export function netstatListenerPids(table, port) {
+  const found=new Set();
+  for(const line of table.split(/\r?\n/u)) {
+    const fields=line.trim().split(/\s+/u);
+    if(fields[0]!== 'TCP') continue;
+    if(fields.length!==5 || !/:\d+$/u.test(fields[1]) || !/^\d+$/u.test(fields[4])) throw new Error('Unrecognized TCP ownership row');
+    if(fields[3]==='LISTENING' && Number(fields[1].match(/:(\d+)$/u)[1])===port) found.add(Number(fields[4]));
+  }
+  return [...found];
+}
+
 export async function probe(c, pids = [], includeOwned = false) {
   const script = `
 $ErrorActionPreference='Stop'
@@ -42,14 +53,15 @@ $filters=@($wanted | ForEach-Object { 'ProcessId=' + $_ })
 if ($env:SF_PROBE_OWNED -eq '1') { $filters += "(Name='node.exe' AND CommandLine LIKE '%$env:SF_PROBE_MARKER%')" }
 $all=if ($filters.Count) { @(Get-CimInstance Win32_Process -Filter ($filters -join ' OR ')) } else { @() }
 $rows=@($all | ForEach-Object { @{pid=[int]$_.ProcessId; birth=$_.CreationDate.ToUniversalTime().Ticks.ToString(); command=$_.CommandLine} })
-$listeners=@(Get-NetTCPConnection -State Listen -LocalPort ([int]$env:SF_PROBE_PORT) -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique)
-@{processes=$rows; listeners=$listeners} | ConvertTo-Json -Compress -Depth 4
+@{processes=$rows} | ConvertTo-Json -Compress -Depth 4
 `;
-  const { stdout } = await exec(c.powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+  // NetTCPIP's CIM provider can hang even while the kernel's TCP table is healthy.
+  // Native netstat supplies listener PIDs; birth+complete-command proof stays CIM.
+  const [{ stdout }, { stdout: table }] = await Promise.all([exec(c.powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
     windowsHide: true, timeout: c.probeTimeoutMs ?? 30000, maxBuffer: 512000,
     env: { ...process.env, SF_PROBE_PIDS: pids.join(','), SF_PROBE_OWNED: includeOwned ? '1' : '0', SF_PROBE_MARKER: c.marker, SF_PROBE_PORT: String(c.port) },
-  });
-  return JSON.parse(stdout.replace(/^\uFEFF/, '').trim());
+  }),exec(join(process.env.SystemRoot || 'C:\\Windows','System32','netstat.exe'),['-ano'],{windowsHide:true,timeout:5000,maxBuffer:2*1024*1024})]);
+  return {...JSON.parse(stdout.replace(/^\uFEFF/, '').trim()),listeners:netstatListenerPids(table,c.port)};
 }
 
 export const sameProcess = (row, identity) => !!row && !!identity && row.pid === identity.pid && row.birth === identity.birth && row.command === identity.command;
