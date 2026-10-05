@@ -253,6 +253,14 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
   const referenceGuide = referenceAttachments.length
     ? referenceAttachments.map((attachment) => attachment.guide).join("\n")
     : "（没有可用的本地参考图）";
+  // Load the optional installed workflow in the service, before the model runs.
+  // A Windows sandbox shell is not needed to read one local Markdown file.
+  const skillDirectory = join(codexHome(), "skills", ".system", "imagegen");
+  const skillPath = join(skillDirectory, "SKILL.md");
+  let skillText = "";
+  try {
+    if (statSync(skillPath).size <= 64 * 1024) skillText = await readFile(skillPath, "utf8");
+  } catch { /* The built-in tool protocol below remains sufficient without a local skill. */ }
   const instruction = [
     isAssetCandidate
       ? `你正在执行星火内核的一次正式资产候选生成任务：${assetTitle || assetKind}。`
@@ -268,6 +276,7 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
       ? `原任务的 ${localReferences.length} 张参考图已压缩为 ${referenceAttachments.length} 个附件；合并资产板里的每个 REF 都仍是独立资产，必须全部遵守。若后文出现图 5、图 6 等编号，以本节 REF 映射为准，不代表实际附件数量。`
       : "",
     "生成结束后只需简短确认，不要修改项目文件。系统会按 Codex 线程 ID 自动取得成品并登记到资产库。",
+    skillText ? `\n# 已由宿主读取的图像执行技能（无需再次打开文件）\n${skillText}\n# 本次执行约定\n本任务只用内置图像工具；文件落档由宿主完成。以下参考清单与图像规格是本次完整输入。` : "",
     "",
     isAssetCandidate ? "# 上游参考资产" : "# 参考图角色",
     referenceGuide,
@@ -284,7 +293,12 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
   let receipt: CodexImageReceiptHandle | null = null;
   try {
     receipt = beginCodexImageReceipt(ctx, request, model);
-    const codex = new Codex({ ...runtime, env: codexRuntimeEnv(), config: { features: { image_generation: true } } });
+    const codex = new Codex({ ...runtime, env: codexRuntimeEnv(), config: {
+      features: { image_generation: true, shell_tool: false, skill_mcp_dependency_install: false },
+      // Scoped to this image call: never change the user's global tools or skills.
+      skills: { config: [{ path: skillDirectory, enabled: false }] },
+      developer_instructions: "这是内置图像生成专用会话。参考图已由宿主读取并作为附件提供；图像执行技能若安装也已由宿主读取并随用户消息提供。无需读取任何技能、文件或资料，无需启动终端、沙盒安装程序或执行命令。直接按完整图像规格调用内置 image_gen__imagegen 恰好一次；允许使用 functions.exec/wait 编排该图像工具，但不得调用 exec_command、write_stdin 或其他命令执行工具。不得因等待超时重复调用图像工具。完成后简短确认，图片落档由宿主负责。",
+    } });
     const thread = codex.startThread({
       ...(model ? { model } : {}),
       ...(effort ? { modelReasoningEffort: effort } : {}),

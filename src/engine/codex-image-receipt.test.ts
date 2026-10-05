@@ -70,6 +70,33 @@ test("重启后真实 runner 精确回收 job 线程中的原图，不调用模�
   assert.match(assets[0].path, new RegExp(f.thread)); assert.equal(getJob(f.id)?.attempt, 2);
 });
 
+test("生图会话由宿主提供技能，禁止命令工具；保留内置生图和原任务一次调用", async () => {
+  const f = fixture(); let submissions = 0;
+  const skillDirectory = join(process.env.CODEX_HOME!, "skills", ".system", "imagegen");
+  mkdirSync(skillDirectory, { recursive: true });
+  writeFileSync(join(skillDirectory, "SKILL.md"), "# Image Generation\nHOST_LOADED_IMAGE_WORKFLOW\nUse the built-in image tool.");
+  Codex.prototype.startThread = function () {
+    submissions++;
+    const config = (this as unknown as { options: { config: Record<string, any> } }).options.config;
+    assert.equal(config.features.shell_tool, false);
+    assert.equal(config.features.image_generation, true);
+    assert.equal(config.features.skill_mcp_dependency_install, false);
+    assert.deepEqual(config.skills.config, [{ path: skillDirectory, enabled: false }]);
+    assert.match(config.developer_instructions, /不得因等待超时重复调用/);
+    return { id: f.thread, runStreamed: async (input: any) => {
+      assert.match(input[0].text, /HOST_LOADED_IMAGE_WORKFLOW/);
+      assert.match(input[0].text, /完整短剑/);
+      return { events: (async function* () {
+        yield { type: "thread.started", thread_id: f.thread } as ThreadEvent;
+        generated(f.thread); yield completedTool();
+        yield { type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } } as ThreadEvent;
+      })() };
+    } } as unknown as ReturnType<typeof originalStart>;
+  };
+  const result = await runCodexImageAgent(f.context, f.request);
+  assert.ok(result.ok, JSON.stringify(result)); assert.equal(submissions, 1);
+});
+
 test("旧任务没有 job→thread 回执时明确待核对，不猜目录、不重复付费", async () => {
   const f = fixture(); generated("apparently-related-but-unproven");
   run("UPDATE jobs SET status='running',attempt=1 WHERE id=?", f.id); recoverInterruptedLocalJobs(); forbidGeneration();

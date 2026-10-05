@@ -3819,6 +3819,7 @@ async function tickGenerationStage(
       const configuredTimeout = Number(getProfile(reviewProfileId)?.config.timeoutMs) || 20 * 60_000;
       const timeoutMs = keyframeQcTimeoutForRetry(configuredTimeout, timeoutRetries);
       const beforeQc = getKeyframeImageQc(candidate.id);
+      updatePipeline(row, { message: `${shot.code} 关键帧已生成并保存，正在审核原候选；不重复生图` });
       const qc = await runKeyframeImageQc(shot.id, candidate.id, { profileId: reviewProfileId, timeoutMs });
       if (qc.status === "running" || qc.status === "pending") {
         updatePipeline(row, { message: `${shot.code} 原候选正在审核，等待现有审核执行者完成，不重复生图` });
