@@ -63,7 +63,7 @@ import { keyframeRepairEvidence, keyframeRequiresStrategyChange, requiresAssetCo
 import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
-import { recordMountedStoryEvidence } from "../assets/mounted-story-evidence.ts";
+import { recordMountedStoryEvidence, mountedPropIntroductionApproved } from "../assets/mounted-story-evidence.ts";
 import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
   mountedReconciliationAuditRequest, parseMountedReconciliation, parseMountedReconciliationAudit,
   applyMountedReconciliation, type MountedReconciliationContext, type MountedReconciliationReport } from "../assets/mounted-asset-reconciliation.ts";
@@ -2069,6 +2069,33 @@ function mountedScopeRepairJobId(row: PipelineRow): string | undefined {
     && Boolean(assetDiscoveryReceiptInput(execution.request, current)) ? jobId : undefined;
 }
 
+/** Close only the original machine refusal after its current, owned independent
+ * approval exists. The wrapper issue also powers the visible human-action hint. */
+function resolvedMountedScopeState(row: PipelineRow): PipelineState | undefined {
+  const state = pipelineState(row), repair = state.assetDiscoveryScopeRepair;
+  const shot = row.scope_shot_id ? getShot(row.scope_shot_id) : undefined;
+  const approval = shot && fromJson<{ mountedStoryEvidence?: { input: AssetDiscoveryInput; auditJobId: string } }>(shot.specJson, {}).mountedStoryEvidence;
+  if (!repair || !shot || !approval || approval.input.purpose !== "mounted"
+    || approval.input.inputSignature !== repair.inputSignature || !approval.input.mountedTargetIds?.length
+    || !approval.input.mountedTargetIds.every(id => mountedPropIntroductionApproved(shot.id, id))) return;
+  const execution = getJobExecution(approval.auditJobId);
+  const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (owner?.pipelineId !== row.parent_pipeline_id || owner?.runId !== row.run_id || owner?.shotNodeId !== row.id) return;
+  let changed = false;
+  const recoveryIssues = Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => {
+    const analysis = issue.code === "ASSET_DISCOVERY_INVALID" && issue.inputVersion === repair.fromInputSignature;
+    const wrapper = ["ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", "ASSET_DISCOVERY_JOB_MISSING"].includes(issue.code)
+      && issue.status === "needs_decision" && key.endsWith(`:${shot.id}:blocked`)
+      && issue.inputVersion === state.blockedInputSignature
+      && Date.parse(issue.updatedAt) <= Date.parse(repair.upgradedAt);
+    if (issue.runId !== row.run_id || issue.status === "resolved" || (!analysis && !wrapper)) return [key, issue];
+    changed = true;
+    return [key, { ...issue, status: "resolved" as const, nextCheckAt: undefined, resolvedAt: nowIso(),
+      resolutionEvidence: "original-analysis-recovered" as const, resolutionJobId: approval.auditJobId }];
+  }));
+  return changed ? { ...state, recoveryIssues } : undefined;
+}
+
 function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot, trigger: string, purpose: "repair" | "inventory" | "mounted" = "repair", candidateAssetId?: string): void {
   assertPipelineTextRoute(config);
   const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, getProfile(config.textProfileId)?.adapter === "codex-agent",
@@ -2496,14 +2523,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       // but the independent receipt belongs to its immutable original request.
       recordMountedStoryEvidence(pending.input, report, execution.job.id);
     if (pending.input.purpose !== "mounted") recordAssetCoverageBasis(shot.id, `inventory:${execution.job.id}`);
-    const scopeRepair = state.assetDiscoveryScopeRepair;
-    if (pending.input.purpose === "mounted" && pending.proposal && scopeRepair?.inputSignature === pending.input.inputSignature) {
-      state = { ...state, recoveryIssues: Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
-        issue.runId === row.run_id && issue.inputVersion === scopeRepair.fromInputSignature
-          && issue.code === "ASSET_DISCOVERY_INVALID" && issue.status !== "resolved"
-          ? { ...issue, status: "resolved", nextCheckAt: undefined, resolvedAt: nowIso(),
-            resolutionEvidence: "original-analysis-recovered", resolutionJobId: execution.job.id } : issue])) };
-    }
+    if (pending.input.purpose === "mounted" && pending.proposal)
+      state = resolvedMountedScopeState({ ...row, state_json: toJson(state) }) ?? state;
     updatePipeline(row, { activeJobId: null, state: { ...clearActiveState(row, state), assetDiscovery: undefined,
       assetDiscoveryReports: reports }, message: pending.input.purpose === "mounted"
         ? `${shot.code} 原挂载剧情短称已独立核验，继续原资产准备；未重新认证完整覆盖或批准图片`
@@ -6106,6 +6127,20 @@ async function reconnectAutomaticDependencies(yieldIfBusy: () => Promise<void> |
   }
 }
 
+async function reconcileScopedDependencyResolutions(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
+  for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    if (pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production") continue;
+    for (const snapshot of shotRows(parent)) {
+      await yieldIfBusy();
+      const row = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", snapshot.id);
+      if (!row || row.run_id !== parent.run_id || !["running", "completed", "attention"].includes(row.status)
+        || pipelineLaneById.has(row.id) || !shotResumeScopeAllows(pipelineState(parent), parent.run_id, row.id)) continue;
+      const state = resolvedMountedScopeState(row);
+      if (state) updatePipeline(row, { state }, parent.status);
+    }
+  }
+}
+
 export async function tickEpisodePipelines(baseUrl: string, options: PipelineTickOptions = {}): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   return measureBackground("episode-pipeline", () => tickEpisodePipelinesWork(baseUrl, options));
 }
@@ -6126,6 +6161,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   reconcileSubtitleRetryAttention();
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
+  await reconcileScopedDependencyResolutions(yieldIfBusy);
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention' AND json_extract(state_json,'$.shotSchedulerVersion')=1")) {
     const repaired = shotRows(parent).some((child) => {

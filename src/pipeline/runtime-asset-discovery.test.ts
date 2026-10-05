@@ -218,6 +218,9 @@ for (const status of ["running", "attention", "detached", "foreign", "cancelled-
     nextCheckAt: "2099-01-01T00:00:00Z" };
   const detached = ["detached", "foreign", "cancelled-receipt"].includes(status);
   const savedStatus = detached ? "attention" : status;
+  const blockedKey = `generate-keyframes:${f.shot.id}:blocked`, blockedInputSignature = "original-blocked-shot-input";
+  const blocked = { ...issue, key: blockedKey, inputVersion: blockedInputSignature, status: "needs_decision",
+    code: detached ? "ASSET_DISCOVERY_JOB_MISSING" : "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED" };
   if (status === "foreign") {
     const request = requestOf(legacy.job.id); request.options.pipelineOwner.runId = "another-run";
     run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), legacy.job.id);
@@ -225,7 +228,7 @@ for (const status of ["running", "attention", "detached", "foreign", "cancelled-
   if (status === "cancelled-receipt") run("UPDATE jobs SET status='cancelled' WHERE id=?", legacy.job.id);
   run(`UPDATE ${row.table} SET status=?,stage='generate-keyframes',active_job_id=?,state_json=?,error_json=? WHERE id=?`, savedStatus,
     detached ? null : legacy.job.id, toJson({ activeAction: "asset-discovery", activeTargetId: f.shot.id, assetDiscovery: { input, invalidJobId: legacy.job.id },
-      activeRecoveryKey: key, recoveryIssues: { [key]: issue } }),
+      blockedInputSignature, activeRecoveryKey: key, recoveryIssues: { [key]: issue, [blockedKey]: blocked } }),
     toJson({ code: detached ? "ASSET_DISCOVERY_JOB_MISSING" : "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", message: issue.message }), row.id);
   run("UPDATE episode_pipelines SET status=? WHERE id=?", savedStatus, row.parent_pipeline_id);
   await step(); row = checkpoint(f.episode.id);
@@ -239,6 +242,7 @@ for (const status of ["running", "attention", "detached", "foreign", "cancelled-
   assert.equal(row.status, "running"); assert.equal(row.state.assetDiscovery.input.purpose, "mounted");
   assert.equal(row.state.assetDiscoveryScopeRepair.fromJobId, legacy.job.id);
   assert.deepEqual(row.state.recoveryIssues[key], issue, "新派发不能把旧技术故障记成成功或清预算");
+  assert.deepEqual(row.state.recoveryIssues[blockedKey], blocked, "新派发不能结清界面原阻断提示");
   finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id);
   const auditId = row.active_job_id;
   finish(auditId, { approved: true, reason: "按当前剧情独立核验原指定物件", checks:
@@ -246,7 +250,50 @@ for (const status of ["running", "attention", "detached", "foreign", "cancelled-
   await step(); row = checkpoint(f.episode.id);
   assert.equal(row.state.recoveryIssues[key].status, "resolved"); assert.equal(row.state.recoveryIssues[key].resolutionJobId, auditId);
   assert.deepEqual(row.state.recoveryIssues[key].attempts, issue.attempts);
+  assert.equal(row.state.recoveryIssues[blockedKey].status, "resolved");
+  assert.equal(row.state.recoveryIssues[blockedKey].resolutionJobId, auditId);
+  assert.deepEqual(row.state.recoveryIssues[blockedKey].attempts, blocked.attempts);
   assert.equal(listShotAssetRefs(f.shot.id).length, 2); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+});
+
+for (const scenario of ["valid", "changed-story", "foreign-audit", "later-refusal", "paused"]) test(`已通过局部核验后的旧提示 ${scenario} 仅凭当前原回执结清，不打断在途视频`, async () => {
+  const f = mountedScopeFixture(); await step(); let row = checkpoint(f.episode.id);
+  finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id);
+  const auditId = row.active_job_id, input = row.state.assetDiscovery.input;
+  finish(auditId, { approved: true, reason: "原挂载出场明确", checks:
+    f.items.map(item => ({ kind: "prop", name: item.entityName, valid: true, evidence: f.first })) });
+  await step(); row = checkpoint(f.episode.id);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id, f.items[0]!.id), true);
+  const upgradedAt = "2026-01-01T00:01:00Z", blockedInputSignature = "saved-original-blocked-input";
+  const key = `generate-keyframes:${f.shot.id}:blocked`;
+  const blocked = { key, runId: row.run_id, inputVersion: blockedInputSignature, code: "ASSET_DISCOVERY_JOB_MISSING",
+    message: "已脱挂的旧文字任务需要人工核对", category: "input", action: "ask-user", status: "needs_decision",
+    attempts: { technical: 3, content: 1, paid: 0 }, firstSeenAt: "2026-01-01T00:00:00Z",
+    updatedAt: scenario === "later-refusal" ? "2026-01-01T00:02:00Z" : "2026-01-01T00:00:00Z" };
+  const video = createJob({ capability: "video", targetType: "shot", targetId: f.shot.id,
+    profileId: "video-jimeng-browser", request: { prompt: "原已提交视频" } }); assert.ok(video.ok);
+  run("UPDATE jobs SET status='running' WHERE id=?", video.job.id);
+  run(`UPDATE ${row.table} SET stage='generate-videos',active_job_id=?,state_json=? WHERE id=?`, video.job.id,
+    toJson({ ...row.state, blockedInputSignature, recoveryIssues: { [key]: blocked }, assetDiscoveryScopeRepair: {
+      fromJobId: "original-successful-analysis", fromInputSignature: "original-full-inventory", inputSignature: input.inputSignature, upgradedAt } }), row.id);
+  if (scenario === "changed-story") run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", "纸页不再可见。", "{}", f.shot.id);
+  if (scenario === "foreign-audit") {
+    const request = requestOf(auditId); request.options.pipelineOwner.runId = "foreign-run";
+    run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), auditId);
+  }
+  if (scenario === "paused") run("UPDATE episode_pipelines SET status='paused' WHERE id=?", row.parent_pipeline_id);
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => { assert.fail("元数据结清不能发起新生成或回收请求"); };
+  try { await step(); } finally { globalThis.fetch = originalFetch; }
+  row = checkpoint(f.episode.id);
+  assert.equal(row.active_job_id, video.job.id); assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", video.job.id)!.status, "running");
+  assert.equal(count(f.shot.id, "video"), 1); assert.equal(count(f.shot.id, "image"), 0);
+  if (scenario !== "valid") assert.deepEqual(row.state.recoveryIssues[key], blocked);
+  else {
+    assert.equal(row.state.recoveryIssues[key].status, "resolved");
+    assert.equal(row.state.recoveryIssues[key].resolutionJobId, auditId);
+    assert.deepEqual(row.state.recoveryIssues[key].attempts, blocked.attempts);
+  }
 });
 
 test("局部挂载核验期间确认剧情变化不能认证完整覆盖或应用迟到核验", async () => {
