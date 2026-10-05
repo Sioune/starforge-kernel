@@ -1,3 +1,5 @@
+import { KEYFRAME_ROUND_IMAGES, KEYFRAME_ROUND_REPLANS, newKeyframeRound, canReplanKeyframe,
+  recordKeyframeGeneration, recordKeyframeQc, keyframeRoundFailed, type KeyframeRound } from "./keyframe-round.ts";
 import { createHash } from "node:crypto";
 import { reconcileMediaQueueOwners } from "../runtime/media-queue-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -274,6 +276,7 @@ type PipelineState = {
   keyframeEvidenceMigrations?: Record<string, { assetId: string; sourceJobId?: string; inputSignature: string; migratedAt: string;
     previousBlock?: NonNullable<PipelineState["keyframeBlocks"]>[string]; previousHardFailure?: PipelineState["keyframeHardFailure"] }>;
   keyframeHardFailure?: { shotId: string; category: string; consecutive: number; remediationSignature?: string; repairEvidence?: ReviewRepairEvidence };
+  keyframeRounds?: Record<string, KeyframeRound[]>;
   keyframeRemediationAttempts?: Record<string, { inputSignature: string; attempts: number; lastError?: string }>;
   keyframeSafetyAttempts?: Record<string, { attempts: number; lastError?: string; requiresHuman?: boolean }>;
   keyframeRemediationJob?: { shotId: string; inputSignature: string; jobId: string; kind?: "safety";
@@ -565,7 +568,7 @@ function shotFrontier(parent: PipelineRow, shot: Shot, state: PipelineState): Ep
 function scopedInitialState(parent: PipelineRow, shot: Shot, inheritActive: boolean): PipelineState {
   const state = pipelineState(parent);
   const next = inheritActive ? { ...state } : clearActiveState(parent, state);
-  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts",
+  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRounds", "keyframeRemediationAttempts", "keyframeSafetyAttempts",
     "videoPromptRepairs", "videoPromptWorkflows", "keyframeStrategyAudits", "keyframeStrategyContextRecoveries", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
     if (state[key]) (next as Record<string, unknown>)[key] = Object.fromEntries(Object.entries(state[key]!).filter(([id]) => id === shot.id));
   }
@@ -669,7 +672,7 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
   state.retryAttempts = aggregateRetryLedger(state.retryAttempts, children.map(child => ({
     shotId: child.scope_shot_id!, attempts: pipelineState(child).retryAttempts,
   })));
-  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRemediationAttempts", "keyframeSafetyAttempts", "skippedTasks", "keyframeStrategyAudits", "keyframeStrategyContextRecoveries", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
+  for (const key of ["keyframeBlocks", "propContinuityBlocks", "keyframeCandidates", "keyframeRounds", "keyframeRemediationAttempts", "keyframeSafetyAttempts", "skippedTasks", "keyframeStrategyAudits", "keyframeStrategyContextRecoveries", "assetDiscoveryReports", "keyframeEvidenceMigrations", "keyframeReplanRecoveries"] as const) {
     const merged = Object.assign({}, ...children.map((child) => pipelineState(child)[key] ?? {}));
     if (Object.keys(merged).length) (state as Record<string, unknown>)[key] = merged;
     else delete state[key];
@@ -983,6 +986,20 @@ const MAX_TARGET_RETRIES = 3;
 const MAX_VIDEO_PROMPT_REWRITES = 2;
 /** 同一轮流水线最多两次重新规划；每次必须真正改写四格输入才可再次付费生图。 */
 const MAX_KEYFRAME_AUTO_REPLANS = 2;
+function currentKeyframeRound(state: PipelineState, shotId: string) { return state.keyframeRounds?.[shotId]?.at(-1); }
+function withKeyframeRound(state: PipelineState, shotId: string, round: KeyframeRound): PipelineState {
+  const rounds = state.keyframeRounds?.[shotId] ?? [];
+  return { ...state, keyframeRounds: { ...state.keyframeRounds, [shotId]: rounds.at(-1)?.id === round.id
+    ? [...rounds.slice(0, -1), round] : [...rounds, round] } };
+}
+function keyframeRoundForHumanResume(row: PipelineRow, state: PipelineState, shotId: string): PipelineState {
+  const code = fromJson<{ code?: string }>(row.error_json ?? "{}", {}).code;
+  const active = row.active_job_id ? getJobExecution(row.active_job_id)?.job : undefined;
+  if (row.status !== "attention" || row.stage !== "generate-keyframes"
+    || !["KEYFRAME_REPAIR_REQUIRED", "KEYFRAME_IMAGE_ROUND_EXHAUSTED", "KEYFRAME_REPEAT_HARD_GATE", "KEYFRAME_STRATEGY_CHANGE_REQUIRED", "KEYFRAME_REMEDIATION_REQUIRED"].includes(code ?? "")
+    || (row.active_job_id && active?.status !== "succeeded")) return state;
+  return withKeyframeRound(state, shotId, newKeyframeRound(newId("kround"), nowIso(), state.keyframeRemediationAttempts?.[shotId]?.attempts ?? 0));
+}
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
   if (timeoutRetries <= 0) return undefined;
   const base = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 20 * 60_000;
@@ -1423,7 +1440,7 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
     && (block.category === IMAGE_SAFETY_CATEGORY
       ? (safetyAttempts[block.shotId]?.attempts ?? 0) < MAX_IMAGE_SAFETY_ADAPTATIONS
         && !safetyAttempts[block.shotId]?.requiresHuman
-      : (attempts[block.shotId]?.attempts ?? 0) < MAX_KEYFRAME_AUTO_REPLANS));
+      : canReplanKeyframe(currentKeyframeRound(state, block.shotId), attempts[block.shotId]?.attempts ?? 0)));
   if (!target) return false;
   const shot = getShot(target.shotId);
   if (!shot) return false;
@@ -1474,7 +1491,7 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
   else attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber };
   updatePipeline(row, { activeJobId: created.job.id, state: { ...clearActiveState(row, state), keyframeRemediationAttempts: attempts, keyframeSafetyAttempts: safetyAttempts,
     keyframeRemediationJob: { shotId: shot.id, inputSignature: target.inputSignature, jobId: created.job.id, ...(safety ? { kind: "safety" as const } : {}) } },
-  message: `${shot.code} 已触发第 ${attemptNumber}/${safety ? MAX_IMAGE_SAFETY_ADAPTATIONS : MAX_KEYFRAME_AUTO_REPLANS} 次${safety ? "非直接伤害镜头改编" : "自动机位/状态重规划"}；先执行文本任务，不会原样重复付费生图` });
+  message: `${shot.code} 已触发第 ${safety ? attemptNumber : attemptNumber - (currentKeyframeRound(state, shot.id)?.replanBaseline ?? 0)}/${safety ? MAX_IMAGE_SAFETY_ADAPTATIONS : currentKeyframeRound(state, shot.id) ? KEYFRAME_ROUND_REPLANS : MAX_KEYFRAME_AUTO_REPLANS} 次${safety ? "非直接伤害镜头改编" : "自动机位/状态重规划"}；先执行文本任务，不会原样重复付费生图` });
   return true;
 }
 
@@ -3564,10 +3581,10 @@ async function tickGenerationStage(
         const exhausted = blocked.filter((entry) =>
           entry.category === IMAGE_SAFETY_CATEGORY
             ? (state.keyframeSafetyAttempts?.[entry.shotId]?.attempts ?? 0) >= MAX_IMAGE_SAFETY_ADAPTATIONS
-            : (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) >= MAX_KEYFRAME_AUTO_REPLANS);
+            : !canReplanKeyframe(currentKeyframeRound(state, entry.shotId), state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0));
         updatePipeline(row, {
           status: "attention", activeJobId: null, state: clearActiveState(row, state),
-          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => entry.shotCode).join("、")} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
+          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => { const round = currentKeyframeRound(state, entry.shotId); return round ? `${entry.shotCode} 本轮已生图 ${round.generations.length}/${KEYFRAME_ROUND_IMAGES} 次，文字方案修正 ${Math.max(0, (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) - round.replanBaseline)}/${KEYFRAME_ROUND_REPLANS} 次，仍未通过；请人工介入` : `${entry.shotCode} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限`; }).join("；")}；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
           error: { code: blocked.some((entry) => entry.category === IMAGE_SAFETY_CATEGORY) ? "IMAGE_SAFETY_ADAPTATION_REQUIRED" : "KEYFRAME_REPAIR_REQUIRED",
             message: "仍有未通过的关键帧镜头；关键帧阶段不得判为完成，也不会进入生视频。" },
         });
@@ -3716,11 +3733,27 @@ async function tickGenerationStage(
       state: { ...state, activeAction: capability === "image" ? "keyframe-image" : "video", activeTargetId: shot.id },
       message: capability === "image" ? `正在生成 ${shot.code} 关键帧总图` : `正在生成 ${shot.code} 视频（${config.jimengModel}）`,
     });
+    let imageRound = capability === "image" ? currentKeyframeRound(pipelineState(row), shot.id) : undefined;
+    if (capability === "image") {
+      imageRound ??= newKeyframeRound(newId("kround"), nowIso(), pipelineState(row).keyframeRemediationAttempts?.[shot.id]?.attempts ?? 0);
+      if (imageRound.generations.length >= KEYFRAME_ROUND_IMAGES) {
+        updatePipeline(row, { status: "attention", activeJobId: null, state: clearActiveState(row, pipelineState(row)),
+          error: { code: "KEYFRAME_IMAGE_ROUND_EXHAUSTED", message: `${shot.code} 本轮已提交两次生图；候选和审核记录保留，请人工介入核对。` },
+          message: `${shot.code} 本轮两次生图预算已用完；请人工检查候选和质检结果后继续。` });
+        return;
+      }
+      updatePipeline(row, { state: withKeyframeRound(pipelineState(row), shot.id, imageRound) });
+      row = reloadPipeline(row)!;
+    }
     const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/shots/${shot.id}/generate`, {
+      ...(imageRound ? { idempotencyKey: `keyframe-round:${row.run_id}:${shot.id}:${imageRound.id}:${imageRound.generations.length + 1}` } : {}),
       capability,
       profileId: capability === "image" ? config.imageProfileId : config.videoProfileId,
       options,
     });
+    if (imageRound) updatePipeline(row, { state: withKeyframeRound(pipelineState(row), shot.id,
+      recordKeyframeGeneration(imageRound, activeJobIdFrom(queued), keyframeInputSignature(shot))) });
+    if (imageRound) row = reloadPipeline(row)!;
     setActiveJob(
       row,
       activeJobIdFrom(queued),
@@ -3821,10 +3854,18 @@ async function tickGenerationStage(
       const beforeQc = getKeyframeImageQc(candidate.id);
       updatePipeline(row, { message: `${shot.code} 关键帧已生成并保存，正在审核原候选；不重复生图` });
       const qc = await runKeyframeImageQc(shot.id, candidate.id, { profileId: reviewProfileId, timeoutMs });
+      const qcOwner = reloadPipeline(row);
+      if (!qcOwner || qcOwner.status !== "running" || qcOwner.run_id !== row.run_id || qcOwner.active_job_id !== job.id) return;
+      row = qcOwner;
       if (qc.status === "running" || qc.status === "pending") {
         updatePipeline(row, { message: `${shot.code} 原候选正在审核，等待现有审核执行者完成，不重复生图` });
         return;
       }
+      const qualityRound = currentKeyframeRound(pipelineState(row), shot.id);
+      if (qualityRound && ["passed", "warning", "failed"].includes(qc.status))
+        updatePipeline(row, { state: withKeyframeRound(pipelineState(row), shot.id,
+          recordKeyframeQc(qualityRound, job.id, candidate.id, qc.status as "passed" | "warning" | "failed")) });
+      if (qualityRound) row = reloadPipeline(row)!;
       const humanPreferred = usableSelectedAsset(shot.id, "image");
       if (humanPreferred?.id !== candidate.id && humanPreferred && getKeyframeImageQc(humanPreferred.id)?.manualReview?.valid) {
         updatePipeline(row, { activeJobId: null, state: clearActiveState(row, pipelineState(row)),
@@ -3866,11 +3907,19 @@ async function tickGenerationStage(
           ...pipelineState(row),
           keyframeHardFailure: { shotId: shot.id, category, consecutive, repairEvidence, remediationSignature: keyframeInputSignature(latestShot) },
         } });
-        const needsStrategyChange = keyframeRequiresStrategyChange(category, repairEvidence);
+        row = reloadPipeline(row)!;
+        const completedRound = currentKeyframeRound(pipelineState(row), shot.id);
+        if (keyframeRoundFailed(completedRound)) {
+          updatePipeline(row, { status: "attention", activeJobId: null, state: clearActiveState(row, pipelineState(row)),
+            message: `${shot.code} 本轮两次生图及质检均未通过，已保留两张候选；请人工介入：${reason}`,
+            error: { code: "KEYFRAME_IMAGE_ROUND_EXHAUSTED", message: reason } });
+          return;
+        }
+        const needsStrategyChange = Boolean(completedRound) || keyframeRequiresStrategyChange(category, repairEvidence);
         throw new PipelineApiError(needsStrategyChange ? "KEYFRAME_STRATEGY_CHANGE_REQUIRED"
           : consecutive >= 2 ? "KEYFRAME_REPEAT_HARD_GATE" : "KEYFRAME_IMAGE_REVIEW_FAILED",
           `${shot.code} 关键帧总图${category}硬门禁连续 ${consecutive} 次未通过；${needsStrategyChange || consecutive >= 2
-            ? "已停止继续付费生图，请修改机位规划或关系参考后续跑" : "将按审核意见重新尝试一次"}：${reason}`);
+            ? completedRound ? "自动针对质检问题修正机位和状态方案，再生成下一候选" : "已停止继续付费生图，请修改机位规划或关系参考后续跑" : "将按审核意见重新尝试一次"}：${reason}`);
       }
       if (qc.status === "warning") {
         updatePipeline(row, { message: `${shot.code} 关键帧硬门禁通过，存在非阻断构图提醒，正在自动优选` });
@@ -5237,12 +5286,14 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
     updatePipeline(parent, { ...(parent.status === "attention" ? { status: "running" as const, error: null, finishedAt: null,
       message: `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` } : {}),
       state: { ...parentState, shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [...allowed].sort() } } });
+    const resumedState = keyframeRoundForHumanResume(child, state, shot.id);
+    const freshRound = resumedState !== state;
     const promptResume = resumeCancelledPrompt(child,
-      restoreAssetDiscoveryConfigurationForResume(child, state, pipelineConfig(parent)), child.active_job_id);
+      restoreAssetDiscoveryConfigurationForResume(child, resumedState, pipelineConfig(parent)), child.active_job_id);
     updatePipeline(child, { status: "running", finishedAt: null, error: null, activeJobId: promptResume.jobId,
       state: { ...promptResume.state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
         previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
-      message: "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
+      message: freshRound ? "本镜新一轮最多两次生图并逐次质检；首次不通过自动修正方案再生图，仍不通过提醒人工介入。历史任务与次数保留。" : "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
     const written = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
     if (written?.run_id !== parent.run_id || written.status !== "running")
       throw new PipelineApiError("SHOT_CHECKPOINT_CHANGED", "检查点在操作期间变化，未恢复其他任务");
@@ -5390,6 +5441,7 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
           [issue.key]: { ...issue, nextCheckAt: nowIso() } } };
       }
       if (restoreCancellation || child.status === "attention") {
+        childState = keyframeRoundForHumanResume(child, childState, shot.id);
         const promptResume = resumeCancelledPrompt(child, childState, jobId);
         childState = promptResume.state;
         jobId = promptResume.jobId;
@@ -5540,6 +5592,7 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
     keyframeBlocks: preservedBlocks, keyframeCandidates: state.keyframeCandidates,
     keyframeHardFailure: state.keyframeHardFailure && manuallyAcceptedIds.has(state.keyframeHardFailure.shotId)
       ? undefined : state.keyframeHardFailure,
+    keyframeRounds: state.keyframeRounds,
     keyframeRemediationAttempts: state.keyframeRemediationAttempts,
     keyframeReplanRecoveries: state.keyframeReplanRecoveries,
     keyframeSafetyAttempts: state.keyframeSafetyAttempts,
@@ -5791,7 +5844,7 @@ export type PipelineExecutionItem = {
   skippedCount: number;
   error: { code: string; message: string } | null;
   updatedAt: string;
-  checkpoints?: Array<{ id: string; shotCode: string; status: EpisodePipelineStatus; stage: EpisodePipelineStage;
+  checkpoints?: Array<{ id: string; shotId?: string; shotCode: string; status: EpisodePipelineStatus; stage: EpisodePipelineStage;
     stageLabel: string; lane: PipelineLane; laneLabel: string; progress: number; message: string;
     activeJobId: string | null; error: { code: string; message: string } | null; updatedAt: string }>;
 };
@@ -5827,7 +5880,7 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
       ? listShots(row.episode_id).map(shot => shot.id) : []);
     const checkpoints = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row)
       .filter(child => validShotIds.has(child.scope_shot_id!) && ["running", "paused", "attention"].includes(child.status))
-      .map(child => ({ id: child.id, shotCode: getShot(child.scope_shot_id!)!.code,
+      .map(child => ({ id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)!.code,
         status: row.status === "paused" ? "paused" as const : row.status === "attention" && child.status === "running" ? "attention" as const : child.status, stage: child.stage,
         stageLabel: STAGE_LABELS[child.stage], lane: pipelineLaneForStage(child.stage), laneLabel: PIPELINE_LANE_LABELS[pipelineLaneForStage(child.stage)],
         progress: child.progress, message: row.status === "paused" ? `整集已暂停；${child.message}`

@@ -53,6 +53,27 @@ function unchangedChildren(f: ReturnType<typeof fixture>) {
   return all<Record<string, unknown>>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND id!=? ORDER BY id", f.parent.id, f.child.id);
 }
 function parentRow(f: ReturnType<typeof fixture>) { return get<Row>("SELECT * FROM episode_pipelines WHERE id=?", f.parent.id)!; }
+test("人工继续质检失败镜头开启两张真实生图的新轮次，历史次数保留，重复点击不再加轮次", () => {
+  const f = fixture();
+  run("UPDATE episode_shot_pipelines SET error_json=? WHERE id=?", toJson({ code: "KEYFRAME_REPAIR_REQUIRED", message: "两次文字修正后仅生图一次" }), f.child.id);
+  resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
+  const read = () => JSON.parse(get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.child.id)!.state_json);
+  const first = read();
+  assert.equal(first.keyframeRemediationAttempts[f.shots[2].id].attempts, 2);
+  assert.equal(first.keyframeRounds[f.shots[2].id][0].replanBaseline, 2);
+  assert.deepEqual(first.keyframeRounds[f.shots[2].id][0].generations, []);
+  resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
+  assert.deepEqual(read(), first);
+});
+test("原图中断和未核验付费调用的人工继续不会开启额外生图轮次", () => {
+  const f = fixture("attention", "attention", "failed");
+  run("UPDATE jobs SET capability='image' WHERE id=?", f.jobId);
+  run("UPDATE episode_shot_pipelines SET error_json=? WHERE id=?", toJson({ code: "CODEX_IMAGE_ORIGINAL_INTERRUPTED", message: "尚无回执" }), f.child.id);
+  resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
+  const state = JSON.parse(get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.child.id)!.state_json);
+  assert.equal(state.keyframeRounds, undefined);
+  assert.equal(get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.child.id)!.active_job_id, f.jobId);
+});
 async function queuedTextWaits(f: ReturnType<typeof fixture>) {
   const { createJob } = await import("../engine/runner.ts");
   for (const row of all<Row & { scope_shot_id: string }>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND (status='running' OR id=?)", f.parent.id, f.child.id)) {

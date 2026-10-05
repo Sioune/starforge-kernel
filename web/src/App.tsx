@@ -1,6 +1,7 @@
 import { Component, startTransition, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { type AssetNavOverview, type PipelineExecutionItem } from "./api.ts";
 import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
+import { pipelineAttentionNotices, readAttentionAcknowledgements, PIPELINE_ATTENTION_ACK_KEY } from "./pipeline-attention.ts";
 import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type ShotNav } from "./api.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
@@ -121,6 +122,10 @@ class AppErrorBoundary extends Component<{ children: ReactNode; resetKey: string
 }
 
 function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
+  const [attentionAcknowledgements, setAttentionAcknowledgements] = useState<string[]>(() => {
+    try { return readAttentionAcknowledgements(window.localStorage); } catch { return []; }
+  });
+  const deliveredAttentionRef = useRef(new Set<string>());
   const [notices, setNotices] = useState<JobNotice[]>([]);
   const [assemblyNotices, setAssemblyNotices] = useState<AssemblyNotice[]>([]);
   const [subtitleNotices, setSubtitleNotices] = useState<SubtitleNotice[]>([]);
@@ -150,6 +155,24 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const subtitleFeedKeyRef = useRef("");
   const distributionFeedKeyRef = useRef("");
   const pipelineFeedKeyRef = useRef("");
+  const attentionNotices = useMemo(() => pipelineAttentionNotices(pipelineWork), [pipelineWork]);
+  const unreadAttention = attentionNotices.filter(notice => !attentionAcknowledgements.includes(notice.id));
+  const dismissAttention = (id: string) => setAttentionAcknowledgements(current => {
+    const next = [...current.filter(value => value !== id), id].slice(-200);
+    try { window.localStorage.setItem(PIPELINE_ATTENTION_ACK_KEY, JSON.stringify(next)); } catch { /* In-memory acknowledgement still works. */ }
+    return next;
+  });
+  useEffect(() => {
+    for (const notice of unreadAttention) {
+      if (deliveredAttentionRef.current.has(notice.id)) continue;
+      deliveredAttentionRef.current.add(notice.id);
+      if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+        try { const message = new Notification(`${notice.target} 需要人工介入`, { body: notice.message, tag: notice.id });
+          message.onclick = () => { window.focus(); window.location.hash = notice.href.slice(1); message.close(); }; }
+        catch { /* The persistent workbench alert remains available. */ }
+      }
+    }
+  }, [unreadAttention]);
 
   const dismiss = useCallback((noticeId: string) => {
     setNotices((current) => current.filter((notice) => notice.noticeId !== noticeId));
@@ -474,10 +497,24 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
     }
   }, [activeCount, completedCount]);
 
-  if (hidden || (!jobSyncError && notices.length === 0 && assemblyNotices.length === 0 && subtitleNotices.length === 0 && activeCount === 0 && completedCount === 0)) return null;
+  if ((hidden && unreadAttention.length === 0) || (!jobSyncError && unreadAttention.length === 0 && notices.length === 0 && assemblyNotices.length === 0 && subtitleNotices.length === 0 && activeCount === 0 && completedCount === 0)) return null;
 
   return (
     <div className="job-notifier" aria-live="assertive" aria-atomic="false">
+      {unreadAttention.slice(0, 4).map(notice => (
+        <div key={notice.id} className="job-toast failed" role="alert">
+          <div className="job-toast-main">
+            <div className="job-toast-kicker">自动化需要人工介入 · {unreadAttention.length} 条待处理</div>
+            <strong>{notice.target}</strong>
+            <div className="job-toast-target">{notice.message}</div>
+            {notice.reason !== notice.message && <div className="job-toast-error">{notice.reason}</div>}
+          </div>
+          <div className="job-toast-actions">
+            <a className="job-toast-action" href={notice.href}>查看并处理</a>
+            <button className="job-toast-close" aria-label="已知晓，关闭提醒" onClick={() => dismissAttention(notice.id)}>×</button>
+          </div>
+        </div>
+      ))}
       <div className={`job-running-panel${activePanelOpen ? " is-open" : ""}`}>
         <button
           type="button"
@@ -488,6 +525,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
         >
           <span className={`job-running-dot${activeCount === 0 ? " is-idle" : ""}`} />
           <span className="job-running-title">后台任务中心</span>
+          {attentionNotices.length > 0 && <span className="job-center-count active">{attentionNotices.length} 待人工处理</span>}
           {activeCount > 0 && <span className="job-center-count active">{activeCount} 进行中</span>}
           {completedCount > 0 && <span className="job-center-count completed">{completedCount} 已完成</span>}
           <span className="job-running-hint">{activePanelOpen ? "收起" : "查看记录"}</span>

@@ -234,7 +234,7 @@ export type PipelineExecutionItem = {
   skippedCount: number;
   error: { code: string; message: string } | null;
   updatedAt: string;
-  checkpoints?: Array<{ id: string; shotCode: string; status: "running" | "paused" | "attention";
+  checkpoints?: Array<{ id: string; shotId?: string; shotCode: string; status: "running" | "paused" | "attention";
     stage: EpisodePipeline["stage"]; stageLabel: string; lane: PipelineLaneId; laneLabel: string;
     progress: number; message: string; activeJobId: string | null;
     error: { code: string; message: string } | null; updatedAt: string }>;
