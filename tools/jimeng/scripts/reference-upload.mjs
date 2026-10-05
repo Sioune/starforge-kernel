@@ -183,12 +183,19 @@ export async function chooseReferenceFilesStandard(page, paths, {
   await current();
 }
 
-export function preparationFailurePatch(task, error) {
+export function preparationFailurePatch(task, error, command = 'prepare') {
+  const reason = String(error?.message || error).slice(0, 1200);
+  // Submit can fail before durable intent (e.g. stale SPA history). Report
+  // technical failures through the same bounded recovery as preparation,
+  // never turn a budget/manual confirmation or a paid attempt into a retry.
+  const preIntentSubmit = command === 'submit'
+    && ['awaiting_confirmation', 'auto_confirming'].includes(task?.state)
+    && task?.confirmationDecision !== 'manual_required'
+    && /^(?:JIMENG_|提交前(?:提示词|参考图|附件|模型|配置))/u.test(reason);
   if (!task || task.submissionAttempt || task.submittedAt || task.boundRecord
     || ['submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected'].includes(task.automation?.checkpoint)
-    || !['filling', 'blocked_setup', 'blocked_interference'].includes(task.state)) return null;
+    || (!['filling', 'blocked_setup', 'blocked_interference'].includes(task.state) && !preIntentSubmit)) return null;
   const exhausted = task.automation.stageAttempt >= task.automation.maxStageAttempts;
-  const reason = String(error?.message || error).slice(0, 1200);
   return {
     state: exhausted ? 'awaiting_manual' : 'blocked_interference',
     error: `提交前准备失败：${reason}。${exhausted ? '已用尽自动恢复次数；保留原任务和素材，等待处理，其他队列继续。' : '约 1 分钟后从原任务自动恢复；尚未付费提交。'}`,

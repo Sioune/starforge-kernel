@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "n
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
-import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from "./task-conversation.mjs";
+import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
 import { execFileSync } from "node:child_process";
@@ -951,8 +951,11 @@ async function hasSubmittedRecord(page, prompt) {
         if (!element) return false;
         const rect = element.getBoundingClientRect();
         const style = getComputedStyle(element);
-        return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+        return rect.width > 0 && rect.height > 0 && style.visibility !== "hidden" && style.visibility !== "collapse" && style.display !== "none";
       };
+      // Hidden SPA route caches are neither current submission evidence nor
+      // a new result, even if they contain the exact same prompt and a video.
+      if (!isVisible(record)) continue;
       // 即梦会把当前尚未提交的活动编辑器也包在 video-record 节点中。
       // 该节点已经包含完整提示词和参考图，但没有生成结果/进度/历史操作，
       // 不能把它当成已提交记录，否则 prepare 后的首次提交会被误判为重复。
@@ -1312,11 +1315,7 @@ async function main() {
       assertUnsubmittedTask(await getTask(kernelApi, jobId));
       await nameTaskConversation(page, task, kernelApi, jobId, leaseToken);
       if (task.automation?.conversationWorkspace) await verifyNamedTaskConversation(page, task, task.automation.conversationWorkspace);
-      const baselineRecordKeys = await page.evaluate(() => [...new Set(
-        [...document.querySelectorAll("[data-generated-record-key]")]
-          .filter(record => !record.querySelector(".ProseMirror"))
-          .map(record => record.getAttribute("data-generated-record-key")).filter(Boolean)
-      )]);
+      const baselineRecordKeys = await readCurrentGeneratedRecordKeys(page);
       if (task.automation?.conversationWitness && baselineRecordKeys.length)
         throw new Error("JIMENG_CREATE_NOT_FRESH: 任务新对话已混入生成记录，禁止向历史或另一线程分组付费提交");
       const workspaceName = await readSubmissionWorkspaceName(page);
@@ -1715,11 +1714,11 @@ async function main() {
     }, null, 2));
   } catch (error) {
     if (leaseToken) {
-      if (!["submit", "watch", "recover-submitted"].includes(command)) {
+      if (!["watch", "recover-submitted"].includes(command)) {
         try {
           const latest = await getTask(kernelApi, jobId);
           if (latest.automation?.lease?.token === leaseToken) {
-            const failure = preparationFailurePatch(latest, error);
+            const failure = preparationFailurePatch(latest, error, command);
             if (failure) await patchTask(kernelApi, jobId, leaseToken, failure);
           }
         } catch {} // A cancelled task or a superseded lease is never overwritten.

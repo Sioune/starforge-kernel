@@ -88,7 +88,8 @@ export async function startFreshTaskConversation(page, task, { isCurrent = async
   return { version: 1, jobId: task.id, beforeNames, createdAt: new Date().toISOString(), desiredName, reused: false };
 }
 
-const generatedKeys = page => page.evaluate(currentRenderedRecordKeys);
+export const readCurrentGeneratedRecordKeys = page => page.evaluate(currentRenderedRecordKeys);
+const generatedKeys = readCurrentGeneratedRecordKeys;
 
 export async function verifyNamedTaskConversation(page, task, proof) {
   const name = persistedTaskConversationTitle(task);

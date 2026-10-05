@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { taskConversationTitle, persistedTaskConversationTitle, startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation } from './task-conversation.mjs';
+import { taskConversationTitle, persistedTaskConversationTitle, startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from './task-conversation.mjs';
 
 test('对话名称保留剧集镜号和完整任务编号；同镜重生和多剧不共名', () => {
   const task = { id: 'job_A1234567', conversationTitle: 'E05 SH003 供出茶楼' };
@@ -123,6 +123,35 @@ test('首页正文的创作文字不冒充按钮；延迟加载、重复按钮�
   assert.equal(await page.evaluate(()=>created),1,'Ambiguity never clicks');
   await assert.rejects(startFreshTaskConversation(page,t,{isCurrent:async()=>false}),/INPUT_CHANGED/);
   assert.equal(await page.evaluate(()=>created),1,'Cancellation never clicks');
+ }finally{await browser.close();}
+});
+
+test('付费边界与新建检查统一当前画面；同提示词隐藏旧片不误绑定新结果', {timeout:30000}, async()=>{
+ const source=readFileSync(new URL('./chrome-takeover.mjs',import.meta.url),'utf8');
+ const submit=source.slice(source.indexOf('const baselineRecordKeys ='),source.indexOf('const workspaceName =',source.indexOf('const baselineRecordKeys =')));
+ assert.match(submit,/await readCurrentGeneratedRecordKeys\(page\)/);
+ assert.doesNotMatch(submit,/querySelectorAll/,'Paid boundary must not reintroduce a raw cached DOM query');
+ // Exercise the actual controller matcher without starting its CLI main or
+ // contacting production. Its function is deliberately closure-free.
+ const matcherSource=source.slice(source.indexOf('async function hasSubmittedRecord('),source.indexOf('async function releaseLease('));
+ const match=Function(`return (${matcherSource.trim()})`)();
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage(),prompt='The identical original video prompt must never bind cached old video';
+  await page.setContent(`<section style="display:none"><div class="video-record-test" data-generated-record-key="cached-old"><p>${prompt}</p><video></video></div></section><div class="video-record-test" data-generated-record-key="composer"><div class="ProseMirror">${prompt}</div></div>`);
+  assert.deepEqual(await readCurrentGeneratedRecordKeys(page),[]);
+  assert.deepEqual((await match(page,prompt)).exactHits,[],'Hidden same-prompt result is not current submission evidence');
+  assert.equal(await page.locator('[data-generated-record-key="cached-old"]').count(),1,'Never delete previous originals');
+  await page.evaluate(p=>{const r=document.createElement('div');r.className='video-record-test';r.dataset.generatedRecordKey='current-original';r.innerHTML='<p>'+p+'</p><video></video>';document.body.append(r);},prompt);
+  assert.deepEqual(await readCurrentGeneratedRecordKeys(page),['current-original']);
+  assert.deepEqual((await match(page,prompt)).exactHits.map(r=>r.recordKey),['current-original']);
+  await page.evaluate(()=>{const r=document.querySelector('[data-generated-record-key="current-original"]');r.style.position='absolute';r.style.top='5000px';});
+  assert.deepEqual(await readCurrentGeneratedRecordKeys(page),['current-original'],'Offscreen rendered history must still block foreign submission');
+  assert.equal((await match(page,prompt)).exactHitCount,1);
+  await page.evaluate(()=>document.querySelector('[data-generated-record-key="current-original"]').style.visibility='hidden');
+  assert.deepEqual(await readCurrentGeneratedRecordKeys(page),[]);
+  assert.equal((await match(page,prompt)).exactHitCount,0);
  }finally{await browser.close();}
 });
 

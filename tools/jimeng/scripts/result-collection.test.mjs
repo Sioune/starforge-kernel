@@ -34,6 +34,13 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
     assert.equal(selectGenerationRecord(task(), records).videos[0].src, 'https://example.invalid/current.mp4');
     const unbound = task(); delete unbound.boundRecord;
     assert.equal(selectGenerationRecord(unbound, await readTaskGenerationRecords(page, unbound)), null);
+    await page.evaluate(prompt => {
+      const hidden=document.createElement('section');hidden.style.display='none';
+      hidden.innerHTML='<div data-generated-record-key="cached-same-prompt" class="video-record-test"><p>'+prompt+'</p><video src="https://example.invalid/cached-old.mp4"></video></div>';
+      document.body.append(hidden);
+    }, task().prompt);
+    assert.equal(selectGenerationRecord(unbound, await readTaskGenerationRecords(page, unbound)), null,
+      'Delayed post-payment handoff must not bind a hidden same-prompt old result outside the current baseline');
     await page.evaluate(() => document.querySelectorAll('[data-generated-record-key="current"]').forEach(element => element.remove()));
     assert.equal(selectGenerationRecord(task(), await readTaskGenerationRecords(page, task())), null);
 

@@ -163,7 +163,22 @@ test('生产准备链路不调用 React 内部上传或读取不存在的 manage
   assert.doesNotMatch(source, /chooseReferenceFilesFiber|resolveJimengModuleObjectId|_videoGeneratorManager/);
   assert.doesNotMatch(source.slice(source.indexOf('async function clearReferenceImages'), source.indexOf('async function uploadReferences')), /scopes\[0\]|reader\.clear/);
   assert.match(source, /isCurrent: isCurrentUpload/);
-  assert.match(source, /preparationFailurePatch\(latest, error\)/);
-  assert.ok(source.lastIndexOf('preparationFailurePatch(latest, error)') < source.lastIndexOf('/release`'));
+  assert.match(source, /preparationFailurePatch\(latest, error, command\)/);
+  assert.ok(source.lastIndexOf('preparationFailurePatch(latest, error, command)') < source.lastIndexOf('/release`'));
+  assert.doesNotMatch(source, /\["submit", "watch", "recover-submitted"\]\.includes\(command\)/);
   assert.match(source, /clearInterval\(preparationHeartbeat\)/);
+});
+
+test('提交前技术失败写回有界恢复；支付意图、人工预算与取消仍不可重投', () => {
+  const task = { state: 'awaiting_confirmation', automation: { stageAttempt: 0, maxStageAttempts: 3, checkpoint: 'prompt_filled' } };
+  const error = new Error('JIMENG_CREATE_NOT_FRESH: hidden history');
+  assert.equal(preparationFailurePatch(task, error), null, 'confirmation is not a preparation failure');
+  assert.equal(preparationFailurePatch(task, error, 'submit').state, 'blocked_interference');
+  assert.equal(preparationFailurePatch({ ...task, state: 'auto_confirming' }, error, 'submit').state, 'blocked_interference');
+  assert.equal(preparationFailurePatch({ ...task, automation: { ...task.automation, stageAttempt: 3 } }, error, 'submit').state, 'awaiting_manual');
+  for (const patch of [{ submissionAttempt: { nonce: 'paid' } }, { submittedAt: 'paid' }, { boundRecord: { recordKey: 'paid' } },
+    { state: 'cancelled' }, { state: 'paused' }, { state: 'awaiting_manual' }, { confirmationDecision: 'manual_required' },
+    { automation: { ...task.automation, checkpoint: 'submitted' } }])
+    assert.equal(preparationFailurePatch({ ...task, ...patch }, error, 'submit'), null);
+  assert.equal(preparationFailurePatch(task, new Error('页面预计需要 500 积分，超过自动确认上限 300'), 'submit'), null);
 });

@@ -3,5 +3,6 @@ export function preparationFailurePatch(task: {
   submittedAt?: string;
   submissionAttempt?: unknown;
   boundRecord?: unknown;
+  confirmationDecision?: string;
   automation: { stageAttempt: number; maxStageAttempts: number; checkpoint?: string };
-}, error: unknown): { state: "blocked_interference" | "awaiting_manual"; error: string } | null;
+}, error: unknown, command?: string): { state: "blocked_interference" | "awaiting_manual"; error: string } | null;

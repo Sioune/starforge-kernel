@@ -9,6 +9,8 @@ export function readGenerationRecords({ expectedPrompt, boundRecordKey, expected
   for (const [recordIndex, record] of records.entries()) {
     const recordKey = record.getAttribute('data-generated-record-key') || '';
     if (!recordKey || record.querySelector('.ProseMirror')) continue;
+    const rect = record.getBoundingClientRect(), computed = getComputedStyle(record);
+    if (rect.width <= 0 || rect.height <= 0 || ['hidden', 'collapse'].includes(computed.visibility)) continue;
     if (boundRecordKey) {
       // A durable nonce-bound UUID is ownership. UI text may be truncated,
       // folded, or reformatted after generation; do not re-gate it on text.
