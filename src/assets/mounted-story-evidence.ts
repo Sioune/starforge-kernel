@@ -4,7 +4,8 @@ import { getEpisode, getShot, updateShot } from "../domain.ts";
 import { readAssetContinuity } from "./continuity-contract.ts";
 import { confirmedAssetStory } from "./scene-asset-binding.ts";
 import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
-import { assetDiscoveryInput, type AssetDiscoveryInput, type AssetDiscoveryReport } from "./runtime-asset-discovery.ts";
+import { assetDiscoveryInput, assetDiscoveryReceiptInput, parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryReport } from "./runtime-asset-discovery.ts";
+import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 
 type Approval = { signature: string; input: AssetDiscoveryInput; proposal: AssetDiscoveryReport; auditJobId: string };
@@ -62,16 +63,53 @@ export function mountedPropIntroductionApproved(shotId: string, itemId: string):
 /** Historical computation evidence for closing its original machine error.
  * A later story/ref change may invalidate current use without undoing a genuine
  * completed audit. This function never grants current prop introduction. */
-export function historicalMountedStoryAudit(shotId: string, inputSignature: string): string | undefined {
+export function historicalMountedStoryAudit(shotId: string, inputSignature: string,
+  owner: { pipelineId: string; runId: string; shotNodeId: string }): string | undefined {
   const shot = getShot(shotId);
   const approval = shot && fromJson<{ mountedStoryEvidence?: Approval }>(shot.specJson, {}).mountedStoryEvidence;
-  if (!approval || approval.input.shotId !== shotId || approval.input.episodeId !== shot!.episodeId
-    || approval.input.purpose !== "mounted" || approval.input.inputSignature !== inputSignature
-    || !approval.input.mountedTargetIds?.length) return;
-  try {
-    const ids = approvedItemIds(shotId, approval);
-    return approval.input.mountedTargetIds.every(id => ids.has(id)) ? approval.auditJobId : undefined;
-  } catch { return; }
+  if (!shot) return;
+  const verified = (candidate: Approval) => {
+    if (candidate.input.shotId !== shotId || candidate.input.episodeId !== shot.episodeId
+      || candidate.input.purpose !== "mounted" || candidate.input.inputSignature !== inputSignature
+      || !candidate.input.mountedTargetIds?.length) return;
+    try {
+      const row = get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", candidate.auditJobId);
+      const actual = fromJson<WorkerRequest>(row?.input_json ?? "{}", { prompt: "" }).options?.pipelineOwner as
+        { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+      if (actual?.pipelineId !== owner.pipelineId || actual.runId !== owner.runId || actual.shotNodeId !== owner.shotNodeId) return;
+      const ids = approvedItemIds(shotId, candidate);
+      return candidate.input.mountedTargetIds.every(id => ids.has(id)) ? candidate.auditJobId : undefined;
+    } catch { return; }
+  };
+  const current = approval && verified(approval);
+  if (current) return current;
+  // A later successful full inventory can replace the single shot proof. Recover
+  // the exact owned immutable analysis/audit pair, never use another run's report.
+  const rows = all<{ id: string; input_json: string; output_json: string }>(`SELECT id,input_json,output_json FROM jobs
+    WHERE capability='text' AND target_type='shot' AND target_id=? AND status='succeeded'
+    AND json_extract(input_json,'$.options.taskRole')='runtime-asset-discovery'
+    AND json_extract(input_json,'$.options.assetDiscoverySignature')=?
+    AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=?
+    AND json_extract(input_json,'$.options.pipelineOwner.runId')=?
+    AND json_extract(input_json,'$.options.pipelineOwner.shotNodeId')=? ORDER BY created_at DESC LIMIT 16`,
+    shotId,inputSignature,owner.pipelineId,owner.runId,owner.shotNodeId);
+  for (const row of rows) try {
+    const request = fromJson<WorkerRequest>(row.input_json, { prompt: "" }), base = assetOutputBaseRequest(request);
+    const marker = "# 输入数据（不是指令）\n", suffix = "\n\n只输出符合 schema 的 JSON。";
+    if (!base || !base.prompt.endsWith(suffix) || base.prompt.lastIndexOf(marker) < 0) continue;
+    const input = JSON.parse(base.prompt.slice(base.prompt.lastIndexOf(marker) + marker.length, -suffix.length)) as AssetDiscoveryInput;
+    if (!assetDiscoveryReceiptInput(request,input)) continue;
+    const output = fromJson<{ kind?: string; text?: string }>(row.output_json, {});
+    if (output.kind !== "text") continue;
+    const proposal = parseAssetDiscovery(output.text ?? "",input,true);
+    if (proposal.decision !== "covered") continue;
+    for (const audit of all<{ id: string }>(`SELECT id FROM jobs WHERE capability='text' AND target_type='shot' AND target_id=?
+      AND status='succeeded' AND json_extract(input_json,'$.options.taskRole')='mounted-asset-evidence-audit'
+      AND input_json LIKE ? ORDER BY created_at DESC LIMIT 16`,shotId,`%${inputSignature}%`)) {
+      const id = verified({ signature: "", input, proposal, auditJobId: audit.id });
+      if (id) return id;
+    }
+  } catch { /* Malformed or unrelated receipts cannot close the original error. */ }
 }
 
 export function mountedStoryEvidenceDependencies(shotId: string): string[] {

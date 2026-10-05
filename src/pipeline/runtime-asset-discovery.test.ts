@@ -256,7 +256,7 @@ for (const status of ["running", "attention", "detached", "foreign", "cancelled-
   assert.equal(listShotAssetRefs(f.shot.id).length, 2); assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
 });
 
-for (const scenario of ["valid", "changed-story", "retained-history", "foreign-audit", "later-refusal", "paused"]) test(`已通过局部核验后的旧提示 ${scenario} 仅凭当前原回执结清，不打断在途视频`, async () => {
+for (const scenario of ["valid", "changed-story", "retained-history", "replaced-proof", "foreign-audit", "later-refusal", "paused"]) test(`已通过局部核验后的旧提示 ${scenario} 仅凭当前原回执结清，不打断在途视频`, async () => {
   const f = mountedScopeFixture(); await step(); let row = checkpoint(f.episode.id);
   finish(row.active_job_id, f.proposal); await step(); row = checkpoint(f.episode.id);
   const auditId = row.active_job_id, input = row.state.assetDiscovery.input;
@@ -277,6 +277,11 @@ for (const scenario of ["valid", "changed-story", "retained-history", "foreign-a
     toJson({ ...row.state, blockedInputSignature, recoveryIssues: { [key]: blocked }, assetDiscoveryScopeRepair: {
       fromJobId: "original-successful-analysis", fromInputSignature: "original-full-inventory", inputSignature: input.inputSignature, upgradedAt } }), row.id);
   if (scenario === "changed-story") run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", "纸页不再可见。", "{}", f.shot.id);
+  if (scenario === "replaced-proof") {
+    const spec = JSON.parse(getShot(f.shot.id)!.specJson); delete spec.mountedStoryEvidence;
+    run("UPDATE shots SET spec_json=? WHERE id=?", toJson(spec), f.shot.id);
+    assert.equal(mountedPropIntroductionApproved(f.shot.id,f.items[0]!.id),false);
+  }
   if (scenario === "retained-history") {
     const spec = JSON.parse(getShot(f.shot.id)!.specJson);
     run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", "纸页已收起。", toJson({ ...spec, firstFrame: "纸页已收起。", lastFrame: "纸页已收起。" }), f.shot.id);
@@ -296,7 +301,7 @@ for (const scenario of ["valid", "changed-story", "retained-history", "foreign-a
   row = checkpoint(f.episode.id);
   assert.equal(row.active_job_id, video.job.id); assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", video.job.id)!.status, "running");
   assert.equal(count(f.shot.id, "video"), 1); assert.equal(count(f.shot.id, "image"), 0);
-  if (!["valid", "retained-history"].includes(scenario)) assert.deepEqual(row.state.recoveryIssues[key], blocked);
+  if (!["valid", "retained-history", "replaced-proof", "changed-story"].includes(scenario)) assert.deepEqual(row.state.recoveryIssues[key], blocked);
   else {
     assert.equal(row.state.recoveryIssues[key].status, "resolved");
     assert.equal(row.state.recoveryIssues[key].resolutionJobId, auditId);

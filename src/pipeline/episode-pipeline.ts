@@ -2073,8 +2073,11 @@ function mountedScopeRepairJobId(row: PipelineRow): string | undefined {
  * approval exists. The wrapper issue also powers the visible human-action hint. */
 function resolvedMountedScopeState(row: PipelineRow): PipelineState | undefined {
   const state = pipelineState(row), repair = state.assetDiscoveryScopeRepair;
+  if (!Object.values(state.recoveryIssues ?? {}).some(issue => issue.status !== "resolved"
+    && ["ASSET_DISCOVERY_INVALID", "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", "ASSET_DISCOVERY_JOB_MISSING"].includes(issue.code))) return;
   const shot = row.scope_shot_id ? getShot(row.scope_shot_id) : undefined;
-  const auditJobId = repair && shot ? historicalMountedStoryAudit(shot.id, repair.inputSignature) : undefined;
+  const auditJobId = repair && shot && row.parent_pipeline_id ? historicalMountedStoryAudit(shot.id, repair.inputSignature,
+    { pipelineId: row.parent_pipeline_id, runId: row.run_id, shotNodeId: row.id }) : undefined;
   if (!repair || !shot || !auditJobId) return;
   const execution = getJobExecution(auditJobId);
   const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
