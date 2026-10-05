@@ -14,3 +14,12 @@ export function mergeTaskJobSnapshots<T extends ListedJob>(previous: T[], execut
   }
   return [...merged.values()];
 }
+
+export async function readTaskJobSnapshots<T extends ListedJob>(previous: T[],
+  readActive: () => Promise<{ jobs: T[] }>, readHistory: () => Promise<{ jobs: T[] }>) {
+  const [active, history] = await Promise.allSettled([readActive(),readHistory()]);
+  return { jobs: mergeTaskJobSnapshots(previous,
+    active.status === 'fulfilled' ? active.value.jobs : undefined,
+    history.status === 'fulfilled' ? history.value.jobs : undefined),
+    activeReadFailed: active.status === 'rejected', historyReadFailed: history.status === 'rejected' };
+}

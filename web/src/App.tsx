@@ -1,6 +1,7 @@
 import { Component, startTransition, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { type AssetNavOverview, type PipelineExecutionItem } from "./api.ts";
 import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
+import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type ShotNav } from "./api.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode, type AutomationMode } from "../../src/shared/automation-mode.ts";
@@ -125,6 +126,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const [subtitleNotices, setSubtitleNotices] = useState<SubtitleNotice[]>([]);
   const [activeJobs, setActiveJobs] = useState<Job[]>([]);
   const [completedJobs, setCompletedJobs] = useState<Job[]>([]);
+  const [jobSyncError, setJobSyncError] = useState("");
   const [activeAssemblyRenders, setActiveAssemblyRenders] = useState<AssemblyRenderFeedItem[]>([]);
   const [completedAssemblyRenders, setCompletedAssemblyRenders] = useState<AssemblyRenderFeedItem[]>([]);
   const [activeSubtitleTracks, setActiveSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
@@ -143,6 +145,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const assemblyInitializedRef = useRef(false);
   const subtitleInitializedRef = useRef(false);
   const jobFeedKeyRef = useRef("");
+  const jobSnapshotRef = useRef<Job[]>([]);
   const assemblyFeedKeyRef = useRef("");
   const subtitleFeedKeyRef = useRef("");
   const distributionFeedKeyRef = useRef("");
@@ -229,11 +232,17 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
               setPipelineWork(result.pipelines);
             }
           }),
-          Promise.all([api.jobSummaries(100, "active", undefined, options), api.jobSummaries(25, "completed", undefined, options)])
-            .then(([activeJobResult, completedJobResult]) => {
+          readTaskJobSnapshots(jobSnapshotRef.current,
+            () => api.jobSummaries(100, "active", undefined, options),
+            () => api.jobSummaries(25, "completed", undefined, options))
+            .then(result => {
           if (stopped) return;
+          setJobSyncError(result.activeReadFailed ? "执行状态暂未同步，正在自动重连。"
+            : result.historyReadFailed ? "完成记录暂未同步，执行状态继续更新。" : "");
+          if (result.activeReadFailed && result.historyReadFailed) return;
+          jobSnapshotRef.current = result.jobs;
           // 同时追踪剧集、分镜和资产任务，避免切页后错过 Codex 分镜拆解、资产挂载及生成任务。
-          const relevantJobs = [...activeJobResult.jobs, ...completedJobResult.jobs]
+          const relevantJobs = result.jobs
             .filter((job) => job.targetType === "episode" || job.targetType === "shot" || job.targetType === "asset-item");
           // 先把首轮任务与自动修正子任务合成一条业务任务，再判断完成状态。
           // 否则父任务刚结束、子任务仍在运行时，父任务会错误进入“已完成”。
@@ -465,7 +474,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
     }
   }, [activeCount, completedCount]);
 
-  if (hidden || (notices.length === 0 && assemblyNotices.length === 0 && subtitleNotices.length === 0 && activeCount === 0 && completedCount === 0)) return null;
+  if (hidden || (!jobSyncError && notices.length === 0 && assemblyNotices.length === 0 && subtitleNotices.length === 0 && activeCount === 0 && completedCount === 0)) return null;
 
   return (
     <div className="job-notifier" aria-live="assertive" aria-atomic="false">
@@ -486,6 +495,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
         </button>
         {activePanelOpen && (
           <div id="global-task-center" className="job-center-body">
+            {jobSyncError && <div className="hint" role="status">{jobSyncError}</div>}
             <div className="job-center-tabs" role="tablist" aria-label="后台任务分类">
               <button
                 type="button"
@@ -539,7 +549,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
                         <span className="job-task-id" title={job.id}>任务编号 {job.id}</span>
                         <span>{job.workerLaneLabel}</span>
                         <span>{job.profileLabel || job.adapter}</span>
-                        {job.progress !== null && <span>进度 {Math.round(job.progress * 100)}%</span>}
+                        {job.progress !== null && !job.browserAttention && <span>进度 {Math.round(job.progress * 100)}%</span>}
                       </div>
                     </div>
                     <div className="job-running-actions">
