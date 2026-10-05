@@ -63,7 +63,7 @@ import { keyframeRepairEvidence, keyframeRequiresStrategyChange, requiresAssetCo
 import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
-import { recordMountedStoryEvidence, mountedPropIntroductionApproved } from "../assets/mounted-story-evidence.ts";
+import { recordMountedStoryEvidence, historicalMountedStoryAudit } from "../assets/mounted-story-evidence.ts";
 import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
   mountedReconciliationAuditRequest, parseMountedReconciliation, parseMountedReconciliationAudit,
   applyMountedReconciliation, type MountedReconciliationContext, type MountedReconciliationReport } from "../assets/mounted-asset-reconciliation.ts";
@@ -2069,16 +2069,14 @@ function mountedScopeRepairJobId(row: PipelineRow): string | undefined {
     && Boolean(assetDiscoveryReceiptInput(execution.request, current)) ? jobId : undefined;
 }
 
-/** Close only the original machine refusal after its current, owned independent
+/** Close only the original machine refusal after its owned independent
  * approval exists. The wrapper issue also powers the visible human-action hint. */
 function resolvedMountedScopeState(row: PipelineRow): PipelineState | undefined {
   const state = pipelineState(row), repair = state.assetDiscoveryScopeRepair;
   const shot = row.scope_shot_id ? getShot(row.scope_shot_id) : undefined;
-  const approval = shot && fromJson<{ mountedStoryEvidence?: { input: AssetDiscoveryInput; auditJobId: string } }>(shot.specJson, {}).mountedStoryEvidence;
-  if (!repair || !shot || !approval || approval.input.purpose !== "mounted"
-    || approval.input.inputSignature !== repair.inputSignature || !approval.input.mountedTargetIds?.length
-    || !approval.input.mountedTargetIds.every(id => mountedPropIntroductionApproved(shot.id, id))) return;
-  const execution = getJobExecution(approval.auditJobId);
+  const auditJobId = repair && shot ? historicalMountedStoryAudit(shot.id, repair.inputSignature) : undefined;
+  if (!repair || !shot || !auditJobId) return;
+  const execution = getJobExecution(auditJobId);
   const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
   if (owner?.pipelineId !== row.parent_pipeline_id || owner?.runId !== row.run_id || owner?.shotNodeId !== row.id) return;
   let changed = false;
@@ -2091,7 +2089,7 @@ function resolvedMountedScopeState(row: PipelineRow): PipelineState | undefined 
     if (issue.runId !== row.run_id || issue.status === "resolved" || (!analysis && !wrapper)) return [key, issue];
     changed = true;
     return [key, { ...issue, status: "resolved" as const, nextCheckAt: undefined, resolvedAt: nowIso(),
-      resolutionEvidence: "original-analysis-recovered" as const, resolutionJobId: approval.auditJobId }];
+      resolutionEvidence: "original-analysis-recovered" as const, resolutionJobId: auditJobId }];
   }));
   return changed ? { ...state, recoveryIssues } : undefined;
 }

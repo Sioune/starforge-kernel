@@ -59,6 +59,21 @@ export function mountedPropIntroductionApproved(shotId: string, itemId: string):
   }).has(itemId));
 }
 
+/** Historical computation evidence for closing its original machine error.
+ * A later story/ref change may invalidate current use without undoing a genuine
+ * completed audit. This function never grants current prop introduction. */
+export function historicalMountedStoryAudit(shotId: string, inputSignature: string): string | undefined {
+  const shot = getShot(shotId);
+  const approval = shot && fromJson<{ mountedStoryEvidence?: Approval }>(shot.specJson, {}).mountedStoryEvidence;
+  if (!approval || approval.input.shotId !== shotId || approval.input.episodeId !== shot!.episodeId
+    || approval.input.purpose !== "mounted" || approval.input.inputSignature !== inputSignature
+    || !approval.input.mountedTargetIds?.length) return;
+  try {
+    const ids = approvedItemIds(shotId, approval);
+    return approval.input.mountedTargetIds.every(id => ids.has(id)) ? approval.auditJobId : undefined;
+  } catch { return; }
+}
+
 export function mountedStoryEvidenceDependencies(shotId: string): string[] {
   const shot = getShot(shotId);
   const approval = shot && fromJson<{ mountedStoryEvidence?: Approval }>(shot.specJson, {}).mountedStoryEvidence;
