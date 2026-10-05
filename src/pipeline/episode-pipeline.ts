@@ -831,10 +831,16 @@ async function apiCall<T>(
   } | null;
   if (!payload || typeof payload !== "object") throw new PipelineApiError("PIPELINE_API_INVALID_RESPONSE", `${method} ${path} 本机接口返回空结果`);
   if (!response.ok || payload?.ok === false) {
+    // Local service overload/startup may carry a provider-specific code without
+    // retryable. Preserve an explicit verdict (including malformed flags), but
+    // do not turn a genuine 408/429/5xx outage into an exhausted creative task.
+    const transientStatus = response.status === 408 || response.status === 429 || response.status >= 500;
+    const retryable = typeof payload?.error?.retryable === "boolean" ? payload.error.retryable
+      : payload?.error?.retryable === undefined && transientStatus ? true : undefined;
     throw new PipelineApiError(
       payload?.error?.code ?? `HTTP_${response.status}`,
       payload?.error?.message ?? `流水线请求失败（${response.status}）`,
-      payload?.error?.retryable,
+      retryable,
     );
   }
   if (method !== "GET" && owner) {
@@ -1955,6 +1961,47 @@ export function repairableMountedAssets(shot: Shot): string[] {
   return [...new Set(missing.map((ref) => ref.itemId))];
 }
 
+/** A missing reference is work for automation, even when its narrative name
+ * first needs the existing independent inventory/audit. Never conflate a name
+ * check with a human refusal or an already rejected image. */
+function mountedDependencyAction(shot: Shot): "ready" | "prepare" | "inventory" | "unavailable" | "continuity" {
+  const missing = listShotAssetRefs(shot.id).filter(ref => !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath));
+  if (!missing.length) return "ready";
+  const episode = getEpisode(shot.episodeId);
+  if (!episode || missing.some(ref => {
+    const item = getAssetItem(ref.itemId);
+    return !item || item.status === "archived" || (item.dramaId && item.dramaId !== episode.dramaId);
+  })) return "unavailable";
+  if (inspectPropContinuity(shot.id).length) return "continuity";
+  return missing.some(ref => propAssetPreparationIssue(ref.itemId, new Set([shot.id]))) ? "inventory" : "prepare";
+}
+
+function routeMountedDependency(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot): boolean {
+  if (row.active_job_id || pipelineState(row).assetDiscovery) return false;
+  const action = mountedDependencyAction(shot);
+  if (action === "prepare") {
+    returnToAssetPreparation(row, shot, repairableMountedAssets(shot));
+    return true;
+  }
+  if (action === "inventory") {
+    startRuntimeAssetDiscovery(row, config, shot,
+      "已挂载参考未就绪且剧情称呼待核，自动核验本镜出场对应；通过后准备原资产并继续原检查点", "inventory");
+    return true;
+  }
+  if (action === "unavailable") throw new PipelineApiError("ASSET_REFERENCE_UNAVAILABLE",
+    `${shot.code} 挂载含已作废、已删除或跨剧资产；原成果保留，需要修正实际引用，不能恢复作废资产`, false);
+  return false;
+}
+
+function completedMountedDependencyState(row: PipelineRow, state: PipelineState): PipelineState {
+  if (!pipelineShots(row).every(shot => mountedDependencyAction(shot) === "ready")) return state;
+  return { ...state, recoveryIssues: Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
+    issue.runId === row.run_id && issue.category === "dependency" && issue.status !== "resolved"
+      && ["KEYFRAME_ASSET_COVERAGE_BLOCKED", "PROP_STORY_INTRODUCTION_UNCONFIRMED"].includes(issue.code)
+      ? { ...issue, status: "resolved", resolvedAt: nowIso(), nextCheckAt: undefined, resolutionEvidence: "approved-asset-present" }
+      : issue])) };
+}
+
 function returnToAssetPreparation(row: PipelineRow, shot: Shot, itemIds: string[]): void {
   const state = pipelineState(row);
   const phases = { ...state.assetPhases };
@@ -2551,6 +2598,10 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
   const pendingIds = new Set(pendingShots.map((shot) => shot.id));
   const referencedItems = uniqueReferencedItems(row.episode_id, pendingIds);
   const storyBlocked = referencedItems.filter((item) => propAssetPreparationIssue(item.id, pendingIds));
+  if (!row.active_job_id) {
+    const unresolved = pendingShots.find(shot => mountedDependencyAction(shot) === "inventory");
+    if (unresolved && routeMountedDependency(row, config, unresolved)) return;
+  }
   const items = referencedItems.filter((item) => !skipped.has(item.id) && !storyBlocked.some((blocked) => blocked.id === item.id));
   const ready = items.filter(approvedAssetItemReady).length;
   const activeTarget = row.active_job_id && state.activeTargetId ? getAssetItem(state.activeTargetId) : undefined;
@@ -2573,12 +2624,14 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
       if (repairShot && listShotAssetRefs(repairShot.id).some((ref) => !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath))) {
         throw new PipelineApiError("ASSET_PREPARATION_EXHAUSTED", `${repairShot.code} 的挂载资产仍未就绪，不能把未完成资产计成完成。请核对作废、跳过或剧情冲突项。`);
       }
-      advance(row, state.assetRepair.returnStage, "已挂载资产补齐完成，继续原生成检查点；已有成果全部保留", { assetRepair: undefined });
+      advance(row, state.assetRepair.returnStage, "已挂载资产补齐完成，继续原生成检查点；已有成果全部保留",
+        { ...completedMountedDependencyState(row, state), assetRepair: undefined });
       return;
     }
     const skippedNote = skipped.size > 0 ? `；已跳过 ${skipped.size} 个失败资产` : "";
     const storyNote = storyBlocked.length ? `；另有 ${storyBlocked.length} 个资产因剧情用途争议暂未生成，相关镜头仍须通过逐镜闸门` : "";
-    advance(row, "write-keyframe-prompts", `本集引用的 ${items.length} 个可用资产均已批准${skippedNote}${storyNote}；开始逐镜编写关键帧提示词`);
+    advance(row, "write-keyframe-prompts", `本集引用的 ${items.length} 个可用资产均已批准${skippedNote}${storyNote}；开始逐镜编写关键帧提示词`,
+      completedMountedDependencyState(row, state));
     return;
   }
 
@@ -2866,6 +2919,7 @@ async function tickPromptStage(
   config: EpisodePipelineConfig,
   target: "keyframe" | "video",
 ): Promise<void> {
+  if (pipelineState(row).assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
   if (!row.active_job_id) {
     // Prompt stages can also be resumed after a mounted reference was withdrawn.
     // Do not repeatedly rewrite against a missing dependency, or replace a paid
@@ -2873,8 +2927,7 @@ async function tickPromptStage(
     for (const shot of pipelineShots(row)) {
       if (usableSelectedAsset(shot.id, "video") || (target === "keyframe" && usableSelectedAsset(shot.id, "image"))
         || existingVideoJob(shot.id) || submittedJimengJobWithoutVideo(shot.id)) continue;
-      const repairable = repairableMountedAssets(shot);
-      if (repairable.length) { returnToAssetPreparation(row, shot, repairable); return; }
+      if (routeMountedDependency(row, config, shot)) return;
     }
   }
   if (target === "video") return tickVideoPromptStage(baseUrl, row, config);
@@ -3001,7 +3054,7 @@ async function tickGenerationStage(
     const next = { ...pipelineState(owner) }; delete next.resumedSelectedKeyframe;
     updatePipeline(owner, { state: next, message: `${shot.code} 原优选图跨镜质检已更新，继续当前成果` }); return;
   }
-  if (capability === "image" && state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
+  if (state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
   if (capability === "image" && startPropAppearance(row, config, shots)) return;
   if (capability === "video") {
     if (state.videoSelectionRetryAt && Date.now() < Date.parse(state.videoSelectionRetryAt)) return;
@@ -3291,11 +3344,7 @@ async function tickGenerationStage(
       // A reference may be withdrawn or added after the keyframe stage. Repair the
       // actual dependency before rewriting video text against unavailable assets.
       // Already-submitted remote jobs above always reconnect first, never resubmit.
-      const repairable = repairableMountedAssets(shot);
-      if (repairable.length) {
-        returnToAssetPreparation(row, shot, repairable);
-        return;
-      }
+      if (routeMountedDependency(row, config, shot)) return;
       if (!shot.videoPrompt.trim() || !videoPromptReadiness(shot).ready) {
         advance(row, "write-video-prompts", `${shot.code} 视频提示词依据已变化或尚未通过审核，返回独立重写与复审；不提交付费任务`);
         return;
@@ -3305,11 +3354,7 @@ async function tickGenerationStage(
       if (startMountedIdentityInventory(row, config, [shot])) return;
       // Known mounted drafts already have a confirmed dependency. Prepare them
       // first; a full inventory receipt is still required before shot generation.
-      const repairable = repairableMountedAssets(shot);
-      if (repairable.length) {
-        returnToAssetPreparation(row, shot, repairable);
-        return;
-      }
+      if (routeMountedDependency(row, config, shot)) return;
       const coverageBasis = assetCoverageBasis(shot.id);
       if (coverageBasis !== "current") {
         startRuntimeAssetDiscovery(row, config, shot, coverageBasis === "stale"
@@ -5933,6 +5978,46 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
   }
 }
 
+/** Reconsider machine dependency stops under the saved automatic production
+ * intent. No explicit resume, new run, content budget reset or media retry is
+ * needed to discover/prepare references; human pause/cancel and audit denials
+ * remain outside this narrowly scoped migration. */
+async function reconnectAutomaticDependencies(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
+  for (const snapshot of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    await yieldIfBusy();
+    const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", snapshot.id);
+    if (!parent || parent.run_id !== snapshot.run_id || !["running", "attention"].includes(parent.status)
+      || pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production") continue;
+    const children = shotRows(parent);
+    const repairs = (children.length ? children : [parent]).filter(row => {
+      const error = fromJson<{ code?: string }>(row.error_json, {});
+      if (row.status !== "attention" || row.active_job_id || pipelineLaneById.has(row.id)
+        || !["KEYFRAME_ASSET_COVERAGE_BLOCKED", "PROP_STORY_INTRODUCTION_UNCONFIRMED"].includes(error.code ?? "")
+        || !["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "write-video-prompts", "generate-videos"].includes(row.stage)
+        || (row.scope_shot_id && !shotResumeScopeAllows(pipelineState(parent), parent.run_id, row.id))) return false;
+      const state = pipelineState(row);
+      if (state.assetDiscovery || state.keyframeHardFailure || state.keyframeRemediationJob) return false;
+      return pipelineShots(row).some(shot => !usableSelectedAsset(shot.id, "video")
+        && !hasInFlightKeyframeWork(shot.id) && !existingVideoJob(shot.id) && !submittedJimengJobWithoutVideo(shot.id)
+        && !skippedTargetIds(state).has(shot.id) && ["prepare", "inventory"].includes(mountedDependencyAction(shot)));
+    });
+    if (!repairs.length) continue;
+    if (children.length && parent.status === "attention") updatePipeline(parent, { status: "running", error: null,
+      finishedAt: null, message: "自动模式正在核验并补齐资产依赖，补齐后按各镜原检查点继续" });
+    for (const row of repairs) {
+      const state = { ...pipelineState(row) };
+      delete state.blockedInputSignature; delete state.activeRecoveryKey;
+      state.recoveryIssues = Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
+        issue.runId === row.run_id && issue.status === "needs_decision"
+          && ["KEYFRAME_ASSET_COVERAGE_BLOCKED", "PROP_STORY_INTRODUCTION_UNCONFIRMED"].includes(issue.code)
+          ? { ...issue, category: "dependency", action: "prepare-dependency", status: "waiting_dependency", nextCheckAt: nowIso() }
+          : issue]));
+      updatePipeline(row, { status: "running", state, error: null, finishedAt: null,
+        message: "缺失资产进入自动出场核验与准备；保留原素材和修复次数，补齐后继续原检查点" });
+    }
+  }
+}
+
 export async function tickEpisodePipelines(baseUrl: string, options: PipelineTickOptions = {}): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   return measureBackground("episode-pipeline", () => tickEpisodePipelinesWork(baseUrl, options));
 }
@@ -5952,6 +6037,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   reconcileAssemblyQcAttention();
   reconcileSubtitleRetryAttention();
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
+  await reconnectAutomaticDependencies(yieldIfBusy);
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention' AND json_extract(state_json,'$.shotSchedulerVersion')=1")) {
     const repaired = shotRows(parent).some((child) => {

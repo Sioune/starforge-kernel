@@ -9,7 +9,7 @@ const directory = mkdtempSync(join(tmpdir(), "starforge-runtime-discovery-"));
 process.env.KERNEL_DATA_DIR = directory;
 const { db, get, all, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot } = await import("../domain.ts");
-const { createAssetItem, listAssetItems, getAssetItem } = await import("../assets/asset-items.ts");
+const { createAssetItem, listAssetItems, getAssetItem, approveAssetItem, approveAssetDesignBrief } = await import("../assets/asset-items.ts");
 const { listShotAssetRefs, addShotAssetRef } = await import("../assets/shot-refs.ts");
 const { assetDiscoveryInput, parseAssetDiscovery, assetDiscoveryPlan, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest } = await import("../assets/runtime-asset-discovery.ts");
 test("asset discovery request uses a Codex-valid strict output schema including corrections", () => {
@@ -21,7 +21,7 @@ test("asset discovery request uses a Codex-valid strict output schema including 
 });
 const { sceneBindingAuditRequest } = await import("../assets/scene-asset-binding.ts");
 const { applyEpisodeMounting, planEpisodeMountingFromOutput } = await import("../assets/asset-mounting.ts");
-const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
+const { assetCoverageBasis, recordAssetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { propAssetPreparationIssue } = await import("../shots/prop-continuity.ts");
 const { inspectPropContinuity } = await import("../shots/prop-continuity.ts");
 const { mountedPropIntroductionApproved } = await import("../assets/mounted-story-evidence.ts");
@@ -79,6 +79,96 @@ function due(row: ReturnType<typeof checkpoint>) {
 function count(shotId: string, capability = "text") {
   return get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability=?", shotId, capability)!.n;
 }
+
+for (const stage of ["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "write-video-prompts", "generate-videos"]) {
+  test(`自动模式 ${stage} 名称待核的缺资产进入原出场核验，不转人工或空转改稿`, async () => {
+    await step(); // Initialize the persisted shot scheduler before installing its checkpoint.
+    const f = fixture("空景");
+    const first = "书案上，一封旧信摊在密档旁。";
+    run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", first, toJson({ firstFrame: first, lastFrame: first }), f.shot.id);
+    const items = ["第一封神秘来信", "十年密档"].map((name, i) => {
+      const item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: `AUTO${i}`, entityName: name,
+        itemType: "prop-master", title: name });
+      addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); return item;
+    });
+    recordAssetCoverageBasis(f.shot.id,"inventory:earlier-complete-receipt");
+    run("UPDATE episode_pipelines SET stage=? WHERE episode_id=?", stage, f.episode.id);
+    // Simulate a persisted checkpoint already in this phase. Lazy migration of
+    // a new parent correctly chooses prepare-assets from its actual frontier.
+    run(`INSERT INTO episode_shot_pipelines
+      (id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,error_json,created_at,updated_at,started_at,finished_at)
+      SELECT ?,id,?,episode_id,run_id,'running',?,config_json,'{}',NULL,0,'原阶段检查点',NULL,created_at,updated_at,started_at,NULL
+      FROM episode_pipelines WHERE episode_id=?`,newId("spipe"),f.shot.id,stage,f.episode.id);
+    const original = globalThis.fetch;
+    globalThis.fetch = async () => { throw new Error("依赖就绪前不得改写或生成分镜"); };
+    try {
+      await step(); let row = checkpoint(f.episode.id);
+      assert.equal(row.status, "running"); assert.equal(row.stage, stage);
+      assert.equal(row.state.activeAction, "asset-discovery");
+      const inventoryId = row.active_job_id;
+      finish(inventoryId, { decision: "covered", reason: "两件原道具以本镜短称出场，已挂载但图片待准备", corrections: [],
+        entities: items.map(item => ({ kind: "prop", name: item.entityName, quote: first, visual: "原书案上独立纸质物件", reason: "本镜实际可见" })) });
+      await step(); row = checkpoint(f.episode.id);
+      assert.notEqual(row.active_job_id, inventoryId);assert.ok(row.state.assetDiscovery.proposal);
+      finish(row.active_job_id, { approved: true, reason: "唯一旧信与密档分别对应原挂载，未改剧情或合并身份", checks:
+        items.map(item => ({ kind: "prop", name: item.entityName, valid: true, evidence: first })) });
+      await step();row = checkpoint(f.episode.id);
+      assert.equal(row.status, "running");assert.equal(row.state.assetDiscovery, undefined);
+      for(const item of items)assert.equal(mountedPropIntroductionApproved(f.shot.id,item.id),true);
+      if(stage!=="prepare-assets") {
+        await step();row=checkpoint(f.episode.id);
+        assert.equal(row.stage,"prepare-assets");assert.equal(row.state.assetRepair.returnStage,stage);
+      }
+      assert.equal(count(f.shot.id,"image"),0);assert.equal(count(f.shot.id,"video"),0);
+      assert.equal(count(f.shot.id),2,"只有原分析与独立核验，未反复抽审");
+      assert.equal(getShot(f.shot.id)!.prompt,first);
+      const candidates=new Map<string,string>();
+      for(const item of items){
+        approveAssetDesignBrief(item.id,{prompt:`${item.entityName}：古代纸质档案，沿用原形制，暖黄旧纸、毛笔墨迹，不改变确认剧情。`});
+        const path=join(directory,`${item.id}-ready.png`);writeFileSync(path,"existing candidate");
+        const asset=createShotAsset({dramaId:f.drama.id,shotId:f.shot.id,kind:"image",mime:"image/png",path,bytes:18,sha256:item.id});
+        run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?",item.id,asset.id);candidates.set(item.id,asset.id);
+      }
+      const approved:string[]=[];
+      globalThis.fetch=async url=>{
+        const item=items.find(item=>String(url).endsWith(`/asset-items/${item.id}/approve`));
+        assert.ok(item,`准备原候选以外的调用：${url}`);
+        assert.equal(approveAssetItem(item.id,candidates.get(item.id)!).ok,true);approved.push(item.id);
+        return Response.json({ok:true});
+      };
+      for(let i=0;i<3;i++)await step();
+      row=checkpoint(f.episode.id);
+      assert.deepEqual(approved,items.map(item=>item.id));
+      assert.equal(row.status,"running");
+      assert.equal(row.stage,stage==="prepare-assets"?"write-keyframe-prompts":stage);
+      assert.equal(row.state.assetRepair,undefined);
+      assert.equal(count(f.shot.id),2);assert.equal(count(f.shot.id,"image"),0);assert.equal(count(f.shot.id,"video"),0);
+    } finally {globalThis.fetch=original;}
+  });
+}
+
+for(const status of ["attention","paused","cancelled"])test(`旧缺资产 ${status} 按保存自动意图接回且保护明确暂停/取消`,async()=>{
+  const f=fixture("空景");
+  const first="书案上，一封旧信展开。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?",first,toJson({firstFrame:first,lastFrame:first}),f.shot.id);
+  const item=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"AUTORECONNECT",entityName:"第一封神秘来信",itemType:"prop-master",title:"第一封神秘来信"});
+  addShotAssetRef({shotId:f.shot.id,itemId:item.id});
+  run("UPDATE episode_pipelines SET status=?,error_json=? WHERE episode_id=?",status,
+    toJson({code:"KEYFRAME_ASSET_COVERAGE_BLOCKED",message:"请补齐挂载资产"}),f.episode.id);
+  await step();const row=checkpoint(f.episode.id);
+  assert.equal(row.status,status==="attention"?"running":status);
+  assert.equal(count(f.shot.id),status==="attention"?1:0);
+  if(status==="attention")assert.equal(row.state.activeAction,"asset-discovery");
+});
+
+for(const mode of ["keyframe-gated","assembly"])test(`自动缺资产迁移不扩展 ${mode} 的原生产授权`,async()=>{
+  const f=fixture("空景");const item=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"SCOPED",entityName:"空景",itemType:"prop-master",title:"空景"});
+  addShotAssetRef({shotId:f.shot.id,itemId:item.id});
+  const row=get<any>("SELECT config_json FROM episode_pipelines WHERE episode_id=?",f.episode.id),config=JSON.parse(row.config_json);
+  if(mode==="assembly")config.runScope="assembly";else config.executionMode=mode;
+  run("UPDATE episode_pipelines SET status='attention',config_json=?,error_json=? WHERE episode_id=?",toJson(config),toJson({code:"KEYFRAME_ASSET_COVERAGE_BLOCKED"}),f.episode.id);
+  await step();assert.equal(checkpoint(f.episode.id).status,"attention");assert.equal(count(f.shot.id),0);
+});
 
 for (const approved of [true, false]) test(`重复人物清点否决自动接回独立整理，审核${approved ? "通过后重新清点并准备" : "否决保留引用且不循环"}`, async () => {
   const f = fixture("小吏");

@@ -70,15 +70,13 @@ test("实际就绪状态优先于历史 done；候选批准后回原检查点", 
   pauseEpisodePipeline(f.episode.id);
 });
 
-test("旧 attention 必须按剧集显式续跑后重新审计缺口；上线不能擅自启动其他剧集", async () => {
+test("自动生产的旧资产缺口自行接回准备；不要求用户再次点续跑", async () => {
   const f = fixture();
   run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=?,error_json=? WHERE episode_id=?",
     toJson({ propContinuityBlocks: { [f.shot.id]: { shotId: f.shot.id, shotCode: f.shot.code,
       reason: "视线落在缓冲带上误判", propNames: ["缓冲带"] } } }),
     toJson({ code: "KEYFRAME_ASSET_COVERAGE_BLOCKED", message: "缓冲带未就绪" }), f.episode.id);
-  await step();
-  assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
-  resumeEpisodePipeline(f.episode.id);
+  await mocked(async () => { throw new Error("原冲突复核及缺口迁移尚不派发供应商"); }, async () => { await step(); await step(); });
   assert.equal(getEpisodePipeline(f.episode.id)?.stage, "prepare-assets");
   assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
   assert.equal(getEpisodePipeline(f.episode.id)?.propContinuityBlocks.length, 0);
@@ -131,16 +129,41 @@ test("真实无来由道具与作废资产不进入自动补齐", () => {
   pauseEpisodePipeline(f.episode.id);
 });
 
-test("资产准备连续失败会提交真实阻塞，不跳过草稿进入下游，不无限返回补齐", async () => {
+test("明确不可重试的资产故障保留原错误，不跳过草稿或恢复到循环", async () => {
   const f = fixture();
-  await mocked(async () => Response.json({ ok: false, error: { code: "TEST_UNAVAILABLE", message: "通道故障" } }, { status: 503 }), async () => {
+  await mocked(async () => Response.json({ ok: false, error: { code: "TEST_UNAVAILABLE", message: "明确不可重试", retryable: false } }, { status: 503 }), async () => {
     for (let i = 0; i < 4; i++) await step();
   });
   assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
-  assert.equal(getEpisodePipeline(f.episode.id)?.error?.code, "ASSET_PREPARATION_EXHAUSTED");
+  assert.equal(getEpisodePipeline(f.episode.id)?.error?.code, "TEST_UNAVAILABLE");
   assert.equal(getEpisodePipeline(f.episode.id)?.skippedTasks.length, 0);
   await step();
   assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
+});
+
+test("资产桥接503缺少可重试标记时持续低频恢复，服务恢复后接回原设定，不误报内容耗尽",async()=>{
+  const f=fixture();let calls=0;
+  await mocked(async()=>{calls++;return Response.json({ok:false,error:{code:"LOCAL_BRIDGE_STARTING",message:"服务暂不可用"}},{status:503});},async()=>{
+    for(let i=0;i<4;i++){
+      const child=get<{id:string;state_json:string}>("SELECT id,state_json FROM episode_shot_pipelines WHERE episode_id=?",f.episode.id);
+      if(child){const state=JSON.parse(child.state_json);if(state.activeRecoveryKey){state.recoveryIssues[state.activeRecoveryKey].nextCheckAt="2000-01-01T00:00:00Z";
+        run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?",toJson(state),child.id);}}
+      await step();
+    }
+  });
+  const child=get<{id:string;status:string;state_json:string}>("SELECT id,status,state_json FROM episode_shot_pipelines WHERE episode_id=?",f.episode.id)!;
+  const state=JSON.parse(child.state_json),issue=state.recoveryIssues[state.activeRecoveryKey];
+  assert.equal(child.status,"running");assert.equal(issue.status,"waiting_provider");
+  assert.equal(issue.attempts.technical,4);assert.equal(issue.attempts.content,0);assert.equal(issue.attempts.paid,0);
+  assert.equal(calls,4);assert.equal(getEpisodePipeline(f.episode.id)?.error,null);
+  await mocked(async()=>{throw new Error("冷却期间不得忙轮询");},async()=>{await step();});
+  issue.nextCheckAt="2000-01-01T00:00:00Z";run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?",toJson(state),child.id);
+  await mocked(async url=>{assert.ok(url.endsWith(`/asset-items/${f.item.id}/design-brief`));
+    return Response.json({ok:true,mode:"immediate",result:{prompt:"缓冲带由旧纤维、泡沫和软塑料铺成宽长减震层，沿中线平贴地面，保持原形制。"}});},async()=>{await step();});
+  assert.equal(getEpisodePipeline(f.episode.id)?.status,"running");
+  assert.equal(JSON.parse(getAssetItem(f.item.id)!.specJson).assetPreparationWorkflow.status,"brief-approved");
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='image'",f.item.id)!.n,0);
+  pauseEpisodePipeline(f.episode.id);
 });
 
 test("完整闭环：草稿→AI 设定审批→资产候选→批准→原生图检查点，无额外分镜任务", async () => {
