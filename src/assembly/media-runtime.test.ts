@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -87,6 +87,75 @@ test("硬切和淡入淡出交错的变速总装统一时间基准并生成可�
   assert.ok(probe.streams.some((stream: { codec_type: string }) => stream.codec_type === "audio"));
   const expected = speeds.reduce((sum, speed) => sum + 2 / speed, 0) - 0.48;
   assert.ok(Math.abs(Number(probe.format.duration) - expected) < 0.2, `expected ${expected}, got ${probe.format.duration}`);
+  for (const kind of ["video", "audio"]) assert.ok(Math.abs(Number(probe.streams.find((s: {codec_type: string}) => s.codec_type === kind).duration) - expected) < 0.2,
+    `${kind} must cover the full edit, not only the container duration`);
+});
+
+test("E05 音频尾部比画面长：第五镜转场后八镜画面均进入母版，剪辑与原选片不变", async () => {
+  const f = fixture();
+  const colors = ["red", "lime", "blue", "yellow", "magenta", "cyan", "white", "gray"];
+  const rgb = [[255,0,0],[0,255,0],[0,0,255],[255,255,0],[255,0,255],[0,255,255],[255,255,255],[128,128,128]];
+  const clips = [];
+  for (let index = 0; index < colors.length; index++) {
+    const path = join(directory, `tail-${index}.mp4`);
+    await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v","error","-y","-f","lavfi","-i",`color=c=${colors[index]}:s=96x128:r=60:d=2.016667`,
+      "-f","lavfi","-i","sine=frequency=440:duration=2.08","-c:v","libx264","-c:a","aac",path], {timeoutMs:30000});
+    const assetId = `tail-${serial}-${index}`, stamp = nowIso();
+    // Repeated references to a single shot cannot hide a missing later shot.
+    const shotId = index === 0 ? f.clips[0].shotId : `tail-shot-${serial}-${index}`;
+    const first = get<{episode_id:string}>("SELECT episode_id FROM shots WHERE id=?",f.clips[0].shotId)!;
+    if (index) run("INSERT INTO shots(id,episode_id,code,title,ord,created_at,updated_at) VALUES(?,?,?,'尾部测试',?,?,?)",
+      shotId,first.episode_id,`SH00${index+1}`,index+1,stamp,stamp);
+    run("UPDATE assets SET selected=0 WHERE shot_id=? AND kind='video'",shotId);
+    run("INSERT INTO assets(id,drama_id,shot_id,kind,mime,path,selected,duration_ms,width,height,created_at) VALUES(?,?,?,'video','video/mp4',?,1,2080,96,128,?)",
+      assetId,`dra_media_${serial}`,shotId,path,stamp);
+    clips.push({...f.clips[0],id:`tail-clip-${index}`,shotId,assetId,sourceInMs:index===4?600:0,sourceOutMs:2080,
+      speed:index===4?1.08:index===5?1.15:1,
+      transitionIn:index===4?{type:"fade" as const,durationMs:160}:{type:"hard-cut" as const,durationMs:0}});
+  }
+  assert.ok(saveAssemblySnapshot(f.id,{clips}).ok);
+  const originalEdl=get<{edl_json:string}>("SELECT edl_json FROM assemblies WHERE id=?",f.id)!.edl_json;
+  assert.equal((await runQc(f.id))?.ok,true);
+  const queued=await queueAssemblyRender(f.id);assert.ok(queued.ok);
+  const rendered=await tickAssemblyRender();
+  assert.equal(rendered.status,"succeeded",get<{error_json:string}>("SELECT error_json FROM assembly_renders WHERE id=?",queued.render.id)?.error_json);
+  const output=get<{output_path:string}>("SELECT output_path FROM assembly_renders WHERE id=?",queued.render.id)!.output_path;
+  const probe=JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-show_streams","-of","json",output],{timeoutMs:30000})).stdout);
+  const expected=clips.reduce((sum,c)=>sum+(c.sourceOutMs-c.sourceInMs)/1000/c.speed,0)-.16;
+  for(const kind of ["video","audio"])assert.ok(Math.abs(Number(probe.streams.find((s:{codec_type:string})=>s.codec_type===kind).duration)-expected)<.3,
+    `${kind} did not reach SH008: expected ${expected}, got ${JSON.stringify(probe.streams)}`);
+  let cursor=0;
+  for(let index=0;index<clips.length;index++){
+    const clip=clips[index],duration=(clip.sourceOutMs-clip.sourceInMs)/1000/clip.speed;
+    if(index===4)cursor-=.16;
+    const pixelPath=join(directory,`pixel-${index}.rgb`);
+    await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-ss",String(cursor+duration/2),"-i",output,
+      "-vf","scale=1:1","-frames:v","1","-pix_fmt","rgb24","-f","rawvideo",pixelPath],{timeoutMs:30000});
+    const pixel=readFileSync(pixelPath);assert.equal(pixel.length,3,`missing SH00${index+1}`);
+    for(let channel=0;channel<3;channel++)assert.ok(Math.abs(pixel[channel]-rgb[index][channel])<15,`wrong picture in SH00${index+1}: ${[...pixel]}`);
+    cursor+=duration;
+  }
+  assert.equal(get<{edl_json:string}>("SELECT edl_json FROM assemblies WHERE id=?",f.id)!.edl_json,originalEdl);
+});
+
+test("字幕导出拒绝仅声音完整的历史母版，不以可解码冒充完整成片", async () => {
+  const f=fixture(),bad=join(directory,`short-video-${serial}.mp4`);
+  await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-f","lavfi","-i","color=c=red:s=96x128:r=12:d=0.8",
+    "-f","lavfi","-i","sine=frequency=440:duration=2","-c:v","libx264","-c:a","aac",bad],{timeoutMs:30000});
+  const {createHash}=await import("node:crypto");
+  const {assemblyRenderInputVersion}=await import("./render-input-version.ts");
+  const {queueAssemblySubtitleRender,tickAssemblySubtitleRender}=await import("./subtitles.ts");
+  const stamp=nowIso(),renderId=`short-master-${serial}`,trackId=`short-track-${serial}`;
+  const edl=get<{edl_json:string}>("SELECT edl_json FROM assemblies WHERE id=?",f.id)!.edl_json;
+  const hash=createHash("sha256").update(edl).digest("hex");
+  run("UPDATE assemblies SET include_recap=0,include_preview=0,include_bgm=0 WHERE id=?",f.id);
+  run("INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,source_input_version,created_at) VALUES(?,?,'succeeded',?,2000,?,?,?)",
+    renderId,f.id,bad,hash,assemblyRenderInputVersion(f.id),stamp);
+  run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES(?,?,?,?,'draft',?,'{}',?,?)",
+    trackId,f.id,renderId,hash,toJson([{id:"short-cue",kind:"dialogue",speaker:"演员",text:"画面必须完整",startMs:0,endMs:1500,shotId:f.clips[0].shotId,shotCode:"SH001"}]),stamp,stamp);
+  assert.equal(queueAssemblySubtitleRender(f.id).ok,true);
+  const result=await tickAssemblySubtitleRender();assert.equal(result.status,"failed");
+  assert.match(get<{error_json:string}>("SELECT error_json FROM assembly_subtitle_tracks WHERE id=?",trackId)!.error_json,/ASSEMBLY_STREAM_DURATION_MISMATCH/u);
 });
 
 test("技术修剪期间人工修改 EDL，旧检测不得写回", async () => {

@@ -12,6 +12,7 @@ import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts"
 import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 import { hasAssemblyQcReport } from "../shared/assembly-qc.ts";
 import { assemblyRenderInputVersion, assemblyRenderInputCurrent } from "./render-input-version.ts";
+import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -87,6 +88,8 @@ type Probe = {
   hasAudio?: boolean;
   videoCodec?: string;
   audioCodec?: string;
+  videoDurationMs?: number;
+  audioDurationMs?: number;
   error?: string;
 };
 
@@ -110,7 +113,7 @@ async function probeMedia(filePath: string): Promise<Probe> {
     { timeoutMs: 30_000 },
   );
     const parsed = JSON.parse(result.stdout || "{}") as {
-      streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string }[];
+      streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string; duration?: string }[];
       format?: { duration?: string };
     };
     const video = parsed.streams?.find((stream) => stream.codec_type === "video");
@@ -129,6 +132,8 @@ async function probeMedia(filePath: string): Promise<Probe> {
       hasAudio: Boolean(audio),
       videoCodec: video?.codec_name,
       audioCodec: audio?.codec_name,
+      videoDurationMs: Number(video?.duration) > 0 ? Number(video?.duration) * 1000 : undefined,
+      audioDurationMs: Number(audio?.duration) > 0 ? Number(audio?.duration) * 1000 : undefined,
     };
   } catch (error) {
     const code = (error as { code?: string }).code;
@@ -1070,8 +1075,10 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     const start = (item.sourceInMs / 1000).toFixed(3);
     const end = (item.sourceOutMs / 1000).toFixed(3);
     filters.push(
-      // concat emits AVTB; normalize every clip so later xfade also accepts a hard-cut prefix.
-      `[${index}:v]trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${item.speed},scale=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:force_original_aspect_ratio=decrease,pad=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${assemblyRow.fps},format=yuv420p,settb=AVTB[v${index}]`,
+      // Audio/container tails and fps rounding can outlive the last video frame.
+      // Fill only that tail to the confirmed clip span before concat/xfade;
+      // otherwise a fade offset can lie beyond EOF and discard every later shot.
+      `[${index}:v]trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${item.speed},scale=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:force_original_aspect_ratio=decrease,pad=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${assemblyRow.fps},format=yuv420p,tpad=stop_mode=clone:stop=-1,trim=duration=${(item.durationMs / 1000).toFixed(6)},settb=AVTB[v${index}]`,
     );
     if (item.probe.hasAudio) {
       filters.push(
@@ -1106,12 +1113,7 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     currentA = `ax${index}`;
   }
 
-  const totalDuration = clips.reduce((sum, item, index) => {
-    const fade = index > 0 && item.clip.transitionIn?.type === "fade"
-      ? Math.min(item.clip.transitionIn.durationMs / 1000, clips[index - 1].durationMs / 2000, item.durationMs / 2000)
-      : 0;
-    return sum + item.durationMs / 1000 - fade;
-  }, 0);
+  const totalDuration = currentDuration;
 
   args.push(
     "-filter_complex", filters.join(";"),
@@ -1140,6 +1142,7 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
   });
   const outputProbe = await probeMedia(outputPath);
   if (!outputProbe.ok) throw new Error(`成片校验失败：${outputProbe.error ?? "未知错误"}`);
+  assertAssemblyStreamCoverage(outputProbe, totalDuration * 1000, assemblyRow.fps, clips.length);
   run("UPDATE assembly_renders SET progress=0.96 WHERE id=? AND status='running' AND started_at=?", renderId, startedAt);
   await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,

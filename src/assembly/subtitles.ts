@@ -10,6 +10,7 @@ import { captureObservedProcess, runObservedProcess } from "../runtime/process-w
 import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
 import { resolveMergeInputs } from "./recap.ts";
 import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-input-version.ts";
+import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -809,7 +810,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     "-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath,
   ], { timeoutMs: 30_000 });
   const metadata = JSON.parse(probe.stdout || "{}") as {
-    streams?: { codec_type?: string; width?: number; height?: number }[];
+    streams?: { codec_type?: string; width?: number; height?: number; duration?: string }[];
     format?: { duration?: string };
   };
   const video = metadata.streams?.find((stream) => stream.codec_type === "video");
@@ -825,6 +826,8 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     throw new Error(`成片时长 ${durationMs}ms 与预期 ${outputDurationMs}ms（母版 + 片头片尾）不一致`);
   }
   if (!audio) throw new Error("字幕版成片缺少音轨");
+  assertAssemblyStreamCoverage({videoDurationMs:Number(video.duration)*1000,audioDurationMs:Number(audio.duration)*1000},
+    outputDurationMs,fps,videoSegs.length);
   run("UPDATE assembly_subtitle_tracks SET progress=0.96,updated_at=? WHERE id=? AND status='running' AND started_at=?", nowIso(), row.id, row.started_at);
   await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,
