@@ -1,0 +1,189 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { after, test } from "node:test";
+
+const dir=mkdtempSync(join(tmpdir(),"starforge-upscale-"));
+process.env.KERNEL_DATA_DIR=dir;
+const {db,get,run,nowIso,toJson}=await import("../db.ts");
+const {createDrama,updateDrama,createEpisode,createShot,createShotAsset,selectAsset}=await import("../domain.ts");
+const {FFMPEG_EXECUTABLE,FFPROBE_EXECUTABLE}=await import("../system-tools.ts");
+const {captureObservedProcess}=await import("../runtime/process-watchdog.ts");
+const {createAssemblyFromEpisode,queueAssemblyRender,tickAssemblyRender,getAssembly}=await import("./assembly.ts");
+const {generateAssemblySubtitles,queueAssemblySubtitleRender,tickAssemblySubtitleRender,getAssemblySubtitleTrack,
+  assemblySubtitleFeatureInputVersion,saveAssemblySubtitles}=await import("./subtitles.ts");
+const {episodeUsesSampleVideo,readUpscaleState}=await import("./upscale-state.ts");
+const {assemblyUpscaleInfo,uploadAssemblyUpscale,assemblyFeatureFile,assemblyFormalDeliveryReady}=await import("./upscale.ts");
+const {queueRecapRender,tickRecapRender,listRecapSegments}=await import("./recap.ts");
+const {startEpisodePipeline,tickEpisodePipelines,getPipelineExecutionSnapshot,getEpisodePipeline,resumeAwaitingAssemblyUpscale}=await import("../pipeline/episode-pipeline.ts");
+const {listDistributionCandidates,createDistributionTask}=await import("../distribution/distribution.ts");
+const {api}=await import("../api.ts");
+after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+async function ff(args:string[]) {return captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y",...args],{timeoutMs:60_000});}
+async function probe(path:string) {return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-show_streams","-show_format","-of","json",path],{timeoutMs:30_000})).stdout);}
+async function spectrum(path:string, start:number, frequency:number) {
+  const raw=join(dir,`audio-${serial}-${start}-${frequency}.pcm`);
+  await ff(["-ss",String(start),"-i",path,"-t","0.5","-vn","-ac","1","-ar","8000","-f","s16le",raw]);
+  const bytes=readFileSync(raw),count=Math.floor(bytes.length/2);let real=0,imag=0;
+  for(let i=0;i<count;i++) {const value=bytes.readInt16LE(i*2),angle=2*Math.PI*frequency*i/8000;real+=value*Math.cos(angle);imag+=value*Math.sin(angle);}
+  return Math.hypot(real,imag)/count;
+}
+async function subtitlePixels(path:string,start:number) {
+  const raw=join(dir,`pixels-${serial}-${start}.raw`);
+  await ff(["-ss",String(start),"-i",path,"-vf","scale=480:640,crop=480:200:0:440,format=gray","-frames:v","1","-f","rawvideo",raw]);
+  return readFileSync(raw).filter(value=>value>200).length;
+}
+async function tick() {
+  await tickEpisodePipelines("http://fixture.invalid");
+  for(let n=0;n<6000 && getPipelineExecutionSnapshot().lanes.some(l=>l.active);n++) await new Promise(r=>setTimeout(r,5));
+  assert.ok(getPipelineExecutionSnapshot().lanes.every(l=>!l.active));
+}
+let serial=0;
+async function fixture(sample=true) {
+  const n=++serial,stamp=nowIso(),video=join(dir,`body-${n}.mp4`);
+  await ff(["-f","lavfi","-i","color=c=blue:s=480x640:r=24:d=3","-f","lavfi","-i","sine=frequency=440:duration=3","-c:v","libx264","-c:a","aac","-shortest",video]);
+  const drama=createDrama({title:`超分测试${n}`});
+  const episode=createEpisode({dramaId:drama.id,code:"E02",title:"正片"});
+  run("UPDATE episodes SET ord=2 WHERE id=?",episode.id);
+  const shot=createShot({episodeId:episode.id,code:"SH001",title:"正片",durationMs:3000,
+    specJson:toJson({dialogue:[{speaker:"角色",line:"保留字幕",startSec:.3,endSec:2}]})});
+  const job=`job_upscale_${n}`;
+  run(`INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+    VALUES(?,?,'video','fixture','{}','shot',?,?,'succeeded',?)`,job,drama.id,shot.id,toJson({options:{browserModel:sample?"Seedance 2.5 (样片模式)":"Seedance 2.5",resolution:sample?"480P":"720P"}}),stamp);
+  const asset=createShotAsset({dramaId:drama.id,shotId:shot.id,kind:"video",mime:"video/mp4",path:video,bytes:statSync(video).size,
+    width:480,height:640,durationMs:3000,sha256:"fixture"});
+  run("UPDATE assets SET job_id=? WHERE id=?",job,asset.id);selectAsset(shot.id,asset.id);
+  const created=await createAssemblyFromEpisode(episode.id);assert.ok(created.ok);
+  const id=created.assembly.id;
+  // Test fixed timing, not production's 1.2x pacing policy.
+  const edl=get<{edl_json:string}>("SELECT edl_json FROM assemblies WHERE id=?",id)!;
+  const parsed=JSON.parse(edl.edl_json);parsed.clips[0].speed=1;
+  run("UPDATE assemblies SET edl_json=?,include_recap=0,include_preview=0,include_bgm=0 WHERE id=?",toJson(parsed),id);
+  const master=await queueAssemblyRender(id);assert.ok(master.ok);
+  assert.equal((await tickAssemblyRender()).status,"succeeded");
+  const sub=generateAssemblySubtitles(id);assert.ok(sub.ok);
+  return {id,drama,episode,shot,masterId:master.render.id,trackId:sub.track.id,video};
+}
+
+test("480P样片按冻结生成记录分流，人工正片输出无片头尾，上传后原自动运行续接并正式交付",{timeout:180_000},async()=>{
+  const f=await fixture();
+  assert.equal(getAssembly(f.id)?.deliveryMode,"upscale");assert.equal(episodeUsesSampleVideo(f.episode.id),true);
+  // Build real neighboring episode frames and actual packaging receipts.
+  for(const code of ["E01","E03"]) {
+    const ep=createEpisode({dramaId:f.drama.id,code,title:code});
+    run("UPDATE episodes SET ord=? WHERE id=?",Number(code.slice(1)),ep.id);
+    const sh=createShot({episodeId:ep.id,code:"SH001",title:"封面"}),path=join(dir,`${code}.png`);
+    await ff(["-f","lavfi","-i",`color=c=${code==="E01"?"red":"green"}:s=480x640`,"-frames:v","1",path]);
+    const a=createShotAsset({dramaId:f.drama.id,shotId:sh.id,kind:"image",mime:"image/png",path,bytes:statSync(path).size,sha256:code,width:480,height:640});selectAsset(sh.id,a.id);
+  }
+  for(const kind of ["recap","preview"] as const) {const queued=queueRecapRender(f.episode.id,kind,{beatMs:720,coverMs:800});assert.ok(queued.ok,JSON.stringify(queued));assert.equal((await tickRecapRender()).status,"succeeded");}
+  const bgm=join(dir,"bgm.wav");await ff(["-f","lavfi","-i","sine=frequency=220:duration=5",bgm]);
+  // Upload a real BGM through the ordinary supported function.
+  const {uploadAssemblyBgm}=await import("./feature-bgm.ts");await uploadAssemblyBgm(f.id,new File([readFileSync(bgm)],"bgm.wav"));
+  run("UPDATE assemblies SET include_recap=1,include_preview=1 WHERE id=?",f.id);
+  const featureVersion=assemblySubtitleFeatureInputVersion(f.id);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded",
+    get<{error_json:string}>("SELECT error_json FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)?.error_json);
+  const info=assemblyUpscaleInfo(f.id);assert.ok(info.feature);assert.equal(info.feature.width,480);
+  assert.ok(Math.abs(info.feature.durationMs-3000)<100,"feature has no recap/preview duration");
+  const feature=readUpscaleState(f.id).feature!;assert.equal(assemblyFeatureFile(f.id,feature.id),feature.path);
+  assert.ok(await subtitlePixels(feature.path,1)>50,"subtitle text is actually burned into the blue body");
+  assert.ok(await spectrum(feature.path,1,220)>await spectrum(f.video,1,220)*2+2,"BGM tone is mixed into the feature");
+  assert.equal(getAssemblySubtitleTrack(f.id)?.outputRole,"feature");assert.equal(assemblyFormalDeliveryReady(f.id),false);
+  assert.equal(listDistributionCandidates(f.drama.id).length,0);assert.equal(createDistributionTask({dramaId:f.drama.id,platform:"kuaishou",renderId:f.masterId}).ok,false);
+  // Packaging edits cannot invalidate an external upscale or force another burn.
+  run("UPDATE assemblies SET include_preview=0 WHERE id=?",f.id);assert.equal(assemblySubtitleFeatureInputVersion(f.id),featureVersion);
+  run("UPDATE assemblies SET include_preview=1 WHERE id=?",f.id);
+  startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false,includeBgm:true});
+  const parent=get<{run_id:string;state_json:string}>("SELECT run_id,state_json FROM episode_pipelines WHERE episode_id=?",f.episode.id)!;
+  const state={...JSON.parse(parent.state_json),assemblyId:f.id,masterRenderId:f.masterId,subtitleTrackId:f.trackId,
+    renderAttempts:{"render-subtitles":2}};
+  run("UPDATE episode_pipelines SET status='running',stage='render-subtitles',state_json=? WHERE episode_id=?",toJson(state),f.episode.id);
+  await tick();assert.equal(getEpisodePipeline(f.episode.id,true)?.status,"waiting-upload");
+  assert.equal(getEpisodePipeline(f.episode.id,true)?.finalComplete,false);
+  const returned=join(dir,"returned.mp4");await ff(["-i",feature.path,"-vf","scale=720:960","-an","-c:v","libx264",returned]);
+  const file=new File([readFileSync(returned)],"returned.mp4");
+  const form=new FormData();form.append("file",file);form.append("featureId",feature.id);
+  const response=await api.request(`/assemblies/${f.id}/upscale/upload`,{method:"POST",body:form});assert.equal(response.status,201);
+  const receipt=await response.json() as {resumed:boolean};assert.equal(receipt.resumed,true);
+  const resumed=get<{run_id:string;state_json:string}>("SELECT run_id,state_json FROM episode_pipelines WHERE episode_id=?",f.episode.id)!;
+  assert.equal(resumed.run_id,parent.run_id);assert.deepEqual(JSON.parse(resumed.state_json).renderAttempts,state.renderAttempts);
+  await tick();assert.equal(getAssemblySubtitleTrack(f.id)?.status,"queued");
+  assert.equal((await tickAssemblySubtitleRender()).status,"succeeded",
+    get<{error_json:string}>("SELECT error_json FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)?.error_json);
+  await tick();await tick();assert.equal(getEpisodePipeline(f.episode.id,true)?.status,"completed");
+  assert.equal(getEpisodePipeline(f.episode.id,true)?.finalComplete,true);assert.equal(assemblyFormalDeliveryReady(f.id),true);
+  const final=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!;
+  const media=await probe(final.output_path);assert.equal(media.streams.find((s:{codec_type:string})=>s.codec_type==="video").width,720);
+  assert.ok(media.streams.some((s:{codec_type:string})=>s.codec_type==="audio"),"silent upscale uses original feature dialogue/BGM");
+  const packagingMs=listRecapSegments(f.episode.id).reduce((s,r)=>s+r.durationMs,0);
+  assert.ok(Math.abs(Number(media.format.duration)*1000-feature.durationMs-packagingMs)<200);
+  const lead=listRecapSegments(f.episode.id).find(r=>r.kind==="recap")!.durationMs/1000;
+  assert.ok(await subtitlePixels(final.output_path,lead+1)>50,"final body retains the already-burned subtitles");
+  assert.ok(await spectrum(final.output_path,lead+1,220)>2,"final retains original BGM");
+  assert.ok(await spectrum(final.output_path,lead+1,440)>100,"final retains original dialogue audio");
+  assert.equal(readUpscaleState(f.id).feature?.id,feature.id);assert.equal(listDistributionCandidates(f.drama.id).length,1);
+  const version=get<{source_input_version:string}>("SELECT source_input_version FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!.source_input_version;
+  await uploadAssemblyUpscale(f.id,feature.id,file);assert.equal(getAssemblySubtitleTrack(f.id)?.renderStale,false);
+  assert.equal(get<{source_input_version:string}>("SELECT source_input_version FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!.source_input_version,version);
+  const current=getAssemblySubtitleTrack(f.id)!;
+  assert.ok(saveAssemblySubtitles(f.id,{cues:current.cues.map(c=>({...c,text:c.text+"改"}))}).ok);
+  assert.equal(assemblyUpscaleInfo(f.id).featureStale,true);assert.equal(assemblyFormalDeliveryReady(f.id),false);
+  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,file),/版本已变化/);
+});
+
+test("非样片保留一站到底；仅改当前模型设置不改变已生成视频的通道",async()=>{
+  const f=await fixture(false);assert.equal(getAssembly(f.id)?.deliveryMode,"direct");
+  updateDrama(f.drama.id,{enginePreferences:{jimengVideoModel:"Seedance 2.5 (样片模式)"}});
+  assert.equal(episodeUsesSampleVideo(f.episode.id),false);assert.equal(getAssembly(f.id)?.deliveryMode,"direct");
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  assert.equal(getAssemblySubtitleTrack(f.id)?.outputRole,"final");
+  assert.equal(assemblyUpscaleInfo(f.id).feature,null);
+});
+
+test("上传拒绝480P、画幅或时长错误、过期正片；暂停取消不会被回传自动启动",async()=>{
+  const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const feature=readUpscaleState(f.id).feature!;
+  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(feature.path)],"480.mp4")),/720/);
+  const audioOnly=join(dir,"audio-only.mp4");await ff(["-f","lavfi","-i","sine=frequency=440:duration=3","-c:a","aac",audioOnly]);
+  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(audioOnly)],"audio-only.mp4")),/720/);
+  const wrong=join(dir,"wrong.mp4");await ff(["-f","lavfi","-i","color=c=red:s=960x720:r=24:d=3","-c:v","libx264",wrong]);
+  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(wrong)],"wrong.mp4")),/画幅/);
+  await ff(["-f","lavfi","-i","color=c=red:s=720x960:r=24:d=5","-c:v","libx264",wrong]);
+  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(wrong)],"wrong.mp4")),/时长/);
+  await assert.rejects(uploadAssemblyUpscale(f.id,"old",new File([readFileSync(wrong)],"wrong.mp4")),/版本/);
+  startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false});
+  await ff(["-i",feature.path,"-vf","scale=720:960","-an","-c:v","libx264",wrong]);
+  const state=toJson({assemblyId:f.id,masterRenderId:f.masterId,subtitleTrackId:f.trackId,upscaleWait:{featureId:feature.id,runId:"old"}});
+  for(const status of ["paused","cancelled"]) {
+    run("UPDATE episode_pipelines SET status=?,stage='await-upscale',state_json=? WHERE episode_id=?",status,state,f.episode.id);
+    const before=get("SELECT * FROM episode_pipelines WHERE episode_id=?",f.episode.id);
+    const form=new FormData();form.append("file",new File([readFileSync(wrong)],"return.mp4"));form.append("featureId",feature.id);
+    const response=await api.request(`/assemblies/${f.id}/upscale/upload`,{method:"POST",body:form});assert.equal(response.status,201);
+    assert.equal(getAssemblySubtitleTrack(f.id)?.status,"succeeded","upload must not create a manual final job under a paused/cancelled original owner");
+    assert.equal(resumeAwaitingAssemblyUpscale(f.id),false);
+    assert.deepEqual(get("SELECT * FROM episode_pipelines WHERE episode_id=?",f.episode.id),before);
+  }
+});
+
+test("等待回传期间人工改字幕重新输出正片，新版超分仍接回原运行而不清重试次数",async()=>{
+  const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false});
+  const parent=get<{run_id:string;state_json:string}>("SELECT run_id,state_json FROM episode_pipelines WHERE episode_id=?",f.episode.id)!;
+  run("UPDATE episode_pipelines SET stage='render-subtitles',status='running',state_json=? WHERE episode_id=?",
+    toJson({...JSON.parse(parent.state_json),assemblyId:f.id,masterRenderId:f.masterId,subtitleTrackId:f.trackId,renderAttempts:{"render-subtitles":2}}),f.episode.id);
+  await tick();assert.equal(getEpisodePipeline(f.episode.id,true)?.status,"waiting-upload");
+  const old=readUpscaleState(f.id).feature!;
+  assert.ok(saveAssemblySubtitles(f.id,{cues:getAssemblySubtitleTrack(f.id)!.cues.map(c=>({...c,text:"人工修改"}))}).ok);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const feature=readUpscaleState(f.id).feature!;assert.notEqual(feature.id,old.id);
+  const returned=join(dir,"edited-return.mp4");await ff(["-i",feature.path,"-vf","scale=720:960","-an","-c:v","libx264",returned]);
+  await uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(returned)],"edited-return.mp4"));
+  assert.equal(resumeAwaitingAssemblyUpscale(f.id),true);
+  const resumed=get<{run_id:string;state_json:string}>("SELECT run_id,state_json FROM episode_pipelines WHERE episode_id=?",f.episode.id)!;
+  assert.equal(resumed.run_id,parent.run_id);assert.equal(JSON.parse(resumed.state_json).renderAttempts["render-subtitles"],2);
+  // Finish the queued final so this fixture leaves no active owner behind.
+  await tick();assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");await tick();await tick();
+  assert.equal(getEpisodePipeline(f.episode.id,true)?.finalComplete,true);
+});

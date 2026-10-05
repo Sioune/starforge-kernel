@@ -103,6 +103,8 @@ import {
   clearRecapSegment, listRecapSegments, queueRecapRender, RECAP_KINDS, type RecapKind,
 } from "./assembly/recap.ts";
 import { assemblyBgmInfo, assemblyBgmPath, assertBgmEditable, BgmError, uploadAssemblyBgm } from "./assembly/feature-bgm.ts";
+import { assemblyFeatureFile, assemblyUpscaleInfo, setAssemblyDeliveryMode, uploadAssemblyUpscale, UpscaleError } from "./assembly/upscale.ts";
+import { resumeAwaitingAssemblyUpscale } from "./pipeline/episode-pipeline.ts";
 import { dramaRecapTemplate, setDramaRecapTemplate, RecapTemplateError } from "./assembly/recap-template.ts";
 import {
   buildImageReferenceContract,
@@ -137,7 +139,7 @@ import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } f
 import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
 import { ASSET_DIR, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run, withRequestReads } from "./db.ts";
 import { writeFile, mkdir } from "node:fs/promises";
-import { dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { buildShotMediaPath } from "./assets/shot-media-naming.ts";
 import { getManualVideoEdit, listManualVideoEdits, ManualVideoEditError, queueManualVideoEdit } from "./shots/manual-video-edit.ts";
 import { adapterConfigFields, getAdapter, listAdapters, validateProfile } from "./providers/adapters/index.ts";
@@ -1856,6 +1858,39 @@ api.get("/assemblies/:id/subtitles", (c) => {
   const assembly = getAssembly(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   return c.json({ ok: true, track: getAssemblySubtitleTrack(assembly.id) });
+});
+
+api.get("/assemblies/:id/upscale", (c) => {
+  if (!getAssembly(c.req.param("id"))) return fail(c as never,404,"ASSEMBLY_NOT_FOUND","总装不存在");
+  return c.json({ok:true,upscale:assemblyUpscaleInfo(c.req.param("id"))});
+});
+api.patch("/assemblies/:id/delivery-mode", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  try { return c.json({ok:true,upscale:setAssemblyDeliveryMode(c.req.param("id"),body.mode)}); }
+  catch(error) { if(error instanceof UpscaleError) return fail(c as never,error.status,error.code,error.message); throw error; }
+});
+api.get("/assemblies/:id/upscale/feature", async (c) => {
+  try {
+    const path=assemblyFeatureFile(c.req.param("id"),c.req.query("featureId") ?? "");
+    const response=await serveMediaRange(c,path,"video/mp4");
+    if(c.req.query("download") === "1") response.headers.set("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(basename(path))}`);
+    return response;
+  } catch(error) { if(error instanceof UpscaleError) return fail(c as never,error.status,error.code,error.message); throw error; }
+});
+api.post("/assemblies/:id/upscale/upload", async (c) => {
+  const id=c.req.param("id"), body=await c.req.parseBody(), file=body.file;
+  if(!(file instanceof File)) return fail(c as never,400,"FILE_REQUIRED","请选择超分后的正片视频");
+  try {
+    const upscale=await uploadAssemblyUpscale(id,String(body.featureId ?? ""),file);
+    const resumed=resumeAwaitingAssemblyUpscale(id);
+    const activeOwner=get(`SELECT p.id FROM episode_pipelines p JOIN assemblies a ON a.episode_id=p.episode_id
+      WHERE a.id=? AND p.status IN ('running','waiting-upload','paused','attention','cancelled')
+        AND json_extract(p.state_json,'$.assemblyId')=a.id`,id);
+    const queued=!resumed && !activeOwner && !upscale.finalReady ? queueAssemblySubtitleRender(id) : undefined;
+    return c.json({ok:true,upscale,resumed,queued:queued?.ok ?? false,
+      message:resumed ? "超分正片已上传，原流水线继续正式总装" : queued?.ok ? "超分正片已上传，正式总装已排队"
+        : queued && !queued.ok ? `超分正片已保存；${queued.error}，完成后点击生成正式成片` : "超分正片已保存；由原流水线继续，暂停或取消的运行不会被自动启动"},201);
+  } catch(error) { if(error instanceof UpscaleError) return fail(c as never,error.status,error.code,error.message); throw error; }
 });
 
 api.get("/assembly-subtitles", (c) => {

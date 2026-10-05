@@ -1,5 +1,7 @@
 import { existsSync } from "node:fs";
 import { basename } from "node:path";
+import { assemblyFormalDeliveryReady, assemblyUpscaleInfo } from "../assembly/upscale.ts";
+import { assemblyDeliveryMode } from "../assembly/upscale-state.ts";
 import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
 import { distributionPoster, findBilibiliPosters, findKuaishouPoster } from "./posters.ts";
 import { canCancelDistributionTask, type DistributionTaskStatus } from "./status.ts";
@@ -188,6 +190,7 @@ function publicChannel(row: ChannelRow) {
 }
 
 function publicTask(row: TaskRow) {
+  const formalReady=!row.assembly_id || assemblyFormalDeliveryReady(row.assembly_id);
   return {
     id: row.id,
     dramaId: row.drama_id,
@@ -216,8 +219,8 @@ function publicTask(row: TaskRow) {
     error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
     media: {
       fileName: row.file_name || (row.media_output_path ? basename(row.media_output_path) : ""),
-      exists: Boolean(row.media_output_path && existsSync(row.media_output_path)),
-      outputPath: row.media_output_path ?? null,
+      exists: Boolean(formalReady && row.media_output_path && existsSync(row.media_output_path)),
+      outputPath: formalReady ? row.media_output_path ?? null : null,
       durationMs: row.media_duration_ms ?? null,
     },
     dramaTitle: row.drama_title ?? "",
@@ -355,7 +358,8 @@ export function listDistributionCandidates(dramaId: string, platform: Distributi
       ORDER BY e.ord DESC`,
     platform, dramaId,
   );
-  return rows.map((row) => {
+  return rows.filter(row => assemblyFormalDeliveryReady(row.assembly_id)).map((row) => {
+    const final=assemblyDeliveryMode(row.assembly_id)==="upscale" ? assemblyUpscaleInfo(row.assembly_id).final : null;
     const bilibiliCovers = platform === "bilibili" ? findBilibiliPosters(row.episode_code, row.episode_title) : null;
     const cover = bilibiliCovers?.fourByThree ?? findKuaishouPoster(row.episode_code, row.episode_title);
     return ({
@@ -365,9 +369,9 @@ export function listDistributionCandidates(dramaId: string, platform: Distributi
     assemblyId: row.assembly_id,
     fileName: basename(row.output_path),
     fileExists: existsSync(row.output_path),
-    width: row.width,
-    height: row.height,
-    durationMs: row.duration_ms,
+    width: final?.width ?? row.width,
+    height: final?.height ?? row.height,
+    durationMs: final?.durationMs ?? row.duration_ms,
     finishedAt: row.finished_at,
     dramaTitle: row.drama_title,
     episodeCode: row.episode_code,
@@ -651,6 +655,8 @@ export function createDistributionTask(input: { dramaId: string; platform: Distr
        WHERE r.id=?`, input.renderId,
   );
   if (!render) return { ok: false as const, error: "成片不存在" };
+  const owner=get<{ assembly_id: string }>("SELECT assembly_id FROM assembly_renders WHERE id=?",input.renderId);
+  if (owner && !assemblyFormalDeliveryReady(owner.assembly_id)) return {ok:false as const,error:"待超分正片不能发行；请先上传 720P 超分结果并完成正式总装"};
   if (render.drama_id !== input.dramaId) return { ok: false as const, error: "不能跨项目创建发行任务" };
   if (render.status !== "succeeded" || !render.output_path || !existsSync(render.output_path)) {
     return { ok: false as const, error: "只能发行文件存在的已完成成片" };

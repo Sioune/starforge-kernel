@@ -1,0 +1,60 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { ASSET_DIR, all, fromJson, get, run, toJson, nowIso } from "../db.ts";
+import { mediaInputFileVersion } from "./render-input-version.ts";
+
+export type AssemblyDeliveryMode = "direct" | "upscale";
+export type FeatureReceipt = { id: string; inputVersion: string; path: string; file: unknown;
+  width: number; height: number; durationMs: number; createdAt: string };
+export type UpscaleReceipt = { featureId: string; path: string; file: unknown; sha256: string;
+  name: string; width: number; height: number; durationMs: number; createdAt: string };
+export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt };
+
+/** The selected video's frozen generation request, never today's model preference. */
+export function episodeUsesSampleVideo(episodeId: string): boolean {
+  return all<{ id: string; input_json: string; output_json: string | null; profile_snapshot_json: string }>(`SELECT j.id,j.input_json,j.output_json,j.profile_snapshot_json FROM shots s
+    JOIN assets a ON a.shot_id=s.id AND a.kind='video' AND a.selected=1
+    JOIN jobs j ON j.id=a.job_id WHERE s.episode_id=?`, episodeId).some(row => {
+    const input = fromJson<{ options?: { browserModel?: string }; browserModel?: string }>(row.input_json, {});
+    const output = fromJson<{ browserModel?: string; browserTask?: { browserModel?: string } }>(row.output_json ?? "{}", {});
+    const profile = fromJson<{ config?: { model?: string } }>(row.profile_snapshot_json, {});
+    let model = input.options?.browserModel ?? input.browserModel ?? output.browserTask?.browserModel ?? output.browserModel ?? profile.config?.model;
+    if (!model && /^job_[A-Za-z0-9_-]+$/.test(row.id)) {
+      try { model = JSON.parse(readFileSync(join(ASSET_DIR, "jimeng-browser", "tasks", row.id + ".json"), "utf8")).browserModel; }
+      catch { /* Unknown historical origin is not evidence of sample generation. */ }
+    }
+    return model === "Seedance 2.5 (样片模式)";
+  });
+}
+export function assemblyDeliveryMode(id: string): AssemblyDeliveryMode {
+  return get<{ delivery_mode: string }>("SELECT delivery_mode FROM assemblies WHERE id=?", id)?.delivery_mode === "upscale" ? "upscale" : "direct";
+}
+/** Called only by explicit rendering or a running assembly checkpoint, never by GET/startup. */
+export function ensureSampleAssemblyDeliveryRoute(id: string): boolean {
+  const row=get<{episode_id:string;canvas_width:number;canvas_height:number}>("SELECT * FROM assemblies WHERE id=?",id);
+  if(!row || assemblyDeliveryMode(id)==="upscale" || !episodeUsesSampleVideo(row.episode_id)) return false;
+  if(get("SELECT id FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running','paused')",id)
+    ||get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')",id)) return false;
+  const ratio=row.canvas_width/row.canvas_height;
+  run("UPDATE assemblies SET delivery_mode='upscale',canvas_width=?,canvas_height=?,include_bgm=1,updated_at=? WHERE id=?",
+    ratio>=1?Math.round(480*ratio/2)*2:480,ratio>=1?480:Math.round(480/ratio/2)*2,nowIso(),id);
+  return true;
+}
+export function readUpscaleState(id: string): UpscaleState {
+  return fromJson<UpscaleState>(get<{ upscale_json: string }>("SELECT upscale_json FROM assemblies WHERE id=?", id)?.upscale_json ?? "{}", {});
+}
+export function writeUpscaleState(id: string, state: UpscaleState) {
+  run("UPDATE assemblies SET upscale_json=? WHERE id=?", toJson(state), id);
+}
+export function receiptFileCurrent(receipt: { path: string; file: unknown } | undefined): boolean {
+  return Boolean(receipt && existsSync(receipt.path)
+    && toJson(mediaInputFileVersion(receipt.path)) === toJson(receipt.file));
+}
+export function currentUpscaleFeature(id: string, featureVersion: string | undefined): FeatureReceipt | undefined {
+  const feature = readUpscaleState(id).feature;
+  return feature?.inputVersion === featureVersion && receiptFileCurrent(feature) ? feature : undefined;
+}
+export function currentUpscaleUpload(id: string, featureVersion: string | undefined): UpscaleReceipt | undefined {
+  const feature = currentUpscaleFeature(id, featureVersion), upload = readUpscaleState(id).upload;
+  return feature && upload?.featureId === feature.id && receiptFileCurrent(upload) ? upload : undefined;
+}

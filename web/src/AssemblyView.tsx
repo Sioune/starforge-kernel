@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { startPolling } from "./polling.ts";
+import type { AssemblyUpscaleInfo } from "./api.ts";
 import { useLatestRead } from "./use-latest-read.ts";
 import { createCoalescedWriter } from "./coalesced-writer.ts";
 import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
@@ -90,7 +91,8 @@ function formatSystemDateTime(value: string): string {
   }).format(date).replaceAll("/", "-");
 }
 
-function subtitleStatusLabel(status: AssemblySubtitleTrack["status"]): string {
+function subtitleStatusLabel(status: AssemblySubtitleTrack["status"], role?: "feature" | "final"): string {
+  if(status === "succeeded") return role === "feature" ? "待超分正片已完成" : "正式字幕成片已完成";
   return {
     draft: "字幕底稿",
     queued: "等待烧录",
@@ -317,6 +319,9 @@ export function AssemblyDetailView({ assemblyId, automationMode, defaultDirector
 
 function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfileId }: { assemblyId: string; automationMode: AutomationMode; defaultDirectorProfileId: string }) {
   const [assembly, setAssembly] = useState<AssemblyDetail | null>(null);
+  const [upscale, setUpscale] = useState<AssemblyUpscaleInfo | null>(null);
+  const [upscaleBusy, setUpscaleBusy] = useState(false);
+  const [upscaleFeedback, setUpscaleFeedback] = useState("");
   const [clips, setClips] = useState<AssemblyClip[]>([]);
   const [excludedShotIds, setExcludedShotIds] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -618,6 +623,26 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   }, [assemblyId, activeRender?.id, activeRender?.status]);
 
   const activeSubtitle = subtitle?.status === "queued" || subtitle?.status === "running";
+  const loadUpscale = async () => {
+    try { const result=await api.assemblyUpscale(assemblyId); setUpscale(result.upscale); }
+    catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
+  };
+  useEffect(() => { void loadUpscale(); }, [assemblyId, subtitle?.status, subtitle?.fileName, subtitle?.renderStale]);
+  const changeDeliveryMode = async (mode: "direct" | "upscale") => {
+    setUpscaleBusy(true); setUpscaleFeedback("");
+    try { const result=await api.setAssemblyDeliveryMode(assemblyId,mode); setUpscale(result.upscale); await load(); await loadSubtitles(); }
+    catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
+    finally { setUpscaleBusy(false); }
+  };
+  const uploadUpscaledFeature = async (file: File) => {
+    if(!upscale?.feature) return;
+    const featureId=upscale.feature.id;
+    setUpscaleBusy(true); setUpscaleFeedback("正在上传并检查超分视频…");
+    try { const result=await api.uploadAssemblyUpscale(assemblyId,featureId,file); setUpscale(result.upscale);
+      setUpscaleFeedback(result.message); await loadSubtitles(); }
+    catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
+    finally { setUpscaleBusy(false); }
+  };
   useEffect(() => {
     if (!activeSubtitle) return;
     return startPolling(loadSubtitles, 2000, false);
@@ -1771,6 +1796,31 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
         </div>
       </div>
 
+      <div className="card assembly-upscale-card">
+        <h2>成片通道</h2>
+        <label>总装模式 <select aria-label="总装模式" value={upscale?.mode ?? assembly.deliveryMode}
+          disabled={!upscale || upscaleBusy || activeSubtitle || Boolean(activeRender) || dirty || subtitleDirty}
+          onChange={event => void changeDeliveryMode(event.target.value as "direct" | "upscale")}>
+          <option value="direct" disabled={assembly.sampleVideo}>一站到底 · 正片与片头片尾一起交付</option>
+          <option value="upscale">先超分正片 · 上传后正式总装</option>
+        </select></label>
+        <p className="hint">Seedance 2.5 480P 样片自动使用正片超分通道，自动与人工流程一致。第一步只输出字幕、对白和 BGM 正片；第二步上传超分正片，再加入所选片头片尾。</p>
+        {assembly.sampleVideo && upscale?.mode === "direct" && <p className="hint">这是历史一站到底总装；选择“先超分正片”可启用新通道，原文件保留。</p>}
+        {upscaleFeedback && <p role="status">{upscaleFeedback}</p>}
+        {upscale?.mode === "upscale" && <>
+          <p>{upscale.finalReady ? "正式成片已完成，可在下方下载交付文件。" : upscale.upload ? "超分正片已上传，继续生成正式成片。" : upscale.feature ? "480P 正片已就绪，等待外部超分后上传。" : "先渲染总装母版，再生成待超分正片。"}</p>
+          {(upscale.featureStale || upscale.uploadStale) && <p className="err-box">剪辑、字幕、BGM 或源文件已变化，请重新生成并超分当前正片；旧文件保留。</p>}
+          {upscale.feature && <div className="row" style={{flexWrap:"wrap",gap:12}}>
+            <a className="assembly-download" href={`/api/assemblies/${assemblyId}/upscale/feature?featureId=${encodeURIComponent(upscale.feature.id)}&download=1`} download>下载待超分正片 · {formatDuration(upscale.feature.durationMs)}</a>
+            <label>上传 720P 超分正片 <input aria-label="上传 720P 超分正片" type="file" accept=".mp4,.mov,.mkv,.webm"
+              disabled={upscaleBusy || activeSubtitle || dirty || subtitleDirty || recapSaving}
+              onChange={event => {const file=event.target.files?.[0]; event.target.value=""; if(file) void uploadUpscaledFeature(file);}} /></label>
+            <span className="hint">保留画幅、时长和已烧录字幕；正式总装沿用原正片的对白与 BGM，上传视频可不带音轨。</span>
+          </div>}
+          {upscale.upload && <p className="hint">已上传：{upscale.upload.fileName} · {upscale.upload.width}×{upscale.upload.height}</p>}
+        </>}
+      </div>
+
       <div className="card assembly-recap-card">
         <div className="assembly-subtitle-head">
           <div>
@@ -1882,13 +1932,13 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
             <div className="hint">从分镜结构化对白和旁白生成整集时间轴，并按剪入点、倍速及转场自动换算。语音识别通路后续只负责校准实际开口时间。</div>
           </div>
           <div className="assembly-subtitle-actions">
-            {subtitle && <span className={`tag ${subtitle.status === "succeeded" ? "ok" : subtitle.status === "failed" ? "err" : "warn"}`}>{subtitleStatusLabel(subtitle.status)}</span>}
+            {subtitle && <span className={`tag ${subtitle.status === "succeeded" ? "ok" : subtitle.status === "failed" ? "err" : "warn"}`}>{subtitleStatusLabel(subtitle.status,subtitle.outputRole)}</span>}
             <button disabled={subtitleBusy !== "" || activeSubtitle || !assembly.renders.some((item) => item.status === "succeeded")} onClick={() => void generateSubtitles()}>
               {subtitleBusy === "generate" ? "生成中…" : subtitle ? "重新生成底稿" : "生成字幕底稿"}
             </button>
             {subtitle && <button disabled={subtitleBusy !== "" || activeSubtitle || !subtitleDirty} onClick={() => void saveSubtitles()}>{subtitleBusy === "save" ? "保存中…" : "保存字幕"}</button>}
             {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || recapSaving || subtitleCues.every((cue) => !cue.text.trim())} onClick={() => void renderSubtitles()}>
-              {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `烧录中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : "生成字幕版成片"}
+              {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `合成中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : upscale?.mode === "upscale" ? upscale.upload ? "生成正式成片" : "生成待超分正片" : "生成字幕版成片"}
             </button>}
           </div>
         </div>
@@ -2042,7 +2092,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
             <div className="assembly-output-main">
               <div className="assembly-output-head">
                 <span className={`tag ${subtitle.status === "succeeded" ? "ok" : subtitle.status === "failed" ? "err" : "warn"}`}>{statusLabel(subtitle.status)}</span>
-                <span className="tag accent">带字幕版</span>
+                <span className="tag accent">{subtitle.outputRole === "feature" ? "待超分正片 · 非正式交付" : "正式字幕成片"}</span>
                 <span>{formatSystemDateTime(subtitle.finishedAt ?? subtitle.createdAt)}</span>
                 {subtitle.progress != null && subtitle.status === "running" && ` · ${Math.round(subtitle.progress * 100)}%`}
               </div>

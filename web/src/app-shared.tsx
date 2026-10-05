@@ -862,7 +862,7 @@ export function AssetCard({
   );
 }
 
-export type TaskCenterStatus = "queued" | "running" | "paused" | "attention" | "succeeded" | "failed" | "cancelled";
+export type TaskCenterStatus = "queued" | "running" | "paused" | "attention" | "succeeded" | "failed" | "cancelled" | "waiting-upload";
 
 export const DISTRIBUTION_STATUS_LABEL: Record<DistributionTask["status"], string> = {
   draft: "待编排",

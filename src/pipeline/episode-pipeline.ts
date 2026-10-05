@@ -101,6 +101,9 @@ import {
   type RecapKind,
 } from "../assembly/recap.ts";
 import { assemblyBgmInfo } from "../assembly/feature-bgm.ts";
+import { assemblyUpscaleInfo, assemblyFormalDeliveryReady } from "../assembly/upscale.ts";
+import { ensureSampleAssemblyDeliveryRoute } from "../assembly/upscale-state.ts";
+import { assemblyDeliveryMode } from "../assembly/upscale-state.ts";
 import {
   normalizePipelineExecutionMode,
   keyframePolicyWithoutVisualReview,
@@ -109,7 +112,7 @@ import {
   type PipelineRunScope,
 } from "../shared/pipeline-mode.ts";
 
-export type EpisodePipelineStatus = "running" | "paused" | "attention" | "completed" | "cancelled";
+export type EpisodePipelineStatus = "running" | "paused" | "attention" | "completed" | "cancelled" | "waiting-upload";
 export type EpisodePipelineResetMode = "current-shots" | "from-script";
 export type EpisodePipelineStage =
   | "resplit"
@@ -129,6 +132,7 @@ export type EpisodePipelineStage =
   | "generate-subtitles"
   | "render-subtitles"
   | "delivery-qc"
+  | "await-upscale"
   | "completed";
 
 export type EpisodePipelineConfig = {
@@ -189,6 +193,7 @@ type PipelineResumeAudit = {
   };
 };
 type PipelineState = {
+  upscaleWait?: { featureId: string; runId: string; preparedAt: string };
   shotSchedulerVersion?: 1;
   resumedSelectedKeyframe?: { assetId: string };
   /** Only an explicit episode resume may release this episode-owned cancellation. */
@@ -345,6 +350,7 @@ const STAGE_LABELS: Record<EpisodePipelineStage, string> = {
   "generate-subtitles": "生成字幕底稿",
   "render-subtitles": "渲染字幕成片",
   "delivery-qc": "成片交付终检",
+  "await-upscale": "等待上传 720P 超分正片",
   completed: "字幕成片完成",
 };
 
@@ -366,6 +372,7 @@ const BASE_PROGRESS: Record<EpisodePipelineStage, number> = {
   "generate-subtitles": 0.975,
   "render-subtitles": 0.985,
   "delivery-qc": 0.995,
+  "await-upscale": 0.99,
   completed: 1,
 };
 
@@ -4329,6 +4336,7 @@ async function tickRenderMaster(row: PipelineRow): Promise<void> {
   reconcileMediaQueueOwners("assembly-render", row.id);
   let state = pipelineState(row);
   if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
+  ensureSampleAssemblyDeliveryRoute(state.assemblyId);
   if (subtitleRecoveryBlocked(row, state)) return;
   if (!state.masterRenderId) {
     const queued = await queueAssemblyRender(state.assemblyId);
@@ -4381,6 +4389,7 @@ async function tickGenerateSubtitles(row: PipelineRow): Promise<void> {
     throw new PipelineApiError("ASSEMBLY_OUTPUT_MISSING", "生成字幕前缺少总装或母版编号");
   }
   const assemblyId = state.assemblyId;
+  ensureSampleAssemblyDeliveryRoute(assemblyId);
   if (subtitleRecoveryBlocked(row, state)) return;
   if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   if (refreshChangedPackaging(row, state)) return;
@@ -4452,6 +4461,7 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
     throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "流水线缺少字幕轨编号");
   }
   const assemblyId = state.assemblyId;
+  ensureSampleAssemblyDeliveryRoute(assemblyId);
   if (subtitleRecoveryBlocked(row, state)) return;
   if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   if (refreshChangedPackaging(row, state)) return;
@@ -4497,7 +4507,35 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
   if (track.status !== "succeeded" || !track.files.video) {
     throw new PipelineApiError("SUBTITLE_RENDER_FILE_MISSING", "字幕成片完成但文件没有落盘");
   }
+  if (track.outputRole === "feature") { await tickAwaitUpscale(row); return; }
   advance(row, "delivery-qc", "字幕成片已生成；开始最终交付校验", state);
+}
+
+async function tickAwaitUpscale(row: PipelineRow): Promise<void> {
+  const state = pipelineState(row);
+  if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
+  const info = assemblyUpscaleInfo(state.assemblyId);
+  if (info.mode !== "upscale") { advance(row, "render-subtitles", "继续一站到底总装", state); return; }
+  if (!info.feature) { advance(row, "render-subtitles", "正片已更新，重新输出当前待超分正片", state); return; }
+  if (info.upload) { advance(row, "render-subtitles", "超分正片已上传，继续总装正式交付成片", state); return; }
+  updatePipeline(row, { status: "waiting-upload", stage: "await-upscale", progress: BASE_PROGRESS["await-upscale"],
+    state: { ...state, completionTarget: undefined, deliveryQc: undefined, upscaleWait: { featureId: info.feature.id, runId: row.run_id,
+      preparedAt: state.upscaleWait?.featureId === info.feature.id ? state.upscaleWait.preparedAt : nowIso() } },
+    activeJobId: null, error: null, finishedAt: null,
+    message: "480P 正片已完成（含字幕和 BGM，无片头片尾）。请下载正片进行超分，再在总装上传 720P 结果；上传后原流水线自动继续正式总装。" });
+}
+
+/** Upload only wakes the original explicit waiting checkpoint, never a user pause/cancellation. */
+export function resumeAwaitingAssemblyUpscale(assemblyId: string): boolean {
+  const row = get<PipelineRow>(`SELECT p.* FROM episode_pipelines p JOIN assemblies a ON a.episode_id=p.episode_id
+    WHERE a.id=? AND p.status='waiting-upload' AND p.stage='await-upscale'`, assemblyId);
+  const info=assemblyUpscaleInfo(assemblyId), wait=row ? pipelineState(row).upscaleWait : undefined;
+  if (!row || pipelineState(row).assemblyId !== assemblyId || !info.upload || !info.feature
+    || wait?.runId !== row.run_id) return false;
+  updatePipeline(row, { status: "running", stage: "render-subtitles", finishedAt: null, error: null,
+    state: { ...pipelineState(row), upscaleWait: { ...wait, featureId: info.feature.id } },
+    message: "已收到当前正片的 720P 超分结果，接回原运行继续总装片头片尾；保留字幕、BGM 和重试记录" }, "waiting-upload");
+  return true;
 }
 
 async function tickDeliveryQc(row: PipelineRow): Promise<void> {
@@ -4505,6 +4543,9 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   assertDirectorRepairsComplete(state);
   if (!state.assemblyId || !state.masterRenderId || !state.subtitleTrackId) {
     throw new PipelineApiError("DELIVERY_OUTPUT_MISSING", "交付终检缺少总装、母版或字幕成片编号");
+  }
+  if (ensureSampleAssemblyDeliveryRoute(state.assemblyId)) {
+    advance(row,"render-subtitles","480P 样片切换正片超分通道；保留原文件，输出不含片头片尾的正片",state);return;
   }
   if (subtitleRecoveryBlocked(row, state)) return;
   const assembly = getAssembly(state.assemblyId);
@@ -4519,6 +4560,8 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   }
   const subtitleReady = subtitle?.id === state.subtitleTrackId && subtitle.status === "succeeded" && subtitle.files.video;
   const subtitleStale = subtitle?.stale ?? true;
+  if (subtitle?.outputRole === "feature" && subtitleReady) { await tickAwaitUpscale(row); return; }
+  if (!assemblyFormalDeliveryReady(state.assemblyId)) throw new PipelineApiError("UPSCALE_FINAL_REQUIRED", "待超分正片尚未完成正式总装，不能作为交付完成");
   if (!assembly || !assembly.qc?.ok || !masterReady || !subtitleReady || subtitleStale) {
     throw new PipelineApiError(
       "DELIVERY_QC_FAILED",
@@ -5540,10 +5583,12 @@ export function getEpisodePipeline(episodeId: string, summary = false) {
       entries: readinessEntries.filter((entry) => entry.level !== "normal"),
     },
     keyframePhaseComplete: state.completionTarget === "keyframes" || row.stage === "keyframe-review",
-    finalComplete: state.completionTarget === "subtitled-final",
+    finalComplete: row.status === "completed" && state.completionTarget === "subtitled-final"
+      && (!state.assemblyId || assemblyFormalDeliveryReady(state.assemblyId)),
     resumeAudit: state.resumeAudit ?? null,
     outputs: {
       assemblyId: state.assemblyId ?? null,
+      deliveryMode: state.assemblyId ? assemblyDeliveryMode(state.assemblyId) : null,
       masterRenderId: state.masterRenderId ?? null,
       subtitleTrackId: state.subtitleTrackId ?? null,
       directorApplied: state.directorApplied ?? 0,
@@ -5614,6 +5659,7 @@ export type PipelineExecutionLane = {
 
 export type PipelineExecutionItem = {
   id: string;
+  assemblyId?: string;
   dramaId: string;
   dramaTitle: string;
   episodeId: string;
@@ -5651,7 +5697,7 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
   pipelines: PipelineExecutionItem[];
 } {
   const rows = all<PipelineRow>(
-    "SELECT * FROM episode_pipelines WHERE status IN ('running','paused','attention') ORDER BY updated_at DESC",
+    "SELECT * FROM episode_pipelines WHERE status IN ('running','paused','attention','waiting-upload') ORDER BY updated_at DESC",
   ).filter((row) => {
     if (!dramaId) return true;
     return getEpisode(row.episode_id)?.dramaId === dramaId;
@@ -5685,6 +5731,7 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
     return {
       id: row.id,
       dramaId: episode?.dramaId ?? "",
+      assemblyId: state.assemblyId,
       dramaTitle: drama?.title ?? "",
       episodeId: row.episode_id,
       episodeCode: episode?.code ?? "",
@@ -5872,6 +5919,7 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     else if (row.stage === "generate-subtitles") await tickGenerateSubtitles(row);
     else if (row.stage === "render-subtitles") await tickRenderSubtitles(row);
     else if (row.stage === "delivery-qc") await tickDeliveryQc(row);
+    else if (row.stage === "await-upscale") await tickAwaitUpscale(row);
     return { did: true, pipelineId: row.id, detail: row.stage };
   } catch (error) {
     const configurationError = codexConfigurationError(error);

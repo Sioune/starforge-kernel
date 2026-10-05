@@ -13,6 +13,7 @@ import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueCont
 import { hasAssemblyQcReport } from "../shared/assembly-qc.ts";
 import { assemblyRenderInputVersion, assemblyRenderInputCurrent } from "./render-input-version.ts";
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
+import { assemblyDeliveryMode, episodeUsesSampleVideo } from "./upscale-state.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -184,6 +185,8 @@ function canvasForEpisode(episode: Episode, clips: AssemblyClip[]) {
   const aspect = drama?.aspectRatio ?? "3:4";
   const [ar, br] = aspect.split(":").map(Number);
   const ratio = Number.isFinite(ar) && Number.isFinite(br) && br > 0 ? ar / br : 3 / 4;
+  if (episodeUsesSampleVideo(episode.id)) return { width: ratio >= 1 ? Math.round(480 * ratio / 2) * 2 : 480,
+    height: ratio >= 1 ? 480 : Math.round(480 / ratio / 2) * 2, fps: 24 };
   const existing = clips
     .map((clip) => selectedAssets(clip.shotId, "video"))
     .find((asset): asset is Asset => Boolean(asset));
@@ -285,6 +288,8 @@ export function getAssembly(id: string) {
     id: row.id,
     episodeId: row.episode_id,
     dramaId: drama?.id ?? "",
+    deliveryMode: assemblyDeliveryMode(id),
+    sampleVideo: episodeUsesSampleVideo(row.episode_id),
     dramaTitle: drama?.title ?? "未知漫剧",
     episodeCode: episode?.code ?? "",
     episodeTitle: episode?.title ?? row.title,
@@ -306,7 +311,16 @@ export async function createAssemblyFromEpisode(episodeId: string) {
   const episode = getEpisode(episodeId);
   if (!episode) return { ok: false as const, error: "剧集不存在" };
   const existing = get<AssemblyRow>("SELECT * FROM assemblies WHERE episode_id=?", episodeId);
-  if (existing) return { ok: true as const, assembly: getAssembly(existing.id)! };
+  if (existing) {
+    if (episodeUsesSampleVideo(episodeId)
+      && !get("SELECT id FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running','succeeded') LIMIT 1", existing.id)
+      && !get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','succeeded','paused','cancelled') LIMIT 1", existing.id)) {
+      const clips = readEdl(existing).clips, canvas = canvasForEpisode(episode, clips);
+      run("UPDATE assemblies SET delivery_mode='upscale',canvas_width=?,canvas_height=?,include_bgm=1 WHERE id=?",
+        canvas.width, canvas.height, existing.id);
+    }
+    return { ok: true as const, assembly: getAssembly(existing.id)! };
+  }
 
   const drama = getDrama(episode.dramaId);
   const defaultSpeed = drama?.productionContract.pacing.defaultAssemblySpeed ?? DEFAULT_ASSEMBLY_SPEED;
@@ -326,6 +340,7 @@ export async function createAssemblyFromEpisode(episodeId: string) {
     id, episodeId, title, canvas.width, canvas.height, canvas.fps,
     toJson({ version: 1, clips, excludedShotIds: [] } satisfies AssemblyEdl), now, now,
   );
+  if (episodeUsesSampleVideo(episodeId)) run("UPDATE assemblies SET delivery_mode='upscale',include_bgm=1,include_recap=1,include_preview=1 WHERE id=?", id);
   await runQc(id);
   return { ok: true as const, assembly: getAssembly(id)! };
 }
@@ -879,6 +894,14 @@ export async function queueAssemblyRender(id: string) {
     id,
   );
   if (active) return { ok: true as const, render: get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?", active.id)! };
+  // Explicit new rendering applies the sample route, including an older assembly.
+  // Merely opening historical delivery never rewrites its mode or outputs.
+  if (assemblyDeliveryMode(id) === "direct" && episodeUsesSampleVideo(assembly.episodeId)) {
+    if (get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')", id))
+      return {ok:false as const,error:"原字幕合成仍在执行、暂停或取消，请先处理原任务再启用超分通道"};
+    const canvas = canvasForEpisode(getEpisode(assembly.episodeId)!, assembly.clips);
+    run("UPDATE assemblies SET delivery_mode='upscale',canvas_width=?,canvas_height=?,include_bgm=1 WHERE id=?",canvas.width,canvas.height,id);
+  }
   const qc = await runQc(id);
   if (!qc?.ok) return { ok: false as const, error: "QC 未通过：仍有缺失镜头或无效片段，不能正式渲染。" };
   const owner = captureMediaQueueOwner();

@@ -377,6 +377,9 @@ ensureColumn("assembly_renders", "priority", "priority INTEGER NOT NULL DEFAULT 
 ensureColumn("assembly_renders", "prioritized_at", "prioritized_at TEXT");
 ensureColumn("assembly_subtitle_tracks", "priority", "priority INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assemblies", "include_recap", "include_recap INTEGER NOT NULL DEFAULT 0");
+// Preserve historical one-pass exports; new assemblies choose from actual video provenance.
+ensureColumn("assemblies", "delivery_mode", "delivery_mode TEXT NOT NULL DEFAULT 'direct'");
+ensureColumn("assemblies", "upscale_json", "upscale_json TEXT NOT NULL DEFAULT '{}'");
 ensureColumn("assemblies", "include_preview", "include_preview INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assemblies", "include_bgm", "include_bgm INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assemblies", "bgm_volume_db", "bgm_volume_db REAL NOT NULL DEFAULT -20");

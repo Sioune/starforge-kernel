@@ -479,7 +479,7 @@ export type MergeInputs = {
  * 组装交付版需要的额外输入（片头 / 片尾 / 正片 BGM）。
  * 只做解析，不启动 ffmpeg —— 调用方在同一次 ffmpeg 里完成拼接与混音。
  */
-export function resolveMergeInputs(assemblyId: string, episodeId: string, episodeOrd: number): MergeInputs {
+export function resolveMergeInputs(assemblyId: string, episodeId: string, episodeOrd: number, phase: "all" | "feature" | "packaging" = "all"): MergeInputs {
   const options = get<{ episode_id: string; include_recap: number; include_preview: number; include_bgm: number; bgm_volume_db: number; bgm_ducking: number }>(
     "SELECT episode_id,include_recap, include_preview, include_bgm, bgm_volume_db, bgm_ducking FROM assemblies WHERE id=?", assemblyId,
   );
@@ -491,10 +491,10 @@ export function resolveMergeInputs(assemblyId: string, episodeId: string, episod
     if (info.sourceIssue) throw new Error(info.sourceIssue);
     return { path: row.output_path, durationMs: Math.max(1, info.durationMs) };
   };
-  const bgmPath = options?.include_bgm ? assemblyBgmPath(assemblyId) : null;
+  const bgmPath = phase !== "packaging" && options?.include_bgm ? assemblyBgmPath(assemblyId) : null;
   return {
-    lead: options?.include_recap ? segment("recap") : null,
-    tail: options?.include_preview ? segment("preview") : null,
+    lead: phase !== "feature" && options?.include_recap ? segment("recap") : null,
+    tail: phase !== "feature" && options?.include_preview ? segment("preview") : null,
     bgmPath,
     bgmVolumeDb: Number.isFinite(options?.bgm_volume_db) ? Number(options!.bgm_volume_db) : -20,
     bgmDucking: options ? Boolean(options.bgm_ducking) : true,

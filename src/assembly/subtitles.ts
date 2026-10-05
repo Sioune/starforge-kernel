@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { basename, dirname, extname, join } from "node:path";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
-import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
 import type { AssemblyClip } from "./assembly.ts";
@@ -12,6 +12,7 @@ import { resolveMergeInputs } from "./recap.ts";
 import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-input-version.ts";
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
+import { assemblyDeliveryMode, currentUpscaleFeature, currentUpscaleUpload, writeUpscaleState, readUpscaleState } from "./upscale-state.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
@@ -436,7 +437,7 @@ function subtitleAss(assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: 
 
 /** Effective burn inputs only: progress, timestamps, cue IDs and saving identical
  * text must not purchase another automatic retry budget. No sidecars are written. */
-export function assemblySubtitleRenderInputVersion(assemblyId: string): string | undefined {
+export function assemblySubtitleFeatureInputVersion(assemblyId: string): string | undefined {
   const assembly = get<AssemblyRow & { fps: number }>("SELECT * FROM assemblies WHERE id=?", assemblyId);
   const track = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
   if (!assembly || !track) return undefined;
@@ -444,9 +445,11 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
     ? get<RenderRow>("SELECT * FROM assembly_renders WHERE id=? AND assembly_id=?", track.source_render_id, assemblyId)
     : undefined;
   const file = mediaInputFileVersion;
-  const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1);
+  const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1,
+    assemblyDeliveryMode(assemblyId) === "upscale" ? "feature" : "all");
   return createHash("sha256").update(toJson({
     assemblyId, edl: assembly.edl_json, fps: assembly.fps,
+    ...(assemblyDeliveryMode(assemblyId) === "upscale" ? { deliveryMode: "upscale", masterVersion: assemblyRenderInputVersion(assemblyId) } : {}),
     source: { id: source?.id, edl: source?.source_edl_hash, duration: source?.duration_ms, file: file(source?.output_path) },
     ass: subtitleAss(assembly, normalizeCues(fromJson<AssemblySubtitleCue[]>(track.cues_json, [])),
       normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(track.style_json, {}), assembly.canvas_height)),
@@ -456,6 +459,24 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
     } : null },
     files: [file(merge.lead?.path), file(merge.tail?.path), file(merge.bgmPath)],
   })).digest("hex");
+}
+
+export function assemblySubtitleRenderInputVersion(assemblyId: string): string | undefined {
+  const featureVersion = assemblySubtitleFeatureInputVersion(assemblyId);
+  if (assemblyDeliveryMode(assemblyId) !== "upscale") return featureVersion;
+  const upload = currentUpscaleUpload(assemblyId, featureVersion);
+  if (!upload) return featureVersion;
+  const assembly = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)!;
+  const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1, "packaging");
+  return createHash("sha256").update(toJson({ phase: "upscaled-final", featureVersion, upload,
+    feature: readUpscaleState(assemblyId).feature, merge,
+    files: [mediaInputFileVersion(merge.lead?.path), mediaInputFileVersion(merge.tail?.path)] })).digest("hex");
+}
+
+function subtitleMergeInputs(assemblyId: string, episodeId: string, ord: number) {
+  const phase = assemblyDeliveryMode(assemblyId) !== "upscale" ? "all"
+    : currentUpscaleUpload(assemblyId, assemblySubtitleFeatureInputVersion(assemblyId)) ? "packaging" : "feature";
+  return resolveMergeInputs(assemblyId, episodeId, ord, phase);
 }
 
 function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
@@ -477,11 +498,15 @@ function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
   const timelineStale = currentAssembly ? row.source_edl_hash !== currentEdlHash : true;
   const sourceRenderRepairable = !sourceRenderMatches && currentRenderAvailable;
   let renderInputCurrent = false;
+  let featureInputVersion: string | undefined;
   try { renderInputCurrent = Boolean(row.source_input_version && row.source_input_version === assemblySubtitleRenderInputVersion(row.assembly_id)); }
   catch { /* Invalid/missing packaging is stale, never a successful delivery. GET stays read-only. */ }
+  try { featureInputVersion = assemblySubtitleFeatureInputVersion(row.assembly_id); } catch { /* Missing BGM remains repairable. */ }
   return {
     id: row.id,
     assemblyId: row.assembly_id,
+    outputRole: assemblyDeliveryMode(row.assembly_id) !== "upscale" ? "final" as const
+      : row.source_input_version === featureInputVersion ? "feature" as const : "final" as const,
     sourceRenderId: row.source_render_id,
     alignmentMode: row.alignment_mode === "speech-aligned" ? "speech-aligned" : "structured",
     status: row.status,
@@ -705,7 +730,7 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
   }
   try {
     const ord=get<{ord:number}>("SELECT ord FROM episodes WHERE id=?",assembly.episode_id)?.ord ?? 1;
-    resolveMergeInputs(assemblyId,assembly.episode_id,ord);
+    subtitleMergeInputs(assemblyId,assembly.episode_id,ord);
   } catch(error) { return {ok:false as const,error:error instanceof Error ? error.message : String(error)}; }
   if (row.source_render_id !== source.id || row.source_edl_hash !== currentEdlHash) {
     run(
@@ -739,33 +764,39 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   const paths = writeSidecars(row, assembly, cues, style, attemptId);
   const outputExt = extname(source.output_path) || ".mp4";
   const stem = basename(source.output_path, outputExt);
-  const outputPath = join(dirname(source.output_path), `${stem}_字幕版_${row.id}_${attemptId}${outputExt}`);
+  const featureVersion = assemblySubtitleFeatureInputVersion(assembly.id);
+  const upload = assemblyDeliveryMode(assembly.id) === "upscale" ? currentUpscaleUpload(assembly.id, featureVersion) : undefined;
+  const feature = upload ? currentUpscaleFeature(assembly.id, featureVersion) : undefined;
+  const outputPath = join(dirname(source.output_path), `${stem}_${upload ? "720P正式成片" : assemblyDeliveryMode(assembly.id) === "upscale" ? "480P待超分正片" : "字幕版"}_${row.id}_${attemptId}${outputExt}`);
   const totalDurationMs = Math.max(1000, source.duration_ms ?? cues.reduce((max, cue) => Math.max(max, cue.endMs), 0));
   // 片头 / 片尾 / 正片 BGM 与字幕在【同一次 ffmpeg】里合成：
   // 只有一个子进程，避免多次 spawn 在 Windows 上互相干扰。
   const fps = get<{ fps: number }>("SELECT fps FROM assemblies WHERE id=?", assembly.id)?.fps ?? 24;
   const episodeOrd = Number(get<{ ord: number }>("SELECT ord FROM episodes WHERE id=?", assembly.episode_id)?.ord ?? 1);
-  const merge = resolveMergeInputs(assembly.id, assembly.episode_id, episodeOrd);
+  const merge = subtitleMergeInputs(assembly.id, assembly.episode_id, episodeOrd);
   const outputDurationMs = totalDurationMs + (merge.lead?.durationMs ?? 0) + (merge.tail?.durationMs ?? 0);
   const inputs: string[] = [];
   const filters: string[] = [];
   const videoSegs: string[] = [];
   const audioSegs: string[] = [];
   let inputIndex = 0;
-  const width = assembly.canvas_width;
-  const height = assembly.canvas_height;
-  const addSegment = (segmentPath: string, withSubtitles: boolean) => {
+  const width = upload?.width ?? assembly.canvas_width;
+  const height = upload?.height ?? assembly.canvas_height;
+  const addSegment = (segmentPath: string, withSubtitles: boolean, originalAudio?: string) => {
     inputs.push("-i", segmentPath);
     const i = inputIndex++;
     const sub = withSubtitles ? `,ass=${basename(paths.assPath)}` : "";
-    filters.push(`[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p${sub}[v${i}]`);
-    filters.push(`[${i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+    const timing = originalAudio ? `,tpad=stop_mode=clone:stop=-1,trim=duration=${(totalDurationMs / 1000).toFixed(3)},setpts=PTS-STARTPTS` : "";
+    filters.push(`[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p${timing}${sub}[v${i}]`);
+    let audioIndex = i;
+    if (originalAudio) { inputs.push("-i", originalAudio); audioIndex = inputIndex++; }
+    filters.push(`[${audioIndex}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
     videoSegs.push(`[v${i}]`);
     audioSegs.push(`[a${i}]`);
   };
   if (merge.lead) addSegment(merge.lead.path, false);
   const featureAudioIndex = inputIndex;
-  addSegment(source.output_path, true);
+  addSegment(upload?.path ?? source.output_path, !upload, feature?.path);
   if (merge.tail) addSegment(merge.tail.path, false);
   filters.push(`${videoSegs.join("")}concat=n=${videoSegs.length}:v=1:a=0[vcat]`);
   let audioLabel = "acat";
@@ -819,7 +850,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   if (!video?.width || !video.height || !Number.isFinite(durationMs) || durationMs <= 0) {
     throw new Error("字幕版成片缺少有效的视频流或时长");
   }
-  if (video.width !== assembly.canvas_width || video.height !== assembly.canvas_height) {
+  if (video.width !== width || video.height !== height) {
     throw new Error(`字幕版成片画幅 ${video.width}×${video.height} 与总装 ${assembly.canvas_width}×${assembly.canvas_height} 不一致`);
   }
   if (Math.abs(durationMs - outputDurationMs) > 1_500) {
@@ -839,8 +870,10 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     || currentAssembly?.edl_json !== assembly.edl_json || currentAssembly.canvas_width !== assembly.canvas_width
     || currentAssembly.canvas_height !== assembly.canvas_height || currentTrack?.cues_json !== row.cues_json
     || currentTrack.style_json !== row.style_json || currentTrack.source_render_id !== row.source_render_id
-    || JSON.stringify(resolveMergeInputs(assembly.id, assembly.episode_id, episodeOrd)) !== JSON.stringify(merge))
+    || JSON.stringify(subtitleMergeInputs(assembly.id, assembly.episode_id, episodeOrd)) !== JSON.stringify(merge))
     throw new Error("ASSEMBLY_INPUT_CHANGED：字幕合成期间剪辑、字幕或包装配置已变化；不覆盖新版人工成果");
+  db.exec("SAVEPOINT complete_subtitle_delivery");
+  try {
   const completed = run(
     `UPDATE assembly_subtitle_tracks
         SET status='succeeded', progress=1, srt_path=?, ass_path=?, output_path=?, error_json=NULL, updated_at=?, finished_at=?
@@ -848,6 +881,12 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     paths.srtPath, paths.assPath, outputPath, nowIso(), nowIso(), row.id, row.started_at,
   );
   if (Number(completed.changes) !== 1) throw new Error("SUBTITLE_ATTEMPT_CHANGED：字幕执行权已变化，不覆盖新一轮结果");
+  if (assemblyDeliveryMode(assembly.id) === "upscale" && !upload) writeUpscaleState(assembly.id, {
+    feature: { id: attemptId, inputVersion: row.source_input_version, path: outputPath,
+      file: mediaInputFileVersion(outputPath), width, height, durationMs, createdAt: nowIso() },
+  });
+  db.exec("RELEASE complete_subtitle_delivery");
+  } catch(error) {db.exec("ROLLBACK TO complete_subtitle_delivery; RELEASE complete_subtitle_delivery");throw error;}
 }
 
 export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trackId?: string; status?: AssemblySubtitleStatus }> {

@@ -588,6 +588,7 @@ export const PIPELINE_STEPS: { stage: EpisodePipeline["stage"]; label: string }[
   { stage: "render-master", label: "母版" },
   { stage: "generate-subtitles", label: "字幕稿" },
   { stage: "render-subtitles", label: "字幕成片" },
+  { stage: "await-upscale", label: "超分回传" },
   { stage: "delivery-qc", label: "终检" },
 ];
 
@@ -753,16 +754,18 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
     finally { setBusy(""); }
   };
 
+  const steps=PIPELINE_STEPS.filter(step=>step.stage !== "await-upscale" || pipeline?.outputs.deliveryMode === "upscale" || pipeline?.stage === "await-upscale");
   const currentStep = pipeline
-    ? PIPELINE_STEPS.findIndex((step) => step.stage === pipeline.stage)
-    : preview ? PIPELINE_STEPS.findIndex((step) => step.stage === preview.stage) : -1;
-  const videoStep = PIPELINE_STEPS.findIndex((step) => step.stage === "generate-videos");
+    ? steps.findIndex((step) => step.stage === pipeline.stage)
+    : preview ? steps.findIndex((step) => step.stage === preview.stage) : -1;
+  const videoStep = steps.findIndex((step) => step.stage === "generate-videos");
   const legacyCompletion = pipeline?.status === "completed" && !pipeline.finalComplete;
   const legacyVideosReady = Boolean(pipeline && pipeline.counts.shots > 0 && pipeline.counts.videos >= pipeline.counts.shots);
   const assemblyCounts = pipeline?.counts ?? preview?.audit.counts;
   const assemblyReady = Boolean(assemblyCounts && assemblyCounts.shots > 0 && assemblyCounts.videos >= assemblyCounts.shots);
   const visualStep = legacyCompletion ? (legacyVideosReady ? videoStep + 1 : videoStep) : currentStep;
   const statusLabel = pipeline?.status === "running" ? "自动运行中"
+    : pipeline?.status === "waiting-upload" ? "待上传超分正片"
     : pipeline?.status === "attention" ? "需要处理"
     : pipeline?.stage === "keyframe-review" ? "关键帧待确认"
     : pipeline?.status === "completed" ? (pipeline.partialCompletion ? "完成 · 有跳过" : pipeline.finalComplete ? "字幕成片完成" : legacyVideosReady ? "待安全总装" : "待补齐视频")
@@ -784,7 +787,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
       </div>
 
       <div className="pipeline-track" aria-label="流水线阶段">
-        {PIPELINE_STEPS.map((step, index) => {
+        {steps.map((step, index) => {
           const done = Boolean(pipeline?.finalComplete) || index < visualStep;
           const active = !pipeline?.finalComplete && index === visualStep;
           return <div key={step.stage} className={`pipeline-step${done ? " done" : ""}${active ? " active" : ""}`}>
@@ -963,7 +966,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
           </select></label>
           {usesJimeng && <label><span>即梦模型</span><select value={chosenJimengModel} onChange={(event) => setJimengModel(event.target.value)}>
             {JIMENG_VIDEO_MODELS.map((model) => <option key={model} value={model}>{model}</option>)}
-          </select>{chosenJimengModel === "Seedance 2.5 (样片模式)" && <small>先生成 480P 样片；满意后需在即梦另行出高清版，本流水线不会自动升级画质。</small>}</label>}
+          </select>{chosenJimengModel === "Seedance 2.5 (样片模式)" && <small>总装自动输出带字幕与 BGM 的 480P 纯正片；外部超分至 720P 后上传，再加入片头片尾正式交付。</small>}</label>}
           <label className="pipeline-force-resplit">
             <input type="checkbox" checked={forceResplit} onChange={(event) => setForceResplit(event.target.checked)} />
             <span>忽略现有分镜并重新拆分</span>
@@ -975,7 +978,8 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
       <div className="pipeline-actions">
         {!pipeline && <button className="primary" disabled={busy !== ""} onClick={() => void start()}>{busy ? "扫描中…" : "扫描现有成果并续跑"}</button>}
         {running && <button className="ghost" disabled={busy !== ""} onClick={() => void pause()}>{busy ? "暂停中…" : "暂停流水线"}</button>}
-        {pipeline && (pipeline.status === "running" || pipeline.status === "paused" || pipeline.status === "attention") && (
+        {pipeline?.status === "waiting-upload" && pipeline.outputs.assemblyId && <a className="btn" href={`#/assembly/${pipeline.outputs.assemblyId}`}>下载正片 / 上传超分结果</a>}
+        {pipeline && (pipeline.status === "running" || pipeline.status === "paused" || pipeline.status === "attention" || pipeline.status === "waiting-upload") && (
           <button className="ghost" disabled={busy !== ""} onClick={() => void cancel()}>{busy === "cancel" ? "取消中…" : "取消自动化"}</button>
         )}
         {pipeline && (pipeline.status === "paused" || pipeline.status === "attention" || pipeline.status === "cancelled") && (

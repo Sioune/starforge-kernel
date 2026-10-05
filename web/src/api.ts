@@ -119,9 +119,9 @@ export type EpisodePipeline = {
   id: string;
   runId: string;
   episodeId: string;
-  status: "running" | "paused" | "attention" | "completed" | "cancelled";
+  status: "running" | "paused" | "attention" | "completed" | "cancelled" | "waiting-upload";
   stage: "resplit" | "mount-assets" | "prepare-assets" | "write-keyframe-prompts" | "generate-keyframes" | "keyframe-review" | "write-video-prompts" | "generate-videos"
-    | "create-assembly" | "technical-trim" | "director-review" | "assembly-qc" | "assembly-package" | "render-master" | "generate-subtitles" | "render-subtitles" | "delivery-qc" | "completed";
+    | "create-assembly" | "technical-trim" | "director-review" | "assembly-qc" | "assembly-package" | "render-master" | "generate-subtitles" | "render-subtitles" | "delivery-qc" | "await-upscale" | "completed";
   stageLabel: string;
   config: {
     textProfileId: string; imageProfileId: string; videoProfileId: string;
@@ -194,6 +194,7 @@ export type EpisodePipeline = {
     };
   } | null;
   outputs: {
+    deliveryMode?: "direct" | "upscale" | null;
     assemblyId: string | null; masterRenderId: string | null; subtitleTrackId: string | null;
     directorApplied: number; directorSkipped: number;
     deliveryQc: { checkedAt: string; masterReady: boolean; subtitleReady: boolean; subtitleStale: boolean } | null;
@@ -214,13 +215,14 @@ export type PipelineExecutionLane = {
   waiting: number;
 };
 export type PipelineExecutionItem = {
+  assemblyId?: string;
   id: string;
   dramaId: string;
   dramaTitle: string;
   episodeId: string;
   episodeCode: string;
   episodeTitle: string;
-  status: "running" | "paused" | "attention";
+  status: "running" | "paused" | "attention" | "waiting-upload";
   stage: EpisodePipeline["stage"];
   stageLabel: string;
   lane: PipelineLaneId;
@@ -915,6 +917,7 @@ export type AssemblySubtitleStyle = {
 };
 export type AssemblySubtitleTrack = {
   id: string; assemblyId: string; sourceRenderId: string | null; alignmentMode: "structured" | "speech-aligned";
+  outputRole?: "feature" | "final";
   status: "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled"; progress: number | null;
   cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle; stale: boolean;
   sourceRenderCurrent: boolean; sourceRenderRepairable: boolean;
@@ -968,12 +971,21 @@ export type AssemblySummary = {
 export type AssemblyDetail = {
   id: string; episodeId: string; dramaId: string; dramaTitle: string; episodeCode: string; episodeTitle: string;
   title: string; status: string; canvas: { width: number; height: number; fps: number };
+  deliveryMode: "direct" | "upscale"; sampleVideo: boolean;
   clips: AssemblyClip[];
   excludedShotIds: string[];
   excludedShots: { id: string; code: string; title: string }[];
   qc: AssemblyQcReport | null; renders: AssemblyRender[];
   canUndo: boolean;
   createdAt: string; updatedAt: string;
+};
+
+export type AssemblyUpscaleInfo = {
+  mode: "direct" | "upscale";
+  feature: { id: string; fileName: string; width: number; height: number; durationMs: number; createdAt: string } | null;
+  featureStale: boolean;
+  upload: { fileName: string; width: number; height: number; durationMs: number; createdAt: string } | null;
+  uploadStale: boolean; finalReady: boolean;
 };
 
 export type ReferenceHostConfig = {
@@ -1413,6 +1425,15 @@ export const api = {
     if (!res.ok || value.ok === false) throw new Error(value.error?.message ?? "BGM 上传失败");
     getCache.clear();
     return value as {ok:true; bgm:AssemblyBgmInfo};
+  },
+  assemblyUpscale: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/upscale`),
+  setAssemblyDeliveryMode: (id: string, mode: "direct" | "upscale") => call<{upscale:AssemblyUpscaleInfo}>("PATCH", `/api/assemblies/${id}/delivery-mode`, {mode}),
+  uploadAssemblyUpscale: async (id: string, featureId: string, file: File) => {
+    const form=new FormData(); form.append("file",file); form.append("featureId",featureId);
+    const res=await fetch(`/api/assemblies/${id}/upscale/upload`,{method:"POST",body:form});
+    const value=await res.json();
+    if(!res.ok || value.ok === false) throw new Error(value.error?.message ?? "超分视频上传失败");
+    getCache.clear(); return value as {ok:true;upscale:AssemblyUpscaleInfo;message:string};
   },
   generateRecap: (assemblyId: string, kind: RecapKind, config?: { beatMs?: number; coverMs?: number; fadeMs?: number }) =>
     call<{ segment: RecapSegment }>("POST", `/api/assemblies/${assemblyId}/recaps/${kind}/generate`, config ?? {}),

@@ -3,6 +3,7 @@ import { statSync } from "node:fs";
 import { all, db, fromJson, get, nowIso, run, toJson, withRequestReads } from "../db.ts";
 import { getAssembly, getAssemblyRender } from "../assembly/assembly.ts";
 import { getAssemblySubtitleTrack } from "../assembly/subtitles.ts";
+import { assemblyFormalDeliveryReady } from "../assembly/upscale.ts";
 import { getShot, listShots, selectedAssets } from "../domain.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
 import { observePipelineExecution } from "./execution-metrics.ts";
@@ -47,6 +48,7 @@ function closeDeliveredChildren(pipelineId: string, isExecuting: (id: string) =>
     || state.directorRegeneration || state.directorWarnings?.some(item => ["failed", "unresolved", "regenerating"].includes(item.status))
     || !state.assemblyId || !state.masterRenderId || !state.subtitleTrackId) return [];
   const assembly = getAssembly(state.assemblyId), master = getAssemblyRender(state.masterRenderId);
+  if (!assemblyFormalDeliveryReady(state.assemblyId)) return [];
   const subtitle = getAssemblySubtitleTrack(state.assemblyId);
   const source = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=? AND episode_id=?", state.assemblyId, parent.episode_id);
   const subtitleFile = get<{ output_path: string | null }>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?", state.subtitleTrackId);

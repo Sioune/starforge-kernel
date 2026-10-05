@@ -69,7 +69,7 @@ export function taskCenterCategoryForPipeline(stage: EpisodePipeline["stage"]): 
   if (stage === "write-keyframe-prompts" || stage === "write-video-prompts") return "prompts";
   if (stage === "generate-keyframes") return "keyframes";
   if (stage === "generate-videos") return "video";
-  if (["create-assembly", "technical-trim", "director-review", "assembly-qc", "render-master", "generate-subtitles", "render-subtitles", "delivery-qc"].includes(stage)) return "assembly";
+  if (["create-assembly", "technical-trim", "director-review", "assembly-qc", "render-master", "generate-subtitles", "render-subtitles", "delivery-qc", "await-upscale"].includes(stage)) return "assembly";
   return "other";
 }
 
@@ -78,6 +78,7 @@ export function taskCenterStatusLabel(status: TaskCenterStatus): string {
     case "queued": return "排队中";
     case "running": return "执行中";
     case "paused": return "已暂停";
+    case "waiting-upload": return "待上传超分正片";
     case "attention": return "需要处理";
     case "succeeded": return "已完成";
     case "failed": return "失败";
@@ -240,8 +241,8 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
           pipeline.retryCount > 0 ? `重试 ${pipeline.retryCount}` : "",
           pipeline.skippedCount > 0 ? `已跳过 ${pipeline.skippedCount}` : "",
         ].filter(Boolean),
-        href: `#/episode/${pipeline.episodeId}`,
-        action: pipeline.status === "attention" ? "去处理" : pipeline.status === "paused" ? "查看任务" : "查看剧集",
+        href: pipeline.status === "waiting-upload" && pipeline.assemblyId ? `#/assembly/${pipeline.assemblyId}` : `#/episode/${pipeline.episodeId}`,
+        action: pipeline.status === "waiting-upload" ? "上传超分正片" : pipeline.status === "attention" ? "去处理" : pipeline.status === "paused" ? "查看任务" : "查看剧集",
         error: pipeline.error?.message ?? null,
         pinned: false,
         prioritizedAt: null,
@@ -328,13 +329,13 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
     });
   }, [distributionTasks, jobs, olderJobs, pipelines, renders, subtitleTracks]);
 
-  const activeCount = entries.filter((entry) => entry.status === "queued" || entry.status === "running" || entry.status === "paused" || entry.status === "attention").length;
+  const activeCount = entries.filter((entry) => entry.status === "queued" || entry.status === "running" || entry.status === "paused" || entry.status === "attention" || entry.status === "waiting-upload").length;
   const completedCount = entries.length - activeCount;
   const failedCount = entries.filter((entry) => entry.status === "failed" || entry.status === "attention").length;
   const succeededCount = entries.filter((entry) => entry.status === "succeeded").length;
   const tabEntries = useMemo(() => entries.filter((entry) => (
     tab === "active"
-      ? entry.status === "queued" || entry.status === "running" || entry.status === "paused" || entry.status === "attention"
+      ? entry.status === "queued" || entry.status === "running" || entry.status === "paused" || entry.status === "attention" || entry.status === "waiting-upload"
       : entry.status === "succeeded" || entry.status === "failed" || entry.status === "cancelled"
   )), [entries, tab]);
   const categoryCounts = useMemo(() => {
