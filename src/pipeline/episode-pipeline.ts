@@ -44,7 +44,7 @@ import {
 import { assemblyDirectorInputVersion, runSafeAssemblyDirector } from "../assembly/advisor.ts";
 import { assemblyRenderInputCurrent } from "../assembly/render-input-version.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "../shots/video-identity-qc.ts";
-import { getKeyframeImageQc, keyframeQcAccepted, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
+import { getKeyframeImageQc, keyframeQcAccepted, passedKeyframeReplacement, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { episodeSceneContinuityPlan, sceneRelation } from "../shots/scene-continuity.ts";
 import { inspectKeyframeReadiness } from "../shots/keyframe-readiness.ts";
 import { inspectPropContinuity, propAssetPreparationIssue, propEvidenceAuditTargets, propContinuityApproval } from "../shots/prop-continuity.ts";
@@ -218,6 +218,9 @@ type PipelineState = {
   assetPhases?: Record<string, AssetPhase>;
   assetBriefFeedback?: Record<string, string>;
   recoveryIssues?: Record<string, RecoveryIssue>;
+  /** Existing reviewed media replaced a failed selection; no new paid attempt. */
+  keyframeSelectionRecoveries?: Record<string, { previousAssetId: string; assetId: string; recoveredAt: string;
+    originalJobId: string | null; previousError: unknown }>;
   activeRecoveryKey?: string;
   propEvidenceAudits?: Record<string, { inputSignature: string; attempts: number; status: string }>;
   renderAttempts?: Partial<Record<"render-master" | "render-subtitles", number>>;
@@ -2217,11 +2220,14 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   const selected = shot && usableSelectedAsset(shot.id, "image");
   const clear = (message: string) => updatePipeline(row, { activeJobId: null,
     state: { ...clearActiveState(row, state), assetDiscovery: undefined }, message });
-  const manualFrameSupersedesDiscovery = selected && getKeyframeImageQc(selected.id)?.manualReview?.valid
+  const selectedQc = selected && getKeyframeImageQc(selected.id);
+  const acceptedFrameSupersedesDiscovery = selected && keyframeQcAccepted(selectedQc || null)
+    && (selectedQc?.manualReview?.valid || (!pending.proposal && !pending.reconciliation && !pending.appearance
+      && !pending.input.formal && listShotAssetRefs(shot!.id).every(ref => ref.ready)))
     && ["write-keyframe-prompts", "generate-keyframes"].includes(row.stage);
-  if (!shot || manualFrameSupersedesDiscovery) {
+  if (!shot || acceptedFrameSupersedesDiscovery) {
     if (row.active_job_id) cancelQueuedJob(row.active_job_id);
-    clear("缺资产分析已被删除分镜或人工优选替代，旧结果不再写入"); return;
+    clear("已有通过质检的优选图或分镜已删除；旧生图前分析不再阻挡现有成果，原报告保留，下游仍核验挂载资产"); return;
   }
   const currentInput = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
     pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
@@ -6286,6 +6292,45 @@ async function reconnectAutomaticDependencies(yieldIfBusy: () => Promise<void> |
   }
 }
 
+/** Recover existing passed candidates before waking an obsolete image checkpoint.
+ * Only unattended production can replace a failed selection; never resume a
+ * user's pause/cancellation or detach running/submitted work. */
+async function reconcilePassedKeyframeSelections(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
+  for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    const config = pipelineConfig(parent);
+    if (config.executionMode !== "end-to-end" || config.runScope !== "production" || config.autoReviewEnabled === false) continue;
+    const children = shotRows(parent);
+    for (const row of children.length ? children : [parent]) {
+      await yieldIfBusy();
+      if (!["running", "attention"].includes(row.status) || row.run_id !== parent.run_id || pipelineLaneById.has(row.id)
+        || !["generate-keyframes", "generate-videos"].includes(row.stage)
+        || (children.length && !shotResumeScopeAllows(pipelineState(parent), parent.run_id, row.id))) continue;
+      const state = pipelineState(row), pending = state.assetDiscovery;
+      if (state.assetRepair || state.keyframeRemediationJob || pending?.proposal || pending?.reconciliation || pending?.appearance
+        || pending?.input.formal) continue;
+      const active = row.active_job_id ? getJobExecution(row.active_job_id) : undefined;
+      if (row.active_job_id && (!active || ["queued", "running", "cancelled"].includes(active.job.status)
+        || active.job.capability === "video")) continue;
+      for (const shot of pipelineShots(row)) {
+        if (state.propContinuityBlocks?.[shot.id] || requiresAssetCorrection(state.keyframeBlocks?.[shot.id]?.repairEvidence)
+          || Object.values(state.skippedTasks ?? {}).some(task => task.targetId === shot.id)
+          || usableSelectedAsset(shot.id, "video") || hasInFlightKeyframeWork(shot.id) || existingVideoJob(shot.id)
+          || submittedJimengJobWithoutVideo(shot.id)) continue;
+        const replacement = passedKeyframeReplacement(shot.id), previous = selectedAssets(shot.id, "image");
+        if (!replacement || !previous || !selectAsset(shot.id, replacement.id)) continue;
+        const next = { ...state }; delete next.blockedInputSignature; delete next.activeRecoveryKey;
+        updatePipeline(row, { status: "running", error: null, state: { ...next, keyframeSelectionRecoveries: { ...state.keyframeSelectionRecoveries,
+          [replacement.id]: { previousAssetId: previous.id, assetId: replacement.id, recoveredAt: nowIso(),
+            originalJobId: row.active_job_id, previousError: fromJson(row.error_json, null) } } },
+          message: `${shot.code} 已采用当前分镜质检通过的现有候选 ${replacement.id}，替换失败优选；原报告与修复次数保留，没有重复生图` });
+        if (children.length && parent.status === "attention") updatePipeline(parent, { status: "running", error: null,
+          message: "已有有效质检候选已恢复优选，继续原单镜检查点；其余阻断仍隔离" });
+        break;
+      }
+    }
+  }
+}
+
 async function reconcileScopedDependencyResolutions(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
     if (pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production") continue;
@@ -6322,6 +6367,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
   await reconcileScopedDependencyResolutions(yieldIfBusy);
+  await reconcilePassedKeyframeSelections(yieldIfBusy);
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention' AND json_extract(state_json,'$.shotSchedulerVersion')=1")) {
     const repaired = shotRows(parent).some((child) => {

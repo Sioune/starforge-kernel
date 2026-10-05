@@ -346,12 +346,12 @@ export function getKeyframeImageQc(assetId: string): KeyframeImageQc | null {
   return row ? publicQc(row) : null;
 }
 
-/** 最近一次已完成的画面自检；通过的新候选会覆盖旧候选的问题，失效报告不用于返工。 */
+/** 当前优选是下游依据；没有可用优选时才取最近候选，失效报告不用于返工。 */
 export function latestKeyframeImageQcForPrompt(shotId: string): KeyframeImageQc | null {
   const preferred = get<{ id: string }>("SELECT id FROM assets WHERE shot_id=? AND kind='image' AND selected=1", shotId);
   const preferredQc = preferred ? getKeyframeImageQc(preferred.id) : null;
-  // 人工明确采纳的优选图就是当前依据，晚到的其他候选失败报告不能推翻它。
-  if (preferredQc?.manualReview?.valid) return preferredQc;
+  // 有效优选图就是当前依据，晚到的其他候选失败报告不能推翻它。
+  if (keyframeQcAccepted(preferredQc)) return preferredQc;
   const row = get<QcRow>(
     `SELECT q.* FROM keyframe_image_qc q
      JOIN assets a ON a.id=q.asset_id AND a.shot_id=q.shot_id AND a.kind='image'
@@ -360,6 +360,32 @@ export function latestKeyframeImageQcForPrompt(shotId: string): KeyframeImageQc 
     shotId,
   );
   return row ? publicQc(row) : null;
+}
+
+/** Read only: an already reviewed replacement for a failed selected frame.
+ * Current image/plot/reference signatures, original successful receipt and human
+ * rejection decisions must all agree. This does not approve or generate media. */
+export function passedKeyframeReplacement(shotId: string): Asset | undefined {
+  const current = get<{ id: string; created_at: string }>(
+    "SELECT id,created_at FROM assets WHERE shot_id=? AND kind='image' AND selected=1", shotId);
+  if (!current) return;
+  const currentQc = getKeyframeImageQc(current.id);
+  if (!currentQc || keyframeQcAccepted(currentQc) || !["failed", "error"].includes(currentQc.status)
+    || currentQc.manualReview?.signature === currentQc.reviewSignature
+    || listRejections("shot", shotId).some(rejection => !rejection.resolved)
+    || listShotAssetRefs(shotId).some(ref => !ref.ready)) return;
+  for (const row of all<{ id: string }>(`SELECT a.id FROM assets a JOIN jobs j ON j.id=a.job_id
+    WHERE a.shot_id=? AND a.kind='image' AND a.selected=0 AND a.created_at>? AND j.status='succeeded'
+      AND j.target_type='shot' AND j.target_id=a.shot_id AND j.capability='image'
+      AND json_extract(j.output_json,'$.assetId')=a.id
+    ORDER BY a.created_at DESC,a.id DESC`, shotId, current.created_at)) {
+    const asset = getAsset(row.id), qc = getKeyframeImageQc(row.id);
+    if (!asset?.path || !existsSync(asset.path) || !qc || !["passed", "warning"].includes(qc.status)
+      || qc.report?.version !== "keyframe-image-qc-v3" || qc.report.reviewContractVersion !== REVIEW_CONTRACT_VERSION
+      || qc.report.continuitySignature !== qc.reviewSignature
+      || qc.manualReview?.signature === qc.reviewSignature) continue;
+    return asset;
+  }
 }
 
 export function keyframeContinuitySignature(shotId: string, assetId: string): string | null {

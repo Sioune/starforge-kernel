@@ -656,7 +656,7 @@ export function JobRow({ job }: { job: Job }) {
 export function AssetCard({
   asset, onPick, rejectedReason, onReject, onUnreject, onIdentityQc, identityQcAllowed = true, identityQcBusy = false,
   onKeyframeQc, keyframeQcBusy = false, onDelete, deleteBusy = false,
-  onManualReview,
+  onManualReview, manualReviewRequest,
 }: {
   asset: Asset;
   onPick: () => void;
@@ -670,6 +670,7 @@ export function AssetCard({
   keyframeQcBusy?: boolean;
   onDelete?: () => void;
   deleteBusy?: boolean;
+  manualReviewRequest?: number;
   onManualReview?: (body: { decision: "approve" | "revoke"; reason: string; confirmed: boolean; expectedSignature: string }) => Promise<void>;
 }) {
   const [viewing, setViewing] = useState(false);
@@ -688,6 +689,9 @@ export function AssetCard({
     setManualSignature(asset.keyframeQc?.reviewSignature ?? "");
   };
   useEffect(() => {
+    if (manualReviewRequest && onManualReview && keyframeBlocked) beginManual("approve");
+  }, [manualReviewRequest]);
+  useEffect(() => {
     if (!manualDecision || viewing) return;
     const onEscape = (event: KeyboardEvent) => { if (event.key === "Escape" && !manualBusy) setManualDecision(null); };
     window.addEventListener("keydown", onEscape);
@@ -704,7 +708,7 @@ export function AssetCard({
   };
   return (
     <>
-      <div className={`asset${asset.selected ? " selected" : ""}${asset.kind === "image" ? " clickable" : ""}`}>
+      <div id={`keyframe-asset-${asset.id}`} className={`asset${asset.selected ? " selected" : ""}${asset.kind === "image" ? " clickable" : ""}`}>
         {asset.kind === "video"
           ? <video
               src={url}

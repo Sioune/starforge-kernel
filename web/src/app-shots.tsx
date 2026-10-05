@@ -1,6 +1,7 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
 import { resumePromptResult } from "./prompt-result-tracking.ts";
+import { keyframeSelectionState } from "./keyframe-selection-state.ts";
 import { startPolling } from "./polling.ts";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
@@ -29,6 +30,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const [promptSaveNote, setPromptSaveNote] = useState("");
   const [keyframeError, setKeyframeError] = useState("");
   const [videoError, setVideoError] = useState("");
+  const [manualKeyframeRequest, setManualKeyframeRequest] = useState<{ assetId: string; nonce: number } | null>(null);
   const [videoAuditRetryJobId, setVideoAuditRetryJobId] = useState("");
   const [keyframeAssetError, setKeyframeAssetError] = useState("");
   const [keyframeAssetNote, setKeyframeAssetNote] = useState("");
@@ -882,7 +884,9 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       video: assets.filter((a) => a.kind === "video"),
     };
   }, [data]);
-  const preferredKeyframe = data?.assets.find((a) => a.kind === "image" && a.selected);
+  const keyframeSelection = keyframeSelectionState(data?.assets ?? [], new Set(
+    (data?.rejections ?? []).filter(r => !r.resolved && r.assetId).map(r => r.assetId!)));
+  const preferredKeyframe = keyframeSelection.selected;
   const preferredVideo = data?.assets.find((a) => a.kind === "video" && a.selected);
   // 后端只接受「不早于本次即梦任务」的优选视频；提前做同样的判断，
   // 避免用户点了必然被拒的结案按钮（历史优选视频早于本次任务时提示重传）。
@@ -1398,7 +1402,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
               {selectedJimengVideoModel === "Seedance 2.5 (样片模式)" && <small>本次只生成 480P 样片；满意后请在即梦另行出高清版。</small>}
             </label>
           )}
-          <button className="primary" disabled={busyKind !== "" || !videoPrompt.trim() || !preferredKeyframe || videoReferenceBlocked || (videoUsesJimeng && jimengTaskActive) || (remediationNeedsVideoRewrite && remediationBlocksKeyframe)}
+          <button className="primary" disabled={busyKind !== "" || !videoPrompt.trim() || !preferredKeyframe || keyframeSelection.blocked || videoReferenceBlocked || (videoUsesJimeng && jimengTaskActive) || (remediationNeedsVideoRewrite && remediationBlocksKeyframe)}
             onClick={() => void generate("video", videoPrompt, {
               aspectRatio: data?.dramaAspect ?? "3:4",
               durationSeconds: Math.round((data?.shot.durationMs ?? 5000) / 1000),
@@ -1548,6 +1552,25 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           </div>
         )}
         {videoWriteNote && <div className="prompt-write-note">{videoWriteNote}</div>}
+        {preferredKeyframe && <div className="card" aria-label="当前视频关键帧参考" style={{ marginTop: 12 }}>
+          <strong>当前视频引用：{preferredKeyframe.id} · {new Date(preferredKeyframe.createdAt).toLocaleString()}</strong>
+          <p className="hint">{keyframeSelection.blocked
+            ? "当前优选图尚未通过有效质检，视频提交被拦截。其他候选通过后，仍需设为优选才能用于视频。"
+            : "下游使用此优选图；其他候选的质检结论不会替代这张图。"}</p>
+          <p className="hint">{preferredKeyframe.keyframeQc?.manualReview?.valid ? "人工复核已采纳；" : ""}
+            {preferredKeyframe.keyframeQc?.error?.message || preferredKeyframe.keyframeQc?.report?.summary || "此图暂无自动质检记录"}</p>
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <button className="ghost" onClick={() => document.getElementById(`keyframe-asset-${preferredKeyframe.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}>查看当前图和质检</button>
+            {keyframeSelection.blocked && <>
+              <button className="ghost" disabled={Boolean(keyframeQcBusy)} onClick={() => void runKeyframeQc(preferredKeyframe)}>重新质检当前图</button>
+              <button className="primary" disabled={activeRejectionByAsset.has(preferredKeyframe.id)}
+                onClick={() => setManualKeyframeRequest({ assetId: preferredKeyframe.id, nonce: Date.now() })}>人工复核当前优选图</button>
+            </>}
+            {keyframeSelection.blocked && keyframeSelection.alternatives.map(asset => <button key={asset.id} className="primary"
+              disabled={busyKind !== ""} onClick={() => void pick(asset)}>采用通过候选 · {new Date(asset.createdAt).toLocaleTimeString()} · {asset.id}</button>)}
+          </div>
+          {keyframeSelection.blocked && keyframeSelection.alternatives.length > 0 && <p className="hint">已有 {keyframeSelection.alternatives.length} 张通过候选，无需重新生图。换图后视频文字须按新图复审，自动模式会继续原检查点。</p>}
+        </div>}
         <ErrorLine text={videoError} />
         {pendingPromptResult?.target === "video" && <button disabled={Boolean(busyKind)} onClick={() => {
           setCodexPromptJob(resumePromptResult(pendingPromptResult, draftFence));
@@ -1722,6 +1745,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
               onPick={() => void pick(a)}
               onKeyframeQc={() => void runKeyframeQc(a)}
               keyframeQcBusy={keyframeQcBusy === a.id}
+              manualReviewRequest={manualKeyframeRequest?.assetId === a.id ? manualKeyframeRequest.nonce : undefined}
               onManualReview={async (body) => {
                 setKeyframeAssetError("");
                 const result = await api.reviewKeyframeManually(shotId, a.id, body);

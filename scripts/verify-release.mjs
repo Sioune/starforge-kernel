@@ -63,6 +63,7 @@ run(process.execPath, [
   "--test-concurrency=2",
   "web/src/task-result-read.test.ts",
   "web/src/task-job-snapshots.test.ts",
+  "web/src/keyframe-selection-state.test.ts",
   "web/src/prompt-result-tracking.test.ts",
   "scripts/release-source-fingerprint.test.mjs",
   "scripts/service-supervisor.test.mjs",

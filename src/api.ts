@@ -4578,7 +4578,7 @@ api.post("/shots/:id/generate", async (c) => {
     const qc = getKeyframeImageQc(preferredKeyframe.id);
     if (qc && ["stale", "failed", "error"].includes(qc.status) && !keyframeQcAccepted(qc)) {
       return fail(c as never, 409, "KEYFRAME_CONTINUITY_BLOCKED",
-        `优选关键帧的跨镜质检${qc.status === "stale" ? "已过期" : "未通过"}：${qc.error?.message ?? qc.report?.summary ?? "请重新质检"}`);
+        `当前优选关键帧 ${preferredKeyframe.id} 的跨镜质检${qc.status === "stale" ? "已过期" : "未通过"}：${qc.error?.message ?? qc.report?.summary ?? "请重新质检"}。其他候选通过不等于当前优选通过；请在「生视频」的当前参考图入口优选通过候选、重新质检或人工复核后继续。`);
     }
   }
   if (preferredKeyframe && !matchesAspect(preferredKeyframe.width, preferredKeyframe.height, dramaAspect)) {
