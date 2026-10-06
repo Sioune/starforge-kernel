@@ -196,6 +196,7 @@ run(process.execPath, [
   "src/pipeline/execution-metrics.test.ts",
   "src/pipeline/manual-interventions.test.ts",
   "src/pipeline/review-technical-recovery.test.ts",
+  "src/pipeline/completed-keyframe-dependency.test.ts",
   "src/pipeline/reliability-stage-a.test.ts",
   "src/pipeline/shot-scheduler.test.ts",
   "src/pipeline/shot-checkpoint-resume.test.ts",

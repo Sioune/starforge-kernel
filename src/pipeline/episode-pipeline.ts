@@ -210,6 +210,7 @@ type PipelineState = {
   /** The signature that actually failed, not a new attempt budget on every scheduler tick. */
   blockedInputSignature?: string;
   dependencyWait?: { shotId: string; reason: string };
+  dependencyReviews?: Record<string, { shotId: string; assetId: string; inputSignature?: string; status: string; checkedAt: string }>;
   videoPromptRepairs?: Record<string, { sourceSignature: string; attempts: number; feedback: string }>;
   videoPromptWorkflows?: Record<string, { id: string; jobId?: string; phase: "writing" | "audit" | "saving" }>;
   /** Read-only legacy cooldown; new failures use recoveryIssues, never this exhausted budget. */
@@ -621,6 +622,9 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     if (pipelineLaneById.has(current.id)) continue;
     // A result/input change is not authorization to revive a cancelled checkpoint.
     if (current.status === "cancelled") continue;
+    // Explicit single-shot pauses remain stopped. The separate, configured
+    // keyframe-review gate may still be released by its confirmed approval.
+    if (current.status === "paused" && current.stage !== "keyframe-review") continue;
     const childState = pipelineState(current);
     const frontier = shotFrontier(parent, shot, childState);
     const signature = current.status === "attention" ? shotCheckpointSignature(shot) : undefined;
@@ -698,7 +702,8 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
       message: `阶段一完成：${shots.length} 镜关键帧成果已备齐；请人工确认全部优选后继续，尚未开始新的生视频。` });
   } else {
     const independent = active.filter((child) => child.stage !== "generate-keyframes" || Boolean(child.active_job_id)
-      || !shotDependencyWait(child.stage, withReadContext(() => sceneRelation(child.scope_shot_id!)), false));
+      || !shotDependencyWait(child.stage, withReadContext(() => sceneRelation(child.scope_shot_id!)), false)
+      || Boolean(completedKeyframeDependency(child)));
     const dependencyWaiting = active.length - independent.length;
     const allBlocked = (blocked.length > 0 || cancelled.length > 0) && !independent.length;
     const stage = incomplete.map((child) => child.stage).sort((a, b) => BASE_PROGRESS[a] - BASE_PROGRESS[b])[0];
@@ -3386,6 +3391,63 @@ async function tickPromptStage(
   });
 }
 
+/** A completed video does not retire its Last-frame quality dependency. Review
+ * under the waiting child's lane/owner, without reopening or regenerating the
+ * completed source. Only the original, authorized production run may do this. */
+function completedKeyframeDependency(row: PipelineRow) {
+  if (!row.scope_shot_id || row.stage !== "generate-keyframes" || row.active_job_id) return;
+  const relation = sceneRelation(row.scope_shot_id);
+  if (relation?.mode !== "continuous" || relation.ready || !relation.previousShotId) return;
+  const source = get<PipelineRow>(`SELECT * FROM episode_shot_pipelines
+    WHERE parent_pipeline_id=? AND run_id=? AND scope_shot_id=?`, row.parent_pipeline_id!, row.run_id, relation.previousShotId);
+  const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id!);
+  if (!parent || parent.status !== "running" || parent.run_id !== row.run_id
+    || pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production"
+    || !source || source.status !== "completed" || source.active_job_id || pipelineLaneById.has(source.id)
+    || !shotResumeScopeAllows(pipelineState(parent), row.run_id, source.id)) return;
+  const image = selectedAssets(source.scope_shot_id!, "image");
+  return { shotId: source.scope_shot_id!, image, qc: image ? getKeyframeImageQc(image.id) : null, reason: relation.reason };
+}
+
+async function reviewCompletedKeyframeDependency(row: PipelineRow, config: EpisodePipelineConfig): Promise<boolean> {
+  const dependency = completedKeyframeDependency(row);
+  if (!dependency) return false;
+  const { shotId, image, qc } = dependency;
+  const source = getShot(shotId)!;
+  const block = (message: string) => new PipelineApiError("KEYFRAME_DEPENDENCY_REVIEW_BLOCKED",
+    `${source.code} 已完成视频，但后镜所需原关键帧仍不可用：${message}；原视频与本镜检查点保留`, false);
+  if (!image || !existsSync(image.path)) throw block(dependency.reason);
+  if (qc?.manualReview?.decision === "revoke" && qc.manualReview.signature === qc.reviewSignature
+    || listRejections("shot", shotId).some(rejection => !rejection.resolved)) throw block("存在未解除的人工驳回，请在前镜候选中处理");
+  if (qc?.status === "failed") throw block(qc.report?.summary ?? "原关键帧质检未通过，请在前镜候选中处理");
+  if (qc?.status === "error" && qc.error?.retryable === false) throw block(qc.error.message);
+  const profileId = config.autoReviewEnabled !== false ? reviewProfileFor(config, true) : undefined;
+  if (!profileId) throw block("没有启用可用的图片复审通道，请配置审核或人工复核前镜");
+  const record = { shotId, assetId: image.id, inputSignature: qc?.reviewSignature, status: "running", checkedAt: nowIso() };
+  const state = pipelineState(row);
+  updatePipeline(row, { state: { ...state, activeAction: "dependency-keyframe-review", activeTargetId: shotId,
+    dependencyReviews: { ...state.dependencyReviews, [image.id]: record } },
+    message: `正在自动复审前镜 ${source.code} 原优选图，解除 Last 承接等待；保留已完成视频，不重复生图` });
+  const reviewed = await runKeyframeImageQc(shotId, image.id, { profileId,
+    force: Boolean(qc?.report && qc.report.version !== "keyframe-image-qc-v3") });
+  const current = reloadPipeline(row);
+  if (!current || current.status !== "running" || current.run_id !== row.run_id) return true;
+  const fresh = pipelineState(current);
+  updatePipeline(current, { state: { ...fresh, dependencyReviews: { ...fresh.dependencyReviews,
+    [image.id]: { ...record, status: reviewed.status, checkedAt: nowIso() } } } });
+  if (reviewed.status === "running" || reviewed.status === "pending") return true;
+  if (!keyframeQcAccepted(reviewed)) {
+    if (reviewed.status === "error" || reviewed.status === "stale") throw new PipelineApiError(
+      reviewed.error?.code ?? "KEYFRAME_IMAGE_QC_ERROR", `${source.code} 原图复审暂未完成：${reviewed.error?.message ?? "审核依据变化"}`,
+      reviewed.error?.retryable ?? true);
+    throw block(reviewed.report?.summary ?? "原图复审未通过，请在前镜候选中处理");
+  }
+  const latest = reloadPipeline(current);
+  if (latest?.status === "running") updatePipeline(latest, { state: clearActiveState(latest, pipelineState(latest)), error: null,
+    message: `${source.code} 原优选图复审通过，下一检查点继续本镜 Last 承接；没有重置生成预算` });
+  return true;
+}
+
 async function tickGenerationStage(
   baseUrl: string,
   row: PipelineRow,
@@ -3394,6 +3456,7 @@ async function tickGenerationStage(
 ): Promise<void> {
   const shots = pipelineShots(row);
   const state = pipelineState(row);
+  if (capability === "image" && await reviewCompletedKeyframeDependency(row, config)) return;
   // Reconcile recovered media BEFORE pre-submission checks. Lost pointers / late callbacks
   // must not turn a completed paid task into attention, another submission, or a skipped shot.
   if (capability === "image" && state.resumedSelectedKeyframe && !row.active_job_id) {
@@ -6692,7 +6755,10 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
       if (dependency) {
         if (JSON.stringify(state.dependencyWait) !== JSON.stringify(dependency)) updatePipeline(row, {
           state: { ...state, dependencyWait: dependency }, message: `等待前镜 Last：${dependency.reason}；本镜未失败，不占用生成通道` });
-        continue;
+        // An upstream video may already be complete while its selected image QC
+        // has expired. It has no ordinary worker left; the waiting child owns
+        // the original-image reinspection (and normal technical backoff).
+        if (!completedKeyframeDependency(row)) continue;
       }
       if (state.dependencyWait) { delete state.dependencyWait; updatePipeline(row, { state }); }
     }
