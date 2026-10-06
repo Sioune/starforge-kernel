@@ -12,6 +12,35 @@ const { db } = await import("../../db.ts");
 const { resumeJimengBrowserTask, claimJimengBrowserTask, releaseJimengBrowserTask } = await import('./jimeng-browser.ts');
 const { canResumeJimengPreparation } = await import('../../shared/jimeng-recovery.ts');
 
+test('参考面板点击超时有原任务显式续接入口；同版本只续接一次，付费及人工裁决不重投', async()=>{
+ const id='job_upload_resume';
+ const previous=process.env.KERNEL_JIMENG_AUTO_TAKEOVER;process.env.KERNEL_JIMENG_AUTO_TAKEOVER='1';
+ try{await jimengBrowserAdapter.submit!({profile:{id:'video-jimeng-browser',label:'隔离',capability:'video',adapter:'jimeng-browser',enabled:true,priority:1,config:{model:'Seedance 2.5 (样片模式)'},transfer:{dataClasses:['prompt'],payloadShape:'multipart'},features:{}},jobId:id,dataDir:testDataDir,fetch,signal:new AbortController().signal,log:()=>{}},{prompt:'保留的原视频提示词',referenceImages:[]});}
+ finally{if(previous===undefined)delete process.env.KERNEL_JIMENG_AUTO_TAKEOVER;else process.env.KERNEL_JIMENG_AUTO_TAKEOVER=previous;}
+ assignJimengWorkerSlot(id,'A');
+ for(let i=0;i<3;i++){
+  updateJimengBrowserTask(id,{state:'blocked_interference'});
+  const claim=claimJimengBrowserTask(id,'isolated-upload',300,'A');assert.equal(claim.ok,true);
+  if(claim.ok)releaseJimengBrowserTask(id,claim.leaseToken);
+ }
+ const error='提交前准备失败：locator.click: Timeout 5000ms exceeded.\nCall log:\n - waiting for locator(\'[data-content-generator-references="true"]:visible\').locator(\'[class*="expand-entry-"]\')\n。已用尽自动恢复次数';
+ const blocked=updateJimengBrowserTask(id,{state:'awaiting_manual',error})!;
+ assert.equal(canResumeJimengPreparation(blocked),true);
+ for(const patch of [{submissionAttempt:{}},{submittedAt:'2026-10-06'},{boundRecord:{}},{confirmationDecision:'manual_required'},{state:'paused'},{state:'cancelled'},{error:'提交前准备失败：locator.click: Timeout 5000ms exceeded. 生成提交按钮'},{error:error.replace('expand-entry-','submit-button-')},{error:'提交前准备失败：平台审核拒绝'}])
+  assert.equal(canResumeJimengPreparation({...blocked,...patch}),false);
+ const profile={id:'video-jimeng-browser',label:'隔离',adapter:'jimeng-browser',capability:'video'};
+ db.prepare("INSERT INTO jobs(id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,remote_task_id,created_at) VALUES (?,'video','video-jimeng-browser',?,'shot','fixture-shot',?,'running',?,?)").run(id,JSON.stringify(profile),JSON.stringify({prompt:blocked.prompt}),id,new Date().toISOString());
+ const count=Number((db.prepare('SELECT COUNT(*) AS n FROM jobs').get() as {n:number}).n);
+ const {api}=await import('../../api.ts');
+ const post=()=>api.request(`/browser-automation/jimeng/tasks/${id}/resume`,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({expectedUpdatedAt:blocked.updatedAt})});
+ assert.equal((await post()).status,202);assert.equal((await post()).status,409);
+ const restored=getJimengBrowserTask(id)!;
+ assert.equal(restored.state,'awaiting_browser');assert.equal(restored.workerSlot,'A');assert.equal(restored.promptSha256,blocked.promptSha256);
+ assert.deepEqual(restored.referenceImages,blocked.referenceImages);assert.equal(restored.submissionAttempt,undefined);
+ assert.deepEqual(restored.automation.preparationResumes?.map(r=>[r.previousAttempts,r.previousError]),[[3,error]]);
+ assert.equal(Number((db.prepare('SELECT COUNT(*) AS n FROM jobs').get() as {n:number}).n),count);
+});
+
 test('创作入口技术拦停仅显式按原版本恢复；付费、风控、人工裁决和旧请求均不复活', async()=>{
  const id='job_preparation_resume';
  const previous=process.env.KERNEL_JIMENG_AUTO_TAKEOVER;process.env.KERNEL_JIMENG_AUTO_TAKEOVER='1';
