@@ -1001,7 +1001,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
         {!running && assemblyReady && (
           <button className="primary" disabled={busy !== ""} onClick={() => void startAssembly()}>{busy === "assembly" ? "正在启动总装…" : pipeline?.finalComplete ? "按最新内容重新自动总装" : "启动独立总装自动化"}</button>
         )}
-        <span className="hint">{automationMode === "deepseek" ? "DeepSeek 模式：文本/API 通道，不具备图片视觉审核的环节会留到质量闸门人工确认，不会回退到 Codex。" : ""}总装固定包含：最新优选视频同步 · 回顾/预告 · BGM 自动压低 · 首次人物标记 · 母版与字幕成片</span>
+        <span className="hint">{automationMode === "deepseek" ? "DeepSeek 模式：文本/API 通道，不具备图片视觉审核的环节会留到质量闸门人工确认，不会回退到 Codex。" : ""}总装默认包含：最新优选视频同步 · 下集预告（前情回顾默认关闭） · BGM 自动压低 · 首次人物标记 · 母版与字幕成片</span>
       </div>
       {pipeline && !running && (
         <div className="pipeline-resume-audit">

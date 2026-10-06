@@ -4480,7 +4480,7 @@ async function tickAssemblyQc(row: PipelineRow): Promise<void> {
   advance(
     latest,
     "assembly-package",
-    `总装 QC 通过${warnings ? `（${warnings} 项警告已记录）` : ""}；开始生成前情回顾、下集预告、BGM 与人物首次出场包装`,
+    `总装 QC 通过${warnings ? `（${warnings} 项警告已记录）` : ""}；开始按勾选生成片头片尾、BGM 与人物首次出场包装`,
     state,
   );
 }
