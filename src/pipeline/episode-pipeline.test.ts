@@ -505,7 +505,7 @@ test("独立总装按最新优选视频反复启动，并锁定为 assembly scop
   const pipeline = startAssemblyAutomation(episode.id);
   assert.equal(pipeline?.stage, "create-assembly");
   assert.equal(pipeline?.config.runScope, "assembly");
-  assert.equal(pipeline?.config.includeRecap, true);
+  assert.equal(pipeline?.config.includeRecap, false);
   assert.equal(pipeline?.config.includePreview, true);
   assert.equal(pipeline?.config.includeBgm, true);
   assert.equal(pipeline?.config.includeCharacterLabels, true);
