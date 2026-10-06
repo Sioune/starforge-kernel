@@ -33,7 +33,7 @@ export function videoCandidateIssue(shot: Shot, assetId: string, jobId?: string)
 }
 
 /** Reconnect even after losing active_job_id. Never choose arbitrary uploaded candidates. */
-export function existingVideoJob(shotId: string): string | undefined {
+export function existingVideoJob(shotId: string, supersededCompletedJobId?: string): string | undefined {
   const latest = get<JobRecord>(
     `SELECT * FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video'
       AND NOT (status='cancelled' AND COALESCE(json_extract(error_json,'$.code'),'')='PIPELINE_CONFIG_SUPERSEDED')
@@ -41,6 +41,7 @@ export function existingVideoJob(shotId: string): string | undefined {
     shotId,
   );
   if (!latest) return undefined;
+  if (latest.id === supersededCompletedJobId && latest.status === "succeeded") return undefined;
   // A user's cancellation must not resurrect an earlier candidate/submission.
   if (latest.status === "cancelled") return latest.id;
   if (["queued", "running", "succeeded"].includes(latest.status)

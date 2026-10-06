@@ -9,11 +9,14 @@ process.env.KERNEL_DATA_DIR = directory;
 const { db, get, run, toJson } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, selectAsset, selectedAssets, updateShot } = await import("../domain.ts");
 const { getAdapter } = await import("../providers/adapters/index.ts");
+const { createJob, getJobExecution } = await import("../engine/runner.ts");
+const { newKeyframeRound, recordKeyframeGeneration, recordKeyframeQc, canReplanKeyframe } = await import("./keyframe-round.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
 const { getKeyframeImageQc, runKeyframeImageQc, reviewKeyframeManually } = await import("../shots/keyframe-image-qc.ts");
 const { sceneRelation } = await import("../shots/scene-continuity.ts");
 const { startEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, getEpisodePipeline,
   pauseEpisodePipeline, cancelEpisodePipeline } = await import("./episode-pipeline.ts");
+const { keyframeInputSignature } = await import("./episode-pipeline.ts");
 seedProfilesIfEmpty();
 const adapter = getAdapter("codex-agent")!, original = adapter.run;
 const answer = () => ({ ok: true as const, output: { kind: "text" as const, text: toJson({ overall: "pass", score: 95,
@@ -157,4 +160,87 @@ test("暂停及取消的前镜不被等待镜复审或复活", async () => {
     assert.equal(selectedAssets(f.shots[0].id, "video")?.id, f.video.id);
     run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", f.episode.id);
   }
+});
+
+async function failedPaidSource(legacy = false, exhausted = false) {
+  const f = await fixture(); adapter.run = async () => answer();
+  await runKeyframeImageQc(f.shots[0].id, f.image.id);
+  const image = createJob({ capability: "image", targetType: "shot", targetId: f.shots[0].id,
+    profileId: "image-codex-local", request: { prompt: boundary, options: { keyframeSourceSignature: keyframeInputSignature(f.shots[0]) } } });
+  const video = createJob({ capability: "video", targetType: "shot", targetId: f.shots[0].id,
+    profileId: "video-jimeng-browser", request: { prompt: boundary } });
+  assert.ok(image.ok); assert.ok(video.ok);
+  for (const [jobId, assetId] of [[image.job.id, f.image.id], [video.job.id, f.video.id]]) {
+    run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "file", assetId }), jobId);
+    run("UPDATE assets SET job_id=? WHERE id=?", jobId, assetId);
+  }
+  const qc = getKeyframeImageQc(f.image.id)!;
+  run("UPDATE keyframe_image_qc SET status='failed',report_json=? WHERE asset_id=?", toJson({ ...qc.report,
+    overall: "fail", summary: "候选背景与确认锚点冲突", hardIssues: ["候选舱室错误"], findings: [{
+      ruleId: "CONTINUITY", applicability: "applicable", condition: "确认舱室空间结构", severity: "error", message: "候选舱室错误",
+      evidence: [{ sourceId: "image:1", location: "右下 Last", observation: "候选圆形墙体与确认矩形舱室矛盾" }],
+      expected: "保持确认的矩形舱室", repair: { action: "correct-asset", instruction: "保留正式锚点，纠正候选背景为矩形舱室" },
+    }] }), f.image.id);
+  let round = recordKeyframeQc(recordKeyframeGeneration(newKeyframeRound(`round-${f.shots[0].id}`, new Date().toISOString(), 0),
+    image.job.id, keyframeInputSignature(f.shots[0])), image.job.id, f.image.id, "warning");
+  if (exhausted) round = recordKeyframeGeneration(round, "already-owned-second-image", "second-signature");
+  run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson({
+    ...(!legacy ? { keyframeRounds: { [f.shots[0].id]: [round] } } : {}),
+    keyframeRemediationAttempts: { [f.shots[0].id]: { inputSignature: keyframeInputSignature(f.shots[0]), attempts: 1 } },
+  }), f.episode.id);
+  return { ...f, imageJobId: image.job.id, videoJobId: video.job.id };
+}
+
+for (const legacy of [false, true]) test(`真实前镜内容失败自动接原修复链路：${legacy ? "旧版回执" : "当前轮"}保留预算及原视频`, async () => {
+  const f = await failedPaidSource(legacy);
+  adapter.run = async () => { assert.fail("a current genuine failure is repaired, not repeatedly reviewed into approval"); };
+  await step();
+  const source = child(f.shots[0].id);
+  assert.equal(source.status, "running"); assert.equal(source.stage, "generate-keyframes");
+  assert.equal(source.state.dependencyKeyframeRepair.sourceVideoJobId, f.videoJobId);
+  assert.equal(source.state.keyframeRemediationAttempts[f.shots[0].id].attempts, 1);
+  const round = source.state.keyframeRounds[f.shots[0].id].at(-1);
+  assert.equal(round.generations.length, 1); assert.equal(round.generations[0].jobId, f.imageJobId);
+  assert.equal(round.generations[0].qc, "failed");
+  if (legacy) { assert.equal(round.replanBaseline, 0); assert.equal(round.replanLimit, 2); assert.equal(canReplanKeyframe(round, 2), false); }
+  assert.equal(getEpisodePipeline(f.episode.id)?.counts.videos, 0, "retained invalid video is not counted as repaired");
+  assert.equal(getEpisodePipeline(f.episode.id, true)?.counts.videos, 0);
+  assert.equal(selectedAssets(f.shots[0].id, "video")?.id, f.video.id, "original file/selection remains available as fallback");
+  await step();
+  const working = child(f.shots[0].id);
+  assert.ok(working.state.assetDiscovery && working.active_job_id, "canonical-background correction enters actual existing analysis workflow");
+  assert.equal(getJobExecution(working.active_job_id)?.job.capability, "text");
+  assert.equal((getJobExecution(working.active_job_id)?.request.options?.pipelineOwner as { shotNodeId?: string } | undefined)?.shotNodeId, working.id);
+  assert.equal(getJobExecution(f.videoJobId)?.job.status, "succeeded");
+  assert.equal(child(f.shots[1].id).state.dependencyWait.shotId, f.shots[0].id);
+
+  // Actual corrected candidate/result are supplied by the fixture. Verify the
+  // pipeline adopts them and never mistakes the original completed job for them.
+  adapter.run = async () => answer();
+  const fixed = createShotAsset({ dramaId: f.episode.dramaId, shotId: f.shots[0].id, kind: "image", mime: "image/png",
+    path: f.image.path, bytes: 1, sha256: "corrected-source-frame" });
+  await runKeyframeImageQc(f.shots[0].id, fixed.id); selectAsset(f.shots[0].id, fixed.id);
+  const cleared = { ...working.state, assetDiscovery: undefined, activeAction: undefined, activeTargetId: undefined, keyframeBlocks: {} };
+  run("UPDATE episode_shot_pipelines SET stage='generate-videos',active_job_id=NULL,state_json=? WHERE id=?", toJson(cleared), working.id);
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async url => { assert.fail(`must not reconnect original paid video: ${url}`); };
+  try { await step(); } finally { globalThis.fetch = oldFetch; }
+  assert.notEqual(child(f.shots[0].id).status, "completed", "corrected frame alone does not validate original video");
+  const replacement = createShotAsset({ dramaId: f.episode.dramaId, shotId: f.shots[0].id, kind: "video", mime: "video/mp4",
+    path: f.image.path, bytes: 1, sha256: "corrected-source-video", durationMs: 10000 });
+  selectAsset(f.shots[0].id, replacement.id); await step();
+  assert.equal(child(f.shots[0].id).status, "completed");
+  assert.equal(child(f.shots[0].id).state.dependencyKeyframeRepair.status, "resolved");
+  assert.equal(getJobExecution(f.videoJobId)?.job.status, "succeeded");
+  assert.equal(getEpisodePipeline(f.episode.id)?.runId, f.parent.runId);
+});
+
+test("前镜原轮两张预算已用完，不为依赖复审重置预算或重生成", async () => {
+  const f = await failedPaidSource(false, true);
+  adapter.run = async () => { assert.fail("exhausted source must not review/generate again"); };
+  await step();
+  assert.equal(child(f.shots[0].id).status, "completed");
+  assert.equal(child(f.shots[0].id).state.dependencyKeyframeRepair, undefined);
+  assert.equal(child(f.shots[1].id).status, "attention");
+  assert.equal(child(f.shots[0].id).state.keyframeRounds[f.shots[0].id][0].generations.length, 2);
 });

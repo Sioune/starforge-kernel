@@ -16,7 +16,7 @@ import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
 import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resume-scope.ts";
 import { getProfile } from "../providers/registry.ts";
 import { getJimengBrowserTask, normalizeJimengBrowserModel } from "../providers/adapters/jimeng-browser.ts";
-import { existingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
+import { existingVideoJob as findExistingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
 import {
   approveAssetDesignBrief,
   assetBriefFeedbackIssue,
@@ -211,6 +211,8 @@ type PipelineState = {
   blockedInputSignature?: string;
   dependencyWait?: { shotId: string; reason: string };
   dependencyReviews?: Record<string, { shotId: string; assetId: string; inputSignature?: string; status: string; checkedAt: string }>;
+  dependencyKeyframeRepair?: { status: "repairing" | "resolved"; requesterId: string; sourceImageId: string;
+    sourceVideoId: string; sourceVideoJobId: string; reviewSignature: string; startedAt: string; finishedAt?: string };
   videoPromptRepairs?: Record<string, { sourceSignature: string; attempts: number; feedback: string }>;
   videoPromptWorkflows?: Record<string, { id: string; jobId?: string; phase: "writing" | "audit" | "saving" }>;
   /** Read-only legacy cooldown; new failures use recoveryIssues, never this exhausted budget. */
@@ -549,6 +551,10 @@ const SHOT_WORK_STAGES = new Set<EpisodePipelineStage>(["prepare-assets", "write
   "keyframe-review", "write-video-prompts", "generate-videos"]);
 
 function shotFrontier(parent: PipelineRow, shot: Shot, state: PipelineState): EpisodePipelineStage {
+  if (state.dependencyKeyframeRepair?.status === "repairing" && !usableSelectedAsset(shot.id, "video")) {
+    if (!usableSelectedAsset(shot.id, "image")) return "generate-keyframes";
+    return videoPromptReadiness(shot).ready ? "generate-videos" : "write-video-prompts";
+  }
   // Selected videos are a cheap physical fact, including file removal outside the DB.
   if (usableSelectedAsset(shot.id, "video")) return "create-assembly";
   const config = pipelineConfig(parent);
@@ -651,6 +657,9 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
         continue;
       }
       const nextState = clearActiveState(current, childState);
+      if (actualVideo && nextState.dependencyKeyframeRepair?.status === "repairing") nextState.dependencyKeyframeRepair = {
+        ...nextState.dependencyKeyframeRepair, status: "resolved", finishedAt: nowIso(),
+      };
       delete nextState.blockedInputSignature; delete nextState.dependencyWait;
       nextState.recoveryIssues = Object.fromEntries(Object.entries(nextState.recoveryIssues ?? {}).map(([key, issue]) => [key,
         issue.status === "needs_decision" ? { ...issue, status: "resolved", resolvedAt: nowIso() } : issue]));
@@ -1541,7 +1550,7 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
   else attempts[shot.id] = { inputSignature: target.inputSignature, attempts: attemptNumber };
   updatePipeline(row, { activeJobId: created.job.id, state: { ...clearActiveState(row, state), keyframeRemediationAttempts: attempts, keyframeSafetyAttempts: safetyAttempts,
     keyframeRemediationJob: { shotId: shot.id, inputSignature: target.inputSignature, jobId: created.job.id, ...(safety ? { kind: "safety" as const } : {}) } },
-  message: `${shot.code} 已触发第 ${safety ? attemptNumber : attemptNumber - (currentKeyframeRound(state, shot.id)?.replanBaseline ?? 0)}/${safety ? MAX_IMAGE_SAFETY_ADAPTATIONS : currentKeyframeRound(state, shot.id) ? KEYFRAME_ROUND_REPLANS : MAX_KEYFRAME_AUTO_REPLANS} 次${safety ? "非直接伤害镜头改编" : "自动机位/状态重规划"}；先执行文本任务，不会原样重复付费生图` });
+  message: `${shot.code} 已触发第 ${safety ? attemptNumber : attemptNumber - (currentKeyframeRound(state, shot.id)?.replanBaseline ?? 0)}/${safety ? MAX_IMAGE_SAFETY_ADAPTATIONS : currentKeyframeRound(state, shot.id) ? currentKeyframeRound(state, shot.id)!.replanLimit ?? KEYFRAME_ROUND_REPLANS : MAX_KEYFRAME_AUTO_REPLANS} 次${safety ? "非直接伤害镜头改编" : "自动机位/状态重规划"}；先执行文本任务，不会原样重复付费生图` });
   return true;
 }
 
@@ -1650,8 +1659,26 @@ function ensureSucceededJob(job: PipelineJob): void {
   }
 }
 
+function dependencyRepairForShot(shotId: string): PipelineState["dependencyKeyframeRepair"] {
+  if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'")) return;
+  const row = get<{ state_json: string }>(`SELECT c.state_json FROM episode_shot_pipelines c
+    JOIN episode_pipelines p ON p.id=c.parent_pipeline_id AND p.run_id=c.run_id
+    WHERE c.scope_shot_id=? AND json_extract(c.state_json,'$.dependencyKeyframeRepair.status')='repairing'`, shotId);
+  return row ? pipelineState(row as PipelineRow).dependencyKeyframeRepair : undefined;
+}
+
+function existingVideoJob(shotId: string): string | undefined {
+  return findExistingVideoJob(shotId, dependencyRepairForShot(shotId)?.sourceVideoJobId);
+}
+
 function usableSelectedAsset(shotId: string, kind: "image" | "video") {
   const asset = selectedAssets(shotId, kind);
+  if (asset && kind === "video") {
+    const repair = dependencyRepairForShot(shotId);
+    // Retain the old paid result as a fallback, but do not count it as repaired
+    // or collect its completed job again while making a corrected replacement.
+    if (repair && (asset.id === repair.sourceVideoId || !usableSelectedAsset(shotId, "image"))) return undefined;
+  }
   const qc = asset && kind === "image" ? getKeyframeImageQc(asset.id) : null;
   if (qc && ["failed", "error", "stale"].includes(qc.status) && !keyframeQcAccepted(qc)) return undefined;
   return asset && asset.path && existsSync(asset.path) ? asset : undefined;
@@ -3394,19 +3421,69 @@ async function tickPromptStage(
 /** A completed video does not retire its Last-frame quality dependency. Review
  * under the waiting child's lane/owner, without reopening or regenerating the
  * completed source. Only the original, authorized production run may do this. */
-function completedKeyframeDependency(row: PipelineRow) {
+function completedKeyframeDependency(row: PipelineRow, allowAttention = false) {
   if (!row.scope_shot_id || row.stage !== "generate-keyframes" || row.active_job_id) return;
   const relation = sceneRelation(row.scope_shot_id);
   if (relation?.mode !== "continuous" || relation.ready || !relation.previousShotId) return;
   const source = get<PipelineRow>(`SELECT * FROM episode_shot_pipelines
     WHERE parent_pipeline_id=? AND run_id=? AND scope_shot_id=?`, row.parent_pipeline_id!, row.run_id, relation.previousShotId);
   const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id!);
-  if (!parent || parent.status !== "running" || parent.run_id !== row.run_id
+  if (!parent || !(parent.status === "running" || allowAttention && parent.status === "attention") || parent.run_id !== row.run_id
     || pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production"
     || !source || source.status !== "completed" || source.active_job_id || pipelineLaneById.has(source.id)
     || !shotResumeScopeAllows(pipelineState(parent), row.run_id, source.id)) return;
   const image = selectedAssets(source.scope_shot_id!, "image");
-  return { shotId: source.scope_shot_id!, image, qc: image ? getKeyframeImageQc(image.id) : null, reason: relation.reason };
+  return { shotId: source.scope_shot_id!, source, parent, image, qc: image ? getKeyframeImageQc(image.id) : null, reason: relation.reason };
+}
+
+/** A verified content failure may use only the source's remaining owned round.
+ * Preserve its paid video/receipt, quarantine it from readiness, and repair under
+ * the source checkpoint. No new round, counter reset, or replay of the old video. */
+function repairCompletedKeyframeDependency(row: PipelineRow, dependency: NonNullable<ReturnType<typeof completedKeyframeDependency>>): boolean {
+  const { source, parent, image, qc, shotId } = dependency;
+  const state = pipelineState(source), shot = getShot(shotId), video = selectedAssets(shotId, "video");
+  let round = currentKeyframeRound(state, shotId);
+  const lifetime = state.keyframeRemediationAttempts?.[shotId]?.attempts ?? 0;
+  if (pipelineConfig(parent).autoReviewEnabled === false || !reviewProfileFor(pipelineConfig(parent), true)
+    || !shot || !image?.jobId || !video?.jobId || !existsSync(video.path) || !qc || qc.status !== "failed"
+    || qc.report?.version !== "keyframe-image-qc-v3" || qc.report.reviewContractVersion !== REVIEW_CONTRACT_VERSION
+    || qc.report.continuitySignature !== qc.reviewSignature || qc.manualReview?.signature === qc.reviewSignature
+    || listRejections("shot", shotId).some(rejection => !rejection.resolved)
+    || hasInFlightKeyframeWork(shotId) || state.assetDiscovery || state.assetRepair || state.keyframeRemediationJob
+    || state.dependencyKeyframeRepair?.reviewSignature === qc.reviewSignature
+    || round && !round.generations.some(generation => generation.jobId === image.jobId && generation.assetId === image.id)
+    || !canReplanKeyframe(round, lifetime)
+    || getJobExecution(image.jobId)?.job.status !== "succeeded" || getJobExecution(video.jobId)?.job.status !== "succeeded") return false;
+  const repairEvidence = keyframeRepairEvidence(image.id, qc.report);
+  if (!repairEvidence?.findings.some(finding => finding.severity === "error"
+    && ["replan-shot", "rewrite-prompt", "correct-asset"].includes(finding.repair.action))) return false;
+  const signature = keyframeInputSignature(shot);
+  if (!round) {
+    const original = getJobExecution(image.jobId)!;
+    if ((original.job.output as { assetId?: string } | null)?.assetId !== image.id) return false;
+    // Adopt the already-paid legacy image as attempt one, retaining its lifetime
+    // cap of two text replans. Only one corrected image remains in this round.
+    round = recordKeyframeGeneration({ ...newKeyframeRound(newId("kround"), nowIso(), 0), replanLimit: 2 }, image.jobId,
+      String(original.request.options?.keyframeSourceSignature ?? signature));
+  }
+  const next = withKeyframeRound(clearActiveState(source, state), shotId, recordKeyframeQc(round, image.jobId, image.id, "failed"));
+  updatePipeline(source, { status: "running", stage: "generate-keyframes", activeJobId: null, finishedAt: null, error: null,
+    state: { ...next, dependencyKeyframeRepair: { status: "repairing", requesterId: row.id,
+      sourceImageId: image.id, sourceVideoId: video.id, sourceVideoJobId: video.jobId, reviewSignature: qc.reviewSignature!, startedAt: nowIso() },
+      keyframeBlocks: { ...next.keyframeBlocks, [shotId]: { ...keyframeBlock(shot, "前镜内容修复", qc.report.summary),
+        candidateAssetId: image.id, repairEvidence, inputSignature: signature } },
+      keyframeHardFailure: { shotId, category: "前镜内容修复", consecutive: 1, remediationSignature: signature, repairEvidence } },
+    message: `${shot.code} 前镜复审发现真实内容冲突，使用原轮剩余预算自动修复；原视频保留为候选，修复图与替换视频仍须审核` }, parent.status);
+  const waiting = clearActiveState(row, pipelineState(row));
+  delete waiting.blockedInputSignature;
+  waiting.recoveryIssues = Object.fromEntries(Object.entries(waiting.recoveryIssues ?? {}).map(([key, issue]) => [key,
+    issue.code === "KEYFRAME_DEPENDENCY_REVIEW_BLOCKED" ? { ...issue, category: "dependency", action: "prepare-dependency",
+      status: "waiting_dependency", resolvedAt: undefined, nextCheckAt: nowIso() } : issue]));
+  updatePipeline(row, { status: "running", finishedAt: null, error: null,
+    state: waiting, message: `前镜 ${shot.code} 已进入原检查点限次修复，完成后自动解除 Last 等待` }, parent.status);
+  if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
+    message: "前镜原轮仍有修复预算，已自动接入原内容修复链路；历史素材和任务保留" });
+  return true;
 }
 
 async function reviewCompletedKeyframeDependency(row: PipelineRow, config: EpisodePipelineConfig): Promise<boolean> {
@@ -3419,7 +3496,10 @@ async function reviewCompletedKeyframeDependency(row: PipelineRow, config: Episo
   if (!image || !existsSync(image.path)) throw block(dependency.reason);
   if (qc?.manualReview?.decision === "revoke" && qc.manualReview.signature === qc.reviewSignature
     || listRejections("shot", shotId).some(rejection => !rejection.resolved)) throw block("存在未解除的人工驳回，请在前镜候选中处理");
-  if (qc?.status === "failed") throw block(qc.report?.summary ?? "原关键帧质检未通过，请在前镜候选中处理");
+  if (qc?.status === "failed") {
+    if (repairCompletedKeyframeDependency(row, dependency)) return true;
+    throw block(qc.report?.summary ?? "原关键帧质检未通过，请在前镜候选中处理");
+  }
   if (qc?.status === "error" && qc.error?.retryable === false) throw block(qc.error.message);
   const profileId = config.autoReviewEnabled !== false ? reviewProfileFor(config, true) : undefined;
   if (!profileId) throw block("没有启用可用的图片复审通道，请配置审核或人工复核前镜");
@@ -3440,6 +3520,8 @@ async function reviewCompletedKeyframeDependency(row: PipelineRow, config: Episo
     if (reviewed.status === "error" || reviewed.status === "stale") throw new PipelineApiError(
       reviewed.error?.code ?? "KEYFRAME_IMAGE_QC_ERROR", `${source.code} 原图复审暂未完成：${reviewed.error?.message ?? "审核依据变化"}`,
       reviewed.error?.retryable ?? true);
+    const failed = completedKeyframeDependency(current);
+    if (failed && repairCompletedKeyframeDependency(current, failed)) return true;
     throw block(reviewed.report?.summary ?? "原图复审未通过，请在前镜候选中处理");
   }
   const latest = reloadPipeline(current);
@@ -3692,7 +3774,7 @@ async function tickGenerationStage(
             : !canReplanKeyframe(currentKeyframeRound(state, entry.shotId), state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0));
         updatePipeline(row, {
           status: "attention", activeJobId: null, state: clearActiveState(row, state),
-          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => { const round = currentKeyframeRound(state, entry.shotId); return round ? `${entry.shotCode} 本轮已生图 ${round.generations.length}/${KEYFRAME_ROUND_IMAGES} 次，文字方案修正 ${Math.max(0, (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) - round.replanBaseline)}/${KEYFRAME_ROUND_REPLANS} 次，仍未通过；请人工介入` : `${entry.shotCode} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限`; }).join("；")}；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
+          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => { const round = currentKeyframeRound(state, entry.shotId); return round ? `${entry.shotCode} 本轮已生图 ${round.generations.length}/${KEYFRAME_ROUND_IMAGES} 次，文字方案修正 ${Math.max(0, (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) - round.replanBaseline)}/${round.replanLimit ?? KEYFRAME_ROUND_REPLANS} 次，仍未通过；请人工介入` : `${entry.shotCode} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限`; }).join("；")}；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
           error: { code: blocked.some((entry) => entry.category === IMAGE_SAFETY_CATEGORY) ? "IMAGE_SAFETY_ADAPTATION_REQUIRED" : "KEYFRAME_REPAIR_REQUIRED",
             message: "仍有未通过的关键帧镜头；关键帧阶段不得判为完成，也不会进入生视频。" },
         });
@@ -5805,7 +5887,8 @@ export function getEpisodePipeline(episodeId: string, summary = false) {
   const keyframePrompts = shots.filter((shot) => shot.keyframePrompt.trim() && keyframePanelsReady(shot)).length;
   const keyframes = summary ? selected!.images : shots.filter((shot) => usableSelectedAsset(shot.id, "image")).length;
   const videoPrompts = shots.filter((shot) => shot.videoPrompt.trim()).length;
-  const videos = summary ? selected!.videos : shots.filter((shot) => usableSelectedAsset(shot.id, "video")).length;
+  const videos = summary && !shots.some(shot => dependencyRepairForShot(shot.id)) ? selected!.videos
+    : shots.filter((shot) => usableSelectedAsset(shot.id, "video")).length;
   const assetsReady = summary ? selected!.ready : items.filter(approvedAssetItemReady).length;
   const readinessEntries = (summary ? [] : shots).map((shot) => ({ shotId: shot.id, shotCode: shot.code,
     ...inspectKeyframeReadiness(shot, planShotReferences(shot.id, "image").references) }));
@@ -6676,6 +6759,18 @@ export async function tickEpisodePipelines(baseUrl: string, options: PipelineTic
 async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   ensureShotPipelineTable();
   const yieldIfBusy = schedulingYield();
+  // Adopt only our prior dependency failure. Human pause/cancel, unrelated
+  // attention and exhausted source rounds retain their original decisions.
+  for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    for (const child of shotRows(parent)) {
+      if (!['running', 'attention'].includes(child.status) || pipelineLaneById.has(child.id)
+        || !shotResumeScopeAllows(pipelineState(parent), parent.run_id, child.id)
+        || child.status === 'attention' && fromJson<{ code?: string }>(child.error_json, {}).code !== 'KEYFRAME_DEPENDENCY_REVIEW_BLOCKED') continue;
+      const dependency = completedKeyframeDependency(child, true);
+      if (dependency) repairCompletedKeyframeDependency(child, dependency);
+    }
+    await yieldIfBusy();
+  }
   reconcileDeliveredPipelineBatch(id => pipelineLaneById.has(id));
   // 发布前已转入待处理/暂停的流水线也可清理已完成正文的旧误跳过。
   // 只修正可验证的状态，不改变运行状态，不复活取消任务或人工驳回视频。
@@ -6760,7 +6855,14 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
         // the original-image reinspection (and normal technical backoff).
         if (!completedKeyframeDependency(row)) continue;
       }
-      if (state.dependencyWait) { delete state.dependencyWait; updatePipeline(row, { state }); }
+      if (state.dependencyWait) {
+        delete state.dependencyWait;
+        state.recoveryIssues = Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
+          issue.code === "KEYFRAME_DEPENDENCY_REVIEW_BLOCKED" && issue.status === "waiting_dependency"
+            ? { ...issue, status: "resolved", resolvedAt: nowIso(), nextCheckAt: undefined,
+              resolutionEvidence: "current-candidate-reconnected" } : issue]));
+        updatePipeline(row, { state });
+      }
     }
     const lane = pipelineLaneForStage(row.stage);
     const active = pipelineLaneActive.get(lane) ?? 0;

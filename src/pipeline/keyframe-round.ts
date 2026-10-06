@@ -3,6 +3,8 @@ export const KEYFRAME_ROUND_IMAGES = 2;
 export const KEYFRAME_ROUND_REPLANS = 4;
 export type KeyframeRound = {
   id: string; startedAt: string; replanBaseline: number;
+  /** Adopted legacy checkpoints retain their smaller original text budget. */
+  replanLimit?: number;
   executionRetry?: { sourceAssetId: string; sourceJobId: string; auditJobId: string; reason: string };
   generations: Array<{ jobId: string; inputSignature: string; assetId?: string; qc?: "passed" | "warning" | "failed" }>;
 };
@@ -24,7 +26,7 @@ export function newKeyframeRound(id: string, at: string, replans: number): Keyfr
 export function canReplanKeyframe(round: KeyframeRound | undefined, lifetimeReplans: number): boolean {
   // Legacy runs keep their original budget until an explicit human resume.
   return round ? round.generations.length < KEYFRAME_ROUND_IMAGES
-    && lifetimeReplans - round.replanBaseline < KEYFRAME_ROUND_REPLANS : lifetimeReplans < 2;
+    && lifetimeReplans - round.replanBaseline < (round.replanLimit ?? KEYFRAME_ROUND_REPLANS) : lifetimeReplans < 2;
 }
 export function recordKeyframeGeneration(round: KeyframeRound, jobId: string, inputSignature: string): KeyframeRound {
   if (round.generations.some(item => item.jobId === jobId)) return round;
