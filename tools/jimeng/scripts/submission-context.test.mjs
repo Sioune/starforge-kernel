@@ -1,13 +1,18 @@
-import test from 'node:test';
+import test, {before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import {assertPreparedSubmissionContext} from './submission-context.mjs';
 import {preparationFailurePatch} from './reference-upload.mjs';
 const task={id:'job_fixture',state:'awaiting_confirmation',automation:{checkpoint:'prompt_filled',stageAttempt:0,maxStageAttempts:3}};
 const editor='<div data-content-generator-references="true"><img alt="原参考"></div><div role="combobox">视频生成</div><button id="settings">3:4 480P</button><button class="submit-button-hEPL4O" onclick="payments++">生成</button><div contenteditable="true">原提示词</div><script>window.payments=0;window.changes=0;document.addEventListener("click",()=>changes++);</script>';
-async function fixture(run){
+let browser;
+before(async()=>{
  const {default:pw}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await pw.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
- try{const page=await browser.newPage();await page.route('https://jimeng.jianying.com/__fixture',r=>r.fulfill({contentType:'text/html',body:editor}));await page.goto('https://jimeng.jianying.com/__fixture');await run(page);}finally{await browser.close();}
+ browser=await pw.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+});
+after(async()=>{await browser?.close();});
+async function fixture(run){
+ const page=await browser.newPage();
+ try{await page.route('https://jimeng.jianying.com/__fixture',r=>r.fulfill({contentType:'text/html',body:editor}));await page.goto('https://jimeng.jianying.com/__fixture');await run(page);}finally{await page.close();}
 }
 test('真实结果详情盖住已准备编辑器：进入原任务有界恢复，禁止修改或付费', {timeout:30000}, async()=>fixture(async page=>{
  await page.locator('body').evaluate(e=>e.insertAdjacentHTML('beforeend','<div role="dialog"><section data-detail-surface-appearance="main-frame-2026"><video></video><button>再次生成</button></section></div>'));
