@@ -49,6 +49,7 @@ async function fixture(mode: "stale" | "missing" | "legacy" = "stale") {
     path: sourcePath, bytes: 1, sha256: "original-paid-video", durationMs: 10000 });
   selectAsset(shots[0].id, video.id);
   const parent = startEpisodePipeline(episode.id, { resplitPolicy: "continue", executionMode: "end-to-end", autoReviewEnabled: true });
+  assert.ok(parent);
   run("UPDATE episode_pipelines SET stage='generate-keyframes' WHERE episode_id=?", episode.id);
   assert.equal(sceneRelation(shots[1].id)?.mode, "continuous");
   assert.equal(sceneRelation(shots[1].id)?.ready, false);
