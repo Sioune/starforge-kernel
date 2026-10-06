@@ -403,7 +403,7 @@ const DEFAULT_CONFIG: EpisodePipelineConfig = {
   autoSubtitles: true,
   videoIdentityQcEnabled: false,
   autoReviewEnabled: true,
-  includeRecap: true,
+  includeRecap: false,
   includePreview: true,
   includeBgm: true,
   includeCharacterLabels: true,

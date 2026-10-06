@@ -665,11 +665,11 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
   };
 
   const startAssembly = async () => {
-    if (!window.confirm("将按当前最新优选视频重新同步总装，并重新执行技术修剪、导演审片、前情回顾、下集预告、BGM、人物首次出场标记、母版和字幕成片。旧成片与历史 EDL 会保留。是否继续？")) return;
+    if (!window.confirm("将按当前最新优选视频重新同步总装，并重新执行技术修剪、导演审片、下集预告、BGM、人物首次出场标记、母版和字幕成片。默认不加入前情回顾。旧成片与历史 EDL 会保留。是否继续？")) return;
     setBusy("assembly"); setError("");
     try {
       await api.startAssemblyAutomation(episodeId, {
-        includeRecap: true,
+        includeRecap: false,
         includePreview: true,
         includeBgm: true,
         includeCharacterLabels: true,
