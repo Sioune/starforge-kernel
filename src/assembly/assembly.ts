@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import {
@@ -14,6 +14,7 @@ import { hasAssemblyQcReport } from "../shared/assembly-qc.ts";
 import { assemblyRenderInputVersion, assemblyRenderInputCurrent } from "./render-input-version.ts";
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { assemblyDeliveryMode, episodeUsesSampleVideo } from "./upscale-state.ts";
+import { concatFileEntry, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
@@ -87,6 +88,9 @@ type Probe = {
   width?: number;
   height?: number;
   fps?: number;
+  nominalFps?: number;
+  pixelFormat?: string;
+  streamSignature?: string;
   hasAudio?: boolean;
   videoCodec?: string;
   audioCodec?: string;
@@ -110,12 +114,12 @@ async function probeMedia(filePath: string): Promise<Probe> {
   const result = await captureObservedProcess(
     FFPROBE_EXECUTABLE,
     [
-      "-v", "error", "-show_streams", "-show_format", "-of", "json", filePath,
+      "-v", "error", "-show_streams", "-show_data_hash", "sha256", "-show_format", "-of", "json", filePath,
     ],
     { timeoutMs: 30_000 },
   );
     const parsed = JSON.parse(result.stdout || "{}") as {
-      streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string; duration?: string }[];
+      streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; pix_fmt?: string; extradata_hash?: string; profile?: string; time_base?: string; sample_rate?: string; channels?: number; channel_layout?: string }[];
       format?: { duration?: string };
     };
     const video = parsed.streams?.find((stream) => stream.codec_type === "video");
@@ -131,6 +135,9 @@ async function probeMedia(filePath: string): Promise<Probe> {
       width: video?.width,
       height: video?.height,
       fps: Number.isFinite(num) && Number.isFinite(den) && den ? num / den : undefined,
+      nominalFps: (() => { const [n, d] = (video.r_frame_rate ?? "0/0").split("/").map(Number); return d ? n / d : undefined; })(),
+      pixelFormat: video.pix_fmt,
+      streamSignature: toJson([video, audio].map(s => s ? { codec: s.codec_name, profile: s.profile, width: s.width, height: s.height, pixel: s.pix_fmt, timeBase: s.time_base, extra: s.extradata_hash, sampleRate: s.sample_rate, channels: s.channels, layout: s.channel_layout } : null)),
       hasAudio: Boolean(audio),
       videoCodec: video?.codec_name,
       audioCodec: audio?.codec_name,
@@ -1093,6 +1100,19 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     renderId,
   }));
 
+  const canvas = sourcePreservingCanvas(assemblyRow.canvas_width, assemblyRow.canvas_height, clips.map(c => c.probe));
+  const pixelFormat = sourcePreservingPixelFormat(clips.map(c => c.probe.pixelFormat));
+  const hasFade = clips.some((c, i) => i > 0 && c.clip.transitionIn?.type === "fade" && c.clip.transitionIn.durationMs >= 80);
+  // Only xfade requires CFR. Use at least the fastest source time grid after speed,
+  // never the nominal assembly 24fps which discarded original frames.
+  const fadeFps = Math.max(assemblyRow.fps, ...clips.map(c => Math.ceil((c.probe.nominalFps ?? c.probe.fps ?? assemblyRow.fps) * c.speed)));
+  const frameFilter = hasFade ? `,fps=${fadeFps}` : "";
+  // Packet copy is safe for entire, matching clips. Arbitrary frame-exact cuts,
+  // speed changes, padding and fades take the pixel-lossless filter path instead.
+  const streamCopy = clips.every(c => c.speed === 1 && c.clip.audioEnabled && c.probe.hasAudio
+    && c.sourceInMs === 0 && c.sourceOutMs === c.probe.durationMs
+    && c.probe.width === canvas.width && c.probe.height === canvas.height
+    && c.probe.streamSignature === clips[0].probe.streamSignature) && !hasFade;
   const args: string[] = ["-hide_banner", "-nostdin", "-y"];
   for (const item of clips) args.push("-i", item.asset.path);
   const filters: string[] = [];
@@ -1103,7 +1123,7 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
       // Audio/container tails and fps rounding can outlive the last video frame.
       // Fill only that tail to the confirmed clip span before concat/xfade;
       // otherwise a fade offset can lie beyond EOF and discard every later shot.
-      `[${index}:v]trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${item.speed},scale=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:force_original_aspect_ratio=decrease,pad=${assemblyRow.canvas_width}:${assemblyRow.canvas_height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${assemblyRow.fps},format=yuv420p,tpad=stop_mode=clone:stop=-1,trim=duration=${(item.durationMs / 1000).toFixed(6)},settb=AVTB[v${index}]`,
+      `[${index}:v]trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${item.speed},scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=decrease,pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2,setsar=1${frameFilter},format=${pixelFormat},tpad=stop_mode=clone:stop=-1,trim=duration=${(item.durationMs / 1000).toFixed(6)},settb=AVTB[v${index}]`,
     );
     if (item.probe.hasAudio) {
       filters.push(
@@ -1140,11 +1160,17 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
 
   const totalDuration = currentDuration;
 
-  args.push(
+  if (streamCopy) {
+    const concatPath = join(tempDir, "source-clips.ffconcat");
+    writeFileSync(concatPath, ["ffconcat version 1.0", ...clips.map(c => concatFileEntry(c.asset.path)), ""].join("\n"), "utf8");
+    args.splice(3);
+    args.push("-f", "concat", "-safe", "0", "-i", concatPath,
+      "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart",
+      "-progress", "pipe:1", "-nostats", outputPath);
+  } else args.push(
     "-filter_complex", filters.join(";"),
     "-map", `[${currentV}]`, "-map", `[${currentA}]`,
-    "-c:v", "libx264", "-preset", "medium", "-crf", "18",
-    "-pix_fmt", "yuv420p", "-r", String(assemblyRow.fps),
+    ...losslessVideoArgs(pixelFormat),
     "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
     "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats",

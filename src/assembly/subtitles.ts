@@ -13,6 +13,7 @@ import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-inpu
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 import { assemblyDeliveryMode, currentUpscaleFeature, currentUpscaleUpload, writeUpscaleState, readUpscaleState } from "./upscale-state.ts";
+import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { subtitleCanvasScale } from "./subtitle-layout.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -458,7 +459,7 @@ export function assemblySubtitleFeatureInputVersion(assemblyId: string): string 
   const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1,
     assemblyDeliveryMode(assemblyId) === "upscale" ? "feature" : "all");
   return createHash("sha256").update(toJson({
-    assemblyId, edl: assembly.edl_json, fps: assembly.fps,
+    assemblyId, videoPolicy: ASSEMBLY_VIDEO_POLICY, edl: assembly.edl_json, fps: assembly.fps,
     ...(assemblyDeliveryMode(assemblyId) === "upscale" ? { deliveryMode: "upscale", masterVersion: assemblyRenderInputVersion(assemblyId) } : {}),
     source: { id: source?.id, edl: source?.source_edl_hash, duration: source?.duration_ms, file: file(source?.output_path) },
     ass: subtitleAss(assembly, normalizeCues(fromJson<AssemblySubtitleCue[]>(track.cues_json, [])),
@@ -778,7 +779,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   const upload = assemblyDeliveryMode(assembly.id) === "upscale" ? currentUpscaleUpload(assembly.id, featureVersion) : undefined;
   const feature = upload ? currentUpscaleFeature(assembly.id, featureVersion) : undefined;
   const outputPath = join(dirname(source.output_path), `${stem}_${upload ? "720P正式成片" : assemblyDeliveryMode(assembly.id) === "upscale" ? "480P待超分正片" : "字幕版"}_${row.id}_${attemptId}${outputExt}`);
-  const totalDurationMs = Math.max(1000, source.duration_ms ?? cues.reduce((max, cue) => Math.max(max, cue.endMs), 0));
+  const totalDurationMs = Math.max(1, source.duration_ms ?? cues.reduce((max, cue) => Math.max(max, cue.endMs), 0));
   // 片头 / 片尾 / 正片 BGM 与字幕在【同一次 ffmpeg】里合成：
   // 只有一个子进程，避免多次 spawn 在 Windows 上互相干扰。
   const fps = get<{ fps: number }>("SELECT fps FROM assemblies WHERE id=?", assembly.id)?.fps ?? 24;
@@ -790,14 +791,24 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   const videoSegs: string[] = [];
   const audioSegs: string[] = [];
   let inputIndex = 0;
-  const width = upload?.width ?? assembly.canvas_width;
-  const height = upload?.height ?? assembly.canvas_height;
+  const segmentPaths = [merge.lead?.path, upload?.path ?? source.output_path, merge.tail?.path].filter((p): p is string => Boolean(p));
+  const sourceVideos = [];
+  for (const path of segmentPaths) {
+    const metadata = JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
+      ["-v", "error", "-show_streams", "-of", "json", path], { timeoutMs: 30_000 })).stdout);
+    const video = metadata.streams?.find((s: { codec_type: string }) => s.codec_type === "video");
+    if (!video?.width || !video.height) throw new Error("总装片段缺少有效画幅");
+    sourceVideos.push(video as { width: number; height: number; pix_fmt?: string });
+  }
+  const { width, height } = sourcePreservingCanvas(upload?.width ?? assembly.canvas_width,
+    upload?.height ?? assembly.canvas_height, sourceVideos);
+  const pixelFormat = sourcePreservingPixelFormat(sourceVideos.map(v => v.pix_fmt));
   const addSegment = (segmentPath: string, withSubtitles: boolean, originalAudio?: string) => {
     inputs.push("-i", segmentPath);
     const i = inputIndex++;
     const sub = withSubtitles ? `,ass=${basename(paths.assPath)}` : "";
     const timing = originalAudio ? `,tpad=stop_mode=clone:stop=-1,trim=duration=${(totalDurationMs / 1000).toFixed(3)},setpts=PTS-STARTPTS` : "";
-    filters.push(`[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=${fps},format=yuv420p${timing}${sub}[v${i}]`);
+    filters.push(`[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=${pixelFormat}${timing}${sub}[v${i}]`);
     let audioIndex = i;
     if (originalAudio) { inputs.push("-i", originalAudio); audioIndex = inputIndex++; }
     filters.push(`[${audioIndex}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
@@ -831,7 +842,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     "-hide_banner", "-nostdin", "-y", ...inputs,
     "-filter_complex", filters.join(";"),
     "-map", "[vcat]", "-map", `[${audioLabel}]`,
-    "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-pix_fmt", "yuv420p",
+    ...losslessVideoArgs(pixelFormat),
     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats", outputPath,
   ];

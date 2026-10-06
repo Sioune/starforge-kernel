@@ -166,7 +166,7 @@ test("交付前预告原图更新，自动重做预告与字幕后完成，母�
   run("UPDATE assemblies SET include_preview=1 WHERE id=?", f.id);
   const generated = generateAssemblySubtitles(f.id, f.renderId); assert(generated.ok);
   assert(queueAssemblySubtitleRender(f.id).ok);
-  assert.equal((await tickAssemblySubtitleRender()).status, "succeeded");
+  assert.equal((await tickAssemblySubtitleRender()).status, "succeeded", getAssemblySubtitleTrack(f.id)?.error?.message);
   startEpisodePipeline(f.episode.id, { executionMode: "end-to-end", includeRecap: false, includePreview: true,
     includeBgm: false, includeCharacterLabels: false });
   const row = () => get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?", f.episode.id)!;

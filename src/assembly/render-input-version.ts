@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { fromJson, get, toJson } from "../db.ts";
+import { ASSEMBLY_VIDEO_POLICY } from "./video-quality.ts";
 import { selectedAssets } from "../domain.ts";
 
 /** Constant-time file identity, not a synchronous read/hash of entire videos.
@@ -26,7 +27,7 @@ export function assemblyRenderInputVersion(assemblyId: string): string | undefin
     return { shot: clip.shotId, asset: selected?.id, sha: selected?.sha256,
       file: mediaInputFileVersion(selected?.path) };
   });
-  return createHash("sha256").update(toJson({ version: 1, assemblyId, ...row, sources })).digest("hex");
+  return createHash("sha256").update(toJson({ version: 2, videoPolicy: ASSEMBLY_VIDEO_POLICY, assemblyId, ...row, sources })).digest("hex");
 }
 
 export function assemblyRenderInputCurrent(assemblyId: string, version: string | null | undefined): boolean {

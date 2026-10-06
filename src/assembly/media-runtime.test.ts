@@ -207,3 +207,62 @@ test("边界核对期间人工编辑 EDL，修复不可覆盖新版", async () =
   await assert.rejects(pending, /ASSEMBLY_INPUT_CHANGED/u);
   assert.equal(getAssembly(f.id)!.clips[0].sourceInMs, 300);
 });
+async function frameHashes(path: string, filter?: string) {
+  const result = await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-i", path,
+    "-map", "0:v:0", ...(filter ? ["-vf", filter] : []), "-fps_mode", "passthrough", "-f", "framemd5", "-"], { timeoutMs: 30_000 });
+  return result.stdout.split(/\r?\n/).filter(s => s && !s.startsWith("#")).map(s => s.split(",").at(-1)!.trim());
+}
+
+test("原速整段硬切复制码流：两个镜头全部解码像素与源相同", async () => {
+  const f = fixture();
+  assert.ok(saveAssemblySnapshot(f.id, { clips: [f.clips[0], { ...f.clips[0], id: "copy-second" }] }).ok);
+  const queued = await queueAssemblyRender(f.id); assert.ok(queued.ok);
+  assert.equal((await tickAssemblyRender()).status, "succeeded");
+  const output = get<{ output_path: string }>("SELECT output_path FROM assembly_renders WHERE id=?", queued.render.id)!.output_path;
+  const expected = await frameHashes(video);
+  assert.deepEqual(await frameHashes(output), [...expected, ...expected]);
+  const codec = JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
+    ["-v", "error", "-show_streams", "-of", "json", output], { timeoutMs: 30_000 })).stdout).streams[0];
+  assert.equal(codec.profile, "High", "matching original clips should be copied, not encoded again");
+});
+
+test("480P 名义画布不缩小 560x752 原镜头：变速后保留每帧像素，字幕第二次编码也无损", async () => {
+  const f = fixture(), native = join(directory, "native-560.mp4");
+  await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=560x752:r=24:d=1",
+    "-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:v", "libx264", "-c:a", "aac", "-shortest", native], { timeoutMs: 30_000 });
+  run("UPDATE assets SET path=?,duration_ms=1000,width=560,height=752 WHERE id=?", native, f.clips[0].assetId);
+  run("UPDATE assemblies SET canvas_width=480,canvas_height=640,fps=24,include_recap=0,include_preview=0,include_bgm=0 WHERE id=?", f.id);
+  assert.ok(saveAssemblySnapshot(f.id, { clips: [{ ...f.clips[0], sourceOutMs: 1000, speed: 1.3 }] }).ok);
+  const queued = await queueAssemblyRender(f.id); assert.ok(queued.ok);
+  assert.equal((await tickAssemblyRender()).status, "succeeded",
+    get<{error_json:string}>("SELECT error_json FROM assembly_renders WHERE id=?", queued.render.id)?.error_json);
+  const master = get<{ output_path: string; width: number; height: number; source_edl_hash: string }>("SELECT * FROM assembly_renders WHERE id=?", queued.render.id)!;
+  assert.equal(master.width, 564); assert.equal(master.height, 752);
+  const originalFrames = await frameHashes(native);
+  const masterFrames = await frameHashes(master.output_path, "crop=560:752:2:0");
+  assert.deepEqual(masterFrames.slice(0, originalFrames.length), originalFrames, "speed must change timestamps without dropping or changing original pixels");
+  assert.ok(masterFrames.length >= originalFrames.length);
+  const { queueAssemblySubtitleRender, tickAssemblySubtitleRender } = await import("./subtitles.ts");
+  const trackId = `lossless-sub-${serial}`, stamp = nowIso();
+  run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES(?,?,?,?,'draft',?,'{}',?,?)",
+    trackId, f.id, queued.render.id, master.source_edl_hash,
+    toJson([{id:"lossless-cue",kind:"dialogue",speaker:"角色",text:"字幕不应损伤其余画面",startMs:0,endMs:600,shotId:f.clips[0].shotId,shotCode:"SH001"}]), stamp, stamp);
+  assert.equal(queueAssemblySubtitleRender(f.id).ok, true);
+  assert.equal((await tickAssemblySubtitleRender()).status, "succeeded",
+    get<{error_json:string}>("SELECT error_json FROM assembly_subtitle_tracks WHERE id=?", trackId)?.error_json);
+  const burn = get<{ output_path:string }>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?", trackId)!.output_path;
+  assert.deepEqual(await frameHashes(burn, "crop=564:300:0:0"), await frameHashes(master.output_path, "crop=564:300:0:0"),
+    "outside the subtitle area every pixel/frame must survive the second encode");
+});
+
+test("逐帧精确裁剪保留所有区间内原帧，不能退回有损压缩", async () => {
+  const f = fixture();
+  assert.ok(saveAssemblySnapshot(f.id, { clips: [{ ...f.clips[0], sourceInMs: 500, sourceOutMs: 1500 }] }).ok);
+  const queued = await queueAssemblyRender(f.id); assert.ok(queued.ok);
+  assert.equal((await tickAssemblyRender()).status, "succeeded");
+  const output = get<{output_path:string}>("SELECT output_path FROM assembly_renders WHERE id=?", queued.render.id)!.output_path;
+  const expected = await frameHashes(video, "trim=start=0.5:end=1.5,setpts=PTS-STARTPTS");
+  const actual = await frameHashes(output);
+  assert.deepEqual(actual.slice(0, expected.length), expected);
+  assert.ok(actual.length >= expected.length);
+});

@@ -1,3 +1,4 @@
+import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs } from "./video-quality.ts";
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { all, DATA_DIR, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
@@ -228,7 +229,7 @@ function rowToSegment(row: RecapRow): RecapSegment {
 
 function planManifest(plan: Extract<ReturnType<typeof recapPlan>, {ok:true}>, config: RecapConfig) {
   const packaging = recapPackagingFilters(plan.template, plan.kind, plan.canvas);
-  return { version: 4, dramaId: plan.episode.drama_id, episodeId: plan.episode.id, sourceEpisodeId: plan.source.id,
+  return { version: 5, videoPolicy: ASSEMBLY_VIDEO_POLICY, dramaId: plan.episode.drama_id, episodeId: plan.episode.id, sourceEpisodeId: plan.source.id,
     assetIds: plan.frames.map(frame => frame.asset_id), coverPath: plan.cover?.path ?? null,
     template: { id: plan.template.id, version: plan.template.version }, canvas: plan.canvas, config,
     frames: plan.frames.map(frame => mediaInputFileVersion(frame.path)),
@@ -389,7 +390,7 @@ async function renderRecap(row: RecapRow): Promise<void> {
     args.push("-map", `${audioIndex}:a`, "-t", totalSec.toFixed(3));
   }
   args.push(
-    "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", String(fps),
+    ...losslessVideoArgs(),
     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", outputPath,
   );
   let lastProgressAt = 0;
