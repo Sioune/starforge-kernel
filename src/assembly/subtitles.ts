@@ -13,6 +13,7 @@ import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-inpu
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
 import { assemblyDeliveryMode, currentUpscaleFeature, currentUpscaleUpload, writeUpscaleState, readUpscaleState } from "./upscale-state.ts";
+import { subtitleCanvasScale } from "./subtitle-layout.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
@@ -44,6 +45,8 @@ export type AssemblySubtitleStyle = {
   marginBottom: number;
   maxCharsPerLine: number;
   showSpeaker: boolean;
+  /** New renders wrap to the actual canvas; absent on immutable historical receipts. */
+  fitToCanvas?: boolean;
 };
 
 type AssemblyRow = {
@@ -95,7 +98,7 @@ function edlHash(edlJson: string): string {
 }
 
 export function defaultSubtitleStyle(canvasHeight = 1112): AssemblySubtitleStyle {
-  const scale = Math.max(0.7, Math.min(1.5, canvasHeight / 1112));
+  const scale = subtitleCanvasScale(canvasHeight);
   return {
     fontName: "Microsoft YaHei",
     fontSize: Math.round(46 * scale),
@@ -106,6 +109,7 @@ export function defaultSubtitleStyle(canvasHeight = 1112): AssemblySubtitleStyle
     marginBottom: Math.round(116 * scale),
     maxCharsPerLine: 16,
     showSpeaker: false,
+    fitToCanvas: true,
   };
 }
 
@@ -126,6 +130,7 @@ function normalizeStyle(value: Partial<AssemblySubtitleStyle> | null | undefined
     marginBottom: Math.max(20, Math.min(500, Math.round(Number(value?.marginBottom ?? fallback.marginBottom)))),
     maxCharsPerLine: Math.max(8, Math.min(30, Math.round(Number(value?.maxCharsPerLine ?? fallback.maxCharsPerLine)))),
     showSpeaker: value?.showSpeaker === true,
+    ...(value?.fitToCanvas === true ? { fitToCanvas: true } : {}),
   };
 }
 
@@ -279,13 +284,13 @@ function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
 }
 
-function wrapSubtitle(text: string, maxChars: number): string {
+function wrapSubtitle(text: string, maxChars: number, keepAll = false): string {
   const compact = text.replace(/\s+/g, " ").trim();
   if (compact.length <= maxChars) return compact;
   const lines: string[] = [];
   let rest = compact;
-  while (rest.length > maxChars && lines.length < 2) {
-    const window = rest.slice(0, maxChars + 1);
+  while (rest.length > maxChars && (keepAll || lines.length < 2)) {
+    const window = rest.slice(0, keepAll ? maxChars : maxChars + 1);
     let cut = -1;
     for (let index = window.length - 1; index >= Math.floor(maxChars * 0.58); index -= 1) {
       if (/[，。！？；：、,.!?;:\s]/u.test(window[index])) { cut = index + 1; break; }
@@ -295,7 +300,7 @@ function wrapSubtitle(text: string, maxChars: number): string {
     rest = rest.slice(cut).trim();
   }
   if (rest) lines.push(rest);
-  return lines.slice(0, 2).join("\n");
+  return (keepAll ? lines : lines.slice(0, 2)).join("\n");
 }
 
 function srtTime(ms: number): string {
@@ -388,9 +393,14 @@ function characterDialogue(cue: AssemblySubtitleCue, width: number, height: numb
   return `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${characterStyleName(styleId)},,0,0,0,,${override}${text}`;
 }
 
-function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle): string {
+function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle, canvasWidth?: number): string {
   const prefix = style.showSpeaker && cue.kind === "dialogue" && cue.speaker ? `${cue.speaker}：` : "";
-  return wrapSubtitle(`${prefix}${cue.text}`, style.maxCharsPerLine);
+  // A full-width glyph may occupy the font size. Reserve both ASS margins,
+  // outline and shadow; the user's line count is an upper bound, not permission to clip.
+  const limit = style.fitToCanvas && canvasWidth
+    ? Math.max(1, Math.min(style.maxCharsPerLine, Math.floor((canvasWidth - 96 - 2 * (style.outlineWidth + 1)) / style.fontSize)))
+    : style.maxCharsPerLine;
+  return wrapSubtitle(`${prefix}${cue.text}`, limit, style.fitToCanvas === true);
 }
 
 function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: AssemblySubtitleStyle, attemptId?: string): { srtPath: string; assPath: string } {
@@ -403,7 +413,7 @@ function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySu
   const srt = cues.filter((cue) => cue.kind !== "character").map((cue, index) => [
     String(index + 1),
     `${srtTime(cue.startMs)} --> ${srtTime(cue.endMs)}`,
-    subtitleText(cue, style),
+    subtitleText(cue, style, assembly.canvas_width),
   ].join("\r\n")).join("\r\n\r\n") + (cues.length ? "\r\n" : "");
   const ass = subtitleAss(assembly, cues, style);
   writeFileSync(srtPath, `\uFEFF${srt}`, "utf8");
@@ -430,7 +440,7 @@ function subtitleAss(assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: 
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ...cues.map((cue) => cue.kind === "character"
       ? characterDialogue(cue, assembly.canvas_width, assembly.canvas_height)
-      : `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style))}`),
+      : `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style, assembly.canvas_width))}`),
     "",
   ].join("\r\n");
 }
@@ -632,7 +642,7 @@ export function generateAssemblySubtitles(assemblyId: string, renderId?: string)
   const existing = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
   const id = existing?.id ?? newId("str");
   const now = nowIso();
-  const style = existing ? normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(existing.style_json, {}), assembly.canvas_height) : defaultSubtitleStyle(assembly.canvas_height);
+  const style = existing ? { ...normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(existing.style_json, {}), assembly.canvas_height), fitToCanvas: true } : defaultSubtitleStyle(assembly.canvas_height);
   if (existing) {
     run(
       `UPDATE assembly_subtitle_tracks
@@ -686,7 +696,7 @@ export function saveAssemblySubtitles(
   if (!assembly || !row) return { ok: false as const, error: "请先生成字幕底稿" };
   if (row.status === "queued" || row.status === "running") return { ok: false as const, error: "字幕版正在渲染，暂时不能修改" };
   const cues = input.cues ? normalizeCues(input.cues) : normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
-  const style = normalizeStyle(input.style ?? fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height);
+  const style = { ...normalizeStyle(input.style ?? fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height), fitToCanvas: true };
   const currentEdlHash = edlHash(assembly.edl_json);
   // 保存人工调整后的字幕时，字幕轴以当前 EDL 为准，并自动绑定当前版本可用的无字幕母版。
   // 否则会出现“字幕已保存，但仍绑定旧母版，渲染按钮永久禁用”的死锁。

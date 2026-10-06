@@ -19,7 +19,61 @@ const {queueRecapRender,tickRecapRender,listRecapSegments}=await import("./recap
 const {startEpisodePipeline,tickEpisodePipelines,getPipelineExecutionSnapshot,getEpisodePipeline,resumeAwaitingAssemblyUpscale}=await import("../pipeline/episode-pipeline.ts");
 const {listDistributionCandidates,createDistributionTask}=await import("../distribution/distribution.ts");
 const {api}=await import("../api.ts");
+const {setAssemblyDeliveryMode}=await import("./upscale.ts");
+const {ensureSampleAssemblyDeliveryRoute}=await import("./upscale-state.ts");
+const {resizeSubtitleStyle}=await import("./subtitle-layout.ts");
 after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+
+test("旧大画布切换480P：人工模式、自动检查点与显式总装都同步默认及人工字幕比例",{timeout:180_000},async()=>{
+  for(const route of ["manual","checkpoint","render"]) {
+    const f=await fixture(false);
+    const track=getAssemblySubtitleTrack(f.id)!;
+    const legacy={...track.style,fontSize:46,marginBottom:116,outlineWidth:3};delete legacy.fitToCanvas;
+    run("UPDATE assemblies SET canvas_width=834,canvas_height=1112 WHERE id=?",f.id);
+    run("UPDATE assembly_subtitle_tracks SET style_json=? WHERE id=?",toJson(legacy),f.trackId);
+    const cues=get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.cues_json;
+    if(route!=="manual")run("UPDATE jobs SET input_json=? WHERE id=(SELECT job_id FROM assets WHERE shot_id=? AND selected=1 AND kind='video')",
+      toJson({options:{browserModel:"Seedance 2.5 (样片模式)"}}),f.shot.id);
+    if(route==="manual")setAssemblyDeliveryMode(f.id,"upscale");
+    else if(route==="checkpoint")assert.equal(ensureSampleAssemblyDeliveryRoute(f.id),true);
+    else assert.ok((await queueAssemblyRender(f.id)).ok);
+    const current=getAssemblySubtitleTrack(f.id)!;
+    assert.equal(getAssembly(f.id)!.canvas.height,640);
+    assert.equal(current.style.fontSize,32);assert.equal(current.style.outlineWidth,2);assert.equal(current.style.marginBottom,81);
+    assert.equal(current.style.fitToCanvas,true);
+    assert.equal(get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.cues_json,cues);
+    assert.equal(ensureSampleAssemblyDeliveryRoute(f.id),false,"already-routed reads do not scale twice");
+    if(route==="render")assert.equal((await tickAssemblyRender()).status,"succeeded");
+  }
+  const custom={fontSize:60,marginBottom:150,outlineWidth:4,fontName:"custom",primaryColor:"#ABCDEF",maxCharsPerLine:12};
+  const adapted=resizeSubtitleStyle(custom,1112,640);
+  assert.equal(adapted.fontSize,42);assert.equal(adapted.marginBottom,105);assert.equal(adapted.outlineWidth,2.8);
+  assert.equal(adapted.fontName,custom.fontName);assert.equal(adapted.primaryColor,custom.primaryColor);assert.equal(adapted.maxCharsPerLine,12);
+});
+
+test("480P长句完整烧录且左右不裁切，720P缩放保持安全边界；超长文字不丢末句",{timeout:90_000},async()=>{
+  const f=await fixture(),track=getAssemblySubtitleTrack(f.id)!;
+  const line="磁轨已放开，按账本分区走，别挤。";
+  assert.ok(saveAssemblySubtitles(f.id,{cues:track.cues.map(c=>({...c,text:line}))}).ok);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const rendered=getAssemblySubtitleTrack(f.id)!;
+  const ass=readFileSync(get<{ass_path:string}>("SELECT ass_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.ass_path,"utf8");
+  const event=ass.split(/\r?\n/).find(l=>l.startsWith("Dialogue: 0,"))!;
+  const text=event.split(",").slice(9).join(",");assert.equal(text.replaceAll("\\N",""),line);assert.ok(text.includes("\\N"));
+  const feature=readUpscaleState(f.id).feature!,upscaled=join(dir,"safe-subtitles-720.mp4");
+  await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-an",upscaled]);
+  for(const [path,width,height] of [[feature.path,480,640],[upscaled,720,960]] as const) {
+    const raw=join(dir,`safe-subtitles-${width}.raw`);await ff(["-ss","1","-i",path,"-vf","format=gray","-frames:v","1","-f","rawvideo",raw]);
+    const pixels=readFileSync(raw);let count=0,minX:number=width,maxX=0;
+    for(let y=Math.floor(height*.6);y<height;y++)for(let x=0;x<width;x++)if(pixels[y*width+x]>200){count++;minX=Math.min(minX,x);maxX=Math.max(maxX,x);}
+    assert.ok(count>80,"actual subtitle pixels must exist");assert.ok(minX>=width*.06 && maxX<width*.94,`safe text bounds ${minX}..${maxX}/${width}`);
+  }
+  const long=line.repeat(6)+"保留最后一句。";
+  assert.ok(saveAssemblySubtitles(f.id,{cues:rendered.cues.map(c=>({...c,text:long}))}).ok);
+  const savedAss=readFileSync(get<{ass_path:string}>("SELECT ass_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.ass_path,"utf8");
+  const savedText=savedAss.split(/\r?\n/).find(l=>l.startsWith("Dialogue: 0,"))!.split(",").slice(9).join(",");
+  assert.equal(savedText.replaceAll("\\N",""),long);
+});
 async function ff(args:string[]) {return captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y",...args],{timeoutMs:60_000});}
 async function probe(path:string) {return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-show_streams","-show_format","-of","json",path],{timeoutMs:30_000})).stdout);}
 async function spectrum(path:string, start:number, frequency:number) {

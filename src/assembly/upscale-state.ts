@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ASSET_DIR, all, fromJson, get, run, toJson, nowIso } from "../db.ts";
 import { mediaInputFileVersion } from "./render-input-version.ts";
+import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 
 export type AssemblyDeliveryMode = "direct" | "upscale";
 export type FeatureReceipt = { id: string; inputVersion: string; path: string; file: unknown;
@@ -36,8 +37,8 @@ export function ensureSampleAssemblyDeliveryRoute(id: string): boolean {
   if(get("SELECT id FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running','paused')",id)
     ||get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')",id)) return false;
   const ratio=row.canvas_width/row.canvas_height;
-  run("UPDATE assemblies SET delivery_mode='upscale',canvas_width=?,canvas_height=?,include_bgm=1,updated_at=? WHERE id=?",
-    ratio>=1?Math.round(480*ratio/2)*2:480,ratio>=1?480:Math.round(480/ratio/2)*2,nowIso(),id);
+  resizeAssemblyCanvas(id, ratio>=1?Math.round(480*ratio/2)*2:480, ratio>=1?480:Math.round(480/ratio/2)*2);
+  run("UPDATE assemblies SET delivery_mode='upscale',include_bgm=1,updated_at=? WHERE id=?",nowIso(),id);
   return true;
 }
 export function readUpscaleState(id: string): UpscaleState {

@@ -10,6 +10,7 @@ import { assemblyDeliveryMode, currentUpscaleFeature, currentUpscaleUpload, epis
   readUpscaleState, writeUpscaleState, type AssemblyDeliveryMode } from "./upscale-state.ts";
 import { mediaInputFileVersion } from "./render-input-version.ts";
 import { resolveMergeInputs } from "./recap.ts";
+import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 
 export class UpscaleError extends Error {
   code: string; status: number;
@@ -44,8 +45,8 @@ export function setAssemblyDeliveryMode(id: string, mode: AssemblyDeliveryMode) 
   if (mode === "upscale" && assemblyDeliveryMode(id) !== mode) {
     const canvas=get<{canvas_width:number;canvas_height:number}>("SELECT canvas_width,canvas_height FROM assemblies WHERE id=?",id)!;
     const ratio=canvas.canvas_width/canvas.canvas_height;
-    run("UPDATE assemblies SET canvas_width=?,canvas_height=?,include_bgm=1 WHERE id=?",
-      ratio>=1?Math.round(480*ratio/2)*2:480,ratio>=1?480:Math.round(480/ratio/2)*2,id);
+    resizeAssemblyCanvas(id, ratio>=1?Math.round(480*ratio/2)*2:480,ratio>=1?480:Math.round(480/ratio/2)*2);
+    run("UPDATE assemblies SET include_bgm=1 WHERE id=?",id);
   }
   run("UPDATE assemblies SET delivery_mode=?,updated_at=? WHERE id=?", mode, nowIso(), id);
   return assemblyUpscaleInfo(id);

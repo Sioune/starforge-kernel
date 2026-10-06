@@ -14,6 +14,7 @@ import { hasAssemblyQcReport } from "../shared/assembly-qc.ts";
 import { assemblyRenderInputVersion, assemblyRenderInputCurrent } from "./render-input-version.ts";
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { assemblyDeliveryMode, episodeUsesSampleVideo } from "./upscale-state.ts";
+import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -316,8 +317,8 @@ export async function createAssemblyFromEpisode(episodeId: string) {
       && !get("SELECT id FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running','succeeded') LIMIT 1", existing.id)
       && !get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','succeeded','paused','cancelled') LIMIT 1", existing.id)) {
       const clips = readEdl(existing).clips, canvas = canvasForEpisode(episode, clips);
-      run("UPDATE assemblies SET delivery_mode='upscale',canvas_width=?,canvas_height=?,include_bgm=1 WHERE id=?",
-        canvas.width, canvas.height, existing.id);
+      resizeAssemblyCanvas(existing.id, canvas.width, canvas.height);
+      run("UPDATE assemblies SET delivery_mode='upscale',include_bgm=1 WHERE id=?",existing.id);
     }
     return { ok: true as const, assembly: getAssembly(existing.id)! };
   }
@@ -374,8 +375,8 @@ export async function resyncAssembly(id: string) {
     if (nextEdl !== row.edl_json || canvas.width !== row.canvas_width || canvas.height !== row.canvas_height || canvas.fps !== row.fps)
       run("INSERT INTO assembly_edl_history (id,assembly_id,title,edl_json,status,qc_json,reason,created_at) VALUES (?,?,?,?,?,?,?,?)",
         newId("aed"), id, row.title, row.edl_json, row.status, row.qc_json, "同步当前优选视频（保留原分段、速度及人工排除）", nowIso());
-    run("UPDATE assemblies SET edl_json=?,canvas_width=?,canvas_height=?,fps=?,updated_at=? WHERE id=?",
-      nextEdl, canvas.width, canvas.height, canvas.fps, nowIso(), id);
+    resizeAssemblyCanvas(id, canvas.width, canvas.height);
+    run("UPDATE assemblies SET edl_json=?,fps=?,updated_at=? WHERE id=?",nextEdl, canvas.fps, nowIso(), id);
     run("COMMIT");
   } catch (error) { run("ROLLBACK"); throw error; }
   await runQc(id);
@@ -900,7 +901,8 @@ export async function queueAssemblyRender(id: string) {
     if (get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')", id))
       return {ok:false as const,error:"原字幕合成仍在执行、暂停或取消，请先处理原任务再启用超分通道"};
     const canvas = canvasForEpisode(getEpisode(assembly.episodeId)!, assembly.clips);
-    run("UPDATE assemblies SET delivery_mode='upscale',canvas_width=?,canvas_height=?,include_bgm=1 WHERE id=?",canvas.width,canvas.height,id);
+    resizeAssemblyCanvas(id, canvas.width, canvas.height);
+    run("UPDATE assemblies SET delivery_mode='upscale',include_bgm=1 WHERE id=?",id);
   }
   const qc = await runQc(id);
   if (!qc?.ok) return { ok: false as const, error: "QC 未通过：仍有缺失镜头或无效片段，不能正式渲染。" };
