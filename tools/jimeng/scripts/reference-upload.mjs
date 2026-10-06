@@ -197,7 +197,7 @@ export function preparationFailurePatch(task, error, command = 'prepare') {
   const preIntentSubmit = command === 'submit'
     && ['awaiting_confirmation', 'auto_confirming'].includes(task?.state)
     && task?.confirmationDecision !== 'manual_required'
-    && /^(?:JIMENG_|提交前(?:提示词|参考图|附件|模型|配置))/u.test(reason);
+    && /^(?:JIMENG_|提交前(?:提示词|参考图|附件|模型|配置)|没有找到(?:画幅\/分辨率按钮|生成提交按钮|提示词输入框|可核验的提示词输入框)|生成模式实际为)/u.test(reason);
   if (!task || task.submissionAttempt || task.submittedAt || task.boundRecord
     || ['submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected'].includes(task.automation?.checkpoint)
     || (!['filling', 'blocked_setup', 'blocked_interference'].includes(task.state) && !preIntentSubmit)) return null;

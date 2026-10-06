@@ -6,6 +6,7 @@ import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTas
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
+import { assertPreparedSubmissionContext } from "./submission-context.mjs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -105,7 +106,7 @@ async function connectPage(cdpUrl) {
   return { browser, context, page };
 }
 
-async function pageSnapshot(page, label) {
+async function pageSnapshot(page, label, { diagnostic = false } = {}) {
   const data = await page.evaluate(() => {
     const visible = (element) => {
       const style = getComputedStyle(element);
@@ -252,7 +253,9 @@ async function pageSnapshot(page, label) {
         })),
     };
   });
-  const remoteReferences = await remoteReferenceAudit(page, 0, { expand: false });
+  let remoteReferences;
+  try { remoteReferences = await remoteReferenceAudit(page, 0, { expand: false }); }
+  catch (error) { if (!diagnostic) throw error; remoteReferences = { verified: false, error: String(error) }; }
   const generation = await generationProgress(page);
   const screenshot = join(OUTPUT_DIR, `${label}-${Date.now()}.png`);
   await page.screenshot({ path: screenshot, fullPage: false, timeout: 30_000 }).catch(() => {});
@@ -1192,7 +1195,7 @@ async function main() {
         await clickWithoutInterception((await video.count()) ? video : videoCard);
         await page.waitForTimeout(3_000);
       }
-      const snapshot = await pageSnapshot(page, `inspect-${jobId}`);
+      const snapshot = await pageSnapshot(page, `inspect-${jobId}`, { diagnostic: true });
       console.log(JSON.stringify({ ok: true, jobId, taskState: task.state, configuredSettings, settingsDebug, durationDebug, ...snapshot }, null, 2));
       return;
     }
@@ -1287,6 +1290,7 @@ async function main() {
     if (command === "submit") {
       const claimed = await acquireLease(kernelApi, jobId, task);
       leaseToken = claimed.leaseToken;
+      await assertPreparedSubmissionContext(page, task, { isCurrent: isCurrentUpload });
       const submit = page.locator("button.submit-button-hEPL4O:visible, button.submit-button-mPqQot:visible").last();
       if (!(await submit.count())) throw new Error("没有找到生成提交按钮");
       const selectedSettings = await configureSettings(page, task);
