@@ -201,8 +201,8 @@ async function packetHashes(path:string,stream="v:0") {
   return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams",stream,
     "-show_packets","-show_data_hash","sha256","-show_entries","packet=data_hash","-of","json",path],{timeoutMs:30_000})).stdout).packets.map((p:{data_hash:string})=>p.data_hash);
 }
-async function decodedFrames(path:string,pixelFormat="yuv420p") {
-  const r=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",path,"-map","0:v:0","-pix_fmt",pixelFormat,"-fps_mode","passthrough","-f","framemd5","-"],{timeoutMs:30_000});
+async function decodedFrames(path:string,pixelFormat="yuv420p",filter?:string) {
+  const r=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",path,"-map","0:v:0",...(filter?["-vf",filter]:[]),"-pix_fmt",pixelFormat,"-fps_mode","passthrough","-f","framemd5","-"],{timeoutMs:30_000});
   return r.stdout.split(/\r?\n/).filter(x=>x&&!x.startsWith("#")).map(x=>x.split(",").at(-1)!.trim());
 }
 async function presentationTimes(path:string) {
@@ -259,12 +259,17 @@ test("E01式720x968非标准时间基准：480P预告单独适配，正片编码
   const body=join(dir,"e01-rational-clock.mp4"),preview=join(dir,"e01-small-preview.mp4"),out=join(dir,"e01-hard-final.mp4");
   await ff(["-f","lavfi","-i","testsrc2=s=720x968:r=903623/33093:d=2","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2",
     "-c:v","libx264","-crf","22","-video_track_timescale","903623","-c:a","aac","-t","2",body]);
-  await ff(["-f","lavfi","-i","color=c=red:s=480x644:r=24:d=1","-f","lavfi","-i","sine=frequency=220:sample_rate=48000:duration=1",
+  await ff(["-f","lavfi","-i","testsrc2=s=480x644:r=24:d=1","-f","lavfi","-i","sine=frequency=220:sample_rate=48000:duration=1",
     "-c:v","libx264","-qp","0","-c:a","flac","-sample_fmt","s32","-strict","-2","-t","1",preview]);
   const result=await renderUpscaledFinal({uploadPath:body,featureAudioPath:"no-need-to-open-original.mp4",lead:null,tail:{path:preview,durationMs:1000},outputPath:out});
   assert.equal(result.videoCopied,true);assert.equal(result.audioCopied,true);
   const info=await mediaInfo(out);assert.equal(info.streams[0].width,720);assert.equal(info.streams[0].height,968);
   const coded=await codedPictureHashes(body);assert.deepEqual((await codedPictureHashes(out)).slice(0,coded.length),coded);
+  const bodyFrames=await decodedFrames(body),previewFrames=await decodedFrames(preview,"yuv420p",
+    "scale=720:968:force_original_aspect_ratio=decrease,pad=720:968:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p");
+  assert.deepEqual(await decodedFrames(out),[...bodyFrames,...previewFrames],"both the body AND every preview frame must remain correct");
+  const bytes=readFileSync(out),avcc=bytes.indexOf(Buffer.from("avcC"));assert.ok(avcc>0);
+  assert.equal(bytes[avcc+5],244,"declare the lossless preview profile before a player chooses its decoder; the first body's High profile is insufficient");
   const audio=await packetHashes(body,"a:0");assert.deepEqual((await packetHashes(out,"a:0")).slice(0,audio.length),audio);
   for(const stream of ["v:0","a:0"]) {
     const original=await packetTimestamps(body,stream);
@@ -273,7 +278,7 @@ test("E01式720x968非标准时间基准：480P预告单独适配，正片编码
   }
   const times=await presentationTimes(body),actual=await presentationTimes(out);
   for(let i=0;i<times.length;i++)assert.ok(Math.abs(actual[i]-times[i])<0.000003,"body timing keeps its original clock");
-  assert.ok(statSync(out).size<statSync(body).size*2,"a short plain preview must not cause lossless re-encoding of the body");
+  assert.ok(statSync(out).size<statSync(body).size*3,"a short preview must not cause lossless re-encoding of the body");
 });
 
 test("没有包装时原超分视频/音频编码包原样复制，不读取或替换其已有声音",{timeout:180_000},async()=>{

@@ -4,9 +4,10 @@ import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
 import { losslessVideoArgs, sourcePreservingPixelFormat } from "./video-quality.ts";
+import { declareAvcTrackRequirements } from "./avc-track-config.ts";
 
 /** Final packaging changes must not invalidate a frozen external-upscale feature. */
-export const UPSCALE_FINAL_POLICY = "returned-feature-bitstream-copy-v2";
+export const UPSCALE_FINAL_POLICY = "returned-feature-bitstream-copy-v3";
 type Segment = { path: string; durationMs: number };
 type VideoStream = { codec_name?: string; profile?: string; width: number; height: number; pix_fmt?: string;
   sample_aspect_ratio?: string; time_base?: string; extradata_hash?: string;
@@ -72,8 +73,8 @@ export async function renderUpscaledFinal(input: {
         const pixel = nativePixel;
         // Give packaging a different coded macroblock height, then crop its
         // extra padding in SPS. Visible dimensions and pixels remain unchanged.
-        // This forces decoder reinitialization at High/High444 QP0 boundaries
-        // without an unsupported 444 chroma format or lossy template encoding.
+        // This resets decoder reference storage at High/High444 QP0 boundaries.
+        // The final avcC must also declare High444 before decoder selection.
         const paddedH264 = v.codec_name === "h264" && v.profile !== "High 4:4:4 Predictive";
         const sar = v.sample_aspect_ratio && v.sample_aspect_ratio !== "N/A" ? v.sample_aspect_ratio : "1:1";
         const videoArgs = v.codec_name === "h264" ? losslessVideoArgs(pixel)
@@ -163,6 +164,8 @@ export async function renderUpscaledFinal(input: {
       ...(audioCopied ? ["-c:a", "copy"] : losslessAudioArgs()), "-video_track_timescale", String(timescale),
       "-avoid_negative_ts", "disabled", "-movflags", "+faststart", input.outputPath);
     await execute(args);
+    if (!sameHeaders && v.codec_name === "h264")
+      await declareAvcTrackRequirements(input.outputPath, videos.map(segment => segment.path));
     return { width, height, durationMs: videos.reduce((sum, s) => sum + s.durationMs, 0), videoCopied: true, audioCopied };
   } finally {
     if (dirname(resolve(workDir)) !== resolve(dirname(input.outputPath))) throw new Error("正式总装临时目录越界");

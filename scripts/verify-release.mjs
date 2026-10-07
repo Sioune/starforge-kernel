@@ -211,6 +211,7 @@ run(process.execPath, [
   "src/episodes/episode-management.test.ts",
   "src/assembly/subtitles.test.ts",
   "src/assembly/upscale.test.ts",
+  "src/assembly/avc-track-config.test.ts",
   "src/assembly/render-input-version.test.ts",
   "src/assembly/media-runtime.test.ts",
   "src/assembly/render-coverage.test.ts",
