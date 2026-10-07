@@ -192,6 +192,11 @@ test("480P样片按冻结生成记录分流，人工正片输出无片头尾，�
 async function mediaInfo(path:string) {
   return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-show_streams","-of","json",path],{timeoutMs:30_000})).stdout);
 }
+async function packetTimestamps(path:string,stream="v:0") {
+  const info=JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams",stream,
+    "-show_packets","-show_entries","packet=pts,dts","-of","json",path],{timeoutMs:30_000})).stdout);
+  return info.packets.map((p:{pts:number;dts:number})=>[p.pts,p.dts]);
+}
 async function packetHashes(path:string,stream="v:0") {
   return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams",stream,
     "-show_packets","-show_data_hash","sha256","-show_entries","packet=data_hash","-of","json",path],{timeoutMs:30_000})).stdout).packets.map((p:{data_hash:string})=>p.data_hash);
@@ -261,6 +266,11 @@ test("E01式720x968非标准时间基准：480P预告单独适配，正片编码
   const info=await mediaInfo(out);assert.equal(info.streams[0].width,720);assert.equal(info.streams[0].height,968);
   const coded=await codedPictureHashes(body);assert.deepEqual((await codedPictureHashes(out)).slice(0,coded.length),coded);
   const audio=await packetHashes(body,"a:0");assert.deepEqual((await packetHashes(out,"a:0")).slice(0,audio.length),audio);
+  for(const stream of ["v:0","a:0"]) {
+    const original=await packetTimestamps(body,stream);
+    assert.deepEqual((await packetTimestamps(out,stream)).slice(0,original.length),original,
+      "preserve the feature clock and AAC preroll; copying payload alone must not delay audio");
+  }
   const times=await presentationTimes(body),actual=await presentationTimes(out);
   for(let i=0;i<times.length;i++)assert.ok(Math.abs(actual[i]-times[i])<0.000003,"body timing keeps its original clock");
   assert.ok(statSync(out).size<statSync(body).size*2,"a short plain preview must not cause lossless re-encoding of the body");

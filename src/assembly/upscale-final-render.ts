@@ -109,7 +109,8 @@ export async function renderUpscaledFinal(input: {
     const sameHeaders = videos.every(s => videoSignature(s.video) === videoSignature(v));
     if (!sameHeaders && !["h264", "hevc"].includes(v.codec_name!)) throw new Error("正片与预告编码不兼容；正片不会重新编码");
     const audioCopied = audioCopyCompatible(audios.map(s => s.stream));
-    const args: string[] = [], filters: string[] = [];
+    // Preserve negative AAC priming timestamps and the returned video clock.
+    const args: string[] = ["-copyts"], filters: string[] = [];
     let index = 1, videoTag: string[] = [];
     if (videos.length === 1) args.push("-i", body.path);
     else {
@@ -160,7 +161,7 @@ export async function renderUpscaledFinal(input: {
     // Final assembly has no video encoder fallback, including mismatched packaging headers.
     args.push("-map", "0:v:0", "-map", audioMap, "-c:v", "copy", ...videoTag,
       ...(audioCopied ? ["-c:a", "copy"] : losslessAudioArgs()), "-video_track_timescale", String(timescale),
-      "-movflags", "+faststart", input.outputPath);
+      "-avoid_negative_ts", "disabled", "-movflags", "+faststart", input.outputPath);
     await execute(args);
     return { width, height, durationMs: videos.reduce((sum, s) => sum + s.durationMs, 0), videoCopied: true, audioCopied };
   } finally {
