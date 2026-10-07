@@ -212,7 +212,8 @@ type PipelineState = {
   dependencyWait?: { shotId: string; reason: string };
   dependencyReviews?: Record<string, { shotId: string; assetId: string; inputSignature?: string; status: string; checkedAt: string }>;
   dependencyKeyframeRepair?: { status: "repairing" | "resolved"; requesterId: string; sourceImageId: string;
-    sourceVideoId: string; sourceVideoJobId: string; reviewSignature: string; startedAt: string; finishedAt?: string };
+    sourceVideoId: string; sourceVideoJobId: string; reviewSignature: string; startedAt: string; finishedAt?: string;
+    resolution?: { kind: "manual-video-selection"; assetId: string; selectedAt: string } };
   videoPromptRepairs?: Record<string, { sourceSignature: string; attempts: number; feedback: string }>;
   videoPromptWorkflows?: Record<string, { id: string; jobId?: string; phase: "writing" | "audit" | "saving" }>;
   /** Read-only legacy cooldown; new failures use recoveryIssues, never this exhausted budget. */
@@ -1582,11 +1583,41 @@ type PipelineJob = {
 /** A remote submission is a paid side effect. A local timeout does not prove that Jimeng failed. */
 export function submittedJimengJobWithoutVideo(shotId: string): string | undefined {
   if (usableSelectedAsset(shotId, "video")) return undefined;
+  const supersededJobId = dependencyRepairForShot(shotId)?.sourceVideoJobId;
   const jobs = all<{ id: string }>(
     "SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC",
     shotId,
   );
-  return jobs.find(({ id }) => Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
+  return jobs.find(({ id }) => id !== supersededJobId && Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
+}
+
+/** An explicit human preference can retain the original video after a source
+ * keyframe repair. Automatic collection must never make that decision. Keep the
+ * failed review/paid receipts/budgets intact; retire only this repair checkpoint. */
+export function selectManualPipelineVideo(shotId: string, assetId: string): boolean {
+  const shot = getShot(shotId);
+  if (!shot || getAsset(assetId)?.kind !== "video") return false;
+  const issue = videoCandidateIssue(shot, assetId);
+  if (issue) throw new PipelineApiError("VIDEO_RESULT_UNRESOLVED", issue);
+  const parent = rowForEpisode(shot.episodeId);
+  const child = parent && shotRows(parent).find(node => node.scope_shot_id === shotId);
+  const state = child && pipelineState(child);
+  const repair = state?.dependencyKeyframeRepair;
+  if (child && repair?.status === "repairing" && get<{ id: string }>(
+    "SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND status IN ('queued','running') LIMIT 1", shotId))
+    throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY", "本镜原任务仍在执行，请待原任务结束后确认优选；不会重复制作");
+  if (!selectAsset(shotId, assetId)) return false;
+  if (parent && parent.status !== "cancelled" && child && child.status !== "cancelled" && state && repair?.status === "repairing") {
+    const at = nowIso();
+    const next = clearActiveState(child, state);
+    next.dependencyKeyframeRepair = { ...repair, status: "resolved", finishedAt: at,
+      resolution: { kind: "manual-video-selection", assetId, selectedAt: at } };
+    const complete = child.status === "running" || child.status === "attention";
+    updatePipeline(child, { state: next, activeJobId: null, error: null,
+      ...(complete ? { status: "completed", stage: "create-assembly", progress: BASE_PROGRESS["create-assembly"], finishedAt: at } : {}),
+      message: `${shot.code} 人工确认现有视频优选，保留旧审核及原修复预算；后续按当前视频继续` }, parent.status);
+  }
+  return true;
 }
 
 /** Repair old premature attention states automatically, but never a user pause/cancellation. */
@@ -1616,6 +1647,8 @@ function recoverVideoAttention(): void {
 }
 
 async function automaticallySelectVideo(baseUrl: string, row: PipelineRow, shot: Shot, assetId: string): Promise<void> {
+  if (dependencyRepairForShot(shot.id)?.sourceVideoId === assetId)
+    throw new PipelineApiError("VIDEO_REPAIR_SOURCE_SUPERSEDED", `${shot.code} 原视频仍处于前镜修复隔离，不能用自动回收确认旧片`);
   const issue = videoCandidateIssue(shot, assetId);
   if (issue) throw new PipelineApiError("VIDEO_RESULT_UNRESOLVED", `${shot.code}：${issue}`);
   const latest = reloadPipeline(row);
@@ -3562,6 +3595,12 @@ async function tickGenerationStage(
   if (state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
   if (capability === "image" && startPropAppearance(row, config, shots)) return;
   if (capability === "video") {
+    const repair = state.activeTargetId && dependencyRepairForShot(state.activeTargetId);
+    if (repair && (row.active_job_id === repair.sourceVideoJobId || state.pendingVideoIdentityQcAssetId === repair.sourceVideoId)) {
+      updatePipeline(row, { activeJobId: null, state: clearActiveState(row, state),
+        message: "前镜修复保留的旧视频已脱离回收循环；等待替换视频或人工确认当前优选" });
+      return;
+    }
     if (state.videoSelectionRetryAt && Date.now() < Date.parse(state.videoSelectionRetryAt)) return;
     const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "video") && !skippedTargetIds(state).has(shot.id));
     const active = state.activeTargetId ? missing.find((shot) => shot.id === state.activeTargetId) : undefined;

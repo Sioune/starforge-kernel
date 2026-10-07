@@ -183,7 +183,7 @@ import {
 import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHealth, resolveProfile, resolveSecretValue, setProfileSecret, upsertProfile } from "./providers/registry.ts";
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
-  cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline,
+  cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo,
   keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
@@ -2379,7 +2379,13 @@ api.post("/shots/:id/assets/:assetId/select", async (c) => {
   if (keyframeQc?.status === "stale" && !keyframeQcAccepted(keyframeQc)) {
     return fail(c as never, 409, "KEYFRAME_QC_STALE", "上一镜关键帧或资产固定属性已变化，请重新质检跨镜连续性后再优选。");
   }
-  const ok = selectAsset(shotId, assetId);
+  let ok: boolean;
+  try { ok = asset.kind === "video" && !currentJobBusinessOwner() && body.selectionSource !== "automation"
+    ? selectManualPipelineVideo(shotId, assetId) : selectAsset(shotId, assetId); }
+  catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 409, coded.code ?? "VIDEO_SELECTION_FAILED", coded.message);
+  }
   if (!ok) return fail(c as never, 404, "ASSET_NOT_FOUND", "产物不存在或不属于该分镜");
   return c.json({ ok: true });
 });

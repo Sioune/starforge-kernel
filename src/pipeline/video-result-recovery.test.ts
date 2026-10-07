@@ -11,7 +11,9 @@ const { db, get, run, toJson } = await import("../db.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { createDrama, createEpisode, createShot, createShotAsset, selectAsset, selectedAssets } = await import("../domain.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
-const { getEpisodePipeline, startEpisodePipeline, tickEpisodePipelines, pauseEpisodePipeline, resumeEpisodePipeline } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, startEpisodePipeline, tickEpisodePipelines, pauseEpisodePipeline, resumeEpisodePipeline,
+  submittedJimengJobWithoutVideo, getPipelineExecutionSnapshot } = await import("./episode-pipeline.ts");
+const { api } = await import("../api.ts");
 const { reconcileVideoResult, existingVideoJob } = await import("./video-result-recovery.ts");
 const { getJimengBrowserTask, jimengBrowserAdapter } = await import("../providers/adapters/jimeng-browser.ts");
 const { tick } = await import("../engine/runner.ts");
@@ -51,7 +53,10 @@ after(() => { db.close(); rmSync(testDataDir, { recursive: true, force: true });
 
 async function pipelineTick() {
   await tickEpisodePipelines("http://127.0.0.1:1");
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  const deadline = Date.now() + 10000;
+  while (getPipelineExecutionSnapshot().lanes.some(lane => lane.active) && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ok(getPipelineExecutionSnapshot().lanes.every(lane => !lane.active));
 }
 async function withSelectionOnly(work: (calls: string[]) => Promise<void>) {
   const original = globalThis.fetch;
@@ -72,6 +77,89 @@ function stop(episodeId: string) {
   run("UPDATE jobs SET status='cancelled' WHERE status IN ('queued','running') AND target_id IN (SELECT id FROM shots WHERE episode_id=?)", episodeId);
 }
 
+async function repairFixture() {
+  const f = fixture("completed", "succeeded", true);
+  await withSelectionOnly(async calls => { await pipelineTick(); assert.equal(calls.length, 0); });
+  const parent = getEpisodePipeline(f.episode.id)!;
+  const nodeId = get<{id: string}>("SELECT id FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND scope_shot_id=?", parent.id, f.shot.id)!.id;
+  const now = new Date().toISOString();
+  const state = { dependencyKeyframeRepair: { status: "repairing", requesterId: "finished-downstream",
+    sourceImageId: "old-failed-image", sourceVideoId: f.asset.id, sourceVideoJobId: f.jobId,
+    reviewSignature: "original-failed-review", startedAt: now }, activeAction: "video", activeTargetId: f.shot.id,
+    pendingVideoIdentityQcAssetId: f.asset.id,
+    keyframeRemediationAttempts: { [f.shot.id]: { attempts: 2 } }, retryAttempts: { original: { attempts: 3 } } };
+  run("UPDATE episode_pipelines SET stage='generate-videos',state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), parent.id);
+  run("UPDATE episode_shot_pipelines SET status='running',stage='generate-videos',state_json=?,finished_at=NULL WHERE id=?", toJson(state), nodeId);
+  const node = () => { const row = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", nodeId)!;
+    return { ...row, state: JSON.parse(row.state_json) }; };
+  return { ...f, parent, nodeId, node, state };
+}
+
+test("E36：修复隔离的已付费旧片及遗留待优选指针不再自循环回收", async () => {
+  const f = await repairFixture();
+  assert.equal(submittedJimengJobWithoutVideo(f.shot.id), undefined, "submitted fallback also excludes the repair source");
+  await withSelectionOnly(async calls => { await pipelineTick(); assert.equal(calls.length, 0); });
+  assert.equal(f.node().state.pendingVideoIdentityQcAssetId, undefined);
+  assert.equal(f.node().state.activeTargetId, undefined);
+  assert.equal(f.node().state.dependencyKeyframeRepair.status, "repairing", "automatic recovery cannot approve old content");
+  assert.equal(getEpisodePipeline(f.episode.id)!.counts.videos, 0);
+  assert.equal(selectedAssets(f.shot.id, "video")?.id, f.asset.id);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, 1);
+  stop(f.episode.id);
+});
+
+test("E36：人工再次确认当前视频优选后清理旧修复标记，并沿原运行进入总装", async () => {
+  const f = await repairFixture();
+  const response = await api.request(`/shots/${f.shot.id}/assets/${f.asset.id}/select`, { method: "POST" });
+  assert.equal(response.status, 200, await response.text());
+  assert.equal(f.node().state.dependencyKeyframeRepair.status, "resolved");
+  assert.equal(f.node().state.dependencyKeyframeRepair.resolution.assetId, f.asset.id);
+  assert.deepEqual(f.node().state.keyframeRemediationAttempts, f.state.keyframeRemediationAttempts);
+  assert.deepEqual(f.node().state.retryAttempts, f.state.retryAttempts);
+  assert.equal(f.node().state.pendingVideoIdentityQcAssetId, undefined);
+  assert.equal(f.node().status, "completed");
+  await withSelectionOnly(async calls => { await pipelineTick(); assert.equal(calls.length, 0); });
+  assert.ok(["create-assembly", "technical-trim"].includes(getEpisodePipeline(f.episode.id)!.stage));
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM assemblies WHERE episode_id=?", f.episode.id)!.n, 1);
+  assert.equal(getEpisodePipeline(f.episode.id)!.runId, f.parent.runId);
+  assert.equal(getEpisodePipeline(f.episode.id)!.counts.videos, 1);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)!.n, 1);
+  stop(f.episode.id);
+});
+
+test("流水线自动优选或声明 automation 不能冒充人工确认旧修复视频", async () => {
+  const f = await repairFixture();
+  const contexts: Record<string, string>[] = [{ "content-type": "application/json" }, { "content-type": "application/json",
+    "x-kernel-pipeline-id": f.parent.id, "x-kernel-pipeline-run": f.parent.runId, "x-kernel-shot-node-id": f.nodeId }];
+  for (const headers of contexts) {
+    const response = await api.request(`/shots/${f.shot.id}/assets/${f.asset.id}/select`, { method: "POST", headers,
+      body: JSON.stringify(headers["x-kernel-pipeline-id"] ? {} : { selectionSource: "automation" }) });
+    assert.equal(response.status, 200, await response.text());
+    assert.equal(f.node().state.dependencyKeyframeRepair.status, "repairing");
+    assert.equal(getEpisodePipeline(f.episode.id)!.counts.videos, 0);
+  }
+  stop(f.episode.id);
+});
+
+test("人工优选不解除在途任务或暂停/取消检查点", async () => {
+  const f = await repairFixture();
+  run("UPDATE jobs SET status='running' WHERE id=?", f.jobId);
+  let response = await api.request(`/shots/${f.shot.id}/assets/${f.asset.id}/select`, { method: "POST" });
+  assert.equal(response.status, 409);
+  assert.equal(f.node().state.dependencyKeyframeRepair.status, "repairing");
+  run("UPDATE jobs SET status='succeeded' WHERE id=?", f.jobId);
+  run("UPDATE episode_shot_pipelines SET status='paused' WHERE id=?", f.nodeId);
+  response = await api.request(`/shots/${f.shot.id}/assets/${f.asset.id}/select`, { method: "POST" });
+  assert.equal(response.status, 200);
+  assert.equal(f.node().status, "paused");
+  run("UPDATE episode_shot_pipelines SET status='cancelled',state_json=? WHERE id=?", toJson(f.state), f.nodeId);
+  response = await api.request(`/shots/${f.shot.id}/assets/${f.asset.id}/select`, { method: "POST" });
+  assert.equal(response.status, 200);
+  assert.equal(f.node().status, "cancelled");
+  assert.equal(f.node().state.dependencyKeyframeRepair.status, "repairing");
+  stop(f.episode.id);
+});
+
 test("SH004 已落档但指针丢失：直接优选原片，不核验、不重复提交，然后进入总装", async () => {
   const f = fixture();
   assert.equal(getEpisodePipeline(f.episode.id)?.config.videoIdentityQcEnabled, false, "一站到底覆盖旧视频 QC 配置");
@@ -80,7 +168,7 @@ test("SH004 已落档但指针丢失：直接优选原片，不核验、不重�
     assert.equal(selectedAssets(f.shot.id, "video")?.id, f.asset.id);
     assert.equal(getEpisodePipeline(f.episode.id)?.status, "running");
     await pipelineTick();
-    assert.equal(getEpisodePipeline(f.episode.id)?.stage, "create-assembly");
+    assert.ok(["create-assembly", "technical-trim"].includes(getEpisodePipeline(f.episode.id)!.stage));
     assert.equal(calls.length, 1);
   });
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id)?.n, 1);
