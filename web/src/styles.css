@@ -765,10 +765,12 @@ h2 { color: #edf1f4; font-size: 14px; font-weight: 670; letter-spacing: .01em; }
 .assembly-subtitle-metrics strong { color: #f4f1eb; font-size: 19px; font-weight: 670; }
 .assembly-subtitle-toolbar > .row { flex-wrap: wrap; justify-content: flex-end; }
 .assembly-subtitle-layout { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 15px; align-items: start; }
-.assembly-subtitle-cues { display: flex; max-height: 650px; flex-direction: column; gap: 7px; overflow-y: auto; padding-right: 4px; }
+.assembly-subtitle-cues { display: flex; max-height: 650px; flex-direction: column; gap: 7px; overflow-y: auto; padding-right: 4px; container-type: inline-size; container-name: subtitle-cues; }
 .assembly-subtitle-cue { position: relative; display: grid; grid-template-columns: 37px 82px 112px minmax(190px, 1fr) 178px 68px; gap: 7px; align-items: center; padding: 9px 9px 9px 6px; border: 1px solid #35414c; border-left: 3px solid #6d7a86; border-radius: 9px; background: rgba(21, 27, 33, .82); }
 .assembly-subtitle-cue.narration { border-left-color: #d9a65c; background: rgba(61, 45, 26, .18); }
 .assembly-subtitle-cue.active-preview { border-color: rgba(232, 136, 91, .72); background: rgba(92, 53, 35, .24); box-shadow: inset 0 0 0 1px rgba(232, 136, 91, .12); }
+.assembly-subtitle-cue.selected { border-color: var(--accent); background: rgba(92, 53, 35, .38); box-shadow: inset 0 0 0 1px var(--accent); }
+.assembly-subtitle-cue.selected .assembly-subtitle-index { color: #ffd1ad; }
 .assembly-subtitle-index { color: #798896; font: 650 10px/1 "Cascadia Code", Consolas, monospace; text-align: center; }
 .assembly-subtitle-cue select,
 .assembly-subtitle-cue input,
@@ -815,6 +817,16 @@ h2 { color: #edf1f4; font-size: 14px; font-weight: 670; letter-spacing: .01em; }
   .assembly-subtitle-cue .assembly-subtitle-cue-actions { grid-column: 4; grid-row: 1; }
   .assembly-output-row { align-items: flex-start; flex-direction: column; }
   .assembly-output-filename { max-width: 82vw; }
+}
+
+@container subtitle-cues (max-width: 800px) {
+  .assembly-subtitle-cue { grid-template-columns: 28px 82px minmax(0, 1fr) 60px; }
+  .assembly-subtitle-cue .assembly-subtitle-index { grid-column: 1; grid-row: 1; }
+  .assembly-subtitle-cue select { grid-column: 2; grid-row: 1; }
+  .assembly-subtitle-cue .assembly-subtitle-speaker { grid-column: 3; grid-row: 1; }
+  .assembly-subtitle-cue textarea { grid-column: 2 / 4; grid-row: 2; }
+  .assembly-subtitle-cue .assembly-subtitle-time { grid-column: 2 / 4; grid-row: 3; width: 100%; max-width: 260px; justify-self: end; }
+  .assembly-subtitle-cue .assembly-subtitle-cue-actions { grid-column: 4; grid-row: 1 / span 3; }
 }
 
 .job-notifier { top: 90px; right: 26px; }

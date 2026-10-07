@@ -3,6 +3,7 @@ import { startPolling } from "./polling.ts";
 import type { AssemblyUpscaleInfo } from "./api.ts";
 import { useLatestRead } from "./use-latest-read.ts";
 import { createCoalescedWriter } from "./coalesced-writer.ts";
+import { canSplitSubtitleCue, insertSubtitleCue, splitSubtitleCue } from "./subtitle-edit.ts";
 import { api, type AssemblyBgmInfo, type AssemblyAdvice, type AssemblyAiMessage, type AssemblyCandidate, type AssemblyClip, type AssemblyDetail, type AssemblySubtitleCue, type AssemblySubtitleStyle, type AssemblySubtitleTrack, type AssemblySummary, type CharacterLabel, type Profile, type RecapKind, type RecapSegment } from "./api.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
 import { hasAssemblyQcReport } from "../../src/shared/assembly-qc.ts";
@@ -347,6 +348,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   const [rangeCutFeedback, setRangeCutFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [subtitle, setSubtitle] = useState<AssemblySubtitleTrack | null>(null);
   const [subtitleCues, setSubtitleCues] = useState<AssemblySubtitleCue[]>([]);
+  const [selectedSubtitleCueId, setSelectedSubtitleCueId] = useState("");
+  const [subtitleFocusId, setSubtitleFocusId] = useState("");
+  const subtitleCueElements = useRef(new Map<string, HTMLDivElement>());
   const [subtitleStyle, setSubtitleStyle] = useState<AssemblySubtitleStyle>(EMPTY_SUBTITLE_STYLE);
   const [subtitleDirty, setSubtitleDirtyState] = useState(false);
   const subtitleDirtyRef = useRef(false), subtitleRevision = useRef(0);
@@ -431,6 +435,16 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     }, signal);
   };
   useEffect(() => { void loadSubtitles(); }, [assemblyId]);
+  useEffect(() => { setSelectedSubtitleCueId(""); setSubtitleFocusId(""); }, [assemblyId]);
+  useEffect(() => {
+    setSelectedSubtitleCueId(current => subtitleCues.some(cue => cue.id === current) ? current : "");
+    if (!subtitleFocusId) return;
+    const row = subtitleCueElements.current.get(subtitleFocusId);
+    if (!row) return;
+    row.scrollIntoView({ block: "nearest" });
+    row.querySelector<HTMLTextAreaElement>("textarea")?.focus({ preventScroll: true });
+    setSubtitleFocusId("");
+  }, [subtitleCues, subtitleFocusId]);
   const loadCharacterLabels = () => {
     const revision = labelDraftRevision.current;
     return labelRead.run(() => api.characterLabels(assemblyId), result => {
@@ -1229,17 +1243,29 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   };
 
   const addSubtitleCue = () => {
-    const startMs = subtitleCues.reduce((max, cue) => Math.max(max, cue.endMs), 0) + 200;
-    setSubtitleCues((current) => [...current, {
-      id: `manual_${Date.now()}`,
-      kind: "dialogue",
-      speaker: "",
-      text: "",
-      startMs,
-      endMs: startMs + 2000,
-      shotId: "",
-      shotCode: "手动",
-    }]);
+    const id = `manual_${crypto.randomUUID()}`;
+    setSubtitleCues(current => insertSubtitleCue(current, selectedSubtitleCueId, id));
+    setSelectedSubtitleCueId(id);
+    setSubtitleFocusId(id);
+    setSubtitleDirty(true);
+  };
+
+  const splitSelectedSubtitleCue = (cue: AssemblySubtitleCue) => {
+    const id = `manual_${crypto.randomUUID()}`;
+    const parts = splitSubtitleCue(cue, id);
+    if (!parts) return;
+    setSubtitleCues(current => current.flatMap(item => item.id === cue.id ? parts : [item]));
+    setSelectedSubtitleCueId(id);
+    setSubtitleFocusId(id);
+    setSubtitleDirty(true);
+    setSubtitleFeedback({ kind: "success", text: "已将文字和原时间段各分成两半，可以继续调整后保存字幕。" });
+  };
+
+  const deleteSubtitleCue = (id: string) => {
+    const index = subtitleCues.findIndex(cue => cue.id === id);
+    const nextId = subtitleCues[index + 1]?.id ?? subtitleCues[index - 1]?.id ?? "";
+    setSubtitleCues(current => current.filter(cue => cue.id !== id));
+    setSelectedSubtitleCueId(nextId);
     setSubtitleDirty(true);
   };
 
@@ -2035,11 +2061,15 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
               </div>
             </div>
 
+            <p className="hint">点击字幕可选中；新增字幕会插在选中行下方。“拆分”会将文字和原时间段各分成两半，拆分后可继续调整。</p>
             <div className="assembly-subtitle-layout">
               <div className="assembly-subtitle-cues">
                 {subtitleCues.length === 0 && <div className="empty">当前没有字幕。可以新增字幕，或者先回到分镜补齐对白与旁白。</div>}
                 {subtitleCues.map((cue, index) => (
-                  <div className={`assembly-subtitle-cue ${cue.kind}${activeSubtitleCues.some((item) => item.id === cue.id) ? " active-preview" : ""}`} key={cue.id}>
+                  <div className={`assembly-subtitle-cue ${cue.kind}${activeSubtitleCues.some((item) => item.id === cue.id) ? " active-preview" : ""}${selectedSubtitleCueId === cue.id ? " selected" : ""}`} key={cue.id}
+                    ref={element => { if (element) subtitleCueElements.current.set(cue.id, element); else subtitleCueElements.current.delete(cue.id); }}
+                    role="group" aria-label={`第 ${index + 1} 条字幕`} tabIndex={0}
+                    onClickCapture={() => setSelectedSubtitleCueId(cue.id)} onFocusCapture={() => setSelectedSubtitleCueId(cue.id)}>
                     <span className="assembly-subtitle-index">{String(index + 1).padStart(2, "0")}</span>
                     <select value={cue.kind} disabled={activeSubtitle} onChange={(event) => updateSubtitleCue(cue.id, { kind: event.target.value as "dialogue" | "narration", speaker: event.target.value === "narration" ? "旁白" : cue.speaker })}>
                       <option value="dialogue">对白</option>
@@ -2054,7 +2084,8 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                     </div>
                     <div className="assembly-subtitle-cue-actions">
                       <button type="button" onClick={() => { setSubtitlePreviewEnabled(true); seekAssemblyTimeline(cue.startMs + 30); }}>预览</button>
-                      <button className="assembly-subtitle-delete" type="button" disabled={activeSubtitle} onClick={() => { setSubtitleCues((current) => current.filter((item) => item.id !== cue.id)); setSubtitleDirty(true); }}>删除</button>
+                      <button type="button" disabled={activeSubtitle || !canSplitSubtitleCue(cue)} title="将文字和时间各分成两半；需至少两个字符，且时长不少于 0.6 秒" onClick={() => splitSelectedSubtitleCue(cue)}>拆分</button>
+                      <button className="assembly-subtitle-delete" type="button" disabled={activeSubtitle} onClick={() => deleteSubtitleCue(cue.id)}>删除</button>
                     </div>
                   </div>
                 ))}
