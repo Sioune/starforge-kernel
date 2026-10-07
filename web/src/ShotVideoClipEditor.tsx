@@ -188,7 +188,7 @@ export function ShotVideoClipEditor({ shotId, assets, onCreated }: {
               <button type="button" className="ghost" disabled={!active} onClick={playCurrent}>试听该段</button>
               <button type="button" className="ghost" disabled={!valid} onClick={() => { setActiveIndex(0); setSequencePreview(true); }}>顺序试看</button>
             </div>
-            <p className="hint">先播放定位，再抓取起止点；也可直接输入秒数。片段至少 0.2 秒，总长不超过 120 秒。</p>
+            <p className="hint">保留原画质，无损剪切拼接；不同画幅只补边。先播放定位，再抓取起止点；也可直接输入秒数。片段至少 0.2 秒，总长不超过 120 秒。</p>
           </div>
         </div>}
         <div className="shot-video-edit__footer">

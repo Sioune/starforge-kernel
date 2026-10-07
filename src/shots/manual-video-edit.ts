@@ -8,6 +8,9 @@ import { createShotAsset, getAsset, getDrama, getEpisode, getShot, listAssets, t
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
+import { concatFileEntry, losslessVideoArgs, sourcePreservingPixelFormat } from "../assembly/video-quality.ts";
+
+const MANUAL_EDIT_POLICY = "source-pixels-lossless-v1";
 
 export type ManualVideoSegment = { assetId: string; startMs: number; endMs: number };
 export type ManualVideoEditStatus = "queued" | "running" | "succeeded" | "failed";
@@ -62,13 +65,16 @@ export function listManualVideoEdits(shotId: string, limit = 20): ManualVideoEdi
   ).map(toEdit);
 }
 
-async function probeVideo(path: string): Promise<{ width: number; height: number; durationMs: number; hasAudio: boolean }> {
+type EditMedia = { width: number; height: number; durationMs: number; hasAudio: boolean;
+  pixelFormat: string; sampleAspectRatio: string; streamSignature: string; sampleRate: number; channels: number;
+  colorArgs: string[] };
+async function probeVideo(path: string): Promise<EditMedia> {
   try {
   const result = await captureObservedProcess(FFPROBE_EXECUTABLE, [
-    "-v", "error", "-show_entries", "stream=codec_type,width,height:format=duration", "-of", "json", path,
+    "-v", "error", "-show_streams", "-show_data_hash", "sha256", "-show_entries", "format=duration", "-of", "json", path,
   ], { timeoutMs: 30_000 });
     const parsed = JSON.parse(result.stdout || "{}") as {
-      streams?: { codec_type?: string; width?: number; height?: number }[];
+      streams?: Record<string, unknown>[];
       format?: { duration?: string };
     };
     const video = parsed.streams?.find((stream) => stream.codec_type === "video");
@@ -76,7 +82,19 @@ async function probeVideo(path: string): Promise<{ width: number; height: number
     const height = Number(video?.height ?? 0);
     const durationMs = Math.round(Number(parsed.format?.duration ?? 0) * 1000);
     if (!(width > 0 && height > 0 && durationMs > 0)) throw new Error("缺少有效画面或时长");
-    return { width, height, durationMs, hasAudio: Boolean(parsed.streams?.some((stream) => stream.codec_type === "audio")) };
+    const audio = parsed.streams?.find((stream) => stream.codec_type === "audio");
+    const signatureKeys = ["codec_name", "codec_tag_string", "profile", "level", "width", "height", "pix_fmt",
+      "sample_aspect_ratio", "time_base", "r_frame_rate", "sample_rate", "channels", "channel_layout",
+      "color_range", "color_space", "color_transfer", "color_primaries", "extradata_hash"];
+    const signature = (stream: Record<string, unknown> | undefined) => stream
+      ? Object.fromEntries(signatureKeys.map(key => [key, stream[key] ?? null])) : null;
+    const colorArgs = [["color_range", "-color_range"], ["color_space", "-colorspace"],
+      ["color_transfer", "-color_trc"], ["color_primaries", "-color_primaries"]]
+      .flatMap(([key, flag]) => video?.[key] && video[key] !== "unknown" ? [flag, String(video[key])] : []);
+    return { width, height, durationMs, hasAudio: Boolean(audio), pixelFormat: String(video?.pix_fmt ?? ""),
+      sampleAspectRatio: String(video?.sample_aspect_ratio ?? "1:1").replace("N/A", "1:1"),
+      streamSignature: JSON.stringify([signature(video), signature(audio)]),
+      sampleRate: Number(audio?.sample_rate ?? 48000), channels: Number(audio?.channels ?? 2), colorArgs };
   } catch (error) {
     throw new ManualVideoEditError("VIDEO_PROBE_FAILED", `视频媒体信息无效，无法精剪：${error instanceof Error ? error.message : String(error)}`, 422);
   }
@@ -178,42 +196,58 @@ async function renderEdit(edit: ManualVideoEdit): Promise<Asset> {
     sources.push({ asset, media: await probeVideo(asset.path) });
   }
   const first = sources[0]!.media;
-  const scale = Math.min(1, 1920 / Math.max(first.width, first.height));
-  const width = Math.max(2, Math.round(first.width * scale / 2) * 2);
-  const height = Math.max(2, Math.round(first.height * scale / 2) * 2);
+  // A cut must never resize or discard frames. Different canvases get padding only.
+  const width = Math.ceil(Math.max(...sources.map(source => source.media.width)) / 2) * 2;
+  const height = Math.ceil(Math.max(...sources.map(source => source.media.height)) / 2) * 2;
+  const pixelFormat = sourcePreservingPixelFormat(sources.map(source => source.media.pixelFormat));
+  if (sources.some(source => source.media.sampleAspectRatio !== first.sampleAspectRatio
+    || JSON.stringify(source.media.colorArgs) !== JSON.stringify(first.colorArgs)))
+    throw new Error("源视频的像素比例或色彩信息不一致，无法直接无损拼接；不会自动缩放或改变色彩");
+  const streamCopy = sources.every((source, index) => source.media.streamSignature === first.streamSignature
+    && segments[index]!.startMs === 0 && Math.abs(segments[index]!.endMs - source.media.durationMs) <= 1);
   const workDir = safeWorkDir(drama.id, `${edit.id}_${newId("attempt")}`);
   await mkdir(workDir, { recursive: true });
   try {
-    const list: string[] = [];
-    for (const [index, segment] of segments.entries()) {
-      const source = sources[index]!;
-      if (segment.endMs > source.media.durationMs + 100) throw new Error(`第 ${index + 1} 段超出源文件真实时长`);
-      const name = `segment-${String(index + 1).padStart(2, "0")}.mp4`;
-      const path = join(workDir, name);
-      progress(edit.id, `精剪第 ${index + 1}/${segments.length} 段`);
-      const duration = ((segment.endMs - segment.startMs) / 1000).toFixed(3);
-      const start = (segment.startMs / 1000).toFixed(3);
-      const inputArgs = ["-i", source.asset.path];
-      if (!source.media.hasAudio) inputArgs.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
-      await ffmpeg([
-        ...inputArgs,
-        "-ss", start, "-t", duration,
-        "-map", "0:v:0", "-map", source.media.hasAudio ? "0:a:0" : "1:a:0",
-        "-vf", `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=30,format=yuv420p`,
-        "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "160k", "-ar", "48000", "-ac", "2",
-        "-movflags", "+faststart", "-shortest", path,
-      ]);
-      list.push(`file '${name}'`);
-    }
-    const listPath = join(workDir, "segments.txt");
     const tempOutput = join(workDir, "combined.mp4");
-    await writeFile(listPath, list.join("\n") + "\n", "utf8");
-    progress(edit.id, "合并片段并校验成片");
-    await ffmpeg(["-f", "concat", "-safe", "0", "-i", listPath, "-c", "copy", "-movflags", "+faststart", tempOutput], 120_000);
+    if (streamCopy) {
+      const listPath = join(workDir, "segments.ffconcat");
+      await writeFile(listPath, ["ffconcat version 1.0", ...sources.map(source => concatFileEntry(source.asset.path)), ""].join("\n"), "utf8");
+      progress(edit.id, "直接复制原始音视频并拼接（无损）");
+      await ffmpeg(["-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", listPath, "-map", "0:v:0", "-map", "0:a:0?",
+        "-c", "copy", "-movflags", "+faststart", tempOutput]);
+    } else {
+      const inputs: string[] = [], filters: string[] = [], labels: string[] = [];
+      const audio = sources.filter(source => source.media.hasAudio).map(source => source.media);
+      const sampleRate = audio.length ? Math.max(...audio.map(media => media.sampleRate)) : 48000;
+      const channels = audio.length ? Math.max(...audio.map(media => media.channels)) : 2;
+      const channelLayout = channels === 1 ? "mono" : `${channels}c`;
+      for (const [index, segment] of segments.entries()) {
+        const source = sources[index]!;
+        if (segment.endMs > source.media.durationMs + 100) throw new Error(`第 ${index + 1} 段超出源文件真实时长`);
+        progress(edit.id, `准备第 ${index + 1}/${segments.length} 段无损精剪`);
+        const duration = ((segment.endMs - segment.startMs) / 1000).toFixed(3);
+        const start = (segment.startMs / 1000).toFixed(3);
+        inputs.push("-i", source.asset.path);
+        filters.push(`[${index}:v:0]trim=start=${start}:end=${(segment.endMs / 1000).toFixed(3)},setpts=PTS-STARTPTS,` +
+          `format=${pixelFormat},pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2:black,setsar=${first.sampleAspectRatio},settb=AVTB[v${index}]`);
+        // AAC sources have already been compressed. Do not apply another AAC
+        // compression round. Only reconcile genuinely different audio formats.
+        const audioFormat = (source.media.sampleRate !== sampleRate ? `,aresample=${sampleRate}` : "")
+          + (source.media.channels !== channels ? `,aformat=channel_layouts=${channelLayout}` : "");
+        filters.push(source.media.hasAudio
+          ? `[${index}:a:0]atrim=start=${start}:end=${(segment.endMs / 1000).toFixed(3)},asetpts=PTS-STARTPTS${audioFormat},apad=whole_dur=${duration},atrim=duration=${duration}[a${index}]`
+          : `anullsrc=r=${sampleRate}:cl=${channelLayout},atrim=duration=${duration},asetpts=PTS-STARTPTS[a${index}]`);
+        labels.push(`[v${index}][a${index}]`);
+      }
+      filters.push(`${labels.join("")}concat=n=${segments.length}:v=1:a=1[vout][aout]`);
+      progress(edit.id, "无损精剪与拼接：保留原始画面及帧率");
+      await ffmpeg([...inputs, "-filter_complex", filters.join(";"), "-map", "[vout]", "-map", "[aout]",
+        ...losslessVideoArgs(pixelFormat), ...first.colorArgs, "-c:a", "flac", "-sample_fmt", "s32", "-strict", "-2",
+        "-movflags", "+faststart", tempOutput], 600_000);
+      }
     const media = await probeVideo(tempOutput);
     const expectedMs = segments.reduce((sum, segment) => sum + segment.endMs - segment.startMs, 0);
-    if (Math.abs(media.durationMs - expectedMs) > Math.max(1200, segments.length * 180)) {
+    if (Math.abs(media.durationMs - expectedMs) > Math.max(120, segments.length * 80)) {
       throw new Error(`成片时长 ${media.durationMs}ms 与计划 ${expectedMs}ms 偏差过大`);
     }
     const bytes = (await stat(tempOutput)).size;
@@ -255,7 +289,7 @@ export async function tickManualVideoEdits(): Promise<boolean> {
   if (!row) return false;
   const startedAt = nowIso();
   try {
-    return await withMediaWork("manual-video-edit", row.shot_id ?? row.id, row.segments_json,
+    return await withMediaWork("manual-video-edit", row.shot_id ?? row.id, JSON.stringify([MANUAL_EDIT_POLICY, row.segments_json]),
       async (mark) => {
         const claimed = run(`UPDATE shot_video_edits SET status='running', progress_text='准备片段', started_at=?, updated_at=?
           WHERE id=? AND status='queued' AND segments_json=?`, startedAt, startedAt, row.id, row.segments_json);

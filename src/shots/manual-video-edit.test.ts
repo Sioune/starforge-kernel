@@ -83,7 +83,7 @@ test("多条候选按人工区间合成，兼容无声与异画幅，结果不�
   assert.equal(output.selected, false);
   assert.equal(output.shotId, shot.id);
   assert.equal(output.width, 320);
-  assert.equal(output.height, 240);
+  assert.equal(output.height, 320);
   assert.ok(output.durationMs && Math.abs(output.durationMs - 2100) < 500, `实际时长 ${output.durationMs}`);
   assert.ok(existsSync(output.path));
   assert.ok(existsSync(soundPath) && existsSync(silentPath));
@@ -94,4 +94,89 @@ test("多条候选按人工区间合成，兼容无声与异画幅，结果不�
   assert.equal(shotBody.assets.find((asset) => asset.id === output.id)?.manualEditId, edit.id);
   assert.equal(selectAsset(shot.id, output.id), true);
   assert.equal(getAsset(output.id)?.selected, true);
+});
+
+function mediaCommand(executable: string, args: string[]): string {
+  const result = spawnSync(executable, args, { windowsHide: true, encoding: "utf8", timeout: 90_000,
+    maxBuffer: 32 * 1024 * 1024 });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout;
+}
+function frameHashes(path: string, filter?: string): string[] {
+  return mediaCommand(FFMPEG_EXECUTABLE, ["-v", "error", "-i", path, "-map", "0:v:0",
+    ...(filter ? ["-vf", filter] : []), "-fps_mode", "passthrough", "-f", "framemd5", "-"])
+    .split(/\r?\n/).filter(line => line && !line.startsWith("#")).map(line => line.split(",").at(-1)!.trim());
+}
+function packetHashes(path: string): string[] {
+  return (JSON.parse(mediaCommand(FFPROBE_EXECUTABLE, ["-v", "error", "-show_packets", "-show_data_hash", "sha256",
+    "-show_entries", "packet=stream_index,data_hash", "-of", "json", path])) as { packets: { stream_index: number; data_hash: string }[] })
+    .packets.filter(packet => packet.stream_index === 0).map(packet => packet.data_hash);
+}
+function fixtureShot() {
+  const drama = createDrama({ title: "无损精剪" });
+  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "像素核验", sourceScript: "" });
+  const shot = createShot({ episodeId: episode.id, code: "SH001", title: "无损", durationMs: 4000 });
+  return { drama, shot };
+}
+function sourceAsset(f: ReturnType<typeof fixtureShot>, name: string, size: string, rate: number, format = "yuv420p", audioRate?: number) {
+  const path = join(testDataDir, name + ".mp4");
+  mediaCommand(FFMPEG_EXECUTABLE, ["-v", "error", "-y", "-f", "lavfi", "-i", `testsrc2=size=${size}:rate=${rate}:duration=2`,
+    ...(audioRate ? ["-f", "lavfi", "-i", `sine=frequency=440:sample_rate=${audioRate}:duration=2`, "-c:a", "aac"] : []),
+    "-c:v", "libx264", "-g", "240", "-pix_fmt", format, path]);
+  const [width, height] = size.split("x").map(Number);
+  return createShotAsset({ dramaId: f.drama.id, shotId: f.shot.id, kind: "video", mime: "video/mp4",
+    path, bytes: statSync(path).size, width, height, durationMs: 2000, sha256: name });
+}
+
+test("完整兼容片段直接拼接，原视频编码包和每帧像素都不变", { skip: !ffmpegAvailable }, async () => {
+  const f = fixtureShot(), source = sourceAsset(f, "packet-copy", "96x128", 60);
+  const edit = await queueManualVideoEdit(f.shot.id, [{ assetId: source.id, startMs: 0, endMs: 2000 },
+    { assetId: source.id, startMs: 0, endMs: 2000 }]);
+  await tickManualVideoEdits();
+  const done = getManualVideoEdit(edit.id)!;
+  assert.equal(done.status, "succeeded", done.errorText);
+  const output = getAsset(done.outputAssetId)!;
+  assert.deepEqual(packetHashes(output.path), [...packetHashes(source.path), ...packetHashes(source.path)]);
+  assert.deepEqual(frameHashes(output.path), [...frameHashes(source.path), ...frameHashes(source.path)]);
+  assert.equal(output.selected, false);
+});
+
+test("非关键帧切点与混合帧率：保留全部源帧，画面逐帧完全相同", { skip: !ffmpegAvailable }, async () => {
+  const f = fixtureShot(), first = sourceAsset(f, "cut-60fps", "96x128", 60, "yuv420p", 44100),
+    second = sourceAsset(f, "cut-24fps", "96x128", 24, "yuv420p", 48000);
+  const plan = [{ assetId: first.id, startMs: 217, endMs: 1317 }, { assetId: second.id, startMs: 379, endMs: 1621 }];
+  const edit = await queueManualVideoEdit(f.shot.id, plan);
+  await tickManualVideoEdits();
+  const done = getManualVideoEdit(edit.id)!;
+  assert.equal(done.status, "succeeded", done.errorText);
+  const output = getAsset(done.outputAssetId)!;
+  assert.deepEqual(frameHashes(output.path), [...frameHashes(first.path, "trim=start=0.217:end=1.317,setpts=PTS-STARTPTS"),
+    ...frameHashes(second.path, "trim=start=0.379:end=1.621,setpts=PTS-STARTPTS")]);
+  assert.ok(Math.abs(output.durationMs! - 2342) < 100);
+  const audio = JSON.parse(mediaCommand(FFPROBE_EXECUTABLE, ["-v", "error", "-select_streams", "a:0", "-show_entries",
+    "stream=codec_name", "-of", "json", output.path]));
+  assert.equal(audio.streams[0].codec_name, "flac");
+});
+
+test("超过1920及不同画幅只补边：不缩小，原图区域每帧像素相同", { skip: !ffmpegAvailable }, async () => {
+  const f = fixtureShot(), wide = sourceAsset(f, "cut-wide", "2048x32", 24), tall = sourceAsset(f, "cut-tall", "96x128", 24);
+  const edit = await queueManualVideoEdit(f.shot.id, [{ assetId: wide.id, startMs: 250, endMs: 1000 },
+    { assetId: tall.id, startMs: 250, endMs: 1000 }]);
+  await tickManualVideoEdits();
+  const done = getManualVideoEdit(edit.id)!;
+  assert.equal(done.status, "succeeded", done.errorText);
+  const output = getAsset(done.outputAssetId)!;
+  assert.equal(output.width, 2048); assert.equal(output.height, 128);
+  assert.deepEqual(frameHashes(output.path), [...frameHashes(wide.path, "trim=start=0.25:end=1,setpts=PTS-STARTPTS,pad=2048:128:(ow-iw)/2:(oh-ih)/2:black"),
+    ...frameHashes(tall.path, "trim=start=0.25:end=1,setpts=PTS-STARTPTS,pad=2048:128:(ow-iw)/2:(oh-ih)/2:black")]);
+});
+
+test("10位444视频精剪不降位深和色度，每帧源像素完全相同", { skip: !ffmpegAvailable }, async () => {
+  const f = fixtureShot(), source = sourceAsset(f, "cut-10bit", "96x128", 24, "yuv444p10le");
+  const edit = await queueManualVideoEdit(f.shot.id, [{ assetId: source.id, startMs: 250, endMs: 1250 }]);
+  await tickManualVideoEdits();
+  const done = getManualVideoEdit(edit.id)!;
+  assert.equal(done.status, "succeeded", done.errorText);
+  const output = getAsset(done.outputAssetId)!;
+  assert.deepEqual(frameHashes(output.path), frameHashes(source.path, "trim=start=0.25:end=1.25,setpts=PTS-STARTPTS"));
 });
