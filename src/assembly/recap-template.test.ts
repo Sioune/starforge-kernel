@@ -166,7 +166,8 @@ test("真实字幕成片拼接带包装的片头片尾，时长包含两次分�
   const cues = [{ id: "cue_tpl", kind: "narration", speaker: "", text: "正片测试", startMs: 100, endMs: 1500, shotId: "shot_ep_tpl2", shotCode: "SH001" }];
   run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES('str_tpl','asm_ep_tpl2','rnd_tpl',?,'draft',?,'{}',?,?)", hash, toJson(cues), stamp, stamp);
   assert.equal(queueAssemblySubtitleRender("asm_ep_tpl2").ok, true);
-  assert.equal((await tickAssemblySubtitleRender()).status, "succeeded");
+  assert.equal((await tickAssemblySubtitleRender()).status, "succeeded",
+    get<{ error_json: string }>("SELECT error_json FROM assembly_subtitle_tracks WHERE id='str_tpl'")?.error_json);
   const path = get<{ output_path: string }>("SELECT output_path FROM assembly_subtitle_tracks WHERE id='str_tpl'")!.output_path;
   assert.ok(Math.abs(Number(probe(path).format.duration) - 6.2) < 0.12);
   const previewDir = process.env.KERNEL_RECAP_PREVIEW_DIR;

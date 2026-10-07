@@ -902,7 +902,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   // Burning an existing master preserves the frame/AAC boundaries of its
   // original edit. Do not shrink the master's per-clip allowance to one body
   // segment. An externally returned upscale is a single new input instead.
-  const bodyClipCount = upload ? 1 : Math.max(1, fromJson<AssemblyEdl>(assembly.edl_json, { version: 1, clips: [] }).clips.length);
+  const bodyClipCount = upload ? 1 : Math.max(1, fromJson<Partial<AssemblyEdl>>(assembly.edl_json, {}).clips?.length ?? 0);
   const coverageClipCount = bodyClipCount + Number(Boolean(merge.lead)) + Number(Boolean(merge.tail));
   assertAssemblyStreamCoverage({videoDurationMs:Number(video.duration)*1000,audioDurationMs:Number(audio.duration)*1000},
     outputDurationMs,fps,coverageClipCount);
