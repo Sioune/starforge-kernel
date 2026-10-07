@@ -6,7 +6,7 @@ import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStr
 import { losslessVideoArgs, sourcePreservingPixelFormat } from "./video-quality.ts";
 
 /** Final packaging changes must not invalidate a frozen external-upscale feature. */
-export const UPSCALE_FINAL_POLICY = "returned-feature-pixels-and-audio-v1";
+export const UPSCALE_FINAL_POLICY = "returned-feature-bitstream-copy-v2";
 type Segment = { path: string; durationMs: number };
 type VideoStream = { codec_name?: string; profile?: string; width: number; height: number; pix_fmt?: string;
   sample_aspect_ratio?: string; time_base?: string; extradata_hash?: string;
@@ -29,14 +29,32 @@ function colorArgs(v: VideoStream) {
   return ([["color_range", "-color_range"], ["color_space", "-colorspace"], ["color_transfer", "-color_trc"],
     ["color_primaries", "-color_primaries"]] as const).flatMap(([key, flag]) => v[key] && v[key] !== "unknown" ? [flag, v[key]!] : []);
 }
+function trackTimescale(v: VideoStream) {
+  const parts = v.time_base?.split("/").map(Number);
+  if (!parts || parts.length !== 2 || !parts.every(n => Number.isInteger(n) && n > 0) || parts[1] > 2_147_483_647)
+    throw new Error("回传正片时间基准无法直接封装，不会通过重新编码正片来兜底");
+  return parts[1];
+}
+/** Only packaging audio may be encoded to the returned feature's format. */
+function packagingAudioArgs(target: AudioStream): string[] | null {
+  const codec = target.codec_name;
+  if (codec === "aac" && target.profile === "LC")
+    return ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", String(Math.max(192000, Number(target.bit_rate) || 192000))];
+  if (codec === "flac") return losslessAudioArgs();
+  if (codec === "alac") return ["-c:a", "alac", "-sample_fmt", target.sample_fmt ?? "s32p"];
+  if (codec?.startsWith("pcm_")) return ["-c:a", codec];
+  return null;
+}
 
 export async function renderUpscaledFinal(input: {
   uploadPath: string; featureAudioPath: string; lead: Segment | null; tail: Segment | null;
   outputPath: string; onOutput?: (chunk: string) => void;
 }): Promise<{ width: number; height: number; durationMs: number; videoCopied: boolean; audioCopied: boolean }> {
-  const body = await probe(input.uploadPath), originalAudio = await probe(input.featureAudioPath);
-  if (!originalAudio.audio) throw new Error("待超分正片的原配音/BGM音轨缺失，不能用回传音轨替代");
-  const v = body.video, width = v.width, height = v.height;
+  const body = await probe(input.uploadPath);
+  // A returned feature with sound is authoritative. Silent upscales use the saved soundtrack.
+  const soundtrack = body.audio ? body : await probe(input.featureAudioPath);
+  if (!soundtrack.audio) throw new Error("回传正片和待超分正片均缺少音轨");
+  const v = body.video, width = v.width, height = v.height, timescale = trackTimescale(v);
   if (v.side_data_list?.some(s => s.rotation)) throw new Error("回传正片含旋转信息，请先确认原画幅；正式总装不会擅自旋转或缩放正片");
   const workDir = await mkdtemp(join(dirname(input.outputPath), ".upscale-final-"));
   const execute = (args: string[]) => runObservedProcess(FFMPEG_EXECUTABLE,
@@ -47,47 +65,82 @@ export async function renderUpscaledFinal(input: {
     const addPackaging = async (segment: Segment | null, label: string) => {
       if (!segment) return;
       const media = await probe(segment.path);
-      let path = segment.path;
+      let normalized = media;
       if (videoSignature(media.video) !== videoSignature(v)) {
-        // Only packaging is adapted. The returned feature never enters scale/fps/format filters.
-        const pixel = sourcePreservingPixelFormat([v.pix_fmt]), sar = v.sample_aspect_ratio && v.sample_aspect_ratio !== "N/A" ? v.sample_aspect_ratio : "1:1";
-        path = join(workDir, `${label}.mp4`);
-        await execute(["-i", segment.path, "-an", "-vf",
-          `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=${sar},format=${pixel}`,
-          ...losslessVideoArgs(pixel), ...colorArgs(v), "-movflags", "+faststart", path]);
+        // Encode only intro/outro. Different parameter sets travel in-band during concatenation.
+        const nativePixel = sourcePreservingPixelFormat([v.pix_fmt]);
+        const pixel = nativePixel;
+        // Give packaging a different coded macroblock height, then crop its
+        // extra padding in SPS. Visible dimensions and pixels remain unchanged.
+        // This forces decoder reinitialization at High/High444 QP0 boundaries
+        // without an unsupported 444 chroma format or lossy template encoding.
+        const paddedH264 = v.codec_name === "h264" && v.profile !== "High 4:4:4 Predictive";
+        const sar = v.sample_aspect_ratio && v.sample_aspect_ratio !== "N/A" ? v.sample_aspect_ratio : "1:1";
+        const videoArgs = v.codec_name === "h264" ? losslessVideoArgs(pixel)
+          : v.codec_name === "hevc" ? ["-c:v", "libx265", "-preset", "medium", "-x265-params", "lossless=1:pools=1:frame-threads=1",
+            "-pix_fmt", pixel, "-enc_time_base", "filter", "-fps_mode", "vfr"] : null;
+        if (!videoArgs) throw new Error(`回传正片编码 ${v.codec_name ?? "未知"} 暂无法追加不同格式的预告；正片不会重新编码`);
+        const path = join(workDir, `${label}.mp4`);
+        await execute(["-i", segment.path, "-map", "0:v:0", "-an", "-vf",
+          `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=${sar},format=${pixel}${paddedH264 ? `,pad=${width}:${height + 16}:0:0` : ""}`,
+          ...videoArgs, ...(paddedH264 ? ["-bsf:v", `h264_metadata=crop_bottom=${Math.ceil((height + 16) / 16) * 16 - height}`] : []), ...colorArgs(v), "-video_track_timescale", String(timescale), "-movflags", "+faststart", path]);
+        normalized = await probe(path);
       }
-      const normalized = path === media.path ? media : await probe(path);
       videos.push(normalized);
-      audios.push({ path: segment.path, durationMs: normalized.durationMs, stream: media.audio });
+      let audio = { path: segment.path, durationMs: normalized.durationMs, stream: media.audio };
+      if (!audioCopyCompatible([soundtrack.audio, media.audio])) {
+        const encoder = packagingAudioArgs(soundtrack.audio!);
+        if (encoder) {
+          const path = join(workDir, `${label}-audio.mp4`), rate = Number(soundtrack.audio!.sample_rate), channels = soundtrack.audio!.channels!;
+          const source = media.audio ? ["-i", segment.path] : ["-f", "lavfi", "-i", `anullsrc=r=${rate}:cl=${channels}c`];
+          await execute([...source, "-vn", "-af", `aresample=${rate},aformat=channel_layouts=${channels}c,apad=whole_dur=${normalized.durationMs / 1000},atrim=duration=${normalized.durationMs / 1000}`,
+            ...encoder, "-ar", String(rate), "-ac", String(channels), "-movflags", "+faststart", path]);
+          const info = JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
+            ["-v", "error", "-show_streams", "-show_data_hash", "sha256", "-of", "json", path], { timeoutMs: 30_000 })).stdout);
+          audio = { path, durationMs: normalized.durationMs, stream: info.streams?.find((s: {codec_type: string}) => s.codec_type === "audio") };
+        }
+      }
+      audios.push(audio);
     };
     await addPackaging(input.lead, "lead");
     videos.push(body);
-    audios.push({ path: input.featureAudioPath, durationMs: body.durationMs, stream: originalAudio.audio });
+    audios.push({ path: soundtrack.path, durationMs: body.durationMs, stream: soundtrack.audio });
     await addPackaging(input.tail, "tail");
-    const videoCopied = videos.every(s => videoSignature(s.video) === videoSignature(v));
+    const sameHeaders = videos.every(s => videoSignature(s.video) === videoSignature(v));
+    if (!sameHeaders && !["h264", "hevc"].includes(v.codec_name!)) throw new Error("正片与预告编码不兼容；正片不会重新编码");
     const audioCopied = audioCopyCompatible(audios.map(s => s.stream));
     const args: string[] = [], filters: string[] = [];
-    let index = 0, videoMap: string, audioMap: string;
-    if (videoCopied) {
-      if (videos.length === 1) args.push("-i", body.path);
-      else { const path = join(workDir, "video.ffconcat"); writeMediaConcat(path, videos);
-        args.push("-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", path); }
-      videoMap = `${index++}:v:0`;
-    } else {
-      sourcePreservingPixelFormat([v.pix_fmt]);
-      for (const media of videos) {
-        args.push("-i", media.path);
-        filters.push(`[${index}:v:0]setpts=PTS-STARTPTS,settb=AVTB[v${index}]`);
-        index++;
+    let index = 1, videoTag: string[] = [];
+    if (videos.length === 1) args.push("-i", body.path);
+    else {
+      const normalized = [];
+      for (let i = 0; i < videos.length; i++) {
+        const media = videos[i], hevc = !sameHeaders && v.codec_name === "hevc";
+        const path = join(workDir, `video-${i}.${hevc ? "ts" : "mp4"}`);
+        await execute(["-i", media.path, "-map", "0:v:0", "-an", "-c:v", "copy",
+          ...(hevc ? ["-bsf:v", "hevc_mp4toannexb", "-muxdelay", "0", "-muxpreload", "0", "-f", "mpegts"]
+            : ["-video_track_timescale", String(timescale)]), path]);
+        normalized.push({ path, durationMs: media.durationMs });
       }
-      filters.push(`${videos.map((_, i) => `[v${i}]`).join("")}concat=n=${videos.length}:v=1:a=0[vout]`);
-      videoMap = "[vout]";
+      const path = join(workDir, "video.ffconcat"); writeMediaConcat(path, normalized);
+      args.push("-f", "concat", "-safe", "0", "-auto_convert", sameHeaders ? "0" : "1", "-i", path);
+      if (!sameHeaders) videoTag = ["-tag:v", v.codec_name === "hevc" ? "hev1" : "avc3"];
     }
+    let audioMap: string;
     if (audioCopied) {
       if (audios.length === 1) args.push("-i", audios[0].path);
-      else { const path = join(workDir, "audio.ffconcat"); writeMediaConcat(path, audios);
+      else {
+        // The concat demuxer pairs streams by index. Strip video first, so an
+        // audio-only converted preview cannot pair with the body's video track.
+        const normalized = [];
+        for (let i = 0; i < audios.length; i++) {
+          const path = join(workDir, `audio-${i}.mp4`);
+          await execute(["-i", audios[i].path, "-map", "0:a:0", "-vn", "-c:a", "copy", "-strict", "-2", path]);
+          normalized.push({ path, durationMs: audios[i].durationMs });
+        }
+        const path = join(workDir, "audio.ffconcat"); writeMediaConcat(path, normalized);
         args.push("-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", path); }
-      audioMap = `${index++}:a:0`;
+      audioMap = `${index}:a:0`;
     } else {
       const firstAudioIndex = index;
       const rate = Math.max(...audios.map(a => Number(a.stream?.sample_rate ?? 48000)));
@@ -104,11 +157,12 @@ export async function renderUpscaledFinal(input: {
       audioMap = "[aout]";
     }
     if (filters.length) args.push("-filter_complex", filters.join(";"));
-    args.push("-map", videoMap, "-map", audioMap,
-      ...(videoCopied ? ["-c:v", "copy"] : [...losslessVideoArgs(v.pix_fmt), ...colorArgs(v)]),
-      ...(audioCopied ? ["-c:a", "copy"] : losslessAudioArgs()), "-movflags", "+faststart", input.outputPath);
+    // Final assembly has no video encoder fallback, including mismatched packaging headers.
+    args.push("-map", "0:v:0", "-map", audioMap, "-c:v", "copy", ...videoTag,
+      ...(audioCopied ? ["-c:a", "copy"] : losslessAudioArgs()), "-video_track_timescale", String(timescale),
+      "-movflags", "+faststart", input.outputPath);
     await execute(args);
-    return { width, height, durationMs: videos.reduce((sum, s) => sum + s.durationMs, 0), videoCopied, audioCopied };
+    return { width, height, durationMs: videos.reduce((sum, s) => sum + s.durationMs, 0), videoCopied: true, audioCopied };
   } finally {
     if (dirname(resolve(workDir)) !== resolve(dirname(input.outputPath))) throw new Error("正式总装临时目录越界");
     await rm(workDir, { recursive: true, force: true });

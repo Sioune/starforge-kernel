@@ -196,14 +196,20 @@ async function packetHashes(path:string,stream="v:0") {
   return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams",stream,
     "-show_packets","-show_data_hash","sha256","-show_entries","packet=data_hash","-of","json",path],{timeoutMs:30_000})).stdout).packets.map((p:{data_hash:string})=>p.data_hash);
 }
-async function decodedFrames(path:string) {
-  const r=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",path,"-map","0:v:0","-fps_mode","passthrough","-f","framemd5","-"],{timeoutMs:30_000});
+async function decodedFrames(path:string,pixelFormat="yuv420p") {
+  const r=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",path,"-map","0:v:0","-pix_fmt",pixelFormat,"-fps_mode","passthrough","-f","framemd5","-"],{timeoutMs:30_000});
   return r.stdout.split(/\r?\n/).filter(x=>x&&!x.startsWith("#")).map(x=>x.split(",").at(-1)!.trim());
 }
 async function presentationTimes(path:string) {
   const info=JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams","v:0",
     "-show_packets","-show_entries","packet=pts_time","-of","json",path],{timeoutMs:30_000})).stdout);
   return info.packets.map((p:{pts_time:string})=>Number(p.pts_time)).sort((a:number,b:number)=>a-b) as number[];
+}
+async function codedPictureHashes(path:string,codec="h264") {
+  const r=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",path,"-map","0:v:0","-c:v","copy",
+    "-bsf:v",codec==="hevc"?"hevc_mp4toannexb,filter_units=pass_types=0-31":"h264_mp4toannexb,filter_units=pass_types=1-5",
+    "-f","framehash","-"],{timeoutMs:30_000});
+  return r.stdout.split(/\r?\n/).filter(x=>x&&!x.startsWith("#")).map(x=>x.split(",").at(-1)!.trim());
 }
 
 test("720P正式总装：兼容片头/正片/片尾的视频与原配音编码包直接复制",{timeout:180_000},async()=>{
@@ -219,7 +225,7 @@ test("720P正式总装：兼容片头/正片/片尾的视频与原配音编码�
   assert.deepEqual(await decodedFrames(out),[...await decodedFrames(body),...await decodedFrames(body),...await decodedFrames(body)]);
 });
 
-test("720P正式总装：更大片头只适配自身，回传正片每帧不变且使用原FLAC配音",{timeout:180_000},async()=>{
+test("720P正式总装：更大片头和不同编码头只处理片头，VFR回传画面与声音码流不变",{timeout:180_000},async()=>{
   const body=join(dir,"vfr-return.mp4"),feature=join(dir,"vfr-feature.mp4"),lead=join(dir,"large-lead.mp4"),out=join(dir,"vfr-final.mp4");
   await ff(["-f","lavfi","-i","testsrc2=s=720x960:r=60:d=1.5","-f","lavfi","-i","sine=frequency=880:sample_rate=48000:duration=1.5",
     "-vf","select='not(eq(mod(n,7),0))'","-fps_mode","vfr","-c:v","libx264","-c:a","aac","-t","1.5",body]);
@@ -228,16 +234,59 @@ test("720P正式总装：更大片头只适配自身，回传正片每帧不变�
   await ff(["-f","lavfi","-i","color=c=red:s=1440x1920:r=24:d=1","-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=1",
     "-c:v","libx264","-c:a","aac","-t","1",lead]);
   const result=await renderUpscaledFinal({uploadPath:body,featureAudioPath:feature,lead:{path:lead,durationMs:1000},tail:null,outputPath:out});
-  assert.equal(result.videoCopied,false);assert.equal(result.audioCopied,false);
+  assert.equal(result.videoCopied,true);assert.equal(result.audioCopied,true);
   const metadata=await mediaInfo(out);assert.equal(metadata.streams[0].width,720);assert.equal(metadata.streams[0].height,960);
-  assert.equal(metadata.streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac");
+  assert.equal(metadata.streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"aac");
   const original=await decodedFrames(body),actual=await decodedFrames(out);
   assert.deepEqual(actual.slice(-original.length),original,"every returned frame must survive without pixel changes");
+  const coded=await codedPictureHashes(body);
+  assert.deepEqual((await codedPictureHashes(out)).slice(-coded.length),coded,"decoded equality alone is insufficient: compressed picture data must be copied");
+  const audio=await packetHashes(body,"a:0");
+  assert.deepEqual((await packetHashes(out,"a:0")).slice(-audio.length),audio);
   const before=await presentationTimes(body),after=(await presentationTimes(out)).slice(-original.length);
   assert.equal(after.length,before.length);
   for(let i=1;i<before.length;i++)assert.ok(Math.abs((after[i]-after[i-1])-(before[i]-before[i-1]))<0.0001,
     `returned frame ${i} must retain its variable presentation interval`);
-  assert.ok(await spectrum(out,1.1,220)>await spectrum(out,1.1,880)*5,"use the saved feature soundtrack, never the return's altered audio");
+  assert.ok(await spectrum(out,1.1,880)>await spectrum(out,1.1,220)*5,"returned soundtrack is authoritative when present");
+});
+
+test("E01式720x968非标准时间基准：480P预告单独适配，正片编码包不动且不膨胀",{timeout:180_000},async()=>{
+  const body=join(dir,"e01-rational-clock.mp4"),preview=join(dir,"e01-small-preview.mp4"),out=join(dir,"e01-hard-final.mp4");
+  await ff(["-f","lavfi","-i","testsrc2=s=720x968:r=903623/33093:d=2","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2",
+    "-c:v","libx264","-crf","22","-video_track_timescale","903623","-c:a","aac","-t","2",body]);
+  await ff(["-f","lavfi","-i","color=c=red:s=480x644:r=24:d=1","-f","lavfi","-i","sine=frequency=220:sample_rate=48000:duration=1",
+    "-c:v","libx264","-qp","0","-c:a","flac","-sample_fmt","s32","-strict","-2","-t","1",preview]);
+  const result=await renderUpscaledFinal({uploadPath:body,featureAudioPath:"no-need-to-open-original.mp4",lead:null,tail:{path:preview,durationMs:1000},outputPath:out});
+  assert.equal(result.videoCopied,true);assert.equal(result.audioCopied,true);
+  const info=await mediaInfo(out);assert.equal(info.streams[0].width,720);assert.equal(info.streams[0].height,968);
+  const coded=await codedPictureHashes(body);assert.deepEqual((await codedPictureHashes(out)).slice(0,coded.length),coded);
+  const audio=await packetHashes(body,"a:0");assert.deepEqual((await packetHashes(out,"a:0")).slice(0,audio.length),audio);
+  const times=await presentationTimes(body),actual=await presentationTimes(out);
+  for(let i=0;i<times.length;i++)assert.ok(Math.abs(actual[i]-times[i])<0.000003,"body timing keeps its original clock");
+  assert.ok(statSync(out).size<statSync(body).size*2,"a short plain preview must not cause lossless re-encoding of the body");
+});
+
+test("没有包装时原超分视频/音频编码包原样复制，不读取或替换其已有声音",{timeout:180_000},async()=>{
+  const body=join(dir,"unwrapped-return.mp4"),out=join(dir,"unwrapped-final.mp4");
+  await ff(["-f","lavfi","-i","testsrc2=s=96x128:r=24:d=1","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=1",
+    "-c:v","libx264","-c:a","aac","-t","1",body]);
+  const result=await renderUpscaledFinal({uploadPath:body,featureAudioPath:"absent-original.mp4",lead:null,tail:null,outputPath:out});
+  assert.equal(result.videoCopied,true);assert.equal(result.audioCopied,true);
+  assert.deepEqual(await packetHashes(out),await packetHashes(body));
+  assert.deepEqual(await packetHashes(out,"a:0"),await packetHashes(body,"a:0"));
+});
+
+test("HEVC十位回传只复制正片，H264预告单独适配且接缝可完整解码",{timeout:180_000},async()=>{
+  const body=join(dir,"hevc-return.mp4"),preview=join(dir,"hevc-preview.mp4"),out=join(dir,"hevc-final.mp4");
+  await ff(["-f","lavfi","-i","testsrc2=s=96x128:r=12:d=1","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=1",
+    "-c:v","libx265","-x265-params","pools=1:frame-threads=1","-pix_fmt","yuv420p10le","-c:a","aac","-t","1",body]);
+  await ff(["-f","lavfi","-i","color=c=red:s=192x256:r=24:d=1","-f","lavfi","-i","sine=frequency=220:sample_rate=48000:duration=1",
+    "-c:v","libx264","-c:a","aac","-t","1",preview]);
+  const result=await renderUpscaledFinal({uploadPath:body,featureAudioPath:body,lead:{path:preview,durationMs:1000},tail:{path:preview,durationMs:1000},outputPath:out});
+  assert.equal(result.videoCopied,true);
+  const original=await decodedFrames(body,"yuv420p10le");assert.deepEqual((await decodedFrames(out,"yuv420p10le")).slice(24,24+original.length),original);
+  const coded=await codedPictureHashes(body,"hevc");assert.deepEqual((await codedPictureHashes(out,"hevc")).slice(24,24+coded.length),coded);
+  const info=await mediaInfo(out);assert.equal(info.streams[0].codec_name,"hevc");assert.equal(info.streams[0].pix_fmt,"yuv420p10le");
 });
 
 test("只烧字幕不混音：原音轨直接复制，已签发超分正片版本不因最终包装策略改变",{timeout:180_000},async()=>{

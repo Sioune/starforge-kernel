@@ -9,6 +9,7 @@ export function losslessAudioArgs(): string[] {
 export type AudioStream = {
   codec_name?: string; sample_fmt?: string; sample_rate?: string; channels?: number;
   channel_layout?: string; time_base?: string; extradata_hash?: string; bits_per_raw_sample?: string;
+  profile?: string; bit_rate?: string;
 };
 
 /** MP4-compatible, matching audio can be remuxed independently of video filters. */
