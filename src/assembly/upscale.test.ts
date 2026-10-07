@@ -22,6 +22,7 @@ const {api}=await import("../api.ts");
 const {setAssemblyDeliveryMode}=await import("./upscale.ts");
 const {ensureSampleAssemblyDeliveryRoute}=await import("./upscale-state.ts");
 const {resizeSubtitleStyle}=await import("./subtitle-layout.ts");
+const {renderUpscaledFinal}=await import("./upscale-final-render.ts");
 after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
 
 test("旧大画布切换480P：人工模式、自动检查点与显式总装都同步默认及人工字幕比例",{timeout:180_000},async()=>{
@@ -144,6 +145,7 @@ test("480P样片按冻结生成记录分流，人工正片输出无片头尾，�
   const feature=readUpscaleState(f.id).feature!;assert.equal(assemblyFeatureFile(f.id,feature.id),feature.path);
   assert.ok(await subtitlePixels(feature.path,1)>50,"subtitle text is actually burned into the blue body");
   assert.ok(await spectrum(feature.path,1,220)>await spectrum(f.video,1,220)*2+2,"BGM tone is mixed into the feature");
+  assert.equal((await mediaInfo(feature.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac","BGM must not purchase another lossy AAC round");
   assert.equal(getAssemblySubtitleTrack(f.id)?.outputRole,"feature");assert.equal(assemblyFormalDeliveryReady(f.id),false);
   assert.equal(listDistributionCandidates(f.drama.id).length,0);assert.equal(createDistributionTask({dramaId:f.drama.id,platform:"kuaishou",renderId:f.masterId}).ok,false);
   // Packaging edits cannot invalidate an external upscale or force another burn.
@@ -185,6 +187,68 @@ test("480P样片按冻结生成记录分流，人工正片输出无片头尾，�
   assert.ok(saveAssemblySubtitles(f.id,{cues:current.cues.map(c=>({...c,text:c.text+"改"}))}).ok);
   assert.equal(assemblyUpscaleInfo(f.id).featureStale,true);assert.equal(assemblyFormalDeliveryReady(f.id),false);
   await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,file),/版本已变化/);
+});
+
+async function mediaInfo(path:string) {
+  return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-show_streams","-of","json",path],{timeoutMs:30_000})).stdout);
+}
+async function packetHashes(path:string,stream="v:0") {
+  return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams",stream,
+    "-show_packets","-show_data_hash","sha256","-show_entries","packet=data_hash","-of","json",path],{timeoutMs:30_000})).stdout).packets.map((p:{data_hash:string})=>p.data_hash);
+}
+async function decodedFrames(path:string) {
+  const r=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",path,"-map","0:v:0","-fps_mode","passthrough","-f","framemd5","-"],{timeoutMs:30_000});
+  return r.stdout.split(/\r?\n/).filter(x=>x&&!x.startsWith("#")).map(x=>x.split(",").at(-1)!.trim());
+}
+async function presentationTimes(path:string) {
+  const info=JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams","v:0",
+    "-show_packets","-show_entries","packet=pts_time","-of","json",path],{timeoutMs:30_000})).stdout);
+  return info.packets.map((p:{pts_time:string})=>Number(p.pts_time)).sort((a:number,b:number)=>a-b) as number[];
+}
+
+test("720P正式总装：兼容片头/正片/片尾的视频与原配音编码包直接复制",{timeout:180_000},async()=>{
+  const body=join(dir,"copy-720.mp4"),out=join(dir,"copy-720-final.mp4");
+  await ff(["-f","lavfi","-i","testsrc2=s=720x960:r=24:d=1","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=1",
+    "-c:v","libx264","-c:a","aac","-t","1",body]);
+  const result=await renderUpscaledFinal({uploadPath:body,featureAudioPath:body,
+    lead:{path:body,durationMs:1000},tail:{path:body,durationMs:1000},outputPath:out});
+  assert.equal(result.videoCopied,true);assert.equal(result.audioCopied,true);assert.equal(result.width,720);assert.equal(result.height,960);
+  const video=await packetHashes(body),audio=await packetHashes(body,"a:0");
+  assert.deepEqual(await packetHashes(out),[...video,...video,...video]);
+  assert.deepEqual(await packetHashes(out,"a:0"),[...audio,...audio,...audio]);
+  assert.deepEqual(await decodedFrames(out),[...await decodedFrames(body),...await decodedFrames(body),...await decodedFrames(body)]);
+});
+
+test("720P正式总装：更大片头只适配自身，回传正片每帧不变且使用原FLAC配音",{timeout:180_000},async()=>{
+  const body=join(dir,"vfr-return.mp4"),feature=join(dir,"vfr-feature.mp4"),lead=join(dir,"large-lead.mp4"),out=join(dir,"vfr-final.mp4");
+  await ff(["-f","lavfi","-i","testsrc2=s=720x960:r=60:d=1.5","-f","lavfi","-i","sine=frequency=880:sample_rate=48000:duration=1.5",
+    "-vf","select='not(eq(mod(n,7),0))'","-fps_mode","vfr","-c:v","libx264","-c:a","aac","-t","1.5",body]);
+  await ff(["-i",body,"-f","lavfi","-i","sine=frequency=220:sample_rate=48000:duration=1.5","-map","0:v","-map","1:a",
+    "-c:v","copy","-c:a","flac","-sample_fmt","s32","-strict","-2","-t","1.5",feature]);
+  await ff(["-f","lavfi","-i","color=c=red:s=1440x1920:r=24:d=1","-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=1",
+    "-c:v","libx264","-c:a","aac","-t","1",lead]);
+  const result=await renderUpscaledFinal({uploadPath:body,featureAudioPath:feature,lead:{path:lead,durationMs:1000},tail:null,outputPath:out});
+  assert.equal(result.videoCopied,false);assert.equal(result.audioCopied,false);
+  const metadata=await mediaInfo(out);assert.equal(metadata.streams[0].width,720);assert.equal(metadata.streams[0].height,960);
+  assert.equal(metadata.streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac");
+  const original=await decodedFrames(body),actual=await decodedFrames(out);
+  assert.deepEqual(actual.slice(-original.length),original,"every returned frame must survive without pixel changes");
+  const before=await presentationTimes(body),after=(await presentationTimes(out)).slice(-original.length);
+  assert.equal(after.length,before.length);
+  for(let i=1;i<before.length;i++)assert.ok(Math.abs((after[i]-after[i-1])-(before[i]-before[i-1]))<0.0001,
+    `returned frame ${i} must retain its variable presentation interval`);
+  assert.ok(await spectrum(out,1.1,220)>await spectrum(out,1.1,880)*5,"use the saved feature soundtrack, never the return's altered audio");
+});
+
+test("只烧字幕不混音：原音轨直接复制，已签发超分正片版本不因最终包装策略改变",{timeout:180_000},async()=>{
+  const f=await fixture(false),master=get<{output_path:string}>("SELECT output_path FROM assembly_renders WHERE id=?",f.masterId)!.output_path;
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const output=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.output_path;
+  assert.deepEqual(await packetHashes(output,"a:0"),await packetHashes(master,"a:0"));
+  const u=await fixture();assert.ok(queueAssemblySubtitleRender(u.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const before=readUpscaleState(u.id).feature!;
+  assert.equal(before.inputVersion,assemblySubtitleFeatureInputVersion(u.id));
+  assert.equal(assemblyFeatureFile(u.id,before.id),before.path);
 });
 
 test("非样片保留一站到底；仅改当前模型设置不改变已生成视频的通道",async()=>{

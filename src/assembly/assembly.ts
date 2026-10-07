@@ -16,6 +16,7 @@ import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { assemblyDeliveryMode, episodeUsesSampleVideo } from "./upscale-state.ts";
 import { concatFileEntry, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
+import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -96,6 +97,7 @@ type Probe = {
   audioCodec?: string;
   videoDurationMs?: number;
   audioDurationMs?: number;
+  audioStream?: AudioStream;
   error?: string;
 };
 
@@ -119,7 +121,7 @@ async function probeMedia(filePath: string): Promise<Probe> {
     { timeoutMs: 30_000 },
   );
     const parsed = JSON.parse(result.stdout || "{}") as {
-      streams?: { codec_type?: string; codec_name?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; pix_fmt?: string; extradata_hash?: string; profile?: string; time_base?: string; sample_rate?: string; channels?: number; channel_layout?: string }[];
+      streams?: (AudioStream & { codec_type?: string; width?: number; height?: number; avg_frame_rate?: string; r_frame_rate?: string; duration?: string; pix_fmt?: string; profile?: string })[];
       format?: { duration?: string };
     };
     const video = parsed.streams?.find((stream) => stream.codec_type === "video");
@@ -141,6 +143,7 @@ async function probeMedia(filePath: string): Promise<Probe> {
       hasAudio: Boolean(audio),
       videoCodec: video?.codec_name,
       audioCodec: audio?.codec_name,
+      audioStream: audio,
       videoDurationMs: Number(video?.duration) > 0 ? Number(video?.duration) * 1000 : undefined,
       audioDurationMs: Number(audio?.duration) > 0 ? Number(audio?.duration) * 1000 : undefined,
     };
@@ -1113,6 +1116,9 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     && c.sourceInMs === 0 && c.sourceOutMs === c.probe.durationMs
     && c.probe.width === canvas.width && c.probe.height === canvas.height
     && c.probe.streamSignature === clips[0].probe.streamSignature) && !hasFade;
+  const audioCopy = !hasFade && clips.every(c => c.speed === 1 && c.clip.audioEnabled && c.probe.hasAudio
+    && c.sourceInMs === 0 && c.sourceOutMs === c.probe.durationMs)
+    && audioCopyCompatible(clips.map(c => c.probe.audioStream));
   const args: string[] = ["-hide_banner", "-nostdin", "-y"];
   for (const item of clips) args.push("-i", item.asset.path);
   const filters: string[] = [];
@@ -1125,7 +1131,8 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
       // otherwise a fade offset can lie beyond EOF and discard every later shot.
       `[${index}:v]trim=start=${start}:end=${end},setpts=(PTS-STARTPTS)/${item.speed},scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=decrease,pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2,setsar=1${frameFilter},format=${pixelFormat},tpad=stop_mode=clone:stop=-1,trim=duration=${(item.durationMs / 1000).toFixed(6)},settb=AVTB[v${index}]`,
     );
-    if (item.probe.hasAudio) {
+    if (audioCopy) return;
+    if (item.probe.hasAudio && item.clip.audioEnabled) {
       filters.push(
         `[${index}:a]atrim=start=${start}:end=${end},asetpts=PTS-STARTPTS${atempoFilter(item.speed)},aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${index}]`,
       );
@@ -1147,11 +1154,11 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     if (fade >= 0.08) {
       const offset = Math.max(0, currentDuration - fade);
       filters.push(`[${currentV}][v${index}]xfade=transition=fade:duration=${fade.toFixed(3)}:offset=${offset.toFixed(3)}[vx${index}]`);
-      filters.push(`[${currentA}][a${index}]acrossfade=d=${fade.toFixed(3)}:c1=tri:c2=tri[ax${index}]`);
+      if (!audioCopy) filters.push(`[${currentA}][a${index}]acrossfade=d=${fade.toFixed(3)}:c1=tri:c2=tri[ax${index}]`);
       currentDuration = currentDuration + nextDuration - fade;
     } else {
       filters.push(`[${currentV}][v${index}]concat=n=2:v=1:a=0[vx${index}]`);
-      filters.push(`[${currentA}][a${index}]concat=n=2:v=0:a=1[ax${index}]`);
+      if (!audioCopy) filters.push(`[${currentA}][a${index}]concat=n=2:v=0:a=1[ax${index}]`);
       currentDuration += nextDuration;
     }
     currentV = `vx${index}`;
@@ -1167,15 +1174,24 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
     args.push("-f", "concat", "-safe", "0", "-i", concatPath,
       "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-movflags", "+faststart",
       "-progress", "pipe:1", "-nostats", outputPath);
-  } else args.push(
+  } else {
+    let audioMap = `[${currentA}]`;
+    if (audioCopy) {
+      const path = join(tempDir, "audio-clips.ffconcat");
+      writeMediaConcat(path, clips.map(c => ({ path: c.asset.path, durationMs: c.durationMs })));
+      args.push("-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", path);
+      audioMap = `${clips.length}:a:0`;
+    }
+    args.push(
     "-filter_complex", filters.join(";"),
-    "-map", `[${currentV}]`, "-map", `[${currentA}]`,
+    "-map", `[${currentV}]`, "-map", audioMap,
     ...losslessVideoArgs(pixelFormat),
-    "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+    ...(audioCopy ? ["-c:a", "copy"] : losslessAudioArgs()),
     "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats",
     outputPath,
   );
+  }
 
   let lastProgressUpdate = 0;
   await runObservedProcess(FFMPEG_EXECUTABLE, args, { timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000,

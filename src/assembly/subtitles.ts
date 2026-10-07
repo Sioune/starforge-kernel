@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename, dirname, extname, join } from "node:path";
-import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
@@ -15,6 +15,8 @@ import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnch
 import { assemblyDeliveryMode, currentUpscaleFeature, currentUpscaleUpload, writeUpscaleState, readUpscaleState } from "./upscale-state.ts";
 import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { subtitleCanvasScale } from "./subtitle-layout.ts";
+import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
+import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
@@ -479,7 +481,7 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
   if (!upload) return featureVersion;
   const assembly = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)!;
   const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1, "packaging");
-  return createHash("sha256").update(toJson({ phase: "upscaled-final", featureVersion, upload,
+  return createHash("sha256").update(toJson({ phase: "upscaled-final", policy: UPSCALE_FINAL_POLICY, featureVersion, upload,
     feature: readUpscaleState(assemblyId).feature, merge,
     files: [mediaInputFileVersion(merge.lead?.path), mediaInputFileVersion(merge.tail?.path)] })).digest("hex");
 }
@@ -785,24 +787,27 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   const fps = get<{ fps: number }>("SELECT fps FROM assemblies WHERE id=?", assembly.id)?.fps ?? 24;
   const episodeOrd = Number(get<{ ord: number }>("SELECT ord FROM episodes WHERE id=?", assembly.episode_id)?.ord ?? 1);
   const merge = subtitleMergeInputs(assembly.id, assembly.episode_id, episodeOrd);
-  const outputDurationMs = totalDurationMs + (merge.lead?.durationMs ?? 0) + (merge.tail?.durationMs ?? 0);
+  let outputDurationMs = (upload?.durationMs ?? totalDurationMs) + (merge.lead?.durationMs ?? 0) + (merge.tail?.durationMs ?? 0);
   const inputs: string[] = [];
   const filters: string[] = [];
   const videoSegs: string[] = [];
   const audioSegs: string[] = [];
   let inputIndex = 0;
   const segmentPaths = [merge.lead?.path, upload?.path ?? source.output_path, merge.tail?.path].filter((p): p is string => Boolean(p));
+  const sourceAudios: (AudioStream | undefined)[] = [];
   const sourceVideos = [];
   for (const path of segmentPaths) {
     const metadata = JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
-      ["-v", "error", "-show_streams", "-of", "json", path], { timeoutMs: 30_000 })).stdout);
+      ["-v", "error", "-show_streams", "-show_data_hash", "sha256", "-of", "json", path], { timeoutMs: 30_000 })).stdout);
     const video = metadata.streams?.find((s: { codec_type: string }) => s.codec_type === "video");
     if (!video?.width || !video.height) throw new Error("总装片段缺少有效画幅");
     sourceVideos.push(video as { width: number; height: number; pix_fmt?: string });
+    sourceAudios.push(metadata.streams?.find((s: { codec_type: string }) => s.codec_type === "audio"));
   }
-  const { width, height } = sourcePreservingCanvas(upload?.width ?? assembly.canvas_width,
-    upload?.height ?? assembly.canvas_height, sourceVideos);
-  const pixelFormat = sourcePreservingPixelFormat(sourceVideos.map(v => v.pix_fmt));
+  const { width, height } = upload ? { width: upload.width, height: upload.height }
+    : sourcePreservingCanvas(assembly.canvas_width, assembly.canvas_height, sourceVideos);
+  const pixelFormat = sourcePreservingPixelFormat((upload ? [sourceVideos[merge.lead ? 1 : 0]!] : sourceVideos).map(v => v.pix_fmt));
+  const copyAudio = !merge.bgmPath && !upload && audioCopyCompatible(sourceAudios);
   const addSegment = (segmentPath: string, withSubtitles: boolean, originalAudio?: string) => {
     inputs.push("-i", segmentPath);
     const i = inputIndex++;
@@ -811,7 +816,7 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     filters.push(`[${i}:v]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=${pixelFormat}${timing}${sub}[v${i}]`);
     let audioIndex = i;
     if (originalAudio) { inputs.push("-i", originalAudio); audioIndex = inputIndex++; }
-    filters.push(`[${audioIndex}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
+    if (!copyAudio) filters.push(`[${audioIndex}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a${i}]`);
     videoSegs.push(`[v${i}]`);
     audioSegs.push(`[a${i}]`);
   };
@@ -837,26 +842,42 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     filters.push("[voice][bgmduck]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95[aout]");
     audioSegs[featureAudioIndex] = "[aout]";
   }
-  filters.push(`${audioSegs.join("")}concat=n=${audioSegs.length}:v=0:a=1[acat]`);
+  if (!copyAudio) filters.push(`${audioSegs.join("")}concat=n=${audioSegs.length}:v=0:a=1[acat]`);
+  const audioConcatPath = paths.assPath + ".audio.ffconcat";
+  if (copyAudio) {
+    if (segmentPaths.length === 1) audioLabel = "0:a:0";
+    else {
+      writeMediaConcat(audioConcatPath, segmentPaths.map((path, i) => ({ path,
+        durationMs: i === 0 && merge.lead ? merge.lead.durationMs : i === segmentPaths.length - 1 && merge.tail ? merge.tail.durationMs : totalDurationMs })));
+      audioLabel = `${inputIndex}:a:0`;
+      inputs.push("-f", "concat", "-safe", "0", "-auto_convert", "0", "-i", audioConcatPath);
+    }
+  }
   const args = [
     "-hide_banner", "-nostdin", "-y", ...inputs,
     "-filter_complex", filters.join(";"),
-    "-map", "[vcat]", "-map", `[${audioLabel}]`,
+    "-map", "[vcat]", "-map", copyAudio ? audioLabel : `[${audioLabel}]`,
     ...losslessVideoArgs(pixelFormat),
-    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+    ...(copyAudio ? ["-c:a", "copy"] : losslessAudioArgs()), "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats", outputPath,
   ];
   let lastUpdate = 0;
-  await runObservedProcess(FFMPEG_EXECUTABLE, args, { cwd: dirname(paths.assPath), timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000,
-  onOutput(chunk) {
+  const onOutput = (chunk: string) => {
     for (const line of chunk.split(/\r?\n/)) {
       const match = /^out_time_us=(\d+)/.exec(line.trim());
       if (!match || Date.now() - lastUpdate < 900) continue;
       lastUpdate = Date.now();
       run("UPDATE assembly_subtitle_tracks SET progress=?, updated_at=? WHERE id=? AND status='running' AND started_at=?", Math.min(0.94, Number(match[1]) / 1000 / outputDurationMs * 0.94), nowIso(), row.id, row.started_at);
     }
-  },
-  });
+  };
+  try {
+    if (upload && feature) {
+      const result = await renderUpscaledFinal({ uploadPath: upload.path, featureAudioPath: feature.path,
+        lead: merge.lead, tail: merge.tail, outputPath, onOutput });
+      outputDurationMs = result.durationMs;
+    } else await runObservedProcess(FFMPEG_EXECUTABLE, args, { cwd: dirname(paths.assPath), timeoutMs: 60 * 60_000,
+      idleTimeoutMs: 2 * 60_000, onOutput });
+  } finally { if (existsSync(audioConcatPath)) unlinkSync(audioConcatPath); }
   if (!existsSync(outputPath) || statSync(outputPath).size < 1024) throw new Error("字幕版成片输出为空");
   const probe = await captureObservedProcess(FFPROBE_EXECUTABLE, [
     "-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath,

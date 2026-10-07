@@ -32,7 +32,7 @@ export function assemblyUpscaleInfo(id: string) {
       durationMs: upload.durationMs, createdAt: upload.createdAt } : null,
     uploadStale: Boolean(stored.upload && !upload), finalReady,
     final: finalReady && upload && feature ? {width:upload.width,height:upload.height,
-      durationMs:feature.durationMs+(merge?.lead?.durationMs ?? 0)+(merge?.tail?.durationMs ?? 0)} : null };
+      durationMs:upload.durationMs+(merge?.lead?.durationMs ?? 0)+(merge?.tail?.durationMs ?? 0)} : null };
 }
 export function setAssemblyDeliveryMode(id: string, mode: AssemblyDeliveryMode) {
   const row = get<{ episode_id: string }>("SELECT episode_id FROM assemblies WHERE id=?", id);

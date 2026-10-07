@@ -8,6 +8,7 @@ import { BGM_DIR, assemblyBgmPath } from "./feature-bgm.ts";
 import { recapTemplate, type RecapTemplate, type RecapTemplateId } from "../shared/recap-template.ts";
 import { dramaRecapTemplate } from "./recap-template.ts";
 import { recapPackagingFilters } from "./recap-template-render.ts";
+import { losslessAudioArgs } from "./audio-quality.ts";
 import { mediaInputFileVersion } from "./render-input-version.ts";
 import { ProcessWatchdogError, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueControl, withQueuedMediaWork } from "../runtime/media-queue-owner.ts";
@@ -391,7 +392,7 @@ async function renderRecap(row: RecapRow): Promise<void> {
   }
   args.push(
     ...losslessVideoArgs(),
-    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", outputPath,
+    ...losslessAudioArgs(), "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", outputPath,
   );
   let lastProgressAt = 0;
   let progressBuffer = "";

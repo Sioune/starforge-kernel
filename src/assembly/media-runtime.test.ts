@@ -85,10 +85,31 @@ test("硬切和淡入淡出交错的变速总装统一时间基准并生成可�
     ["-v", "error", "-show_streams", "-show_format", "-of", "json", receipt.output_path], { timeoutMs: 30_000 })).stdout);
   assert.ok(probe.streams.some((stream: { codec_type: string }) => stream.codec_type === "video"));
   assert.ok(probe.streams.some((stream: { codec_type: string }) => stream.codec_type === "audio"));
+  assert.equal(probe.streams.find((stream: { codec_type: string }) => stream.codec_type === "audio").codec_name,"flac",
+    "timing changes and crossfades must use lossless intermediate audio");
   const expected = speeds.reduce((sum, speed) => sum + 2 / speed, 0) - 0.48;
   assert.ok(Math.abs(Number(probe.format.duration) - expected) < 0.2, `expected ${expected}, got ${probe.format.duration}`);
   for (const kind of ["video", "audio"]) assert.ok(Math.abs(Number(probe.streams.find((s: {codec_type: string}) => s.codec_type === kind).duration) - expected) < 0.2,
     `${kind} must cover the full edit, not only the container duration`);
+});
+
+test("母版需要适配不同画幅但无需混音时，原AAC音频包独立复制", async () => {
+  const f=fixture(),other=join(directory,"audio-copy-other-canvas.mp4");
+  await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-i",video,"-vf","scale=128:256","-c:v","libx264","-c:a","copy",other],{timeoutMs:30_000});
+  const otherId=`audio-copy-${serial}`,shotId=`audio-copy-shot-${serial}`,stamp=nowIso();
+  run("INSERT INTO shots(id,episode_id,code,title,ord,created_at,updated_at) VALUES(?,?,'SH002','另一画幅',2,?,?)",
+    shotId,`episode_media_${serial}`,stamp,stamp);
+  run("INSERT INTO assets(id,drama_id,shot_id,kind,mime,path,selected,duration_ms,width,height,created_at) VALUES(?,?,?,'video','video/mp4',?,1,2000,128,256,?)",
+    otherId,`dra_media_${serial}`,shotId,other,stamp);
+  assert.ok(saveAssemblySnapshot(f.id,{clips:[f.clips[0],{...f.clips[0],id:`audio-copy-clip-${serial}`,shotId,assetId:otherId}]}).ok);
+  const queued=await queueAssemblyRender(f.id);assert.ok(queued.ok,JSON.stringify(queued));
+  assert.equal((await tickAssemblyRender()).status,"succeeded",
+    get<{error_json:string}>("SELECT error_json FROM assembly_renders WHERE id=?",queued.render.id)?.error_json);
+  const out=get<{output_path:string}>("SELECT output_path FROM assembly_renders WHERE id=?",queued.render.id)!.output_path;
+  const hashes=async(path:string)=>JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams","a:0",
+    "-show_packets","-show_data_hash","sha256","-show_entries","packet=data_hash","-of","json",path],{timeoutMs:30_000})).stdout).packets.map((p:{data_hash:string})=>p.data_hash);
+  const original=await hashes(video);
+  assert.deepEqual(await hashes(out),[...original,...original]);
 });
 
 test("E05 音频尾部比画面长：第五镜转场后八镜画面均进入母版，剪辑与原选片不变", async () => {
