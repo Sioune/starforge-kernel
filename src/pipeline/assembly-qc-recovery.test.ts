@@ -12,7 +12,7 @@ const { FFMPEG_EXECUTABLE } = await import("../system-tools.ts");
 const { captureObservedProcess } = await import("../runtime/process-watchdog.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
 const { assemblyQcInputState, createAssemblyFromEpisode, getAssembly } = await import("../assembly/assembly.ts");
-const { getEpisodePipeline, getPipelineExecutionSnapshot, reconcileAssemblyQcAttention, resumeEpisodePipeline, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, getPipelineExecutionSnapshot, reconcileAssemblyQcAttention, resumeEpisodePipeline, startAssemblyAutomation, startEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 seedProfilesIfEmpty();
 const original = join(directory, "original.mp4");
 before(async () => {
@@ -148,6 +148,66 @@ test("最新优选同步保留人工重排/多段/速度/转场/静音/画幅及
   assert.deepEqual(current.excludedShotIds, [omitted.id]); assert.equal(current.clips.length, 3);
   assert.equal(get<any>("SELECT edl_json FROM assembly_edl_history WHERE assembly_id=? ORDER BY created_at DESC LIMIT 1", f.assembly.id).edl_json, toJson(edl));
   assert.equal(get<any>("SELECT COUNT(*) n FROM jobs").n, 0);
+});
+
+test("E33 总装续跑保留人工移出镜头与多段剪辑，不把已有优选误报缺片", async () => {
+  const f = await fixture("E33 人工移出 SH005");
+  const omitted = createShot({ episodeId: f.episode.id, code: "SH005", title: "人工移出", durationMs: 2000 });
+  const asset = createShotAsset({ dramaId: f.drama.id, shotId: omitted.id, kind: "video", mime: "video/mp4",
+    path: original, bytes: statSync(original).size, durationMs: 2000, sha256: "excluded-selected" });
+  selectAsset(omitted.id, asset.id);
+  const edl = JSON.parse(get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assembly.id)!.edl_json);
+  edl.excludedShotIds = [omitted.id];
+  edl.clips = [{ ...edl.clips[0], id: "manual-first", sourceOutMs: 800, speed: 1.3 },
+    { ...edl.clips[0], id: "manual-second", sourceInMs: 1100, audioEnabled: false }];
+  run("UPDATE assemblies SET edl_json=? WHERE id=?", toJson(edl), f.assembly.id);
+  startAssemblyAutomation(f.episode.id);
+  const prior = f.row();
+  run("UPDATE episode_pipelines SET status='attention',error_json=? WHERE id=?",
+    toJson({ code: "ASSEMBLY_SHOTS_MISSING", message: "SH005 缺少可用优选视频" }), prior.id);
+  resumeEpisodePipeline(f.episode.id);
+  await tickEpisodePipelines("http://fixture.invalid"); await settle();
+  assert.equal(f.row().stage, "technical-trim"); assert.equal(f.row().status, "running");
+  assert.equal(f.row().run_id, prior.run_id); assert.equal(f.row().started_at, prior.started_at);
+  assert.equal(f.row().error_json, null);
+  assert.match(f.row().message, /保留人工移出 1 镜/);
+  assert.equal(get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assembly.id)!.edl_json, toJson(edl));
+  assert.equal(get<any>("SELECT selected FROM assets WHERE id=?", asset.id)!.selected, 1);
+  assert.equal(get<any>("SELECT COUNT(*) n FROM jobs").n, 0);
+});
+
+test("总装只检查保留镜头，但未明确移出或全镜移出不能放行", async () => {
+  const f = await fixture("总装排除语义");
+  const omitted = createShot({ episodeId: f.episode.id, code: "SH002", title: "无视频的人工移出镜", durationMs: 2000 });
+  const edl = JSON.parse(get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assembly.id)!.edl_json);
+  edl.excludedShotIds = [omitted.id];
+  run("UPDATE assemblies SET edl_json=? WHERE id=?", toJson(edl), f.assembly.id);
+  startAssemblyAutomation(f.episode.id);
+  await tickEpisodePipelines("http://fixture.invalid"); await settle();
+  assert.equal(f.row().stage, "technical-trim");
+  run("UPDATE episode_pipelines SET status='paused' WHERE id=?", f.row().id);
+  edl.excludedShotIds = [];
+  run("UPDATE assemblies SET edl_json=? WHERE id=?", toJson(edl), f.assembly.id);
+  assert.throws(() => startAssemblyAutomation(f.episode.id), /没有优选视频/);
+  edl.excludedShotIds = [f.shot.id, omitted.id]; edl.clips = [];
+  run("UPDATE assemblies SET edl_json=? WHERE id=?", toJson(edl), f.assembly.id);
+  assert.throws(() => startAssemblyAutomation(f.episode.id), /不能交付空成片/);
+});
+
+test("全流程生产仍要求全镜头，人工移出和历史跳过均不能伪装完成", async () => {
+  for (const editorial of [true, false]) {
+    const f = await fixture(`全流程缺片 ${editorial}`);
+    const omitted = createShot({ episodeId: f.episode.id, code: "SH005", title: "尚未完成", durationMs: 2000 });
+    const edl = JSON.parse(get<any>("SELECT edl_json FROM assemblies WHERE id=?", f.assembly.id)!.edl_json);
+    edl.excludedShotIds = editorial ? [omitted.id] : [];
+    run("UPDATE assemblies SET edl_json=? WHERE id=?", toJson(edl), f.assembly.id);
+    run("UPDATE episode_pipelines SET status='running',stage='create-assembly',state_json=? WHERE id=?",
+      toJson({ skippedTasks: { [omitted.id]: { targetId: omitted.id, action: "video" } } }), f.row().id);
+    await tickEpisodePipelines("http://fixture.invalid"); await settle();
+    assert.equal(f.row().status, "attention"); assert.equal(f.row().stage, "create-assembly");
+    assert.equal(JSON.parse(f.row().error_json).code, "ASSEMBLY_SHOTS_MISSING");
+    assert.equal(get<any>("SELECT COUNT(*) n FROM jobs").n, 0);
+  }
 });
 
 test("空旧 EDL 在原视频已齐后自动同步并 QC；缺文件不唤醒，无关剧变更不改输入版本", async () => {
