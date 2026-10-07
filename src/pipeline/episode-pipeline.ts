@@ -4134,6 +4134,13 @@ async function tickGenerationStage(
   });
 }
 
+function assemblyRequiredShots(shots: Shot[], runScope: EpisodePipelineConfig["runScope"], excludedShotIds: string[] = []): Shot[] {
+  // A repeat assembly delivers the user's edit. Production still requires every
+  // planned shot; a historical failed/skipped task is never an editorial exclusion.
+  const excluded = new Set(runScope === "assembly" ? excludedShotIds : []);
+  return shots.filter((shot) => !excluded.has(shot.id));
+}
+
 async function tickCreateAssembly(row: PipelineRow): Promise<void> {
   const state = pipelineState(row);
   const created = await createAssemblyFromEpisode(row.episode_id);
@@ -4141,8 +4148,10 @@ async function tickCreateAssembly(row: PipelineRow): Promise<void> {
   const synced = await resyncAssembly(created.assembly.id);
   if (!synced) throw new PipelineApiError("ASSEMBLY_SYNC_FAILED", "总装建立后无法同步优选视频");
   const shots = listShots(row.episode_id);
+  const required = assemblyRequiredShots(shots, pipelineConfig(row).runScope, synced.excludedShotIds);
+  if (!required.length) throw new PipelineApiError("ASSEMBLY_SHOTS_MISSING", "全部分镜已移出总装，不能交付空成片；请先恢复需要的片段");
   const skipped = skippedTargetIds(state);
-  const missing = shots.filter((shot) => !usableSelectedAsset(shot.id, "video") || !synced.clips.some((clip) => clip.shotId === shot.id));
+  const missing = required.filter((shot) => !usableSelectedAsset(shot.id, "video") || !synced.clips.some((clip) => clip.shotId === shot.id));
   if (missing.length) {
     throw new PipelineApiError(
       "ASSEMBLY_SHOTS_MISSING",
@@ -4152,7 +4161,7 @@ async function tickCreateAssembly(row: PipelineRow): Promise<void> {
   advance(
     row,
     "technical-trim",
-    `总装已建立并同步全部 ${shots.length} 镜、${synced.clips.length} 个片段；开始检测片头片尾黑帧和冻结帧`,
+    `总装已建立并同步 ${required.length} 镜、${synced.clips.length} 个片段${required.length < shots.length ? `；保留人工移出 ${shots.length - required.length} 镜` : ""}；开始检测片头片尾黑帧和冻结帧`,
     { ...state, assemblyId: synced.id, partialCompletion: skipped.size > 0 ? true : state.partialCompletion },
   );
 }
@@ -5079,7 +5088,10 @@ export function startAssemblyAutomation(
   }
   const shots = listShots(episodeId);
   if (shots.length === 0) throw new PipelineApiError("ASSEMBLY_SHOTS_MISSING", "本集还没有分镜，不能启动总装自动化");
-  const missingVideos = shots.filter((shot) => !usableSelectedAsset(shot.id, "video"));
+  const existingAssembly = get<{ id: string }>("SELECT id FROM assemblies WHERE episode_id=?", episodeId);
+  const required = assemblyRequiredShots(shots, "assembly", existingAssembly ? getAssembly(existingAssembly.id)?.excludedShotIds : []);
+  if (!required.length) throw new PipelineApiError("ASSEMBLY_SHOTS_MISSING", "全部分镜已移出总装，不能交付空成片；请先恢复需要的片段");
+  const missingVideos = required.filter((shot) => !usableSelectedAsset(shot.id, "video"));
   if (missingVideos.length > 0) {
     throw new PipelineApiError(
       "ASSEMBLY_VIDEOS_MISSING",
@@ -5134,7 +5146,7 @@ export function startAssemblyAutomation(
               progress=?, message=?, error_json=NULL, updated_at=?, started_at=?, finished_at=NULL
         WHERE id=?`,
       runId, toJson(config), toJson(state), BASE_PROGRESS["create-assembly"],
-      `已锁定 ${shots.length} 个最新优选视频；开始可重复总装`, now, now, current.id,
+      `已锁定 ${required.length} 个最新优选视频；开始可重复总装`, now, now, current.id,
     );
   } else {
     run(
@@ -5142,7 +5154,7 @@ export function startAssemblyAutomation(
         (id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,error_json,created_at,updated_at,started_at,finished_at)
        VALUES (?,?,?,'running','create-assembly',?,?,NULL,?,?,NULL,?,?,?,NULL)`,
       newId("pipe"), episodeId, runId, toJson(config), toJson(state), BASE_PROGRESS["create-assembly"],
-      `已锁定 ${shots.length} 个最新优选视频；开始可重复总装`, now, now, now,
+      `已锁定 ${required.length} 个最新优选视频；开始可重复总装`, now, now, now,
     );
   }
   observePipelineExecution(rowForEpisode(episodeId)!, { fresh: true });
