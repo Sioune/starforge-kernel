@@ -179,6 +179,41 @@ test("字幕导出拒绝仅声音完整的历史母版，不以可解码冒充�
   assert.match(get<{error_json:string}>("SELECT error_json FROM assembly_subtitle_tracks WHERE id=?",trackId)!.error_json,/ASSEMBLY_STREAM_DURATION_MISMATCH/u);
 });
 
+test("E02 多镜母版字幕保留逐镜边界容差与原AAC音频，不误判为不完整", async () => {
+  const f=fixture(),master=join(directory,`multi-clip-audio-boundary-${serial}.mp4`);
+  await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-f","lavfi","-i","testsrc2=s=96x128:r=24:d=2",
+    "-f","lavfi","-i","sine=frequency=440:duration=1.77","-c:v","libx264","-c:a","aac",master],{timeoutMs:30000});
+  const clips=Array.from({length:10},(_,index)=>({...f.clips[0],id:`boundary-${index}`,sourceInMs:index*200,sourceOutMs:(index+1)*200}));
+  run("UPDATE assemblies SET fps=24,edl_json=?,include_recap=0,include_preview=0,include_bgm=0 WHERE id=?",
+    toJson({version:1,clips,excludedShotIds:[]}),f.id);
+  const {createHash}=await import("node:crypto");
+  const {assemblyRenderInputVersion}=await import("./render-input-version.ts");
+  const {assertAssemblyStreamCoverage}=await import("./render-coverage.ts");
+  const {queueAssemblySubtitleRender,tickAssemblySubtitleRender}=await import("./subtitles.ts");
+  const metadata=JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-show_streams","-of","json",master],{timeoutMs:30000})).stdout);
+  const streams={videoDurationMs:Number(metadata.streams.find((s:{codec_type:string})=>s.codec_type==="video").duration)*1000,
+    audioDurationMs:Number(metadata.streams.find((s:{codec_type:string})=>s.codec_type==="audio").duration)*1000};
+  assert.throws(()=>assertAssemblyStreamCoverage(streams,2000,24,1),/ASSEMBLY_STREAM_DURATION_MISMATCH.*声音/u);
+  assert.doesNotThrow(()=>assertAssemblyStreamCoverage(streams,2000,24,clips.length));
+  const stamp=nowIso(),renderId=`boundary-master-${serial}`,trackId=`boundary-track-${serial}`;
+  const edl=get<{edl_json:string}>("SELECT edl_json FROM assemblies WHERE id=?",f.id)!.edl_json;
+  const hash=createHash("sha256").update(edl).digest("hex");
+  run("INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,source_input_version,created_at) VALUES(?,?,'succeeded',?,2000,?,?,?)",
+    renderId,f.id,master,hash,assemblyRenderInputVersion(f.id),stamp);
+  const cues=[{id:"boundary-cue",kind:"dialogue",speaker:"演员",text:"原音轨保持完整",startMs:0,endMs:1500,shotId:f.clips[0].shotId,shotCode:"SH001"}];
+  run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES(?,?,?,?,'draft',?,'{}',?,?)",
+    trackId,f.id,renderId,hash,toJson(cues),stamp,stamp);
+  assert.equal(queueAssemblySubtitleRender(f.id).ok,true);
+  const result=await tickAssemblySubtitleRender();
+  const track=get<{status:string;error_json:string;output_path:string;cues_json:string}>("SELECT status,error_json,output_path,cues_json FROM assembly_subtitle_tracks WHERE id=?",trackId)!;
+  assert.equal(result.status,"succeeded",track.error_json);
+  const hashes=async(path:string)=>JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-select_streams","a:0",
+    "-show_packets","-show_data_hash","sha256","-show_entries","packet=data_hash","-of","json",path],{timeoutMs:30000})).stdout).packets.map((p:{data_hash:string})=>p.data_hash);
+  assert.deepEqual(await hashes(track.output_path),await hashes(master),"Burning captions must copy the existing AAC payloads");
+  assert.equal(get<{edl_json:string}>("SELECT edl_json FROM assemblies WHERE id=?",f.id)!.edl_json,edl);
+  assert.deepEqual(JSON.parse(track.cues_json),cues);
+});
+
 test("技术修剪期间人工修改 EDL，旧检测不得写回", async () => {
   const f = fixture();
   const pending = autoTrimAssembly(f.id);

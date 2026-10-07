@@ -899,8 +899,13 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
     throw new Error(`成片时长 ${durationMs}ms 与预期 ${outputDurationMs}ms（母版 + 片头片尾）不一致`);
   }
   if (!audio) throw new Error("字幕版成片缺少音轨");
+  // Burning an existing master preserves the frame/AAC boundaries of its
+  // original edit. Do not shrink the master's per-clip allowance to one body
+  // segment. An externally returned upscale is a single new input instead.
+  const bodyClipCount = upload ? 1 : Math.max(1, fromJson<AssemblyEdl>(assembly.edl_json, { version: 1, clips: [] }).clips.length);
+  const coverageClipCount = bodyClipCount + Number(Boolean(merge.lead)) + Number(Boolean(merge.tail));
   assertAssemblyStreamCoverage({videoDurationMs:Number(video.duration)*1000,audioDurationMs:Number(audio.duration)*1000},
-    outputDurationMs,fps,videoSegs.length);
+    outputDurationMs,fps,coverageClipCount);
   run("UPDATE assembly_subtitle_tracks SET progress=0.96,updated_at=? WHERE id=? AND status='running' AND started_at=?", nowIso(), row.id, row.started_at);
   await captureObservedProcess(FFMPEG_EXECUTABLE, [
     "-v", "error", "-i", outputPath,

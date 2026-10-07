@@ -592,7 +592,9 @@ export const PIPELINE_STEPS: { stage: EpisodePipeline["stage"]; label: string }[
   { stage: "delivery-qc", label: "终检" },
 ];
 
-export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: string; onChanged: () => void }) {
+export function EpisodePipelinePanel({ episodeId, onChanged, shots: episodeShots, hasExistingAssembly = false }: {
+  episodeId: string; onChanged: () => void; shots?: Pick<Shot, "id" | "hasPreferredVideo">[]; hasExistingAssembly?: boolean;
+}) {
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const pipelineResult = useAsync(() => api.episodePipeline(episodeId, showDiagnostics), [episodeId, showDiagnostics]);
   const [forceResplit, setForceResplit] = useState(false);
@@ -761,8 +763,13 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
   const videoStep = steps.findIndex((step) => step.stage === "generate-videos");
   const legacyCompletion = pipeline?.status === "completed" && !pipeline.finalComplete;
   const legacyVideosReady = Boolean(pipeline && pipeline.counts.shots > 0 && pipeline.counts.videos >= pipeline.counts.shots);
-  const assemblyCounts = pipeline?.counts ?? preview?.audit.counts;
+  // Legacy/manual episodes may have no pipeline. The episode's current shot
+  // selections are already loaded; a diagnostic preview is not an entry gate.
+  const assemblyCounts = episodeShots !== undefined
+    ? { shots: episodeShots.length, videos: episodeShots.filter(shot => shot.hasPreferredVideo).length }
+    : pipeline?.counts ?? preview?.audit.counts;
   const assemblyReady = Boolean(assemblyCounts && assemblyCounts.shots > 0 && assemblyCounts.videos >= assemblyCounts.shots);
+  const reassembly = hasExistingAssembly || Boolean(pipeline?.outputs.assemblyId) || Boolean(pipeline?.finalComplete);
   const visualStep = legacyCompletion ? (legacyVideosReady ? videoStep + 1 : videoStep) : currentStep;
   const statusLabel = pipeline?.status === "running" ? "自动运行中"
     : pipeline?.status === "waiting-upload" ? "待上传超分正片"
@@ -998,8 +1005,11 @@ export function EpisodePipelinePanel({ episodeId, onChanged }: { episodeId: stri
             </button>
           </>
         )}
-        {!running && assemblyReady && (
-          <button className="primary" disabled={busy !== ""} onClick={() => void startAssembly()}>{busy === "assembly" ? "正在启动总装…" : pipeline?.finalComplete ? "按最新内容重新自动总装" : "启动独立总装自动化"}</button>
+        {assemblyReady && (
+          <>
+            <button className="primary" disabled={busy !== "" || running} onClick={() => void startAssembly()}>{busy === "assembly" ? "正在启动总装…" : reassembly ? "按最新内容重新自动总装" : "启动独立总装自动化"}</button>
+            {running && <span className="hint">当前自动化仍在运行，完成或暂停后可按最新内容重新总装。</span>}
+          </>
         )}
         <span className="hint">{automationMode === "deepseek" ? "DeepSeek 模式：文本/API 通道，不具备图片视觉审核的环节会留到质量闸门人工确认，不会回退到 Codex。" : ""}总装默认包含：最新优选视频同步 · 下集预告（前情回顾默认关闭） · BGM 自动压低 · 首次人物标记 · 母版与字幕成片</span>
       </div>
@@ -1394,7 +1404,7 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
         {declaredSec > 0 && ` · 原标注 ${declaredSec} 秒`}
       </p>
       <ErrorLine text={error} />
-      {data && <EpisodePipelinePanel episodeId={episodeId} onChanged={reload} />}
+      {data && <EpisodePipelinePanel episodeId={episodeId} shots={data.shots} hasExistingAssembly={Boolean(data.episode.assemblyComplete)} onChanged={reload} />}
       {data && <CharacterCognitionPanel episodeId={episodeId} onChanged={reload} />}
 
       {compare ? (
