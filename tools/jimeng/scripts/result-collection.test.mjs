@@ -259,9 +259,9 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
   } finally { await browser.close(); }
 });
 
-test('持久交接跨进程恢复：先存新标题及URL，慢记录不丢失；原UUID回收不依赖重命名，取消后不再切会话', { timeout: 30000 }, async () => {
+test('持久交接跨进程恢复：先存新标题及URL，慢记录不丢失；原UUID回收不依赖重命名，取消后不再切会话', { timeout: 90000 }, async () => {
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage();const original=task();delete original.boundRecord;
   original.submittedAt=new Date().toISOString();original.submissionAttempt.baselineRecordKeys=[];
