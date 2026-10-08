@@ -36,6 +36,10 @@ input, textarea, select {
   font: inherit; color: var(--text); background: #12151b;
   border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; width: 100%;
 }
+/* Native option popups need an opaque surface as well as the dark control theme. */
+select { color-scheme: dark; }
+select option, select optgroup { background-color: var(--panel); color: var(--text); }
+select option:disabled, select optgroup:disabled { color: var(--muted); }
 textarea { resize: vertical; min-height: 96px; line-height: 1.6; }
 input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent-dim); }
 
