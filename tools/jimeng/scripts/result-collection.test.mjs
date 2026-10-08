@@ -206,6 +206,54 @@ test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟�
   } finally { await browser.close(); }
 });
 
+test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到记录核对提示词与参考图；旧片、歧义和丢租约不得绑定', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true });
+  try {
+    const page = await browser.newPage();
+    await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<html></html>' }));
+    async function scenario({ extraName = false, referenceCount = 1, promptMatch = true, oldCard = false, stale = false, current = true, beforeSnapshot = true, delay = 200 } = {}) {
+      const original = task(); delete original.boundRecord;
+      original.submissionAttempt.pageUrl = 'https://jimeng.jianying.com/ai-tool/home?type=video';
+      original.submittedAt = new Date(Date.now() - (stale ? 180000 : 1000)).toISOString();
+      original.submissionAttempt.baselineRecordKeys = [];
+      original.automation = { conversationWitness: { version: 1, jobId: original.id, reused: false, beforeNames: ['默认创作', '旧剧情分组'], desiredName: `🤖 视频任务 · ${original.id}` } };
+      await page.goto(original.submissionAttempt.pageUrl);
+      const card = (key, text = original.prompt) => `<div class="video-record-test" data-generated-record-key="${key}"><p>${text}</p><div class="record-reference-test" style="--reference-count:${referenceCount}"></div></div>`;
+      await page.setContent(`<aside><div class="workspace-row-test">默认创作</div><div class="workspace-row-test">旧剧情分组</div><div class="workspace-row-test">准备期间已有的对话</div>
+        <div class="workspace-row-test" id="fresh" onclick="openFresh()">仓库落门对峙视频生成指令</div>${extraName ? '<div class="workspace-row-test">另一新会话</div>' : ''}</aside>
+        <section id="feed">${oldCard ? card('old-before-navigation') : ''}</section><button onclick="paid++">生成</button>
+        <script>window.paid=1;window.visits=[];function openFresh(){visits.push('fresh');document.querySelector('#fresh').classList.add('workspace-row-active-test');history.replaceState({},'', '?workspace=new-private');setTimeout(()=>{document.querySelector('#feed').innerHTML=${JSON.stringify(card('actual-original', promptMatch ? original.prompt : '别的提示词'))}},${delay});}</script>`);
+      const attempt = JSON.stringify(original.submissionAttempt), patches=[];
+      const result = await captureSubmittedConversation(page, original, {
+        ...(beforeSnapshot ? { beforeNames: ['默认创作', '旧剧情分组', '准备期间已有的对话'] } : {}),
+        timeoutMs: 650, intervalMs: 20, isCurrent: async () => current,
+        persist: async patch => { patches.push(patch); if(patch.boundRecord) original.boundRecord=patch.boundRecord;
+          if(patch.workPageFingerprint) original.automation.workPageFingerprint=patch.workPageFingerprint; return original; },
+      });
+      assert.equal(JSON.stringify(original.submissionAttempt), attempt);
+      assert.equal(await page.evaluate(()=>paid),1);
+      return {result,original,patches,visits:await page.evaluate(()=>visits)};
+    }
+    for (const options of [{}, {oldCard:true}, {delay:400}]) {
+      const {result,original,patches,visits}=await scenario(options);
+      assert.equal(result.bound,true); assert.equal(original.boundRecord.recordKey,'actual-original');
+      assert.equal(original.boundRecord.submissionNonce,original.submissionAttempt.nonce);
+      assert.equal(patches.length,1); assert.match(patches[0].workPageFingerprint,/workspace=new-private$/);
+      assert.deepEqual(visits,['fresh']);
+    }
+    for (const options of [{referenceCount:0}, {promptMatch:false}, {stale:true}, {beforeSnapshot:false}]) {
+      const {result,original,patches,visits}=await scenario(options);
+      assert.equal(result.pending,true); assert.equal(original.boundRecord,undefined);assert.equal(patches.length,0);
+      if(options.stale||options.beforeSnapshot===false) assert.deepEqual(visits,[]);
+    }
+    await assert.rejects(scenario({extraName:true}),/CONVERSATION_AMBIGUOUS/);
+    assert.deepEqual(await page.evaluate(()=>visits),[]);
+    await assert.rejects(scenario({current:false}),/INPUT_CHANGED/);
+    assert.deepEqual(await page.evaluate(()=>visits),[]);
+  } finally { await browser.close(); }
+});
+
 test('原记录明确拒绝立即终止；错记录、未完成副本、真实视频和提示词引述仍等待', { timeout: 90000 }, async () => {
   const { readBoundResultRefusal } = await import('./platform-failure.mjs');
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');

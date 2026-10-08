@@ -47,20 +47,40 @@ export async function readSubmissionWorkspaceName(page) {
   return name && name.length <= 256 ? name : undefined;
 }
 
+export async function readSubmissionWorkspaceNames(page) {
+  return (await page.locator('[class*="workspace-row-"]:visible').allInnerTexts()).map(name => name.trim()).filter(Boolean);
+}
+
+const renderedGenerationKeys = page => page.evaluate(() => [...new Set([...document.querySelectorAll('[data-generated-record-key]')]
+  .filter(element => { const rect = element.getBoundingClientRect(), style = getComputedStyle(element);
+    return !element.querySelector('.ProseMirror') && rect.width > 0 && rect.height > 0
+      && !['hidden', 'collapse'].includes(style.visibility); })
+  .map(element => element.getAttribute('data-generated-record-key')).filter(Boolean))]);
+
 // Immediately after this task's original paid click, the SPA may still show
 // its blank home/composer for several seconds. Capture the asynchronous handoff
-// BEFORE releasing the worker and before any history navigation. No extra click,
-// no scan of same-prompt history, no mutation of the immutable paid attempt.
-export async function captureSubmittedConversation(page, task, { persist, isCurrent, timeoutMs = 30000, intervalMs = 500 } = {}) {
+// BEFORE releasing the worker. Home-origin submissions can create a new sidebar
+// conversation without navigating the composer. Only that single newly appeared
+// title, witnessed immediately before payment, may be opened; never scan history.
+export async function captureSubmittedConversation(page, task, { persist, isCurrent, beforeNames, timeoutMs = 60000, intervalMs = 500 } = {}) {
   if (!task.submissionAttempt || task.submissionAttempt.jobId !== task.id) throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED');
   const witness = task.automation?.conversationWitness;
   const witnessed = witness?.version === 1 && witness.jobId === task.id && Array.isArray(witness.beforeNames)
     && witness.desiredName?.endsWith(` · ${task.id}`);
   const deadline = Date.now() + timeoutMs;
   let observedUrl;
+  let openedFreshName;
+  const beforeNavigationKeys = new Set();
+  const originalUrl = new URL(task.submissionAttempt.pageUrl);
+  const immediateHomeHandoff = witnessed && witness.reused === false && !task.boundRecord
+    && Array.isArray(beforeNames) && beforeNames.every(name => typeof name === 'string')
+    && task.submissionAttempt.baselineRecordKeys.length === 0 && !originalUrl.searchParams.get('workspace')
+    && ['/ai-tool/home', '/ai-tool/generate'].includes(originalUrl.pathname)
+    && Number.isFinite(Date.parse(task.submittedAt)) && Date.now() - Date.parse(task.submittedAt) <= 120000;
   do {
     if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 原提交归属或状态已改变');
-    const record = selectGenerationRecord(task, await readTaskGenerationRecords(page, task));
+    const record = selectGenerationRecord(task, (await readTaskGenerationRecords(page, task))
+      .filter(candidate => !beforeNavigationKeys.has(candidate.recordKey)));
     const patch = {};
     const url = new URL(page.url());
     if (url.origin !== 'https://jimeng.jianying.com') throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 已离开原提交页面');
@@ -68,8 +88,16 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
     const name = await readSubmissionWorkspaceName(page);
     const workspaceId = url.searchParams.get('workspace');
     const owned = task.automation?.conversationWorkspace;
-    const privateObserved = workspaceId && workspaceId !== '0' && name && name !== '默认创作'
+    let privateObserved = workspaceId && workspaceId !== '0' && name && name !== '默认创作'
       && (owned?.pageUrl === url.href || (witnessed && (!witness.beforeNames.includes(name) || name === witness.desiredName)));
+    if (openedFreshName) {
+      if (name !== openedFreshName) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 新提交会话被切换');
+      // The selected sidebar can update before its feed. Bind/save only once
+      // this new conversation renders the unique exact prompt and all references.
+      const keys = await renderedGenerationKeys(page);
+      privateObserved = privateObserved && name === openedFreshName && record
+        && record.referenceCount === task.referenceImages.length && keys.length === 1 && keys[0] === record.recordKey;
+    }
     if (privateObserved) {
       observedUrl = url.href;
       if (task.automation?.workPageFingerprint !== observedUrl) patch.workPageFingerprint = observedUrl;
@@ -88,6 +116,24 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
       Object.assign(task, saved);
     }
     if (task.boundRecord && (!witnessed || observedUrl)) return { bound: true, pageUrl: observedUrl };
+    if (!openedFreshName && !observedUrl && !workspaceId && immediateHomeHandoff
+      && Date.now() - Date.parse(task.submittedAt) <= 120000) {
+      const freshNames = [...new Set(await readSubmissionWorkspaceNames(page))]
+        .filter(value => value !== '默认创作' && !beforeNames.includes(value) && !witness.beforeNames.includes(value));
+      if (freshNames.length > 1) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS: 提交后出现多个新会话，不能猜测原结果');
+      if (freshNames.length === 1) {
+        const freshName = freshNames[0];
+        const escaped = freshName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const row = page.locator('[class*="workspace-row-"]:visible').filter({ hasText: new RegExp(`^\\s*${escaped}\\s*$`, 'u') });
+        if (await row.count() !== 1) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS');
+        for (const key of await renderedGenerationKeys(page)) beforeNavigationKeys.add(key);
+        if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+        await row.click({ timeout: 8000, noWaitAfter: true });
+        await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
+        openedFreshName = freshName;
+        continue;
+      }
+    }
     if (Date.now() >= deadline) break;
     await page.waitForTimeout(Math.min(intervalMs, Math.max(1, deadline - Date.now())));
   } while (Date.now() <= deadline);

@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
-import { readTaskGenerationRecords, readSubmissionWorkspaceName, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
+import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
@@ -1324,6 +1324,7 @@ async function main() {
       if (task.automation?.conversationWitness && baselineRecordKeys.length)
         throw new Error("JIMENG_CREATE_NOT_FRESH: 任务新对话已混入生成记录，禁止向历史或另一线程分组付费提交");
       const workspaceName = await readSubmissionWorkspaceName(page);
+      const beforeSubmissionNames = await readSubmissionWorkspaceNames(page);
       const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: randomUUID(),
         getTask: () => getTask(kernelApi, jobId),
         persist: async (submissionAttempt) => (await patchTask(kernelApi, jobId, leaseToken, { submissionAttempt, generationSettingsAudit: selectedSettings })).task,
@@ -1379,6 +1380,7 @@ async function main() {
       // The first visible card/private URL often arrives after the old fixed
       // two-second wait. Do not hand off an unbound generic home URL to watch.
       const handoff = await captureSubmittedConversation(page, task, {
+        beforeNames: beforeSubmissionNames,
         isCurrent: async () => {
           const current = await getTask(kernelApi, jobId);
           return current.id === task.id && current.submissionAttempt?.nonce === submissionAttempt.nonce
@@ -1710,7 +1712,19 @@ async function main() {
     }, null, 2));
   } catch (error) {
     if (leaseToken) {
-      if (!["watch", "recover-submitted"].includes(command)) {
+      if (["watch", "recover-submitted"].includes(command)
+        && /JIMENG_(?:WORKSPACE_|CONVERSATION_|RESULT_(?:IDENTITY|AMBIGUOUS))/u.test(String(error))) {
+        try {
+          const latest = await getTask(kernelApi, jobId);
+          if (latest.automation?.lease?.token === leaseToken
+            && latest.submissionAttempt?.nonce === task.submissionAttempt?.nonce
+            && ["submitted", "awaiting_collection", "collecting_result"].includes(latest.state)) {
+            await patchTask(kernelApi, jobId, leaseToken, {
+              error: `原视频回收定位失败：${error instanceof Error ? error.message : String(error)}。保留原付费提交，继续重试回收；不会重新生成。`,
+            });
+          }
+        } catch {} // A cancelled task or a superseded lease is never overwritten.
+      } else if (!["watch", "recover-submitted"].includes(command)) {
         try {
           const latest = await getTask(kernelApi, jobId);
           if (latest.automation?.lease?.token === leaseToken) {
