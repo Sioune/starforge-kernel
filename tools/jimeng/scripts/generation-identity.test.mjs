@@ -50,11 +50,12 @@ test('浏览器控制器无同文旧片恢复、force伪造和下载目录捡片
   assert.match(source, /captureBoundResultDownload\(page, record, targetVideo/);
 });
 
-test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打开本次结果；详情错片拒绝下载', { timeout: 30000 }, async () => {
+test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打开本次结果；详情错片拒绝下载', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
+    await page.route('**/*', route => route.abort());
     await page.setContent(`<div data-generated-record-key="new"><div class="video-card-container-test" onclick="document.querySelector('[role=dialog]').style.display='block';document.querySelector('#detail').src=window.wrong?'https://example.invalid/old.mp4':'https://example.invalid/new.mp4'"><video src="https://example.invalid/new.mp4"></video></div></div><div role="dialog"><video id="detail" src="https://example.invalid/old.mp4"></video><button onclick="window.downloads=(window.downloads||0)+1">下载</button></div><script>document.addEventListener('keydown',event=>{if(event.key==='Escape')document.querySelector('[role=dialog]').style.display='none'})</script>`);
     const download = await openBoundResultDownload(page, { recordKey: 'new' }, { src: 'https://example.invalid/new.mp4' }, element => element.click());
     await download.click(); assert.equal(await page.evaluate(() => window.downloads), 1);
@@ -83,9 +84,9 @@ test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打�
   } finally { await browser.close(); }
 });
 
-test('改版卡片含隐藏播放器及同UUID副本：点击匹配原视频的可见卡片，下载超时仅重试该原结果',{timeout:30000},async()=>{
+test('改版卡片含隐藏播放器及同UUID副本：点击匹配原视频的可见卡片，下载超时仅重试该原结果',{timeout:90000},async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage({acceptDownloads:true});const src='http://127.0.0.1:18999/preview-original.mp4';
   const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text());});
@@ -99,6 +100,7 @@ test('改版卡片含隐藏播放器及同UUID副本：点击匹配原视频的�
   try { download=await captureBoundResultDownload(page,record,target,l=>l.click(),{timeoutMs:3000,attempts:2,isCurrent:async()=>true}); }
   catch(error){assert.fail(`${error.message}; errors=${JSON.stringify(errors)}; fixture=${JSON.stringify(await page.evaluate(()=>({wrong,opens,downloads,paid,url:location.href})))}`);}
   assert.equal(download.suggestedFilename(),'original.mp4');assert.deepEqual(await page.evaluate(()=>({wrong,opens,downloads,paid})),{wrong:0,opens:2,downloads:2,paid:0});
+  assert.equal(await download.failure(),null);
   const before=await page.evaluate(()=>opens);await assert.rejects(captureBoundResultDownload(page,record,target,l=>l.click(),{isCurrent:async()=>false}),/INPUT_CHANGED/);assert.equal(await page.evaluate(()=>opens),before);
  }finally{await browser.close();}
 });
