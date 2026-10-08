@@ -33,14 +33,20 @@ test("worker preserves synchronous semantics and scopes, without DB writes", asy
 });
 
 test("heavy reads allow event loop progress; duplicate waiters get isolated values", async () => {
-  let ticks = 0; const timer = setInterval(() => ticks++, 1);
+  // A warm worker can finish before Windows' timer quantum, so a 1 ms timer
+  // cannot prove whether the main thread was blocked. Observe actual loop
+  // turns during a fresh asynchronous read instead of relying on wall time.
+  await closeStatisticsReader();
+  let ticks = 0, observing = true;
+  const turn = () => { if (observing) { ticks++; immediate = setImmediate(turn); } };
+  let immediate = setImmediate(turn);
   try {
     const reads = Array.from({ length: 40 }, () => readExecutionMetrics(undefined, now));
     const results = await Promise.all(reads);
     assert(ticks > 0, "Main thread blocked until history aggregation completed");
     results[0].completion.eligible = -1; assert.equal(results[1].completion.eligible, 8000);
     assert.equal((await readExecutionMetrics(undefined, now)).completion.eligible, 8000);
-  } finally { clearInterval(timer); }
+  } finally { observing = false; clearImmediate(immediate); }
 });
 
 test("new committed facts are read next time; query failure is explicit and recoverable", async () => {
