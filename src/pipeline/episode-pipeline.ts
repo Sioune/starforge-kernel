@@ -104,6 +104,7 @@ import {
 } from "../assembly/recap.ts";
 import { assemblyBgmInfo } from "../assembly/feature-bgm.ts";
 import { assemblyUpscaleInfo, assemblyFormalDeliveryReady } from "../assembly/upscale.ts";
+import { acceptedUpscaleUpload } from "../assembly/upscale-state.ts";
 import { ensureSampleAssemblyDeliveryRoute } from "../assembly/upscale-state.ts";
 import { assemblyDeliveryMode } from "../assembly/upscale-state.ts";
 import {
@@ -270,6 +271,7 @@ type PipelineState = {
     masterReady: boolean;
     subtitleReady: boolean;
     subtitleStale: boolean;
+    authoritativeUpscale?: boolean;
   };
   completionTarget?: "keyframes" | "videos" | "subtitled-final";
   /** DeepSeek 无视觉审核时保留候选，等关键帧闸门人工选择。 */
@@ -4744,8 +4746,8 @@ function refreshChangedPackaging(row: PipelineRow, state: PipelineState): boolea
     if (["paused", "cancelled"].includes(segment.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
       "片头片尾已暂停或取消，不能因输入换版自动恢复");
     if (["queued", "running"].includes(segment.status)) { waiting = true; continue; }
-    const changed = (segment.status === "succeeded" && segment.stale)
-      || (segment.status === "failed" && segment.error?.message.includes("ASSEMBLY_INPUT_CHANGED"));
+    const changed = !acceptedUpscaleUpload(state.assemblyId) && ((segment.status === "succeeded" && segment.stale)
+      || (segment.status === "failed" && segment.error?.message.includes("ASSEMBLY_INPUT_CHANGED")));
     if (!changed) continue;
     const queued = queueRecapRender(row.episode_id, kind);
     if (!queued.ok) throw new PipelineApiError("ASSEMBLY_PACKAGE_INPUT_BLOCKED", queued.error);
@@ -4773,6 +4775,7 @@ function subtitleRecoveryBlocked(row: PipelineRow, state: PipelineState): boolea
   if (track && ["paused", "cancelled"].includes(track.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
     "原字幕任务仍受暂停/取消约束，剪辑换版不会自动解除或覆盖；请核对原任务所属运行");
   if (track && ["queued", "running"].includes(track.status)
+    && !acceptedUpscaleUpload(state.assemblyId)
     && (!currentMasterReady(state) || track.stale || track.sourceRenderId !== state.masterRenderId)) {
     updatePipeline(row, { message: "原字幕任务仍在执行或排队，先接回原任务终态再重建当前母版；不覆盖在途字幕轨" });
     return true;
@@ -4911,7 +4914,7 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
   const assemblyId = state.assemblyId;
   ensureSampleAssemblyDeliveryRoute(assemblyId);
   if (subtitleRecoveryBlocked(row, state)) return;
-  if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
+  if (!acceptedUpscaleUpload(assemblyId) && !currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   if (refreshChangedPackaging(row, state)) return;
   let track = getAssemblySubtitleTrack(state.assemblyId);
   if (!track || track.id !== state.subtitleTrackId) throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "字幕轨不存在");
@@ -4988,8 +4991,9 @@ export function resumeAwaitingAssemblyUpscale(assemblyId: string): boolean {
 
 async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   const state = pipelineState(row);
-  assertDirectorRepairsComplete(state);
-  if (!state.assemblyId || !state.masterRenderId || !state.subtitleTrackId) {
+  const uploadedBody=state.assemblyId ? acceptedUpscaleUpload(state.assemblyId) : undefined;
+  if (!uploadedBody) assertDirectorRepairsComplete(state);
+  if (!state.assemblyId || (!uploadedBody && !state.masterRenderId) || !state.subtitleTrackId) {
     throw new PipelineApiError("DELIVERY_OUTPUT_MISSING", "交付终检缺少总装、母版或字幕成片编号");
   }
   if (ensureSampleAssemblyDeliveryRoute(state.assemblyId)) {
@@ -4997,9 +5001,9 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   }
   if (subtitleRecoveryBlocked(row, state)) return;
   const assembly = getAssembly(state.assemblyId);
-  const master = getAssemblyRender(state.masterRenderId);
+  const master = state.masterRenderId ? getAssemblyRender(state.masterRenderId) : null;
   const subtitle = getAssemblySubtitleTrack(state.assemblyId);
-  if (!currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
+  if (!uploadedBody && !currentMasterReady(state)) { returnToCurrentMaster(row, state); return; }
   if (refreshChangedPackaging(row, state)) return;
   const masterReady = master?.status === "succeeded" && Boolean(master.outputPath);
   if (subtitle?.status === "succeeded" && subtitle.renderStale && !subtitle.stale) {
@@ -5010,7 +5014,7 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
   const subtitleStale = subtitle?.stale ?? true;
   if (subtitle?.outputRole === "feature" && subtitleReady) { await tickAwaitUpscale(row); return; }
   if (!assemblyFormalDeliveryReady(state.assemblyId)) throw new PipelineApiError("UPSCALE_FINAL_REQUIRED", "待超分正片尚未完成正式总装，不能作为交付完成");
-  if (!assembly || !assembly.qc?.ok || !masterReady || !subtitleReady || subtitleStale) {
+  if (!assembly || (!uploadedBody && (!assembly.qc?.ok || !masterReady)) || !subtitleReady || subtitleStale) {
     throw new PipelineApiError(
       "DELIVERY_QC_FAILED",
       `终检未通过：总装QC=${Boolean(assembly?.qc?.ok)}，母版=${masterReady}，字幕成片=${subtitleReady}，字幕过期=${subtitleStale}`,
@@ -5022,12 +5026,13 @@ async function tickDeliveryQc(row: PipelineRow): Promise<void> {
     stage: "completed",
     state: {
       ...state,
-      deliveryQc: { checkedAt: finishedAt, masterReady, subtitleReady, subtitleStale },
+      deliveryQc: { checkedAt: finishedAt, masterReady, subtitleReady, subtitleStale, ...(uploadedBody ? {authoritativeUpscale:true} : {}) },
       completionTarget: "subtitled-final",
     },
     activeJobId: null,
     progress: 1,
-    message: `安全自动总装完成：无字幕母版与字幕成片均已落盘，${assembly.clips.length} 个片段通过终检${Object.keys(state.skippedTasks ?? {}).length > 0 ? `；另有 ${Object.keys(state.skippedTasks ?? {}).length} 个任务已跳过，可在任务清单中单独重做` : ""}`,
+    message: uploadedBody ? "回传正片正式总装完成：已加装所选片头片尾，保留回传画面、字幕与音轨，不重新判断上游剧情或剪辑版本"
+      : `安全自动总装完成：无字幕母版与字幕成片均已落盘，${assembly.clips.length} 个片段通过终检${Object.keys(state.skippedTasks ?? {}).length > 0 ? `；另有 ${Object.keys(state.skippedTasks ?? {}).length} 个任务已跳过，可在任务清单中单独重做` : ""}`,
     error: null,
     finishedAt,
   });

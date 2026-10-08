@@ -490,7 +490,9 @@ export function resolveMergeInputs(assemblyId: string, episodeId: string, episod
     const row = get<RecapRow>("SELECT * FROM assembly_recaps WHERE episode_id=? AND kind=?", episodeId, kind);
     if (!row?.output_path || row.status !== "succeeded" || !existsSync(row.output_path)) throw new Error("所选片头片尾未就绪，请生成后再合成");
     const info = rowToSegment(row);
-    if (info.sourceIssue) throw new Error(info.sourceIssue);
+    // Returned-body packaging consumes the saved segment itself. Changes to
+    // the low-resolution workspace do not require another content/version review.
+    if (phase !== "packaging" && info.sourceIssue) throw new Error(info.sourceIssue);
     return { path: row.output_path, durationMs: Math.max(1, info.durationMs) };
   };
   const bgmPath = phase !== "packaging" && options?.include_bgm ? assemblyBgmPath(assemblyId) : null;

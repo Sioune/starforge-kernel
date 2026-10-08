@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -12,7 +13,7 @@ const {FFMPEG_EXECUTABLE,FFPROBE_EXECUTABLE}=await import("../system-tools.ts");
 const {captureObservedProcess}=await import("../runtime/process-watchdog.ts");
 const {createAssemblyFromEpisode,queueAssemblyRender,tickAssemblyRender,getAssembly}=await import("./assembly.ts");
 const {generateAssemblySubtitles,queueAssemblySubtitleRender,tickAssemblySubtitleRender,getAssemblySubtitleTrack,
-  assemblySubtitleFeatureInputVersion,saveAssemblySubtitles}=await import("./subtitles.ts");
+  assemblySubtitleFeatureInputVersion,assemblySubtitleRenderInputVersion,saveAssemblySubtitles}=await import("./subtitles.ts");
 const {episodeUsesSampleVideo,readUpscaleState}=await import("./upscale-state.ts");
 const {assemblyUpscaleInfo,uploadAssemblyUpscale,assemblyFeatureFile,assemblyFormalDeliveryReady}=await import("./upscale.ts");
 const {queueRecapRender,tickRecapRender,listRecapSegments}=await import("./recap.ts");
@@ -185,8 +186,9 @@ test("480P样片按冻结生成记录分流，人工正片输出无片头尾，�
   assert.equal(get<{source_input_version:string}>("SELECT source_input_version FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!.source_input_version,version);
   const current=getAssemblySubtitleTrack(f.id)!;
   assert.ok(saveAssemblySubtitles(f.id,{cues:current.cues.map(c=>({...c,text:c.text+"改"}))}).ok);
-  assert.equal(assemblyUpscaleInfo(f.id).featureStale,true);assert.equal(assemblyFormalDeliveryReady(f.id),false);
-  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,file),/版本已变化/);
+  assert.equal(assemblyUpscaleInfo(f.id).featureStale,false);assert.equal(assemblyFormalDeliveryReady(f.id),false);
+  assert.equal(assemblySubtitleRenderInputVersion(f.id),version,"subtitle edits cannot reinterpret the returned body");
+  await uploadAssemblyUpscale(f.id,feature.id,file);
 });
 
 async function mediaInfo(path:string) {
@@ -324,17 +326,17 @@ test("非样片保留一站到底；仅改当前模型设置不改变已生成�
   assert.equal(assemblyUpscaleInfo(f.id).feature,null);
 });
 
-test("上传拒绝480P、画幅或时长错误、过期正片；暂停取消不会被回传自动启动",async()=>{
+test("回传保留基本媒体检查和原记录归属；无声文件须有对应音轨，暂停取消不会被回传自动启动",async()=>{
   const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
   const feature=readUpscaleState(f.id).feature!;
   await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(feature.path)],"480.mp4")),/720/);
   const audioOnly=join(dir,"audio-only.mp4");await ff(["-f","lavfi","-i","sine=frequency=440:duration=3","-c:a","aac",audioOnly]);
   await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(audioOnly)],"audio-only.mp4")),/720/);
   const wrong=join(dir,"wrong.mp4");await ff(["-f","lavfi","-i","color=c=red:s=960x720:r=24:d=3","-c:v","libx264",wrong]);
-  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(wrong)],"wrong.mp4")),/画幅/);
+  await uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(wrong)],"wrong.mp4"));
   await ff(["-f","lavfi","-i","color=c=red:s=720x960:r=24:d=5","-c:v","libx264",wrong]);
-  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(wrong)],"wrong.mp4")),/时长/);
-  await assert.rejects(uploadAssemblyUpscale(f.id,"old",new File([readFileSync(wrong)],"wrong.mp4")),/版本/);
+  await assert.rejects(uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(wrong)],"wrong.mp4")),/音轨/);
+  await assert.rejects(uploadAssemblyUpscale(f.id,"old",new File([readFileSync(wrong)],"wrong.mp4")),/记录/);
   startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false});
   await ff(["-i",feature.path,"-vf","scale=720:960","-an","-c:v","libx264",wrong]);
   const state=toJson({assemblyId:f.id,masterRenderId:f.masterId,subtitleTrackId:f.trackId,upscaleWait:{featureId:feature.id,runId:"old"}});
@@ -368,4 +370,65 @@ test("等待回传期间人工改字幕重新输出正片，新版超分仍接�
   // Finish the queued final so this fixture leaves no active owner behind.
   await tick();assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");await tick();await tick();
   assert.equal(getEpisodePipeline(f.episode.id,true)?.finalComplete,true);
+});
+
+test("回传最终总装与上游版本解耦：不重烧字幕、不重做母版，只追加预告且正片编码包不变",{timeout:180_000},async()=>{
+  const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const feature=readUpscaleState(f.id).feature!,originalHash=createHash("sha256").update(readFileSync(feature.path)).digest("hex");
+  const next=createEpisode({dramaId:f.drama.id,code:"E03",title:"下集"});run("UPDATE episodes SET ord=3 WHERE id=?",next.id);
+  const shot=createShot({episodeId:next.id,code:"SH001",title:"预告"}),image=join(dir,"frozen-next.png");
+  await ff(["-f","lavfi","-i","color=c=green:s=480x640","-frames:v","1",image]);
+  const asset=createShotAsset({dramaId:f.drama.id,shotId:shot.id,kind:"image",mime:"image/png",path:image,bytes:statSync(image).size,sha256:"frozen-next",width:480,height:640});selectAsset(shot.id,asset.id);
+  assert.ok(queueRecapRender(f.episode.id,"preview",{beatMs:720,coverMs:800}).ok);assert.equal((await tickRecapRender()).status,"succeeded");
+  run("UPDATE assemblies SET include_preview=1 WHERE id=?",f.id);
+  const returned=join(dir,"frozen-body.mp4");await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","aac",returned]);
+  const bodyPackets=await codedPictureHashes(returned),bodyFrames=await decodedFrames(returned),audioPackets=await packetHashes(returned,"a:0");
+  startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false});
+  const parent=get<{id:string;run_id:string;state_json:string}>("SELECT id,run_id,state_json FROM episode_pipelines WHERE episode_id=?",f.episode.id)!;
+  run("UPDATE episode_pipelines SET status='waiting-upload',stage='await-upscale',state_json=? WHERE id=?",toJson({...JSON.parse(parent.state_json),
+    assemblyId:f.id,masterRenderId:f.masterId,subtitleTrackId:f.trackId,upscaleWait:{featureId:feature.id,runId:parent.run_id},
+    renderAttempts:{"render-subtitles":2}}),parent.id);
+  // Reproduce the failed gate: upstream inputs have changed while the downloaded file has not.
+  run("UPDATE assemblies SET edl_json=?,canvas_width=480,canvas_height=854,fps=30,include_bgm=0 WHERE id=?",toJson({version:1,clips:[]}),f.id);
+  assert.notEqual(assemblySubtitleFeatureInputVersion(f.id),feature.inputVersion);
+  assert.equal(assemblyFeatureFile(f.id,feature.id),feature.path);assert.equal(assemblyUpscaleInfo(f.id).featureStale,false);
+  const form=new FormData();form.append("featureId",feature.id);form.append("file",new File([readFileSync(returned)],"frozen-body.mp4"));
+  const response=await api.request(`/assemblies/${f.id}/upscale/upload`,{method:"POST",body:form});assert.equal(response.status,201);assert.equal((await response.json() as {resumed:boolean}).resumed,true);
+  const version=assemblySubtitleRenderInputVersion(f.id);
+  // The body owns its subtitles/audio. Missing obsolete masters, changed cues and BGM settings cannot touch it.
+  run("UPDATE assembly_renders SET output_path=NULL WHERE id=?",f.masterId);
+  run("UPDATE assembly_subtitle_tracks SET cues_json='[]',style_json='{}',source_render_id=NULL WHERE id=?",f.trackId);
+  run("UPDATE assemblies SET include_bgm=1,bgm_custom_path='/missing-bgm.wav',bgm_mode='custom',bgm_volume_db=-3,bgm_ducking=0 WHERE id=?",f.id);
+  assert.equal(assemblySubtitleRenderInputVersion(f.id),version);assert.equal(getAssemblySubtitleTrack(f.id)?.stale,false);
+  await tick();assert.equal(getAssemblySubtitleTrack(f.id)?.status,"queued");
+  run("UPDATE assemblies SET fps=60,canvas_width=834,canvas_height=1112 WHERE id=?",f.id);
+  assert.equal((await tickAssemblySubtitleRender()).status,"succeeded",
+    get<{error_json:string}>("SELECT error_json FROM assembly_subtitle_tracks WHERE id=?",f.trackId)?.error_json);
+  await tick();await tick();assert.equal(getEpisodePipeline(f.episode.id,true)?.finalComplete,true);assert.equal(assemblyFormalDeliveryReady(f.id),true);
+  assert.equal(get<{run_id:string}>("SELECT run_id FROM episode_pipelines WHERE id=?",parent.id)?.run_id,parent.run_id);
+  const output=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.output_path;
+  const metadata=await mediaInfo(output);assert.equal(metadata.streams[0].width,720);assert.equal(metadata.streams[0].height,960);
+  assert.deepEqual((await codedPictureHashes(output)).slice(0,bodyPackets.length),bodyPackets);
+  assert.deepEqual((await decodedFrames(output)).slice(0,bodyFrames.length),bodyFrames);
+  assert.deepEqual((await packetHashes(output,"a:0")).slice(0,audioPackets.length),audioPackets);
+  assert.equal(createHash("sha256").update(readFileSync(feature.path)).digest("hex"),originalHash);
+  assert.equal(get<{output_path:string|null}>("SELECT output_path FROM assembly_renders WHERE id=?",f.masterId)?.output_path,null,"no replacement master was rendered");
+  run("UPDATE assemblies SET include_preview=0 WHERE id=?",f.id);
+  assert.notEqual(assemblySubtitleRenderInputVersion(f.id),version);assert.equal(getAssemblySubtitleTrack(f.id)?.renderStale,true,"actual packaging changes still invalidate the export");
+});
+
+test("旧v3正式成片可证明有效时继续交付，不因新增版本策略重做已完成视频",{timeout:180_000},async()=>{
+  const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const feature=readUpscaleState(f.id).feature!,returned=join(dir,"legacy-final.mp4");
+  await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","aac",returned]);
+  await uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(returned)],"legacy-final.mp4"));
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const {resolveMergeInputs}=await import("./recap.ts"),{mediaInputFileVersion}=await import("./render-input-version.ts"),{UPSCALE_FINAL_POLICY}=await import("./upscale-final-render.ts");
+  const upload=readUpscaleState(f.id).upload!,merge=resolveMergeInputs(f.id,f.episode.id,2,"packaging");
+  const version=createHash("sha256").update(toJson({phase:"upscaled-final",policy:UPSCALE_FINAL_POLICY,featureVersion:feature.inputVersion,upload,feature,merge,
+    files:[mediaInputFileVersion(merge.lead?.path),mediaInputFileVersion(merge.tail?.path)]})).digest("hex");
+  run("UPDATE assembly_subtitle_tracks SET source_input_version=? WHERE id=?",version,f.trackId);
+  run("UPDATE assemblies SET fps=30,edl_json=? WHERE id=?",toJson({version:1,clips:[]}),f.id);
+  assert.equal(getAssemblySubtitleTrack(f.id)?.renderStale,false);assert.equal(assemblyFormalDeliveryReady(f.id),true);
+  assert.equal(get<{source_input_version:string}>("SELECT source_input_version FROM assembly_subtitle_tracks WHERE id=?",f.trackId)?.source_input_version,version,"GET does not rewrite the historical receipt");
 });

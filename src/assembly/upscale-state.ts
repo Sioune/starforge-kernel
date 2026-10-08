@@ -8,7 +8,7 @@ export type AssemblyDeliveryMode = "direct" | "upscale";
 export type FeatureReceipt = { id: string; inputVersion: string; path: string; file: unknown;
   width: number; height: number; durationMs: number; createdAt: string };
 export type UpscaleReceipt = { featureId: string; path: string; file: unknown; sha256: string;
-  name: string; width: number; height: number; durationMs: number; createdAt: string };
+  name: string; width: number; height: number; durationMs: number; createdAt: string; hasAudio?: boolean };
 export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt };
 
 /** The selected video's frozen generation request, never today's model preference. */
@@ -57,5 +57,13 @@ export function currentUpscaleFeature(id: string, featureVersion: string | undef
 }
 export function currentUpscaleUpload(id: string, featureVersion: string | undefined): UpscaleReceipt | undefined {
   const feature = currentUpscaleFeature(id, featureVersion), upload = readUpscaleState(id).upload;
+  return feature && upload?.featureId === feature.id && receiptFileCurrent(upload) ? upload : undefined;
+}
+
+/** A user's returned body is a frozen packaging input, independent of later
+ * edits to shots, EDL, subtitles, BGM settings or the low-resolution master. */
+export function acceptedUpscaleUpload(id: string): UpscaleReceipt | undefined {
+  if (assemblyDeliveryMode(id) !== "upscale") return undefined;
+  const { feature, upload } = readUpscaleState(id);
   return feature && upload?.featureId === feature.id && receiptFileCurrent(upload) ? upload : undefined;
 }

@@ -5,8 +5,8 @@ import { get, newId, nowIso, projectAssetDir, run } from "../db.ts";
 import { FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
-import { assemblySubtitleFeatureInputVersion, assemblySubtitleRenderInputVersion, getAssemblySubtitleTrack } from "./subtitles.ts";
-import { assemblyDeliveryMode, currentUpscaleFeature, currentUpscaleUpload, episodeUsesSampleVideo,
+import { assemblySubtitleRenderInputVersion, getAssemblySubtitleTrack } from "./subtitles.ts";
+import { assemblyDeliveryMode, acceptedUpscaleUpload, episodeUsesSampleVideo, receiptFileCurrent,
   readUpscaleState, writeUpscaleState, type AssemblyDeliveryMode } from "./upscale-state.ts";
 import { mediaInputFileVersion } from "./render-input-version.ts";
 import { resolveMergeInputs } from "./recap.ts";
@@ -18,9 +18,8 @@ export class UpscaleError extends Error {
 }
 export function assemblyUpscaleInfo(id: string) {
   const mode = assemblyDeliveryMode(id);
-  let version: string | undefined;
-  try { version = assemblySubtitleFeatureInputVersion(id); } catch { /* Read remains available for repair. */ }
-  const stored = readUpscaleState(id), feature = currentUpscaleFeature(id, version), upload = currentUpscaleUpload(id, version);
+  const stored = readUpscaleState(id), feature = receiptFileCurrent(stored.feature) ? stored.feature : undefined,
+    upload = acceptedUpscaleUpload(id);
   const track = getAssemblySubtitleTrack(id);
   const finalReady = Boolean(mode === "upscale" && upload && track?.outputRole === "final" && track.files.video);
   const assembly=get<{episode_id:string;ord:number}>("SELECT a.episode_id,e.ord FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?",id);
@@ -31,7 +30,7 @@ export function assemblyUpscaleInfo(id: string) {
     upload: upload ? { fileName: upload.name, width: upload.width, height: upload.height,
       durationMs: upload.durationMs, createdAt: upload.createdAt } : null,
     uploadStale: Boolean(stored.upload && !upload), finalReady,
-    final: finalReady && upload && feature ? {width:upload.width,height:upload.height,
+    final: finalReady && upload ? {width:upload.width,height:upload.height,
       durationMs:upload.durationMs+(merge?.lead?.durationMs ?? 0)+(merge?.tail?.durationMs ?? 0)} : null };
 }
 export function setAssemblyDeliveryMode(id: string, mode: AssemblyDeliveryMode) {
@@ -52,22 +51,22 @@ export function setAssemblyDeliveryMode(id: string, mode: AssemblyDeliveryMode) 
   return assemblyUpscaleInfo(id);
 }
 export function assemblyFeatureFile(id: string, featureId: string) {
-  const feature = currentUpscaleFeature(id, assemblySubtitleFeatureInputVersion(id));
+  const stored = readUpscaleState(id).feature;
+  const feature = receiptFileCurrent(stored) ? stored : undefined;
   if (assemblyDeliveryMode(id) !== "upscale" || !feature || feature.id !== featureId)
-    throw new UpscaleError("UPSCALE_FEATURE_STALE", "该正片版本已变化，请下载当前待超分正片", 409);
+    throw new UpscaleError("UPSCALE_FEATURE_UNAVAILABLE", "该待超分正片文件不存在或已被替换，请刷新后选择可用文件", 409);
   return feature.path;
 }
 export async function uploadAssemblyUpscale(id: string, featureId: string, file: File) {
   if (!get("SELECT id FROM assemblies WHERE id=?", id)) throw new UpscaleError("ASSEMBLY_NOT_FOUND", "总装不存在", 404);
   if (assemblyDeliveryMode(id) !== "upscale") throw new UpscaleError("UPSCALE_MODE_REQUIRED", "请先选择正片超分后总装模式");
-  const featureVersion = assemblySubtitleFeatureInputVersion(id);
-  const feature = currentUpscaleFeature(id, featureVersion);
-  if (!feature || !featureId || feature.id !== featureId) throw new UpscaleError("UPSCALE_FEATURE_STALE", "上传文件对应的正片版本已变化，请使用当前正片重新超分");
+  const feature = readUpscaleState(id).feature;
+  if (!feature || !featureId || feature.id !== featureId) throw new UpscaleError("UPSCALE_FEATURE_STALE", "待超分正片记录已更新，请刷新页面后重新上传；无需重新超分");
   const assertEditable = () => {
     if (get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')", id))
       throw new UpscaleError("ASSEMBLY_BUSY", "原合成任务正在执行、暂停或取消，请先处理原任务");
-    if (assemblyDeliveryMode(id) !== "upscale" || currentUpscaleFeature(id, assemblySubtitleFeatureInputVersion(id))?.id !== feature.id)
-      throw new UpscaleError("UPSCALE_FEATURE_STALE", "校验期间正片已更新，上传结果没有替换当前成片");
+    if (assemblyDeliveryMode(id) !== "upscale" || readUpscaleState(id).feature?.id !== feature.id)
+      throw new UpscaleError("UPSCALE_FEATURE_STALE", "上传期间已切换正片记录或总装模式，请刷新后重新上传；无需重新超分");
   };
   assertEditable();
   const ext = extname(file.name).toLowerCase();
@@ -76,14 +75,15 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
   const row = get<{ drama_id: string }>("SELECT e.drama_id FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?", id)!;
   const dir = join(projectAssetDir(row.drama_id), "assembly-upscale", id), path = join(dir, `${newId("upscale")}${ext}`);
   await mkdir(dir, { recursive: true });
-  let created = false, validated = false;
+  let created = false, persisted = false;
   try {
     const handle=await open(path,"wx"), reader=file.stream().getReader(), digest=createHash("sha256");
     created=true;
     try {
       while(true) {const chunk=await reader.read();if(chunk.done) break;digest.update(chunk.value);await handle.writeFile(chunk.value);}
     } finally {reader.releaseLock();await handle.close();}
-    const sha256=digest.digest("hex"), previousUpload=currentUpscaleUpload(id,featureVersion);
+    const sha256=digest.digest("hex"), previousUpload=acceptedUpscaleUpload(id);
+    assertEditable();
     if(previousUpload?.sha256===sha256) {await unlink(path);return assemblyUpscaleInfo(id);}
     const probe = await withMediaWork("assembly-upscale-probe", id, sha256, async () =>
       captureObservedProcess(FFPROBE_EXECUTABLE, ["-v", "error", "-show_streams", "-show_format", "-of", "json", path], { timeoutMs: 30_000 }));
@@ -92,20 +92,21 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
     if (!video || video.disposition?.attached_pic || !Number.isFinite(width) || !Number.isFinite(height)
       || !Number.isFinite(durationMs) || durationMs <= 0 || Math.min(width, height) < 720 || width % 2 || height % 2 || Math.max(width,height) > 8192)
       throw new UpscaleError("UPSCALE_RESOLUTION_INVALID", "请上传短边至少 720 像素、尺寸为偶数的有效超分视频", 422);
-    if (Math.abs(width / height - feature.width / feature.height) > .01)
-      throw new UpscaleError("UPSCALE_ASPECT_INVALID", "上传视频的画幅与待超分正片不一致", 422);
-    if (Math.abs(durationMs - feature.durationMs) > 200)
-      throw new UpscaleError("UPSCALE_DURATION_INVALID", "上传视频时长与正片不一致；请只超分本版正片，不添加片头片尾或改变速度", 422);
-    validated = true;
+    const hasAudio = info.streams?.some((s: { codec_type: string }) => s.codec_type === "audio") === true;
+    if (!hasAudio && (!receiptFileCurrent(feature) || Math.abs(durationMs - feature.durationMs) > 200))
+      throw new UpscaleError("UPSCALE_AUDIO_REQUIRED", "无声回传视频缺少可匹配的原正片音轨，请上传含对白和 BGM 音轨的正片", 422);
     assertEditable();
     const previous = readUpscaleState(id).upload;
     // Identical retries retain their receipt, so a lost upload reply does not stale a final export.
-    if (previous?.sha256 !== sha256 || previous.featureId !== feature.id || !currentUpscaleUpload(id,featureVersion)) writeUpscaleState(id, { feature,
+    if (previous?.sha256 !== sha256 || previous.featureId !== feature.id || !acceptedUpscaleUpload(id)) {
+      writeUpscaleState(id, { feature,
       upload: { featureId: feature.id, path, file: mediaInputFileVersion(path), sha256,
-        name: basename(file.name).replace(/[\x00-\x1f]/g, "").slice(0,200), width, height, durationMs, createdAt: nowIso() } });
+        name: basename(file.name).replace(/[\x00-\x1f]/g, "").slice(0,200), width, height, durationMs, hasAudio, createdAt: nowIso() } });
+      persisted = true;
+    } else await unlink(path);
     return assemblyUpscaleInfo(id);
   } catch (error) {
-    if (created && !validated) await unlink(path).catch(() => undefined);
+    if (created && !persisted) await unlink(path).catch(() => undefined);
     if (error instanceof UpscaleError) throw error;
     const code = (error as { code?: string }).code;
     if (code === "PROCESS_CANCELLED" || code?.startsWith("MEDIA_WORK_")) throw error;
@@ -117,7 +118,7 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
 export function assemblyFormalDeliveryReady(id: string): boolean {
   if (assemblyDeliveryMode(id) !== "upscale") return true;
   try { const track = getAssemblySubtitleTrack(id);
-  return Boolean(currentUpscaleUpload(id, assemblySubtitleFeatureInputVersion(id))
+  return Boolean(acceptedUpscaleUpload(id)
     && track?.outputRole === "final" && track.files.video && track.status === "succeeded"
     && assemblySubtitleRenderInputVersion(id)); } catch { return false; }
 }

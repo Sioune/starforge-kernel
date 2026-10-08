@@ -651,7 +651,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   const uploadUpscaledFeature = async (file: File) => {
     if(!upscale?.feature) return;
     const featureId=upscale.feature.id;
-    setUpscaleBusy(true); setUpscaleFeedback("正在上传并检查超分视频…");
+    setUpscaleBusy(true); setUpscaleFeedback("正在上传超分正片…");
     try { const result=await api.uploadAssemblyUpscale(assemblyId,featureId,file); setUpscale(result.upscale);
       setUpscaleFeedback(result.message); await loadSubtitles(); }
     catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
@@ -1839,13 +1839,13 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
         {upscaleFeedback && <p role="status">{upscaleFeedback}</p>}
         {upscale?.mode === "upscale" && <>
           <p>{upscale.finalReady ? "正式成片已完成，可在下方下载交付文件。" : upscale.upload ? "超分正片已上传，继续生成正式成片。" : upscale.feature ? "480P 正片已就绪，等待外部超分后上传。" : "先渲染总装母版，再生成待超分正片。"}</p>
-          {(upscale.featureStale || upscale.uploadStale) && <p className="err-box">剪辑、字幕、BGM 或源文件已变化，请重新生成并超分当前正片；旧文件保留。</p>}
+          {(upscale.featureStale || upscale.uploadStale) && <p className="err-box">保存的视频文件不存在或已被替换，请重新上传可用视频；无需重新超分。</p>}
           {upscale.feature && <div className="row" style={{flexWrap:"wrap",gap:12}}>
             <a className="assembly-download" href={`/api/assemblies/${assemblyId}/upscale/feature?featureId=${encodeURIComponent(upscale.feature.id)}&download=1`} download>下载待超分正片 · {formatDuration(upscale.feature.durationMs)}</a>
             <label>上传 720P 超分正片 <input aria-label="上传 720P 超分正片" type="file" accept=".mp4,.mov,.mkv,.webm"
               disabled={upscaleBusy || activeSubtitle || dirty || subtitleDirty || recapSaving}
               onChange={event => {const file=event.target.files?.[0]; event.target.value=""; if(file) void uploadUpscaledFeature(file);}} /></label>
-            <span className="hint">保留画幅、时长和已烧录字幕；正式总装沿用原正片的对白与 BGM，上传视频可不带音轨。</span>
+            <span className="hint">正式总装以回传正片为准，仅加装所选片头片尾，不重新判断分镜、剪辑或字幕版本。保留回传画面、时长、字幕和音轨；无声音轨时沿用已保存的原正片对白与 BGM。</span>
           </div>}
           {upscale.upload && <p className="hint">已上传：{upscale.upload.fileName} · {upscale.upload.width}×{upscale.upload.height}</p>}
         </>}
@@ -1967,7 +1967,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
               {subtitleBusy === "generate" ? "生成中…" : subtitle ? "重新生成底稿" : "生成字幕底稿"}
             </button>
             {subtitle && <button disabled={subtitleBusy !== "" || activeSubtitle || !subtitleDirty} onClick={() => void saveSubtitles()}>{subtitleBusy === "save" ? "保存中…" : "保存字幕"}</button>}
-            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || recapSaving || subtitleCues.every((cue) => !cue.text.trim())} onClick={() => void renderSubtitles()}>
+            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || recapSaving || (!upscale?.upload && subtitleCues.every((cue) => !cue.text.trim()))} onClick={() => void renderSubtitles()}>
               {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `合成中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : upscale?.mode === "upscale" ? upscale.upload ? "生成正式成片" : "生成待超分正片" : "生成字幕版成片"}
             </button>}
           </div>
