@@ -159,6 +159,7 @@ test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟�
     const persist = async patch => {
       patches.push(patch); if(patch.boundRecord) original.boundRecord=patch.boundRecord;
       if(patch.workPageFingerprint) original.automation.workPageFingerprint=patch.workPageFingerprint;
+      if(patch.conversationLocator) original.automation.conversationLocator=patch.conversationLocator;
       return original;
     };
     const result = await captureSubmittedConversation(page, original, { persist, isCurrent: async () => true, timeoutMs: 3500, intervalMs: 50 });
@@ -200,6 +201,7 @@ test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟�
     await page.setContent('<div class="workspace-row-test workspace-row-active-test">新提交对话</div>');
     await assert.rejects(captureSubmittedConversation(page,switched,{isCurrent:async()=>true,timeoutMs:1000,intervalMs:1,persist:async patch=>{
       switched.automation.workPageFingerprint=patch.workPageFingerprint;
+      switched.automation.conversationLocator=patch.conversationLocator;
       await page.evaluate(()=>history.replaceState({},'', '?workspace=other'));
       return switched;
     }}),/INPUT_CHANGED/);
@@ -229,7 +231,8 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
         ...(beforeSnapshot ? { beforeNames: ['默认创作', '旧剧情分组', '准备期间已有的对话'] } : {}),
         timeoutMs: 650, intervalMs: 20, isCurrent: async () => current,
         persist: async patch => { patches.push(patch); if(patch.boundRecord) original.boundRecord=patch.boundRecord;
-          if(patch.workPageFingerprint) original.automation.workPageFingerprint=patch.workPageFingerprint; return original; },
+          if(patch.workPageFingerprint) original.automation.workPageFingerprint=patch.workPageFingerprint;
+          if(patch.conversationLocator) original.automation.conversationLocator=patch.conversationLocator; return original; },
       });
       assert.equal(JSON.stringify(original.submissionAttempt), attempt);
       assert.equal(await page.evaluate(()=>paid),1);
@@ -239,12 +242,14 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
       const {result,original,patches,visits}=await scenario(options);
       assert.equal(result.bound,true); assert.equal(original.boundRecord.recordKey,'actual-original');
       assert.equal(original.boundRecord.submissionNonce,original.submissionAttempt.nonce);
-      assert.equal(patches.length,1); assert.match(patches[0].workPageFingerprint,/workspace=new-private$/);
+      assert(patches.length>=2); assert.equal(patches[0].conversationLocator.name,'仓库落门对峙视频生成指令');
+      assert.match(original.automation.conversationLocator.pageUrl,/workspace=new-private$/);
       assert.deepEqual(visits,['fresh']);
     }
     for (const options of [{referenceCount:0}, {promptMatch:false}, {stale:true}, {beforeSnapshot:false}]) {
       const {result,original,patches,visits}=await scenario(options);
-      assert.equal(result.pending,true); assert.equal(original.boundRecord,undefined);assert.equal(patches.length,0);
+      assert.equal(result.pending,true); assert.equal(original.boundRecord,undefined);
+      if(options.stale||options.beforeSnapshot===false)assert.equal(patches.length,0);
       if(options.stale||options.beforeSnapshot===false) assert.deepEqual(visits,[]);
     }
     await assert.rejects(scenario({extraName:true}),/CONVERSATION_AMBIGUOUS/);
@@ -252,6 +257,57 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
     await assert.rejects(scenario({current:false}),/INPUT_CHANGED/);
     assert.deepEqual(await page.evaluate(()=>visits),[]);
   } finally { await browser.close(); }
+});
+
+test('持久交接跨进程恢复：先存新标题及URL，慢记录不丢失；原UUID回收不依赖重命名，取消后不再切会话', { timeout: 30000 }, async () => {
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();const original=task();delete original.boundRecord;
+  original.submittedAt=new Date().toISOString();original.submissionAttempt.baselineRecordKeys=[];
+  original.automation={conversationWitness:{version:1,jobId:original.id,reused:false,beforeNames:['默认创作'],desiredName:`🤖 视频任务 · ${original.id}`}};
+  const html=`<aside><div class="workspace-row-test">默认创作</div><div id="fresh" class="workspace-row-test" onclick="visits++;this.classList.add('workspace-row-active-test');history.replaceState({},'', '?workspace=durable')">网站自动标题</div></aside><div id="feed"></div><script>window.visits=0;</script>`;
+  await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:html}));
+  await page.goto(original.submissionAttempt.pageUrl);
+  const receipt=JSON.stringify(original.submissionAttempt),persist=async patch=>{original.automation={...original.automation,...Object.fromEntries(Object.entries(patch).filter(([key])=>key!=='boundRecord'))};if(patch.boundRecord)original.boundRecord=patch.boundRecord;return original;};
+  const result=await captureSubmittedConversation(page,original,{persist,isCurrent:async()=>true,beforeNames:['默认创作'],timeoutMs:1500,intervalMs:10});
+  assert.equal(result.pending,true);assert.equal(original.boundRecord,undefined);assert.equal(original.automation.conversationLocator.name,'网站自动标题');
+  assert.match(original.automation.conversationLocator.pageUrl,/workspace=durable$/);
+  const restarted=JSON.parse(JSON.stringify(original));
+  assert.equal(await restoreGenerationWorkspace(page,restarted),true);assert.match(page.url(),/workspace=durable$/);
+  // A crash after title persistence but before the click leaves a locator without URL.
+  delete restarted.automation.conversationLocator.pageUrl;delete restarted.automation.workPageFingerprint;
+  assert.equal(await restoreGenerationWorkspace(page,restarted,{isCurrent:async()=>true,persist:async patch=>{restarted.automation={...restarted.automation,...patch};return restarted;}}),true);
+  assert.match(restarted.automation.conversationLocator.pageUrl,/workspace=durable$/);
+  restarted.boundRecord={recordKey:'late-uuid',submissionNonce:restarted.submissionAttempt.nonce};
+  await page.unroute('https://jimeng.jianying.com/**');await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html',body:'<div class="workspace-row-test workspace-row-active-test">改过的任意标题</div><div data-generated-record-key="late-uuid">折叠内容</div>'}));
+  assert.equal(await restoreGenerationWorkspace(page,restarted),true);assert.equal(JSON.stringify(restarted.submissionAttempt),receipt);
+  await assert.rejects(restoreGenerationWorkspace(page,{...restarted,automation:{...restarted.automation,conversationLocator:{...restarted.automation.conversationLocator,submissionNonce:'foreign'}}}),/IDENTITY_MISMATCH/);
+  await page.unroute('https://jimeng.jianying.com/**');await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:html}));await page.goto(original.submissionAttempt.pageUrl);
+  const cancelled=task();delete cancelled.boundRecord;cancelled.submittedAt=original.submittedAt;cancelled.submissionAttempt.baselineRecordKeys=[];cancelled.automation={conversationWitness:original.automation.conversationWitness};let current=true;
+  await assert.rejects(captureSubmittedConversation(page,cancelled,{beforeNames:['默认创作'],isCurrent:async()=>current,timeoutMs:150,persist:async patch=>{cancelled.automation={...cancelled.automation,...patch};current=false;return cancelled;}}),/INPUT_CHANGED/);
+  assert.equal(await page.evaluate(()=>visits),0);
+ }finally{await browser.close();}
+});
+
+test('重试进程只用原付费前列表恢复新会话；旧标题/错提示词不得绑定，付费回执保持不变', {timeout:30000},async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();
+  for(const matching of [false,true]){
+   const original=task();delete original.boundRecord;original.submittedAt=new Date(Date.now()-180000).toISOString();
+   original.submissionAttempt.baselineRecordKeys=[];original.submissionAttempt.workspaceNames=['默认创作','旧对话'];
+   original.automation={conversationWitness:{version:1,jobId:original.id,reused:false,beforeNames:['默认创作','旧对话'],desiredName:`🤖 视频任务 · ${original.id}`}};
+   const html=`<div class="workspace-row-test">默认创作</div><div class="workspace-row-test">旧对话</div><div class="workspace-row-test" onclick="loadFresh(this)">新平台标题</div><div id="feed"></div><script>function loadFresh(row){row.classList.add('workspace-row-active-test');history.replaceState({},'', '?workspace=recovered');document.querySelector('#feed').innerHTML=${JSON.stringify('<div class="video-record-test" data-generated-record-key="recovered-uuid"><p>'+(matching?original.prompt:'其他视频')+'</p><div class="record-reference-test" style="--reference-count:1"></div></div>')};}</script>`;
+   await page.unroute('https://jimeng.jianying.com/**');await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:html}));await page.goto(original.submissionAttempt.pageUrl);
+   const receipt=JSON.stringify(original.submissionAttempt),patches=[];
+   const result=await captureSubmittedConversation(page,original,{recovering:true,beforeNames:original.submissionAttempt.workspaceNames,isCurrent:async()=>true,timeoutMs:200,intervalMs:10,persist:async patch=>{patches.push(patch);original.automation={...original.automation,...Object.fromEntries(Object.entries(patch).filter(([k])=>k!=='boundRecord'))};if(patch.boundRecord)original.boundRecord=patch.boundRecord;return original;}});
+   assert.equal(JSON.stringify(original.submissionAttempt),receipt);
+   if(matching){assert.equal(result.bound,true);assert.equal(original.boundRecord.recordKey,'recovered-uuid');assert.match(original.automation.conversationLocator.pageUrl,/workspace=recovered$/);}
+   else{assert.equal(result.pending,true);assert.equal(patches.length,0);assert.equal(original.boundRecord,undefined);}
+  }
+ }finally{await browser.close();}
 });
 
 test('原记录明确拒绝立即终止；错记录、未完成副本、真实视频和提示词引述仍等待', { timeout: 90000 }, async () => {

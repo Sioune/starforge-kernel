@@ -49,7 +49,7 @@ export function persistedTaskConversationTitle(task, dramaTitle = '') {
 export async function startFreshTaskConversation(page, task, { isCurrent = async () => true, freshnessTimeout = 8000 } = {}) {
   if (task.submissionAttempt || task.submittedAt || task.boundRecord) throw new Error('JIMENG_ALREADY_SUBMITTED: 已付费任务不新建或搬动对话');
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-  const beforeNames = (await rows(page).allInnerTexts()).map(normalize);
+  const beforeNames = [...new Set((await rows(page).allInnerTexts()).map(normalize).filter(Boolean))];
   const desiredName = persistedTaskConversationTitle(task);
   const receipt = task.automation?.conversationWorkspace;
   if (receipt) {
@@ -160,4 +160,20 @@ export async function renameFreshTaskConversation(page, task, witness, { dramaTi
   await exactRow(page, desiredName).and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
   if (await exactRow(page, desiredName).count() !== 1 || page.url() !== url.href) throw new Error('JIMENG_RENAME_NOT_VERIFIED');
   return proof();
+}
+
+// Naming improves the visible list but never owns a paid result. Selectors and
+// title limits may change independently of the durable locator/UUID receipts.
+export async function nameTaskConversationIfAvailable(page, task, witness, options = {}) {
+  try {
+    return { named: true, workspace: await renameFreshTaskConversation(page, task, witness, options) };
+  } catch (error) {
+    if (options.isCurrent && !await options.isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+    const reason = String(error);
+    if (/JIMENG_CONVERSATION_INPUT_CHANGED/u.test(reason)) throw error;
+    const optionalUiFailure = /JIMENG_(?:CONVERSATION_NOT_CREATED|SHARED_WORKSPACE|CONVERSATION_MENU_UNCERTAIN|RENAME_(?:ENTRY_UNCERTAIN|INPUT_UNCERTAIN|TITLE_LIMIT|NOT_VERIFIED))|TimeoutError/u.test(reason);
+    if (!options.afterSubmission && !optionalUiFailure) throw error;
+    await page.keyboard.press('Escape').catch(() => {});
+    return { named: false, reason };
+  }
 }

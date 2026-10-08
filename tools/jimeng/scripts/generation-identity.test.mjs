@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFileSync } from 'node:fs';
-import { selectGenerationRecord, beginGenerationSubmission, assertSubmissionAttempt, openBoundResultDownload } from './generation-identity.mjs';
+import { selectGenerationRecord, beginGenerationSubmission, assertSubmissionAttempt, openBoundResultDownload, captureBoundResultDownload } from './generation-identity.mjs';
 const task = () => ({ id: 'job_new', state: 'awaiting_confirmation', promptSha256: 'a'.repeat(64), referenceImages: [{ sha256: 'b'.repeat(64) }], createdAt: new Date(Date.now() - 1000).toISOString() });
 const record = key => ({ recordKey: key, videos: [{ duration: 10, readyState: 4 }] });
 const attempt = current => ({ version: 1, jobId: current.id, nonce: '12345678-1234-1234-1234-123456789abc', promptSha256: current.promptSha256, referenceSha256s: current.referenceImages.map(ref => ref.sha256), baselineRecordKeys: ['old'], pageUrl: 'https://jimeng.jianying.com/ai-tool/generate?workspace=new', startedAt: new Date().toISOString() });
@@ -47,7 +47,7 @@ test('浏览器控制器无同文旧片恢复、force伪造和下载目录捡片
   assert.doesNotMatch(source, /recoveredFromDuplicate|options\.force|recoverBrowserDownload\(downloadStartedAt/);
   assert.match(source, /beginGenerationSubmission\(/);
   assert.match(source, /selectGenerationRecord\(task, records/);
-  assert.match(source, /openBoundResultDownload\(page, record, targetVideo/);
+  assert.match(source, /captureBoundResultDownload\(page, record, targetVideo/);
 });
 
 test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打开本次结果；详情错片拒绝下载', { timeout: 30000 }, async () => {
@@ -75,10 +75,30 @@ test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打�
     });
     assert.ok(await (await openBoundResultDownload(page, { recordKey: '12345678-1234-1234-1234-123456789abc' }, { src: 'https://example.invalid/new.mp4' }, element => element.click())).isVisible());
     await page.evaluate(() => { document.querySelector('#detail').parentElement.__reactFiber$test.return.memoizedProps.uniqueKey = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'; document.querySelector('[data-generated-record-key]').setAttribute('data-generated-record-key', 'new'); });
-    await assert.rejects(openBoundResultDownload(page, { recordKey: 'new' }, { src: 'https://example.invalid/old.mp4' }, element => element.click()), /DOWNLOAD_IDENTITY_MISMATCH/);
+    await assert.rejects(openBoundResultDownload(page, { recordKey: 'new' }, { src: 'https://example.invalid/new.mp4' }, element => element.click()), /DOWNLOAD_IDENTITY_MISMATCH/);
     await page.evaluate(() => { delete document.querySelector('#detail').parentElement.__reactFiber$test; });
     await page.evaluate(() => { window.wrong = true; });
     await assert.rejects(openBoundResultDownload(page, { recordKey: 'new' }, { src: 'https://example.invalid/new.mp4' }, element => element.click()), /DOWNLOAD_IDENTITY_MISMATCH/);
     assert.equal(await page.evaluate(() => window.downloads), 1);
   } finally { await browser.close(); }
+});
+
+test('改版卡片含隐藏播放器及同UUID副本：点击匹配原视频的可见卡片，下载超时仅重试该原结果',{timeout:30000},async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage({acceptDownloads:true});const src='http://127.0.0.1:18999/preview-original.mp4';
+  const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text());});
+  await page.route('**/*',r=>r.request().url().includes('preview')?r.abort():r.fulfill({contentType:'text/html; charset=utf-8',body:'<html></html>'}));
+  await page.goto('http://127.0.0.1:18999/fixture');
+  await page.setContent(`<div data-generated-record-key="original"><div class="video-card-container-test" onclick="wrong++">待挂载副本<video src="https://jimeng.jianying.com/preview-other.mp4" style="display:none"></video></div></div>
+   <div data-generated-record-key="original"><div class="video-card-container-test" onclick="opens++;document.querySelector('[role=dialog]').hidden=false">原视频卡<video src="${src}" style="display:none"></video></div></div>
+   <div role="dialog" hidden><video src="${src}"></video><button onclick="downloads++;if(downloads===2){const a=document.createElement('a');a.href=window.URL.createObjectURL(new Blob([new Uint8Array(1024)],{type:'video/mp4'}));a.download='original.mp4';document.body.appendChild(a);a.click();a.remove()}">下载</button></div>
+   <button onclick="paid++">生成</button><script>window.wrong=0;window.opens=0;window.downloads=0;window.paid=0;document.addEventListener('keydown',e=>{if(e.key==='Escape')document.querySelector('[role=dialog]').hidden=true})</script>`);
+  const record={recordKey:'original'},target={src};let download;
+  try { download=await captureBoundResultDownload(page,record,target,l=>l.click(),{timeoutMs:3000,attempts:2,isCurrent:async()=>true}); }
+  catch(error){assert.fail(`${error.message}; errors=${JSON.stringify(errors)}; fixture=${JSON.stringify(await page.evaluate(()=>({wrong,opens,downloads,paid,url:location.href})))}`);}
+  assert.equal(download.suggestedFilename(),'original.mp4');assert.deepEqual(await page.evaluate(()=>({wrong,opens,downloads,paid})),{wrong:0,opens:2,downloads:2,paid:0});
+  const before=await page.evaluate(()=>opens);await assert.rejects(captureBoundResultDownload(page,record,target,l=>l.click(),{isCurrent:async()=>false}),/INPUT_CHANGED/);assert.equal(await page.evaluate(()=>opens),before);
+ }finally{await browser.close();}
 });

@@ -30,19 +30,23 @@ export function assertSubmissionAttempt(task, attempt) {
     || !Number.isFinite(Date.parse(attempt.startedAt)) || Date.parse(attempt.startedAt) < Date.parse(task.createdAt)
     || Date.parse(attempt.startedAt) > Date.now() + 60000 || typeof attempt.pageUrl !== "string"
     || (attempt.workspaceName !== undefined && (typeof attempt.workspaceName !== 'string'
-      || !attempt.workspaceName.trim() || attempt.workspaceName.length > 256))) fail();
+      || !attempt.workspaceName.trim() || attempt.workspaceName.length > 256))
+    || (attempt.workspaceNames !== undefined && (!Array.isArray(attempt.workspaceNames) || attempt.workspaceNames.length > 10000
+      || attempt.workspaceNames.some(name => typeof name !== 'string' || !name.trim() || name.length > 256)
+      || new Set(attempt.workspaceNames).size !== attempt.workspaceNames.length))) fail();
   if (task.submissionAttempt && JSON.stringify(task.submissionAttempt) !== JSON.stringify(attempt)) fail();
   try { if (new URL(attempt.pageUrl).origin !== "https://jimeng.jianying.com") fail(); } catch { fail(); }
 }
 
-export async function beginGenerationSubmission({ task, baselineRecordKeys, pageUrl, workspaceName, getTask, persist, click, nonce }) {
+export async function beginGenerationSubmission({ task, baselineRecordKeys, pageUrl, workspaceName, workspaceNames, getTask, persist, click, nonce }) {
   const current = await getTask();
   if (current.submissionAttempt || current.submittedAt
     || !["awaiting_confirmation", "auto_confirming"].includes(current.state))
     throw new Error("JIMENG_ALREADY_SUBMITTED: 只允许当前未提交检查点点击一次生成");
   const attempt = { version: 1, jobId: task.id, nonce, promptSha256: task.promptSha256,
     referenceSha256s: task.referenceImages.map(ref => ref.sha256), baselineRecordKeys,
-    startedAt: new Date().toISOString(), pageUrl, ...(workspaceName ? { workspaceName } : {}) };
+    startedAt: new Date().toISOString(), pageUrl, ...(workspaceName ? { workspaceName } : {}),
+    ...(workspaceNames ? { workspaceNames } : {}) };
   assertSubmissionAttempt(task, attempt);
   const saved = await persist(attempt);
   if (saved?.submissionAttempt?.nonce !== nonce) throw new Error("提交身份未持久保存，未点击生成");
@@ -65,9 +69,15 @@ export function assertBoundRecord(task, bound) {
 export async function openBoundResultDownload(page, record, targetVideo, click) {
   // Close any stale detail BEFORE opening the current card, even if Download is already visible.
   await page.keyboard.press("Escape");
-  const card = page.locator(`[data-generated-record-key="${record.recordKey}"] [class*="video-card-container-"]:visible`).first();
-  if (!(await card.count())) throw new Error("本任务结果卡尚未挂载");
-  const video = card.locator("video").first();
+  const cards = await page.locator(`[data-generated-record-key="${record.recordKey}"] [class*="video-card-container-"]:visible`).all();
+  let card;
+  for (const candidate of cards) {
+    if (!await candidate.evaluate((element, src) => [...element.querySelectorAll('video')].some(video => (video.currentSrc || video.src) === src), targetVideo.src)) continue;
+    card ??= candidate;
+    if (await candidate.locator('video:visible').count()) { card = candidate;break; }
+  }
+  if (!card) throw new Error("JIMENG_RESULT_NOT_READY: 本任务原视频卡尚未挂载，等待刷新后再回收");
+  const video = card.locator("video:visible").first();
   await click((await video.count()) ? video : card);
   const dialog = page.locator('[role="dialog"]:visible, [class*="modal-wrapper-"]:visible').filter({ has: page.locator("video") }).last();
   await dialog.waitFor({ state: "visible", timeout: 30000 });
@@ -107,4 +117,22 @@ export async function openBoundResultDownload(page, record, targetVideo, click) 
   const download = dialog.locator("button:visible").filter({ hasText: /^下载$/ }).first();
   await download.waitFor({ state: "visible", timeout: 30000 });
   return download;
+}
+
+export async function captureBoundResultDownload(page, record, targetVideo, click, { isCurrent = async () => true, timeoutMs = 90000, attempts = 2 } = {}) {
+  for (let index = 0; index < attempts; index++) {
+    if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 原回收任务或租约已改变');
+    const button = await openBoundResultDownload(page, record, targetVideo, click);
+    if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 原回收任务或租约已改变');
+    const pending = page.waitForEvent('download', { timeout: timeoutMs }).catch(() => null);
+    await click(button);
+    const download = await pending;
+    if (download) {
+      if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 下载完成时原任务或租约已改变');
+      return download;
+    }
+    // A slow/failed site download may be retried only from this same UUID's
+    // verified detail. Never use a generated preview or an old download file.
+  }
+  throw new Error('JIMENG_RESULT_DOWNLOAD_TIMEOUT: 原结果下载两次未响应，保留原付费任务继续回收');
 }

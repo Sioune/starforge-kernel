@@ -91,6 +91,26 @@ test('隔离 DOM 命名：从创作进入，仅改新独立对话；共享默认
   } finally { await browser.close(); }
 });
 
+test('改版重命名入口不可用只延后列表整理；原会话回收仍按UUID，取消后不点击或保存', {timeout:30000},async()=>{
+ const {nameTaskConversationIfAvailable}=await import('./task-conversation.mjs');
+ const {restoreGenerationWorkspace}=await import('./result-collection.mjs');
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();const current={id:'job_optional',conversationTitle:'凤阙 E01SH001',referenceImages:[],prompt:'text',promptSha256:'a'.repeat(64)};
+  const witness={version:1,jobId:current.id,beforeNames:['默认创作'],desiredName:`🤖 凤阙 E01SH001 · ${current.id}`};
+  await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:'<div class="workspace-row-test workspace-row-active-test">自动标题</div><button onclick="paid++">生成</button><script>window.paid=0</script>'}));
+  await page.goto('https://jimeng.jianying.com/ai-tool/generate?workspace=optional');
+  const pre=await nameTaskConversationIfAvailable(page,current,witness,{isCurrent:async()=>true});assert.equal(pre.named,false);assert.match(pre.reason,/MENU_UNCERTAIN/);assert.equal(await page.evaluate(()=>paid),0);
+  current.submissionAttempt={jobId:current.id,nonce:'paid-original',pageUrl:page.url(),promptSha256:current.promptSha256,baselineRecordKeys:[]};current.boundRecord={recordKey:'own-uuid',submissionNonce:'paid-original'};
+  current.automation={conversationLocator:{version:1,jobId:current.id,submissionNonce:'paid-original',name:'自动标题',pageUrl:page.url()}};
+  await page.unroute('https://jimeng.jianying.com/**');await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:'<div class="workspace-row-test workspace-row-active-test">自动标题</div><div data-generated-record-key="own-uuid">原视频</div>'}));await page.goto(page.url());
+  assert.equal((await nameTaskConversationIfAvailable(page,current,witness,{afterSubmission:true,isCurrent:async()=>true})).named,false);
+  assert.equal(await restoreGenerationWorkspace(page,current),true);
+  await assert.rejects(nameTaskConversationIfAvailable(page,current,witness,{afterSubmission:true,isCurrent:async()=>false}),/INPUT_CHANGED/);
+ }finally{await browser.close();}
+});
+
 test('生产控制器命名贯穿新建、提交与原任务回收；预付费命名不设置已提交检查点', () => {
   const source = readFileSync(new URL('./chrome-takeover.mjs', import.meta.url), 'utf8');
   assert.match(source, /ensureNewConversation\(page, task, kernelApi, jobId\)/);

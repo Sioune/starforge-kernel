@@ -1,8 +1,8 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { selectGenerationRecord, openBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
+import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
-import { startFreshTaskConversation, renameFreshTaskConversation, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
+import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
@@ -390,7 +390,7 @@ async function nameTaskConversation(page, task, kernelApi, jobId, leaseToken, af
   const witness = task.automation?.conversationWitness;
   if (!witness || task.automation?.conversationWorkspace) return;
   try {
-    const workspace = await renameFreshTaskConversation(page, task, witness, {
+    const naming = await nameTaskConversationIfAvailable(page, task, witness, {
       afterSubmission,
       isCurrent: async () => {
         const current = await getTask(kernelApi, jobId);
@@ -403,10 +403,16 @@ async function nameTaskConversation(page, task, kernelApi, jobId, leaseToken, af
         return !current.submissionAttempt && !current.submittedAt && !current.boundRecord;
       },
     });
+    if (!naming.named) {
+      console.log(JSON.stringify({ jobId, conversationNaming: "pending", afterSubmission, reason: naming.reason }));
+      return;
+    }
+    const workspace = naming.workspace;
     const updated = await patchTask(kernelApi, jobId, leaseToken, { conversationWorkspace: workspace,
       conversationRenamedAt: workspace.verifiedAt, remoteUrl: workspace.pageUrl, workPageFingerprint: workspace.pageUrl });
     Object.assign(task, updated.task);
   } catch (error) {
+    if (/JIMENG_CONVERSATION_INPUT_CHANGED/u.test(String(error))) throw error;
     await page.keyboard.press("Escape").catch(() => {});
     // Some creation pages expose the ordinary conversation only after payment.
     // Naming failures after payment NEVER cause a second submission or suppress collection.
@@ -1052,6 +1058,18 @@ async function main() {
       && Date.parse(latest.automation.lease.expiresAt) > Date.now()
       && JSON.stringify(latest.referenceImages) === JSON.stringify(task.referenceImages);
   };
+  const collectionHandoff = {
+    isCurrent: async () => {
+      const current = await getTask(kernelApi, jobId);
+      return current.id === task.id && current.submissionAttempt?.nonce === task.submissionAttempt?.nonce
+        && current.workerSlot === task.workerSlot && current.promptSha256 === task.promptSha256
+        && current.automation?.lease?.token === leaseToken
+        && Date.parse(current.automation.lease.expiresAt) > Date.now()
+        && !["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(current.state)
+        && JSON.stringify(current.referenceImages) === JSON.stringify(task.referenceImages);
+    },
+    persist: async patch => (await patchTask(kernelApi, jobId, leaseToken, patch)).task,
+  };
   try {
     if (command === "login") {
       await page.goto("https://jimeng.jianying.com/ai-tool/login", { waitUntil: "domcontentloaded", timeout: 60_000 });
@@ -1325,7 +1343,7 @@ async function main() {
         throw new Error("JIMENG_CREATE_NOT_FRESH: 任务新对话已混入生成记录，禁止向历史或另一线程分组付费提交");
       const workspaceName = await readSubmissionWorkspaceName(page);
       const beforeSubmissionNames = await readSubmissionWorkspaceNames(page);
-      const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: randomUUID(),
+      const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: randomUUID(), workspaceNames: beforeSubmissionNames,
         getTask: () => getTask(kernelApi, jobId),
         persist: async (submissionAttempt) => (await patchTask(kernelApi, jobId, leaseToken, { submissionAttempt, generationSettingsAudit: selectedSettings })).task,
         click: async () => {
@@ -1417,7 +1435,7 @@ async function main() {
       if (!task.submissionAttempt) throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 不能凭同文旧片或 --force 伪造本任务提交；请人工核对");
       const claimed = await acquireLease(kernelApi, jobId, task);
       leaseToken = claimed.leaseToken;
-      await restoreGenerationWorkspace(page, task);
+      await restoreGenerationWorkspace(page, task, collectionHandoff);
       const record = selectGenerationRecord(task, await readTaskGenerationRecords(page, task));
       if (!record) throw new Error("本次提交的新结果尚未出现，仅继续等待原任务；不重新付费");
       await patchTask(kernelApi, jobId, leaseToken, {
@@ -1436,7 +1454,7 @@ async function main() {
         await patchTask(kernelApi, jobId, leaseToken, { state: "awaiting_manual", error: "历史任务缺少提交身份，必须人工核对原结果；不会按相同提示词回收旧片，也不会重新付费提交" });
         throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 请人工核对历史任务原结果");
       }
-      await restoreGenerationWorkspace(page, task);
+      await restoreGenerationWorkspace(page, task, collectionHandoff);
       const timeoutMs = Number(options.timeoutMs ?? 900_000);
       if (task.state === "collecting_result" && !task.remoteMediaUrl && !task.resultPath) {
         await patchTask(kernelApi, jobId, leaseToken, {
@@ -1478,6 +1496,7 @@ async function main() {
             await patchTask(kernelApi, jobId, leaseToken, { state: "awaiting_manual", error: String(error) });
             throw error;
           }
+          if (record && !task.boundRecord && record.referenceCount !== expectedReferenceCount) record = null;
           if (record && !task.boundRecord) {
             const boundRecord = { recordKey: record.recordKey, handoffKey: record.handoffKey, submissionNonce: task.submissionAttempt.nonce };
             const updated = await patchTask(kernelApi, jobId, leaseToken, {
@@ -1533,11 +1552,8 @@ async function main() {
           const downloadDir = join(OUTPUT_DIR, "jimeng-downloads");
           mkdirSync(downloadDir, { recursive: true });
           const targetPath = join(downloadDir, `${jobId}-${Date.now()}.mp4`);
-          const originalDownload = await openBoundResultDownload(page, record, targetVideo, clickWithoutInterception);
-          const downloadPromise = page.waitForEvent("download", { timeout: 30000 }).catch(() => null);
-          await clickWithoutInterception(originalDownload);
-          const download = await downloadPromise;
-          if (!download) throw new Error("未捕获本次结果下载，保留原任务仅重试回收，不捡取下载目录的旧文件");
+          const download = await captureBoundResultDownload(page, record, targetVideo, clickWithoutInterception,
+            { isCurrent: collectionHandoff.isCurrent });
           const suggestedFilename = download.suggestedFilename();
           await download.saveAs(targetPath);
           const failure = await download.failure();
@@ -1712,15 +1728,14 @@ async function main() {
     }, null, 2));
   } catch (error) {
     if (leaseToken) {
-      if (["watch", "recover-submitted"].includes(command)
-        && /JIMENG_(?:WORKSPACE_|CONVERSATION_|RESULT_(?:IDENTITY|AMBIGUOUS))/u.test(String(error))) {
+      if (["watch", "recover-submitted"].includes(command)) {
         try {
           const latest = await getTask(kernelApi, jobId);
           if (latest.automation?.lease?.token === leaseToken
             && latest.submissionAttempt?.nonce === task.submissionAttempt?.nonce
             && ["submitted", "awaiting_collection", "collecting_result"].includes(latest.state)) {
             await patchTask(kernelApi, jobId, leaseToken, {
-              error: `原视频回收定位失败：${error instanceof Error ? error.message : String(error)}。保留原付费提交，继续重试回收；不会重新生成。`,
+              error: `原视频回收暂未完成：${error instanceof Error ? error.message : String(error)}。保留原付费提交，继续重试回收；不会重新生成。`,
             });
           }
         } catch {} // A cancelled task or a superseded lease is never overwritten.

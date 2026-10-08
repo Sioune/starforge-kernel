@@ -42,6 +42,22 @@ test('真实 API 保存提交身份、结果绑定和来源；错误归属不能
   const second = await fixture(); updateJimengBrowserTask(second.task.id, { submissionAttempt: second.attempt });
   assert.throws(() => updateJimengBrowserTask(second.task.id, { boundRecord: { ...boundRecord, submissionNonce: second.attempt.nonce } }), /ALREADY_OWNED/);
 });
+test('自动标题的原会话定位回执独立于重命名和视频出现；原提交列表与定位身份不可替换',async()=>{
+ const {task,attempt}=await fixture();const receipt={...attempt,workspaceNames:['默认创作','原先会话']};
+ const patch=async(body:unknown)=>api.request(`/browser-automation/jimeng/tasks/${task.id}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+ assert.equal((await patch({submissionAttempt:{...receipt,workspaceNames:['']}})).status,409);
+ assert.equal((await patch({submissionAttempt:receipt})).status,200);
+ const locator={version:1,jobId:task.id,submissionNonce:receipt.nonce,name:'网站自动生成的普通标题',observedAt:new Date().toISOString()};
+ assert.equal((await patch({conversationLocator:locator})).status,200);
+ assert.equal(getJimengBrowserTask(task.id)!.boundRecord,undefined);
+ const located={...locator,pageUrl:'https://jimeng.jianying.com/ai-tool/generate?workspace=owned-original'};
+ assert.equal((await patch({conversationLocator:located})).status,200);
+ assert.deepEqual(getJimengBrowserTask(task.id)!.automation.conversationLocator,located);
+ for(const changed of [null,{...located,jobId:'job_foreign'},{...located,submissionNonce:'foreign'},{...located,pageUrl:'https://example.invalid/?workspace=owned-original'},{...located,pageUrl:'https://jimeng.jianying.com/ai-tool/generate?workspace=0'},{...located,pageUrl:'https://jimeng.jianying.com/ai-tool/generate?workspace=other'},{...located,name:'换掉原标题'},{...located,observedAt:'invalid'}])assert.equal((await patch({conversationLocator:changed})).status,409);
+ assert.equal((await patch({submissionAttempt:{...receipt,workspaceNames:[]}})).status,409);
+ assert.deepEqual(getJimengBrowserTask(task.id)!.submissionAttempt,receipt);
+});
+
 test('真实文件回收：同一原任务幂等；其他任务同一文件拒绝冒充新片；不同新片正常完成', { timeout: 60000 }, async () => {
   const source = join(directory, 'video.mp4'), different = join(directory, 'different.mp4');
   for (const [path, color] of [[source, 'red'], [different, 'blue']]) await captureObservedProcess(FFMPEG_EXECUTABLE,

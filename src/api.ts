@@ -4194,6 +4194,7 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     workPageFingerprint?: string;
     conversationWitness?: import('./providers/adapters/jimeng-browser.ts').JimengConversationWitness;
     conversationWorkspace?: import('./providers/adapters/jimeng-browser.ts').JimengConversationWorkspace;
+    conversationLocator?: import('./providers/adapters/jimeng-browser.ts').JimengConversationLocator;
     interferenceDetectedAt?: string;
     submissionAttempt?: SubmissionAttempt;
     boundRecord?: BoundRecord;
@@ -4416,6 +4417,7 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     workPageFingerprint: body.workPageFingerprint,
     conversationWitness: body.conversationWitness,
     conversationWorkspace: body.conversationWorkspace,
+    conversationLocator: body.conversationLocator,
     interferenceDetectedAt: body.interferenceDetectedAt,
     submissionAttempt: body.submissionAttempt,
     boundRecord: body.boundRecord,

@@ -89,6 +89,7 @@ export type JimengAutomationProgress = {
   workPageFingerprint?: string;
   conversationWitness?: JimengConversationWitness;
   conversationWorkspace?: JimengConversationWorkspace;
+  conversationLocator?: JimengConversationLocator;
   interferenceDetectedAt?: string;
   lease?: JimengAutomationLease;
   preparationResumes?: Array<{ at: string; previousError: string; previousAttempts: number }>;
@@ -101,6 +102,9 @@ export type JimengConversationWitness = {
 export type JimengConversationWorkspace = {
   version: 1; jobId: string; name: string; pageUrl: string; verifiedAt: string;
   recordKey?: string; submissionNonce?: string;
+};
+export type JimengConversationLocator = {
+  version: 1; jobId: string; submissionNonce: string; name: string; observedAt: string; pageUrl?: string;
 };
 
 export const DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS = 300;
@@ -962,6 +966,7 @@ export function updateJimengBrowserTask(
     workPageFingerprint?: string;
     conversationWitness?: JimengConversationWitness;
     conversationWorkspace?: JimengConversationWorkspace;
+    conversationLocator?: JimengConversationLocator;
     interferenceDetectedAt?: string;
     submissionAttempt?: SubmissionAttempt;
     boundRecord?: BoundRecord;
@@ -995,6 +1000,7 @@ export function updateJimengBrowserTask(
     workPageFingerprint: definedPatch.workPageFingerprint ?? current.automation.workPageFingerprint,
     conversationWitness: definedPatch.conversationWitness ?? current.automation.conversationWitness,
     conversationWorkspace: definedPatch.conversationWorkspace ?? current.automation.conversationWorkspace,
+    conversationLocator: definedPatch.conversationLocator ?? current.automation.conversationLocator,
     interferenceDetectedAt: definedPatch.interferenceDetectedAt ?? current.automation.interferenceDetectedAt,
   };
   delete definedPatch.resultWatchInstalledAt;
@@ -1007,12 +1013,13 @@ export function updateJimengBrowserTask(
   delete definedPatch.workPageFingerprint;
   delete definedPatch.conversationWitness;
   delete definedPatch.conversationWorkspace;
+  delete definedPatch.conversationLocator;
   delete definedPatch.interferenceDetectedAt;
   return saveTask({ ...current, ...definedPatch, resultCallback, automation, updatedAt: new Date().toISOString() });
 }
 
-export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource; conversationWitness?: JimengConversationWitness; conversationWorkspace?: JimengConversationWorkspace }): void {
-  for (const key of ['conversationWitness', 'conversationWorkspace'] as const) {
+export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource; conversationWitness?: JimengConversationWitness; conversationWorkspace?: JimengConversationWorkspace; conversationLocator?: JimengConversationLocator }): void {
+  for (const key of ['conversationWitness', 'conversationWorkspace', 'conversationLocator'] as const) {
     if (patch[key] !== undefined && (!patch[key] || typeof patch[key] !== 'object' || Array.isArray(patch[key])))
       throw new Error('JIMENG_CONVERSATION_WORKSPACE_INVALID: 不能清除已保存的对话身份');
   }
@@ -1025,6 +1032,21 @@ export function validateJimengGenerationPatch(current: JimengBrowserTask, patch:
     || ((current.submissionAttempt || current.submittedAt) && JSON.stringify(witness) !== JSON.stringify(current.automation.conversationWitness))))
     throw new Error('JIMENG_CONVERSATION_WITNESS_INVALID: 不得替换已提交任务的对话来源');
   const workspace = patch.conversationWorkspace;
+  const locator = patch.conversationLocator;
+  if (locator) {
+    const attempt = current.submissionAttempt;
+    const original = current.automation.conversationLocator;
+    const observedAt = Date.parse(locator.observedAt);
+    let validUrl = locator.pageUrl === undefined;
+    try { if (locator.pageUrl) { const url = new URL(locator.pageUrl); validUrl = url.origin === 'https://jimeng.jianying.com'
+      && Boolean(url.searchParams.get('workspace')) && url.searchParams.get('workspace') !== '0'; } } catch { /* reject foreign/malformed URL */ }
+    if (!attempt || locator.version !== 1 || locator.jobId !== current.id || locator.submissionNonce !== attempt.nonce
+      || typeof locator.name !== 'string' || !locator.name.trim() || locator.name !== locator.name.trim() || locator.name.length > 256 || locator.name === '默认创作'
+      || !Number.isFinite(observedAt) || observedAt < Date.parse(attempt.startedAt) || observedAt > Date.now() + 60000 || !validUrl
+      || (original && (locator.name !== original.name || locator.observedAt !== original.observedAt
+        || (original.pageUrl && locator.pageUrl !== original.pageUrl))))
+      throw new Error('JIMENG_CONVERSATION_LOCATOR_INVALID: 原提交会话定位回执不可替换或移至其他任务');
+  }
   if (workspace) {
     let validUrl = false;
     try { const url = new URL(workspace.pageUrl); validUrl = url.origin === 'https://jimeng.jianying.com' && Boolean(url.searchParams.get('workspace')) && url.searchParams.get('workspace') !== '0'; } catch { /* reject malformed receipt */ }
