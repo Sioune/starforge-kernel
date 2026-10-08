@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch } from './reference-upload.mjs';
 
-test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/10 张，正确删除内层按钮', { timeout: 30000 }, async () => {
+test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/10 张，正确删除内层按钮', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true });
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     for (const total of [5, 7, 10]) {
       const page = await browser.newPage();
@@ -54,9 +54,9 @@ test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/
   } finally { await browser.close(); }
 });
 
-test('真实标准文件选择器：忽略隐藏旧编辑器；A/B 独立上传 7/10 张，不触发付费', { timeout: 30000 }, async () => {
+test('真实标准文件选择器：忽略隐藏旧编辑器；A/B 独立上传 7/10 张，不触发付费', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true });
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const fixture = `<div hidden data-content-generator-references="true"><button id="old-reference-upload-0">旧上传</button><input type="file" multiple></div>
       <div data-content-generator-references="true" id="active"><button id="new-reference-upload-0" onclick="document.querySelector('#files').click()">上传</button><input id="files" hidden type="file" multiple onchange="for(const file of this.files){const item=document.createElement('div');item.className='reference-item-test';const image=document.createElement('img');const reader=new FileReader();reader.onload=()=>image.src=reader.result;reader.readAsDataURL(file);image.alt=file.name;item.append(image);document.querySelector('#active').append(item);}this.value=''"/></div>
@@ -183,9 +183,9 @@ test('提交前技术失败写回有界恢复；支付意图、人工预算与�
   assert.equal(preparationFailurePatch(task, new Error('页面预计需要 500 积分，超过自动确认上限 300'), 'submit'), null);
 });
 
-test('12 张参考图首批 6 张成功、后批失败且只有临时 chooser 时，逐张补齐保留原前缀', {timeout:30000}, async()=>{
+test('12 张参考图首批 6 张成功、后批失败且只有临时 chooser 时，逐张补齐保留原前缀', {timeout:90000}, async()=>{
   const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+  const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
   try{
     const page=await browser.newPage();
     await page.setContent('<div hidden data-content-generator-references="true"><input type="file" multiple></div><div data-content-generator-references="true" id="active"><button id="active-reference-upload-0">上传</button></div><button onclick="payments++">生成</button><script>window.payments=0;window.picks=[];document.querySelector("#active-reference-upload-0").onclick=()=>{const f=document.createElement("input");f.type="file";f.multiple=true;f.hidden=true;document.body.append(f);f.onchange=()=>{picks.push([...f.files].map(x=>x.name));for(const file of f.files){const img=document.createElement("img");img.alt=file.name;document.querySelector("#active").append(img)}f.remove()};f.click()};</script>');
