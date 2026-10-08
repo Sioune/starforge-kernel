@@ -1059,6 +1059,7 @@ async function main() {
       && JSON.stringify(latest.referenceImages) === JSON.stringify(task.referenceImages);
   };
   const collectionHandoff = {
+    preferredName: options.collectionWorkspaceName,
     isCurrent: async () => {
       const current = await getTask(kernelApi, jobId);
       return current.id === task.id && current.submissionAttempt?.nonce === task.submissionAttempt?.nonce

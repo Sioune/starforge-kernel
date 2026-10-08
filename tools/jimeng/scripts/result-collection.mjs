@@ -109,7 +109,10 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
       // The selected sidebar can update before its feed. Bind/save only once
       // this new conversation renders the unique exact prompt and all references.
       const keys = await renderedGenerationKeys(page);
-      recordOwned = privateObserved && name === openedFreshName && record
+      // Current Jimeng can keep /generate unchanged after selecting its new
+      // conversation. The witnessed fresh row and its unique new exact card
+      // prove the paid handoff; a private URL is optional navigation metadata.
+      recordOwned = name === openedFreshName && record
         && record.referenceCount === task.referenceImages.length && keys.length === 1 && keys[0] === record.recordKey;
     }
     if (privateObserved && (!recovering || recordOwned)) {
@@ -127,7 +130,7 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
     if (Object.keys(patch).length) {
       await saveHandoff(task, patch, persist, isCurrent);
     }
-    if (task.boundRecord && (!witnessed || observedUrl)) return { bound: true, pageUrl: observedUrl };
+    if (task.boundRecord && (!witnessed || observedUrl || (openedFreshName && recordOwned))) return { bound: true, pageUrl: observedUrl };
     if (!openedFreshName && !observedUrl && !workspaceId && immediateHomeHandoff
       && Date.now() - Date.parse(task.submittedAt) <= handoffWindow) {
       const freshNames = [...new Set(await readSubmissionWorkspaceNames(page))]
@@ -160,8 +163,10 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
 
 // Navigating history does not submit anything. Once bound, search only for the
 // same UUID in this worker's account; unrelated prompts can never authorize a take.
-export async function restoreGenerationWorkspace(page, task, { persist, isCurrent } = {}) {
+export async function restoreGenerationWorkspace(page, task, { persist, isCurrent, preferredName } = {}) {
   if (!task.submissionAttempt) throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED: 缺少原提交身份，拒绝猜测会话');
+  if (preferredName !== undefined && (!task.boundRecord || typeof preferredName !== 'string' || !preferredName.trim() || preferredName.length > 256))
+    throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED: 定向回收必须已有原付费结果编号');
   if (isCurrent && !await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   // A verified rename has its own receipt. The paid submission remains immutable.
   const workspace = task.automation?.conversationWorkspace;
@@ -191,8 +196,6 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   // locator must take precedence over that older naming receipt.
   const url = new URL(locator?.pageUrl ?? (ownedWorkspace ? workspace.pageUrl : originalUrl));
   if (url.origin !== 'https://jimeng.jianying.com') throw new Error('原提交会话不属于即梦');
-  await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForTimeout(1500);
   const searchDeadline = Date.now() + 90000; // Bounded below the durable worker lease; never wander indefinitely.
   const readBound = async () => {
     if (!task.boundRecord || !(await readTaskGenerationRecords(page, task)).length) return false;
@@ -204,6 +207,12 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
     await page.waitForTimeout(300);
     return true;
   };
+  // The submitted worker can still be displaying its exact bound UUID even
+  // when the SPA has no independent URL. Keep that feed instead of resetting
+  // it to the home page and relying on a mutable conversation title.
+  if (locator && !locator.pageUrl && !ownedWorkspace && new URL(page.url()).origin === url.origin && await readBound()) return true;
+  await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
+  await page.waitForTimeout(1500);
   if (await readBound()) return true;
   // The first result can appear after the submission response was saved. Stay
   // in the original observed private workspace, never bind same-prompt history
@@ -276,10 +285,39 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
     && !new URL(task.submissionAttempt.pageUrl).searchParams.get('workspace');
   const hints = [locator?.name, ownedWorkspace ? workspace.name : undefined, witnessedName,
     staleSharedName ? undefined : task.submissionAttempt.workspaceName, task.automation?.dedicatedSessionName].filter(Boolean);
+  // An operator may narrow a recovery search to a visible conversation, but
+  // its title never authorizes ownership: only the already saved UUID does.
+  if (preferredName !== undefined) {
+    if ((await visit(preferredName)).found) return true;
+    throw new Error('JIMENG_BOUND_WORKSPACE_NOT_FOUND: 指定会话未找到原结果编号，拒绝回收其他视频');
+  }
   for (const hint of hints) {
     const result = await visit(hint);
     if (result.found) return true;
     if (result.located && (hint === task.submissionAttempt.workspaceName || (ownedWorkspace && hint === workspace.name))) return false;
+  }
+  // Only recent conversations remain in the collapsed sidebar. A saved
+  // nonce-owned title without its URL can still be in the history panel.
+  // Expand that panel before declaring the original submission lost; retry
+  // only the persisted hints while an unbound result has no UUID authority.
+  if (task.boundRecord || hints.length) {
+    const sidebarMore = page.locator('button[class*="show-more-"]:visible');
+    const more = await sidebarMore.count() === 1 ? sidebarMore : page.getByText('更多', { exact: true }).and(page.locator(':visible'));
+    if (await more.count() === 1 && await more.isVisible()) {
+      if (isCurrent && !await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+      await more.click({ timeout: 8000, noWaitAfter: true });
+      await page.waitForTimeout(400);
+      const historyDeadline = Math.min(Date.now() + 8000, searchDeadline);
+      do {
+        for (const hint of hints) {
+          const result = await visit(hint);
+          if (result.found) return true;
+          if (result.located && (hint === task.submissionAttempt.workspaceName || (ownedWorkspace && hint === workspace.name))) return false;
+        }
+        if (task.boundRecord || Date.now() >= historyDeadline) break;
+        await page.waitForTimeout(250);
+      } while (Date.now() < historyDeadline);
+    }
   }
   // An unbound submission may only visit its persisted workspace, not discover
   // an arbitrary fresh same-prompt record elsewhere in the account.
@@ -292,9 +330,12 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
     const witness = new URL(task.automation.workPageFingerprint, url);
     if (defaultResult.located && witness.origin === url.origin && witness.searchParams.get('workspace') === '0') return false;
   }
-  const more = page.getByText('更多', { exact: true });
-  if (await more.count() === 1 && await more.isVisible()) {
-    await more.click({ timeout: 8000, noWaitAfter: true });
+  // Selecting default can navigate and collapse the history again. Expand
+  // the newly mounted sidebar before the UUID-only legacy search as well.
+  const historyMore = page.locator('button[class*="show-more-"]:visible');
+  if (await historyMore.count() === 1 && await historyMore.isVisible()) {
+    if (isCurrent && !await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+    await historyMore.click({ timeout: 8000, noWaitAfter: true });
     await page.waitForTimeout(400);
   }
   for (const name of [...new Set(await names())].slice(0, 32)) {

@@ -60,8 +60,13 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
     const persisted = { ...unknown, submissionAttempt: { ...unknown.submissionAttempt, workspaceName: '原提交会话' } };
     await restoreGenerationWorkspace(page, persisted);
     assert.deepEqual(await page.evaluate(() => window.visits), ['old', 'current']);
+    await assert.rejects(restoreGenerationWorkspace(page, unknown, { preferredName: '原提交会话' }), /IDENTITY_REQUIRED/);
+    assert.deepEqual(await page.evaluate(() => window.visits), ['old', 'current'], 'unbound directional recovery must not navigate or bind by title');
+    assert.equal(await restoreGenerationWorkspace(page, task(), { preferredName: '原提交会话' }), true);
+    await assert.rejects(restoreGenerationWorkspace(page, task(), { preferredName: '不存在的会话' }), /BOUND_WORKSPACE_NOT_FOUND/);
+    assert.deepEqual(await page.evaluate(() => window.visits), ['old'], 'wrong directional title cannot select another record');
     await assert.rejects(restoreGenerationWorkspace(page, { ...task(), submissionAttempt: { ...task().submissionAttempt, pageUrl: 'https://example.invalid/' } }), /不属于即梦/);
-    assert.equal(await page.evaluate(() => window.visits.join(',')), 'old,current');
+    assert.equal(await page.evaluate(() => window.visits.join(',')), 'old');
     const named = task();
     named.submissionAttempt.workspaceName = '默认创作';
     named.automation = { conversationWorkspace: { version: 1, jobId: named.id, name: `🤖 E05 SH003 · ${named.id}`,
@@ -214,7 +219,7 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
   try {
     const page = await browser.newPage();
     await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<html></html>' }));
-    async function scenario({ extraName = false, referenceCount = 1, promptMatch = true, oldCard = false, stale = false, current = true, beforeSnapshot = true, delay = 200 } = {}) {
+    async function scenario({ extraName = false, referenceCount = 1, promptMatch = true, oldCard = false, stale = false, current = true, beforeSnapshot = true, delay = 200, privateUrl = true } = {}) {
       const original = task(); delete original.boundRecord;
       original.submissionAttempt.pageUrl = 'https://jimeng.jianying.com/ai-tool/home?type=video';
       original.submittedAt = new Date(Date.now() - (stale ? 180000 : 1000)).toISOString();
@@ -225,7 +230,7 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
       await page.setContent(`<aside><div class="workspace-row-test">默认创作</div><div class="workspace-row-test">旧剧情分组</div><div class="workspace-row-test">准备期间已有的对话</div>
         <div class="workspace-row-test" id="fresh" onclick="openFresh()">仓库落门对峙视频生成指令</div>${extraName ? '<div class="workspace-row-test">另一新会话</div>' : ''}</aside>
         <section id="feed">${oldCard ? card('old-before-navigation') : ''}</section><button onclick="paid++">生成</button>
-        <script>window.paid=1;window.visits=[];function openFresh(){visits.push('fresh');document.querySelector('#fresh').classList.add('workspace-row-active-test');history.replaceState({},'', '?workspace=new-private');setTimeout(()=>{document.querySelector('#feed').innerHTML=${JSON.stringify(card('actual-original', promptMatch ? original.prompt : '别的提示词'))}},${delay});}</script>`);
+        <script>window.paid=1;window.visits=[];function openFresh(){visits.push('fresh');document.querySelector('#fresh').classList.add('workspace-row-active-test');${privateUrl ? "history.replaceState({},'', '?workspace=new-private');" : ''}setTimeout(()=>{document.querySelector('#feed').innerHTML=${JSON.stringify(card('actual-original', promptMatch ? original.prompt : '别的提示词'))}},${delay});}</script>`);
       const attempt = JSON.stringify(original.submissionAttempt), patches=[];
       const result = await captureSubmittedConversation(page, original, {
         ...(beforeSnapshot ? { beforeNames: ['默认创作', '旧剧情分组', '准备期间已有的对话'] } : {}),
@@ -246,11 +251,28 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
       assert.match(original.automation.conversationLocator.pageUrl,/workspace=new-private$/);
       assert.deepEqual(visits,['fresh']);
     }
+    const generic = await scenario({ privateUrl: false, oldCard: true });
+    assert.equal(generic.result.bound, true, 'new exact card in the witnessed fresh row must bind without a private URL');
+    assert.equal(generic.original.boundRecord.recordKey, 'actual-original');
+    assert.equal(generic.original.automation.conversationLocator.pageUrl, undefined);
+    assert.equal(generic.result.pending, undefined);
+    const savedAttempt = JSON.stringify(generic.original.submissionAttempt);
+    // The platform can rename the placeholder before the collecting process
+    // starts. UUID authority retains the current feed without navigating home.
+    await page.evaluate(() => document.querySelector('#fresh').textContent = '平台更新的自动标题');
+    assert.equal(await restoreGenerationWorkspace(page, generic.original), true);
+    assert.equal(JSON.stringify(generic.original.submissionAttempt), savedAttempt);
+    assert.equal(await page.evaluate(() => paid), 1);
+    assert.deepEqual(await page.evaluate(() => visits), ['fresh']);
     for (const options of [{referenceCount:0}, {promptMatch:false}, {stale:true}, {beforeSnapshot:false}]) {
       const {result,original,patches,visits}=await scenario(options);
       assert.equal(result.pending,true); assert.equal(original.boundRecord,undefined);
       if(options.stale||options.beforeSnapshot===false)assert.equal(patches.length,0);
       if(options.stale||options.beforeSnapshot===false) assert.deepEqual(visits,[]);
+    }
+    for (const options of [{referenceCount:0}, {promptMatch:false}, {stale:true}, {beforeSnapshot:false}]) {
+      const {result,original}=await scenario({...options, privateUrl:false});
+      assert.equal(result.pending,true);assert.equal(original.boundRecord,undefined);
     }
     await assert.rejects(scenario({extraName:true}),/CONVERSATION_AMBIGUOUS/);
     assert.deepEqual(await page.evaluate(()=>visits),[]);
