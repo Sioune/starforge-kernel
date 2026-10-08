@@ -274,7 +274,9 @@ test('持久交接跨进程恢复：先存新标题及URL，慢记录不丢失�
   assert.equal(result.pending,true);assert.equal(original.boundRecord,undefined);assert.equal(original.automation.conversationLocator.name,'网站自动标题');
   assert.match(original.automation.conversationLocator.pageUrl,/workspace=durable$/);
   const restarted=JSON.parse(JSON.stringify(original));
+  restarted.automation.conversationWorkspace={version:1,jobId:restarted.id,name:`🤖 视频任务 · ${restarted.id}`,pageUrl:'https://jimeng.jianying.com/ai-tool/generate?workspace=before-payment',verifiedAt:new Date().toISOString()};
   assert.equal(await restoreGenerationWorkspace(page,restarted),true);assert.match(page.url(),/workspace=durable$/);
+  delete restarted.automation.conversationWorkspace;
   // A crash after title persistence but before the click leaves a locator without URL.
   delete restarted.automation.conversationLocator.pageUrl;delete restarted.automation.workPageFingerprint;
   assert.equal(await restoreGenerationWorkspace(page,restarted,{isCurrent:async()=>true,persist:async patch=>{restarted.automation={...restarted.automation,...patch};return restarted;}}),true);

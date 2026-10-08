@@ -186,7 +186,10 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
       observedIndependentWorkspace = Boolean(witnessedCreation);
     }
   }
-  const url = new URL(ownedWorkspace ? workspace.pageUrl : originalUrl);
+  // A before-payment rename receipt can refer to the composer workspace. The
+  // paid handoff may subsequently create another workspace; its nonce-bound
+  // locator must take precedence over that older naming receipt.
+  const url = new URL(locator?.pageUrl ?? (ownedWorkspace ? workspace.pageUrl : originalUrl));
   if (url.origin !== 'https://jimeng.jianying.com') throw new Error('原提交会话不属于即梦');
   await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(1500);
