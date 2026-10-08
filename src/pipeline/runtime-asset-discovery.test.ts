@@ -24,7 +24,7 @@ const { applyEpisodeMounting, planEpisodeMountingFromOutput } = await import("..
 const { assetCoverageBasis, recordAssetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { propAssetPreparationIssue } = await import("../shots/prop-continuity.ts");
 const { inspectPropContinuity } = await import("../shots/prop-continuity.ts");
-const { mountedPropIntroductionApproved } = await import("../assets/mounted-story-evidence.ts");
+const { mountedPropIntroductionApproved, recordMountedStoryEvidence } = await import("../assets/mounted-story-evidence.ts");
 const { getKeyframeImageQc, keyframeContinuitySignature, reviewKeyframeManually } = await import("../shots/keyframe-image-qc.ts");
 const { needsMountedEvidenceAudit, mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } = await import("../assets/mounted-evidence-audit.ts");
 const { createJob } = await import("../engine/runner.ts");
@@ -62,6 +62,92 @@ function checkpoint(id: string) {
   const row = child ?? get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?", id)!;
   return { ...row, table: child ? "episode_shot_pipelines" : "episode_pipelines", state: JSON.parse(row.state_json) };
 }
+
+async function historyRecoveryFixture() {
+  const f = fixture("空景"); await step(); const original = checkpoint(f.episode.id);
+  if (original.active_job_id) run("UPDATE jobs SET status='cancelled' WHERE id=?", original.active_job_id);
+  const paper = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "LETTER", entityName: "第一封神秘来信",
+    itemType: "prop-master", title: "第一封神秘来信" });
+  const room = createAssetItem({ dramaId: f.drama.id, kind: "location", entityCode: "ROOM", entityName: "地库",
+    itemType: "location-master", title: "地库" });
+  const sourceText = "地库内，长案上的第一封神秘来信仍保持原位，苏昭宁与谢沉渊在长案两侧。";
+  const gapText = "地库内，苏昭宁与谢沉渊仍在长案两侧，苏昭宁查看厚信，案面其他物品位置不变。";
+  const currentText = "地库内，苏昭宁与谢沉渊仍在长案两侧，谢沉渊从最早的残信下抽出一张拼接拓印。";
+  const source = createShot({ episodeId: f.episode.id, code: "SH005", title: "残信", prompt: sourceText,
+    specJson: toJson({ firstFrame: sourceText, lastFrame: sourceText }) });
+  const gap = createShot({ episodeId: f.episode.id, code: "SH006", title: "厚信", prompt: gapText,
+    specJson: toJson({ firstFrame: gapText, lastFrame: gapText, sceneContinuity: { mode: "continuous", previousShotId: source.id } }) });
+  run("UPDATE shots SET code='SH007',ord=3,prompt=?,spec_json=? WHERE id=?", currentText,
+    toJson({ firstFrame: currentText, lastFrame: currentText, sceneContinuity: { mode: "continuous", previousShotId: gap.id } }), f.shot.id);
+  run("UPDATE shots SET ord=1 WHERE id=?", source.id); run("UPDATE shots SET ord=2 WHERE id=?", gap.id);
+  for (const shot of [source, gap, f.shot]) addShotAssetRef({ shotId: shot.id, itemId: room.id });
+  for (const shot of [source, f.shot]) addShotAssetRef({ shotId: shot.id, itemId: paper.id });
+  const proposal = (quote: string) => ({ decision: "covered" as const, reason: "残信在案面持续出现", corrections: [], bindings: [],
+    entities: [{ kind: "prop" as const, name: paper.entityName, quote, visual: "原残信形制", reason: "案面上实际可见" }] });
+  const input = assetDiscoveryInput(source.id, "完整清点", "inventory"), sourceProposal = proposal(sourceText);
+  const sourceJob = createJob({ capability: "text", targetType: "shot", targetId: source.id, profileId: "text-codex-local",
+    request: mountedEvidenceAuditRequest(input, sourceProposal) }); assert.ok(sourceJob.ok);
+  finish(sourceJob.job.id, { approved: true, reason: "第一封信在案面实际可见", checks: [{ kind: "prop", name: paper.entityName,
+    valid: true, evidence: sourceText }] }); recordMountedStoryEvidence(input, sourceProposal, sourceJob.job.id);
+  const oldInput = assetDiscoveryInput(f.shot.id, "完整清点", "inventory", undefined, false, undefined, false);
+  const currentProposal = proposal(currentText), oldJob = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id,
+    profileId: "text-codex-local", request: { ...mountedEvidenceAuditRequest(oldInput, currentProposal, 3), options: {
+      ...mountedEvidenceAuditRequest(oldInput, currentProposal, 3).options,
+      pipelineOwner: { pipelineId: original.parent_pipeline_id ?? original.id, runId: original.run_id,
+        ...(original.parent_pipeline_id ? { shotNodeId: original.id } : {}) } } } }); assert.ok(oldJob.ok);
+  finish(oldJob.job.id, { approved: false, reason: "紧邻镜没有该资产，残信身份不明", checks: [{ kind: "prop", name: paper.entityName,
+    valid: false, evidence: "前镜 candidates 没有第一封神秘来信 ID" }] });
+  const previousError = { code: "ASSET_DISCOVERY_DECISION", message: "只读紧邻镜遗漏已有残信证据" };
+  const state = { activeAction: "asset-discovery", activeTargetId: f.shot.id, assetDiscovery: { input: oldInput, proposal: currentProposal,
+    proposalJobId: "original-proposal" }, retryAttempts: { original: { attempts: 2 } }, recoveryIssues: { blocked: {
+      key: "blocked", runId: original.run_id, inputVersion: oldInput.inputSignature, ...previousError, category: "decision",
+      action: "request-decision", attempts: { technical: 1, content: 2, paid: 0 }, status: "needs_decision" } } };
+  run(`UPDATE ${original.table} SET status='attention',stage='prepare-assets',active_job_id=?,state_json=?,error_json=? WHERE id=?`,
+    oldJob.job.id, toJson(state), toJson(previousError), original.id);
+  if (original.parent_pipeline_id) {
+    const parent = get<any>("SELECT * FROM episode_pipelines WHERE id=?", original.parent_pipeline_id)!;
+    run("UPDATE episode_pipelines SET status='running',stage='prepare-assets',state_json=? WHERE id=?",
+      toJson({ ...JSON.parse(parent.state_json), shotResumeFence: { runId: original.run_id, allowedCheckpointIds: [original.id] } }), parent.id);
+  }
+  return { ...f, paper, source, gap, original, oldJobId: oldJob.job.id, sourceJobId: sourceJob.job.id, currentProposal, state };
+}
+
+for (const outcome of ["approved", "denied", "paused", "cancelled", "foreign-run", "invalid-source"] as const)
+test(`E08 SH007 旧紧邻核验遗漏残信：${outcome}，保留代次、回执和内容预算`, async () => {
+  const f = await historyRecoveryFixture(), old = get<any>("SELECT * FROM jobs WHERE id=?", f.oldJobId);
+  if (outcome === "paused") pauseEpisodePipeline(f.episode.id);
+  if (outcome === "cancelled") cancelEpisodePipeline(f.episode.id);
+  if (outcome === "foreign-run") {
+    const request = JSON.parse(old.input_json); request.options.pipelineOwner.runId = "foreign";
+    run("UPDATE jobs SET input_json=? WHERE id=?", toJson(request), f.oldJobId);
+  }
+  if (outcome === "invalid-source") run("UPDATE jobs SET status='cancelled' WHERE id=?", f.sourceJobId);
+  await step(); let row = checkpoint(f.episode.id);
+  if (!["approved", "denied"].includes(outcome)) {
+    assert.equal(row.state.mountedEvidenceHistoryRecovery, undefined); assert.equal(row.active_job_id, f.oldJobId); return;
+  }
+  assert.equal(row.status, "running"); const auditId = row.active_job_id;
+  assert.notEqual(auditId, f.oldJobId); assert.equal(row.run_id, f.original.run_id);
+  assert.equal(requestOf(auditId).options.mountedEvidenceAuditVersion, 4);
+  assert.equal(requestOf(auditId).options.retryOfJobId, f.oldJobId);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.oldJobId), old);
+  assert.deepEqual(row.state.retryAttempts, f.state.retryAttempts);
+  assert.equal(row.state.recoveryIssues.blocked.status, "needs_decision", "新派发不是核验通过");
+  await step(); assert.equal(checkpoint(f.episode.id).active_job_id, auditId, "不会每轮重复派发");
+  finish(auditId, { approved: outcome === "approved", reason: outcome === "approved" ? "同一案面残信，旧核验与中间剧情均支持" : "发现换信冲突",
+    checks: [{ kind: "prop", name: f.paper.entityName, valid: outcome === "approved", evidence: "核对来源回执、全部中间原文和本镜动作" }] });
+  await step(); row = checkpoint(f.episode.id);
+  if (outcome === "denied") {
+    assert.equal(row.status, "attention"); assert.equal(row.state.recoveryIssues.blocked.status, "needs_decision");
+    await step(); assert.equal(checkpoint(f.episode.id).active_job_id, auditId, "新核验明确否决不再循环");
+    assert.equal(mountedPropIntroductionApproved(f.shot.id, f.paper.id), false);
+  } else {
+    assert.ok(row.state.mountedEvidenceHistoryRecovery.resolvedAt);
+    assert.equal(row.state.recoveryIssues.blocked.status, "resolved");
+    assert.equal(mountedPropIntroductionApproved(f.shot.id, f.paper.id), true);
+  }
+  assert.equal(getAssetItem(f.paper.id)!.status, "draft"); assert.equal(count(f.shot.id, "image"), 0); assert.equal(count(f.shot.id, "video"), 0);
+});
 async function step() {
   await tickEpisodePipelines("http://discovery-test.local");
   const deadline = Date.now() + 4000;

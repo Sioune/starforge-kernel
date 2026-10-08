@@ -19,7 +19,7 @@ const { codexOutputSchemaIssues } = await import("../providers/codex-output-sche
 const { createJob } = await import("../engine/runner.ts");
 const { schedulingRead } = await import("../pipeline/scheduling-reads.ts");
 const { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches } = await import("./mounted-evidence-audit.ts");
-const { recordMountedStoryEvidence, mountedPropIntroductionApproved, mountedStoryEvidenceDependencies } = await import("./mounted-story-evidence.ts");
+const { recordMountedStoryEvidence, mountedPropIntroductionApproved, mountedStoryEvidenceDependencies, mountedStoryHistory } = await import("./mounted-story-evidence.ts");
 const { shotSchedulingDependencies } = await import("../pipeline/scheduling-dependencies.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -80,6 +80,78 @@ function shortSourceFixture() {
     entities: [{ kind: "prop" as const, name: "匣子", quote: current, visual: "沿用原容器", reason: "太监继续托持" }] };
   return { ...f, first: previous, current, name: "证物匣", mention: "匣子", input, bindings, report };
 }
+
+function skippedPropFixture() {
+  const f = shortSourceFixture(); addShotAssetRef({ shotId: f.shot.id, itemId: f.items[0]!.id });
+  const location = createAssetItem({ dramaId: f.drama.id, kind: "location", entityCode: "ROOM", entityName: "殿中",
+    itemType: "location-master", title: "殿中" });
+  for (const shot of [f.previous, f.shot]) addShotAssetRef({ shotId: shot.id, itemId: location.id });
+  const input = assetDiscoveryInput(f.shot.id, "挂载出场", "inventory");
+  const proposal = parseAssetDiscovery(toJson({ decision: "covered", reason: "匣子由同一太监继续托持", corrections: [], bindings: [],
+    entities: [{ ...f.report.entities[0]!, name: f.name }] }), input, true);
+  const job = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local",
+    request: mountedEvidenceAuditRequest(input, proposal) }); assert.ok(job.ok);
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({ approved: true,
+    reason: "同一殿中同一匣子置于御前案面", checks: [{ kind: "prop", name: f.name, valid: true, evidence: `${f.first}；${f.current}` }] }) }), job.job.id);
+  recordMountedStoryEvidence(input, proposal, job.job.id);
+  const gapStory = "太监仍站在殿中御前案面旁，查看另一张信纸，案面其他物品位置不变。";
+  const gap = createShot({ episodeId: f.episode.id, code: "SH005", title: "读信", prompt: gapStory,
+    specJson: toJson({ firstFrame: gapStory, lastFrame: gapStory, sceneContinuity: { mode: "continuous", previousShotId: f.shot.id } }) });
+  const lastStory = "太监仍站在殿中御前案面旁，从匣子下抽出一张拓印，案面其他物品位置不变。";
+  const last = createShot({ episodeId: f.episode.id, code: "SH006", title: "隔镜取用", prompt: lastStory,
+    specJson: toJson({ firstFrame: lastStory, lastFrame: lastStory, sceneContinuity: { mode: "continuous", previousShotId: gap.id } }) });
+  for (const shot of [gap, last]) addShotAssetRef({ shotId: shot.id, itemId: location.id });
+  addShotAssetRef({ shotId: last.id, itemId: f.items[0]!.id });
+  return { ...f, gap, last, lastStory, sourceAuditId: job.job.id };
+}
+
+test("E08 隔镜残信只补入仍有效前序核验和全部中间原文，必须再独立通过", () => {
+  const f = skippedPropFixture(), input = assetDiscoveryInput(f.last.id, "完整清点", "inventory");
+  assert.ok(input.mountedHistory); assert.equal(input.scene!.candidates.some(c => c.itemId === f.items[0]!.id), false);
+  assert.deepEqual(input.mountedHistory.steps.map(s => s.shotId), [f.gap.id, f.shot.id]);
+  assert.equal(input.mountedHistory.steps[1]!.proofs[0]!.auditJobId, f.sourceAuditId);
+  run("UPDATE asset_items SET status='generated' WHERE id=?", f.items[0]!.id);
+  assert.equal(assetDiscoveryInput(f.last.id, "完整清点", "inventory").inputSignature, input.inputSignature,
+    "普通出图批准进度不会重新清点身份");
+  run("UPDATE asset_items SET status='draft' WHERE id=?", f.items[0]!.id);
+  assert.equal(mountedPropIntroductionApproved(f.last.id, f.items[0]!.id), false);
+  const proposal = parseAssetDiscovery(toJson({ decision: "covered", reason: "隔镜取用原匣", corrections: [], bindings: [],
+    entities: [{ ...f.report.entities[0]!, name: f.name, quote: f.lastStory }] }), input, true);
+  const request = mountedEvidenceAuditRequest(input, proposal);
+  assert.equal(request.options!.mountedEvidenceAuditVersion, 4);
+  assert.deepEqual(codexOutputSchemaIssues(request.options!.codexOutputSchema), []);
+  assert.equal(mountedEvidenceAuditReceiptMatches(request, input, proposal), true);
+  assert.equal(mountedEvidenceAuditReceiptMatches(request, { ...input, mountedHistory: { ...input.mountedHistory, signature: "changed" } }, proposal), false);
+  const job = createJob({ capability: "text", targetType: "shot", targetId: f.last.id, profileId: "text-codex-local", request }); assert.ok(job.ok);
+  const finish = (approved: boolean) => run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({ approved,
+    reason: approved ? "核对原独立回执、案面未变及当前抽取动作" : "中间动作存在身份疑义", checks: [{ kind: "prop", name: f.name,
+      valid: approved, evidence: `${f.sourceAuditId} 已核验案面匣子；中间物品未动；当前从匣子下抽取` }] }) }), job.job.id);
+  finish(false); assert.throws(() => recordMountedStoryEvidence(input, proposal, job.job.id), /成功核验/);
+  finish(true); recordMountedStoryEvidence(input, proposal, job.job.id);
+  assert.equal(mountedPropIntroductionApproved(f.last.id, f.items[0]!.id), true);
+  let calls = 0; const read = () => schedulingRead(`history-proof:${f.last.id}`, () => { calls++; return mountedPropIntroductionApproved(f.last.id, f.items[0]!.id); },
+    () => mountedStoryEvidenceDependencies(f.last.id));
+  assert.equal(read(), true); assert.equal(read(), true); assert.equal(calls, 1);
+  updateShot(f.gap.id, { specJson: toJson({ firstFrame: "稍后回到殿中，匣子已换", lastFrame: "匣子已换" }) });
+  assert.equal(read(), false); assert.equal(calls, 2);
+  assert.equal(getAssetItem(f.items[0]!.id)!.status, "draft"); assert.deepEqual(localSceneAliases(f.last.id, f.items[0]!.id), []);
+});
+
+for (const change of ["new-scene", "time-jump", "source-story", "source-unmount", "source-negative", "source-cancelled", "archived"] as const)
+test(`隔镜出场历史不跨 ${change} 借用旧证明`, () => {
+  const f = skippedPropFixture(); assert.ok(mountedStoryHistory(f.last.id));
+  if (change === "new-scene") updateShot(f.gap.id, { specJson: toJson({ firstFrame: "殿中空景", lastFrame: "殿中空景",
+    sceneContinuity: { mode: "new-scene", previousShotId: f.shot.id } }) });
+  if (change === "time-jump") updateShot(f.gap.id, { specJson: toJson({ firstFrame: "次日，太监回到殿中", lastFrame: "太监站在殿中",
+    sceneContinuity: { mode: "continuous", previousShotId: f.shot.id } }) });
+  if (change === "source-story") updateShot(f.shot.id, { prompt: "匣子被带离殿中" });
+  if (change === "source-unmount") removeShotAssetRef(f.shot.id, listShotAssetRefs(f.shot.id).find(r => r.itemId === f.items[0]!.id)!.id);
+  if (change === "source-negative") run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({ approved: false, reason: "来源不成立",
+    checks: [{ kind: "prop", name: f.name, valid: false, evidence: "不是同一只匣子" }] }) }), f.sourceAuditId);
+  if (change === "source-cancelled") run("UPDATE jobs SET status='cancelled' WHERE id=?", f.sourceAuditId);
+  if (change === "archived") run("UPDATE asset_items SET status='archived' WHERE id=?", f.items[0]!.id);
+  assert.equal(mountedStoryHistory(f.last.id), undefined);
+});
 
 test("E07 已挂载主名不因模型重复绑定被撤销，原两镜引文只交独立出场审核", () => {
   const f = shortSourceFixture();

@@ -299,6 +299,8 @@ type PipelineState = {
     appearance?: { context: PropAppearanceContext; plan?: PropAppearancePlan; proposalJobId?: string };
     outputRepair?: AssetOutputRepair };
   mountedEvidenceScopeUpgrade?: { fromJobId: string; toJobId: string; upgradedAt: string };
+  mountedEvidenceHistoryRecovery?: { fromJobId: string; toJobId: string; inputSignature: string;
+    historySignature: string; upgradedAt: string; previousError: { code?: string; message?: string }; resolvedAt?: string };
   assetDiscoveryScopeRepair?: { fromJobId: string; fromInputSignature: string; inputSignature: string; upgradedAt: string };
   assetDiscoveryInventoryRecovery?: { fromJobId: string; latestJobId?: string; inputSignature: string; blockedInputSignature?: string; reconnectedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
@@ -2371,6 +2373,42 @@ function mountedAdjacentRepairJobId(row: PipelineRow): string | undefined {
   return execution.job.id;
 }
 
+/** A v3 refusal may have omitted an already audited prop because the immediately
+ * preceding shot did not mount it. Reconsider once with genuine earlier-scene
+ * receipts. Never replay a v4 denial or authorize new media/asset approval. */
+function mountedHistoryRepairInput(row: PipelineRow): AssetDiscoveryInput | undefined {
+  const state = pipelineState(row), pending = state.assetDiscovery, config = pipelineConfig(row);
+  if (row.status !== "attention" || config.executionMode !== "end-to-end" || config.runScope !== "production"
+    || !SHOT_WORK_STAGES.has(row.stage) || fromJson<{ code?: string }>(row.error_json, {}).code !== "ASSET_DISCOVERY_DECISION"
+    || !pending?.proposal || pending.input.mountedHistory || pending.reconciliation || pending.appearance
+    || pending.mountedAuditJobId || !row.active_job_id) return;
+  const execution = getJobExecution(row.active_job_id), shot = getShot(pending.input.shotId);
+  const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (!execution || !shot || shot.episodeId !== row.episode_id || (row.scope_shot_id && row.scope_shot_id !== shot.id)
+    || execution.job.status !== "succeeded" || execution.job.capability !== "text" || execution.job.targetType !== "shot"
+    || execution.job.targetId !== shot.id || execution.request.options?.mountedEvidenceAuditVersion !== 3
+    || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
+    || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)
+    || hasInFlightKeyframeWork(shot.id) || existingVideoJob(shot.id) || usableSelectedAsset(shot.id, "video")
+    || !mountedEvidenceAuditReceiptMatches(execution.request, pending.input, pending.proposal)) return;
+  const old = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
+    pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds, false);
+  if (old.inputSignature !== pending.input.inputSignature) return;
+  const current = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
+    pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
+  if (!current.mountedHistory) return;
+  try {
+    const audit = parseMountedEvidenceAudit(execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "",
+      pending.input, pending.proposal);
+    const denied = audit.checks.filter(check => !check.valid), proofs = current.mountedHistory.steps.flatMap(step => step.proofs);
+    if (audit.approved || !denied.length || denied.some(check => check.kind !== "prop"
+      || !proofs.some(proof => proof.name === check.name && current.mounted?.some(item =>
+        item.itemId === proof.itemId && item.kind === "prop" && item.name === check.name)))) return;
+    mountedEvidenceAuditRequest(current, pending.proposal);
+    return current;
+  } catch { return; }
+}
+
 /** Close only the original machine refusal after its owned independent
  * approval exists. The wrapper issue also powers the visible human-action hint. */
 function resolvedMountedScopeState(row: PipelineRow): PipelineState | undefined {
@@ -2839,6 +2877,16 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       // Approval progress may change currentInput's readiness/library status,
       // but the independent receipt belongs to its immutable original request.
       recordMountedStoryEvidence(pending.input, report, execution.job.id);
+    const historyRecovery = state.mountedEvidenceHistoryRecovery;
+    if (historyRecovery?.toJobId === execution.job.id && historyRecovery.inputSignature === pending.input.inputSignature) {
+      const resolvedAt = nowIso();
+      state = { ...state, mountedEvidenceHistoryRecovery: { ...historyRecovery, resolvedAt },
+        recoveryIssues: Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
+          issue.code === "ASSET_DISCOVERY_DECISION" && issue.status !== "resolved" && issue.runId === row.run_id
+            && issue.message === historyRecovery.previousError.message
+            ? { ...issue, status: "resolved" as const, resolvedAt, nextCheckAt: undefined,
+              resolutionJobId: execution.job.id, resolutionEvidence: "original-analysis-recovered" as const } : issue])) };
+    }
     if (pending.input.purpose !== "mounted") recordAssetCoverageBasis(shot.id, `inventory:${execution.job.id}`);
     if (pending.input.purpose === "mounted" && pending.proposal)
       state = resolvedMountedScopeState({ ...row, state_json: toJson(state) }) ?? state;
@@ -6601,6 +6649,28 @@ async function reconnectLegacyEvidenceReviews(yieldIfBusy: () => Promise<void> |
     const live = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", parent.id);
     if (!live || live.run_id !== parent.run_id || live.status !== parent.status || live.state_json !== parent.state_json) continue;
     const children = shotRows(parent);
+    for (const row of children.length ? children : [parent]) {
+      if (pipelineLaneById.has(row.id) || (row.scope_shot_id && !shotResumeScopeAllows(pipelineState(parent), row.run_id, row.id))
+        || row.run_id !== parent.run_id) continue;
+      const input = mountedHistoryRepairInput(row);
+      if (!input?.mountedHistory) continue;
+      const state = pipelineState(row), pending = state.assetDiscovery!, execution = getJobExecution(row.active_job_id!)!;
+      const request = mountedEvidenceAuditRequest(input, pending.proposal!);
+      const created = createJob({ capability: "text", targetType: "shot", targetId: input.shotId,
+        profileId: execution.job.profileId, request: { ...request, options: {
+          ...request.options, pipelineOwner: execution.request.options?.pipelineOwner } },
+        retryOfJobId: execution.job.id, idempotencyKey: `mounted-history-v4:${row.run_id}:${execution.job.id}:${input.mountedHistory.signature}` });
+      if (!created.ok) continue;
+      updatePipeline(row, { status: "running", activeJobId: created.job.id, error: null,
+        state: { ...state, activeRecoveryKey: undefined,
+          mountedEvidenceHistoryRecovery: { fromJobId: execution.job.id, toJobId: created.job.id,
+            inputSignature: input.inputSignature, historySignature: input.mountedHistory.signature, upgradedAt: nowIso(),
+            previousError: fromJson(row.error_json, {}) },
+          assetDiscovery: { ...pending, input, invalidJobId: undefined, outputRepair: undefined } },
+        message: "补入同场景前序已独立核验的出场证据，继续原镜头核验；原否决和次数保留，尚未批准身份或图片" });
+      if (children.length && parent.status === "attention") updatePipeline(parent, { status: "running", error: null,
+        message: "已接回遗漏前序出场证据的原镜头核验，其他检查点继续按原状态推进" });
+    }
     const scoped = (children.length ? children : [parent]).filter(row =>
       ["running", "attention"].includes(row.status) && !pipelineLaneById.has(row.id)
       && (!row.scope_shot_id || shotResumeScopeAllows(pipelineState(parent), parent.run_id, row.id))

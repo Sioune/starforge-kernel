@@ -7,9 +7,61 @@ import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from ".
 import { assetDiscoveryInput, assetDiscoveryReceiptInput, parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryReport } from "./runtime-asset-discovery.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
 import type { WorkerRequest } from "../providers/types.ts";
-import { sceneAssetContext, sceneBindingDependencies } from "./scene-asset-binding.ts";
+import { sceneAssetContext, sceneBindingDependencies, sceneVisibleQuote, type SceneAssetContext } from "./scene-asset-binding.ts";
 
 type Approval = { signature: string; input: AssetDiscoveryInput; proposal: AssetDiscoveryReport; auditJobId: string };
+
+export type MountedStoryHistory = { version: 1; shotId: string; episodeId: string; signature: string;
+  steps: Array<{ shotId: string; relation: "continuous" | "same-location"; confirmed: string;
+    mounted: SceneAssetContext["candidates"];
+    proofs: Array<{ itemId: string; name: string; auditJobId: string; quote: string; evidence: string }> }> };
+
+/** A prop can remain in a scene without being operated on or mounted in every
+ * intervening shot. Carry only a still-valid independently audited introduction,
+ * through at most eight consecutive same-episode scene links. This is source
+ * context for another audit, never permission to mount or approve an identity. */
+export function mountedStoryHistory(shotId: string): MountedStoryHistory | undefined {
+  return withReadContext(() => requestMemo(`mounted-story-history:${shotId}`, () => {
+    const shot = getShot(shotId), adjacent = sceneAssetContext(shotId);
+    if (!shot || !adjacent) return;
+    const props = all<{ itemId: string; name: string }>(`SELECT i.id itemId,i.entity_name name FROM shot_asset_refs r
+      JOIN asset_items i ON i.id=r.item_id JOIN episodes e ON e.id=? WHERE r.shot_id=? AND i.drama_id=e.drama_id
+      AND i.kind='prop' AND i.item_type='prop-master' AND i.status!='archived' ORDER BY i.id`, shot.episodeId, shotId)
+      .filter(item => !adjacent.candidates.some(candidate => candidate.itemId === item.itemId));
+    if (!props.length) return;
+    const remaining = new Set(props.map(item => item.itemId)), steps: MountedStoryHistory["steps"] = [];
+    let cursor = shotId;
+    for (let depth = 0; depth < 8 && remaining.size; depth++) {
+      const link = sceneAssetContext(cursor), previous = link && getShot(link.previousShotId);
+      if (!link || !previous || previous.episodeId !== shot.episodeId) break;
+      const proofs: MountedStoryHistory["steps"][number]["proofs"] = [];
+      const approval = fromJson<{ mountedStoryEvidence?: Approval }>(previous.specJson, {}).mountedStoryEvidence;
+      if (depth > 0 && approval?.signature === sourceSignature(previous.id)) {
+        try {
+          const approved = approvedItemIds(previous.id, approval);
+          const output = get<{ output_json: string }>("SELECT output_json FROM jobs WHERE id=?", approval.auditJobId);
+          const audit = parseMountedEvidenceAudit(fromJson<{ text: string }>(output!.output_json, { text: "" }).text,
+            approval.input, approval.proposal);
+          for (const prop of props) {
+            const entity = approval.proposal.entities.find(entity => entity.kind === "prop" && entity.name === prop.name);
+            const check = audit.checks.find(check => check.kind === "prop" && check.name === prop.name && check.valid);
+            if (!remaining.has(prop.itemId) || !approved.has(prop.itemId) || !entity || !check
+              || !link.candidates.some(item => item.itemId === prop.itemId && item.name === prop.name)
+              || !sceneVisibleQuote(link.previous, entity.quote)) continue;
+            proofs.push({ ...prop, auditJobId: approval.auditJobId, quote: entity.quote, evidence: check.evidence });
+            remaining.delete(prop.itemId);
+          }
+        } catch { /* Changed/foreign/negative receipts cannot supply identity evidence. */ }
+      }
+      steps.push({ shotId: previous.id, relation: link.relation, confirmed: link.previous, mounted: link.candidates, proofs });
+      cursor = previous.id;
+    }
+    if (!steps.some(step => step.proofs.length)) return;
+    while (!steps.at(-1)?.proofs.length) steps.pop();
+    const source = { version: 1 as const, shotId, episodeId: shot.episodeId, steps };
+    return { ...source, signature: createHash("sha256").update(JSON.stringify(source)).digest("hex") };
+  }));
+}
 
 /** Identity and confirmed story, not draft/approved progress or derived prompts.
  * Approval of a prepared image must not invalidate its already verified use. */
@@ -33,9 +85,12 @@ function approvedItemIds(shotId: string, approval: Approval): Set<string> {
     || !mountedEvidenceAuditReceiptMatches(request, approval.input, approval.proposal)
     || output.kind !== "text" || !parseMountedEvidenceAudit(output.text ?? "", approval.input, approval.proposal).approved)
     throw new Error("本镜实体出场没有匹配的独立成功核验回执");
-  if (request.options?.mountedEvidenceAuditVersion === 3 && approval.input.scene
+  if (Number(request.options?.mountedEvidenceAuditVersion) >= 3 && approval.input.scene
     && sceneAssetContext(shotId)?.signature !== approval.input.scene.signature)
     throw new Error("邻镜确认剧情或实际挂载已变化，旧跨镜出场核验不得继续使用");
+  if (request.options?.mountedEvidenceAuditVersion === 4
+    && mountedStoryHistory(shotId)?.signature !== approval.input.mountedHistory?.signature)
+    throw new Error("同场景前序证据已变化，旧出场核验不得继续使用");
   return new Set(approval.proposal.entities.filter(entity => entity.kind === "prop")
     .flatMap(entity => approval.input.mounted?.filter(item => item.kind === entity.kind && item.name === entity.name)
       .map(item => item.itemId) ?? []));
@@ -122,9 +177,16 @@ export function mountedStoryEvidenceDependencies(shotId: string): string[] {
   if (!approval || typeof approval.auditJobId !== "string") return [];
   const keys=[`row:jobs:${approval.auditJobId}`];
   const job=get<{input_json:string}>("SELECT input_json FROM jobs WHERE id=?",approval.auditJobId);
-  if(approval.input.scene && fromJson<WorkerRequest>(job?.input_json??"{}",{prompt:""}).options?.mountedEvidenceAuditVersion===3){
+  if(approval.input.scene && Number(fromJson<WorkerRequest>(job?.input_json??"{}",{prompt:""}).options?.mountedEvidenceAuditVersion)>=3){
     keys.push(`episode-shots:${approval.input.episodeId}`,`shot:${approval.input.scene.previousShotId}`,
       ...approval.input.scene.candidates.map(item=>`item:${item.itemId}`),...sceneBindingDependencies(approval.input.scene.previousShotId));
+  }
+  if (approval.input.mountedHistory) {
+    keys.push(`episode-shots:${approval.input.episodeId}`);
+    for (const step of approval.input.mountedHistory.steps) keys.push(`shot:${step.shotId}`,
+      ...step.mounted.map(item => `item:${item.itemId}`),
+      ...sceneBindingDependencies(step.shotId), ...mountedStoryEvidenceDependencies(step.shotId),
+      ...step.proofs.flatMap(proof => [`item:${proof.itemId}`, `row:jobs:${proof.auditJobId}`]));
   }
   return [...new Set(keys)];
 }
