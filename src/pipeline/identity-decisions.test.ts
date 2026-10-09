@@ -150,6 +150,24 @@ test("换选正确物件只替换本镜引用，保留原资产及他镜引用�
   assert.equal(getAssetItem(alt.id)!.status, "draft"); assert.equal(currentHumanEntityDecisions(f.shot.id)!.decisions[1].name, alt.entityName);
 });
 
+test("局部挂载核验中的换选转为完整清点，不保留已撤挂的旧 target ID 或旧覆盖依据", () => {
+  const f = fixture();
+  const input = assetDiscoveryInput(f.shot.id, "原道具局部用途核验", "mounted", undefined, false, [f.cloth.id]);
+  const proposal = { ...f.proposal, entities: [f.proposal.entities[1]] };
+  const request = mountedEvidenceAuditRequest(input, proposal);
+  run("UPDATE jobs SET input_json=? WHERE id=?", toJson({ ...request, options: { ...request.options,
+    pipelineOwner: { pipelineId: f.parent.id, runId: f.parent.runId, shotNodeId: f.nodeId } } }), f.auditId);
+  finish(f.auditId, { approved: false, reason: "旧布版本需决定", checks: [{ kind: "prop", name: f.cloth.entityName, valid: false, evidence: "旧布形制与挂载身份不唯一" }] });
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson({ ...f.state, assetDiscovery: { input, proposal, proposalJobId: "original-scoped-analysis" } }), f.nodeId);
+  const alt = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "LOCAL", entityName: "正确旧布", itemType: "prop-master", title: "正确旧布" });
+  const card = getShotIdentityDecision(f.episode.id, f.shot.id)!; assert.ok(card);
+  resolveShotIdentityDecision(f.episode.id, f.shot.id, { token: card.token, choices: [{ key: card.questions[0].key, action: "replace", itemIds: [alt.id] }] });
+  const state = JSON.parse(child(f).state_json);
+  assert.equal(state.assetDiscovery.input.purpose, "inventory"); assert.equal(state.assetDiscovery.input.mountedTargetIds, undefined);
+  assert.ok(!state.assetDiscovery.input.mounted.some((item: any) => item.itemId === f.cloth.id));
+  assert.ok(state.assetDiscovery.input.mounted.some((item: any) => item.itemId === alt.id));
+});
+
 for (const outcome of [true, false]) test(`真实调度接回原节点，新独立核验${outcome ? "通过才进入准备" : "否决仍有限停点"}`, async () => {
   const f = fixture(), old = get("SELECT * FROM jobs WHERE id=?", f.auditId);
   resolveShotIdentityDecision(f.episode.id, f.shot.id, submission(f));

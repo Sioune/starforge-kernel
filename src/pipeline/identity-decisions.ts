@@ -164,8 +164,9 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
     // preparation report in place could otherwise advance to prompt writing
     // before the full original inventory (including new actors) was revisited.
     const priorInput = originalState.assetDiscovery.input;
-    const input = assetDiscoveryInput(shotId, priorInput.trigger, priorInput.purpose,
-      priorInput.formal?.candidate.id, priorInput.formal?.visualAvailable, priorInput.mountedTargetIds);
+    const purpose = decisions.some(choice => choice.action === "replace") ? "inventory" : priorInput.purpose;
+    const input = assetDiscoveryInput(shotId, priorInput.trigger, purpose,
+      priorInput.formal?.candidate.id, priorInput.formal?.visualAvailable, purpose === "mounted" ? priorInput.mountedTargetIds : undefined);
     const request = assetDiscoveryRequest(input);
     const created = createJob({ capability: "text", targetType: "shot", targetId: shotId,
       profileId: getJobExecution(card.auditJobId)!.job.profileId,
