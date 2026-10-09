@@ -1885,13 +1885,20 @@ api.post("/assemblies/:id/upscale/upload", async (c) => {
   try {
     const upscale=await uploadAssemblyUpscale(id,String(body.featureId ?? ""),file);
     const resumed=resumeAwaitingAssemblyUpscale(id);
-    const activeOwner=get(`SELECT p.id FROM episode_pipelines p JOIN assemblies a ON a.episode_id=p.episode_id
+    const activeOwner=get<{id:string;status:string}>(`SELECT p.id,p.status FROM episode_pipelines p JOIN assemblies a ON a.episode_id=p.episode_id
       WHERE a.id=? AND p.status IN ('running','waiting-upload','paused','attention','cancelled')
         AND json_extract(p.state_json,'$.assemblyId')=a.id`,id);
-    const queued=!resumed && !activeOwner && !upscale.finalReady ? queueAssemblySubtitleRender(id) : undefined;
-    return c.json({ok:true,upscale,resumed,queued:queued?.ok ?? false,
+    // An explicit manual upload-and-assemble request owns only local packaging.
+    // It can leave a stopped episode run intact and queue an independent final;
+    // legacy/save-only clients and active episode owners retain their fences.
+    const independentFinal=body.assembleFinal === "true" && Boolean(activeOwner && ["paused","cancelled"].includes(activeOwner.status));
+    const queued=!resumed && (!activeOwner || independentFinal) && !upscale.finalReady ? queueAssemblySubtitleRender(id) : undefined;
+    return c.json({ok:true,upscale,resumed,queued:queued?.ok ?? false,independentFinal:independentFinal && Boolean(queued?.ok),
       message:resumed ? "超分正片已上传，原流水线继续正式总装" : queued?.ok ? "超分正片已上传，正式总装已排队"
-        : queued && !queued.ok ? `超分正片已保存；${queued.error}，完成后点击生成正式成片` : "超分正片已保存；由原流水线继续，暂停或取消的运行不会被自动启动"},201);
+        : queued && !queued.ok ? `超分正片已保存；${queued.error}，完成后点击生成正式成片`
+        : upscale.finalReady ? "正式成片已完成，可直接下载"
+        : activeOwner && ["paused","cancelled"].includes(activeOwner.status) ? "超分正片已保存；原自动化已暂停或取消，请点击生成正式成片，单独完成总装"
+        : "超分正片已保存；等待原流水线接续正式总装"},201);
   } catch(error) { if(error instanceof UpscaleError) return fail(c as never,error.status,error.code,error.message); throw error; }
 });
 

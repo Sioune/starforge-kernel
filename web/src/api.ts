@@ -1430,6 +1430,7 @@ export const api = {
   setAssemblyDeliveryMode: (id: string, mode: "direct" | "upscale") => call<{upscale:AssemblyUpscaleInfo}>("PATCH", `/api/assemblies/${id}/delivery-mode`, {mode}),
   uploadAssemblyUpscale: async (id: string, featureId: string, file: File) => {
     const form=new FormData(); form.append("file",file); form.append("featureId",featureId);
+    form.append("assembleFinal","true");
     const res=await fetch(`/api/assemblies/${id}/upscale/upload`,{method:"POST",body:form});
     const value=await res.json();
     if(!res.ok || value.ok === false) throw new Error(value.error?.message ?? "超分视频上传失败");

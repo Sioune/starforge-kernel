@@ -351,6 +351,58 @@ test("回传保留基本媒体检查和原记录归属；无声文件须有对�
   }
 });
 
+test("明确上传并总装可独立包装：旧暂停取消运行不复活、不重生成、重复回传不重复排队",{timeout:180_000},async()=>{
+  for(const status of ["paused","cancelled"]) {
+    const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+    const feature=readUpscaleState(f.id).feature!,returned=join(dir,`manual-final-${status}.mp4`);
+    await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","copy",returned]);
+    const bodyPictures=await codedPictureHashes(returned),audioPackets=await packetHashes(returned,"a:0");
+    startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false});
+    run("UPDATE episode_pipelines SET status=?,stage='director-review',state_json=? WHERE episode_id=?",status,
+      toJson({assemblyId:f.id,renderAttempts:{"render-subtitles":2}}),f.episode.id);
+    const parent=get("SELECT * FROM episode_pipelines WHERE episode_id=?",f.episode.id);
+    const jobs=get("SELECT COUNT(*) AS n FROM jobs"),masters=get("SELECT COUNT(*) AS n FROM assembly_renders");
+    const upload=async()=>{
+      const form=new FormData();form.append("file",new File([readFileSync(returned)],"return.mp4"));form.append("featureId",feature.id);form.append("assembleFinal","true");
+      const response=await api.request(`/assemblies/${f.id}/upscale/upload`,{method:"POST",body:form});
+      return {response,value:await response.json() as {queued:boolean;resumed:boolean;independentFinal:boolean;message:string}};
+    };
+    const queued=await upload();assert.equal(queued.response.status,201);assert.equal(queued.value.queued,true);
+    assert.equal(queued.value.resumed,false);assert.equal(queued.value.independentFinal,true);
+    const task=get<{status:string;business_owner_json:string|null;source_input_version:string;updated_at:string}>(
+      "SELECT status,business_owner_json,source_input_version,updated_at FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!;
+    assert.equal(task.status,"queued");assert.equal(task.business_owner_json,null,"manual packaging is independent of the stopped run");
+    assert.equal(task.source_input_version,assemblySubtitleRenderInputVersion(f.id));
+    assert.equal((await upload()).response.status,409,"an in-flight final rejects replacement uploads");
+    assert.deepEqual(get("SELECT status,business_owner_json,source_input_version,updated_at FROM assembly_subtitle_tracks WHERE id=?",f.trackId),task);
+    assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");assert.equal(assemblyFormalDeliveryReady(f.id),true);
+    const output=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.output_path;
+    assert.deepEqual(await codedPictureHashes(output),bodyPictures);assert.deepEqual(await packetHashes(output,"a:0"),audioPackets);
+    const finished=get("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId),receipt=readUpscaleState(f.id).upload;
+    const repeat=await upload();assert.equal(repeat.response.status,201);assert.equal(repeat.value.queued,false);
+    assert.match(repeat.value.message,/已完成/);assert.deepEqual(readUpscaleState(f.id).upload,receipt);
+    assert.deepEqual(get("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId),finished);
+    assert.deepEqual(get("SELECT * FROM episode_pipelines WHERE episode_id=?",f.episode.id),parent);
+    assert.deepEqual(get("SELECT COUNT(*) AS n FROM jobs"),jobs);assert.deepEqual(get("SELECT COUNT(*) AS n FROM assembly_renders"),masters);
+  }
+});
+
+test("明确上传并总装仍等待活跃原运行，不抢占待人工判断节点",async()=>{
+  const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const feature=readUpscaleState(f.id).feature!,returned=join(dir,"active-owner-return.mp4");
+  await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","copy",returned]);
+  startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false});
+  for(const status of ["running","attention"]) {
+    run("UPDATE episode_pipelines SET status=?,stage='director-review',state_json=? WHERE episode_id=?",status,toJson({assemblyId:f.id}),f.episode.id);
+    const parent=get("SELECT * FROM episode_pipelines WHERE episode_id=?",f.episode.id);
+    const form=new FormData();form.append("file",new File([readFileSync(returned)],"return.mp4"));form.append("featureId",feature.id);form.append("assembleFinal","true");
+    const response=await api.request(`/assemblies/${f.id}/upscale/upload`,{method:"POST",body:form});assert.equal(response.status,201);
+    const value=await response.json() as {queued:boolean;resumed:boolean;independentFinal:boolean};
+    assert.equal(value.queued,false);assert.equal(value.resumed,false);assert.equal(value.independentFinal,false);
+    assert.equal(getAssemblySubtitleTrack(f.id)?.status,"succeeded");assert.deepEqual(get("SELECT * FROM episode_pipelines WHERE episode_id=?",f.episode.id),parent);
+  }
+});
+
 test("等待回传期间人工改字幕重新输出正片，新版超分仍接回原运行而不清重试次数",async()=>{
   const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
   startEpisodePipeline(f.episode.id,{executionMode:"end-to-end",autoReviewEnabled:false});
