@@ -3149,7 +3149,8 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
     }
     const issue=propAssetPreparationIssue(item.id,new Set([shot.id]));
     if(issue && issue.code!=="PROP_STORY_INTRODUCTION_UNCONFIRMED")return false;
-    return assetGenerationJobs(item.id,parent.id,row.run_id).length<MAX_ASSET_GENERATIONS_PER_RUN;
+    return assetGenerationJobs(item.id,parent.id,row.run_id).length<MAX_ASSET_GENERATIONS_PER_RUN
+      || Boolean(block && freshAssetCandidateAfter(item,block.failedAt));
   });
   return item?{kind:"independent-asset" as const,item,sourceJobId:state.assetPreparationFailures?.[item.id]?.jobId??null}:undefined;
 }
@@ -3168,11 +3169,19 @@ async function reconnectAssetPreparationBranches(yieldIfBusy:()=>Promise<void>|u
     const parent=get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?",snapshot.id);
     if(!parent || parent.run_id!==snapshot.run_id || !["running","attention"].includes(parent.status)
       || pipelineConfig(parent).runScope!=="production" || pipelineConfig(parent).executionMode!=="end-to-end")continue;
-    for(const row of shotRows(parent)) {
+    for(const savedRow of shotRows(parent)) {
+      let row=savedRow;
+      if(!["running","attention"].includes(row.status))continue;
+      let state=pipelineState(row);
+      for(const id of Object.keys(state.assetPreparationFailures??{}))state=resolvedAssetPreparationState(row,state,id);
+      if(toJson(state)!==row.state_json){
+        updatePipeline(row,{state},parent.status);
+        row=get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?",row.id)!;
+      }
       const plan=assetPreparationRecoveryPlan(row,parent);if(!plan)continue;
       if(parent.status==="attention")updatePipeline(parent,{status:"running",error:null,finishedAt:null,
         message:"独立资产准备正在接续；相关镜头的质量/实体决定仍保留，其余依赖满足的分支继续"});
-      const state=pipelineState(row), error=fromJson<{code:string;message:string}>(row.error_json,{code:"",message:""});
+      state=pipelineState(row);const error=fromJson<{code:string;message:string}>(row.error_json,{code:"",message:""});
       const previous=state.assetPreparationFailures?.[plan.item.id];
       const next:PipelineState={...state,blockedInputSignature:undefined,activeRecoveryKey:undefined};
       if(plan.kind==="accepted-asset") {

@@ -255,6 +255,36 @@ test("同候选同理由的人工再次否决不能借旧自动驳回取得重�
   assert.equal(hasUnreviewedHumanRejection(getAssetItem(seal.id)!),true);
 });
 
+test("额度耗尽后的新人工候选只走审核，人工批准也记恢复，原实体门禁保持",async()=>{
+  const f=await fixture(),seal=newSeal(f),calls:string[]=[];
+  approveAssetDesignBrief(seal.id,{prompt},{feedbackSignature:composeAssetDesignFeedback(seal.id).signature});
+  for(let i=0;i<MAX_ASSET_GENERATIONS_PER_RUN;i++){
+    const job=createJob({capability:"image",targetType:"asset-item",targetId:seal.id,profileId:"image-codex-local",request:{prompt,
+      options:{pipelineOwner:{pipelineId:f.row.parent_pipeline_id,runId:f.row.run_id,shotNodeId:f.row.id}}}});assert.ok(job.ok);
+    run("UPDATE jobs SET status='failed' WHERE id=?",job.job.id);
+  }
+  const state={...f.row.state,assetPreparationFailures:{[seal.id]:{inputVersion:assetPreparationInputVersion(getAssetItem(seal.id)!),
+    failedAt:"2020-01-01T00:00:00Z",code:"ASSET_IMAGE_BUDGET_EXHAUSTED",message:"原额度用完",jobId:null}}};
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?",toJson(state),f.row.id);
+  const file=join(directory,"manual-new-candidate.png");copyFileSync(new URL("../../web/public/starforge-hero.png",import.meta.url),file);
+  const image=createShotAsset({dramaId:f.drama.id,shotId:f.shot.id,kind:"image",mime:"image/png",path:file,bytes:10,sha256:"manual-new"});
+  run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?",seal.id,image.id);
+  assert.equal(inspectAssetPreparationRecovery(f.episode.id)[0]!.plan?.item.id,seal.id);
+  mockAssetWorkflow(calls);for(let i=0;i<3;i++)await step();
+  assert.equal(getAssetItem(seal.id)?.status,"approved");assert.equal(calls.filter(c=>c.endsWith("/generate")).length,0);
+  assert.ok(checkpoint(f.episode.id).state.assetPreparationFailures[seal.id].recoveredAt);
+  assert.equal(checkpoint(f.episode.id).state.recoveryIssues.original.status,"needs_decision");
+  const box=newSeal(f,"铜匣");
+  const boxImage=createShotAsset({dramaId:f.drama.id,shotId:f.shot.id,kind:"image",mime:"image/png",path:file,bytes:10,sha256:"manual-approved"});
+  run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?",box.id,boxImage.id);
+  const latest=checkpoint(f.episode.id);latest.state.assetPreparationFailures[box.id]={inputVersion:assetPreparationInputVersion(getAssetItem(box.id)!),
+    failedAt:"2020-01-01T00:00:00Z",code:"ASSET_IMAGE_REVIEW_DECISION",message:"等待人工质量决定",jobId:null};
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?",toJson(latest.state),latest.id);
+  approveAssetItem(box.id,boxImage.id);await step();
+  assert.equal(checkpoint(f.episode.id).state.assetPreparationFailures[box.id].result,"approved-asset-present");
+  assert.equal(checkpoint(f.episode.id).state.recoveryIssues.original.status,"needs_decision");
+});
+
 for(const status of ["paused","cancelled"] as const)test(`明确 ${status} 不因新增或批准资产自动唤醒`,async()=>{
   const f=await fixture();newSeal(f);run("UPDATE episode_pipelines SET status=? WHERE episode_id=?",status,f.episode.id);
   globalThis.fetch=async()=>{throw new Error("停止状态不得派发");};await step();
