@@ -622,7 +622,7 @@ export function listRejections(targetType: string, targetId: string): Rejection[
 }
 
 export function addRejection(input: {
-  targetType: string; targetId: string; assetId?: string; reason: string;
+  targetType: string; targetId: string; assetId?: string; reason: string; actor?: string; detail?: Record<string,unknown>;
 }): { ok: true; rejection: Rejection } | { ok: false; error: string } {
   const reason = input.reason.trim();
   if (!reason) {
@@ -648,6 +648,8 @@ export function addRejection(input: {
       action: "rejected",
       assetId: input.assetId,
       reason,
+      actor:input.actor,
+      detail:{...input.detail,rejectionId:id},
     });
     refreshStatusAfterRejection(input.targetId);
   }

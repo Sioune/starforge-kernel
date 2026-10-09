@@ -25,6 +25,35 @@ afterEach(() => {
 });
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
+for(const used of [1,2])test(`生视频前真实否决返回原图轮次；原轮已用 ${used} 次，不另开付费预算`,async()=>{
+  const f=fixture();adapter.run=async()=>({ok:true,output:{kind:"text",text:toJson({overall:"pass",score:99,summary:"空景",hardIssues:[],warnings:[],feedback:"",propStates:[],findings:[]})}});
+  globalThis.fetch=async()=>Response.json({ok:false,error:{code:"FIXTURE_HOLD",message:"测试建检查点",retryable:false}},{status:503});await step();
+  let row=checkpoint(f.episode.id);const parent=get<{id:string;run_id:string}>("SELECT id,run_id FROM episode_pipelines WHERE episode_id=?",f.episode.id)!;
+  const original=createJob({capability:"image",targetType:"shot",targetId:f.shot.id,profileId:"image-codex-local",request:{prompt:"原云层图",
+    options:{pipelineOwner:{pipelineId:parent.id,runId:parent.run_id,shotNodeId:row.id}}}});assert.ok(original.ok);
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"file",assetId:f.image.id}),original.job.id);
+  run("UPDATE assets SET job_id=? WHERE id=?",original.job.id,f.image.id);
+  const issue="确认无人空景中出现无关人物",instruction="局部移除无关人物，保留云层和摄影方案";
+  adapter.run=async()=>({ok:true,output:{kind:"text",text:toJson({overall:"fail",score:30,summary:issue,hardIssues:[issue],warnings:[],feedback:instruction,propStates:[],
+    findings:[{ruleId:"IDENTITY",applicability:"applicable",condition:"确认分镜是无人云层空景",severity:"error",message:issue,
+      evidence:[{sourceId:"image:1",location:"左下",observation:"出现完整无关人物"}],expected:"四格无人空景",repair:{action:"replan-shot",instruction}}]})}});
+  assert.equal((await runKeyframeImageQc(f.shot.id,f.image.id,{profileId:"text-codex-local",force:true})).status,"failed");
+  const state={...row.state,activeAction:undefined,activeTargetId:undefined,keyframeRounds:{[f.shot.id]:[{id:"original-round",startedAt:new Date().toISOString(),replanBaseline:0,
+    generations:[...(used===2?[{jobId:"retained-first-job",assetId:"retained-first-candidate",inputSignature:"original",qc:"failed"}]:[]),
+      {jobId:original.job.id,assetId:f.image.id,inputSignature:keyframeInputSignature(getShot(f.shot.id)!),qc:"warning"}]}]}};
+  run("UPDATE episode_shot_pipelines SET status='attention',stage='generate-videos',active_job_id=NULL,state_json=?,error_json=? WHERE id=?",toJson(state),
+    toJson({code:"KEYFRAME_CONTINUITY_BLOCKED",message:issue}),row.id);
+  run("UPDATE episode_pipelines SET status='attention' WHERE episode_id=?",f.episode.id);
+  globalThis.fetch=async()=>{throw new Error("修复接回阶段不提交收费请求");};await step();row=checkpoint(f.episode.id);
+  assert.equal(row.stage,"generate-keyframes");assert.equal(row.state.keyframeRounds[f.shot.id].length,1);
+  assert.equal(row.state.keyframeRounds[f.shot.id][0].generations.length,used);
+  assert.equal(row.state.keyframeBlocks[f.shot.id].candidateAssetId,f.image.id);
+  assert.equal(row.state.keyframeBlocks[f.shot.id].repairEvidence.findings[0].repair.action,"replan-shot");
+  assert.equal(selectedAssets(f.shot.id,"image"),undefined);
+  if(used===2){assert.equal(row.status,"attention");assert.equal(JSON.parse(row.error_json!).code,"KEYFRAME_IMAGE_ROUND_EXHAUSTED");}
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='image'",f.shot.id)!.n,1);
+});
+
 async function step() {
   await tickEpisodePipelines("http://fixture.invalid");
   const deadline = Date.now() + 10_000;
@@ -171,7 +200,7 @@ test("两剧四集跨阶段恢复：审核连续两次进程退出，取消保�
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM test_cross_stage_events WHERE kind='review' AND target=?", cancelled.shot.id)!.n, 1);
   assert.equal(get<{ status: string }>("SELECT status FROM episode_pipelines WHERE episode_id=?", cancelled.episode.id)!.status, "cancelled");
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM keyframe_image_qc WHERE status='running'")!.n, 0);
-  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability='image'")!.n, 0);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability='image' AND target_id IN (?,?,?,?)",...fixtures.map(f=>f.shot.id))!.n, 0);
 });
 
 for (const stage of ["resplit", "mount-assets"] as const)

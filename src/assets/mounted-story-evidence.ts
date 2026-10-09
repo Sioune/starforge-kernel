@@ -11,6 +11,13 @@ import { sceneAssetContext, sceneBindingDependencies, sceneVisibleQuote, type Sc
 
 type Approval = { signature: string; input: AssetDiscoveryInput; proposal: AssetDiscoveryReport; auditJobId: string };
 
+function shotApprovals(specJson: string): Approval[] {
+  const spec=fromJson<{mountedStoryEvidence?:Approval;mountedStoryEvidenceBranches?:Approval[]}>(specJson,{});
+  const candidates=[...(spec.mountedStoryEvidence?[spec.mountedStoryEvidence]:[]),
+    ...(Array.isArray(spec.mountedStoryEvidenceBranches)?spec.mountedStoryEvidenceBranches.slice(0,30):[])];
+  return candidates.filter((a,i)=>a && typeof a.auditJobId==="string" && candidates.findIndex(b=>b?.auditJobId===a.auditJobId)===i);
+}
+
 export type MountedStoryHistory = { version: 1; shotId: string; episodeId: string; signature: string;
   steps: Array<{ shotId: string; relation: "continuous" | "same-location"; confirmed: string;
     mounted: SceneAssetContext["candidates"];
@@ -35,8 +42,7 @@ export function mountedStoryHistory(shotId: string): MountedStoryHistory | undef
       const link = sceneAssetContext(cursor), previous = link && getShot(link.previousShotId);
       if (!link || !previous || previous.episodeId !== shot.episodeId) break;
       const proofs: MountedStoryHistory["steps"][number]["proofs"] = [];
-      const approval = fromJson<{ mountedStoryEvidence?: Approval }>(previous.specJson, {}).mountedStoryEvidence;
-      if (depth > 0 && approval?.signature === sourceSignature(previous.id)) {
+      for(const approval of shotApprovals(previous.specJson)) if (depth > 0 && approval.signature === sourceSignature(previous.id)) {
         try {
           const approved = approvedItemIds(previous.id, approval);
           const output = get<{ output_json: string }>("SELECT output_json FROM jobs WHERE id=?", approval.auditJobId);
@@ -107,15 +113,20 @@ export function recordMountedStoryEvidence(input: AssetDiscoveryInput, proposal:
   const approval = { signature: sourceSignature(shot.id), input, proposal, auditJobId };
   approvedItemIds(shot.id, approval);
   const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
-  updateShot(shot.id, { specJson: JSON.stringify({ ...spec, mountedStoryEvidence: approval }) });
+  // Preparing a second independent asset must not erase another still-valid scoped proof.
+  const retained=shotApprovals(shot.specJson).filter(a=>a.signature===approval.signature && a.auditJobId!==approval.auditJobId).slice(0,29);
+  updateShot(shot.id, { specJson: JSON.stringify({ ...spec, mountedStoryEvidence: approval,mountedStoryEvidenceBranches:retained }) });
 }
 
 export function mountedPropIntroductionApproved(shotId: string, itemId: string): boolean {
   return withReadContext(() => requestMemo(`mounted-story-evidence:${shotId}`, () => {
     const shot = getShot(shotId);
-    const approval = shot && fromJson<{ mountedStoryEvidence?: Approval }>(shot.specJson, {}).mountedStoryEvidence;
-    if (!approval || approval.signature !== sourceSignature(shotId)) return new Set<string>();
-    try { return approvedItemIds(shotId, approval); } catch { return new Set<string>(); }
+    const approved=new Set<string>();if(!shot)return approved;
+    const signature=sourceSignature(shotId);
+    for(const approval of shotApprovals(shot.specJson)) if(approval.signature===signature) {
+      try {for(const id of approvedItemIds(shotId,approval))approved.add(id);}catch {/* A refused/changed receipt grants nothing. */}
+    }
+    return approved;
   }).has(itemId));
 }
 
@@ -125,7 +136,6 @@ export function mountedPropIntroductionApproved(shotId: string, itemId: string):
 export function historicalMountedStoryAudit(shotId: string, inputSignature: string,
   owner: { pipelineId: string; runId: string; shotNodeId: string }): string | undefined {
   const shot = getShot(shotId);
-  const approval = shot && fromJson<{ mountedStoryEvidence?: Approval }>(shot.specJson, {}).mountedStoryEvidence;
   if (!shot) return;
   const verified = (candidate: Approval) => {
     if (candidate.input.shotId !== shotId || candidate.input.episodeId !== shot.episodeId
@@ -140,8 +150,7 @@ export function historicalMountedStoryAudit(shotId: string, inputSignature: stri
       return candidate.input.mountedTargetIds.every(id => ids.has(id)) ? candidate.auditJobId : undefined;
     } catch { return; }
   };
-  const current = approval && verified(approval);
-  if (current) return current;
+  for(const approval of shotApprovals(shot.specJson)) {const current=verified(approval);if(current)return current;}
   // A later successful full inventory can replace the single shot proof. Recover
   // the exact owned immutable analysis/audit pair, never use another run's report.
   const rows = all<{ id: string; input_json: string; output_json: string }>(`SELECT id,input_json,output_json FROM jobs
@@ -173,9 +182,10 @@ export function historicalMountedStoryAudit(shotId: string, inputSignature: stri
 
 export function mountedStoryEvidenceDependencies(shotId: string): string[] {
   const shot = getShot(shotId);
-  const approval = shot && fromJson<{ mountedStoryEvidence?: Approval }>(shot.specJson, {}).mountedStoryEvidence;
-  if (!approval || typeof approval.auditJobId !== "string") return [];
-  const keys=[`row:jobs:${approval.auditJobId}`];
+  if(!shot)return [];
+  const keys:string[]=[];
+  for(const approval of shotApprovals(shot.specJson)) {
+  keys.push(`row:jobs:${approval.auditJobId}`);
   const job=get<{input_json:string}>("SELECT input_json FROM jobs WHERE id=?",approval.auditJobId);
   if(approval.input.scene && Number(fromJson<WorkerRequest>(job?.input_json??"{}",{prompt:""}).options?.mountedEvidenceAuditVersion)>=3){
     keys.push(`episode-shots:${approval.input.episodeId}`,`shot:${approval.input.scene.previousShotId}`,
@@ -187,6 +197,7 @@ export function mountedStoryEvidenceDependencies(shotId: string): string[] {
       ...step.mounted.map(item => `item:${item.itemId}`),
       ...sceneBindingDependencies(step.shotId), ...mountedStoryEvidenceDependencies(step.shotId),
       ...step.proofs.flatMap(proof => [`item:${proof.itemId}`, `row:jobs:${proof.auditJobId}`]));
+  }
   }
   return [...new Set(keys)];
 }

@@ -86,6 +86,8 @@ test("生图会话由宿主提供技能，禁止命令工具；保留内置生�
     return { id: f.thread, runStreamed: async (input: any) => {
       assert.match(input[0].text, /HOST_LOADED_IMAGE_WORKFLOW/);
       assert.match(input[0].text, /完整短剑/);
+      assert.match(input[0].text, /不传 size、quality、aspect_ratio、n/);
+      assert.match(input[0].text, /不能同时传两种参考参数/);
       return { events: (async function* () {
         yield { type: "thread.started", thread_id: f.thread } as ThreadEvent;
         generated(f.thread); yield completedTool();

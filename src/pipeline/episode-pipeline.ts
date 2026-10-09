@@ -85,6 +85,8 @@ import { recoverVideoPromptJob, videoPromptWorkflowId } from "./video-prompt-rec
 import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue, type RecoveryIssue } from "./recovery-policy.ts";
 import { fairShotOrder, shotDependencyWait } from "./shot-scheduler.ts";
 import { aggregateRetryLedger } from "./retry-ledger.ts";
+import { acceptedBriefAfter, freshAssetCandidateAfter, assetGenerationJobs, assetPreparationInputVersion, assetPreparationOrder,
+  hasUnreviewedHumanRejection, MAX_ASSET_GENERATIONS_PER_RUN, repairableAssetImageReview } from "./asset-preparation-policy.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
 import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
@@ -196,6 +198,16 @@ type PipelineResumeAudit = {
   };
 };
 type PipelineState = {
+  /** Asset-only branch: the shot's refused identity/quality gate remains suspended, never passed. */
+  independentAssetPreparation?: { itemId: string; startedAt: string;
+    identityAudit?: { input: AssetDiscoveryInput; report: AssetDiscoveryReport; jobId: string }; suspended: {
+    stage: EpisodePipelineStage; activeJobId: string | null; activeAction?: string; activeTargetId?: string;
+    assetDiscovery?: PipelineState["assetDiscovery"]; error: { code: string; message: string }; message: string;
+  } };
+  assetPreparationFailures?: Record<string, { inputVersion: string; failedAt: string; code: string; message: string;
+    jobId: string | null; action?: string; discovery?: PipelineState["assetDiscovery"]; recoveryKey?: string;
+    recoveredAt?: string; result?: string }>;
+  assetImageReviews?: Record<string, { assetId: string; checkedAt: string; automatic: boolean; review: AutoReviewResult; feedback: string }>;
   upscaleWait?: { featureId: string; runId: string; preparedAt: string };
   shotSchedulerVersion?: 1;
   resumedSelectedKeyframe?: { assetId: string };
@@ -667,7 +679,7 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
       };
       delete nextState.blockedInputSignature; delete nextState.dependencyWait;
       nextState.recoveryIssues = Object.fromEntries(Object.entries(nextState.recoveryIssues ?? {}).map(([key, issue]) => [key,
-        issue.status === "needs_decision" ? { ...issue, status: "resolved", resolvedAt: nowIso() } : issue]));
+        actualVideo && issue.status === "needs_decision" ? { ...issue, status: "resolved", resolvedAt: nowIso() } : issue]));
       const status = actualVideo ? "completed" : frontier === "keyframe-review" ? "paused" : "running";
       updatePipeline(current, { status, stage: frontier, state: nextState, activeJobId: null, error: null,
         progress: BASE_PROGRESS[frontier], message: `${shot.code} 按当前实际成果恢复独立检查点`, finishedAt: actualVideo ? nowIso() : null });
@@ -742,6 +754,30 @@ function updatePipeline(row: PipelineRow, patch: {
   finishedAt?: string | null;
 }, ownerStatus: EpisodePipelineStatus = "running"): void {
   let state = patch.state ?? pipelineState(row);
+  if (patch.status === "attention" && state.independentAssetPreparation) {
+    const branch=state.independentAssetPreparation, item=getAssetItem(branch.itemId);
+    const failure={inputVersion:item?assetPreparationInputVersion(item):"deleted",failedAt:nowIso(),
+      code:patch.error?.code??"ASSET_PREPARATION_BLOCKED",message:patch.error?.message??patch.message??row.message,
+      jobId:patch.activeJobId===undefined?row.active_job_id:patch.activeJobId,action:state.activeAction,discovery:state.assetDiscovery,
+      recoveryKey:state.activeRecoveryKey};
+    state={...state,independentAssetPreparation:undefined,
+      assetPreparationFailures:{...state.assetPreparationFailures,[branch.itemId]:failure},
+      activeAction:branch.suspended.activeAction,activeTargetId:branch.suspended.activeTargetId,
+      assetDiscovery:branch.suspended.assetDiscovery,activeRecoveryKey:undefined};
+    patch={...patch,stage:branch.suspended.stage,activeJobId:branch.suspended.activeJobId,error:branch.suspended.error,
+      message:`${branch.suspended.message}；独立资产「${item?.title??branch.itemId}」待处理：${failure.message}`};
+    recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:branch.itemId,kind:"recovery",
+      detail:{...failure,sourceAction:failure.action,action:"asset-branch-blocked"}});
+  } else if (patch.status === "attention" && (patch.stage??row.stage)==="prepare-assets" && state.activeTargetId
+    && getAssetItem(state.activeTargetId) && !state.assetDiscovery) {
+    const item=getAssetItem(state.activeTargetId)!;
+    state={...state,assetPreparationFailures:{...state.assetPreparationFailures,[item.id]:{
+      inputVersion:assetPreparationInputVersion(item),failedAt:nowIso(),code:patch.error?.code??"ASSET_PREPARATION_BLOCKED",
+      message:patch.error?.message??patch.message??row.message,
+      jobId:patch.activeJobId===undefined?row.active_job_id:patch.activeJobId,action:state.activeAction,
+      recoveryKey:state.activeRecoveryKey,
+    }}};
+  }
   if (row.scope_shot_id && patch.status === "attention") {
     const shot = getShot(row.scope_shot_id);
     state = { ...state, blockedInputSignature: shot ? shotCheckpointSignature(shot) : "deleted" };
@@ -2439,10 +2475,10 @@ function resolvedMountedScopeState(row: PipelineRow): PipelineState | undefined 
   return changed ? { ...state, recoveryIssues } : undefined;
 }
 
-function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot, trigger: string, purpose: "repair" | "inventory" | "mounted" = "repair", candidateAssetId?: string): void {
+function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot, trigger: string, purpose: "repair" | "inventory" | "mounted" = "repair", candidateAssetId?: string, mountedTargetIds?:string[]): void {
   assertPipelineTextRoute(config);
   const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, getProfile(config.textProfileId)?.adapter === "codex-agent",
-    purpose === "mounted" ? mountedStoryTargets(shot) : undefined);
+    purpose === "mounted" ? mountedTargetIds??mountedStoryTargets(shot) : undefined);
   const lineage = `asset-discovery:${row.run_id}:${shot.id}:`;
   // Permanent idempotency also finds cancelled jobs. A→B→A route changes, or
   // changing a shot away and back, must not reconnect an invalidated request.
@@ -2537,7 +2573,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   }
   if (execution.job.status !== "succeeded") throw new PipelineApiError(execution.job.error?.code ?? "ASSET_DISCOVERY_FAILED",
     execution.job.error?.message ?? "缺口分析未完成", execution.job.error?.retryable);
-  if (pending.input.purpose === "mounted" && assetCoverageBasis(shot.id) !== "current") {
+  if (pending.input.purpose === "mounted" && assetCoverageBasis(shot.id) !== "current" && !state.independentAssetPreparation) {
     clear("原完整清点依据已变化，局部挂载核验不计完整覆盖；下一轮重新清点当前确认剧情"); return;
   }
   if (mountedScopeRepairJobId(row)) {
@@ -2879,6 +2915,9 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       // Approval progress may change currentInput's readiness/library status,
       // but the independent receipt belongs to its immutable original request.
       recordMountedStoryEvidence(pending.input, report, execution.job.id);
+    if(state.independentAssetPreparation && pending.input.purpose==="mounted" && pending.proposal)
+      state={...state,independentAssetPreparation:{...state.independentAssetPreparation,
+        identityAudit:{input:pending.input,report,jobId:execution.job.id}}};
     const historyRecovery = state.mountedEvidenceHistoryRecovery;
     if (historyRecovery?.toJobId === execution.job.id && historyRecovery.inputSignature === pending.input.inputSignature) {
       const resolvedAt = nowIso();
@@ -2899,7 +2938,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     // A full inventory can cover the visible story yet leave unrelated/ambiguous
     // drafts mounted. Reconsuming that same successful receipt cannot prove their
     // use and was an endless running loop. Do not invent aliases or approve them.
-    const unresolved = listShotAssetRefs(shot.id).filter(ref =>
+    const unresolved = listShotAssetRefs(shot.id).filter(ref => !state.independentAssetPreparation
+      || ref.itemId===state.independentAssetPreparation.itemId).filter(ref =>
       !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath))
       .flatMap(ref => {
         const issue = propAssetPreparationIssue(ref.itemId, new Set([shot.id]));
@@ -3059,23 +3099,225 @@ async function applyAssetBrief(baseUrl: string, itemId: string, result: any, rev
   if (!approved) throw new PipelineApiError("ASSET_BRIEF_APPROVAL_FAILED", "AI 资产设定生成成功，但自动审批落库失败");
 }
 
+function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
+  const state=pipelineState(row), shot=row.scope_shot_id?getShot(row.scope_shot_id):undefined;
+  const error=fromJson<{code:string;message:string}>(row.error_json,{code:"",message:""});
+  if(row.status!=="attention" || !shot || usableSelectedAsset(shot.id,"video") || row.stage!=="prepare-assets"
+    || pipelineLaneById.has(row.id) || state.independentAssetPreparation || state.episodeCancellation
+    || !shotResumeScopeAllows(pipelineState(parent),parent.run_id,row.id))return;
+  const refs=listShotAssetRefs(shot.id), items=refs.flatMap(ref=>{const item=getAssetItem(ref.itemId);return item?[item]:[];});
+  let failedId=state.activeTargetId && getAssetItem(state.activeTargetId)?state.activeTargetId:undefined;
+  // Legacy preparation failures erased the pointer. Match the exact run/node/failed receipt, not a model's prose about payment.
+  if(!failedId && error.code==="ASSET_PREPARATION_EXHAUSTED") {
+    const original=get<{id:string;target_id:string;error_json:string;created_at:string}>(`SELECT id,target_id,error_json,created_at FROM jobs
+      WHERE target_type='asset-item' AND status='failed' AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=?
+      AND json_extract(input_json,'$.options.pipelineOwner.runId')=? AND json_extract(input_json,'$.options.pipelineOwner.shotNodeId')=?
+      AND created_at<=? ORDER BY created_at DESC,rowid DESC LIMIT 1`,parent.id,row.run_id,row.id,row.updated_at);
+    if(original && fromJson<{message?:string}>(original.error_json,{}).message===error.message
+      && refs.some(ref=>ref.itemId===original.target_id))failedId=original.target_id;
+  }
+  const failedItem=failedId?getAssetItem(failedId):undefined;
+  const failure=failedId?state.assetPreparationFailures?.[failedId]:undefined;
+  if(failedItem && refs.some(ref=>ref.itemId===failedItem.id) && !state.assetDiscovery
+    && !["PIPELINE_JOB_CANCELLED","ASSET_REFERENCE_UNAVAILABLE"].includes(error.code)) {
+    const jobs=assetGenerationJobs(failedItem.id,parent.id,row.run_id);
+    const failedAt=failure?.failedAt??row.updated_at;
+    if(approvedAssetItemReady(failedItem) || ((freshAssetCandidateAfter(failedItem,failedAt)
+      || (acceptedBriefAfter(failedItem,failedAt) && jobs.length<MAX_ASSET_GENERATIONS_PER_RUN))
+      && !propAssetPreparationIssue(failedItem.id,new Set([shot.id]))
+      && !assetPreparationOrder([failedItem]).errors.length))
+      return {kind:"accepted-asset" as const,item:failedItem,sourceJobId:failure?.jobId??jobs.find(j=>j.status==="failed")?.id??null};
+  }
+  if(!["ASSET_DISCOVERY_DECISION","ASSET_DISCOVERY_DEPENDENCY_DECISION","ASSET_DEPENDENCY_DECISION","ASSET_PREPARATION_EXHAUSTED",
+    "ASSET_IMAGE_REVIEW_DECISION"].includes(error.code))return;
+  const roots=items.filter(item=>item.id!==failedId && !approvedAssetItemReady(item)
+    && item.status!=="archived" && item.dramaId===getEpisode(row.episode_id)?.dramaId
+    && (Date.parse(item.createdAt)>=Date.parse(parent.started_at??parent.created_at)
+      || refs.some(ref=>ref.itemId===item.id && Date.parse(ref.createdAt)>=Date.parse(parent.started_at??parent.created_at)))
+    && items.filter(other=>other.kind===item.kind && other.itemType===item.itemType && other.entityName===item.entityName).length===1
+    && !hasUnreviewedHumanRejection(item));
+  // A broken dependency graph fences its own root, not unrelated new assets.
+  const eligible=roots.flatMap(root=> {
+    const ordered=assetPreparationOrder([root]);return ordered.errors.length?[]:ordered.items;
+  });
+  const item=eligible.find(item=> {
+    if(approvedAssetItemReady(item) || skippedTargetIds(state).has(item.id))return false;
+    const block=state.assetPreparationFailures?.[item.id];
+    if(block && !block.recoveredAt && block.inputVersion===assetPreparationInputVersion(item)) {
+      const issue=block.recoveryKey?state.recoveryIssues?.[block.recoveryKey]:undefined;
+      if(!issue || issue.category!=="technical" || !recoveryDue(issue,row.run_id))return false;
+    }
+    const issue=propAssetPreparationIssue(item.id,new Set([shot.id]));
+    if(issue && issue.code!=="PROP_STORY_INTRODUCTION_UNCONFIRMED")return false;
+    return assetGenerationJobs(item.id,parent.id,row.run_id).length<MAX_ASSET_GENERATIONS_PER_RUN;
+  });
+  return item?{kind:"independent-asset" as const,item,sourceJobId:state.assetPreparationFailures?.[item.id]?.jobId??null}:undefined;
+}
+
+/** Read-only diagnostic uses the same eligibility as dispatch, including the original run's payment ceiling. */
+export function inspectAssetPreparationRecovery(episodeId: string) {
+  const parent=get<PipelineRow>("SELECT * FROM episode_pipelines WHERE episode_id=?",episodeId);
+  if(!parent)return [];
+  return shotRows(parent).map(row=>({checkpointId:row.id,shotId:row.scope_shot_id,status:row.status,
+    plan:assetPreparationRecoveryPlan(row,parent),failures:pipelineState(row).assetPreparationFailures}));
+}
+
+async function reconnectAssetPreparationBranches(yieldIfBusy:()=>Promise<void>|undefined) {
+  for(const snapshot of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    await yieldIfBusy();
+    const parent=get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?",snapshot.id);
+    if(!parent || parent.run_id!==snapshot.run_id || !["running","attention"].includes(parent.status)
+      || pipelineConfig(parent).runScope!=="production" || pipelineConfig(parent).executionMode!=="end-to-end")continue;
+    for(const row of shotRows(parent)) {
+      const plan=assetPreparationRecoveryPlan(row,parent);if(!plan)continue;
+      if(parent.status==="attention")updatePipeline(parent,{status:"running",error:null,finishedAt:null,
+        message:"独立资产准备正在接续；相关镜头的质量/实体决定仍保留，其余依赖满足的分支继续"});
+      const state=pipelineState(row), error=fromJson<{code:string;message:string}>(row.error_json,{code:"",message:""});
+      const previous=state.assetPreparationFailures?.[plan.item.id];
+      const next:PipelineState={...state,blockedInputSignature:undefined,activeRecoveryKey:undefined};
+      if(plan.kind==="accepted-asset") {
+        next.activeAction=undefined;next.activeTargetId=undefined;
+        next.assetPhases={...state.assetPhases,[plan.item.id]:"image"};
+        next.assetPreparationFailures={...state.assetPreparationFailures,[plan.item.id]:previous??{
+          inputVersion:assetPreparationInputVersion(plan.item),failedAt:row.updated_at,code:error.code,message:error.message,
+          jobId:plan.sourceJobId,action:"asset-image"}};
+      } else {
+        next.independentAssetPreparation={itemId:plan.item.id,startedAt:nowIso(),suspended:{stage:row.stage,
+          activeJobId:row.active_job_id,activeAction:state.activeAction,activeTargetId:state.activeTargetId,
+          assetDiscovery:state.assetDiscovery,error,message:row.message}};
+        const technical=previous?.recoveryKey && state.recoveryIssues?.[previous.recoveryKey]?.category==="technical"
+          && previous.inputVersion===assetPreparationInputVersion(plan.item);
+        next.activeAction=technical?previous.action:undefined;
+        next.activeTargetId=technical?(previous.discovery?row.scope_shot_id:plan.item.id):undefined;
+        next.assetDiscovery=technical?previous.discovery:undefined;
+        next.activeRecoveryKey=technical?previous.recoveryKey:undefined;
+      }
+      updatePipeline(row,{status:"running",stage:"prepare-assets",state:next,error:null,finishedAt:null,
+        activeJobId:next.activeRecoveryKey?previous?.jobId??null:null,
+        message:plan.kind==="accepted-asset"?`「${plan.item.title}」已有新批准设定/正式资产，按原预算继续审核闭环；原失败 ${plan.sourceJobId??""} 保留`
+          :`「${plan.item.title}」独立准备；本镜原阻断仍需决定：${error.message}`});
+      recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:plan.item.id,kind:"recovery",
+        detail:{action:plan.kind,sourceJobId:plan.sourceJobId,previousError:error,
+          paidAttempts:assetGenerationJobs(plan.item.id,parent.id,row.run_id).length,paidLimit:MAX_ASSET_GENERATIONS_PER_RUN,result:"started"}});
+    }
+  }
+}
+
+/** A real pre-video QC refusal returns to the owned image repair round, never starts a fresh budget. */
+async function reconnectFailedVideoKeyframes(yieldIfBusy:()=>Promise<void>|undefined) {
+  for(const snapshot of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    await yieldIfBusy();
+    const parent=get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?",snapshot.id);
+    if(!parent || parent.run_id!==snapshot.run_id || !["running","attention"].includes(parent.status))continue;
+    const config=pipelineConfig(parent);
+    if(config.executionMode!=="end-to-end" || config.runScope!=="production" || config.autoReviewEnabled===false)continue;
+    for(const row of shotRows(parent)) {
+      const state=pipelineState(row), shot=row.scope_shot_id?getShot(row.scope_shot_id):undefined;
+      if(!shot || row.status!=="attention" || row.stage!=="generate-videos" || row.active_job_id || pipelineLaneById.has(row.id)
+        || fromJson<{code?:string}>(row.error_json,{}).code!=="KEYFRAME_CONTINUITY_BLOCKED"
+        || !shotResumeScopeAllows(pipelineState(parent),row.run_id,row.id) || existingVideoJob(shot.id)
+        || submittedJimengJobWithoutVideo(shot.id) || usableSelectedAsset(shot.id,"video"))continue;
+      const image=selectedAssets(shot.id,"image"), qc=image?getKeyframeImageQc(image.id):null;
+      const original=image?.jobId?getJobExecution(image.jobId):undefined, owner=original?.request.options?.pipelineOwner as
+        {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+      const evidence=image?keyframeRepairEvidence(image.id,qc?.report):undefined, round=currentKeyframeRound(state,shot.id);
+      if(!image || !original || original.job.status!=="succeeded" || owner?.pipelineId!==parent.id || owner.runId!==row.run_id
+        || owner.shotNodeId!==row.id || !existsSync(image.path) || qc?.status!=="failed" || qc.manualReview?.valid
+        || qc.manualReview?.decision==="revoke" || listRejections("shot",shot.id).some(r=>!r.resolved && r.assetId===image.id)
+        || !evidence || !evidence.findings.every(f=>f.applicability==="applicable" && f.evidence.length>0
+          && Boolean(f.repair.instruction.trim()) && ["rewrite-prompt","replan-shot","correct-asset"].includes(f.repair.action))
+        || !round?.generations.some(g=>g.jobId===image.jobId && g.assetId===image.id))continue;
+      const next=withKeyframeRound(state,shot.id,recordKeyframeQc(round,image.jobId!,image.id,"failed"));
+      next.keyframeBlocks={...state.keyframeBlocks,[shot.id]:{...keyframeBlock(shot,"空间/剧情连续性",qc.report!.summary,image.id),repairEvidence:evidence}};
+      next.keyframeHardFailure={shotId:shot.id,category:"空间/剧情连续性",consecutive:1,remediationSignature:keyframeInputSignature(shot),repairEvidence:evidence};
+      delete next.blockedInputSignature;
+      const remaining=KEYFRAME_ROUND_IMAGES-round.generations.length;
+      // The current automatic selection failed current QC; retain the file as a candidate, not a usable selected reference.
+      run("UPDATE assets SET selected=0 WHERE id=? AND shot_id=?",image.id,shot.id);
+      updatePipeline(row,{status:remaining>0?"running":"attention",stage:"generate-keyframes",state:next,
+        error:remaining>0?null:{code:"KEYFRAME_IMAGE_ROUND_EXHAUSTED",message:`${shot.code} 当前原轮 ${KEYFRAME_ROUND_IMAGES} 次生图已用完；需提供合格候选、人工复核或明确批准新轮预算。具体缺陷：${qc.report!.feedback}`},
+        message:remaining>0?`${shot.code} 生视频前发现真实连续性缺陷，返回原图修复；原轮剩余 ${remaining} 次生图，须修复和审核后再生视频`
+          :`${shot.code} 连续性缺陷已定位，原轮两次生图预算用完；已保留全部候选和审核。请复核/替换合格图或批准新轮，其余独立分支继续。`},parent.status);
+      if(remaining>0 && parent.status==="attention")updatePipeline(parent,{status:"running",error:null,finishedAt:null,message:"原轮剩余预算内修复关键帧，其余独立分支继续"});
+      recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:shot.id,kind:"recovery",
+        detail:{action:"return-preflight-to-image-round",assetId:image.id,roundId:round.id,remainingPaidImages:remaining,result:remaining>0?"repairing":"needs-budget-decision"}});
+    }
+  }
+}
+
+function closeIndependentAssetPreparation(row:PipelineRow,state:PipelineState,result:string) {
+  const branch=state.independentAssetPreparation!;
+  const failure=state.assetPreparationFailures?.[branch.itemId];
+  const next={...state,independentAssetPreparation:undefined,activeRecoveryKey:undefined,
+    activeAction:branch.suspended.activeAction,activeTargetId:branch.suspended.activeTargetId,assetDiscovery:branch.suspended.assetDiscovery,
+    ...(failure?{assetPreparationFailures:{...state.assetPreparationFailures,[branch.itemId]:{...failure,recoveredAt:nowIso(),result}}}:{}),
+  };
+  updatePipeline(row,{status:"attention",stage:branch.suspended.stage,state:next,activeJobId:branch.suspended.activeJobId,
+    error:branch.suspended.error,message:`${branch.suspended.message}；独立资产已就绪：${getAssetItem(branch.itemId)?.title}。原实体/质量决定仍保留。`});
+  recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:branch.itemId,kind:"recovery",
+    detail:{action:"asset-branch-completed",result,originalGate:branch.suspended.error}});
+}
+
+function recordAssetImageFailure(row:PipelineRow,itemId:string,assetId:string,review:AutoReviewResult):never {
+  const repair=repairableAssetImageReview(assetId,review), state=pipelineState(row);
+  updatePipeline(row,{state:{...state,assetImageReviews:{...state.assetImageReviews,
+    [itemId]:{assetId,checkedAt:nowIso(),review,...repair}}}});
+  throw new PipelineApiError(repair.automatic?"ASSET_IMAGE_REVIEW_FAILED":"ASSET_IMAGE_REVIEW_DECISION",
+    `「${getAssetItem(itemId)?.title}」候选审核未通过：${repair.feedback}`,repair.automatic?undefined:false);
+}
+
+function resolvedAssetPreparationState(row:PipelineRow,state:PipelineState,itemId:string):PipelineState {
+  const failure=state.assetPreparationFailures?.[itemId], item=getAssetItem(itemId);
+  if(!failure || failure.recoveredAt || !item || !approvedAssetItemReady(item))return state;
+  recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:itemId,kind:"recovery",
+    detail:{action:"asset-preparation-recovered",sourceJobId:failure.jobId,previousCode:failure.code,
+      result:"approved-asset-present",approvedAssetId:item.approvedAssetId}});
+  return {...state,assetPreparationFailures:{...state.assetPreparationFailures,
+    [itemId]:{...failure,recoveredAt:nowIso(),result:"approved-asset-present"}},
+    recoveryIssues:Object.fromEntries(Object.entries(state.recoveryIssues??{}).map(([key,issue])=>[key,
+      issue.runId===row.run_id && issue.code===failure.code && issue.message===failure.message
+        ? {...issue,status:"resolved" as const,resolvedAt:nowIso(),nextCheckAt:undefined,
+          resolutionEvidence:"approved-asset-present" as const}:issue]))};
+}
+
 async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
   const pendingShots = pipelineShots(row).filter((shot) => !usableSelectedAsset(shot.id, "video"));
   if (pendingShots.length === 0) {
     advance(row, "create-assembly", "现有优选视频已经覆盖全镜；跳过上游补全，继续安全自动总装");
     return;
   }
-  const state = pipelineState(row);
+  let state = pipelineState(row);
+  for(const id of Object.keys(state.assetPreparationFailures??{}))state=resolvedAssetPreparationState(row,state,id);
+  if(toJson(state)!==row.state_json){updatePipeline(row,{state});row=reloadPipeline(row)!;}
   if (state.assetDiscovery) { tickRuntimeAssetDiscovery(row); return; }
-  if (startMountedIdentityInventory(row, config, pendingShots)) return;
-  if (startPropAppearance(row, config, pendingShots)) return;
+  if (!state.independentAssetPreparation && startMountedIdentityInventory(row, config, pendingShots)) return;
+  if (!state.independentAssetPreparation && startPropAppearance(row, config, pendingShots)) return;
   const skipped = skippedTargetIds(state);
   const pendingIds = new Set(pendingShots.map((shot) => shot.id));
-  const referencedItems = uniqueReferencedItems(row.episode_id, pendingIds);
+  const roots=state.independentAssetPreparation?[getAssetItem(state.independentAssetPreparation.itemId)].filter((item):item is NonNullable<typeof item>=>Boolean(item))
+    :uniqueReferencedItems(row.episode_id,pendingIds);
+  const ordered=assetPreparationOrder(roots);
+  if(ordered.errors.length)throw new PipelineApiError("ASSET_DEPENDENCY_DECISION",ordered.errors.join("；"),false);
+  const referencedItems=ordered.items;
   const storyBlocked = referencedItems.filter((item) => propAssetPreparationIssue(item.id, pendingIds));
   if (!row.active_job_id) {
-    const unresolved = pendingShots.find(shot => mountedDependencyAction(shot) === "inventory");
+    const unresolved = state.independentAssetPreparation?undefined:pendingShots.find(shot => mountedDependencyAction(shot) === "inventory");
     if (unresolved && routeMountedDependency(row, config, unresolved)) return;
+    const independent=state.independentAssetPreparation;
+    const branchItem=independent?getAssetItem(independent.itemId):undefined;
+    const identity=independent?.identityAudit;
+    let identityVerified=false;
+    if(identity)try {
+      const job=getJobExecution(identity.jobId);
+      identityVerified=job?.job.status==="succeeded"
+        && assetDiscoveryInput(pendingShots[0].id,identity.input.trigger,"mounted",undefined,false,identity.input.mountedTargetIds).inputSignature===identity.input.inputSignature
+        && mountedEvidenceAuditReceiptMatches(job.request,identity.input,identity.report)
+        && parseMountedEvidenceAudit(job.job.output?.text??"",identity.input,identity.report).approved;
+    }catch {/* Refused, stale or mismatched identities cannot authorize paid preparation. */}
+    if(independent && (storyBlocked.length || (branchItem?.kind!=="prop" && !identityVerified))) {
+      startRuntimeAssetDiscovery(row,config,pendingShots[0],"独立新资产出场核验；本镜其余实体争议仍保留","mounted",undefined,
+        [independent.itemId]);return;
+    }
   }
   const items = referencedItems.filter((item) => !skipped.has(item.id) && !storyBlocked.some((blocked) => blocked.id === item.id));
   const ready = items.filter(approvedAssetItemReady).length;
@@ -3094,6 +3336,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
     return;
   }
   if (!target) {
+    if(state.independentAssetPreparation){closeIndependentAssetPreparation(row,state,"approved-asset-present");return;}
     if (state.assetRepair) {
       const repairShot = getShot(state.assetRepair.shotId);
       if (repairShot && listShotAssetRefs(repairShot.id).some((ref) => !ref.ready || !ref.resolvedPath || !existsSync(ref.resolvedPath))) {
@@ -3123,7 +3366,9 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
   const reusableCandidate = existingCandidate && (!workflow || workflow.status === "brief-approved");
   // 挂载阶段会写入一条粗提示词，不能因此跳过 AI 设计优化。
   // 只有已有 AI 设计稿，或已经有可用候选图时，才直接进入生图。
+  const staleBrief=assetBriefFeedbackIssue(target.id,fromJson<Record<string,unknown>>(target.specJson,{}).aiDesignFeedbackSignature);
   const phase = row.active_job_id ? (state.activeAction === "asset-brief" ? "brief" : "image")
+    : workflow?.status==="brief-required" || staleBrief ? "brief"
     : (hasBrief || reusableCandidate)
     ? (phases[target.id] === "done" ? "image" : phases[target.id] ?? "image")
     : "brief";
@@ -3200,14 +3445,17 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
         if (review.status === "fail") {
           const reason = [review.feedback, ...review.issues].filter(Boolean).join("；") || "自动审核未通过";
           await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/reject`, { assetId: existingCandidate.id, reason });
-          throw new PipelineApiError("ASSET_IMAGE_REVIEW_FAILED", `「${target.title}」现有候选审核未通过：${reason}`);
+          recordAssetImageFailure(current,target.id,existingCandidate.id,review);
+          return;
         }
         await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/approve`, { assetId: existingCandidate.id });
         phases[target.id] = "done";
-        updatePipeline(row, { state: { ...clearActiveState(row, state), assetPhases: phases }, message: `已自动批准现有候选：${target.title}` });
+        updatePipeline(current, { state: { ...resolvedAssetPreparationState(current,clearActiveState(current,pipelineState(current)),target.id), assetPhases: phases }, message: `已自动批准现有候选：${target.title}` });
         return;
       }
       updatePipeline(row, { state: { ...state, activeAction: "asset-image", activeTargetId: target.id }, message: `正在生成资产候选：${target.title}` });
+      if(assetGenerationJobs(target.id,row.parent_pipeline_id??row.id,row.run_id).length>=MAX_ASSET_GENERATIONS_PER_RUN)
+        throw new PipelineApiError("ASSET_IMAGE_BUDGET_EXHAUSTED",`「${target.title}」本轮候选生成预算已用完；原任务和审核记录保留，需要人工决定追加预算或提供新候选`,false);
       const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/asset-items/${target.id}/generate`, {
         profileId: config.imageProfileId,
       });
@@ -3249,13 +3497,14 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
     if (imageReview.status === "fail") {
       const reason = [imageReview.feedback, ...imageReview.issues].filter(Boolean).join("；") || "自动审核未通过";
       await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/reject`, { assetId, reason });
-      throw new PipelineApiError("ASSET_IMAGE_REVIEW_FAILED", `「${target.title}」自动审核未通过：${reason}`);
+      recordAssetImageFailure(current,target.id,assetId,imageReview);
+      return;
     }
     await apiCall(baseUrl, "POST", `/api/asset-items/${target.id}/approve`, { assetId });
     phases[target.id] = "done";
     updatePipeline(row, {
       activeJobId: null,
-      state: { ...clearActiveState(row, state), assetPhases: phases },
+      state: { ...resolvedAssetPreparationState(current,clearActiveState(current,pipelineState(current)),target.id), assetPhases: phases },
       message: imageReview.status === "skipped"
         ? `已生成并自动批准资产：${target.title}；图片 AI 审核已跳过（${imageReview.skippedReason ?? "审核组合不支持图片"}）`
         : `已生成并通过自动审核资产：${target.title}`,
@@ -6436,10 +6685,12 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
       const issue = planRecoveryIssue({ key: issueKey, runId: latest.run_id,
         inputVersion: state.assetDiscovery?.input.inputSignature ?? (state.activeRecoveryKey === issueKey && previousIssue ? previousIssue.inputVersion
           : latest.active_job_id ?? `${targetId}:${latest.stage}`), code, message, retryable }, previousIssue);
-      updatePipeline(latest, { status: "running",
+      const assetTechnicalExhausted=latest.stage==="prepare-assets" && issue.attempts.technical>=3;
+      if(assetTechnicalExhausted){issue.status="needs_decision";issue.nextCheckAt=undefined;}
+      updatePipeline(latest, { status: state.independentAssetPreparation || assetTechnicalExhausted?"attention":"running",
         state: { ...state, activeRecoveryKey: issueKey, recoveryIssues: { ...state.recoveryIssues, [issueKey]: issue } },
-        message: `${label} 技术异常，${code === "VIDEO_RESULT_SELECTION_FAILED" ? "原视频保留" : "原候选与检查点保留"}；${issue.attempts.technical >= 3 ? "快速恢复预算已用完，转低频等待服务恢复" : "退避后继续原步骤"}，不重复付费生成：${message}`,
-        error: null });
+        message: `${label} 技术异常，${code === "VIDEO_RESULT_SELECTION_FAILED" ? "原视频保留" : "原候选与检查点保留"}；${assetTechnicalExhausted?"3 次尝试仍未恢复，暂停该节点；请修复服务后续跑，或提供新的原候选/已批准设定供自动核对接续":issue.attempts.technical >= 3 ? "快速恢复预算已用完，转低频等待服务恢复" : "退避后继续原步骤"}，不重复付费生成：${message}`,
+        error: state.independentAssetPreparation || assetTechnicalExhausted?{code,message}:null });
       return { did: true, pipelineId: latest.id, detail: `review-original ${issue.attempts.technical}: ${code}` };
     }
 
@@ -6490,6 +6741,10 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     if (targetId && contentRetry && nextAttempts <= MAX_TARGET_RETRIES) {
       const nextState = clearActiveState(latest, {
         ...state,
+        ...(code==="ASSET_IMAGE_REVIEW_FAILED" ? {
+          assetPhases:{...state.assetPhases,[targetId]:"brief"},
+          assetBriefFeedback:{...state.assetBriefFeedback,[targetId]:state.assetImageReviews?.[targetId]?.feedback??message},
+        }:{}),
         retryAttempts: {
           ...(state.retryAttempts ?? {}),
           [key]: {
@@ -6514,10 +6769,10 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     }
 
     if (targetId && latest.stage === "prepare-assets" && code !== "PIPELINE_JOB_CANCELLED") {
-      updatePipeline(latest, { status: "attention", activeJobId: null, state: clearActiveState(latest, state),
-        message: `「${label}」资产准备连续失败，已停止重试并保留成果；不会跳过缺失资产进入生图：${message}`,
-        error: { code: "ASSET_PREPARATION_EXHAUSTED", message } });
-      return { did: true, pipelineId: latest.id, detail: `asset preparation exhausted: ${code}` };
+      updatePipeline(latest, { status: "attention", state,
+        message: `「${label}」资产准备停在原检查点，保留原任务和具体原因；新批准设定/候选出现后自动核对接续：${message}`,
+        error: { code, message } });
+      return { did: true, pipelineId: latest.id, detail: `asset preparation blocked: ${code}` };
     }
     const stageAttempts = (state.stageRetryAttempts?.[latest.stage] ?? 0) + 1;
     if (!targetId && contentRetry && stageAttempts <= MAX_TARGET_RETRIES) {
@@ -6912,6 +7167,8 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   await reconnectStrategyContext(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
+  await reconnectAssetPreparationBranches(yieldIfBusy);
+  await reconnectFailedVideoKeyframes(yieldIfBusy);
   await reconcileScopedDependencyResolutions(yieldIfBusy);
   await reconcilePassedKeyframeSelections(yieldIfBusy);
   // A changed real dependency may unblock automation; explicit pause/cancel never does.
@@ -6995,8 +7252,10 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
     if (active >= pipelineLaneLimit(lane)) continue;
     if (row.scope_shot_id && row.stage === "prepare-assets") {
       const state = pipelineState(row);
-      const pending = uniqueReferencedItems(row.episode_id, new Set([row.scope_shot_id])).filter((item) => !approvedAssetItemReady(item));
-      const itemId = row.active_job_id && state.activeTargetId ? state.activeTargetId : pending[0]?.id;
+      const roots=state.independentAssetPreparation?[getAssetItem(state.independentAssetPreparation.itemId)].filter((item):item is NonNullable<typeof item>=>Boolean(item))
+        :uniqueReferencedItems(row.episode_id,new Set([row.scope_shot_id]));
+      const pending=assetPreparationOrder(roots).items.filter(item=>!approvedAssetItemReady(item));
+      const itemId = row.active_job_id && state.activeTargetId && getAssetItem(state.activeTargetId) ? state.activeTargetId : pending[0]?.id;
       if (itemId) {
         const owner = pipelineAssetWorkOwners.get(itemId) ?? persistedAssetOwners.get(itemId);
         if (owner && owner !== row.id) continue;

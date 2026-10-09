@@ -2847,11 +2847,14 @@ api.post("/asset-items/:id/approve", async (c) => {
 
 api.post("/asset-items/:id/reject", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { assetId?: string; reason?: string };
+  const owner=currentJobBusinessOwner();
   const result = addRejection({
     targetType: "asset-item",
     targetId: c.req.param("id"),
     assetId: body.assetId,
     reason: body.reason ?? "",
+    actor:owner?"episode-automation":"local-user",
+    detail:owner?{pipelineOwner:owner}:undefined,
   });
   if (!result.ok) return fail(c as never, 400, "REASON_REQUIRED", result.error);
   return c.json({ ok: true, rejection: result.rejection }, 201);

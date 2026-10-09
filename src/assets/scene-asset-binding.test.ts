@@ -24,6 +24,28 @@ const { shotSchedulingDependencies } = await import("../pipeline/scheduling-depe
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
+test("两个独立出场核验保留各自回执；后一个通过不能抹去前一个，通过记录不能跨改稿复用",()=>{
+  const drama=createDrama({title:"独立资产出场"}),episode=createEpisode({dramaId:drama.id,code:"E09",title:"纸页与书架"});
+  const quote="书架里的暗格被打开，旧布包里的信纸放在桌上。";
+  const shot=createShot({episodeId:episode.id,code:"SH003",title:"暗格",prompt:quote,specJson:toJson({firstFrame:quote,lastFrame:quote})});
+  const items=["暗格书架","侯府密报"].map((name,i)=>createAssetItem({dramaId:drama.id,kind:"prop",entityCode:`P${i}`,entityName:name,itemType:"prop-master",title:name}));
+  for(const item of items)addShotAssetRef({shotId:shot.id,itemId:item.id});
+  const ids:string[]=[];
+  for(const item of items){
+    const input=assetDiscoveryInput(shot.id,"独立出场核验","mounted",undefined,false,[item.id]);
+    const proposal=parseAssetDiscovery(toJson({decision:"covered",reason:"只核验当前挂载",entities:[{kind:"prop",name:item.entityName,quote,
+      visual:"原物件形制",reason:"本镜中可见"}],corrections:[],bindings:[]}),input,true);
+    const created=createJob({capability:"text",targetType:"shot",targetId:shot.id,profileId:"text-codex-local",request:mountedEvidenceAuditRequest(input,proposal)});assert.ok(created.ok);
+    run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"text",text:toJson({approved:true,reason:"局部实体已核验",
+      checks:[{kind:"prop",name:item.entityName,valid:true,evidence:quote}]})}),created.job.id);
+    recordMountedStoryEvidence(input,proposal,created.job.id);ids.push(created.job.id);
+  }
+  for(const item of items)assert.equal(mountedPropIntroductionApproved(shot.id,item.id),true);
+  for(const id of ids)assert.ok(mountedStoryEvidenceDependencies(shot.id).includes(`row:jobs:${id}`));
+  updateShot(shot.id,{specJson:toJson({...JSON.parse(getShot(shot.id)!.specJson),firstFrame:"书架已换，纸页来源不明。"})});
+  for(const item of items)assert.equal(mountedPropIntroductionApproved(shot.id,item.id),false);
+});
+
 function fixture(kind: "location" | "character" | "prop" = "location") {
   const drama = createDrama({ title: "同场景局部命名" }), episode = createEpisode({ dramaId: drama.id, code: "E34", title: "空地对峙" });
   const name = kind === "location" ? "人群让出的空地" : kind === "character" ? "病人" : "侯府密报";

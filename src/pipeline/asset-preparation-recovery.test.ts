@@ -141,7 +141,7 @@ test("明确不可重试的资产故障保留原错误，不跳过草稿或恢�
   assert.equal(getEpisodePipeline(f.episode.id)?.status, "attention");
 });
 
-test("资产桥接503缺少可重试标记时持续低频恢复，服务恢复后接回原设定，不误报内容耗尽",async()=>{
+test("资产桥接503缺少标记仍按技术故障有限恢复；三次后暂停，新批准设定接续但不重置次数",async()=>{
   const f=fixture();let calls=0;
   await mocked(async()=>{calls++;return Response.json({ok:false,error:{code:"LOCAL_BRIDGE_STARTING",message:"服务暂不可用"}},{status:503});},async()=>{
     for(let i=0;i<4;i++){
@@ -153,14 +153,15 @@ test("资产桥接503缺少可重试标记时持续低频恢复，服务恢复�
   });
   const child=get<{id:string;status:string;state_json:string}>("SELECT id,status,state_json FROM episode_shot_pipelines WHERE episode_id=?",f.episode.id)!;
   const state=JSON.parse(child.state_json),issue=state.recoveryIssues[state.activeRecoveryKey];
-  assert.equal(child.status,"running");assert.equal(issue.status,"waiting_provider");
-  assert.equal(issue.attempts.technical,4);assert.equal(issue.attempts.content,0);assert.equal(issue.attempts.paid,0);
-  assert.equal(calls,4);assert.equal(getEpisodePipeline(f.episode.id)?.error,null);
-  await mocked(async()=>{throw new Error("冷却期间不得忙轮询");},async()=>{await step();});
-  issue.nextCheckAt="2000-01-01T00:00:00Z";run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?",toJson(state),child.id);
-  await mocked(async url=>{assert.ok(url.endsWith(`/asset-items/${f.item.id}/design-brief`));
-    return Response.json({ok:true,mode:"immediate",result:{prompt:"缓冲带由旧纤维、泡沫和软塑料铺成宽长减震层，沿中线平贴地面，保持原形制。"}});},async()=>{await step();});
+  assert.equal(child.status,"attention");assert.equal(issue.status,"needs_decision");
+  assert.equal(issue.attempts.technical,3);assert.equal(issue.attempts.content,0);assert.equal(issue.attempts.paid,0);
+  assert.equal(calls,3);assert.equal(getEpisodePipeline(f.episode.id)?.error?.code,issue.code);
+  await mocked(async()=>{throw new Error("耗尽后不得无限调用");},async()=>{await step();});
+  approveAssetDesignBrief(f.item.id,{prompt:"缓冲带由旧纤维、泡沫和软塑料铺成宽长减震层，沿中线平贴地面，保持原形制。"});
+  await mocked(async url=>{assert.ok(url.endsWith(`/asset-items/${f.item.id}/generate`));
+    return Response.json({ok:true,job:{id:"job_new_approved_input"}});},async()=>{await step();});
   assert.equal(getEpisodePipeline(f.episode.id)?.status,"running");
+  assert.equal(JSON.parse(get<{state_json:string}>("SELECT state_json FROM episode_shot_pipelines WHERE id=?",child.id)!.state_json).recoveryIssues[state.activeRecoveryKey].attempts.technical,3);
   assert.equal(JSON.parse(getAssetItem(f.item.id)!.specJson).assetPreparationWorkflow.status,"brief-approved");
   assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='image'",f.item.id)!.n,0);
   pauseEpisodePipeline(f.episode.id);
@@ -219,7 +220,7 @@ test("现有候选被驳回或正式版被人工撤下时，不自动重新批�
       return Response.json({ ok: false, error: { code: "TEST_CHANNEL_DISABLED", message: "测试不生图" } }, { status: 503 });
     }, async () => { await step(); });
     assert.equal(calls.length, 1);
-    assert.ok(calls[0]!.endsWith(`/asset-items/${f.item.id}/generate`), calls[0]);
+    assert.ok(calls[0]!.endsWith(`/asset-items/${f.item.id}/design-brief`), calls[0]);
     assert.notEqual(getAssetItem(f.item.id)?.status, "approved");
     pauseEpisodePipeline(f.episode.id);
   }
