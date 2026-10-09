@@ -153,6 +153,7 @@ run(process.execPath, [
   "src/providers/adapters/jimeng-generation-identity.test.ts",
   "tools/jimeng/scripts/generation-identity.test.mjs",
   "tools/jimeng/scripts/result-collection.test.mjs",
+  "tools/jimeng/scripts/renamed-conversation-recovery.test.mjs",
   "tools/jimeng/scripts/task-conversation.test.mjs",
   "tools/jimeng/scripts/reference-upload.test.mjs",
   "tools/jimeng/scripts/submission-context.test.mjs",
