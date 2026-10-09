@@ -12,6 +12,8 @@ process.env.KERNEL_DISTRIBUTION_POSTERS_DIR=join(dir,"posters");
 for(const name of ["KERNEL_BACKGROUND_AUTOMATION_ENABLED","KERNEL_DISTRIBUTION_AUTOMATION_ENABLED","KERNEL_JIMENG_AUTO_TAKEOVER"]) process.env[name]="0";
 const {db,get,run,toJson,nowIso}=await import("../db.ts");
 const {api}=await import("../api.ts");
+const {createAssemblyFromEpisode}=await import("./assembly.ts");
+const {defaultBgmVolumeDb}=await import("./bgm-preferences.ts");
 const {FFMPEG_EXECUTABLE,FFPROBE_EXECUTABLE}=await import("../system-tools.ts");
 const {BGM_DIR,assemblyBgmInfo,assemblyBgmPath,uploadAssemblyBgm}=await import("./feature-bgm.ts");
 const {findRecapPoster}=await import("./recap-poster.ts");
@@ -46,6 +48,43 @@ const edl=toJson({version:1,clips:[]});
 for(const id of ["asm_bgm","asm_other"]) run("INSERT INTO assemblies(id,episode_id,title,edl_json,canvas_width,canvas_height,fps,created_at,updated_at) VALUES(?,?,?, ?,96,128,12,?,?)",
   id,id==="asm_bgm"?"ep_b2":"ep_o1","音频测试总装",edl,stamp,stamp);
 after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
+
+test("BGM 初始音量为 -15 dB；最后一次调节持久保存，人工与自动新总装跨剧沿用",async()=>{
+  assert.equal(defaultBgmVolumeDb(),-15);
+  const options=async(id:string)=>(await (await api.request(`/assemblies/${id}/recaps`)).json()) as {bgmVolumeDb:number};
+  const patch=async(body:object,id="asm_bgm")=>api.request(`/assemblies/${id}/recap-options`,{
+    method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify(body),
+  });
+  assert.equal((await options("asm_bgm")).bgmVolumeDb,-15);
+  const first=await createAssemblyFromEpisode("ep_b1");
+  assert.ok(first.ok);if(!first.ok)return;
+  assert.equal((await options(first.assembly.id)).bgmVolumeDb,-15);
+  assert.equal((await patch({bgmVolumeDb:-18})).status,200);
+  assert.equal((await patch({bgmVolumeDb:-12})).status,200);
+  assert.equal((await options("asm_bgm")).bgmVolumeDb,-12);
+  assert.equal(defaultBgmVolumeDb(),-12);
+  assert.equal((await patch({includeBgm:true,bgmDucking:false})).status,200);
+  assert.equal(defaultBgmVolumeDb(),-12,"其他选项不应改写记住的音量");
+  const manualResponse=await api.request("/assemblies",{method:"POST",headers:{"content-type":"application/json"},body:'{"episodeId":"ep_b3"}'});
+  assert.equal(manualResponse.status,201);
+  const manual=await manualResponse.json() as {assembly:{id:string}};
+  assert.equal((await options(manual.assembly.id)).bgmVolumeDb,-12);
+  const automatic=await createAssemblyFromEpisode("ep_o3");
+  assert.ok(automatic.ok);if(!automatic.ok)return;
+  assert.equal((await options(automatic.assembly.id)).bgmVolumeDb,-12);
+  assert.equal((await options(first.assembly.id)).bgmVolumeDb,-15,"已有总装保留原音量");
+  assert.equal((await createAssemblyFromEpisode("ep_b1")).ok,true);
+  assert.equal((await options(first.assembly.id)).bgmVolumeDb,-15,"重入自动总装不改写既有设置");
+  assert.equal((await patch({bgmVolumeDb:"invalid"})).status,400);
+  assert.equal((await patch({bgmVolumeDb:-2},"missing")).status,404);
+  assert.equal(defaultBgmVolumeDb(),-12,"未接受的修改不能改变默认音量");
+  const restarted=spawnSync(process.execPath,["--disable-warning=ExperimentalWarning","--input-type=module","-e",
+    `const {defaultBgmVolumeDb}=await import(${JSON.stringify(new URL("./bgm-preferences.ts",import.meta.url).href)});console.log(defaultBgmVolumeDb());`],
+    {encoding:"utf8",windowsHide:true,timeout:30_000,env:{...process.env}});
+  assert.equal(restarted.status,0,restarted.stderr);
+  assert.equal(restarted.stdout.trim(),"-12","独立新进程必须读取已保存的最近值");
+  assert.equal((await patch({includeBgm:false,bgmDucking:true})).status,200);
+});
 
 test("同集号、同标题跨项目海报不能误用；前情与预告四宫图只属于各自源集",()=>{
   const wrong=join(process.env.KERNEL_DISTRIBUTION_POSTERS_DIR!,"流放垃圾星_E01_第一集_3x4.png");
@@ -135,8 +174,10 @@ test("真实 API 上传与试听可用；在途渲染禁止更改 BGM",async()=>
   assert.equal(preview.status,200);assert.equal((await preview.arrayBuffer()).byteLength,tone().length);
   run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,status,created_at,updated_at) VALUES('str_busy','asm_bgm','running',?,?)",stamp,stamp);
   await assert.rejects(uploadAssemblyBgm("asm_bgm",new File([tone()],"禁止替换.wav")),/正在排队或合成/);
-  const response=await api.request("/assemblies/asm_bgm/recap-options",{method:"PATCH",headers:{"content-type":"application/json"},body:'{"bgmMode":"default"}'});
+  const remembered=defaultBgmVolumeDb();
+  const response=await api.request("/assemblies/asm_bgm/recap-options",{method:"PATCH",headers:{"content-type":"application/json"},body:'{"bgmMode":"default","bgmVolumeDb":-3}'});
   assert.equal(response.status,409);
+  assert.equal(defaultBgmVolumeDb(),remembered,"在途合成拒绝的修改不能覆盖默认音量");
   run("DELETE FROM assembly_subtitle_tracks WHERE id='str_busy'");
 });
 test("真实字幕成片使用自选 BGM，关闭 ducking 时也无 FFmpeg 悬空标签；片头片尾仍可拼接",async()=>{

@@ -17,6 +17,7 @@ import { assemblyDeliveryMode, episodeUsesSampleVideo } from "./upscale-state.ts
 import { concatFileEntry, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
+import { defaultBgmVolumeDb } from "./bgm-preferences.ts";
 
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -346,10 +347,10 @@ export async function createAssemblyFromEpisode(episodeId: string) {
   const title = `${drama?.title ?? "漫剧"} · ${episode.code} ${episode.title}`;
   run(
     `INSERT INTO assemblies
-       (id, episode_id, title, status, canvas_width, canvas_height, fps, edl_json, qc_json, created_at, updated_at)
-     VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, '{}', ?, ?)`,
+       (id, episode_id, title, status, canvas_width, canvas_height, fps, edl_json, qc_json, bgm_volume_db, created_at, updated_at)
+     VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, '{}', ?, ?, ?)`,
     id, episodeId, title, canvas.width, canvas.height, canvas.fps,
-    toJson({ version: 1, clips, excludedShotIds: [] } satisfies AssemblyEdl), now, now,
+    toJson({ version: 1, clips, excludedShotIds: [] } satisfies AssemblyEdl), defaultBgmVolumeDb(), now, now,
   );
   if (episodeUsesSampleVideo(episodeId)) run("UPDATE assemblies SET delivery_mode='upscale',include_bgm=1,include_recap=1,include_preview=1 WHERE id=?", id);
   await runQc(id);

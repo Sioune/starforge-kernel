@@ -9,6 +9,7 @@ import { installInputRevision, installPendingAuditIndex } from "./performance/in
 import { installCostRevision } from "./performance/cost-revision.ts";
 import { installAssetNavigationRevision } from "./performance/asset-navigation-revision.ts";
 import { installClosedWaitRevision } from "./performance/closed-wait-revision.ts";
+import { DEFAULT_BGM_VOLUME_DB } from "./shared/bgm-volume.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -382,7 +383,7 @@ ensureColumn("assemblies", "delivery_mode", "delivery_mode TEXT NOT NULL DEFAULT
 ensureColumn("assemblies", "upscale_json", "upscale_json TEXT NOT NULL DEFAULT '{}'");
 ensureColumn("assemblies", "include_preview", "include_preview INTEGER NOT NULL DEFAULT 0");
 ensureColumn("assemblies", "include_bgm", "include_bgm INTEGER NOT NULL DEFAULT 0");
-ensureColumn("assemblies", "bgm_volume_db", "bgm_volume_db REAL NOT NULL DEFAULT -20");
+ensureColumn("assemblies", "bgm_volume_db", `bgm_volume_db REAL NOT NULL DEFAULT ${DEFAULT_BGM_VOLUME_DB}`);
 ensureColumn("assemblies", "bgm_ducking", "bgm_ducking INTEGER NOT NULL DEFAULT 1");
 ensureColumn("assemblies", "bgm_mode", "bgm_mode TEXT NOT NULL DEFAULT 'default'");
 ensureColumn("assemblies", "bgm_custom_path", "bgm_custom_path TEXT");

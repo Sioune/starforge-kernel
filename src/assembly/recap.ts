@@ -5,6 +5,7 @@ import { all, DATA_DIR, fromJson, get, newId, nowIso, projectAssetDir, run, toJs
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { findRecapPoster } from "./recap-poster.ts";
 import { BGM_DIR, assemblyBgmPath } from "./feature-bgm.ts";
+import { DEFAULT_BGM_VOLUME_DB } from "../shared/bgm-volume.ts";
 import { recapTemplate, type RecapTemplate, type RecapTemplateId } from "../shared/recap-template.ts";
 import { dramaRecapTemplate } from "./recap-template.ts";
 import { recapPackagingFilters } from "./recap-template-render.ts";
@@ -500,7 +501,7 @@ export function resolveMergeInputs(assemblyId: string, episodeId: string, episod
     lead: phase !== "feature" && options?.include_recap ? segment("recap") : null,
     tail: phase !== "feature" && options?.include_preview ? segment("preview") : null,
     bgmPath,
-    bgmVolumeDb: Number.isFinite(options?.bgm_volume_db) ? Number(options!.bgm_volume_db) : -20,
+    bgmVolumeDb: Number.isFinite(options?.bgm_volume_db) ? Number(options!.bgm_volume_db) : DEFAULT_BGM_VOLUME_DB,
     bgmDucking: options ? Boolean(options.bgm_ducking) : true,
     bgmFadeInSec: 0.8,
     bgmFadeOutSec: 1.5,

@@ -9,6 +9,7 @@ import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automat
 import { hasAssemblyQcReport } from "../../src/shared/assembly-qc.ts";
 import { resolveAssemblyAdviceClip, resolveAssemblyAdviceTrim } from "../../src/shared/assembly-advice.ts";
 import { RECAP_TEMPLATES, recapTemplate, type RecapTemplateId } from "../../src/shared/recap-template.ts";
+import { DEFAULT_BGM_VOLUME_DB } from "../../src/shared/bgm-volume.ts";
 
 function statusLabel(status: string): string {
   return {
@@ -370,7 +371,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   recapAssemblyRef.current = assemblyId;
   const [recapTemplateId, setRecapTemplateId] = useState<RecapTemplateId>("original");
   const [recapTemplateBusy, setRecapTemplateBusy] = useState(false);
-  const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false, includeBgm: false, bgmVolumeDb: -20, bgmDucking: true, bgmMode: "default" as "default" | "custom" });
+  const [recapOptions, setRecapOptions] = useState({ includeRecap: false, includePreview: false, includeBgm: false, bgmVolumeDb: DEFAULT_BGM_VOLUME_DB, bgmDucking: true, bgmMode: "default" as "default" | "custom" });
   const [bgmInfo, setBgmInfo] = useState<AssemblyBgmInfo | null>(null);
   const [bgmBusy, setBgmBusy] = useState(false);
   const [recapBusy, setRecapBusy] = useState("");
@@ -1935,7 +1936,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
               onChange={e => { const file=e.target.files?.[0]; e.target.value=""; if(file) void uploadBgm(file); }} />
           </label>}
           <label className="assembly-recap-toggle">音量
-            <input type="range" min={-40} max={0} step={1} value={recapOptions.bgmVolumeDb} disabled={!recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ bgmVolumeDb: Number(e.target.value) })} />
+            <input aria-label="BGM 音量" type="range" min={-40} max={0} step={1} value={recapOptions.bgmVolumeDb} disabled={!recapOptions.includeBgm} onChange={(e) => void toggleRecapOption({ bgmVolumeDb: Number(e.target.value) })} />
             <span>{recapOptions.bgmVolumeDb} dB</span>
           </label>
           <label className="assembly-recap-toggle">
@@ -1945,6 +1946,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
           <span className="hint">{recapOptions.bgmMode === "custom"
             ? `自选文件：${bgmInfo?.customFileName ?? "尚未上传"}；不会自动回退到默认 BGM`
             : `默认文件：${bgmInfo?.defaultFileName ?? (bgmInfo?.expectedDefaultName ?? "BGM1/BGM2") + "（缺失）"}；单数集用 BGM1、双数集用 BGM2`}</span>
+          <span className="hint">音量调整后自动记住，新建总装会沿用最近设置。</span>
           <span className="hint">默认 BGM 文件夹：{bgmInfo?.defaultDirectory ?? "加载中…"}</span>
           <span className="hint">MP3 / WAV / M4A / AAC / OGG / FLAC，最大 100MB；自动循环到正片长度并淡出，前情回顾与下集预告保留各自配乐。</span>
           {(recapOptions.bgmMode === "custom" ? bgmInfo?.customAvailable : bgmInfo?.defaultFileName) &&
