@@ -6,6 +6,7 @@ import { confirmedAssetStory } from "./scene-asset-binding.ts";
 import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
 import { assetDiscoveryInput, assetDiscoveryReceiptInput, parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryReport } from "./runtime-asset-discovery.ts";
 import { assetOutputBaseRequest } from "./asset-discovery-output-repair.ts";
+import { currentHumanEntityDecisions } from "./human-entity-decisions.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { sceneAssetContext, sceneBindingDependencies, sceneVisibleQuote, type SceneAssetContext } from "./scene-asset-binding.ts";
 
@@ -94,9 +95,12 @@ function approvedItemIds(shotId: string, approval: Approval): Set<string> {
   if (Number(request.options?.mountedEvidenceAuditVersion) >= 3 && approval.input.scene
     && sceneAssetContext(shotId)?.signature !== approval.input.scene.signature)
     throw new Error("邻镜确认剧情或实际挂载已变化，旧跨镜出场核验不得继续使用");
-  if (request.options?.mountedEvidenceAuditVersion === 4
+  if (Number(request.options?.mountedEvidenceAuditVersion) >= 4
     && mountedStoryHistory(shotId)?.signature !== approval.input.mountedHistory?.signature)
     throw new Error("同场景前序证据已变化，旧出场核验不得继续使用");
+  if (request.options?.mountedEvidenceAuditVersion === 5
+    && JSON.stringify(currentHumanEntityDecisions(shotId)) !== JSON.stringify(approval.input.humanIdentity))
+    throw new Error("本镜身份决定已变化，旧出场核验不得继续使用");
   return new Set(approval.proposal.entities.filter(entity => entity.kind === "prop")
     .flatMap(entity => approval.input.mounted?.filter(item => item.kind === entity.kind && item.name === entity.name)
       .map(item => item.itemId) ?? []));

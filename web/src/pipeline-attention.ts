@@ -1,5 +1,5 @@
 import type { PipelineExecutionItem } from "./api.ts";
-export type PipelineAttention = { id: string; target: string; message: string; reason: string; href: string };
+export type PipelineAttention = { id: string; target: string; message: string; reason: string; href: string; actionLabel?: string };
 /** Read durable checkpoints, including those blocked before a failed Job exists. */
 export function pipelineAttentionNotices(pipelines: PipelineExecutionItem[]): PipelineAttention[] {
   return pipelines.flatMap(parent => {
@@ -9,7 +9,8 @@ export function pipelineAttentionNotices(pipelines: PipelineExecutionItem[]): Pi
     return targets.map(target => ({
       id: `${target.id}:${target.updatedAt}:${target.error!.code}`,
       target: `${parent.dramaTitle} · ${parent.episodeCode}${"shotCode" in target ? ` · ${target.shotCode}` : ""}`,
-      message: target.message,
+      message: target.error!.code === "ASSET_DISCOVERY_DECISION" ? "本镜原文与所选资产的对应关系需要确认，打开镜头即可处理。" : target.message,
+      ...(target.error!.code === "ASSET_DISCOVERY_DECISION" ? { actionLabel: "处理实体对应" } : {}),
       reason: target.error!.message,
       href: "shotId" in target && target.shotId ? `#/shot/${target.shotId}` : `#/episode/${parent.episodeId}`,
     }));

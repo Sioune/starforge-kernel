@@ -1,5 +1,6 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { startPolling } from "./polling.ts";
+import { IdentityDecisionCard } from "./identity-decision-card.tsx";
 import { createDraftReadFence } from "./draft-read-fence.ts";
 import { type AssetListItem } from "./api.ts";
 import { api, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
@@ -94,6 +95,7 @@ export function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void 
 
   return (
     <div style={{ marginTop: 8, paddingLeft: 10, borderLeft: "2px solid var(--line)" }}>
+      <IdentityDecisionCard key={shot.id} episodeId={shot.episodeId} shotId={shot.id} onChanged={onSaved} />
       {spec ? (
         <>
           {spec.logline && (
@@ -824,6 +826,9 @@ export function EpisodePipelinePanel({ episodeId, onChanged, shots: episodeShots
             <span className="mono">{Math.round(pipeline.progress * 100)}%</span>
           </div>
           <p>{pipeline.message}</p>
+          {pipeline.shotCheckpoints?.filter(node => node.status === "attention" && node.error?.code === "ASSET_DISCOVERY_DECISION")
+            .map(node => <IdentityDecisionCard key={node.id} episodeId={episodeId} shotId={node.shotId}
+              refreshKey={node.updatedAt} onChanged={() => { pipelineResult.reload(); onChanged(); }} />)}
           {Boolean(pipeline.shotCheckpoints?.length) && <details className="pipeline-resume-audit">
             <summary>逐镜推进 · {pipeline.shotCheckpoints!.length} 镜（无依赖镜头独立继续）</summary>
             {pipeline.shotCheckpoints!.map(node => <div key={node.id} className="pipeline-lane-card">

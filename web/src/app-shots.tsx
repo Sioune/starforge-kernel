@@ -3,6 +3,7 @@ import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts
 import { resumePromptResult } from "./prompt-result-tracking.ts";
 import { keyframeSelectionState } from "./keyframe-selection-state.ts";
 import { startPolling } from "./polling.ts";
+import { IdentityDecisionCard } from "./identity-decision-card.tsx";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -1148,6 +1149,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       ]} />
       <h1>{data?.shot.code} {data?.shot.title}</h1>
       <p className="sub">分镜 #{data?.shot.ord} · 建议时长 {(data?.shot.durationMs ?? 0) / 1000} 秒</p>
+      {data?.shot && <IdentityDecisionCard key={shotId} episodeId={data.shot.episodeId} shotId={shotId} onChanged={reload} />}
       <ErrorLine text={error} />
       <ErrorLine text={promptError} />
 

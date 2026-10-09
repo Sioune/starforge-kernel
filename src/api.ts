@@ -114,6 +114,8 @@ import {
   VIDEO_CHARACTER_DUPLICATION_NEGATIVE,
 } from "./shots/reference-plan.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
+import { getShotIdentityDecision, resolveShotIdentityDecision } from "./pipeline/identity-decisions.ts";
+import type { IdentityDecisionSubmission } from "./assets/human-entity-decisions.ts";
 import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, KeyframeManualReviewError,
   listKeyframeManualReviews, reviewKeyframeManually, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
 import { applyPropRemoval, inspectPropContinuity, planPropRemoval, propAssetPreparationIssue, propIntroductionIssues, propContinuityLedger, propContinuityApproval, setPropContinuityApproval, recordPreferredPropState, type PropPanel, type PropState } from "./shots/prop-continuity.ts";
@@ -926,6 +928,18 @@ api.post("/episodes/:id/pipeline/resume", async (c) => {
       || coded.code === "DIRECTOR_ADVICE_PENDING" || coded.code === "PIPELINE_CHECKPOINT_BUSY"
       || coded.code === "PIPELINE_UPSTREAM_CHANGED_WITH_ACTIVE_JOB";
     return fail(c as never, conflict ? 409 : 400, coded.code ?? "PIPELINE_RESUME_FAILED", coded.message || String(error));
+  }
+});
+
+api.get("/episodes/:id/pipeline/shots/:shotId/identity-decision", (c) => {
+  return c.json({ ok: true, decision: getShotIdentityDecision(c.req.param("id"), c.req.param("shotId")) });
+});
+api.post("/episodes/:id/pipeline/shots/:shotId/identity-decision", async (c) => {
+  const body = await c.req.json().catch(() => null);
+  try { return c.json({ ok: true, ...resolveShotIdentityDecision(c.req.param("id"), c.req.param("shotId"), body as IdentityDecisionSubmission) }, 202); }
+  catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 409, coded.code ?? "IDENTITY_DECISION_FAILED", coded.message || String(error));
   }
 });
 

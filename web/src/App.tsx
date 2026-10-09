@@ -501,16 +501,16 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
 
   return (
     <div className="job-notifier" aria-live="assertive" aria-atomic="false">
-      {unreadAttention.slice(0, 4).map(notice => (
+      {unreadAttention.slice(0, 1).map(notice => (
         <div key={notice.id} className="job-toast failed" role="alert">
           <div className="job-toast-main">
             <div className="job-toast-kicker">自动化需要人工介入 · {unreadAttention.length} 条待处理</div>
             <strong>{notice.target}</strong>
             <div className="job-toast-target">{notice.message}</div>
-            {notice.reason !== notice.message && <div className="job-toast-error">{notice.reason}</div>}
+            {notice.reason !== notice.message && <details className="job-toast-error"><summary>查看原因</summary>{notice.reason}</details>}
           </div>
           <div className="job-toast-actions">
-            <a className="job-toast-action" href={notice.href}>查看并处理</a>
+            <a className="job-toast-action" href={notice.href} onClick={() => dismissAttention(notice.id)}>{notice.actionLabel ?? "查看并处理"}</a>
             <button className="job-toast-close" aria-label="已知晓，关闭提醒" onClick={() => dismissAttention(notice.id)}>×</button>
           </div>
         </div>

@@ -1098,6 +1098,10 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/cancel`),
   resumeEpisodeShotPipeline: (id: string, shotId: string, checkpoint: { runId: string; checkpointId: string; checkpointUpdatedAt: string }) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/resume`, checkpoint),
+  shotIdentityDecision: (id: string, shotId: string) =>
+    call<{ decision: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionCard | null }>("GET", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`),
+  resolveShotIdentityDecision: (id: string, shotId: string, body: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionSubmission) =>
+    call<{ pipeline: EpisodePipeline; receiptId: string; resumed: boolean }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`, body),
   resumeEpisodePipeline: (id: string, config: Partial<Pick<EpisodePipeline["config"],
     "executionMode" | "textProfileId" | "imageProfileId" | "videoProfileId" | "jimengModel">> = {}) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, config),

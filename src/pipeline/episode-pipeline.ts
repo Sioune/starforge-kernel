@@ -2615,7 +2615,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       : needsMountedEvidenceAudit(pending.input, pending.proposal) && !pending.mountedAuditJobId
         ? mountedEvidenceAuditRequest(pending.input, pending.proposal)
       : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!)
-    : assetDiscoveryRequest(pending.input, receiptRequest.options?.assetDiscoveryPolicyVersion === 3 ? 3
+    : assetDiscoveryRequest(pending.input, receiptRequest.options?.assetDiscoveryPolicyVersion === 4 ? 4 : receiptRequest.options?.assetDiscoveryPolicyVersion === 3 ? 3
       : receiptRequest.options?.assetDiscoveryPolicyVersion === 2 ? 2 : 1);
   if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
     || execution.request.options?.taskRole !== expectedRequest.options?.taskRole
@@ -2915,6 +2915,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       // Approval progress may change currentInput's readiness/library status,
       // but the independent receipt belongs to its immutable original request.
       recordMountedStoryEvidence(pending.input, report, execution.job.id);
+    state = resolvedHumanIdentityState(row, state, pending.input, pending.mountedAuditJobId ?? execution.job.id);
     if(state.independentAssetPreparation && pending.input.purpose==="mounted" && pending.proposal)
       state={...state,independentAssetPreparation:{...state.independentAssetPreparation,
         identityAudit:{input:pending.input,report,jobId:execution.job.id}}};
@@ -2963,6 +2964,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
   let result: ReturnType<typeof applyEpisodeMounting>;
   try { result = applyEpisodeMounting(planned.plan); }
   catch (error) { throw new PipelineApiError((error as { code?: string }).code ?? "ASSET_DISCOVERY_APPLY_FAILED", error instanceof Error ? error.message : String(error), false); }
+  state = resolvedHumanIdentityState(row, state, pending.input, pending.mountedAuditJobId ?? execution.job.id);
   const missing = repairableMountedAssets(getShot(shot.id)!);
   if (!missing.length && !result.addedRefs && !result.createdItems && pending.input.purpose !== "inventory")
     throw new PipelineApiError("ASSET_DISCOVERY_NO_CHANGE", "缺口分析未找到未挂载或未就绪实体；不能用重复建库处理已有正式资产的形制问题", false);
@@ -2980,6 +2982,21 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     assetDiscoveryReports: reports }, message: `${shot.code} 已按确认剧情复用/补挂资产，新建 ${result.createdItems} 个草稿、挂载 ${result.addedRefs} 条；尚未生成分镜图片` });
   const current = reloadPipeline(row);
   if (current && missing.length) returnToAssetPreparation(current, getShot(shot.id)!, missing);
+}
+
+function resolvedHumanIdentityState(row: PipelineRow, state: PipelineState, input: AssetDiscoveryInput, auditJobId: string): PipelineState {
+  const receipt = input.humanIdentity, execution = receipt && getJobExecution(auditJobId);
+  const proposal = state.assetDiscovery?.proposal;
+  if (!receipt || receipt.runId !== row.run_id || receipt.checkpointId !== row.id || !execution || !proposal
+    || execution.job.status !== "succeeded" || execution.job.output?.kind !== "text"
+    || execution.request.options?.mountedEvidenceAuditVersion !== 5
+    || !mountedEvidenceAuditReceiptMatches(execution.request, input, proposal)
+    || !parseMountedEvidenceAudit(execution.job.output.text ?? "", input, proposal).approved) return state;
+  return { ...state, recoveryIssues: Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
+    issue.runId === row.run_id && issue.code === "ASSET_DISCOVERY_DECISION" && issue.status !== "resolved"
+      && issue.inputVersion === receipt.originalFailureSignature
+      ? { ...issue, status: "resolved" as const, resolvedAt: nowIso(), resolutionJobId: auditJobId,
+        resolutionEvidence: "original-analysis-recovered" as const, nextCheckAt: undefined } : issue])) };
 }
 
 function reviewWarning(review: AutoReviewResult): string[] {

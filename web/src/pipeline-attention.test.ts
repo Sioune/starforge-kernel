@@ -22,3 +22,12 @@ test("通知确认存储异常或无效不会破坏页面", () => {
   }
   assert.deepEqual(readAttentionAcknowledgements({ getItem: () => { throw new Error("blocked storage"); } }), []);
 });
+test("实体判断提醒给出就地处理入口，保留完整原因供展开查看", () => {
+  const parent = { id: "p", status: "running", dramaTitle: "凤阙九死", episodeId: "e", episodeCode: "E09", checkpoints: [
+    { id: "c", shotId: "s", shotCode: "SH003", status: "attention", message: "冗长状态说明", updatedAt: "fixed",
+      error: { code: "ASSET_DISCOVERY_DECISION", message: "侯府书房与旧布的实体对应存在歧义" } },
+  ] } as PipelineExecutionItem;
+  const notice = pipelineAttentionNotices([parent])[0];
+  assert.equal(notice.actionLabel, "处理实体对应"); assert.equal(notice.href, "#/shot/s");
+  assert.match(notice.message, /打开镜头即可处理/); assert.equal(notice.reason, parent.checkpoints![0].error!.message);
+});
