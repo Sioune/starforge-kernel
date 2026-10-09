@@ -27,6 +27,8 @@ export function readGenerationRecords({ expectedPrompt, boundRecordKey, expected
       handoffKey: record.getAttribute('data-generated-record-handoff-key') || '',
       promptMatch: boundRecordKey ? 'bound-record' : 'exact',
       referenceCount: Number(style.match(/--reference-count:\s*(\d+)/)?.[1] ?? 0), expectedReferenceCount,
+      referenceSources: [...record.querySelectorAll('[class*="record-reference-"] img')]
+        .map(image => image.currentSrc || image.src || '').filter(src => /^https?:/.test(src)),
       videos: [...record.querySelectorAll('video')].map((video, videoIndex) => ({ videoIndex,
         src: video.currentSrc || video.src || '', duration: Number(video.duration || 0), readyState: Number(video.readyState || 0),
       })).filter(video => /^https?:|^blob:/.test(video.src)),
@@ -149,7 +151,8 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
         if (recovering) { deferredLocator = newLocator;if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED'); }
         else await saveHandoff(task, { conversationLocator: newLocator }, persist, isCurrent);
         if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-        await row.click({ timeout: 8000, noWaitAfter: true });
+        const title = row.getByText(freshName, { exact: true });
+        await (await title.count() === 1 ? title : row).click({ timeout: 8000, noWaitAfter: true });
         await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
         openedFreshName = freshName;
         continue;
@@ -163,7 +166,7 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
 
 // Navigating history does not submit anything. Once bound, search only for the
 // same UUID in this worker's account; unrelated prompts can never authorize a take.
-export async function restoreGenerationWorkspace(page, task, { persist, isCurrent, preferredName } = {}) {
+export async function restoreGenerationWorkspace(page, task, { persist, isCurrent, preferredName, verifyRecordReferences } = {}) {
   if (!task.submissionAttempt) throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED: 缺少原提交身份，拒绝猜测会话');
   if (preferredName !== undefined && (!task.boundRecord || typeof preferredName !== 'string' || !preferredName.trim() || preferredName.length > 256))
     throw new Error('JIMENG_RESULT_IDENTITY_REQUIRED: 定向回收必须已有原付费结果编号');
@@ -245,7 +248,8 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
     const beforeName = await readSubmissionWorkspaceName(page);
     // Never keep a list index across a render: the sidebar can reorder/shrink.
     if (isCurrent && !await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-    await row.click({ timeout: 8000, noWaitAfter: true });
+    const title = row.getByText(name, { exact: true });
+    await (await title.count() === 1 ? title : row).click({ timeout: 8000, noWaitAfter: true });
     await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
     if (await readSubmissionWorkspaceName(page) !== name) throw new Error('JIMENG_WORKSPACE_SWITCH_FAILED: 原会话切换未确认');
     if (!task.boundRecord) {
@@ -321,7 +325,10 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   }
   // An unbound submission may only visit its persisted workspace, not discover
   // an arbitrary fresh same-prompt record elsewhere in the account.
-  if (!task.boundRecord) throw new Error('JIMENG_WORKSPACE_NOT_FOUND: 未绑定结果且无法定位已保存的原会话，只回收原任务，不重新生成');
+  if (!task.boundRecord) {
+    if (await recoverRenamedSubmissionWorkspace(page, task, { persist, isCurrent, verifyRecordReferences })) return true;
+    throw new Error('JIMENG_WORKSPACE_NOT_FOUND: 未绑定结果且无法定位已保存的原会话，只回收原任务，不重新生成');
+  }
   // Older packages have no real workspace name. Default is the observed original
   // submission conversation, not the fictional automation session title.
   const defaultResult = await visit('默认创作');
@@ -347,4 +354,75 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   // unrelated conversation. Keep watching the default feed by original UUID.
   if (defaultResult.located) await visit('默认创作');
   return false;
+}
+
+// A platform-generated title can replace the witnessed temporary title before
+// its click completes. Recover only that lost paid handoff: never use prompt
+// equality alone, old conversations, another job's title or partial references.
+export async function recoverRenamedSubmissionWorkspace(page, task, { persist, isCurrent, verifyRecordReferences } = {}) {
+  const locator = task.automation?.conversationLocator, witness = task.automation?.conversationWitness;
+  const attempt = task.submissionAttempt;
+  if (task.boundRecord || !locator || locator.pageUrl || !attempt || !task.submittedAt || !persist || !isCurrent || !verifyRecordReferences
+    || locator.jobId !== task.id || locator.submissionNonce !== attempt.nonce || locator.version !== 1
+    || witness?.version !== 1 || witness.jobId !== task.id || witness.reused !== false
+    || !witness.desiredName?.endsWith(` · ${task.id}`) || !Array.isArray(witness.beforeNames)
+    || !Array.isArray(attempt.workspaceNames) || !Array.isArray(attempt.baselineRecordKeys) || attempt.baselineRecordKeys.length
+    || witness.beforeNames.includes(locator.name) || attempt.workspaceNames.includes(locator.name)
+    || new URL(attempt.pageUrl).searchParams.get('workspace')
+    || !Number.isFinite(Date.parse(locator.observedAt))
+    || Date.parse(locator.observedAt) < Date.parse(task.submittedAt)
+    || Date.parse(locator.observedAt) - Date.parse(task.submittedAt) > 120000) return false;
+  const check = async () => { if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED'); };
+  await check();
+  const prior = new Set([...witness.beforeNames, ...attempt.workspaceNames, '默认创作']);
+  const candidates = (await readSubmissionWorkspaceNames(page)).filter(name => !prior.has(name) && !/ · job_[\w-]+$/u.test(name));
+  if (!candidates.length) return false;
+  if (candidates.length > 4) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS: 新增未绑定会话过多，请核对原任务');
+  const matches = [];
+  const readMatch = async (priorKeys = new Set()) => {
+    const record = selectGenerationRecord(task, await readTaskGenerationRecords(page, task));
+    if (!record || priorKeys.has(record.recordKey) || record.referenceCount !== task.referenceImages.length
+      || record.referenceSources.length !== task.referenceImages.length) return null;
+    const keys = await renderedGenerationKeys(page);
+    if (keys.length !== 1 || keys[0] !== record.recordKey || !await verifyRecordReferences(record)) return null;
+    return record;
+  };
+  for (const name of candidates) {
+    await check();
+    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const row = page.locator('[class*="workspace-row-"]:visible').filter({ hasText: new RegExp(`^\\s*${escaped}\\s*$`, 'u') });
+    if (await row.count() !== 1) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS');
+    const priorKeys = await readSubmissionWorkspaceName(page) === name ? new Set() : new Set(await renderedGenerationKeys(page));
+    const title = row.getByText(name, { exact: true });
+    await (await title.count() === 1 ? title : row).click({ timeout: 8000, noWaitAfter: true });
+    await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
+    const deadline = Date.now() + 8000;
+    do {
+      await check();
+      if (await readSubmissionWorkspaceName(page) !== name) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+      const url = new URL(page.url());
+      if (url.origin !== 'https://jimeng.jianying.com') throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+      const record = await readMatch(priorKeys);
+      if (record && url.searchParams.get('workspace') && url.searchParams.get('workspace') !== '0') {
+        matches.push({ name, url: url.href, record }); break;
+      }
+      const keys = await renderedGenerationKeys(page);
+      if (keys.length && keys.every(key => !priorKeys.has(key))) break;
+      await page.waitForTimeout(250);
+    } while (Date.now() < deadline);
+  }
+  if (matches.length > 1) throw new Error('JIMENG_RESULT_AMBIGUOUS: 多条新增会话符合原提交，不绑定任意结果');
+  if (!matches.length) return false;
+  const match = matches[0];
+  await check();
+  if (page.url() !== match.url) {
+    await page.goto(match.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(1500);
+  }
+  const record = await readMatch();
+  if (!record || record.recordKey !== match.record.recordKey || page.url() !== match.url)
+    throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+  await saveHandoff(task, { boundRecord: { recordKey: record.recordKey, handoffKey: record.handoffKey, submissionNonce: attempt.nonce },
+    conversationLocator: { ...locator, pageUrl: match.url }, workPageFingerprint: match.url }, persist, isCurrent);
+  return true;
 }

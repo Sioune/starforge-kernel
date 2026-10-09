@@ -786,10 +786,10 @@ async function auditReferenceOrder(page, paths, localFingerprints, reader = null
     expectedOrder: paths.map((_, index) => index + 1), order: [], matching: [],
     verifiedAt: new Date().toISOString(),
   };
-  let snapshot = await safeReferenceSnapshot(page);
+  let snapshot = reader ? await reader() : await safeReferenceSnapshot(page);
   if (snapshot === null) {
     await page.waitForTimeout(1_000);
-    snapshot = await safeReferenceSnapshot(page);
+    snapshot = reader ? await reader() : await safeReferenceSnapshot(page);
   }
   if (snapshot === null) throw new Error("页面导航后仍未恢复，无法审计参考图顺序");
   base.receivedCount = snapshot.length;
@@ -1060,6 +1060,15 @@ async function main() {
   };
   const collectionHandoff = {
     preferredName: options.collectionWorkspaceName,
+    verifyRecordReferences: async record => {
+      const paths = task.referenceImages.map(ref => ref.uploadPath || ref.path);
+      const local = await localVisualFingerprints(page, paths);
+      const audit = await auditReferenceOrder(page, paths, local,
+        async () => record.referenceSources.map((src, dataIndex) => ({ src, dataIndex })));
+      console.log(JSON.stringify({ jobId, renamedConversationReferenceAudit: { recordKey: record.recordKey,
+        receivedCount: audit.receivedCount, uniqueCount: audit.uniqueCount, orderVerified: audit.orderVerified, reason: audit.reason } }));
+      return audit.orderVerified && audit.uniqueCount === paths.length && audit.duplicateCount === 0;
+    },
     isCurrent: async () => {
       const current = await getTask(kernelApi, jobId);
       return current.id === task.id && current.submissionAttempt?.nonce === task.submissionAttempt?.nonce
