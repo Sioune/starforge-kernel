@@ -124,7 +124,17 @@ test(`E08 SH007 旧紧邻核验遗漏残信：${outcome}，保留代次、回执
   if (outcome === "invalid-source") run("UPDATE jobs SET status='cancelled' WHERE id=?", f.sourceJobId);
   await step(); let row = checkpoint(f.episode.id);
   if (!["approved", "denied"].includes(outcome)) {
-    assert.equal(row.state.mountedEvidenceHistoryRecovery, undefined); assert.equal(row.active_job_id, f.oldJobId); return;
+    assert.equal(row.state.mountedEvidenceHistoryRecovery, undefined);
+    if(outcome==="invalid-source" && row.state.independentAssetPreparation){
+      assert.equal(row.state.independentAssetPreparation.suspended.activeJobId,f.oldJobId,"无效残信来源不被消费，原门禁仍保留");
+      assert.equal(getAssetItem(row.state.independentAssetPreparation.itemId)!.kind,"location","真实独立地库不依赖残信来源回执");
+      assert.notEqual(row.state.independentAssetPreparation.itemId,f.paper.id);
+      assert.equal(get<any>("SELECT status FROM jobs WHERE id=?",f.sourceJobId).status,"cancelled");
+      assert.equal(mountedPropIntroductionApproved(f.shot.id,f.paper.id),false);
+      assert.deepEqual(row.state.retryAttempts,f.state.retryAttempts);
+      assert.equal(count(f.shot.id,"image"),0);assert.equal(count(f.shot.id,"video"),0);
+    }else assert.equal(row.active_job_id, f.oldJobId);
+    return;
   }
   assert.equal(row.status, "running"); const auditId = row.active_job_id;
   assert.notEqual(auditId, f.oldJobId); assert.equal(row.run_id, f.original.run_id);
@@ -139,7 +149,13 @@ test(`E08 SH007 旧紧邻核验遗漏残信：${outcome}，保留代次、回执
   await step(); row = checkpoint(f.episode.id);
   if (outcome === "denied") {
     assert.equal(row.status, "attention"); assert.equal(row.state.recoveryIssues.blocked.status, "needs_decision");
-    await step(); assert.equal(checkpoint(f.episode.id).active_job_id, auditId, "新核验明确否决不再循环");
+    await step(); const continued=checkpoint(f.episode.id);
+    if(continued.state.independentAssetPreparation){
+      assert.equal(continued.state.independentAssetPreparation.suspended.activeJobId,auditId,"原否决仍在原检查点，不重复核验残信");
+      assert.notEqual(continued.state.independentAssetPreparation.itemId,f.paper.id,"真实否决物件不能当成新增资产重试");
+      assert.equal(getAssetItem(continued.state.independentAssetPreparation.itemId)!.kind,"location","只有独立地库场景可继续核验");
+    }else assert.equal(continued.active_job_id,auditId,"新核验明确否决不再循环");
+    assert.equal(continued.state.recoveryIssues.blocked.status,"needs_decision");
     assert.equal(mountedPropIntroductionApproved(f.shot.id, f.paper.id), false);
   } else {
     assert.ok(row.state.mountedEvidenceHistoryRecovery.resolvedAt);

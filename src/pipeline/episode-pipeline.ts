@@ -3130,7 +3130,25 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
   }
   if(!["ASSET_DISCOVERY_DECISION","ASSET_DISCOVERY_DEPENDENCY_DECISION","ASSET_DEPENDENCY_DECISION","ASSET_PREPARATION_EXHAUSTED",
     "ASSET_IMAGE_REVIEW_DECISION"].includes(error.code))return;
+  const deniedItems=new Set<string>();
+  if(state.assetDiscovery){
+    const pending=state.assetDiscovery,execution=row.active_job_id?getJobExecution(row.active_job_id):undefined;
+    const owner=execution?.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+    // Do not steal a pending/foreign/stale legacy receipt or retry a genuinely denied entity as a "new" asset.
+    if(!["mounted","inventory"].includes(pending.input.purpose??"") || !pending.proposal
+      || !["covered","mount"].includes(pending.proposal.decision) || execution?.job.status!=="succeeded"
+      || owner?.pipelineId!==parent.id || owner.runId!==row.run_id || owner.shotNodeId!==row.id
+      || assetDiscoveryInput(shot.id,pending.input.trigger,pending.input.purpose,undefined,false,pending.input.mountedTargetIds).inputSignature!==pending.input.inputSignature
+      || !mountedEvidenceAuditReceiptMatches(execution.request,pending.input,pending.proposal))return;
+    try{
+      const audit=parseMountedEvidenceAudit(execution.job.output?.text??"",pending.input,pending.proposal);
+      if(audit.approved)return; // The original successful checkpoint owns normal consumption.
+      for(const check of audit.checks.filter(c=>!c.valid))
+        for(const mounted of pending.input.mounted??[])if(mounted.kind===check.kind && mounted.name===check.name)deniedItems.add(mounted.itemId);
+    }catch{return;}
+  }
   const roots=items.filter(item=>item.id!==failedId && !approvedAssetItemReady(item)
+    && !deniedItems.has(item.id)
     && item.status!=="archived" && item.dramaId===getEpisode(row.episode_id)?.dramaId
     && (Date.parse(item.createdAt)>=Date.parse(parent.started_at??parent.created_at)
       || refs.some(ref=>ref.itemId===item.id && Date.parse(ref.createdAt)>=Date.parse(parent.started_at??parent.created_at)))
@@ -6696,7 +6714,10 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
       const issue = planRecoveryIssue({ key: issueKey, runId: latest.run_id,
         inputVersion: state.assetDiscovery?.input.inputSignature ?? (state.activeRecoveryKey === issueKey && previousIssue ? previousIssue.inputVersion
           : latest.active_job_id ?? `${targetId}:${latest.stage}`), code, message, retryable }, previousIssue);
-      const assetTechnicalExhausted=latest.stage==="prepare-assets" && issue.attempts.technical>=3;
+      // Invalid serialized discovery reports have their own finite three-rewrite budget.
+      // Do not truncate it with the unrelated service-outage counter.
+      const boundedOutputRepair=code==="ASSET_DISCOVERY_INVALID" && Boolean(state.assetDiscovery?.outputRepair);
+      const assetTechnicalExhausted=latest.stage==="prepare-assets" && issue.attempts.technical>=3 && !boundedOutputRepair;
       if(assetTechnicalExhausted){issue.status="needs_decision";issue.nextCheckAt=undefined;}
       updatePipeline(latest, { status: state.independentAssetPreparation || assetTechnicalExhausted?"attention":"running",
         state: { ...state, activeRecoveryKey: issueKey, recoveryIssues: { ...state.recoveryIssues, [issueKey]: issue } },
