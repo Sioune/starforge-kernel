@@ -3171,15 +3171,17 @@ async function reconnectAssetPreparationBranches(yieldIfBusy:()=>Promise<void>|u
       || pipelineConfig(parent).runScope!=="production" || pipelineConfig(parent).executionMode!=="end-to-end")continue;
     for(const savedRow of shotRows(parent)) {
       let row=savedRow;
+      const currentParent=get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?",parent.id);
+      if(!currentParent || currentParent.run_id!==parent.run_id || !["running","attention"].includes(currentParent.status))break;
       if(!["running","attention"].includes(row.status))continue;
       let state=pipelineState(row);
       for(const id of Object.keys(state.assetPreparationFailures??{}))state=resolvedAssetPreparationState(row,state,id);
       if(toJson(state)!==row.state_json){
-        updatePipeline(row,{state},parent.status);
+        updatePipeline(row,{state},currentParent.status);
         row=get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?",row.id)!;
       }
-      const plan=assetPreparationRecoveryPlan(row,parent);if(!plan)continue;
-      if(parent.status==="attention")updatePipeline(parent,{status:"running",error:null,finishedAt:null,
+      const plan=assetPreparationRecoveryPlan(row,currentParent);if(!plan)continue;
+      if(currentParent.status==="attention")updatePipeline(currentParent,{status:"running",error:null,finishedAt:null,
         message:"独立资产准备正在接续；相关镜头的质量/实体决定仍保留，其余依赖满足的分支继续"});
       state=pipelineState(row);const error=fromJson<{code:string;message:string}>(row.error_json,{code:"",message:""});
       const previous=state.assetPreparationFailures?.[plan.item.id];

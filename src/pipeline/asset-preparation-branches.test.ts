@@ -285,6 +285,28 @@ test("额度耗尽后的新人工候选只走审核，人工批准也记恢复�
   assert.equal(checkpoint(f.episode.id).state.recoveryIssues.original.status,"needs_decision");
 });
 
+test("一个镜头唤醒父流水线后，另一镜已批准资产的恢复记录仍正确提交且不重复",async()=>{
+  const f=await fixture(),seal=newSeal(f),calls:string[]=[];mockAssetWorkflow(calls);
+  const second=createShot({episodeId:f.episode.id,code:"SH008",title:"另一独立镜",prompt:"铜匣置于桌案中央。"});
+  const box=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"OTHER_BOX",entityName:"铜匣",itemType:"prop-master",title:"铜匣"});
+  addShotAssetRef({shotId:second.id,itemId:box.id});
+  const file=join(directory,"second-manual.png");copyFileSync(new URL("../../web/public/starforge-hero.png",import.meta.url),file);
+  const image=createShotAsset({dramaId:f.drama.id,shotId:second.id,kind:"image",mime:"image/png",path:file,bytes:10,sha256:"second-manual"});
+  run("UPDATE assets SET shot_id=NULL,asset_item_id=? WHERE id=?",box.id,image.id);
+  const state={...f.row.state,assetPreparationFailures:{[box.id]:{inputVersion:assetPreparationInputVersion(getAssetItem(box.id)!),
+    failedAt:"2020-01-01T00:00:00Z",code:"ASSET_IMAGE_REVIEW_DECISION",message:"另一镜人工质量决定",jobId:null}}};
+  const id=newId("spipe");
+  run(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,episode_id,scope_shot_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,error_json,created_at,started_at,updated_at,finished_at)
+    SELECT ?,parent_pipeline_id,episode_id,?,run_id,status,stage,config_json,?,NULL,progress,message,error_json,created_at,started_at,'2021-01-01T00:00:00Z',finished_at
+    FROM episode_shot_pipelines WHERE id=?`,id,second.id,toJson(state),f.row.id);
+  run("UPDATE episode_shot_pipelines SET updated_at='2020-01-01T00:00:00Z' WHERE id=?",f.row.id);
+  approveAssetItem(box.id,image.id);await step();
+  assert.ok(JSON.parse(get<any>("SELECT state_json FROM episode_shot_pipelines WHERE id=?",id).state_json).assetPreparationFailures[box.id].recoveredAt);
+  await step();
+  assert.equal(all<any>("SELECT id FROM automation_runtime_events WHERE target_id=? AND detail_json LIKE '%asset-preparation-recovered%'",box.id).length,1);
+  assert.notEqual(getAssetItem(seal.id)?.status,"archived");
+});
+
 for(const status of ["paused","cancelled"] as const)test(`明确 ${status} 不因新增或批准资产自动唤醒`,async()=>{
   const f=await fixture();newSeal(f);run("UPDATE episode_pipelines SET status=? WHERE episode_id=?",status,f.episode.id);
   globalThis.fetch=async()=>{throw new Error("停止状态不得派发");};await step();
