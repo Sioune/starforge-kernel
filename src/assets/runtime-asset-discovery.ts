@@ -321,14 +321,22 @@ export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDisc
   };
   const shot = getShot(input.shotId)!;
   const library = listAssetItems({ dramaId: getEpisode(shot.episodeId)!.dramaId });
+  const mountedSelections = new Map<string, string>();
   for (const entity of report.entities) {
     if (approval?.bindings.some(b => b.kind === entity.kind && b.mention === entity.name)) continue;
     const matches = library.filter(item => item.kind === entity.kind
       && (item.entityName === entity.name || readAssetContinuity(item.specJson).aliases.includes(entity.name)));
     const counts = new Map<string, number>();
     for (const item of matches) counts.set(item.itemType, (counts.get(item.itemType) ?? 0) + 1);
-    if ([...counts.values()].some(count => count > 1))
-      return { ok: false, code: "MOUNTING_VARIANT_AMBIGUOUS", message: `「${entity.name}」存在多个造型版本，不能任取一个自动补挂` };
+    for (const [type, count] of counts) {
+      const mounted = matches.filter(item => item.itemType === type && item.status !== "archived"
+        && latest.mounted?.some(ref => ref.itemId === item.id && ref.itemType === type && ref.kind === entity.kind));
+      if (count > 1 && mounted.length !== 1)
+        return { ok: false, code: "MOUNTING_VARIANT_AMBIGUOUS", message: `「${entity.name}」存在多个造型版本，不能任取一个自动补挂` };
+      // Preserve the existing explicit per-shot choice while filling other gaps.
+      // A library variant is never permission to replace the chosen item.
+      if (mounted.length === 1) mountedSelections.set(`${entity.kind}:${entity.name}:${type}`, mounted[0]!.id);
+    }
   }
   const conflicts = inspectPropContinuity(shot.id, { imagePrompt: shot.keyframePrompt,
     videoPrompt: [shot.prompt, shot.keyframePrompt, shot.videoPrompt].join("\n") },
@@ -346,7 +354,8 @@ export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDisc
   for (const entity of result.plan.shots.find(s => s.shotId === shot.id)?.entities ?? []) {
     const binding = approval?.bindings.find(b => b.kind === entity.kind
       && latest.scene!.candidates.find(c => c.itemId === b.itemIds[0])!.name === entity.name);
-    const itemId = binding?.itemIds.find(id => latest.scene!.candidates.find(c => c.itemId === id)!.itemType === entity.itemType);
+    const itemId = binding?.itemIds.find(id => latest.scene!.candidates.find(c => c.itemId === id)!.itemType === entity.itemType)
+      ?? mountedSelections.get(`${entity.kind}:${entity.name}:${entity.itemType}`);
     if (itemId) {
       const item = library.find(candidate => candidate.id === itemId)!;
       entity.matchedItemId = itemId; entity.needsCreate = false;

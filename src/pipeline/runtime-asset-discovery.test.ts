@@ -32,7 +32,7 @@ const { getProfile, upsertProfile } = await import("../providers/registry.ts");
 const { jobBusinessOwnerDisposition } = await import("../engine/job-business-owner.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { startEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature, cancelEpisodePipeline,
-  pauseEpisodePipeline, resumeEpisodePipeline } = await import("./episode-pipeline.ts");
+  pauseEpisodePipeline, resumeEpisodePipeline, reconcileAutomaticShotContinuations } = await import("./episode-pipeline.ts");
 afterEach(() => run("UPDATE episode_pipelines SET status='paused'"));
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
@@ -182,6 +182,63 @@ function mixedInventoryFixture() {
     {kind:"location",name:"文书库过道",quote:"文书库过道内",visual:"宫中文书库的过道",reason:"确认画面实际可见且未挂载"}]};
   return {...f,item,first,proposal};
 }
+
+for(const selection of ["revised","original","none","both","archived"] as const)
+test(`补齐地点时保留本镜唯一灯版本，仍拒绝未选或多选：${selection}`,()=>{
+  const f=fixture("空景"),quote="档库内，灯放在案面。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?",quote,toJson({firstFrame:quote,lastFrame:quote}),f.shot.id);
+  const lamps=["原版","修订版"].map(variant=>createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"LAMP",
+    entityName:"灯",itemType:"prop-master",variant,title:`灯 · ${variant}`}));
+  if(selection!=="none")addShotAssetRef({shotId:f.shot.id,itemId:lamps[selection==="original"?0:1]!.id});
+  if(selection==="both")addShotAssetRef({shotId:f.shot.id,itemId:lamps[0]!.id});
+  if(selection==="archived")run("UPDATE asset_items SET status='archived' WHERE id=?",lamps[1]!.id);
+  const input=assetDiscoveryInput(f.shot.id,"完整清点","inventory");
+  const proposal=parseAssetDiscovery(toJson({decision:"mount",reason:"补齐可见档库",corrections:[],bindings:[],entities:[
+    {kind:"prop",name:"灯",quote,visual:"沿用本镜已选形制",reason:"灯放在案面"},
+    {kind:"location",name:"档库",quote,visual:"独立封闭档库",reason:"本镜确实位于档库"}]}),input);
+  const plan=assetDiscoveryPlan(input,proposal);
+  if(["none","both","archived"].includes(selection)) {
+    assert.equal(plan.ok,false);if(!plan.ok)assert.equal(plan.code,"MOUNTING_VARIANT_AMBIGUOUS");return;
+  }
+  assert.ok(plan.ok);const chosen=lamps[selection==="original"?0:1]!;
+  assert.equal(plan.plan.shots[0]!.entities.find(e=>e.name==="灯")?.matchedItemId,chosen.id);
+  const result=applyEpisodeMounting(plan.plan);assert.equal(result.createdItems,1);
+  assert.deepEqual(listShotAssetRefs(f.shot.id).filter(r=>r.item?.kind==="prop").map(r=>r.itemId),[chosen.id]);
+  assert.equal(listAssetItems({dramaId:f.drama.id}).filter(i=>i.entityName==="档库").length,1);
+  assert.equal(count(f.shot.id,"image"),0);
+});
+
+for(const disposition of ["owned","foreign","cancelled","changed-story","both-mounted","paused"] as const)
+test(`旧版本误报只接回当前原任务，不重建回执或越过暂停：${disposition}`,async()=>{
+  const f=fixture("空景"),quote="档库内，灯放在案面。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?",quote,toJson({firstFrame:quote,lastFrame:quote}),f.shot.id);
+  const lamps=["原版","修订版"].map(variant=>createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"LAMP",entityName:"灯",
+    itemType:"prop-master",variant,title:`灯 · ${variant}`}));
+  addShotAssetRef({shotId:f.shot.id,itemId:lamps[1]!.id});await step();let row=checkpoint(f.episode.id);
+  if(row.active_job_id)run("UPDATE jobs SET status='cancelled' WHERE id=?",row.active_job_id);
+  const input=assetDiscoveryInput(f.shot.id,"完整清点","inventory"),proposal=parseAssetDiscovery(toJson({decision:"mount",reason:"补齐档库",
+    corrections:[],bindings:[],entities:[{kind:"prop",name:"灯",quote,visual:"沿用原灯",reason:"明确出场"},
+      {kind:"location",name:"档库",quote,visual:"宫内档库",reason:"明确出场"}]}),input);
+  const request=assetDiscoveryRequest(input);request.options={...request.options,pipelineOwner:{pipelineId:row.parent_pipeline_id,
+    runId:disposition==="foreign"?"foreign-run":row.run_id,shotNodeId:row.id}};
+  const job=createJob({capability:"text",targetType:"shot",targetId:f.shot.id,profileId:"text-codex-local",request});assert.ok(job.ok);
+  finish(job.job.id,proposal);if(disposition==="cancelled")run("UPDATE jobs SET status='cancelled' WHERE id=?",job.job.id);
+  const state={...row.state,activeTargetId:f.shot.id,activeAction:"asset-discovery",assetDiscovery:{input,proposal,proposalJobId:job.job.id},
+    retryAttempts:{original:{attempts:2}}};
+  run("UPDATE episode_shot_pipelines SET status='attention',active_job_id=?,state_json=?,error_json=? WHERE id=?",job.job.id,toJson(state),
+    toJson({code:"MOUNTING_VARIANT_AMBIGUOUS",message:"灯存在多个造型"}),row.id);
+  run("UPDATE episode_pipelines SET status=? WHERE episode_id=?",disposition==="paused"?"paused":"attention",f.episode.id);
+  if(disposition==="changed-story")run("UPDATE shots SET prompt='本镜只剩空景',spec_json='{}' WHERE id=?",f.shot.id);
+  if(disposition==="both-mounted")addShotAssetRef({shotId:f.shot.id,itemId:lamps[0]!.id});
+  const before=get("SELECT * FROM jobs WHERE id=?",job.job.id),jobs=count(f.shot.id,"text");
+  reconcileAutomaticShotContinuations(f.episode.id,"variant-test");row=checkpoint(f.episode.id);
+  assert.equal(row.status,disposition==="owned"?"running":"attention");
+  assert.equal(row.active_job_id,job.job.id);assert.deepEqual(row.state.retryAttempts,state.retryAttempts);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?",job.job.id),before);assert.equal(count(f.shot.id,"text"),jobs);
+  reconcileAutomaticShotContinuations(f.episode.id,"variant-test-repeat");
+  assert.equal(all<any>("SELECT * FROM automation_runtime_events WHERE episode_id=? AND detail_json LIKE '%mounted-variant-receipt-handoff%'",f.episode.id).length,
+    disposition==="owned"?1:0);
+});
 test("混合完整清点的原挂载短称只能提案，须匹配独立回执才补新实体",()=>{
   const f=mixedInventoryFixture(),input=assetDiscoveryInput(f.shot.id,"完整清点","inventory");
   const parsed=parseAssetDiscovery(toJson(f.proposal),input,true);

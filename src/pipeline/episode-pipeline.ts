@@ -657,6 +657,25 @@ function manualHeldResultReady(child: PipelineRow, shot: Shot): boolean {
   return true;
 }
 
+/** Reinspect an old variant refusal only when its original owned audit now
+ * produces a valid plan using the existing unique mounted choice. No approval,
+ * supplier execution, new round or unrelated content decision happens here. */
+function resolvedOwnedVariantReceipt(child: PipelineRow, parent: PipelineRow): boolean {
+  if (child.status !== "attention" || pipelineLaneById.has(child.id)
+    || fromJson<{ code?: string }>(child.error_json, {}).code !== "MOUNTING_VARIANT_AMBIGUOUS") return false;
+  const pending = pipelineState(child).assetDiscovery;
+  if (!pending?.proposal || pending.proposal.decision !== "mount") return false;
+  const execution = child.active_job_id ? getJobExecution(child.active_job_id) : undefined;
+  const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (execution?.job.status !== "succeeded" || execution.job.capability !== "text" || execution.job.output?.kind !== "text"
+    || execution.job.targetType !== "shot" || execution.job.targetId !== child.scope_shot_id
+    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id) return false;
+  try {
+    return assetDiscoveryPlan(pending.input, pending.proposal, pending.proposal.bindings?.length ? execution.job.id : undefined,
+      pending.mountedAuditJobId ?? (needsMountedEvidenceAudit(pending.input, pending.proposal) ? execution.job.id : undefined)).ok;
+  } catch { return false; }
+}
+
 function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
   ensureShotPipelineTable();
   const shots = listShots(parent.episode_id);
@@ -774,7 +793,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shots.some(shot => shot.id === child.scope_shot_id));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!, childState = pipelineState(child);
-      if (child.status === "attention") return Boolean(returnedOwnedTextReceipt(child, parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || usableSelectedAsset(shot.id, "video")
         || (childState.blockedInputSignature && childState.blockedInputSignature !== shotCheckpointSignature(shot)));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -786,7 +805,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
-    const returned = permitted.filter(child => returnedOwnedTextReceipt(child, parent));
+    const returned = permitted.filter(child => returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
     if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
     if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
@@ -797,10 +816,12 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
         next.recoveryIssues = { ...next.recoveryIssues, [key]: { ...next.recoveryIssues[key], status: "retry_at", nextCheckAt: nowIso() } };
         next.activeRecoveryKey = key;
       }
+      const variant = fromJson<{ code?: string }>(repaired.error_json, {}).code === "MOUNTING_VARIANT_AMBIGUOUS";
       updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
-        message: "原文字任务已有新的成功回执，自动接回原检查点验证；未批准内容或补充生成预算" });
+        message: variant ? "本镜唯一已挂载造型已核对，自动接回原清点回执验证并补齐其他资产；不替换原选择或增加预算"
+          : "原文字任务已有新的成功回执，自动接回原检查点验证；未批准内容或补充生成预算" });
       recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
-        detail: { action: "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
+        detail: { action: variant ? "mounted-variant-receipt-handoff" : "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
           previousError: fromJson(repaired.error_json, null), result: "validating", budget: "unchanged" } });
     }
     if (parent.status === "attention") recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id,
@@ -3283,7 +3304,7 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
       return {kind:"accepted-asset" as const,item:failedItem,sourceJobId:failure?.jobId??jobs.find(j=>j.status==="failed")?.id??null};
   }
   if(!["ASSET_DISCOVERY_DECISION","ASSET_DISCOVERY_DEPENDENCY_DECISION","ASSET_DEPENDENCY_DECISION","ASSET_PREPARATION_EXHAUSTED",
-    "ASSET_IMAGE_REVIEW_DECISION"].includes(error.code))return;
+    "ASSET_IMAGE_REVIEW_DECISION","ASSET_IMAGE_BUDGET_EXHAUSTED"].includes(error.code))return;
   const deniedItems=new Set<string>();
   if(state.assetDiscovery){
     const pending=state.assetDiscovery,execution=row.active_job_id?getJobExecution(row.active_job_id):undefined;
@@ -3308,9 +3329,13 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
       || refs.some(ref=>ref.itemId===item.id && Date.parse(ref.createdAt)>=Date.parse(parent.started_at??parent.created_at)))
     && items.filter(other=>other.kind===item.kind && other.itemType===item.itemType && other.entityName===item.entityName).length===1
     && !hasUnreviewedHumanRejection(item));
-  // A broken dependency graph fences its own root, not unrelated new assets.
+  // Only the first unresolved dependency is eligible. A refused/exhausted
+  // ancestor fences its descendants, while another independent root can proceed.
   const eligible=roots.flatMap(root=> {
-    const ordered=assetPreparationOrder([root]);return ordered.errors.length?[]:ordered.items;
+    const ordered=assetPreparationOrder([root]);
+    if(ordered.errors.length)return [];
+    const first=ordered.items.find(item=>!approvedAssetItemReady(item) && !skippedTargetIds(state).has(item.id));
+    return first && first.id!==failedId && !deniedItems.has(first.id)?[first]:[];
   });
   const item=eligible.find(item=> {
     if(approvedAssetItemReady(item) || skippedTargetIds(state).has(item.id))return false;

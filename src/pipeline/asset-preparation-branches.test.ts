@@ -87,6 +87,33 @@ test("独立私印走完设定→候选→审核→批准，原实体待决定�
   assert.equal(all<any>("SELECT * FROM automation_runtime_events WHERE run_id=? AND detail_json LIKE '%asset-branch-completed%'",row.run_id).length,1);
 });
 
+test("共享资产四次额度耗尽仅堵住自己及真实下游；独立私印完整准备，不产生第五次收费生成",async()=>{
+  const f=await fixture(),dependent=newSeal(f,"依赖门闩的铜匣"),document=newSeal(f),calls:string[]=[];
+  addDependency({itemId:dependent.id,dependsOnId:f.old.id,role:"reference",required:true});
+  approveAssetDesignBrief(f.old.id,{prompt},{feedbackSignature:composeAssetDesignFeedback(f.old.id).signature});
+  const originals:string[]=[];
+  for(let i=0;i<MAX_ASSET_GENERATIONS_PER_RUN;i++){
+    const job=createJob({capability:"image",targetType:"asset-item",targetId:f.old.id,profileId:"image-codex-local",request:{prompt,
+      options:{pipelineOwner:{pipelineId:f.row.parent_pipeline_id,runId:f.row.run_id,shotNodeId:f.row.id}}}});assert.ok(job.ok,toJson(job));
+    run("UPDATE jobs SET status='failed' WHERE id=?",job.job.id);originals.push(job.job.id);
+  }
+  const state={...f.row.state,activeTargetId:f.old.id,activeAction:"asset-image",assetPreparationFailures:{[f.old.id]:{
+    inputVersion:assetPreparationInputVersion(getAssetItem(f.old.id)!),failedAt:new Date().toISOString(),
+    code:"ASSET_IMAGE_BUDGET_EXHAUSTED",message:"原额度耗尽",jobId:null}}};
+  run("UPDATE episode_shot_pipelines SET state_json=?,error_json=? WHERE id=?",toJson(state),
+    toJson({code:"ASSET_IMAGE_BUDGET_EXHAUSTED",message:"原额度耗尽"}),f.row.id);
+  const before=all("SELECT * FROM jobs WHERE target_id=?",f.old.id);
+  assert.equal(inspectAssetPreparationRecovery(f.episode.id)[0]!.plan?.item.id,document.id);
+  mockAssetWorkflow(calls);for(let i=0;i<12;i++)await step();
+  assert.equal(getAssetItem(document.id)?.status,"approved",toJson({calls,row:checkpoint(f.episode.id)}));
+  assert.equal(getAssetItem(dependent.id)?.status,"draft");assert.equal(getAssetItem(f.old.id)?.status,"draft");
+  assert.deepEqual(all("SELECT * FROM jobs WHERE target_id=?",f.old.id),before);
+  assert.equal(originals.length,4);assert.equal(calls.filter(c=>c.endsWith("/generate")).length,1);
+  assert.equal(calls.some(c=>c.includes(dependent.id)),false);
+  assert.equal(JSON.parse(checkpoint(f.episode.id).error_json).code,"ASSET_IMAGE_BUDGET_EXHAUSTED");
+  assert.equal(checkpoint(f.episode.id).run_id,f.row.run_id);
+});
+
 test("技术失败只暂停当前资产分支，另一个新资产继续；原错误/回执留存且退避不忙轮询",async()=>{
   const f=await fixture(),seal=newSeal(f),bolt=newSeal(f,"铜匣"),calls:string[]=[];mockAssetWorkflow(calls);
   const working=globalThis.fetch;globalThis.fetch=async(url,init)=>String(url).includes(seal.id)
