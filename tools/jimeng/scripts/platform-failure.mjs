@@ -21,14 +21,17 @@ export function readBoundResultRefusal({ recordKey, handoffKey }) {
       .map(element => (element.textContent ?? '').replace(/\s+/gu, '').trim());
     const reference = texts.some(value => /^你上传的图片不符合平台规则[，,]请修改后重试[。.!！]?$/u.test(value));
     const copyright = texts.some(value => /^生成的视频里包含受版权保护元素(?:[，,。]请修改后重试)?[。.!！]?$/u.test(value));
-    if (reference === copyright) return null;
-    const current = reference ? 'JIMENG_REFERENCE_POLICY_REJECTED' : 'JIMENG_VIDEO_COPYRIGHT_REJECTED';
+    const content = texts.some(value => /^内容不符合平台规则[，,]请修改后重试[。.!！]?$/u.test(value));
+    if (Number(reference) + Number(copyright) + Number(content) !== 1) return null;
+    const current = reference ? 'JIMENG_REFERENCE_POLICY_REJECTED' : copyright ? 'JIMENG_VIDEO_COPYRIGHT_REJECTED' : 'JIMENG_CONTENT_POLICY_REJECTED';
     if (failure && failure !== current) return null;
     failure = current;
   }
   return { code: failure, retryable: false, message: failure === 'JIMENG_REFERENCE_POLICY_REJECTED'
     ? '即梦明确拒绝此镜：你上传的图片不符合平台规则，请修改后重试。原记录没有可下载视频，已结束回收等待，保留原提交与参考图记录。必须先按平台规则修正合规输入，再决定新的生成；不重复提交原任务。'
-    : '即梦明确拒绝此镜：生成的视频里包含受版权保护元素。请检查本镜提示词与参考图的版权风险，修改输入并人工确认后再决定是否重新提交；系统不会重复生成。' };
+    : failure === 'JIMENG_VIDEO_COPYRIGHT_REJECTED'
+      ? '即梦明确拒绝此镜：生成的视频里包含受版权保护元素。请检查本镜提示词与参考图的版权风险，修改输入并人工确认后再决定是否重新提交；系统不会重复生成。'
+      : '即梦明确拒绝此镜：内容不符合平台规则，请修改后重试。原记录没有可下载视频，已结束回收等待，保留原提交、提示词及参考图。平台未说明具体哪项输入触发，需人工核对合规输入后再决定新的生成；不会自动重投原任务。' };
 }
 
 export function jimengPlatformFailure(task) {
@@ -37,6 +40,7 @@ export function jimengPlatformFailure(task) {
   try { assertBoundRecord(task, task.boundRecord); } catch { return undefined; }
   const code = task.error?.startsWith('即梦明确拒绝此镜：你上传的图片不符合平台规则，请修改后重试。')
     ? 'JIMENG_REFERENCE_POLICY_REJECTED'
-    : task.error?.startsWith('即梦明确拒绝此镜：生成的视频里包含受版权保护元素。') ? 'JIMENG_VIDEO_COPYRIGHT_REJECTED' : undefined;
+    : task.error?.startsWith('即梦明确拒绝此镜：生成的视频里包含受版权保护元素。') ? 'JIMENG_VIDEO_COPYRIGHT_REJECTED'
+      : task.error?.startsWith('即梦明确拒绝此镜：内容不符合平台规则，请修改后重试。') ? 'JIMENG_CONTENT_POLICY_REJECTED' : undefined;
   return code ? { code, message: task.error, retryable: false } : undefined;
 }

@@ -657,10 +657,13 @@ test("自动导演返工成功后优选新视频并写入总装，保留原片�
 });
 
 test('明确平台拒绝显示原拒绝原因，停止空回收且不新建付费视频', async () => {
+  for (const [expectedCode,error] of [
+    ['JIMENG_REFERENCE_POLICY_REJECTED','即梦明确拒绝此镜：你上传的图片不符合平台规则，请修改后重试。原记录没有可下载视频，已结束回收等待。'],
+    ['JIMENG_CONTENT_POLICY_REJECTED','即梦明确拒绝此镜：内容不符合平台规则，请修改后重试。原记录没有可下载视频，已结束回收等待。'],
+  ]) {
   const {drama,episode,shot}=fixture('真实即梦平台拒绝');
   startEpisodePipeline(episode.id,{resplitPolicy:'continue',videoProfileId:'video-jimeng-browser'});
-  const jobId='job_platform_refusal_test', hash='a'.repeat(64), nonce='12345678-1234-1234-1234-123456789abc';
-  const error='即梦明确拒绝此镜：你上传的图片不符合平台规则，请修改后重试。原记录没有可下载视频，已结束回收等待。';
+  const jobId='job_platform_refusal_'+expectedCode, hash='a'.repeat(64), nonce='12345678-1234-1234-1234-123456789abc';
   const taskDir=join(testDataDir,'assets','jimeng-browser','tasks');mkdirSync(taskDir,{recursive:true});
   writeFileSync(join(taskDir,jobId+'.json'),JSON.stringify({id:jobId,state:'failed',browserModel:'Seedance 2.5',options:{},promptSha256:hash,
     createdAt:new Date().toISOString(),submittedAt:new Date().toISOString(),referenceImages:[],error,
@@ -672,6 +675,7 @@ test('明确平台拒绝显示原拒绝原因，停止空回收且不新建付�
   const originalFetch=globalThis.fetch;
   globalThis.fetch=async()=>new Response(JSON.stringify({ok:true,job:{id:jobId,status:'failed',error:{code:'JIMENG_BROWSER_FAILED',message:error}}}),{headers:{'content-type':'application/json'}});
   try{await tickEpisodePipelines('http://127.0.0.1:1');await new Promise(resolve=>setTimeout(resolve,30));}finally{globalThis.fetch=originalFetch;}
-  const stopped=getEpisodePipeline(episode.id)!;assert.equal(stopped.status,'attention');assert.equal(stopped.error?.code,'JIMENG_REFERENCE_POLICY_REJECTED');
+  const stopped=getEpisodePipeline(episode.id)!;assert.equal(stopped.status,'attention');assert.equal(stopped.error?.code,expectedCode);
   assert.ok(stopped.error?.message.includes(error));assert.equal(get<{count:number}>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='video'",shot.id)?.count,1);
+  }
 });
