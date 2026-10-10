@@ -665,7 +665,10 @@ test("回传最终总装与上游版本解耦：不重烧字幕、不重做母�
   // Reproduce the failed gate: upstream inputs have changed while the downloaded file has not.
   run("UPDATE assemblies SET edl_json=?,canvas_width=480,canvas_height=854,fps=30,include_bgm=0 WHERE id=?",toJson({version:1,clips:[]}),f.id);
   assert.notEqual(assemblySubtitleFeatureInputVersion(f.id),feature.inputVersion);
-  assert.equal(assemblyFeatureFile(f.id,feature.id),feature.path);assert.equal(assemblyUpscaleInfo(f.id).featureStale,false);
+  // A new download must export current edits; an already downloaded body may
+  // still return from upscaling and finish packaging against its frozen receipt.
+  assert.throws(()=>assemblyFeatureFile(f.id,feature.id),(error:unknown)=>(error as {code?:string}).code==="UPSCALE_FEATURE_CONFIG_STALE");
+  assert.equal(assemblyUpscaleInfo(f.id).featureConfigStale,true);assert.equal(assemblyUpscaleInfo(f.id).featureStale,false);
   const form=new FormData();form.append("featureId",feature.id);form.append("file",new File([readFileSync(returned)],"frozen-body.mp4"));
   const response=await api.request(`/assemblies/${f.id}/upscale/upload`,{method:"POST",body:form});assert.equal(response.status,201);assert.equal((await response.json() as {resumed:boolean}).resumed,true);
   const version=assemblySubtitleRenderInputVersion(f.id);
