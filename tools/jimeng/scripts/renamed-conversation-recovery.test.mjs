@@ -53,6 +53,92 @@ test('已付费临时标题改名：全提示词及全部附件核验后绑定�
   } finally { await browser.close(); }
 });
 
+test('核验后返回原会话：慢挂载及残留旧卡不误报会话变化；改地址或丢租约仍不保存', { timeout: 60000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  try {
+    for (const scenario of ['delayed-feed', 'address-changed', 'lost-lease', 'never-mounted']) {
+      const page = await browser.newPage(), now = Date.now();
+      const task = { id: 'job_reload', prompt: '原付费提示词与全部参考图', promptSha256: 'a'.repeat(64), referenceImages: [{}], submittedAt: new Date(now - 10000).toISOString(),
+        submissionAttempt: { version: 1, jobId: 'job_reload', nonce: '12345678-1234-1234-1234-123456789abc', promptSha256: 'a'.repeat(64),
+          pageUrl: 'https://jimeng.jianying.com/ai-tool/home', baselineRecordKeys: [], workspaceNames: ['默认创作'] },
+        automation: { conversationWitness: { version: 1, jobId: 'job_reload', reused: false, desiredName: '视频 · job_reload', beforeNames: ['默认创作'] },
+          conversationLocator: { version: 1, jobId: 'job_reload', submissionNonce: '12345678-1234-1234-1234-123456789abc', name: '未命名对话', observedAt: new Date(now - 5000).toISOString() } } };
+      const paidReceipt = JSON.stringify(task.submissionAttempt);
+      const card = (key, prompt = task.prompt) => `<div class="video-record-test" data-generated-record-key="${key}"><p>${prompt}</p><div class="record-reference-test" style="--reference-count:1"><img src="https://example.invalid/reference.jpg"></div></div>`;
+      const sidebar = '<div class="workspace-row-test">默认创作</div><div class="workspace-row-test" onclick="visit(this,0)"><span>原视频的新标题</span></div><div class="workspace-row-test" onclick="visit(this,1)"><span>另一个无关新标题</span></div>';
+      let finalReload = false, writes = 0, audits = 0;
+      await page.route('https://example.invalid/**', r => r.abort());
+      await page.route('https://jimeng.jianying.com/**', r => {
+        const reloading = new URL(r.request().url()).searchParams.get('workspace') === 'paid-original';
+        if (reloading) finalReload = true;
+        const initial = `<script>function visit(row,i){document.querySelectorAll('.workspace-row-test').forEach(x=>x.classList.toggle('workspace-row-active-test',x===row));history.replaceState({},'', '?workspace='+(i===0?'paid-original':'unrelated'));document.querySelector('#feed').innerHTML=i===0?${JSON.stringify(card('paid-original-uuid'))}:${JSON.stringify(card('unrelated-uuid', '另一条提示词'))};}</script>`;
+        const returned = scenario === 'address-changed' ? `<script>history.replaceState({},'', '?workspace=unexpected');</script>`
+          : scenario === 'never-mounted' ? '' : `<script>setTimeout(()=>document.querySelector('#feed').innerHTML=${JSON.stringify(card('paid-original-uuid'))},2200);</script>`;
+        return r.fulfill({ contentType: 'text/html; charset=utf-8', body: `${sidebar}<section id="feed">${reloading ? card('stale-same-prompt-uuid') : ''}</section>${reloading ? returned : initial}` });
+      });
+      await page.goto(task.submissionAttempt.pageUrl);
+      const options = { isCurrent: async () => !(scenario === 'lost-lease' && finalReload),
+        verifyRecordReferences: async record => { audits++; assert.equal(record.recordKey, 'paid-original-uuid', '旧卡不得进入附件核验'); return true; },
+        persist: async patch => { writes++; task.boundRecord = patch.boundRecord; task.automation.conversationLocator = patch.conversationLocator;
+          task.automation.workPageFingerprint = patch.workPageFingerprint; return task; } };
+      if (scenario === 'delayed-feed') {
+        assert.equal(await recoverRenamedSubmissionWorkspace(page, task, options), true);
+        assert.equal(task.boundRecord.recordKey, 'paid-original-uuid'); assert(audits >= 2); assert.equal(writes, 1);
+      } else {
+        await assert.rejects(recoverRenamedSubmissionWorkspace(page, task, options), scenario === 'never-mounted' ? /RESULT_NOT_READY/ : /INPUT_CHANGED/);
+        assert.equal(writes, 0);
+      }
+      assert.equal(JSON.stringify(task.submissionAttempt), paidReceipt);
+      await page.close();
+    }
+  } finally { await browser.close(); }
+});
+
+test('原视频已显示但临时标题丢失：先核验当前结果，不重置页面或点击历史', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  try {
+    const page = await browser.newPage(), now = Date.now();
+    const task = { id: 'job_rendered', prompt: '原视频完整提示词', promptSha256: 'a'.repeat(64), referenceImages: [{}], submittedAt: new Date(now - 10000).toISOString(),
+      submissionAttempt: { version: 1, jobId: 'job_rendered', nonce: '12345678-1234-1234-1234-123456789abc', promptSha256: 'a'.repeat(64),
+        pageUrl: 'https://jimeng.jianying.com/ai-tool/home', baselineRecordKeys: [], workspaceNames: ['默认创作'] },
+      automation: { conversationWitness: { version: 1, jobId: 'job_rendered', reused: false, desiredName: '视频 · job_rendered', beforeNames: ['默认创作'] },
+        conversationLocator: { version: 1, jobId: 'job_rendered', submissionNonce: '12345678-1234-1234-1234-123456789abc', name: '未命名对话', observedAt: new Date(now - 5000).toISOString() } } };
+    let navigations = 0;
+    await page.route('https://example.invalid/**', r => r.abort());
+    await page.route('https://jimeng.jianying.com/**', r => { navigations++; return r.fulfill({ contentType: 'text/html; charset=utf-8', body:
+      `<div class="workspace-row-test">默认创作</div><div class="workspace-row-test workspace-row-active-test"><span>平台完成标题</span></div><button class="show-more-test" onclick="throw Error('禁止打开历史')">更多</button><div class="video-record-test" data-generated-record-key="rendered-original"><p>${task.prompt}</p><div class="record-reference-test" style="--reference-count:1"><img src="https://example.invalid/reference.jpg"></div></div>` }); });
+    await page.goto('https://jimeng.jianying.com/ai-tool/generate?workspace=rendered-paid');
+    assert.equal(await restoreGenerationWorkspace(page, task, { isCurrent: async () => true, verifyRecordReferences: async () => true,
+      persist: async patch => { task.boundRecord = patch.boundRecord; task.automation.conversationLocator = patch.conversationLocator;
+        task.automation.workPageFingerprint = patch.workPageFingerprint; return task; } }), true);
+    assert.equal(navigations, 1); assert.equal(task.boundRecord.recordKey, 'rendered-original');
+  } finally { await browser.close(); }
+});
+
+test('折叠侧栏已有改名的原会话：先验证原结果，不被历史入口拖住', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  try {
+    const page = await browser.newPage(), now = Date.now();
+    const task = { id: 'job_sidebar', prompt: '原视频完整提示词', promptSha256: 'a'.repeat(64), referenceImages: [{}], submittedAt: new Date(now - 10000).toISOString(),
+      submissionAttempt: { version: 1, jobId: 'job_sidebar', nonce: '12345678-1234-1234-1234-123456789abc', promptSha256: 'a'.repeat(64),
+        pageUrl: 'https://jimeng.jianying.com/ai-tool/home', baselineRecordKeys: [], workspaceNames: ['默认创作'] },
+      automation: { conversationWitness: { version: 1, jobId: 'job_sidebar', reused: false, desiredName: '视频 · job_sidebar', beforeNames: ['默认创作'] },
+        conversationLocator: { version: 1, jobId: 'job_sidebar', submissionNonce: '12345678-1234-1234-1234-123456789abc', name: '未命名对话', observedAt: new Date(now - 5000).toISOString() } } };
+    const card = `<div class="video-record-test" data-generated-record-key="sidebar-original"><p>${task.prompt}</p><div class="record-reference-test" style="--reference-count:1"><img src="https://example.invalid/reference.jpg"></div></div>`;
+    await page.route('https://example.invalid/**', r => r.abort());
+    await page.route('https://jimeng.jianying.com/**', r => r.fulfill({ contentType: 'text/html; charset=utf-8', body:
+      `<div class="workspace-row-test workspace-row-active-test">默认创作</div><div class="workspace-row-test" onclick="document.querySelectorAll('.workspace-row-test').forEach(x=>x.classList.toggle('workspace-row-active-test',x===this));history.replaceState({},'', '?workspace=sidebar-paid');document.querySelector('#feed').innerHTML=${JSON.stringify(card).replaceAll('"', '&quot;')}"><span>原会话完成标题</span></div><button class="show-more-test" onclick="window.moreClicks++">更多</button><section id="feed"></section><script>window.moreClicks=0;</script>` }));
+    await page.goto(task.submissionAttempt.pageUrl);
+    assert.equal(await restoreGenerationWorkspace(page, task, { isCurrent: async () => true, verifyRecordReferences: async () => true,
+      persist: async patch => { task.boundRecord = patch.boundRecord; task.automation.conversationLocator = patch.conversationLocator;
+        task.automation.workPageFingerprint = patch.workPageFingerprint; return task; } }), true);
+    assert.equal(await page.evaluate(() => moreClicks), 0); assert.equal(task.boundRecord.recordKey, 'sidebar-original');
+  } finally { await browser.close(); }
+});
+
 test('切换会话时残留的同文旧卡不绑定；只认新会话实际加载的原结果', { timeout: 30000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });

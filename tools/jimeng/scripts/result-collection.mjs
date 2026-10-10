@@ -214,6 +214,12 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   // when the SPA has no independent URL. Keep that feed instead of resetting
   // it to the home page and relying on a mutable conversation title.
   if (locator && !locator.pageUrl && !ownedWorkspace && new URL(page.url()).origin === url.origin && await readBound()) return true;
+  // Recover an already rendered paid card before resetting its feed or opening
+  // history. A temporary title can be gone while the original video is on screen.
+  // The same full-prompt/reference/nonce and ambiguity checks still apply.
+  if (locator && !locator.pageUrl && !ownedWorkspace && !task.boundRecord
+    && new URL(page.url()).origin === url.origin && (await readTaskGenerationRecords(page, task)).length
+    && await recoverRenamedSubmissionWorkspace(page, task, { persist, isCurrent, verifyRecordReferences })) return true;
   await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
   await page.waitForTimeout(1500);
   if (await readBound()) return true;
@@ -304,6 +310,8 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   // nonce-owned title without its URL can still be in the history panel.
   // Expand that panel before declaring the original submission lost; retry
   // only the persisted hints while an unbound result has no UUID authority.
+  if (!task.boundRecord
+    && await recoverRenamedSubmissionWorkspace(page, task, { persist, isCurrent, verifyRecordReferences })) return true;
   if (task.boundRecord || hints.length) {
     const sidebarMore = page.locator('button[class*="show-more-"]:visible');
     const more = await sidebarMore.count() === 1 ? sidebarMore : page.getByText('更多', { exact: true }).and(page.locator(':visible'));
@@ -379,8 +387,9 @@ export async function recoverRenamedSubmissionWorkspace(page, task, { persist, i
   if (!candidates.length) return false;
   if (candidates.length > 4) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS: 新增未绑定会话过多，请核对原任务');
   const matches = [];
-  const readMatch = async (priorKeys = new Set()) => {
-    const record = selectGenerationRecord(task, await readTaskGenerationRecords(page, task));
+  const readMatch = async (priorKeys = new Set(), expectedKey) => {
+    const records = await readTaskGenerationRecords(page, task);
+    const record = selectGenerationRecord(task, expectedKey ? records.filter(value => value.recordKey === expectedKey) : records);
     if (!record || priorKeys.has(record.recordKey) || record.referenceCount !== task.referenceImages.length
       || record.referenceSources.length !== task.referenceImages.length) return null;
     const keys = await renderedGenerationKeys(page);
@@ -417,11 +426,20 @@ export async function recoverRenamedSubmissionWorkspace(page, task, { persist, i
   await check();
   if (page.url() !== match.url) {
     await page.goto(match.url, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForTimeout(1500);
   }
-  const record = await readMatch();
-  if (!record || record.recordKey !== match.record.recordKey || page.url() !== match.url)
-    throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+  // Returning from the ambiguity scan reloads the SPA shell, not its result
+  // feed. Wait for the proven UUID and all reference images; an empty/stale feed
+  // is loading, not evidence that the paid task or conversation changed.
+  let record;
+  const finalDeadline = Date.now() + 8000;
+  do {
+    await check();
+    if (page.url() !== match.url) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 原会话地址已改变');
+    record = await readMatch(new Set(), match.record.recordKey);
+    if (record) break;
+    await page.waitForTimeout(250);
+  } while (Date.now() < finalDeadline);
+  if (!record) throw new Error('JIMENG_RESULT_NOT_READY: 已核验原视频，会话结果尚未重新挂载');
   await saveHandoff(task, { boundRecord: { recordKey: record.recordKey, handoffKey: record.handoffKey, submissionNonce: attempt.nonce },
     conversationLocator: { ...locator, pageUrl: match.url }, workPageFingerprint: match.url }, persist, isCurrent);
   return true;
