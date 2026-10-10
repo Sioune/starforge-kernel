@@ -1240,6 +1240,10 @@ export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: s
                created_at ASC LIMIT 1`,
   );
   if (!queued) return { did: false };
+  return executeAssemblyRender(queued);
+}
+
+async function executeAssemblyRender(queued: RenderRow): Promise<{ did: boolean; renderId?: string; status?: AssemblyRenderStatus }> {
   const startedAt = nowIso();
   try {
     const rendered = await withQueuedMediaWork("assembly-render", queued.id, queued.assembly_id, queued.source_input_version,
@@ -1269,6 +1273,30 @@ export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: s
     if (Number(failed.changes) === 1 && current && assemblyRenderInputCurrent(queued.assembly_id, queued.source_input_version))
       run("UPDATE assemblies SET status='failed', updated_at=? WHERE id=?", nowIso(), queued.assembly_id);
     return { did: true, renderId: queued.id, status: "failed" };
+  }
+}
+
+/** Explicit feature export owns only this assembly's local render. It never
+ * dispatches unrelated queues or generates replacement shots. */
+export async function ensureAssemblyFeatureMaster(id: string): Promise<RenderRow> {
+  const version=assemblyRenderInputVersion(id);
+  if(!version)throw new Error("总装不存在");
+  const current=()=>all<RenderRow>("SELECT * FROM assembly_renders WHERE assembly_id=? AND status='succeeded' AND source_input_version=? ORDER BY created_at DESC",id,version)
+    .find(row=>row.output_path && existsSync(row.output_path));
+  const existing=current();if(existing)return existing;
+  const queued=await queueAssemblyRender(id);
+  if(!queued.ok)throw new Error(queued.error);
+  if(queued.render.source_input_version!==version)throw new Error("原母版任务使用不同的剪辑配置，请先处理该任务；未重置原任务");
+  if(queued.render.status==="queued")await executeAssemblyRender(queued.render);
+  const deadline=Date.now()+60*60_000;
+  while(true){
+    assertMediaWorkCurrent();
+    const rendered=current();if(rendered)return rendered;
+    const state=get<RenderRow>("SELECT * FROM assembly_renders WHERE id=?",queued.render.id);
+    if(!state || !["queued","running"].includes(state.status))
+      throw new Error(state?.error_json ? fromJson<{message?:string}>(state.error_json,{}).message ?? "当前母版未完成" : "当前母版任务已暂停、取消或失败；原任务保留");
+    if(Date.now()>=deadline)throw new Error("等待当前母版超时；原任务保留，完成后可再次下载");
+    await new Promise(resolve=>setTimeout(resolve,500));
   }
 }
 

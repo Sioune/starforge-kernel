@@ -5,7 +5,9 @@ import { get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
-import { assemblySubtitleRenderInputVersion, getAssemblySubtitleTrack } from "./subtitles.ts";
+import { assemblySubtitleRenderInputVersion, getAssemblySubtitleTrack, assemblyFeatureContentVersion,
+  assemblyFeatureExportVersion, assemblySubtitleFeatureInputVersion, renderAssemblyFeatureExport } from "./subtitles.ts";
+import { ensureAssemblyFeatureMaster } from "./assembly.ts";
 import { assemblyDeliveryMode, acceptedUpscaleUpload, episodeUsesSampleVideo, receiptFileCurrent,
   readUpscaleState, writeUpscaleState, upscaleUploadFeature, type AssemblyDeliveryMode } from "./upscale-state.ts";
 import { mediaInputFileVersion } from "./render-input-version.ts";
@@ -26,10 +28,15 @@ export function assemblyUpscaleInfo(id: string) {
   const finalReady = Boolean(mode === "upscale" && upload && track?.outputRole === "final" && track.files.video);
   const assembly=get<{episode_id:string;ord:number}>("SELECT a.episode_id,e.ord FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?",id);
   const merge=finalReady && assembly ? resolveMergeInputs(id,assembly.episode_id,assembly.ord,"packaging") : undefined;
+  let featureConfigStale=true;
+  try{featureConfigStale=!feature || feature.exportVersion!==assemblyFeatureExportVersion(id);}catch{ /* Surface errors during the explicit export. */ }
+  const exportRun=get<{status:string;phase:string;progress:number;error:string|null}>(
+    "SELECT status,phase,progress,error FROM media_work_runs WHERE kind='upscale-feature-export' AND target_id=? ORDER BY created_at DESC LIMIT 1",id);
   return { mode, feature: feature ? { id: feature.id, fileName: basename(feature.path), width: feature.width,
     height: feature.height, durationMs: feature.durationMs, createdAt: feature.createdAt } : null,
     featureStale: Boolean(stored.feature && !feature),
     featureSoundtrackStale: Boolean(feature && featureSoundtrackPlan(id,feature)),
+    featureConfigStale, featureExport:exportRun ?? null,
     upload: upload ? { fileName: upload.name, width: upload.width, height: upload.height,
       durationMs: upload.durationMs, createdAt: upload.createdAt } : null,
     uploadStale: Boolean(stored.upload && !upload), finalReady,
@@ -60,6 +67,9 @@ export function assemblyFeatureFile(id: string, featureId: string) {
     throw new UpscaleError("UPSCALE_FEATURE_UNAVAILABLE", "该待超分正片文件不存在或已被替换，请刷新后选择可用文件", 409);
   if(featureSoundtrackPlan(id,feature))
     throw new UpscaleError("UPSCALE_FEATURE_SOUNDTRACK_STALE", "待超分正片尚未使用当前配乐，请点击更新配乐并下载待超分正片", 409);
+  if(feature.exportVersion ? feature.exportVersion!==assemblyFeatureExportVersion(id)
+    : feature.inputVersion!==assemblySubtitleFeatureInputVersion(id))
+    throw new UpscaleError("UPSCALE_FEATURE_CONFIG_STALE","待超分正片尚未使用当前剪辑、字幕或配乐，请点击下载按最新配置导出",409);
   return feature.path;
 }
 
@@ -104,12 +114,47 @@ export async function refreshAssemblyFeatureSoundtrack(id:string,featureId:strin
       guard();assertMediaWorkCurrent();
       const current=readUpscaleState(id),uploadFeature=upscaleUploadFeature(id);
       const updated={...feature,id:attemptId,inputVersion,path:outputPath,file:mediaInputFileVersion(outputPath),createdAt:nowIso(),
+        exportVersion:feature.contentVersion===assemblyFeatureContentVersion(id) ? assemblyFeatureExportVersion(id) : undefined,
         soundtrack:{source:plan.source!,bgm:plan.bgm}};
       writeUpscaleState(id,{...current,feature:updated,...(current.upload ? {uploadFeature} : {})});
       expectedFeature=updated;published=true;
       return assemblyUpscaleInfo(id);
     } finally {if(!published)await unlink(outputPath).catch(()=>undefined);}
   },guard);
+}
+
+/** One explicit download action prepares the complete current body. Only local
+ * render work is permitted here; returned 720P and packaging remain frozen. */
+export async function exportLatestAssemblyFeature(id:string) {
+  if(assemblyDeliveryMode(id)!=="upscale")throw new UpscaleError("UPSCALE_MODE_REQUIRED","请先选择正片超分后总装模式");
+  const requested=assemblyFeatureExportVersion(id);
+  if(!requested)throw new UpscaleError("ASSEMBLY_NOT_FOUND","总装不存在",404);
+  const guard=()=>{
+    if(assemblyDeliveryMode(id)!=="upscale" || assemblyFeatureExportVersion(id)!==requested)
+      throw new UpscaleError("ASSEMBLY_INPUT_CHANGED","导出期间剪辑、字幕或BGM已变化，原文件保留；请按最新配置再次下载");
+    if(get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')",id))
+      throw new UpscaleError("ASSEMBLY_BUSY","原合成任务正在执行、暂停或取消，请先处理该任务；未重置原任务");
+  };
+  await withMediaWork("upscale-feature-export",id,requested,async progress=>{
+    guard();
+    const feature=readUpscaleState(id).feature;
+    if(receiptFileCurrent(feature) && feature?.exportVersion===requested)return assemblyUpscaleInfo(id);
+    if(receiptFileCurrent(feature) && feature?.contentVersion===assemblyFeatureContentVersion(id)){
+      progress("使用当前BGM更新待超分正片",.1);
+      await refreshAssemblyFeatureSoundtrack(id,feature!.id);
+    }else{
+      progress("准备当前剪辑的正片母版",.05);
+      const source=await ensureAssemblyFeatureMaster(id);
+      guard();progress("按当前字幕、对白与BGM合成正片",.2);
+      await renderAssemblyFeatureExport(id,source.id,progress);
+    }
+    guard();assertMediaWorkCurrent();
+    const ready=readUpscaleState(id).feature;
+    if(!receiptFileCurrent(ready) || ready?.exportVersion!==requested)
+      throw new UpscaleError("UPSCALE_FEATURE_EXPORT_FAILED","最新配置正片尚未完成，原文件保留；未返回旧文件");
+    return assemblyUpscaleInfo(id);
+  },guard);
+  return assemblyUpscaleInfo(id);
 }
 export async function uploadAssemblyUpscale(id: string, featureId: string, file: File) {
   if (!get("SELECT id FROM assemblies WHERE id=?", id)) throw new UpscaleError("ASSEMBLY_NOT_FOUND", "总装不存在", 404);

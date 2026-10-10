@@ -7,7 +7,9 @@ import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 export type AssemblyDeliveryMode = "direct" | "upscale";
 export type FeatureSoundtrack = { source: { renderId: string; path: string; file: unknown; durationMs: number }; bgm: unknown };
 export type FeatureReceipt = { id: string; inputVersion: string; path: string; file: unknown;
-  width: number; height: number; durationMs: number; createdAt: string; soundtrack?: FeatureSoundtrack };
+  width: number; height: number; durationMs: number; createdAt: string; soundtrack?: FeatureSoundtrack;
+  /** Full current export configuration, independent of the returned 720P receipt. */
+  exportVersion?: string; contentVersion?: string };
 export type UpscaleReceipt = { featureId: string; path: string; file: unknown; sha256: string;
   name: string; width: number; height: number; durationMs: number; createdAt: string; hasAudio?: boolean };
 export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt;

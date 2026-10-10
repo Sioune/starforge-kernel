@@ -238,6 +238,80 @@ async function subtitlePixels(path:string,start:number) {
   await ff(["-ss",String(start),"-i",path,"-vf","scale=480:640,crop=480:200:0:440,format=gray","-frames:v","1","-f","rawvideo",raw]);
   return readFileSync(raw).filter(value=>value>200).length;
 }
+
+test("统一待超分导出：手动和自动、已有720P回传、旧文件都按最新字幕与BGM完成后下载",{timeout:180_000},async()=>{
+  const {exportLatestAssemblyFeature}=await import("./upscale.ts"),{uploadAssemblyBgm}=await import("./feature-bgm.ts");
+  for(const sample of [true,false]){
+    const f=await fixture(sample);if(!sample)setAssemblyDeliveryMode(f.id,"upscale");
+    const music=join(dir,`latest-export-${sample}.wav`);await ff(["-f","lavfi","-i","sine=frequency=880:duration=5",music]);
+    await uploadAssemblyBgm(f.id,new File([readFileSync(music)],"current.wav"));
+    run("UPDATE assemblies SET bgm_ducking=0,bgm_volume_db=-15 WHERE id=?",f.id);
+    assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+    const old=readUpscaleState(f.id).feature!,returned=join(dir,`latest-export-return-${sample}.mp4`);
+    await ff(["-i",old.path,"-vf","scale=720:960","-c:v","libx264","-c:a","copy",returned]);
+    await uploadAssemblyUpscale(f.id,old.id,new File([readFileSync(returned)],"returned.mp4"));
+    assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+    // Legacy bodies have no proof of their full export configuration.
+    const legacy=readUpscaleState(f.id);delete legacy.feature!.exportVersion;delete legacy.feature!.contentVersion;
+    run("UPDATE assemblies SET upscale_json=? WHERE id=?",toJson(legacy),f.id);
+    const track=getAssemblySubtitleTrack(f.id)!;
+    assert.ok(saveAssemblySubtitles(f.id,{cues:track.cues.map(c=>({...c,text:"使用当前字幕"})),style:{...track.style,fontSize:40}}).ok);
+    const before={...get<Record<string,unknown>>("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!},jobs=get<{n:number}>("SELECT COUNT(*) n FROM jobs")!.n;
+    const [one,two]=await Promise.all([exportLatestAssemblyFeature(f.id),exportLatestAssemblyFeature(f.id)]);
+    const fresh=readUpscaleState(f.id).feature!;
+    assert.equal(one.feature?.id,two.feature?.id);assert.notEqual(fresh.id,old.id);assert.equal(one.featureConfigStale,false);
+    assert.deepEqual({...get("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!},before,"export preserves manually edited cues and existing final execution");
+    assert.deepEqual(readUpscaleState(f.id).upload,legacy.upload);assert.deepEqual(readUpscaleState(f.id).uploadFeature,legacy.feature);
+    assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM jobs")!.n,jobs,"local export never dispatches paid generation");
+    assert.ok(await subtitlePixels(fresh.path,1)>50);assert.ok(await spectrum(fresh.path,1,880)>20);
+    assert.equal((await exportLatestAssemblyFeature(f.id)).feature?.id,fresh.id,"unchanged configuration reuses the completed current body");
+    assert.equal((await api.request(`/assemblies/${f.id}/recap-options`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({bgmVolumeDb:-30})})).status,200);
+    const stale=await api.request(`/assemblies/${f.id}/upscale/feature?featureId=${fresh.id}`);assert.equal(stale.status,409);
+    const response=await api.request(`/assemblies/${f.id}/upscale/feature/export`,{method:"POST"});assert.equal(response.status,200);
+    const quiet=readUpscaleState(f.id).feature!;assert.notEqual(quiet.id,fresh.id);
+    assert.deepEqual(await packetHashes(quiet.path),await packetHashes(fresh.path),"BGM-only export copies the already-current subtitle video");
+    assert.ok(await spectrum(quiet.path,1,880)<await spectrum(fresh.path,1,880)/4);
+    const download=await api.request(`/assemblies/${f.id}/upscale/feature?featureId=${quiet.id}&download=1`,{headers:{range:"bytes=0-127"}});
+    assert.equal(download.status,206);assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(quiet.path).subarray(0,128));
+  }
+});
+
+test("统一待超分导出自动补合成当前剪辑母版，保留已回传成片；不会推进其他剧集队列",{timeout:180_000},async()=>{
+  const {exportLatestAssemblyFeature}=await import("./upscale.ts");
+  const f=await fixture();await exportLatestAssemblyFeature(f.id);
+  const old=readUpscaleState(f.id).feature!,returned=join(dir,"current-edit-return.mp4");
+  await ff(["-i",old.path,"-vf","scale=720:960","-c:v","libx264","-c:a","copy",returned]);
+  await uploadAssemblyUpscale(f.id,old.id,new File([readFileSync(returned)],"returned.mp4"));
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const other=await fixture(),otherQueued=await queueAssemblyRender(other.id);assert.ok(otherQueued.ok);
+  const beforeState=readUpscaleState(f.id),beforeTrack={...get("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!};
+  const edl=JSON.parse(get<{edl_json:string}>("SELECT edl_json FROM assemblies WHERE id=?",f.id)!.edl_json);
+  edl.clips[0].sourceOutMs=2000;run("UPDATE assemblies SET edl_json=? WHERE id=?",toJson(edl),f.id);
+  const response=await api.request(`/assemblies/${f.id}/upscale/feature/export`,{method:"POST"});assert.equal(response.status,200,await response.clone().text());
+  const info=(await response.json()).upscale,feature=readUpscaleState(f.id).feature!;
+  assert.equal(info.featureConfigStale,false);assert.ok(Math.abs(info.feature.durationMs-2000)<200);
+  assert.notEqual(feature.soundtrack!.source.renderId,old.soundtrack!.source.renderId);
+  assert.deepEqual(readUpscaleState(f.id).upload,beforeState.upload);assert.deepEqual(readUpscaleState(f.id).uploadFeature,old);
+  assert.deepEqual({...get("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!},beforeTrack);
+  assert.equal(get<{status:string}>("SELECT status FROM assembly_renders WHERE id=?",otherQueued.render.id)!.status,"queued");
+  // Clean only the fixture's unrelated queue, never production work.
+  run("UPDATE assembly_renders SET status='cancelled' WHERE id=?",otherQueued.render.id);
+});
+
+test("统一导出没有历史正片时一键生成；缺失素材、暂停和并发配置变化明确报错且不返回旧文件",{timeout:180_000},async()=>{
+  const {exportLatestAssemblyFeature}=await import("./upscale.ts");
+  const f=await fixture();assert.equal(readUpscaleState(f.id).feature,undefined);
+  const first=await api.request(`/assemblies/${f.id}/upscale/feature/export`,{method:"POST"});assert.equal(first.status,200);
+  const old=readUpscaleState(f.id),track={...get<{status:string}>("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!};
+  run("UPDATE assembly_subtitle_tracks SET status='paused' WHERE id=?",f.trackId);
+  const stopped=await api.request(`/assemblies/${f.id}/upscale/feature/export`,{method:"POST"});assert.equal(stopped.status,409);assert.match(await stopped.text(),/暂停/);
+  assert.deepEqual(readUpscaleState(f.id),old);run("UPDATE assembly_subtitle_tracks SET status=? WHERE id=?",track.status,f.trackId);
+  const start=exportLatestAssemblyFeature(f.id);
+  run("UPDATE assemblies SET bgm_ducking=0,include_bgm=1,bgm_mode='custom',bgm_custom_path=NULL WHERE id=?",f.id);
+  await assert.rejects(start,/配置|变化|BGM/);assert.deepEqual(readUpscaleState(f.id),old);
+  const missing=await api.request(`/assemblies/${f.id}/upscale/feature/export`,{method:"POST"});assert.equal(missing.status,409);assert.match(await missing.text(),/BGM|自选/);
+  assert.deepEqual(readUpscaleState(f.id),old);
+});
 async function tick() {
   await tickEpisodePipelines("http://fixture.invalid");
   for(let n=0;n<6000 && getPipelineExecutionSnapshot().lanes.some(l=>l.active);n++) await new Promise(r=>setTimeout(r,5));

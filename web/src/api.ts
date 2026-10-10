@@ -985,6 +985,8 @@ export type AssemblyUpscaleInfo = {
   feature: { id: string; fileName: string; width: number; height: number; durationMs: number; createdAt: string } | null;
   featureStale: boolean;
   featureSoundtrackStale: boolean;
+  featureConfigStale: boolean;
+  featureExport: {status:string;phase:string;progress:number;error:string|null} | null;
   upload: { fileName: string; width: number; height: number; durationMs: number; createdAt: string } | null;
   uploadStale: boolean; finalReady: boolean;
 };
@@ -1433,6 +1435,7 @@ export const api = {
   },
   assemblyUpscale: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/upscale`),
   refreshAssemblyFeatureSoundtrack: (id: string, featureId: string) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/refresh`, {featureId}),
+  exportLatestAssemblyFeature: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/export`, {}),
   setAssemblyDeliveryMode: (id: string, mode: "direct" | "upscale") => call<{upscale:AssemblyUpscaleInfo}>("PATCH", `/api/assemblies/${id}/delivery-mode`, {mode}),
   uploadAssemblyUpscale: async (id: string, featureId: string, file: File) => {
     const form=new FormData(); form.append("file",file); form.append("featureId",featureId);

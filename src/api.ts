@@ -106,7 +106,7 @@ import { assemblyBgmInfo, assemblyBgmPath, assertBgmEditable, BgmError, uploadAs
 import { rememberBgmVolumeDb } from "./assembly/bgm-preferences.ts";
 import { assemblyBgmSettings, rememberUpscaleSoundtrackEdit } from "./assembly/upscale-soundtrack.ts";
 import { clampBgmVolumeDb, DEFAULT_BGM_VOLUME_DB } from "./shared/bgm-volume.ts";
-import { assemblyFeatureFile, assemblyUpscaleInfo, refreshAssemblyFeatureSoundtrack, setAssemblyDeliveryMode, uploadAssemblyUpscale, UpscaleError } from "./assembly/upscale.ts";
+import { assemblyFeatureFile, assemblyUpscaleInfo, refreshAssemblyFeatureSoundtrack, exportLatestAssemblyFeature, setAssemblyDeliveryMode, uploadAssemblyUpscale, UpscaleError } from "./assembly/upscale.ts";
 import { resumeAwaitingAssemblyUpscale } from "./pipeline/episode-pipeline.ts";
 import { dramaRecapTemplate, setDramaRecapTemplate, RecapTemplateError } from "./assembly/recap-template.ts";
 import {
@@ -1900,6 +1900,13 @@ api.post("/assemblies/:id/upscale/feature/refresh", async (c) => {
   catch(error) {
     if(error instanceof UpscaleError)return fail(c as never,error.status,error.code,error.message);
     return fail(c as never,409,"UPSCALE_FEATURE_REFRESH_FAILED",error instanceof Error?error.message:String(error));
+  }
+});
+api.post("/assemblies/:id/upscale/feature/export",async(c)=>{
+  try{return c.json({ok:true,upscale:await exportLatestAssemblyFeature(c.req.param("id"))});}
+  catch(error){
+    if(error instanceof UpscaleError)return fail(c as never,error.status,error.code,error.message);
+    return fail(c as never,409,"UPSCALE_FEATURE_EXPORT_FAILED",error instanceof Error?error.message:String(error));
   }
 });
 api.post("/assemblies/:id/upscale/upload", async (c) => {
