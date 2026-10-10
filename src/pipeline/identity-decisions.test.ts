@@ -97,6 +97,8 @@ test("保存两项决定精确自动接续且幂等，不批准图片、不改�
   const r = await api.request(`/episodes/${f.episode.id}/pipeline/shots/${f.shot.id}/identity-decision`, { method: "POST", headers: { "content-type": "application/json" }, body: toJson(body) });
   assert.equal(r.status, 202); assert.equal((await r.json()).resumed, true);
   assert.equal(child(f).status, "running"); assert.notEqual(child(f).active_job_id, f.auditId);
+  assert.equal(JSON.parse(get<any>("SELECT state_json FROM episode_pipelines WHERE id=?", f.parent.id)!.state_json).shotResumeFence,
+    undefined, "保存身份决定不得把整集自动化缩成永久单镜续跑");
   const state = JSON.parse(child(f).state_json);
   assert.deepEqual(state.retryAttempts, f.state.retryAttempts); assert.deepEqual(state.assetGenerationAttempts, f.state.assetGenerationAttempts);
   assert.equal(state.recoveryIssues.original.status, "needs_decision", "保存并不是审核通过");

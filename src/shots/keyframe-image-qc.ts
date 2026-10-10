@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { holdAutomaticShot } from "../pipeline/manual-shot-hold.ts";
 import { existsSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -102,7 +103,7 @@ export class KeyframeManualReviewError extends Error {
 
 export function reviewKeyframeManually(shotId: string, assetId: string, input: {
   decision: "approve" | "revoke"; reason: string; confirmed: boolean; expectedSignature: string;
-}): { qc: KeyframeImageQc; pipelinePaused: boolean } {
+}): { qc: KeyframeImageQc; pipelinePaused: boolean; shotHeld?: boolean } {
   db.exec("BEGIN IMMEDIATE");
   try {
     const shot = getShot(shotId);
@@ -138,10 +139,12 @@ export function reviewKeyframeManually(shotId: string, assetId: string, input: {
     }
     if (input.decision === "approve") selectAsset(shotId, assetId);
     else run("UPDATE assets SET selected=0 WHERE id=? AND shot_id=?", assetId, shotId);
-    const paused = input.decision === "revoke" && asset.selected
+    const shotHeld = input.decision === "revoke" && asset.selected && holdAutomaticShot(shot.episodeId, shotId,
+      { kind: "image", assetId, reason: `${shot.code} 人工采纳已撤销` });
+    const paused = input.decision === "revoke" && asset.selected && !shotHeld
       ? run(`UPDATE episode_pipelines SET status='paused',message=?,updated_at=? WHERE episode_id=? AND status='running'`,
         `${shot.code} 人工采纳已撤销；请重新优选后从检查点继续，未自动补图`, nowIso(), shot.episodeId) : undefined;
-    const result = { qc: getKeyframeImageQc(assetId)!, pipelinePaused: Boolean(paused && Number(paused.changes)) };
+    const result = { qc: getKeyframeImageQc(assetId)!, pipelinePaused: Boolean(paused && Number(paused.changes)), shotHeld };
     db.exec("COMMIT");
     return result;
   } catch (error) { db.exec("ROLLBACK"); throw error; }

@@ -192,6 +192,19 @@ test("再次单镜续跑只加入新的目标；其他暂停范围持久保留",
   assert.equal(fence.allowedCheckpointIds.includes(second.id), true); assert.equal(fence.allowedCheckpointIds.includes(f.child.id), true);
   assert.equal(fence.allowedCheckpointIds.includes(get<Row>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", f.shots[0].id)!.id), false);
 });
+
+test("完整自动化的人工作业续跑不留下永久单镜范围，历史限制留痕且旧阻断/暂停不被修改", () => {
+  const f = fixture();
+  const config = { ...JSON.parse(parentRow(f).config_json), executionMode: "end-to-end", runScope: "production" };
+  run("UPDATE episode_pipelines SET config_json=? WHERE id=?", toJson(config), f.parent.id);
+  const before = unchangedChildren(f);
+  const fence = { runId: f.parent.runId, allowedCheckpointIds: [f.child.id] };
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1, shotResumeFence: fence }), f.parent.id);
+  resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
+  const state = JSON.parse(parentRow(f).state_json);
+  assert.equal(state.shotResumeFence, undefined); assert.deepEqual(state.retiredShotResumeFence.fence, fence);
+  assert.deepEqual(unchangedChildren(f), before);
+});
 test("明确整集续跑才解除单镜范围；被拒绝的请求不撤防护", () => {
   const f = fixture(); resumeEpisodeShotPipeline(f.ep.id, f.shots[2].id, f.request);
   const original = parentRow(f);

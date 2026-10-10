@@ -1215,7 +1215,7 @@ export const api = {
     call<{ qc: KeyframeImageQc }>("POST", `/api/shots/${shotId}/assets/${assetId}/keyframe-qc`, { force }),
   reviewKeyframeManually: (shotId: string, assetId: string, body: {
     decision: "approve" | "revoke"; reason: string; confirmed: boolean; expectedSignature: string;
-  }) => call<{ qc: KeyframeImageQc; pipelinePaused: boolean }>("POST", `/api/shots/${shotId}/assets/${assetId}/keyframe-manual-review`, body),
+  }) => call<{ qc: KeyframeImageQc; pipelinePaused: boolean; shotHeld?: boolean }>("POST", `/api/shots/${shotId}/assets/${assetId}/keyframe-manual-review`, body),
   shotContinuity: (shotId: string) =>
     call<{ continuity: { previousShot: string | null; previousAssetId: string | null; adjacent: boolean; sharedEntities: string[];
       comparisons: { shot: string; assetId: string; entities: string[]; adjacent: boolean }[]; locks: string[];
@@ -1293,7 +1293,7 @@ export const api = {
   },
   deleteShotVideoUpload: (shotId: string, assetId: string) =>
     call<{ removed: { assetId: string; wasSelected: boolean; duplicate: boolean; filePreserved: boolean;
-      assemblyAffected: boolean; pipelinePaused: boolean } }>("DELETE", `/api/shots/${shotId}/video-uploads/${assetId}`),
+      assemblyAffected: boolean; pipelinePaused: boolean; shotHeld?: boolean } }>("DELETE", `/api/shots/${shotId}/video-uploads/${assetId}`),
   manualVideoEdits: (shotId: string) =>
     call<{ edits: ManualVideoEdit[] }>("GET", `/api/shots/${shotId}/manual-video-edits`),
   manualVideoEdit: (shotId: string, editId: string) =>

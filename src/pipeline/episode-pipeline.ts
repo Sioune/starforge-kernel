@@ -88,6 +88,7 @@ import { aggregateRetryLedger } from "./retry-ledger.ts";
 import { acceptedBriefAfter, freshAssetCandidateAfter, assetGenerationJobs, assetPreparationInputVersion, assetPreparationOrder,
   hasUnreviewedHumanRejection, MAX_ASSET_GENERATIONS_PER_RUN, repairableAssetImageReview } from "./asset-preparation-policy.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
+import type { ManualShotHold } from "./manual-shot-hold.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
 import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
 import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
@@ -286,6 +287,8 @@ type PipelineState = {
     authoritativeUpscale?: boolean;
   };
   completionTarget?: "keyframes" | "videos" | "subtitled-final";
+  manualShotHold?: ManualShotHold;
+  retiredShotResumeFence?: { fence: ShotResumeFence; retiredAt: string; reason: string };
   /** DeepSeek 无视觉审核时保留候选，等关键帧闸门人工选择。 */
   keyframeCandidates?: Record<string, string>;
   /** QC 技术故障只重试同一张已落盘候选，不重新付费生图。 */
@@ -611,6 +614,18 @@ function scopedInitialState(parent: PipelineRow, shot: Shot, inheritActive: bool
 }
 
 /** Migration is lazy and idempotent. Existing paid jobs remain attached to their original shot. */
+function manualHeldResultReady(child: PipelineRow, shot: Shot): boolean {
+  const hold = pipelineState(child).manualShotHold;
+  const asset = hold && usableSelectedAsset(shot.id, hold.kind);
+  if (!hold || !asset) return false;
+  if (hold.kind === "image") {
+    const qc = getKeyframeImageQc(asset.id);
+    if (qc && !keyframeQcAccepted(qc)) return false;
+    if (child.active_job_id && getJobExecution(child.active_job_id)?.job.status === "cancelled") return false;
+  }
+  return true;
+}
+
 function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
   ensureShotPipelineTable();
   const shots = listShots(parent.episode_id);
@@ -647,16 +662,30 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     if (current.status === "cancelled") continue;
     // Explicit single-shot pauses remain stopped. The separate, configured
     // keyframe-review gate may still be released by its confirmed approval.
-    if (current.status === "paused" && current.stage !== "keyframe-review") continue;
     const childState = pipelineState(current);
+    const holdReleased = current.status === "paused" && manualHeldResultReady(current, shot);
+    if (current.status === "paused" && current.stage !== "keyframe-review" && !holdReleased) continue;
     const frontier = shotFrontier(parent, shot, childState);
     const signature = current.status === "attention" ? shotCheckpointSignature(shot) : undefined;
-    const changedBlockedInput = current.status === "attention" && childState.blockedInputSignature !== signature;
+    const changedBlockedInput = current.status === "attention" && Boolean(childState.blockedInputSignature)
+      && childState.blockedInputSignature !== signature;
     const actualVideo = frontier === "create-assembly";
     const gateReleased = current.stage === "keyframe-review" && frontier !== "keyframe-review";
+    // A human hold must not detach an in-flight prompt or paid generation.
+    // Let its original stage collect/validate the original receipt first.
+    if (holdReleased && current.active_job_id && getJobExecution(current.active_job_id)
+      && getJobExecution(current.active_job_id)?.job.status !== "cancelled") {
+      const next = { ...childState, manualShotHold: undefined };
+      updatePipeline(current, { status: "running", state: next, error: null, finishedAt: null,
+        message: `${shot.code} 合格优选已保存，自动接回原任务和回执；保留原生成预算` });
+      recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: shot.id, kind: "recovery",
+        detail: { action: "manual-result-handoff", checkpointId: current.id, originalJobId: current.active_job_id,
+          previousHold: childState.manualShotHold, result: "resumed", budget: "unchanged" } });
+      continue;
+    }
     // Completed/failed work is reconsidered only after a real input/output change, not every tick.
     const removedResult = current.status === "completed" && !actualVideo;
-    if ((actualVideo && current.status !== "completed") || gateReleased || changedBlockedInput || removedResult) {
+    if ((actualVideo && current.status !== "completed") || gateReleased || changedBlockedInput || removedResult || holdReleased) {
       if (changedBlockedInput && childState.assetDiscovery && !actualVideo && !gateReleased && !removedResult) {
         // Shared asset approval may wake a failed text checkpoint. Its original
         // discovery receipt still belongs to the stage; clearing only the job
@@ -674,6 +703,12 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
         continue;
       }
       const nextState = clearActiveState(current, childState);
+      if (holdReleased) {
+        delete nextState.manualShotHold;
+        recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: shot.id, kind: "recovery",
+          detail: { action: "manual-result-handoff", previousHold: childState.manualShotHold,
+            result: "resumed", checkpointId: current.id, stage: frontier, budget: "unchanged" } });
+      }
       if (actualVideo && nextState.dependencyKeyframeRepair?.status === "repairing") nextState.dependencyKeyframeRepair = {
         ...nextState.dependencyKeyframeRepair, status: "resolved", finishedAt: nowIso(),
       };
@@ -690,6 +725,58 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     updatePipeline(child, { status: "cancelled", message: "分镜已被替换，旧检查点保留但不再推进", finishedAt: nowIso() });
   }
   return shotRows(parent).filter((child) => shots.some((shot) => shot.id === child.scope_shot_id));
+}
+
+/** Attention is an aggregate display, not a user pause. Recompute schedulability
+ * from the original run after a real resolution, a returned result, or a newly
+ * added independent shot. No child error, retry ledger or payment ceiling resets. */
+export function reconcileAutomaticShotContinuations(episodeId?: string, source = "scheduler") {
+  for (const parent of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
+    AND json_extract(state_json,'$.shotSchedulerVersion')=1${episodeId ? " AND episode_id=?" : ""}`,
+    ...(episodeId ? [episodeId] : []))) {
+    if (!SHOT_WORK_STAGES.has(parent.stage) || pipelineLaneById.has(parent.id)) continue;
+    const state = pipelineState(parent), config = pipelineConfig(parent), children = shotRows(parent);
+    const shots = listShots(parent.episode_id);
+    const automatic = config.executionMode === "end-to-end" && config.runScope === "production";
+    const permitted = children.filter(child => shotResumeScopeAllows(state, parent.run_id, child.id)
+      && shots.some(shot => shot.id === child.scope_shot_id));
+    const repaired = permitted.find(child => {
+      const shot = getShot(child.scope_shot_id!)!, childState = pipelineState(child);
+      if (child.status === "attention") return Boolean(usableSelectedAsset(shot.id, "video")
+        || (childState.blockedInputSignature && childState.blockedInputSignature !== shotCheckpointSignature(shot)));
+      if (!automatic) return false;
+      if (child.status === "paused") return manualHeldResultReady(child, shot);
+      if (child.status === "running") return child.stage !== "generate-keyframes" || Boolean(child.active_job_id)
+        || !shotDependencyWait(child.stage, withReadContext(() => sceneRelation(shot.id)), false);
+      return false;
+    });
+    const newShot = automatic ? shots.find(shot => !children.some(child => child.scope_shot_id === shot.id)
+      && shotResumeScopeAllows(state, parent.run_id)) : undefined;
+    const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
+      && children.every(child => !["paused", "cancelled"].includes(child.status));
+    if (!repaired && !newShot && !allVideos) continue;
+    updatePipeline(parent, { status: "running", error: null, finishedAt: null,
+      message: "检测到已解决的卡点或可独立推进工作，原自动化接管后续；其余卡点、人工暂停和生成预算保留" });
+    recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id,
+      targetId: repaired?.scope_shot_id ?? newShot?.id, kind: "recovery",
+      detail: { action: "automatic-handoff", source, checkpointId: repaired?.id,
+        reason: repaired ? "checkpoint-evidence-or-runnable-branch" : newShot ? "new-shot" : "all-selected-videos",
+        result: "resumed", budget: "unchanged" } });
+  }
+}
+
+/** Successful human writes are a wake-up signal, never an approval or a retry
+ * authorization. Capture the original run before the HTTP operation; ignore late
+ * responses from replaced runs, rejected requests and deliberate pauses/cancels. */
+export function handBackManualIntervention(requestId: string | undefined) {
+  if (!requestId) return;
+  const receipts = all<{ run_id: string; action: string }>(
+    "SELECT run_id,action FROM automation_manual_interventions WHERE request_id=? AND outcome='accepted'", requestId);
+  for (const receipt of receipts) {
+    if (/:(pause|cancel|reset|resume)$/u.test(receipt.action)) continue;
+    const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE run_id=? AND status='attention'", receipt.run_id);
+    if (parent) reconcileAutomaticShotContinuations(parent.episode_id, `human:${requestId}`);
+  }
 }
 
 function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
@@ -712,14 +799,16 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
   delete state.activeRecoveryKey;
   state.partialCompletion = children.some((child) => Boolean(pipelineState(child).partialCompletion))
     || Boolean(Object.keys(state.skippedTasks ?? {}).length || Object.keys(state.keyframeBlocks ?? {}).length || Object.keys(state.propContinuityBlocks ?? {}).length);
-  const incomplete = children.filter((child) => !usableSelectedAsset(child.scope_shot_id!, "video"));
+  const incomplete = children.filter((child) => pipelineState(child).manualShotHold
+    || !usableSelectedAsset(child.scope_shot_id!, "video"));
   if (!incomplete.length && shots.length === children.length) {
     advance(parent, "create-assembly", `全部 ${children.length} 镜实际优选视频齐备；进入总装`, state);
     return rowForEpisode(parent.episode_id);
   }
   const gateWaiting = incomplete.filter((child) => child.stage === "keyframe-review" && child.status === "paused");
   const blocked = incomplete.filter((child) => child.status === "attention");
-  const active = incomplete.filter((child) => child.status === "running");
+  const active = incomplete.filter((child) => child.status === "running" && shotResumeScopeAllows(state, parent.run_id, child.id));
+  const held = incomplete.filter((child) => child.status === "paused" && pipelineState(child).manualShotHold);
   const cancelled = incomplete.filter((child) => child.status === "cancelled");
   const gated = shouldStopAtKeyframeGate(pipelineConfig(parent).executionMode!, pipelineConfig(parent).runScope!);
   if (gated && gateWaiting.length === incomplete.length) {
@@ -731,14 +820,14 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
       || !shotDependencyWait(child.stage, withReadContext(() => sceneRelation(child.scope_shot_id!)), false)
       || Boolean(completedKeyframeDependency(child)));
     const dependencyWaiting = active.length - independent.length;
-    const allBlocked = (blocked.length > 0 || cancelled.length > 0) && !independent.length;
+    const allBlocked = (blocked.length > 0 || cancelled.length > 0 || held.length > 0) && !independent.length;
     const stage = incomplete.map((child) => child.stage).sort((a, b) => BASE_PROGRESS[a] - BASE_PROGRESS[b])[0];
     const firstError = blocked[0] ? fromJson<{ code: string; message: string } | null>(blocked[0].error_json, null) : null;
     const progress = children.reduce((sum, child) => sum + (child.status === "completed" ? BASE_PROGRESS["create-assembly"] : child.progress), 0) / children.length;
     updatePipeline(parent, { status: allBlocked ? "attention" : "running", stage, state, activeJobId: null, progress,
       error: allBlocked ? firstError ?? (cancelled.length ? { code: "PIPELINE_CANCELLED_CHECKPOINTS", message: `${cancelled.length} 个有效分镜仍已取消；需明确恢复本集取消检查点，尚未派发生成任务` }
         : { code: "SHOT_DEPENDENCIES_BLOCKED", message: "剩余镜头等待已隔离依赖；未跳过、未放行总装" }) : null,
-      message: `${gated ? `${children.filter(child => usableSelectedAsset(child.scope_shot_id!, "image")).length}/${children.length} 镜关键帧已优选` : `${children.length - incomplete.length}/${children.length} 镜视频完成`}；${independent.length} 镜独立推进，${dependencyWaiting} 镜等待前镜，${blocked.length} 镜待修复，${gateWaiting.length} 镜等待整集关键帧确认${cancelled.length ? `，${cancelled.length} 镜已取消` : ""}。${allBlocked ? "当前无可独立推进工作，请处理显示的阻断或取消状态。" : "按各镜原检查点推进，依赖等待和审核进展见逐镜任务。"}${incomplete.length === 1 ? ` ${incomplete[0].message}` : ""}` });
+      message: `${gated ? `${children.filter(child => usableSelectedAsset(child.scope_shot_id!, "image")).length}/${children.length} 镜关键帧已优选` : `${children.length - incomplete.length}/${children.length} 镜视频完成`}；${independent.length} 镜独立推进，${dependencyWaiting} 镜等待前镜，${blocked.length} 镜待修复，${gateWaiting.length} 镜等待整集关键帧确认${held.length ? `，${held.length} 镜等待重新优选（保存后自动接续）` : ""}${cancelled.length ? `，${cancelled.length} 镜已取消` : ""}。${allBlocked ? "当前无可独立推进工作；解决对应卡点后自动复核并接续，其余阻断保持。" : "按各镜原检查点推进，依赖等待和审核进展见逐镜任务。"}${incomplete.length === 1 ? ` ${incomplete[0].message}` : ""}` });
   }
   return rowForEpisode(parent.episode_id);
 }
@@ -5839,7 +5928,7 @@ function resumeCancelledPrompt(row: PipelineRow, state: PipelineState, jobId: st
 
 /** Explicitly resume one current attention checkpoint. No episode rescan,
  * configuration replacement, budget reset, selection or task creation. */
-export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions) {
+export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions, automaticHandoff = false) {
   if (!options || [options.runId, options.checkpointId, options.checkpointUpdatedAt].some(value =>
     typeof value !== "string" || !value.trim() || value.length > 100))
     throw new PipelineApiError("SHOT_CHECKPOINT_RESUME_INVALID", "请重新加载逐镜进度后，仅继续当前镜头");
@@ -5868,14 +5957,20 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
   db.exec("SAVEPOINT single_shot_resume");
   try {
     const parentState = pipelineState(parent);
+    const fullAutomationHandoff = pipelineConfig(parent).executionMode === "end-to-end"
+      && pipelineConfig(parent).runScope === "production";
     const allowed = new Set(parentState.shotResumeFence?.runId === parent.run_id
       ? parentState.shotResumeFence.allowedCheckpointIds
       : shotRows(parent).filter(sibling => sibling.status === "running").map(sibling => sibling.id));
     allowed.add(child.id);
     updatePipeline(parent, { ...(parent.status === "attention" ? { status: "running" as const, error: null, finishedAt: null,
-      message: `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` } : {}),
-      state: { ...parentState, shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [...allowed].sort() } } });
-    const resumedState = keyframeRoundForHumanResume(child, state, shot.id);
+      message: fullAutomationHandoff ? `${shot.code} 原检查点交回自动化；其他真实依赖满足的镜头继续`
+        : `仅继续 ${shot.code} 原检查点；其他待处理/暂停镜头及现有通道保持不变` } : {}),
+      state: fullAutomationHandoff ? { ...parentState, shotResumeFence: undefined,
+        ...(parentState.shotResumeFence ? { retiredShotResumeFence: { fence: parentState.shotResumeFence,
+          retiredAt: nowIso(), reason: "full-automation-human-handoff" } } : {}) }
+        : { ...parentState, shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [...allowed].sort() } } });
+    const resumedState = automaticHandoff ? state : keyframeRoundForHumanResume(child, state, shot.id);
     const freshRound = resumedState !== state;
     const promptResume = resumeCancelledPrompt(child,
       restoreAssetDiscoveryConfigurationForResume(child, resumedState, pipelineConfig(parent)), child.active_job_id);
@@ -5886,6 +5981,9 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
     const written = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
     if (written?.run_id !== parent.run_id || written.status !== "running")
       throw new PipelineApiError("SHOT_CHECKPOINT_CHANGED", "检查点在操作期间变化，未恢复其他任务");
+    if (automaticHandoff) recordAutomationEvent({ episodeId, runId: parent.run_id, targetId: shotId, kind: "recovery",
+      detail: { action: "human-decision-handoff", checkpointId: child.id,
+        previousError: fromJson(child.error_json, null), result: "resumed", budget: "unchanged" } });
     db.exec("RELEASE single_shot_resume");
   } catch (error) { db.exec("ROLLBACK TO single_shot_resume; RELEASE single_shot_resume"); throw error; }
   return getEpisodePipeline(episodeId);
@@ -7220,16 +7318,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconnectFailedVideoKeyframes(yieldIfBusy);
   await reconcileScopedDependencyResolutions(yieldIfBusy);
   await reconcilePassedKeyframeSelections(yieldIfBusy);
-  // A changed real dependency may unblock automation; explicit pause/cancel never does.
-  for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention' AND json_extract(state_json,'$.shotSchedulerVersion')=1")) {
-    const repaired = shotRows(parent).some((child) => {
-      if (!shotResumeScopeAllows(pipelineState(parent), parent.run_id, child.id)) return false;
-      const shot = child.scope_shot_id ? getShot(child.scope_shot_id) : undefined;
-      return child.status === "attention" && shot && pipelineState(child).blockedInputSignature !== shotCheckpointSignature(shot);
-    });
-    if (repaired) updatePipeline(parent, { status: "running", error: null, message: "检测到隔离镜头的真实输入/原产物已变化，自动复核依赖，不增加盲重试预算" });
-    await yieldIfBusy();
-  }
+  reconcileAutomaticShotContinuations();
   const rows = all<PipelineRow>(
     "SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC",
   );

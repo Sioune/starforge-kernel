@@ -159,7 +159,7 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
       humanEntityDecisionHistory: [...history, ...(oldSpec.humanEntityDecision ? [oldSpec.humanEntityDecision] : [])] }) });
     if (!currentHumanEntityDecisions(shotId)) conflict("身份决定与当前原文或挂载不匹配，未接续任务");
     resumeEpisodeShotPipeline(episodeId, shotId, { runId: card.runId,
-      checkpointId: card.checkpointId, checkpointUpdatedAt: card.checkpointUpdatedAt });
+      checkpointId: card.checkpointId, checkpointUpdatedAt: card.checkpointUpdatedAt }, true);
     // Start a fresh text-only inventory immediately. Leaving the old partial
     // preparation report in place could otherwise advance to prompt writing
     // before the full original inventory (including new actors) was revisited.

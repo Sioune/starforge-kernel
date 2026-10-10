@@ -212,6 +212,40 @@ test("撤销当前人工优选暂停运行流水线，不自动换图或重新�
   assert.equal(selectedAssets(f.shot.id, "image")!.id, other.id);
 });
 
+test("完整自动化撤销采纳只等待本镜，复核保存后接回原自动化，其他独立检查点和预算保留", async () => {
+  const f = fixture(); approve(f.shot, f.image);
+  const sibling = createShot({ episodeId: f.episode.id, code: "SH002", title: "独立空景", prompt: "空景" });
+  const p = startEpisodePipeline(f.episode.id, { executionMode: "end-to-end" })!;
+  getEpisodePipeline(f.episode.id, true);
+  const at = nowIso(), checkpointId = newId("spipe"), siblingId = newId("spipe");
+  run("UPDATE episode_pipelines SET stage='generate-keyframes',state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), p.id);
+  getEpisodePipeline(f.episode.id, true);
+  for (const [s, id] of [[f.shot, checkpointId], [sibling, siblingId]] as const)
+    run(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,progress,message,created_at,updated_at)
+      VALUES(?,?,?,?,?,'running','generate-keyframes',?,?,0.4,'原检查点',?,?)`, id, p.id, s.id, f.episode.id, p.runId,
+      toJson(p.config), toJson({ retryAttempts: { original: 2 }, keyframeRounds: { [s.id]: [{ id: "original-budget", generations: ["paid-1", "paid-2"] }] } }), at, at);
+  const originalSibling = get("SELECT * FROM episode_shot_pipelines WHERE id=?", siblingId);
+  const jobs = get<{ n: number }>("SELECT count(*) n FROM jobs")!.n;
+  const withdrawn = reviewKeyframeManually(f.shot.id, f.image.id, { decision: "revoke", reason: "复查等待",
+    confirmed: true, expectedSignature: getKeyframeImageQc(f.image.id)!.reviewSignature });
+  assert.equal(withdrawn.shotHeld, true); assert.equal(withdrawn.pipelinePaused, false);
+  assert.equal(getEpisodePipeline(f.episode.id)!.status, "running");
+  assert.equal(get<any>("SELECT status FROM episode_shot_pipelines WHERE id=?", checkpointId)!.status, "paused");
+  const { reconcileAutomaticShotContinuations } = await import("../pipeline/episode-pipeline.ts");
+  run("UPDATE episode_pipelines SET status='attention' WHERE id=?", p.id);
+  run("UPDATE episode_shot_pipelines SET status='attention' WHERE id=?", siblingId);
+  const stoppedSibling = get("SELECT * FROM episode_shot_pipelines WHERE id=?", siblingId);
+  reconcileAutomaticShotContinuations(f.episode.id);
+  assert.equal(getEpisodePipeline(f.episode.id)!.status, "attention", "未复核前不自动补图或绕过拒绝");
+  const response = await post(`/shots/${f.shot.id}/assets/${f.image.id}/keyframe-manual-review`, {
+    decision: "approve", reason: "逐格核对可采纳", confirmed: true, expectedSignature: getKeyframeImageQc(f.image.id)!.reviewSignature });
+  assert.equal(response.status, 200); assert.equal(getEpisodePipeline(f.episode.id)!.status, "running");
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", siblingId), stoppedSibling);
+  assert.equal(get<{ n: number }>("SELECT count(*) n FROM jobs")!.n, jobs);
+  assert.equal(JSON.parse(get<any>("SELECT state_json FROM episode_shot_pipelines WHERE id=?", checkpointId)!.state_json).keyframeRounds[f.shot.id][0].id, "original-budget");
+  assert.ok(originalSibling);
+});
+
 test("剧情或关键帧文字修改使人工验收过期，旧弹窗确认被拒绝，新复核才可重新采纳", async () => {
   const f = fixture();
   approve(f.shot, f.image);

@@ -21,6 +21,9 @@ const { getProfile, upsertProfile } = await import("../providers/registry.ts");
 const { startEpisodePipeline, tickEpisodePipelines, getEpisodePipeline, getPipelineExecutionSnapshot,
   pauseEpisodePipeline, resumeEpisodePipeline, cancelEpisodePipeline, resetEpisodePipeline, startAssemblyAutomation,
   keyframeInputSignature } = await import("./episode-pipeline.ts");
+const { reconcileAutomaticShotContinuations } = await import("./episode-pipeline.ts");
+const { removeExternalUploadedVideo } = await import("../shots/video-upload-management.ts");
+const { api } = await import("../api.ts");
 const { automationRuntimeSnapshot } = await import("./automation-observability.ts");
 const { planRecoveryIssue } = await import("./recovery-policy.ts");
 seedProfilesIfEmpty();
@@ -488,4 +491,80 @@ test("explicit from-script reset is the rebuild entry point and preserves archiv
   assert.equal(all("SELECT id FROM shots WHERE episode_id=?", ep.id).length, 1, "old shots stay intact until the replacement plan is ready to apply");
   assert.ok(get("SELECT id FROM episode_pipeline_archives WHERE episode_id=? AND run_id=? AND reset_mode='from-script'", ep.id, before.runId));
   assert.ok(get("SELECT id FROM assets WHERE id=?", saved.id), "rebuild archives media instead of deleting files/assets");
+});
+
+test("withdrawing a selected upload holds only that shot; reselection automatically hands back without a new budget or submit", async () => {
+  const d = createDrama({ title: "人工介入后自动接管" }), ep = episode(d.id);
+  const held = shot(ep.id, "SH001", prompt), independent = shot(ep.id, "SH002", prompt);
+  const original = asset(d.id, held.id, "video"); selectAsset(held.id, original.id);
+  selectAsset(independent.id, asset(d.id, independent.id, "image").id);
+  begin(ep.id); const calls = fakeProvider(); await step();
+  const parent = getEpisodePipeline(ep.id)!;
+  const node = get<any>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=?", held.id)!;
+  const marker = { original: 2 };
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson({ retryAttempts: marker,
+    keyframeRounds: { [held.id]: [{ id: "paid-original-round", generations: ["paid-1", "paid-2"] }] } }), node.id);
+  const removed = removeExternalUploadedVideo(held.id, original.id);
+  assert.equal(removed.shotHeld, true); assert.equal(removed.pipelinePaused, false);
+  assert.equal(getEpisodePipeline(ep.id)!.status, "running");
+  const submits = calls.filter(c => c.path.endsWith("/generate")).length;
+  for (let n = 0; n < 3; n++) await step();
+  assert.equal(calls.filter(c => c.path.endsWith("/generate")).length, submits);
+  assert.equal(getEpisodePipeline(ep.id)!.shotCheckpoints.find(c => c.shotId === held.id)!.status, "paused");
+  assert.equal(getEpisodePipeline(ep.id)!.shotCheckpoints.find(c => c.shotId === independent.id)!.activeJobId,
+    parent.shotCheckpoints.find(c => c.shotId === independent.id)!.activeJobId);
+  const replacement = asset(d.id, held.id, "video");
+  const response = await api.request(`/shots/${held.id}/assets/${replacement.id}/select`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: "{}" });
+  assert.equal(response.status, 200); await step();
+  const result = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", node.id)!;
+  assert.equal(result.status, "completed"); assert.equal(result.run_id, parent.runId);
+  assert.equal(JSON.parse(result.state_json).manualShotHold, undefined);
+  assert.deepEqual(JSON.parse(result.state_json).retryAttempts, marker);
+  assert.equal(JSON.parse(result.state_json).keyframeRounds[held.id][0].id, "paid-original-round");
+  assert.equal(calls.filter(c => c.path.endsWith("/generate")).length, submits);
+  assert.ok(all<any>("SELECT detail_json FROM automation_runtime_events WHERE run_id=?", parent.runId)
+    .some(e => JSON.parse(e.detail_json).action === "manual-result-handoff"));
+});
+
+test("an attention aggregate cannot strand an already running independent child or a newly added shot", async () => {
+  const d = createDrama({ title: "新增分支仍自动生产" }), ep = episode(d.id), s = shot(ep.id, "SH001", prompt);
+  selectAsset(s.id, asset(d.id, s.id, "image").id);
+  begin(ep.id); const calls = fakeProvider(); await step();
+  const existing = getEpisodePipeline(ep.id)!.shotCheckpoints[0], runId = getEpisodePipeline(ep.id)!.runId;
+  run("UPDATE episode_pipelines SET status='attention' WHERE episode_id=?", ep.id);
+  await step(); assert.equal(getEpisodePipeline(ep.id)!.status, "running");
+  assert.equal(getEpisodePipeline(ep.id)!.shotCheckpoints[0].activeJobId, existing.activeJobId);
+  run("UPDATE episode_shot_pipelines SET status='attention',error_json=? WHERE id=?", toJson({ code: "ORIGINAL_BLOCK", message: "未决定" }), existing.id);
+  const preserved = get("SELECT * FROM episode_shot_pipelines WHERE id=?", existing.id);
+  run("UPDATE episode_pipelines SET status='attention' WHERE episode_id=?", ep.id);
+  const newBranch = shot(ep.id, "SH002", prompt); selectAsset(newBranch.id, asset(d.id, newBranch.id, "image").id);
+  await step();
+  assert.equal(getEpisodePipeline(ep.id)!.status, "running");
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", existing.id), preserved);
+  assert.equal(getEpisodePipeline(ep.id)!.runId, runId);
+  assert.equal(calls.filter(c => c.path === `/api/shots/${newBranch.id}/generate`).length, 1);
+  for (let n = 0; n < 3; n++) await step();
+  assert.equal(calls.filter(c => c.path === `/api/shots/${newBranch.id}/generate`).length, 1);
+});
+
+test("all delivered child results wake the original assembly tail; deliberate pause/cancel and single-shot fence remain authoritative", async () => {
+  const d = createDrama({ title: "成片接续" }), ep = episode(d.id), s = shot(ep.id, "SH001", prompt);
+  selectAsset(s.id, asset(d.id, s.id, "image").id);
+  begin(ep.id); fakeProvider(); await step();
+  const runId = getEpisodePipeline(ep.id)!.runId;
+  selectAsset(s.id, asset(d.id, s.id, "video").id);
+  run("UPDATE episode_shot_pipelines SET status='completed',stage='create-assembly',active_job_id=NULL WHERE episode_id=?", ep.id);
+  for (const status of ["paused", "cancelled"]) {
+    run("UPDATE episode_pipelines SET status=? WHERE episode_id=?", status, ep.id);
+    reconcileAutomaticShotContinuations(ep.id);
+    assert.equal(getEpisodePipeline(ep.id)!.status, status);
+  }
+  run("UPDATE episode_pipelines SET status='attention' WHERE episode_id=?", ep.id);
+  reconcileAutomaticShotContinuations(ep.id);
+  assert.equal(getEpisodePipeline(ep.id)!.status, "running"); assert.equal(getEpisodePipeline(ep.id)!.runId, runId);
+  const extra = shot(ep.id, "SH002", prompt); selectAsset(extra.id, asset(d.id, extra.id, "image").id);
+  run("UPDATE episode_pipelines SET status='attention',state_json=? WHERE episode_id=?",
+    toJson({ shotSchedulerVersion: 1, shotResumeFence: { runId, allowedCheckpointIds: [] } }), ep.id);
+  reconcileAutomaticShotContinuations(ep.id); assert.equal(getEpisodePipeline(ep.id)!.status, "attention");
 });

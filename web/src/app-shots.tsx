@@ -249,7 +249,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           setBusyKind("");
           setPendingPromptResult({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
           setCodexPromptJob({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
-          setCurrentNote("原任务结果尚未完成交接。查看页面不会启动审核或修复；可在下方继续处理已有结果，不必重新写作。自动化仅在原流水线仍运行时继续。");
+          setCurrentNote("原任务结果尚未完成交接。可在下方继续处理已有结果，不必重新写作；卡点解决后原自动化会接管后续，主动暂停或取消仍保持停止。");
           return;
         }
         const focusResult = () => window.requestAnimationFrame(() => {
@@ -495,7 +495,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           // Continue observing GET receipts: the background owner may finish
           // without any user action. Pending is not a terminal/manual stop.
           setBusyKind(""); setPendingPromptResult(codexPromptJob);
-          setCurrentNote("原任务结果尚未完成交接。查看页面不会启动审核或修复；可继续处理已有结果，不必重新写作。自动化仅在原流水线仍运行时继续。");
+          setCurrentNote("原任务结果尚未完成交接。可继续处理已有结果，不必重新写作；卡点解决后原自动化会接管后续，主动暂停或取消仍保持停止。");
           return;
         }
         setPendingPromptResult(null);
@@ -776,7 +776,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       const { removed } = await api.deleteShotVideoUpload(shotId, asset.id);
       setVideoUploadNote("已从本分镜删除外部回传视频，归档文件保留。"
         + (removed.wasSelected ? "已清除优选，请重新选择。" : "")
-        + (removed.pipelinePaused ? "本集自动化已暂停，重新优选后可从检查点继续。" : "")
+        + (removed.shotHeld ? "仅本镜等待重新优选，保存合格成果后自动接续；其他独立镜头继续。" : removed.pipelinePaused ? "本集自动化已暂停，重新优选后可从检查点继续。" : "")
         + (removed.assemblyAffected ? "已有总装引用未改动，请重新优选并同步总装后再渲染。" : ""));
       if (rejectingAsset?.id === asset.id) setRejectingAsset(null);
       window.dispatchEvent(new Event("starforge:shot-nav-changed"));
@@ -1752,8 +1752,8 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
                 setKeyframeAssetError("");
                 const result = await api.reviewKeyframeManually(shotId, a.id, body);
                 setKeyframeAssetNote(body.decision === "approve"
-                  ? "已按人工复核优选，保留 AI 原结论；后续流程采用此图。若流水线已暂停或待处理，请回本集从检查点继续。"
-                  : `已撤销人工采纳${result.pipelinePaused ? "，运行中的流水线已暂停，未自动补图" : ""}。`);
+                  ? "已按人工复核优选，保留 AI 原结论；原自动化会复核并接管后续。主动暂停或取消的流程仍保持停止。"
+                  : `已撤销人工采纳${result.shotHeld ? "，仅本镜等待重新优选，保存合格成果后自动接续；其他独立镜头继续" : result.pipelinePaused ? "，运行中的流水线已暂停，未自动补图" : ""}。`);
                 window.dispatchEvent(new Event("starforge:shot-nav-changed"));
                 reload(); continuity.reload();
               }}

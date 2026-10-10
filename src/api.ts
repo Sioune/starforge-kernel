@@ -187,7 +187,7 @@ import {
 import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHealth, resolveProfile, resolveSecretValue, setProfileSecret, upsertProfile } from "./providers/registry.ts";
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
-  cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo,
+  cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
   keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
@@ -242,7 +242,7 @@ api.use("*", async (c, next) => {
   const tail = path.split("/").at(-1) ?? "";
   const action = `${c.req.method}:${target?.type ?? "unknown"}:${/^[a-z][a-z-]{0,60}$/u.test(tail) ? tail : "edit"}`;
   const receipt = target ? beginManualIntervention(target, action, { resumeCancelled: Boolean(resume) }) : undefined;
-  try { await next(); settleManualIntervention(receipt, c.res.ok); }
+  try { await next(); settleManualIntervention(receipt, c.res.ok); if (c.res.ok) handBackManualIntervention(receipt); }
   catch (error) { settleManualIntervention(receipt, false); throw error; }
 });
 api.use("/episodes/:id/pipeline/*", async (c, next) => {

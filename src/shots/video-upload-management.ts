@@ -1,5 +1,6 @@
 import { db, get, nowIso, run } from "../db.ts";
 import { getAsset, getEpisode, getShot, type Asset } from "../domain.ts";
+import { holdAutomaticShot } from "../pipeline/manual-shot-hold.ts";
 
 export class VideoUploadRemovalError extends Error {
   code: string;
@@ -25,6 +26,7 @@ export type VideoUploadRemoval = {
   filePreserved: true;
   assemblyAffected: boolean;
   pipelinePaused: boolean;
+  shotHeld?: boolean;
 };
 
 /**
@@ -73,12 +75,14 @@ export function removeExternalUploadedVideo(shotId: string, assetId: string): Vi
     run("UPDATE asset_rejections SET resolved=1 WHERE target_type='shot' AND target_id=? AND asset_id=?", shotId, assetId);
     run("UPDATE shots SET updated_at=? WHERE id=?", now, shotId);
     // 人工删除优选不能让流水线立即自动补片花费；保留原检查点和在途任务。
-    const paused = asset.selected ? run(`UPDATE episode_pipelines SET status='paused',updated_at=?,
+    const shotHeld = asset.selected && holdAutomaticShot(shot.episodeId, shotId,
+      { kind: "video", assetId, reason: `${shot.code} 外部优选视频已删除` });
+    const paused = asset.selected && !shotHeld ? run(`UPDATE episode_pipelines SET status='paused',updated_at=?,
       message=? WHERE episode_id=? AND status='running'`, now,
       `${shot.code} 外部优选视频已删除；请重新优选后从检查点继续，未自动补片`, shot.episodeId) : undefined;
     db.exec("COMMIT");
     return { assetId, wasSelected: asset.selected, duplicate: false, filePreserved: true,
-      assemblyAffected, pipelinePaused: Boolean(paused && Number(paused.changes)) };
+      assemblyAffected, pipelinePaused: Boolean(paused && Number(paused.changes)), shotHeld };
   } catch (error) {
     db.exec("ROLLBACK");
     throw error;
