@@ -223,6 +223,7 @@ type PipelineState = {
   keyframeGateSignature?: string;
   /** The signature that actually failed, not a new attempt budget on every scheduler tick. */
   blockedInputSignature?: string;
+  blockedJobReceipt?: { jobId: string; signature: string };
   dependencyWait?: { shotId: string; reason: string };
   dependencyReviews?: Record<string, { shotId: string; assetId: string; inputSignature?: string; status: string; checkedAt: string }>;
   dependencyKeyframeRepair?: { status: "repairing" | "resolved"; requesterId: string; sourceImageId: string;
@@ -614,6 +615,36 @@ function scopedInitialState(parent: PipelineRow, shot: Shot, inheritActive: bool
 }
 
 /** Migration is lazy and idempotent. Existing paid jobs remain attached to their original shot. */
+function checkpointJobReceipt(jobId: string | null) {
+  const execution = jobId ? getJobExecution(jobId) : undefined;
+  if (!execution) return undefined;
+  return { execution, jobId: execution.job.id, signature: createHash("sha256").update(toJson([
+    execution.job.status, execution.job.finishedAt, execution.job.output, execution.job.error,
+  ])).digest("hex") };
+}
+
+function returnedOwnedTextReceipt(child: PipelineRow, parent: PipelineRow): boolean {
+  if (child.status !== "attention" || pipelineLaneById.has(child.id) || !child.scope_shot_id) return false;
+  const code = fromJson<{ code?: string }>(child.error_json, {}).code;
+  if (!code || /CANCEL/iu.test(code)) return false;
+  const receipt = checkpointJobReceipt(child.active_job_id), state = pipelineState(child);
+  const job = receipt?.execution.job, owner = receipt?.execution.request.options?.pipelineOwner as
+    { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (!receipt || job?.status !== "succeeded" || job.capability !== "text" || job.output?.kind !== "text"
+    || job.targetType !== "shot" || job.targetId !== child.scope_shot_id
+    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id) return false;
+  const changed = state.blockedJobReceipt ? state.blockedJobReceipt.jobId === receipt.jobId
+    && state.blockedJobReceipt.signature !== receipt.signature
+    : Boolean(job.finishedAt && Date.parse(job.finishedAt) > Date.parse(child.updated_at));
+  if (!changed) return false;
+  if (state.assetDiscovery) {
+    const input = state.assetDiscovery.input;
+    if (assetDiscoveryInput(child.scope_shot_id, input.trigger, input.purpose,
+      input.formal?.candidate.id, input.formal?.visualAvailable, input.mountedTargetIds).inputSignature !== input.inputSignature) return false;
+  }
+  return true;
+}
+
 function manualHeldResultReady(child: PipelineRow, shot: Shot): boolean {
   const hold = pipelineState(child).manualShotHold;
   const asset = hold && usableSelectedAsset(shot.id, hold.kind);
@@ -731,18 +762,19 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
  * from the original run after a real resolution, a returned result, or a newly
  * added independent shot. No child error, retry ledger or payment ceiling resets. */
 export function reconcileAutomaticShotContinuations(episodeId?: string, source = "scheduler") {
-  for (const parent of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status='attention'
+  for (const parent of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status IN ('running','attention')
     AND json_extract(state_json,'$.shotSchedulerVersion')=1${episodeId ? " AND episode_id=?" : ""}`,
     ...(episodeId ? [episodeId] : []))) {
     if (!SHOT_WORK_STAGES.has(parent.stage) || pipelineLaneById.has(parent.id)) continue;
     const state = pipelineState(parent), config = pipelineConfig(parent), children = shotRows(parent);
+    if (parent.status === "running" && !children.some(child => child.status === "attention" && child.active_job_id)) continue;
     const shots = listShots(parent.episode_id);
     const automatic = config.executionMode === "end-to-end" && config.runScope === "production";
     const permitted = children.filter(child => shotResumeScopeAllows(state, parent.run_id, child.id)
       && shots.some(shot => shot.id === child.scope_shot_id));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!, childState = pipelineState(child);
-      if (child.status === "attention") return Boolean(usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(returnedOwnedTextReceipt(child, parent) || usableSelectedAsset(shot.id, "video")
         || (childState.blockedInputSignature && childState.blockedInputSignature !== shotCheckpointSignature(shot)));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -754,10 +786,24 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
+    const returned = permitted.filter(child => returnedOwnedTextReceipt(child, parent));
+    if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
-    updatePipeline(parent, { status: "running", error: null, finishedAt: null,
+    if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
       message: "检测到已解决的卡点或可独立推进工作，原自动化接管后续；其余卡点、人工暂停和生成预算保留" });
-    recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id,
+    for (const repaired of returned) {
+      const next = { ...pipelineState(repaired) }, key = next.activeRecoveryKey ?? `${repaired.stage}:${repaired.scope_shot_id}:blocked`;
+      if (next.recoveryIssues?.[key]) {
+        next.recoveryIssues = { ...next.recoveryIssues, [key]: { ...next.recoveryIssues[key], status: "retry_at", nextCheckAt: nowIso() } };
+        next.activeRecoveryKey = key;
+      }
+      updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
+        message: "原文字任务已有新的成功回执，自动接回原检查点验证；未批准内容或补充生成预算" });
+      recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
+        detail: { action: "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
+          previousError: fromJson(repaired.error_json, null), result: "validating", budget: "unchanged" } });
+    }
+    if (parent.status === "attention") recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id,
       targetId: repaired?.scope_shot_id ?? newShot?.id, kind: "recovery",
       detail: { action: "automatic-handoff", source, checkpointId: repaired?.id,
         reason: repaired ? "checkpoint-evidence-or-runnable-branch" : newShot ? "new-shot" : "all-selected-videos",
@@ -870,6 +916,8 @@ function updatePipeline(row: PipelineRow, patch: {
   if (row.scope_shot_id && patch.status === "attention") {
     const shot = getShot(row.scope_shot_id);
     state = { ...state, blockedInputSignature: shot ? shotCheckpointSignature(shot) : "deleted" };
+    const receipt = checkpointJobReceipt(patch.activeJobId === undefined ? row.active_job_id : patch.activeJobId);
+    if (receipt) state = { ...state, blockedJobReceipt: { jobId: receipt.jobId, signature: receipt.signature } };
     if (patch.error) {
       const key = `${patch.stage ?? row.stage}:${row.scope_shot_id}:blocked`;
       const issue = planRecoveryIssue({ key, runId: row.run_id, inputVersion: state.blockedInputSignature!,

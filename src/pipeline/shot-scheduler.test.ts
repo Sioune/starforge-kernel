@@ -568,3 +568,34 @@ test("all delivered child results wake the original assembly tail; deliberate pa
     toJson({ shotSchedulerVersion: 1, shotResumeFence: { runId, allowedCheckpointIds: [] } }), ep.id);
   reconcileAutomaticShotContinuations(ep.id); assert.equal(getEpisodePipeline(ep.id)!.status, "attention");
 });
+
+for (const parentStatus of ["running", "attention"]) test(`returned original text receipt reconnects its exact child under ${parentStatus}, keeping budgets and validating normally`, async () => {
+  const d = createDrama({ title: "文字结果回交" }), ep = episode(d.id), s = shot(ep.id, "SH001");
+  selectAsset(s.id, asset(d.id, s.id, "image").id);
+  begin(ep.id); const calls = fakeProvider(); await step();
+  const original = getEpisodePipeline(ep.id)!.shotCheckpoints[0]; assert.equal(original.stage, "write-video-prompts");
+  assert.ok(original.activeJobId);
+  const jobId = original.activeJobId;
+  const input = JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?", jobId)!.input_json);
+  input.options = { ...input.options, pipelineOwner: { pipelineId: getEpisodePipeline(ep.id)!.id,
+    runId: getEpisodePipeline(ep.id)!.runId, shotNodeId: original.id } };
+  run("UPDATE jobs SET input_json=?,status='failed',finished_at=? WHERE id=?", toJson(input), new Date().toISOString(), jobId);
+  await step(); await step();
+  const blocked = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", original.id)!;
+  assert.equal(blocked.status, "attention");
+  const state = JSON.parse(blocked.state_json); assert.equal(state.blockedJobReceipt.jobId, jobId);
+  run("UPDATE episode_pipelines SET status=? WHERE episode_id=?", parentStatus, ep.id);
+  const raw = get("SELECT * FROM episode_shot_pipelines WHERE id=?", original.id);
+  reconcileAutomaticShotContinuations(ep.id);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", original.id), raw, "same failed receipt is not a new repair");
+  run("UPDATE jobs SET status='succeeded',output_json=?,finished_at=? WHERE id=?", toJson({ kind: "text", text: toJson({ prompt }) }), new Date().toISOString(), jobId);
+  const requests = calls.length;
+  reconcileAutomaticShotContinuations(ep.id);
+  const resumed = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", original.id)!;
+  assert.equal(resumed.status, "running"); assert.equal(resumed.active_job_id, jobId); assert.equal(resumed.run_id, blocked.run_id);
+  assert.deepEqual(JSON.parse(resumed.state_json).retryAttempts, state.retryAttempts);
+  assert.equal(calls.length, requests, "handoff itself cannot invoke a supplier or approve a prompt");
+  await step();
+  assert.ok(calls.some(c => c.path === `/api/shots/${s.id}/write-prompt/codex/${jobId}`), "normal original-result validation resumes");
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=? AND capability='text'", s.id).length, 1);
+});
