@@ -11,6 +11,8 @@ export type FeatureReceipt = { id: string; inputVersion: string; path: string; f
 export type UpscaleReceipt = { featureId: string; path: string; file: unknown; sha256: string;
   name: string; width: number; height: number; durationMs: number; createdAt: string; hasAudio?: boolean };
 export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt;
+  /** The returned video's source stays frozen when the downloadable soundtrack is updated. */
+  uploadFeature?: FeatureReceipt;
   soundtrackEdit?: { featureId: string; source?: FeatureSoundtrack["source"] } };
 
 /** The selected video's frozen generation request, never today's model preference. */
@@ -66,6 +68,11 @@ export function currentUpscaleUpload(id: string, featureVersion: string | undefi
  * edits to shots, EDL, subtitles, BGM settings or the low-resolution master. */
 export function acceptedUpscaleUpload(id: string): UpscaleReceipt | undefined {
   if (assemblyDeliveryMode(id) !== "upscale") return undefined;
-  const { feature, upload } = readUpscaleState(id);
+  const { upload } = readUpscaleState(id), feature = upscaleUploadFeature(id);
   return feature && upload?.featureId === feature.id && receiptFileCurrent(upload) ? upload : undefined;
+}
+
+export function upscaleUploadFeature(id: string): FeatureReceipt | undefined {
+  const state = readUpscaleState(id), feature = state.uploadFeature ?? state.feature;
+  return feature?.id === state.upload?.featureId ? feature : undefined;
 }

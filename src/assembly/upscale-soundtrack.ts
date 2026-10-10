@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import { all, get, toJson } from "../db.ts";
 import { assemblyBgmPath } from "./feature-bgm.ts";
 import { mediaInputFileVersion } from "./render-input-version.ts";
-import { readUpscaleState, receiptFileCurrent, writeUpscaleState, type FeatureReceipt, type FeatureSoundtrack } from "./upscale-state.ts";
+import { readUpscaleState, receiptFileCurrent, writeUpscaleState, upscaleUploadFeature, type FeatureReceipt, type FeatureSoundtrack } from "./upscale-state.ts";
 
 /** Only explicit soundtrack controls may replace a returned video's sound. */
 export function assemblyBgmSettings(id: string) {
@@ -33,11 +33,13 @@ function originalSource(id:string,feature:FeatureReceipt):FeatureSoundtrack["sou
 export function rememberUpscaleSoundtrackEdit(id:string,before:unknown) {
   const state=readUpscaleState(id);
   if(!state.feature || toJson(before)===toJson(assemblyBgmSettings(id)))return;
-  writeUpscaleState(id,{...state,soundtrackEdit:{featureId:state.feature.id,source:originalSource(id,state.feature)}});
+  const feature=upscaleUploadFeature(id) ?? state.feature;
+  writeUpscaleState(id,{...state,soundtrackEdit:{featureId:feature.id,source:originalSource(id,feature)}});
 }
 
-export function upscaleSoundtrackPlan(id:string) {
-  const state=readUpscaleState(id),feature=state.feature;
+/** Downloadable pre-upscale media and returned media have separate frozen inputs. */
+export function featureSoundtrackPlan(id:string,feature=readUpscaleState(id).feature,onlyExplicit=false) {
+  const state=readUpscaleState(id);
   if(!feature)return null;
   const bgm=assemblyBgmSettings(id);
   const explicit=state.soundtrackEdit?.featureId===feature.id;
@@ -47,17 +49,26 @@ export function upscaleSoundtrackPlan(id:string) {
   if(!feature.soundtrack && bgm.enabled && bgm.mode==="custom") {
     try{historicalCustom=!bgm.path || statSync(bgm.path).birthtimeMs>Date.parse(feature.createdAt);}catch{historicalCustom=true;}
   }
-  if(!explicit && !historicalCustom)return null;
+  if((onlyExplicit || !feature.soundtrack) && !explicit && !historicalCustom)return null;
   if(feature.soundtrack && toJson(feature.soundtrack.bgm)===toJson(bgm))return null;
-  const source=feature.soundtrack?.source ?? state.soundtrackEdit?.source ?? originalSource(id,feature);
+  const source=feature.soundtrack?.source ?? (explicit ? state.soundtrackEdit?.source : undefined) ?? originalSource(id,feature);
   return {policy:"explicit-bgm-from-frozen-dialogue-v1",bgm,source,sourceFile:mediaInputFileVersion(source?.path)};
 }
 
-export function assertUpscaleSoundtrackPlan(id:string,durationMs:number) {
-  const plan=upscaleSoundtrackPlan(id);
+export function upscaleSoundtrackPlan(id:string) {
+  return featureSoundtrackPlan(id,upscaleUploadFeature(id) ?? readUpscaleState(id).feature,true);
+}
+
+export function assertFeatureSoundtrackPlan(id:string,feature:FeatureReceipt,durationMs=feature.durationMs,onlyExplicit=false) {
+  const plan=featureSoundtrackPlan(id,feature,onlyExplicit);
   if(!plan)return null;
   if(!plan.source || !receiptFileCurrent(plan.source) || Math.abs(plan.source.durationMs-durationMs)>200)
     throw new Error("BGM_SOURCE_UNAVAILABLE：更换音乐需要这份超分正片对应的原始对白母版；原母版缺失、已变化或时长不符。请恢复对应母版，或上传已使用新音乐的720P正片；不会叠加旧音乐或改用当前剪辑。");
   if(plan.bgm.enabled)assemblyBgmPath(id);
   return plan;
+}
+
+export function assertUpscaleSoundtrackPlan(id:string,durationMs:number) {
+  const feature=upscaleUploadFeature(id) ?? readUpscaleState(id).feature;
+  return feature ? assertFeatureSoundtrackPlan(id,feature,durationMs,true) : null;
 }

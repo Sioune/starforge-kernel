@@ -155,6 +155,84 @@ test("历史回传换音乐找回对应原母版，不改绑最新母版；无�
   assert.deepEqual(readUpscaleState(f.id).upload,upload);assert.equal(getAssemblySubtitleTrack(f.id)?.status,"succeeded");
   saved.feature!.path=originalPath;run("UPDATE assemblies SET upscale_json=? WHERE id=?",toJson(saved),f.id);
 });
+
+test("已回传后的待超分下载独立更新配乐：旧音轨不可误下载，原画面字幕与正式成片保留",{timeout:180_000},async()=>{
+  const f=await fixture(),{uploadAssemblyBgm}=await import("./feature-bgm.ts");
+  const old=join(dir,"download-old.wav"),custom=join(dir,"download-new.wav");
+  await ff(["-f","lavfi","-i","sine=frequency=220:duration=5",old]);
+  await ff(["-f","lavfi","-i","sine=frequency=880:duration=5",custom]);
+  await uploadAssemblyBgm(f.id,new File([readFileSync(old)],"old.wav"));
+  run("UPDATE assemblies SET bgm_ducking=0 WHERE id=?",f.id);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const feature=readUpscaleState(f.id).feature!,returned=join(dir,"download-returned.mp4");
+  await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","aac",returned]);
+  await uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(returned)],"returned.mp4"));
+  await uploadAssemblyBgm(f.id,new File([readFileSync(custom)],"new.wav"));
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  assert.equal(assemblyUpscaleInfo(f.id).featureSoundtrackStale,true);
+  const before=readUpscaleState(f.id),final=get("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId),version=assemblySubtitleRenderInputVersion(f.id);
+  const originalBytes=readFileSync(feature.path),uploadBytes=readFileSync(before.upload!.path);
+  const getOld=await api.request(`/assemblies/${f.id}/upscale/feature?featureId=${feature.id}&download=1`);
+  assert.equal(getOld.status,409);assert.match((await getOld.json()).error.code,/SOUNDTRACK_STALE/);
+  assert.deepEqual(readUpscaleState(f.id),before,"GET must not update or dispatch work");
+  const refresh=()=>api.request(`/assemblies/${f.id}/upscale/feature/refresh`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({featureId:feature.id})});
+  const replies=await Promise.all([refresh(),refresh()]);for(const reply of replies)assert.equal(reply.status,200);
+  const a=await replies[0].json(),b=await replies[1].json();assert.equal(a.upscale.feature.id,b.upscale.feature.id,"duplicate in-flight clicks share one local execution");
+  const current=readUpscaleState(f.id),updated=current.feature!;
+  assert.notEqual(updated.id,feature.id);assert.equal(a.upscale.featureSoundtrackStale,false);
+  assert.equal(a.upscale.finalReady,true);assert.equal(assemblySubtitleRenderInputVersion(f.id),version);
+  assert.deepEqual(get("SELECT * FROM assembly_subtitle_tracks WHERE id=?",f.trackId),final);
+  assert.deepEqual(current.upload,before.upload);assert.deepEqual(current.uploadFeature,feature);
+  assert.deepEqual(readFileSync(feature.path),originalBytes);assert.deepEqual(readFileSync(before.upload!.path),uploadBytes);
+  assert.deepEqual(await packetHashes(updated.path),await packetHashes(feature.path));
+  assert.deepEqual(await packetTimestamps(updated.path),await packetTimestamps(feature.path));
+  assert.equal(updated.width,feature.width);assert.equal(updated.height,feature.height);assert.equal(updated.durationMs,feature.durationMs);
+  const music=await spectrum(updated.path,1,880);assert.ok(music>30);assert.ok(await spectrum(updated.path,1,440)>100);
+  assert.ok(await spectrum(updated.path,1,220)<music/20,"remove old music instead of mixing into the old soundtrack");
+  assert.equal((await probe(updated.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac");
+  const download=await api.request(`/assemblies/${f.id}/upscale/feature?featureId=${updated.id}&download=1`,{headers:{range:"bytes=0-127"}});
+  assert.equal(download.status,206);assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(updated.path).subarray(0,128));
+  assert.match(download.headers.get("content-disposition")!,/attachment/);
+  const repeat=await api.request(`/assemblies/${f.id}/upscale/feature/refresh`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({featureId:updated.id})});
+  assert.equal(repeat.status,200);assert.equal((await repeat.json()).upscale.feature.id,updated.id);
+  assert.equal((await api.request(`/assemblies/${f.id}/upscale/feature?featureId=${feature.id}`)).status,409);
+  // The next returned file belongs to the new download, with no old frozen audio fallback.
+  const next=join(dir,"download-next-return.mp4");
+  await ff(["-i",updated.path,"-vf","scale=720:960","-c:v","libx264","-c:a","copy",next]);
+  await uploadAssemblyUpscale(f.id,updated.id,new File([readFileSync(next)],"next.mp4"));
+  assert.equal(readUpscaleState(f.id).uploadFeature,undefined);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const output=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.output_path;
+  assert.deepEqual(await packetHashes(output,"a:0"),await packetHashes(next,"a:0"));
+});
+
+test("手动与自动通道都能在超分前更新音量或关闭BGM；缺失对白母版和暂停任务保留原记录",{timeout:180_000},async()=>{
+  const {refreshAssemblyFeatureSoundtrack}=await import("./upscale.ts"),{uploadAssemblyBgm}=await import("./feature-bgm.ts");
+  for(const sample of [true,false]) {
+    const f=await fixture(sample);if(!sample)setAssemblyDeliveryMode(f.id,"upscale");
+    const custom=join(dir,`download-before-${sample}.wav`);
+    await ff(["-f","lavfi","-i","sine=frequency=880:duration=5",custom]);
+    await uploadAssemblyBgm(f.id,new File([readFileSync(custom)],"new.wav"));
+    run("UPDATE assemblies SET bgm_ducking=0,bgm_volume_db=-15 WHERE id=?",f.id);
+    assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+    const feature=readUpscaleState(f.id).feature!,music=await spectrum(feature.path,1,880);
+    assert.equal((await api.request(`/assemblies/${f.id}/recap-options`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({bgmVolumeDb:-30})})).status,200);
+    await refreshAssemblyFeatureSoundtrack(f.id,feature.id);
+    const quiet=readUpscaleState(f.id).feature!;assert.ok(await spectrum(quiet.path,1,880)<music/4);
+    assert.equal((await api.request(`/assemblies/${f.id}/recap-options`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({includeBgm:false})})).status,200);
+    run("UPDATE assembly_subtitle_tracks SET status='paused' WHERE id=?",f.trackId);
+    const paused=readUpscaleState(f.id);await assert.rejects(refreshAssemblyFeatureSoundtrack(f.id,quiet.id),/暂停/);
+    assert.deepEqual(readUpscaleState(f.id),paused);run("UPDATE assembly_subtitle_tracks SET status='succeeded' WHERE id=?",f.trackId);
+    await refreshAssemblyFeatureSoundtrack(f.id,quiet.id);
+    const dry=readUpscaleState(f.id).feature!;
+    assert.deepEqual(await packetHashes(dry.path,"a:0"),await packetHashes(feature.soundtrack!.source.path,"a:0"));
+    assert.deepEqual(await packetHashes(dry.path),await packetHashes(feature.path));
+    assert.equal((await api.request(`/assemblies/${f.id}/recap-options`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({includeBgm:true})})).status,200);
+    const {writeFileSync}=await import("node:fs"),source=dry.soundtrack!.source.path;writeFileSync(source,Buffer.concat([readFileSync(source),Buffer.from("changed")]));
+    const saved=readUpscaleState(f.id);await assert.rejects(refreshAssemblyFeatureSoundtrack(f.id,dry.id),/BGM_SOURCE_UNAVAILABLE/);
+    assert.deepEqual(readUpscaleState(f.id),saved);
+  }
+});
 async function subtitlePixels(path:string,start:number) {
   const raw=join(dir,`pixels-${serial}-${start}.raw`);
   await ff(["-ss",String(start),"-i",path,"-vf","scale=480:640,crop=480:200:0:440,format=gray","-frames:v","1","-f","rawvideo",raw]);

@@ -12,7 +12,7 @@ import { resolveMergeInputs } from "./recap.ts";
 import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-input-version.ts";
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
 import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnchor, type CharacterLabelStyleId } from "./character-labels.ts";
-import { assemblyDeliveryMode, acceptedUpscaleUpload, receiptFileCurrent, writeUpscaleState, readUpscaleState, type UpscaleReceipt } from "./upscale-state.ts";
+import { assemblyDeliveryMode, acceptedUpscaleUpload, receiptFileCurrent, writeUpscaleState, readUpscaleState, upscaleUploadFeature, type UpscaleReceipt } from "./upscale-state.ts";
 import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { subtitleCanvasScale } from "./subtitle-layout.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
@@ -480,7 +480,7 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
   if (!upload) return assemblySubtitleFeatureInputVersion(assemblyId);
   const assembly = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)!;
   const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1, "packaging");
-  const feature = readUpscaleState(assemblyId).feature;
+  const feature = upscaleUploadFeature(assemblyId);
   const edit=upscaleSoundtrackPlan(assemblyId);
   return createHash("sha256").update(toJson({ phase: "upscaled-final", policy: UPSCALE_FINAL_POLICY, assemblyId, upload,
     soundtrack: edit ?? (upload.hasAudio === true ? null : { feature, file: mediaInputFileVersion(feature?.path) }),
@@ -492,7 +492,7 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
 function subtitleRenderInputCurrent(row: SubtitleRow): boolean {
   if (!row.source_input_version) return false;
   if (row.source_input_version === assemblySubtitleRenderInputVersion(row.assembly_id)) return true;
-  const upload=acceptedUpscaleUpload(row.assembly_id),feature=readUpscaleState(row.assembly_id).feature;
+  const upload=acceptedUpscaleUpload(row.assembly_id),feature=upscaleUploadFeature(row.assembly_id);
   const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",row.assembly_id);
   if (!upload || !feature || !assembly || row.status!=="succeeded" || upscaleSoundtrackPlan(row.assembly_id)) return false;
   const merge=resolveMergeInputs(assembly.id,assembly.episode_id,getEpisode(assembly.episode_id)?.ord ?? 1,"packaging");
@@ -788,7 +788,7 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
 async function packageUploadedBody(row: SubtitleRow,assembly: AssemblyRow,upload: UpscaleReceipt): Promise<void> {
   const ord=getEpisode(assembly.episode_id)?.ord ?? 1;
   const merge=resolveMergeInputs(assembly.id,assembly.episode_id,ord,"packaging");
-  const feature=readUpscaleState(assembly.id).feature;
+  const feature=upscaleUploadFeature(assembly.id);
   const soundtrack=assertUpscaleSoundtrackPlan(assembly.id,upload.durationMs);
   const attemptId=newId("package");
   const outputPath=join(dirname(upload.path),`${basename(upload.path,extname(upload.path))}_正式成片_${row.id}_${attemptId}.mp4`);

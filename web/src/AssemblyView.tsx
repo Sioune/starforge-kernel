@@ -520,7 +520,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     try {
       await api.uploadAssemblyBgm(assemblyId,file);
       await loadRecaps();
-      setRecapFeedback({kind:"success",text:"BGM 已校验并保存，已选用自选模式；重新生成成片将使用该文件。已回传720P正片只更新混音，画面与字幕保持不变。"});
+      setRecapFeedback({kind:"success",text:"BGM 已校验并保存，已选用自选模式。点击下载待超分正片时会先更新配乐；送去超分的正片将使用该文件。已回传720P也可单独更新正式成片。"});
     } catch(e) { setRecapFeedback({kind:"error",text:e instanceof Error ? e.message : String(e)}); }
     finally { setBgmBusy(false); }
   };
@@ -642,7 +642,25 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     try { const result=await api.assemblyUpscale(assemblyId); setUpscale(result.upscale); }
     catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
   };
-  useEffect(() => { void loadUpscale(); }, [assemblyId, subtitle?.status, subtitle?.fileName, subtitle?.renderStale]);
+  useEffect(() => { void loadUpscale(); }, [assemblyId, subtitle?.status, subtitle?.fileName, subtitle?.renderStale, recapSaving, bgmBusy]);
+  const downloadFeature = async () => {
+    setUpscaleBusy(true); setUpscaleFeedback("正在检查待超分正片的配乐…");
+    try {
+      let {upscale:current}=await api.assemblyUpscale(assemblyId);
+      if(!current.feature)throw new Error("待超分正片不可用，请先生成正片。");
+      if(current.featureSoundtrackStale) {
+        setUpscaleFeedback("正在更新待超分正片的配乐，画面与字幕保持原样…");
+        current=(await api.refreshAssemblyFeatureSoundtrack(assemblyId,current.feature.id)).upscale;
+      }
+      setUpscale(current);
+      if(!current.feature || current.featureSoundtrackStale)throw new Error("配乐尚未更新完成，请按提示处理后重试。");
+      const link=document.createElement("a");
+      link.href=`/api/assemblies/${assemblyId}/upscale/feature?featureId=${encodeURIComponent(current.feature.id)}&download=1`;
+      link.download="";document.body.appendChild(link);link.click();link.remove();
+      setUpscaleFeedback("正在下载使用当前配乐的待超分正片（含字幕、对白和BGM，无片头片尾）。超分后上传720P，再总装下集预告。");
+    } catch(error) {setUpscaleFeedback(error instanceof Error?error.message:String(error));}
+    finally {setUpscaleBusy(false);}
+  };
   const changeDeliveryMode = async (mode: "direct" | "upscale") => {
     setUpscaleBusy(true); setUpscaleFeedback("");
     try { const result=await api.setAssemblyDeliveryMode(assemblyId,mode); setUpscale(result.upscale); await load(); await loadSubtitles(); }
@@ -1846,12 +1864,14 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
               : subtitle?.status === "queued" ? "正式总装已排队。" : "超分正片已保存，可单独生成正式成片。"
             : upscale.feature ? "480P 正片已就绪，等待外部超分后上传。" : "先渲染总装母版，再生成待超分正片。"}</p>
           {(upscale.featureStale || upscale.uploadStale) && <p className="err-box">保存的视频文件不存在或已被替换，请重新上传可用视频；无需重新超分。</p>}
+          {upscale.featureSoundtrackStale && <p role="status">待超分正片的配乐需要更新。点击下方按钮会先替换为当前BGM，再下载正确的正片。</p>}
           {upscale.feature && <div className="row" style={{flexWrap:"wrap",gap:12}}>
-            <a className="assembly-download" href={`/api/assemblies/${assemblyId}/upscale/feature?featureId=${encodeURIComponent(upscale.feature.id)}&download=1`} download>下载待超分正片 · {formatDuration(upscale.feature.durationMs)}</a>
+            <button className="assembly-download" disabled={upscaleBusy || activeSubtitle || recapSaving || bgmBusy || dirty || subtitleDirty}
+              onClick={()=>void downloadFeature()}>{upscaleBusy ? "处理中…" : upscale.featureSoundtrackStale ? "更新配乐并下载待超分正片" : "下载待超分正片"} · {formatDuration(upscale.feature.durationMs)}</button>
             <label>上传 720P 超分正片并总装 <input aria-label="上传 720P 超分正片" type="file" accept=".mp4,.mov,.mkv,.webm"
               disabled={upscaleBusy || activeSubtitle || dirty || subtitleDirty || recapSaving}
               onChange={event => {const file=event.target.files?.[0]; event.target.value=""; if(file) void uploadUpscaledFeature(file);}} /></label>
-            <span className="hint">正式总装以回传正片为准，仅加装所选片头片尾，保留画面、时长和字幕。未修改配乐时复制回传音轨；明确更换BGM或调整音量后，从对应原始对白重新混音，避免叠加旧音乐。无需重新超分。</span>
+            <span className="hint">第一步：下载含当前BGM的待超分正片，交给机器从480P超分到720P。第二步：回传720P后，只加装所选片头片尾。更新待超分正片的配乐不会覆盖已经上传的720P或已有正式成片。</span>
           </div>}
           {upscale.upload && <>
             <p className="hint">已上传：{upscale.upload.fileName} · {upscale.upload.width}×{upscale.upload.height}</p>

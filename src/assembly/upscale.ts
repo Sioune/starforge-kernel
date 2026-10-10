@@ -1,16 +1,18 @@
 import { createHash } from "node:crypto";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { mkdir, open, unlink } from "node:fs/promises";
-import { get, newId, nowIso, projectAssetDir, run } from "../db.ts";
-import { FFPROBE_EXECUTABLE } from "../system-tools.ts";
+import { get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
-import { withMediaWork } from "../runtime/media-work.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 import { assemblySubtitleRenderInputVersion, getAssemblySubtitleTrack } from "./subtitles.ts";
 import { assemblyDeliveryMode, acceptedUpscaleUpload, episodeUsesSampleVideo, receiptFileCurrent,
-  readUpscaleState, writeUpscaleState, type AssemblyDeliveryMode } from "./upscale-state.ts";
+  readUpscaleState, writeUpscaleState, upscaleUploadFeature, type AssemblyDeliveryMode } from "./upscale-state.ts";
 import { mediaInputFileVersion } from "./render-input-version.ts";
 import { resolveMergeInputs } from "./recap.ts";
 import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
+import { assemblyBgmSettings, assertFeatureSoundtrackPlan, featureSoundtrackPlan } from "./upscale-soundtrack.ts";
+import { renderUpscaledFinal } from "./upscale-final-render.ts";
 
 export class UpscaleError extends Error {
   code: string; status: number;
@@ -27,6 +29,7 @@ export function assemblyUpscaleInfo(id: string) {
   return { mode, feature: feature ? { id: feature.id, fileName: basename(feature.path), width: feature.width,
     height: feature.height, durationMs: feature.durationMs, createdAt: feature.createdAt } : null,
     featureStale: Boolean(stored.feature && !feature),
+    featureSoundtrackStale: Boolean(feature && featureSoundtrackPlan(id,feature)),
     upload: upload ? { fileName: upload.name, width: upload.width, height: upload.height,
       durationMs: upload.durationMs, createdAt: upload.createdAt } : null,
     uploadStale: Boolean(stored.upload && !upload), finalReady,
@@ -55,7 +58,58 @@ export function assemblyFeatureFile(id: string, featureId: string) {
   const feature = receiptFileCurrent(stored) ? stored : undefined;
   if (assemblyDeliveryMode(id) !== "upscale" || !feature || feature.id !== featureId)
     throw new UpscaleError("UPSCALE_FEATURE_UNAVAILABLE", "该待超分正片文件不存在或已被替换，请刷新后选择可用文件", 409);
+  if(featureSoundtrackPlan(id,feature))
+    throw new UpscaleError("UPSCALE_FEATURE_SOUNDTRACK_STALE", "待超分正片尚未使用当前配乐，请点击更新配乐并下载待超分正片", 409);
   return feature.path;
+}
+
+/** Explicit local audio refresh, separate from final packaging. Never reburn video,
+ * replace an accepted upload, rerun shots, or dispatch paid generation. */
+export async function refreshAssemblyFeatureSoundtrack(id:string,featureId:string) {
+  const state=readUpscaleState(id),feature=state.feature;
+  if(assemblyDeliveryMode(id)!=="upscale" || !feature || feature.id!==featureId || !receiptFileCurrent(feature))
+    throw new UpscaleError("UPSCALE_FEATURE_UNAVAILABLE","待超分正片不可用，请刷新后选择当前正片");
+  const assertIdle=()=>{
+    if(get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')",id))
+      throw new UpscaleError("ASSEMBLY_BUSY","原合成任务正在执行、暂停或取消，请先处理原任务");
+  };
+  assertIdle();
+  const plan=assertFeatureSoundtrackPlan(id,feature);
+  if(!plan)return assemblyUpscaleInfo(id);
+  const bgmVersion=toJson(assemblyBgmSettings(id)),inputVersion=createHash("sha256").update(toJson({
+    phase:"pre-upscale-soundtrack-v1",feature,plan})).digest("hex");
+  let expectedFeature=feature;
+  const guard=()=>{
+    assertIdle();
+    if(assemblyDeliveryMode(id)!=="upscale" || readUpscaleState(id).feature?.id!==expectedFeature.id
+      || !receiptFileCurrent(expectedFeature) || !receiptFileCurrent(plan.source!) || toJson(assemblyBgmSettings(id))!==bgmVersion)
+      throw new UpscaleError("ASSEMBLY_INPUT_CHANGED","更新期间正片或配乐已变化，保留原文件；请按当前设置重新更新");
+  };
+  return withMediaWork("upscale-feature-soundtrack",id,inputVersion,async progress=>{
+    guard();
+    const attemptId=newId("feature"),stem=basename(feature.path,extname(feature.path)).split("_配乐更新_")[0],
+      outputPath=join(dirname(feature.path),`${stem}_配乐更新_${attemptId}.mp4`);
+    let published=false;
+    try {
+      progress("更新待超分正片配乐，复制原画面和字幕",.1);
+      const result=await renderUpscaledFinal({uploadPath:feature.path,featureAudioPath:feature.path,
+        soundtrackEdit:{sourcePath:plan.source!.path,bgm:plan.bgm.enabled
+          ?{path:plan.bgm.path!,volumeDb:plan.bgm.volumeDb,ducking:plan.bgm.ducking}:null},
+        lead:null,tail:null,outputPath});
+      if(result.width!==feature.width || result.height!==feature.height || Math.abs(result.durationMs-feature.durationMs)>200)
+        throw new UpscaleError("UPSCALE_FEATURE_INVALID","配乐更新后的画幅或时长异常，原文件已保留",422);
+      progress("检查待超分正片画面和声音",.9);
+      await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",outputPath,"-map","0:v:0","-map","0:a:0",
+        "-f","null",process.platform==="win32"?"NUL":"/dev/null"],{timeoutMs:240_000});
+      guard();assertMediaWorkCurrent();
+      const current=readUpscaleState(id),uploadFeature=upscaleUploadFeature(id);
+      const updated={...feature,id:attemptId,inputVersion,path:outputPath,file:mediaInputFileVersion(outputPath),createdAt:nowIso(),
+        soundtrack:{source:plan.source!,bgm:plan.bgm}};
+      writeUpscaleState(id,{...current,feature:updated,...(current.upload ? {uploadFeature} : {})});
+      expectedFeature=updated;published=true;
+      return assemblyUpscaleInfo(id);
+    } finally {if(!published)await unlink(outputPath).catch(()=>undefined);}
+  },guard);
 }
 export async function uploadAssemblyUpscale(id: string, featureId: string, file: File) {
   if (!get("SELECT id FROM assemblies WHERE id=?", id)) throw new UpscaleError("ASSEMBLY_NOT_FOUND", "总装不存在", 404);
@@ -84,7 +138,7 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
     } finally {reader.releaseLock();await handle.close();}
     const sha256=digest.digest("hex"), previousUpload=acceptedUpscaleUpload(id);
     assertEditable();
-    if(previousUpload?.sha256===sha256) {await unlink(path);return assemblyUpscaleInfo(id);}
+    if(previousUpload?.sha256===sha256 && previousUpload.featureId===feature.id) {await unlink(path);return assemblyUpscaleInfo(id);}
     const probe = await withMediaWork("assembly-upscale-probe", id, sha256, async () =>
       captureObservedProcess(FFPROBE_EXECUTABLE, ["-v", "error", "-show_streams", "-show_format", "-of", "json", path], { timeoutMs: 30_000 }));
     const info = JSON.parse(probe.stdout), video = info.streams?.find((s: { codec_type: string }) => s.codec_type === "video");
@@ -99,7 +153,7 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
     const previous = readUpscaleState(id).upload;
     // Identical retries retain their receipt, so a lost upload reply does not stale a final export.
     if (previous?.sha256 !== sha256 || previous.featureId !== feature.id || !acceptedUpscaleUpload(id)) {
-      writeUpscaleState(id, { ...readUpscaleState(id), feature,
+      writeUpscaleState(id, { ...readUpscaleState(id), feature,uploadFeature:undefined,
       upload: { featureId: feature.id, path, file: mediaInputFileVersion(path), sha256,
         name: basename(file.name).replace(/[\x00-\x1f]/g, "").slice(0,200), width, height, durationMs, hasAudio, createdAt: nowIso() } });
       persisted = true;
