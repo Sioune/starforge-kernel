@@ -99,7 +99,7 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
     const previous = readUpscaleState(id).upload;
     // Identical retries retain their receipt, so a lost upload reply does not stale a final export.
     if (previous?.sha256 !== sha256 || previous.featureId !== feature.id || !acceptedUpscaleUpload(id)) {
-      writeUpscaleState(id, { feature,
+      writeUpscaleState(id, { ...readUpscaleState(id), feature,
       upload: { featureId: feature.id, path, file: mediaInputFileVersion(path), sha256,
         name: basename(file.name).replace(/[\x00-\x1f]/g, "").slice(0,200), width, height, durationMs, hasAudio, createdAt: nowIso() } });
       persisted = true;

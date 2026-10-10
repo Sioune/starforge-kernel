@@ -49,12 +49,16 @@ function packagingAudioArgs(target: AudioStream): string[] | null {
 
 export async function renderUpscaledFinal(input: {
   uploadPath: string; featureAudioPath: string; lead: Segment | null; tail: Segment | null;
+  soundtrackEdit?: {sourcePath:string;bgm:{path:string;volumeDb:number;ducking:boolean}|null};
   outputPath: string; onOutput?: (chunk: string) => void;
 }): Promise<{ width: number; height: number; durationMs: number; videoCopied: boolean; audioCopied: boolean }> {
   const body = await probe(input.uploadPath);
   // A returned feature with sound is authoritative. Silent upscales use the saved soundtrack.
-  const soundtrack = body.audio ? body : await probe(input.featureAudioPath);
-  if (!soundtrack.audio) throw new Error("回传正片和待超分正片均缺少音轨");
+  let soundtrack = input.soundtrackEdit ? await probe(input.soundtrackEdit.sourcePath)
+    : body.audio ? body : await probe(input.featureAudioPath);
+  if (!soundtrack.audio) throw new Error("正片对应的声音来源缺少音轨");
+  if(input.soundtrackEdit && Math.abs(soundtrack.durationMs-body.durationMs)>200)
+    throw new Error("BGM_SOURCE_DURATION_MISMATCH：原始对白与回传正片时长不符，不替换声音");
   const v = body.video, width = v.width, height = v.height, timescale = trackTimescale(v);
   if (v.side_data_list?.some(s => s.rotation)) throw new Error("回传正片含旋转信息，请先确认原画幅；正式总装不会擅自旋转或缩放正片");
   const workDir = await mkdtemp(join(dirname(input.outputPath), ".upscale-final-"));
@@ -62,6 +66,17 @@ export async function renderUpscaledFinal(input: {
     ["-hide_banner", "-nostdin", "-y", ...args, "-progress", "pipe:1", "-nostats"],
     { timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000, onOutput: input.onOutput });
   try {
+    if(input.soundtrackEdit?.bgm) {
+      const bgm=input.soundtrackEdit.bgm,span=body.durationMs/1000,path=join(workDir,"body-soundtrack.mp4");
+      const filters=[`[0:a:0]asetpts=PTS-STARTPTS,aresample=48000,apad=whole_dur=${span},atrim=duration=${span}[voice]`,
+        `[1:a:0]atrim=duration=${span},asetpts=PTS-STARTPTS,aresample=48000,volume=${bgm.volumeDb}dB,afade=t=in:st=0:d=${Math.min(.8,span)},afade=t=out:st=${Math.max(0,span-1.5)}:d=${Math.min(1.5,span)}[music]`];
+      if(bgm.ducking)filters.push("[voice]asplit=2[dialogue][sidechain]","[music][sidechain]sidechaincompress=threshold=0.03:ratio=6:attack=20:release=300[ducked]",
+        "[dialogue][ducked]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false:latency=true[aout]");
+      else filters.push("[voice][music]amix=inputs=2:duration=first:normalize=0,alimiter=limit=0.95:level=false:latency=true[aout]");
+      await execute(["-i",soundtrack.path,"-stream_loop","-1","-i",bgm.path,"-filter_complex",filters.join(";"),
+        "-map","0:v:0","-map","[aout]","-c:v","copy",...losslessAudioArgs(),"-movflags","+faststart",path]);
+      soundtrack=await probe(path);
+    }
     const videos: Awaited<ReturnType<typeof probe>>[] = [], audios: { path: string; durationMs: number; stream?: AudioStream }[] = [];
     const addPackaging = async (segment: Segment | null, label: string) => {
       if (!segment) return;

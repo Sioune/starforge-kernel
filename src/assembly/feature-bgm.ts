@@ -115,8 +115,12 @@ export async function uploadAssemblyBgm(assemblyId: string, file: File) {
     validated = true;
     assertBgmEditable(assemblyId);
     if (!assemblyRow(assemblyId)) throw new BgmError("ASSEMBLY_NOT_FOUND","总装已被删除",404);
+    const {assemblyBgmSettings,rememberUpscaleSoundtrackEdit}=await import("./upscale-soundtrack.ts");
+    assertBgmEditable(assemblyId);
+    const before=assemblyBgmSettings(assemblyId);
     run("UPDATE assemblies SET bgm_mode='custom',bgm_custom_path=?,bgm_custom_name=?,include_bgm=1,updated_at=? WHERE id=?",
       path, basename(file.name).replace(/[\x00-\x1f]/g,"").slice(0,200), nowIso(), assemblyId);
+    rememberUpscaleSoundtrackEdit(assemblyId,before);
   } catch(error) {
     // A concurrent identical upload may already use valid content. Only discard invalid new content.
     if (created && !validated) await unlink(path).catch(() => undefined);

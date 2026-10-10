@@ -85,6 +85,76 @@ async function spectrum(path:string, start:number, frequency:number) {
   for(let i=0;i<count;i++) {const value=bytes.readInt16LE(i*2),angle=2*Math.PI*frequency*i/8000;real+=value*Math.cos(angle);imag+=value*Math.sin(angle);}
   return Math.hypot(real,imag)/count;
 }
+
+test("回传后明确更换自选BGM：移除旧配乐、保留对白和720P编码包，音量与关闭生效",{timeout:180_000},async()=>{
+  const f=await fixture(),{uploadAssemblyBgm}=await import("./feature-bgm.ts");
+  const old=join(dir,"old-music.wav"),custom=join(dir,"custom-music.wav");
+  await ff(["-f","lavfi","-i","sine=frequency=220:duration=5",old]);
+  await ff(["-f","lavfi","-i","sine=frequency=880:duration=5",custom]);
+  await uploadAssemblyBgm(f.id,new File([readFileSync(old)],"old.wav"));
+  run("UPDATE assemblies SET bgm_ducking=0 WHERE id=?",f.id);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const feature=readUpscaleState(f.id).feature!,returned=join(dir,"music-return.mp4");
+  await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","aac",returned]);
+  await uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(returned)],"music-return.mp4"));
+  const upload=readUpscaleState(f.id).upload,version=assemblySubtitleRenderInputVersion(f.id);
+  const pictures=await packetHashes(returned),timestamps=await packetTimestamps(returned);
+  await uploadAssemblyBgm(f.id,new File([readFileSync(custom)],"new.wav"));
+  assert.notEqual(assemblySubtitleRenderInputVersion(f.id),version);
+  assert.deepEqual(readUpscaleState(f.id).feature,feature);assert.deepEqual(readUpscaleState(f.id).upload,upload);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const output=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!.output_path;
+  assert.deepEqual(await packetHashes(output),pictures);assert.deepEqual(await packetTimestamps(output),timestamps);
+  assert.ok(await spectrum(output,1,440)>100,"original dialogue survives");
+  const music=await spectrum(output,1,880);assert.ok(music>30);
+  assert.ok(await spectrum(output,1,220)<music/20,"old music must not be layered into the replacement");
+  assert.equal((await probe(output)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac");
+  const quieter=await api.request(`/assemblies/${f.id}/recap-options`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({bgmVolumeDb:-30})});
+  assert.equal(quieter.status,200);assert.equal(getAssemblySubtitleTrack(f.id)?.files.video,false);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const quiet=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!.output_path;
+  assert.ok(await spectrum(quiet,1,880)<music/4);
+  assert.equal((await api.request(`/assemblies/${f.id}/recap-options`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({includeBgm:false})})).status,200);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const dry=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!.output_path;
+  assert.deepEqual(await packetHashes(dry,"a:0"),await packetHashes(feature.soundtrack!.source.path,"a:0"));
+  assert.deepEqual(await packetHashes(dry),pictures);
+  // Replaced historical dialogue must not be silently sourced from a newer master.
+  const original=feature.soundtrack!.source.path,bytes=readFileSync(original);
+  const {writeFileSync}=await import("node:fs");writeFileSync(original,Buffer.concat([bytes,Buffer.from("changed")]));
+  const blocked=queueAssemblySubtitleRender(f.id);assert.equal(blocked.ok,false);
+  if(!blocked.ok)assert.match(blocked.error,/BGM_SOURCE_UNAVAILABLE/);
+});
+
+test("历史回传换音乐找回对应原母版，不改绑最新母版；无法证明归属时明确阻止",{timeout:120_000},async()=>{
+  const f=await fixture(),{uploadAssemblyBgm}=await import("./feature-bgm.ts");
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const state=readUpscaleState(f.id),feature={...state.feature!};delete feature.soundtrack;
+  run("UPDATE assemblies SET upscale_json=? WHERE id=?",toJson({...state,feature}),f.id);
+  // A newer master with the same timeline is not proof of the historical feature's source.
+  const later=await queueAssemblyRender(f.id);assert.ok(later.ok);assert.equal((await tickAssemblyRender()).status,"succeeded");
+  run("UPDATE assembly_subtitle_tracks SET source_render_id=? WHERE assembly_id=?",later.render.id,f.id);
+  const returned=join(dir,"historical-music-return.mp4"),custom=join(dir,"historical-custom.wav");
+  await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","copy",returned]);
+  await uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(returned)],"historical.mp4"));
+  await ff(["-f","lavfi","-i","sine=frequency=880:duration=5",custom]);
+  await uploadAssemblyBgm(f.id,new File([readFileSync(custom)],"historical-custom.wav"));
+  // Reproduce the already-saved selection made before this fix, without a new edit receipt.
+  const saved=readUpscaleState(f.id);delete saved.soundtrackEdit;
+  run("UPDATE assemblies SET upscale_json=? WHERE id=?",toJson(saved),f.id);
+  const {assertUpscaleSoundtrackPlan}=await import("./upscale-soundtrack.ts");
+  assert.equal(assertUpscaleSoundtrackPlan(f.id,3000)?.source?.renderId,f.masterId);
+  assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  const output=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id)!.output_path;
+  assert.ok(await spectrum(output,1,880)>2);assert.deepEqual(await packetHashes(output),await packetHashes(returned));
+  const upload=saved.upload;const originalPath=saved.feature!.path;
+  saved.feature!.path=join(dir,"unrelated-feature.mp4");
+  run("UPDATE assemblies SET upscale_json=? WHERE id=?",toJson(saved),f.id);
+  const blocked=queueAssemblySubtitleRender(f.id);assert.equal(blocked.ok,false);
+  if(!blocked.ok)assert.match(blocked.error,/BGM_SOURCE_UNAVAILABLE/);
+  assert.deepEqual(readUpscaleState(f.id).upload,upload);assert.equal(getAssemblySubtitleTrack(f.id)?.status,"succeeded");
+  saved.feature!.path=originalPath;run("UPDATE assemblies SET upscale_json=? WHERE id=?",toJson(saved),f.id);
+});
 async function subtitlePixels(path:string,start:number) {
   const raw=join(dir,`pixels-${serial}-${start}.raw`);
   await ff(["-ss",String(start),"-i",path,"-vf","scale=480:640,crop=480:200:0:440,format=gray","-frames:v","1","-f","rawvideo",raw]);

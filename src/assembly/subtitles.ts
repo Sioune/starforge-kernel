@@ -17,6 +17,7 @@ import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs, sourcePreservingCanvas, sourc
 import { subtitleCanvasScale } from "./subtitle-layout.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
+import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
@@ -480,8 +481,9 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
   const assembly = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)!;
   const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1, "packaging");
   const feature = readUpscaleState(assemblyId).feature;
+  const edit=upscaleSoundtrackPlan(assemblyId);
   return createHash("sha256").update(toJson({ phase: "upscaled-final", policy: UPSCALE_FINAL_POLICY, assemblyId, upload,
-    soundtrack: upload.hasAudio === true ? null : { feature, file: mediaInputFileVersion(feature?.path) },
+    soundtrack: edit ?? (upload.hasAudio === true ? null : { feature, file: mediaInputFileVersion(feature?.path) }),
     merge: {lead:merge.lead,tail:merge.tail},
     files: [mediaInputFileVersion(merge.lead?.path), mediaInputFileVersion(merge.tail?.path)] })).digest("hex");
 }
@@ -492,7 +494,7 @@ function subtitleRenderInputCurrent(row: SubtitleRow): boolean {
   if (row.source_input_version === assemblySubtitleRenderInputVersion(row.assembly_id)) return true;
   const upload=acceptedUpscaleUpload(row.assembly_id),feature=readUpscaleState(row.assembly_id).feature;
   const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",row.assembly_id);
-  if (!upload || !feature || !assembly || row.status!=="succeeded") return false;
+  if (!upload || !feature || !assembly || row.status!=="succeeded" || upscaleSoundtrackPlan(row.assembly_id)) return false;
   const merge=resolveMergeInputs(assembly.id,assembly.episode_id,getEpisode(assembly.episode_id)?.ord ?? 1,"packaging");
   const legacy=createHash("sha256").update(toJson({phase:"upscaled-final",policy:UPSCALE_FINAL_POLICY,
     featureVersion:feature.inputVersion,upload,feature,merge,
@@ -746,7 +748,7 @@ export function queueAssemblySubtitleRender(assemblyId: string) {
   if (row.status === "queued" || row.status === "running" || row.status === "paused") return { ok: true as const, track: publicTrack(row, assembly) };
   if (acceptedUpscaleUpload(assemblyId)) {
     let inputVersion: string | undefined;
-    try { inputVersion=assemblySubtitleRenderInputVersion(assemblyId); }
+    try { assertUpscaleSoundtrackPlan(assemblyId,acceptedUpscaleUpload(assemblyId)!.durationMs); inputVersion=assemblySubtitleRenderInputVersion(assemblyId); }
     catch(error) {return {ok:false as const,error:error instanceof Error ? error.message : String(error)};}
     run("UPDATE assembly_subtitle_tracks SET status='queued',progress=0,output_path=NULL,error_json=NULL,updated_at=?,started_at=NULL,finished_at=NULL,business_owner_json=?,source_input_version=? WHERE id=?",
       nowIso(),owner,inputVersion,row.id);
@@ -787,6 +789,7 @@ async function packageUploadedBody(row: SubtitleRow,assembly: AssemblyRow,upload
   const ord=getEpisode(assembly.episode_id)?.ord ?? 1;
   const merge=resolveMergeInputs(assembly.id,assembly.episode_id,ord,"packaging");
   const feature=readUpscaleState(assembly.id).feature;
+  const soundtrack=assertUpscaleSoundtrackPlan(assembly.id,upload.durationMs);
   const attemptId=newId("package");
   const outputPath=join(dirname(upload.path),`${basename(upload.path,extname(upload.path))}_正式成片_${row.id}_${attemptId}.mp4`);
   let outputDurationMs=upload.durationMs+(merge.lead?.durationMs ?? 0)+(merge.tail?.durationMs ?? 0),lastUpdate=0;
@@ -800,6 +803,8 @@ async function packageUploadedBody(row: SubtitleRow,assembly: AssemblyRow,upload
     }
   };
   const result=await renderUpscaledFinal({uploadPath:upload.path,featureAudioPath:feature?.path ?? upload.path,
+    soundtrackEdit:soundtrack?{sourcePath:soundtrack.source!.path,bgm:soundtrack.bgm.enabled
+      ?{path:soundtrack.bgm.path!,volumeDb:soundtrack.bgm.volumeDb,ducking:soundtrack.bgm.ducking}:null}:undefined,
     lead:merge.lead,tail:merge.tail,outputPath,onOutput});
   outputDurationMs=result.durationMs;
   if(!existsSync(outputPath) || statSync(outputPath).size<1024)throw new Error("正式成片输出为空");
@@ -817,7 +822,7 @@ async function packageUploadedBody(row: SubtitleRow,assembly: AssemblyRow,upload
   await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",outputPath,"-map","0:v:0","-map","0:a?","-f","null",
     process.platform==="win32"?"NUL":"/dev/null"],{timeoutMs:240_000});
   if(row.source_input_version!==assemblySubtitleRenderInputVersion(assembly.id))
-    throw new Error("ASSEMBLY_INPUT_CHANGED：回传正片或所选片头片尾已变化，未覆盖新一轮结果");
+    throw new Error("ASSEMBLY_INPUT_CHANGED：回传正片、BGM或所选片头片尾已变化，未覆盖新一轮结果");
   const completed=run("UPDATE assembly_subtitle_tracks SET status='succeeded',progress=1,output_path=?,error_json=NULL,updated_at=?,finished_at=? WHERE id=? AND status='running' AND started_at=?",
     outputPath,nowIso(),nowIso(),row.id,row.started_at);
   if(Number(completed.changes)!==1)throw new Error("SUBTITLE_ATTEMPT_CHANGED：正式总装执行权已变化，不覆盖新一轮结果");
@@ -989,7 +994,8 @@ async function burnSubtitleTrack(row: SubtitleRow): Promise<void> {
   if (Number(completed.changes) !== 1) throw new Error("SUBTITLE_ATTEMPT_CHANGED：字幕执行权已变化，不覆盖新一轮结果");
   if (assemblyDeliveryMode(assembly.id) === "upscale") writeUpscaleState(assembly.id, {
     feature: { id: attemptId, inputVersion: row.source_input_version, path: outputPath,
-      file: mediaInputFileVersion(outputPath), width, height, durationMs, createdAt: nowIso() },
+      file: mediaInputFileVersion(outputPath), width, height, durationMs, createdAt: nowIso(),
+      soundtrack:{source:{renderId:source.id,path:source.output_path!,file:mediaInputFileVersion(source.output_path),durationMs:source.duration_ms!},bgm:assemblyBgmSettings(assembly.id)} },
   });
   db.exec("RELEASE complete_subtitle_delivery");
   } catch(error) {db.exec("ROLLBACK TO complete_subtitle_delivery; RELEASE complete_subtitle_delivery");throw error;}

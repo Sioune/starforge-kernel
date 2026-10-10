@@ -5,11 +5,13 @@ import { mediaInputFileVersion } from "./render-input-version.ts";
 import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 
 export type AssemblyDeliveryMode = "direct" | "upscale";
+export type FeatureSoundtrack = { source: { renderId: string; path: string; file: unknown; durationMs: number }; bgm: unknown };
 export type FeatureReceipt = { id: string; inputVersion: string; path: string; file: unknown;
-  width: number; height: number; durationMs: number; createdAt: string };
+  width: number; height: number; durationMs: number; createdAt: string; soundtrack?: FeatureSoundtrack };
 export type UpscaleReceipt = { featureId: string; path: string; file: unknown; sha256: string;
   name: string; width: number; height: number; durationMs: number; createdAt: string; hasAudio?: boolean };
-export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt };
+export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt;
+  soundtrackEdit?: { featureId: string; source?: FeatureSoundtrack["source"] } };
 
 /** The selected video's frozen generation request, never today's model preference. */
 export function episodeUsesSampleVideo(episodeId: string): boolean {

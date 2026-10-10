@@ -520,7 +520,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     try {
       await api.uploadAssemblyBgm(assemblyId,file);
       await loadRecaps();
-      setRecapFeedback({kind:"success",text:"BGM 已校验并保存，已选用自选模式；下一次生成字幕成片时将使用该文件，已有成片不被覆盖。"});
+      setRecapFeedback({kind:"success",text:"BGM 已校验并保存，已选用自选模式；重新生成成片将使用该文件。已回传720P正片只更新混音，画面与字幕保持不变。"});
     } catch(e) { setRecapFeedback({kind:"error",text:e instanceof Error ? e.message : String(e)}); }
     finally { setBgmBusy(false); }
   };
@@ -1851,7 +1851,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
             <label>上传 720P 超分正片并总装 <input aria-label="上传 720P 超分正片" type="file" accept=".mp4,.mov,.mkv,.webm"
               disabled={upscaleBusy || activeSubtitle || dirty || subtitleDirty || recapSaving}
               onChange={event => {const file=event.target.files?.[0]; event.target.value=""; if(file) void uploadUpscaledFeature(file);}} /></label>
-            <span className="hint">正式总装以回传正片为准，仅加装所选片头片尾，不重新判断分镜、剪辑或字幕版本。保留回传画面、时长、字幕和音轨；无声音轨时沿用已保存的原正片对白与 BGM。</span>
+            <span className="hint">正式总装以回传正片为准，仅加装所选片头片尾，保留画面、时长和字幕。未修改配乐时复制回传音轨；明确更换BGM或调整音量后，从对应原始对白重新混音，避免叠加旧音乐。无需重新超分。</span>
           </div>}
           {upscale.upload && <>
             <p className="hint">已上传：{upscale.upload.fileName} · {upscale.upload.width}×{upscale.upload.height}</p>

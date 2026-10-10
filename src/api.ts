@@ -104,6 +104,7 @@ import {
 } from "./assembly/recap.ts";
 import { assemblyBgmInfo, assemblyBgmPath, assertBgmEditable, BgmError, uploadAssemblyBgm } from "./assembly/feature-bgm.ts";
 import { rememberBgmVolumeDb } from "./assembly/bgm-preferences.ts";
+import { assemblyBgmSettings, rememberUpscaleSoundtrackEdit } from "./assembly/upscale-soundtrack.ts";
 import { clampBgmVolumeDb, DEFAULT_BGM_VOLUME_DB } from "./shared/bgm-volume.ts";
 import { assemblyFeatureFile, assemblyUpscaleInfo, setAssemblyDeliveryMode, uploadAssemblyUpscale, UpscaleError } from "./assembly/upscale.ts";
 import { resumeAwaitingAssemblyUpscale } from "./pipeline/episode-pipeline.ts";
@@ -2068,6 +2069,7 @@ api.patch("/assemblies/:id/recap-options", async (c) => {
     : clampBgmVolumeDb(Number(body.bgmVolumeDb));
   run("BEGIN IMMEDIATE");
   try {
+    const previousBgm=assemblyBgmSettings(c.req.param("id"));
     run(
       "UPDATE assemblies SET include_recap=?, include_preview=?, include_bgm=?, bgm_volume_db=?, bgm_ducking=?, updated_at=? WHERE id=?",
       body.includeRecap === undefined ? (current?.include_recap ?? 0) : body.includeRecap ? 1 : 0,
@@ -2079,6 +2081,7 @@ api.patch("/assemblies/:id/recap-options", async (c) => {
     );
     if (body.bgmMode !== undefined) run("UPDATE assemblies SET bgm_mode=? WHERE id=?",body.bgmMode,c.req.param("id"));
     if (body.bgmVolumeDb !== undefined) rememberBgmVolumeDb(volumeDb);
+    rememberUpscaleSoundtrackEdit(c.req.param("id"),previousBgm);
     run("COMMIT");
   } catch (error) {
     run("ROLLBACK");
