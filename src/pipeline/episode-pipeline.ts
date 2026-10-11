@@ -834,6 +834,19 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
   }
 }
 
+/** Each episode is a fresh, synchronous reconciliation. Yield between episodes so
+ * expiring all historical dependency facts together cannot monopolize the socket
+ * thread; a pause/cancel received while yielding is read before any handoff. */
+export async function reconcileAutomaticShotContinuationsBatch(yieldIfBusy = schedulingYield()): Promise<void> {
+  const episodes = all<{ episode_id: string }>(`SELECT episode_id FROM episode_pipelines
+    WHERE status IN ('running','attention') AND json_extract(state_json,'$.shotSchedulerVersion')=1
+    ORDER BY id`);
+  for (const episode of episodes) {
+    await yieldIfBusy();
+    reconcileAutomaticShotContinuations(episode.episode_id);
+  }
+}
+
 /** Successful human writes are a wake-up signal, never an approval or a retry
  * authorization. Capture the original run before the HTTP operation; ignore late
  * responses from replaced runs, rejected requests and deliberate pauses/cancels. */
@@ -1383,13 +1396,14 @@ async function reconnectStrategyContext(yieldIfBusy:()=>Promise<void>|undefined)
     if(config.executionMode!=="end-to-end" || config.runScope!=="production") continue;
     for(const row of shotRows(parent).length?shotRows(parent):[parent]) {
       const state=pipelineState(row),shot=row.scope_shot_id?getShot(row.scope_shot_id):pipelineShots(row)[0];
-      if(!shot || row.status!=="attention" || row.stage!=="generate-keyframes" || row.active_job_id || pipelineLaneById.has(row.id)
-        || state.keyframeRemediationJob || state.assetDiscovery || state.assetRepair || state.skippedTasks?.[shot.id]
-        || !shotResumeScopeAllows(pipelineState(parent),parent.run_id,row.id) || hasInFlightKeyframeWork(shot.id)
-        || usableSelectedAsset(shot.id,"image") || usableSelectedAsset(shot.id,"video")) continue;
+      if(!shot) continue;
       const block=state.keyframeBlocks?.[shot.id],saved=state.keyframeStrategyAudits?.[shot.id];
       if(!block || block.category===IMAGE_SAFETY_CATEGORY || !saved || saved.report.verdict==="changed" || saved.report.verdict==="conflict"
         || state.keyframeStrategyContextRecoveries?.[shot.id] || fromJson<{code?:string}>(row.error_json,{}).code!=="KEYFRAME_REPAIR_REQUIRED") continue;
+      if(row.status!=="attention" || row.stage!=="generate-keyframes" || row.active_job_id || pipelineLaneById.has(row.id)
+        || state.keyframeRemediationJob || state.assetDiscovery || state.assetRepair || state.skippedTasks?.[shot.id]
+        || !shotResumeScopeAllows(pipelineState(parent),parent.run_id,row.id) || hasInFlightKeyframeWork(shot.id)
+        || usableSelectedAsset(shot.id,"image") || usableSelectedAsset(shot.id,"video")) continue;
       const audit=getJobExecution(saved.auditJobId),proposal=getJobExecution(saved.proposalJobId);
       if(!audit || !proposal || audit.job.status!=="succeeded" || proposal.job.status!=="succeeded" || audit.job.targetId!==shot.id || proposal.job.targetId!==shot.id) continue;
       const owned=[audit,proposal].every(e=>{
@@ -7401,7 +7415,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconnectFailedVideoKeyframes(yieldIfBusy);
   await reconcileScopedDependencyResolutions(yieldIfBusy);
   await reconcilePassedKeyframeSelections(yieldIfBusy);
-  reconcileAutomaticShotContinuations();
+  await reconcileAutomaticShotContinuationsBatch(yieldIfBusy);
   recoverySweep.settled("passive-recovery", recoveryVersion, recoveryInputVersion(db));
   }
   const rows = all<PipelineRow>(

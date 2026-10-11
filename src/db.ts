@@ -155,6 +155,7 @@ ensureColumn("episodes", "duration_ms", "duration_ms INTEGER NOT NULL DEFAULT 0"
 
 // 标记"这张图是某个资产条目的候选产出"（与 shot_id 互斥）
 ensureColumn("assets", "asset_item_id", "asset_item_id TEXT");
+db.exec("CREATE INDEX IF NOT EXISTS idx_assets_item_history ON assets(asset_item_id, created_at DESC)");
 
 // 资产库三级分类：旧数据按种类迁移到稳妥的默认分类，后续可在详情页调整。
 ensureColumn("asset_items", "category", "category TEXT NOT NULL DEFAULT ''");

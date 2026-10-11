@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS shots (
   UNIQUE (episode_id, code)
 );
 
+-- Cross-shot evidence walks chronological order, rather than the authored codes.
+CREATE INDEX IF NOT EXISTS idx_episodes_drama_order ON episodes(drama_id, ord);
+CREATE INDEX IF NOT EXISTS idx_shots_episode_order ON shots(episode_id, ord);
+
 -- 人工对本镜道具剧情连续性的最终裁定；独立于提示词和 QC 输入版本。
 CREATE TABLE IF NOT EXISTS shot_prop_continuity_decisions (
   id            TEXT PRIMARY KEY,

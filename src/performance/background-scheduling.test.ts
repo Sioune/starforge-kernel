@@ -79,3 +79,45 @@ test("视频审核只查部分索引；历史完成和损坏 JSON 不进入待�
   run("UPDATE jobs SET output_json=? WHERE id='job_pending_audit'", JSON.stringify({ meta: { videoPromptAudit: { version: 3, review: { status: "pass" } } } }));
   assert.deepEqual(db.prepare(sql).all(), []);
 });
+
+test("历史续跑复核按剧集让出线程，期间人工暂停不会被旧快照恢复，独立剧集仍接续", async () => {
+  const { setImmediate } = await import("node:timers/promises");
+  const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
+  const { startEpisodePipeline, getEpisodePipeline, reconcileAutomaticShotContinuationsBatch } = await import("../pipeline/episode-pipeline.ts");
+  seedProfilesIfEmpty();
+  const episodes = ["E02", "E03"].map(code => createEpisode({ dramaId: drama.id, code, title: "独立续跑" }));
+  for (const episode of episodes) {
+    createShot({ episodeId: episode.id, code: "SH001", title: "新增空景", prompt: "无人空景" });
+    const parent = startEpisodePipeline(episode.id, { executionMode: "end-to-end", runScope: "production" })!;
+    run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=? WHERE id=?",
+      JSON.stringify({ shotSchedulerVersion: 1, retryAttempts: { original: 2 } }), parent.id);
+    getEpisodePipeline(episode.id, true);
+  }
+  const ordered = db.prepare("SELECT episode_id FROM episode_pipelines ORDER BY id").all() as { episode_id: string }[];
+  const jobs = get<{ count: number }>("SELECT count(*) AS count FROM jobs")!.count;
+  let yielded = 0;
+  await reconcileAutomaticShotContinuationsBatch(async () => {
+    await setImmediate();
+    if (++yielded === 1) run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", ordered[0]!.episode_id);
+  });
+  assert.equal(yielded, 2);
+  assert.equal(get<{ status: string }>("SELECT status FROM episode_pipelines WHERE episode_id=?", ordered[0]!.episode_id)!.status, "paused");
+  const continued = get<{ status: string; state_json: string }>("SELECT status,state_json FROM episode_pipelines WHERE episode_id=?", ordered[1]!.episode_id)!;
+  assert.equal(continued.status, "running");
+  assert.deepEqual(JSON.parse(continued.state_json).retryAttempts, { original: 2 });
+  assert.equal(get<{ count: number }>("SELECT count(*) AS count FROM jobs")!.count, jobs, "对账不能提交新收费任务");
+});
+
+test("跨镜前镜查询按集镜顺序读取，资产候选历史无需扫描其他条目", () => {
+  const sql = `SELECT s.id FROM episodes e JOIN shots s ON s.episode_id=e.id
+    WHERE e.drama_id=? AND (e.ord<? OR (e.ord=? AND s.ord<?)) ORDER BY e.ord DESC,s.ord DESC LIMIT 1`;
+  const plan = JSON.stringify(db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(drama.id, 99, 99, 99));
+  assert.ok(plan.includes("idx_episodes_drama_order"), plan);
+  assert.ok(plan.includes("idx_shots_episode_order"), plan);
+  assert.ok(!plan.includes("USE TEMP B-TREE FOR ORDER BY"), plan);
+  const expected = db.prepare("SELECT s.id FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE e.drama_id=? ORDER BY e.ord DESC,s.ord DESC LIMIT 1").get(drama.id);
+  assert.deepEqual(db.prepare(sql).get(drama.id, 99, 99, 99), expected);
+  const assetPlan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN SELECT id,path FROM assets WHERE asset_item_id=? ORDER BY created_at DESC").all("fixture"));
+  assert.ok(assetPlan.includes("idx_assets_item_history"), assetPlan);
+  assert.ok(!assetPlan.includes("USE TEMP B-TREE"), assetPlan);
+});
