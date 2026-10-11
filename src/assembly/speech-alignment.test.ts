@@ -73,3 +73,16 @@ test("queued subtitle burn receives the calibrated input version and short audib
   assert.notEqual(after.source_input_version,"before");assert.equal(after.status,"queued");
   assert.equal(JSON.parse(after.cues_json)[0].endMs,680);
 });
+test("changing style after partial timing shifts does not invalidate the speech calibration",()=>{
+  const {a,r,cues}=fixture();const q=queueSpeechAlignment(a,r);if(!q.ok)throw new Error(q.error);
+  // An unmatched planned cue can end up after the following audible line.
+  const moved=[{...cues[0],startMs:2100,endMs:2600},{...cues[1],startMs:1600,endMs:2000}];
+  assert.ok(applySpeechAlignedSubtitles(a,r,subtitleCuesHash(toJson(cues)),moved,true));
+  const json=get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!.cues_json;
+  run("UPDATE assembly_subtitle_alignments SET status='partial',output_cues_hash=?,result_json=? WHERE id=?",
+    subtitleCuesHash(json),toJson({matched:1,total:2,evidence:[{cueId:"manual_a",matched:false,reason:"需核对"}]}),q.id);
+  assert.equal(speechAlignmentStatus(a)?.status,"partial");
+  assert.ok(saveAssemblySubtitles(a,{style:{fontSize:39}}).ok);
+  assert.equal(speechAlignmentStatus(a)?.status,"partial");
+  assert.deepEqual(JSON.parse(get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!.cues_json),JSON.parse(json));
+});

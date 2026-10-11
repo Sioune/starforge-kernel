@@ -742,7 +742,7 @@ export function applySpeechAlignedSubtitles(assemblyId:string,renderId:string,ex
   const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",assemblyId);
   if(!row || !assembly || row.status==="running" || row.source_render_id!==renderId || subtitleCuesHash(row.cues_json)!==expectedHash
     || !resolveSourceRender(assemblyId,renderId))return false;
-  const aligned=cues as AssemblySubtitleCue[];
+  const aligned=normalizeCues(cues as AssemblySubtitleCue[]);
   const style=normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json,{}),assembly.canvas_height);
   const paths=writeSidecars(row,assembly,aligned,style);
   run(`UPDATE assembly_subtitle_tracks SET cues_json=?,alignment_mode=?,srt_path=?,ass_path=?,updated_at=? WHERE id=? AND cues_json=?`,
