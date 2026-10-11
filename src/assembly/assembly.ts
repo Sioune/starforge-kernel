@@ -1231,6 +1231,8 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
   // by a missing model or a subtitle edit. Existing authored cues stay intact.
   try {
     const {prepareRenderedAssemblySubtitles}=await import("./subtitles.ts");
+    const {preserveLegacySubtitleRetryBasis}=await import("../pipeline/episode-pipeline.ts");
+    preserveLegacySubtitleRetryBasis(assemblyId,renderId);
     prepareRenderedAssemblySubtitles(assemblyId,renderId);
   } catch(error) { console.error("[字幕时间校准] 总装已完成，字幕接续需处理",assemblyId,error); }
 }

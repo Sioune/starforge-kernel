@@ -5351,6 +5351,23 @@ function subtitleRetryState(state: PipelineState, inputVersion: string): Pipelin
     subtitleRenderRetries: { inputVersion, attemptsByInput: { ...prior?.attemptsByInput, [inputVersion]: attempts } } };
 }
 
+/** A render-completion subtitle handoff may precede the pipeline's next tick.
+ * Bind legacy counters to the old effective inputs before that handoff replaces
+ * the source. This never resets a count, resumes a pipeline or buys generation. */
+export function preserveLegacySubtitleRetryBasis(assemblyId:string,newRenderId:string):void {
+  const track=get<{source_render_id:string;source_input_version:string}>(
+    "SELECT source_render_id,source_input_version FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(!track || track.source_render_id===newRenderId || acceptedUpscaleUpload(assemblyId))return;
+  const rows=all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status IN ('running','attention')
+    AND json_valid(state_json) AND json_extract(state_json,'$.assemblyId')=?`,assemblyId);
+  for(const row of rows) {
+    const state=pipelineState(row);
+    if(state.subtitleRenderRetries || !(Number(state.renderAttempts?.["render-subtitles"])>0))continue;
+    const oldVersion=track.source_input_version || assemblySubtitleRenderInputVersion(assemblyId);
+    if(oldVersion)updatePipeline(row,{state:subtitleRetryState(state,oldVersion)});
+  }
+}
+
 let subtitleRetryScanAfterId = "";
 /** Input fixes may wake an automatic exhausted burn, never an explicit cancellation.
  * Only bounded local reads run here; rendering still uses the fair media lane. */
