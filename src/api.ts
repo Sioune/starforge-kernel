@@ -2114,6 +2114,13 @@ api.post("/assemblies/:id/subtitles/sync-character-labels", (c) => {
   return c.json({ ok: true, added: result.added, track: result.track });
 });
 
+api.post("/assemblies/:id/subtitles/align", async (c) => {
+  const {alignAssemblySubtitles}=await import("./assembly/subtitles.ts");
+  const result=alignAssemblySubtitles(c.req.param("id"));
+  if(!result.ok)return fail(c as never,409,"SUBTITLE_ALIGNMENT_BLOCKED",result.error);
+  return c.json({ok:true,track:result.track},202);
+});
+
 api.post("/assemblies/:id/subtitles/generate", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { renderId?: string };
   const result = generateAssemblySubtitles(c.req.param("id"), body.renderId);

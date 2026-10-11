@@ -465,6 +465,28 @@ CREATE INDEX IF NOT EXISTS idx_assembly_renders_status
 
 -- 总装字幕轨：以分镜结构化对白为底稿，映射到最终 EDL 时间轴。
 -- source_edl_hash 用于发现字幕生成后又修改了剪辑的情况，避免烧录错位字幕。
+CREATE TABLE IF NOT EXISTS assembly_subtitle_alignments (
+  id TEXT PRIMARY KEY,
+  assembly_id TEXT NOT NULL REFERENCES assemblies(id) ON DELETE CASCADE,
+  render_id TEXT NOT NULL REFERENCES assembly_renders(id) ON DELETE CASCADE,
+  input_version TEXT NOT NULL,
+  cues_hash TEXT NOT NULL,
+  output_cues_hash TEXT,
+  cues_json TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  progress REAL NOT NULL DEFAULT 0,
+  phase TEXT,
+  result_json TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  started_at TEXT,
+  finished_at TEXT,
+  UNIQUE(assembly_id, input_version, cues_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_subtitle_alignment_queue ON assembly_subtitle_alignments(status,created_at);
+
 CREATE TABLE IF NOT EXISTS assembly_subtitle_tracks (
   id              TEXT PRIMARY KEY,
   assembly_id     TEXT NOT NULL UNIQUE REFERENCES assemblies(id) ON DELETE CASCADE,

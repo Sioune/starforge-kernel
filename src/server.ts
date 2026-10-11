@@ -20,6 +20,7 @@ import {
 } from "./engine/runner.ts";
 import { recoverInterruptedAssemblyRenders, tickAssemblyRender } from "./assembly/assembly.ts";
 import { recoverInterruptedSubtitleRenders, tickAssemblySubtitleRender } from "./assembly/subtitles.ts";
+import { recoverInterruptedSpeechAlignments, tickSpeechAlignment } from "./assembly/speech-alignment.ts";
 import { recoverInterruptedRecapRenders, tickRecapRender } from "./assembly/recap.ts";
 import { recoverInterruptedKeyframeImageQcs } from "./shots/keyframe-image-qc.ts";
 import { recoverInterruptedTextInvocations } from "./engine/durable-invoke.ts";
@@ -585,6 +586,15 @@ if (backgroundAutomationEnabled) setInterval(async () => {
 
 // 字幕版成片单独排队：不覆盖无字幕母版，也不阻塞总装渲染队列。
 let assemblySubtitleBusy = false;
+// Local speech also serves manual render requests when automatic generation is off.
+let subtitleSpeechBusy=false;
+setInterval(async()=>{
+  if(subtitleSpeechBusy)return;
+  subtitleSpeechBusy=true;
+  try { await tickSpeechAlignment(); }
+  catch(error) {console.error("[字幕时间校准] 队列推进出错",error);}
+  finally {subtitleSpeechBusy=false;}
+},tickMs);
 if (backgroundAutomationEnabled) setInterval(async () => {
   if (assemblySubtitleBusy) return;
   assemblySubtitleBusy = true;
@@ -622,7 +632,7 @@ setInterval(async () => {
     if (count) console.log("[媒体执行] 原执行器及子进程均已结束，可从原业务检查点接回", count);
     // Reconcile even if the receipt was recovered by another service or before our last restart.
     // Manual edits run with automation disabled; do not strand their interrupted business rows.
-    let resumed = recoverInterruptedManualVideoEdits();
+    let resumed = recoverInterruptedManualVideoEdits() + recoverInterruptedSpeechAlignments();
     if (backgroundAutomationEnabled) resumed += recoverInterruptedAssemblyRenders()
       + recoverInterruptedSubtitleRenders() + recoverInterruptedRecapRenders();
     if (resumed) console.log("[媒体执行] 已按原任务编号接回本地合成", resumed);

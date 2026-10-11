@@ -1,0 +1,75 @@
+import assert from "node:assert/strict";
+import {createHash} from "node:crypto";
+import {mkdtempSync,rmSync,writeFileSync} from "node:fs";
+import {join} from "node:path";
+import {tmpdir} from "node:os";
+import {after,test} from "node:test";
+const folder=mkdtempSync(join(tmpdir(),"speech-align-"));
+process.env.KERNEL_DATA_DIR=folder;
+process.env.KERNEL_SPEECH_MODEL_PATH=join(folder,"missing-model");
+const {db,get,run,toJson,nowIso}=await import("../db.ts");
+const {assemblyRenderInputVersion}=await import("./render-input-version.ts");
+const {queueSpeechAlignment,tickSpeechAlignment,recoverInterruptedSpeechAlignments,subtitleCuesHash,speechAlignmentStatus}=await import("./speech-alignment.ts");
+const {applySpeechAlignedSubtitles,prepareRenderedAssemblySubtitles,saveAssemblySubtitles}=await import("./subtitles.ts");
+after(()=>{db.close();rmSync(folder,{recursive:true,force:true});});
+let sequence=0;
+function fixture(){
+  const n=++sequence,now=nowIso(),a=`asm_s${n}`,r=`rnd_s${n}`,d=`dra_s${n}`,e=`eps_s${n}`;
+  const edl=toJson({version:1,clips:[]}),path=join(folder,`${r}.mp4`);writeFileSync(path,"fixture");
+  run("INSERT INTO dramas(id,title,created_at,updated_at) VALUES(?,?,?,?)",d,"speech",now,now);
+  run("INSERT INTO episodes(id,drama_id,code,title,ord,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",e,d,"E01","speech",1,now,now);
+  run("INSERT INTO assemblies(id,episode_id,title,edl_json,created_at,updated_at) VALUES(?,?,?,?,?,?)",a,e,"speech",edl,now,now);
+  run("INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,source_input_version,created_at) VALUES(?,?,'succeeded',?,?,?,?,?)",r,a,path,5000,createHash("sha256").update(edl).digest("hex"),assemblyRenderInputVersion(a),now);
+  const cues=[{id:"manual_a",kind:"dialogue",text:"别怕",speaker:"苏昭宁",startMs:0,endMs:1500,shotId:"shot",shotCode:"SH001"},
+    {id:"manual_b",kind:"dialogue",text:"我在",speaker:"苏昭宁",startMs:1500,endMs:3000,shotId:"shot",shotCode:"SH001"}];
+  run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,cues_json,style_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",`str_s${n}`,a,r,createHash("sha256").update(edl).digest("hex"),toJson(cues),toJson({fontSize:31}),now,now);
+  return {a,r,cues};
+}
+test("render completion queues idempotently and keeps edited split cues and style",()=>{
+  const {a,r,cues}=fixture();prepareRenderedAssemblySubtitles(a,r);prepareRenderedAssemblySubtitles(a,r);
+  const row=get<{cues_json:string;style_json:string}>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!;
+  assert.deepEqual(JSON.parse(row.cues_json),cues);assert.equal(JSON.parse(row.style_json).fontSize,31);
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM assembly_subtitle_alignments WHERE assembly_id=?",a)?.n,1);
+  run("UPDATE assembly_subtitle_alignments SET status='superseded' WHERE assembly_id=?",a);
+});
+test("saved edits fence old ASR results, while a style-only edit permits timing commit",()=>{
+  const {a,r,cues}=fixture(),hash=subtitleCuesHash(toJson(cues));
+  assert.equal(saveAssemblySubtitles(a,{style:{fontSize:40}}).ok,true);
+  assert.equal(applySpeechAlignedSubtitles(a,r,hash,cues.map(c=>({...c,startMs:c.startMs+500,endMs:c.endMs+500})),true),true);
+  assert.equal(JSON.parse(get<{style_json:string}>("SELECT style_json FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!.style_json).fontSize,40);
+  assert.equal(applySpeechAlignedSubtitles(a,r,hash,cues,true),false);
+});
+test("missing runtime becomes a visible failed alignment without corrupting the master or blocking other cues",async()=>{
+  const {a,r,cues}=fixture();const q=queueSpeechAlignment(a,r);assert.equal(q.ok,true);
+  assert.equal(queueSpeechAlignment(a,r).ok,true);await tickSpeechAlignment();
+  assert.equal(speechAlignmentStatus(a)?.status,"failed");assert.equal(speechAlignmentStatus(a)?.error?.code,"SPEECH_MODEL_MISSING");
+  assert.equal(get<{status:string}>("SELECT status FROM assembly_renders WHERE id=?",r)?.status,"succeeded");
+  assert.deepEqual(JSON.parse(get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!.cues_json),cues);
+});
+test("recovery is bounded and retains running work held by its actual media receipt",()=>{
+  const {a,r}=fixture();const q=queueSpeechAlignment(a,r);if(!q.ok)throw new Error(q.error);
+  run("UPDATE assembly_subtitle_alignments SET status='running',attempts=1 WHERE id=?",q.id);
+  recoverInterruptedSpeechAlignments();assert.equal(speechAlignmentStatus(a)?.status,"queued");
+  run("UPDATE assembly_subtitle_alignments SET status='running',attempts=2 WHERE id=?",q.id);
+  recoverInterruptedSpeechAlignments();assert.equal(speechAlignmentStatus(a)?.status,"failed");
+  assert.equal(queueSpeechAlignment(a,r).id,q.id);assert.equal(speechAlignmentStatus(a)?.status,"failed");
+  queueSpeechAlignment(a,r,true);assert.equal(speechAlignmentStatus(a)?.status,"queued");
+  const now=nowIso();
+  run("UPDATE assembly_subtitle_alignments SET status='running',attempts=1 WHERE id=?",q.id);
+  run(`INSERT INTO media_work_runs(id,work_key,kind,target_id,input_version,status,phase,owner_token,owner_pid,created_at,heartbeat_at)
+    VALUES('speech-live','speech-live','subtitle-alignment',?,'v','running','识别','owner',?,?,?)`,a,process.pid,now,now);
+  recoverInterruptedSpeechAlignments();assert.equal(speechAlignmentStatus(a)?.status,"running");
+  run("UPDATE media_work_runs SET status='succeeded' WHERE id='speech-live'");
+  run("UPDATE assembly_subtitle_alignments SET status='superseded' WHERE id=?",q.id);
+});
+test("queued subtitle burn receives the calibrated input version and short audible cues survive",()=>{
+  const {a,r,cues}=fixture();
+  run("UPDATE assemblies SET include_bgm=0,include_recap=0,include_preview=0 WHERE id=?",a);
+  run("UPDATE assembly_renders SET source_input_version=? WHERE id=?",assemblyRenderInputVersion(a),r);
+  run("UPDATE assembly_subtitle_tracks SET status='queued',source_input_version='before' WHERE assembly_id=?",a);
+  const next=cues.map((c,i)=>i===0?{...c,startMs:500,endMs:680}:c);
+  assert.equal(applySpeechAlignedSubtitles(a,r,subtitleCuesHash(toJson(cues)),next,true),true);
+  const after=get<{source_input_version:string;cues_json:string;status:string}>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!;
+  assert.notEqual(after.source_input_version,"before");assert.equal(after.status,"queued");
+  assert.equal(JSON.parse(after.cues_json)[0].endMs,680);
+});

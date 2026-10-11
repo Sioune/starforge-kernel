@@ -19,6 +19,7 @@ import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStr
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
 import { assertMediaWorkCurrent } from "../runtime/media-work.ts";
+import { ensureSpeechAlignment, queueSpeechAlignment, speechAlignmentStatus, subtitleCuesHash } from "./speech-alignment.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
@@ -285,7 +286,7 @@ function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
           }
         : {}),
     }))
-    .filter((cue) => cue.text && Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) && cue.endMs >= cue.startMs + 300)
+    .filter((cue) => cue.text && Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) && cue.endMs >= cue.startMs + 100)
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
 }
 
@@ -551,13 +552,15 @@ function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
   try { renderInputCurrent = subtitleRenderInputCurrent(row); }
   catch { /* Invalid/missing packaging is stale, never a successful delivery. GET stays read-only. */ }
   try { featureInputVersion = assemblySubtitleFeatureInputVersion(row.assembly_id); } catch { /* Missing BGM remains repairable. */ }
+  const alignment=speechAlignmentStatus(row.assembly_id);
   return {
     id: row.id,
     assemblyId: row.assembly_id,
     outputRole: assemblyDeliveryMode(row.assembly_id) !== "upscale" || uploadedBody ? "final" as const
       : row.source_input_version === featureInputVersion ? "feature" as const : "final" as const,
     sourceRenderId: row.source_render_id,
-    alignmentMode: row.alignment_mode === "speech-aligned" ? "speech-aligned" : "structured",
+    alignmentMode: row.alignment_mode === "speech-aligned" && ["succeeded","partial"].includes(alignment?.status ?? "") ? "speech-aligned" : "structured",
+    alignment,
     status: row.status,
     progress: row.progress,
     pinned: row.status === "queued" && row.priority > 0,
@@ -666,7 +669,7 @@ function resolveSourceRender(assemblyId: string, renderId?: string, requiredEdlH
     );
 }
 
-export function generateAssemblySubtitles(assemblyId: string, renderId?: string) {
+export function generateAssemblySubtitles(assemblyId: string, renderId?: string, preserveExisting = false) {
   const assembly = get<AssemblyRow>("SELECT id, episode_id, edl_json, canvas_width, canvas_height FROM assemblies WHERE id=?", assemblyId);
   if (!assembly) return { ok: false as const, error: "总装不存在" };
   const currentEdlHash = edlHash(assembly.edl_json);
@@ -677,8 +680,10 @@ export function generateAssemblySubtitles(assemblyId: string, renderId?: string)
       error: "当前剪辑版本还没有对应的无字幕母版。请先完成本版总装渲染，再生成字幕底稿，系统不会使用旧版成片。",
     };
   }
-  const cues = buildStructuredCues(assembly);
   const existing = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
+  if (existing?.status === "running" || existing?.status === "queued" || existing?.status === "paused" || existing?.status === "cancelled")
+    return {ok:false as const,error:"字幕任务正在执行或已暂停；保留原任务和字幕"};
+  const cues = preserveExisting && existing ? fromJson<AssemblySubtitleCue[]>(existing.cues_json, []) : buildStructuredCues(assembly);
   const id = existing?.id ?? newId("str");
   const now = nowIso();
   const style = existing ? { ...normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(existing.style_json, {}), assembly.canvas_height), fitToCanvas: true } : defaultSubtitleStyle(assembly.canvas_height);
@@ -701,7 +706,51 @@ export function generateAssemblySubtitles(assemblyId: string, renderId?: string)
   const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id)!;
   const paths = writeSidecars(row, assembly, cues, style);
   run("UPDATE assembly_subtitle_tracks SET srt_path=?, ass_path=? WHERE id=?", paths.srtPath, paths.assPath, id);
+  queueSpeechAlignment(assemblyId, sourceRender.id);
   return { ok: true as const, track: getAssemblySubtitleTrack(assemblyId)! };
+}
+
+/** Render completion seeds once; subsequent renders keep authored text and splits. */
+export function prepareRenderedAssemblySubtitles(assemblyId:string,renderId:string) {
+  // Uploaded subtitles are already baked into the frozen body. A separate new
+  // low-resolution export must not erase its successful final receipt.
+  if(acceptedUpscaleUpload(assemblyId))return;
+  const existing=get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(existing?.source_render_id===renderId) {
+    queueSpeechAlignment(assemblyId,renderId);return;
+  }
+  const result=generateAssemblySubtitles(assemblyId,renderId,true);
+  if(!result.ok)throw new Error(result.error);
+}
+
+export function alignAssemblySubtitles(assemblyId:string) {
+  const source=resolveSourceRender(assemblyId);
+  if(!source)return {ok:false as const,error:"请先完成当前版本的无字幕总装"};
+  const row=get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(!row || row.source_render_id!==source.id) {
+    const generated=generateAssemblySubtitles(assemblyId,source.id,true);
+    if(!generated.ok)return generated;
+  }
+  const queued=queueSpeechAlignment(assemblyId,source.id,true);
+  if(!queued.ok)return queued;
+  return {ok:true as const,track:getAssemblySubtitleTrack(assemblyId)!};
+}
+
+/** Commit only to the exact saved cue snapshot; styles and character labels survive. */
+export function applySpeechAlignedSubtitles(assemblyId:string,renderId:string,expectedHash:string,cues:unknown[],matched:boolean):boolean {
+  const row=get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",assemblyId);
+  if(!row || !assembly || row.status==="running" || row.source_render_id!==renderId || subtitleCuesHash(row.cues_json)!==expectedHash
+    || !resolveSourceRender(assemblyId,renderId))return false;
+  const aligned=cues as AssemblySubtitleCue[];
+  const style=normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json,{}),assembly.canvas_height);
+  const paths=writeSidecars(row,assembly,aligned,style);
+  run(`UPDATE assembly_subtitle_tracks SET cues_json=?,alignment_mode=?,srt_path=?,ass_path=?,updated_at=? WHERE id=? AND cues_json=?`,
+    toJson(aligned),matched?"speech-aligned":"structured",paths.srtPath,paths.assPath,nowIso(),row.id,row.cues_json);
+  // An already queued burn waits for alignment; bind it to the newly calibrated cues.
+  if(row.status==="queued")run("UPDATE assembly_subtitle_tracks SET source_input_version=? WHERE id=? AND status='queued'",
+    assemblySubtitleRenderInputVersion(assemblyId),row.id);
+  return true;
 }
 
 /**
@@ -1044,6 +1093,8 @@ export async function renderAssemblyFeatureExport(id:string,sourceRenderId:strin
     const generated=generateAssemblySubtitles(id,sourceRenderId);
     if(!generated.ok)throw new Error(generated.error);
   }
+  progress("按整片声音校准字幕时间");
+  if(!acceptedUpscaleUpload(id))await ensureSpeechAlignment(id,sourceRenderId);
   const track=get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",id)!;
   const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",id)!;
   await burnSubtitleTrack({...track,source_render_id:sourceRenderId,source_edl_hash:edlHash(assembly.edl_json),
@@ -1052,13 +1103,21 @@ export async function renderAssemblyFeatureExport(id:string,sourceRenderId:strin
 
 export async function tickAssemblySubtitleRender(): Promise<{ did: boolean; trackId?: string; status?: AssemblySubtitleStatus }> {
   reconcileMediaQueueOwners("subtitle-render");
+  // Returned 720P already has its subtitles. Packaging never waits for a new
+  // calibration of the separate low-resolution source.
+  const packaging=all<{assembly_id:string}>(`SELECT s.assembly_id FROM assembly_subtitle_tracks s JOIN assemblies a ON a.id=s.assembly_id
+    WHERE s.status='queued' AND a.delivery_mode='upscale'`).filter(s=>acceptedUpscaleUpload(s.assembly_id)).map(s=>s.assembly_id);
   const queued = get<SubtitleRow>(
     `SELECT * FROM assembly_subtitle_tracks WHERE status='queued'
+      AND (${packaging.length?`assembly_id IN (${packaging.map(()=>"?").join(",")})`:"0"} OR NOT EXISTS
+        (SELECT 1 FROM assembly_subtitle_alignments s WHERE s.assembly_id=assembly_subtitle_tracks.assembly_id
+        AND s.render_id=assembly_subtitle_tracks.source_render_id AND s.status IN ('queued','running')))
       AND NOT EXISTS (SELECT 1 FROM media_work_runs m WHERE m.status='running'
         AND m.kind='subtitle-render' AND m.target_id=assembly_subtitle_tracks.assembly_id)
       ORDER BY priority DESC,
                CASE WHEN priority > 0 THEN prioritized_at END DESC,
                updated_at ASC LIMIT 1`,
+    ...packaging,
   );
   if (!queued) return { did: false };
   const startedAt = nowIso();

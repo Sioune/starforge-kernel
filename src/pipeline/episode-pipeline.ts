@@ -5332,7 +5332,7 @@ async function tickGenerateSubtitles(row: PipelineRow): Promise<void> {
       const oldVersion = assemblySubtitleRenderInputVersion(assemblyId);
       if (oldVersion) state = subtitleRetryState(state, oldVersion);
     }
-    const generated = generateAssemblySubtitles(assemblyId, state.masterRenderId);
+    const generated = generateAssemblySubtitles(assemblyId, state.masterRenderId, true);
     if (!generated.ok) throw new PipelineApiError("SUBTITLE_GENERATE_BLOCKED", generated.error);
     state = { ...state, subtitleTrackId: generated.track.id };
     updatePipeline(row, { state, message: `字幕底稿已生成：${generated.track.cues.length} 条` });

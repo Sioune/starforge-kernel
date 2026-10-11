@@ -1,0 +1,153 @@
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { FFMPEG_EXECUTABLE, PYTHON_EXECUTABLE } from "../system-tools.ts";
+import { runObservedProcess } from "../runtime/process-watchdog.ts";
+import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
+import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-input-version.ts";
+import { matchSpeechCues, SPEECH_ALIGNMENT_VERSION, type SpeechWord, type TimedCue } from "./speech-match.ts";
+
+type AlignmentRow = { id:string; assembly_id:string; render_id:string; input_version:string; cues_hash:string;
+  output_cues_hash:string|null; cues_json:string; status:string; attempts:number; progress:number; phase:string|null;
+  result_json:string|null; error_json:string|null; started_at:string|null; updated_at:string };
+type Source = { id:string; assembly_id:string; output_path:string; duration_ms:number; source_input_version:string };
+export const subtitleCuesHash = (json:string) => {
+  const ordered=(value:unknown):unknown=>Array.isArray(value)?value.map(ordered):value && typeof value==="object"
+    ?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,item])=>[key,ordered(item)])):value;
+  let canonical=json;try {canonical=JSON.stringify(ordered(JSON.parse(json)));}catch{ /* Invalid inputs retain a distinct fence. */ }
+  return createHash("sha256").update(canonical).digest("hex");
+};
+function sourceVersion(renderId:string): {source:Source;version:string}|null {
+  const source=get<Source>("SELECT * FROM assembly_renders WHERE id=? AND status='succeeded'",renderId);
+  if(!source?.output_path || !existsSync(source.output_path) || source.source_input_version!==assemblyRenderInputVersion(source.assembly_id))return null;
+  return {source,version:subtitleCuesHash(toJson([SPEECH_ALIGNMENT_VERSION,source.id,source.source_input_version,
+    mediaInputFileVersion(source.output_path),process.env.KERNEL_SPEECH_MODEL_PATH??"unconfigured",
+    process.env.KERNEL_SPEECH_MODEL_PATH?mediaInputFileVersion(join(process.env.KERNEL_SPEECH_MODEL_PATH,"model.bin")):null]))};
+}
+export function speechAlignmentStatus(assemblyId:string) {
+  const track=get<{cues_json:string;source_render_id:string}>("SELECT cues_json,source_render_id FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(!track)return null;
+  const row=get<AlignmentRow>("SELECT * FROM assembly_subtitle_alignments WHERE assembly_id=? AND render_id=? ORDER BY rowid DESC LIMIT 1",assemblyId,track.source_render_id);
+  if(!row)return null;
+  const hash=subtitleCuesHash(track.cues_json), current=(hash===row.cues_hash || hash===row.output_cues_hash)
+    && sourceVersion(row.render_id)?.version===row.input_version;
+  const result=fromJson<{matched:number;total:number;evidence:Array<{cueId:string;matched:boolean;reason?:string}>}|null>(row.result_json,null);
+  return {id:row.id,status:current?row.status:"superseded",progress:row.progress,phase:row.phase,
+    matched:result?.matched??0,total:result?.total??0,
+    unresolved:result?.evidence.filter(e=>!e.matched)??[],error:fromJson<{code:string;message:string}|null>(row.error_json,null)};
+}
+export function queueSpeechAlignment(assemblyId:string, renderId:string, retry=false) {
+  const bound=sourceVersion(renderId);
+  const track=get<{cues_json:string;status:string}>("SELECT cues_json,status FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(!bound || bound.source.assembly_id!==assemblyId || !track)return {ok:false as const,error:"请先完成当前剪辑版本的无字幕总装"};
+  if(track.status==="running")return {ok:false as const,error:"字幕正在烧录，请完成后再校准"};
+  const current=speechAlignmentStatus(assemblyId);
+  if(current && ["succeeded","partial"].includes(current.status) && !retry)return {ok:true as const,id:current.id};
+  const hash=subtitleCuesHash(track.cues_json);
+  const prior=get<AlignmentRow>("SELECT * FROM assembly_subtitle_alignments WHERE assembly_id=? AND input_version=? AND cues_hash=?",assemblyId,bound.version,hash);
+  if(prior) {
+    if(retry && ["failed","partial","superseded"].includes(prior.status))run("UPDATE assembly_subtitle_alignments SET status='queued',attempts=0,error_json=NULL,progress=0,updated_at=? WHERE id=?",nowIso(),prior.id);
+    return {ok:true as const,id:prior.id};
+  }
+  run("UPDATE assembly_subtitle_alignments SET status='superseded',finished_at=?,updated_at=? WHERE assembly_id=? AND status='queued'",nowIso(),nowIso(),assemblyId);
+  const id=newId("sal"),now=nowIso();
+  run(`INSERT INTO assembly_subtitle_alignments (id,assembly_id,render_id,input_version,cues_hash,cues_json,status,created_at,updated_at)
+    VALUES (?,?,?,?,?,?,'queued',?,?)`,id,assemblyId,renderId,bound.version,hash,track.cues_json,now,now);
+  // Hosts without an installed runtime must expose that limitation immediately,
+  // rather than holding all subtitle burns behind an unserviceable queue.
+  if(!process.env.KERNEL_SPEECH_MODEL_PATH?.trim())run("UPDATE assembly_subtitle_alignments SET status='failed',error_json=?,finished_at=? WHERE id=?",
+    toJson({code:"SPEECH_MODEL_MISSING",message:"本地语音校准模型未配置；原字幕时间保留，可配置后点击按声音校准"}),now,id);
+  return {ok:true as const,id};
+}
+function inputsCurrent(row:AlignmentRow) {
+  const track=get<{cues_json:string;source_render_id:string}>("SELECT cues_json,source_render_id FROM assembly_subtitle_tracks WHERE assembly_id=?",row.assembly_id);
+  return track?.source_render_id===row.render_id && subtitleCuesHash(track.cues_json)===row.cues_hash && sourceVersion(row.render_id)?.version===row.input_version;
+}
+export function recoverInterruptedSpeechAlignments() {
+  return Number(run(`UPDATE assembly_subtitle_alignments SET status=CASE WHEN attempts<2 THEN 'queued' ELSE 'failed' END,
+    error_json=?,phase='执行中断，按原输入有限接回',updated_at=?,started_at=NULL
+    WHERE status='running' AND NOT EXISTS(SELECT 1 FROM media_work_runs m WHERE m.status='running'
+      AND m.kind='subtitle-alignment' AND m.target_id=assembly_subtitle_alignments.assembly_id)`,
+    toJson({code:"SPEECH_INTERRUPTED",message:"原执行进程已结束；最多自动接回两次，可点击按声音校准重试"}),nowIso()).changes);
+}
+const executing=new Map<string,Promise<void>>();
+let speechLane:Promise<void>=Promise.resolve();
+async function execute(row:AlignmentRow):Promise<void> {
+  if(executing.has(row.id))return executing.get(row.id)!;
+  const promise=speechLane.catch(()=>{}).then(async()=>{
+    let startedAt:string|null=null;
+    try {
+      await withMediaWork("subtitle-alignment",row.assembly_id,`${row.input_version}:${row.cues_hash}`,async progress=>{
+        if(!inputsCurrent(row)) {run("UPDATE assembly_subtitle_alignments SET status='superseded',finished_at=? WHERE id=?",nowIso(),row.id);return;}
+        startedAt=nowIso();
+        if(Number(run("UPDATE assembly_subtitle_alignments SET status='running',attempts=attempts+1,started_at=?,updated_at=? WHERE id=? AND status='queued'",startedAt,startedAt,row.id).changes)!==1)return;
+        const model=process.env.KERNEL_SPEECH_MODEL_PATH?.trim();
+        if(!model || !existsSync(join(model,"model.bin")))throw Object.assign(new Error("本地语音校准模型未安装；原字幕时间保留，可安装后点击按声音校准"),{code:"SPEECH_MODEL_MISSING"});
+        const source=sourceVersion(row.render_id)!.source;
+        const drama=get<{drama_id:string}>("SELECT e.drama_id FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?",row.assembly_id)!;
+        const folder=join(projectAssetDir(drama.drama_id),"subtitle-speech",row.id);
+        mkdirSync(folder,{recursive:true});
+        const audio=join(folder,"audio.wav"),output=join(folder,"words.json"),prompt=join(folder,"prompt.txt");
+        const cues=fromJson<TimedCue[]>(row.cues_json,[]);
+        writeFileSync(prompt,"请用简体中文转录。"+cues.filter(c=>c.kind!=="character").map(c=>c.text).join(" ").slice(0,1600),"utf8");
+        const report=(phase:string,value:number)=>{progress(phase,value);run("UPDATE assembly_subtitle_alignments SET progress=?,phase=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",value,phase,nowIso(),row.id,startedAt);};
+        report("提取整片声音，保留原视频",.01);
+        await runObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-i",source.output_path,"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",audio],{timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
+        let buffer="";
+        await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
+          [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",audio,"--output",output,"--prompt",prompt],
+          {timeoutMs:900000,idleTimeoutMs:240000,resourceUnits:1,env:{...process.env,PYTHONIOENCODING:"utf-8"},onOutput:chunk=>{
+            buffer+=String(chunk);let end:number;while((end=buffer.indexOf("\n"))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);
+              let state:{phase:string;progress:number};try {state=JSON.parse(line);}catch{continue;}
+              if(Number.isFinite(state.progress))report(String(state.phase),state.progress*.95);
+            }
+          }});
+        const transcript=JSON.parse(readFileSync(output,"utf8")) as {words:SpeechWord[]};
+        if(!Array.isArray(transcript.words))throw new Error("语音识别结果缺少实际词时间");
+        const matched=matchSpeechCues(cues,transcript.words,source.duration_ms);
+        assertMediaWorkCurrent();
+        if(!inputsCurrent(row)){run("UPDATE assembly_subtitle_alignments SET status='superseded',finished_at=? WHERE id=? AND started_at=?",nowIso(),row.id,startedAt);return;}
+        const {applySpeechAlignedSubtitles}=await import("./subtitles.ts");
+        assertMediaWorkCurrent();
+        if(!inputsCurrent(row) || !applySpeechAlignedSubtitles(row.assembly_id,row.render_id,row.cues_hash,matched.cues,matched.matched>0)) {
+          run("UPDATE assembly_subtitle_alignments SET status='superseded',finished_at=? WHERE id=? AND started_at=?",nowIso(),row.id,startedAt);return;
+        }
+        const finalCues=get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id=?",row.assembly_id)!;
+        run("UPDATE assembly_subtitle_alignments SET status=?,progress=1,phase=?,result_json=?,output_cues_hash=?,finished_at=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",
+          matched.matched===matched.total?"succeeded":"partial",`已校准 ${matched.matched}/${matched.total} 条`,
+          toJson({...matched,cues:undefined,wordsPath:output}),subtitleCuesHash(finalCues.cues_json),nowIso(),nowIso(),row.id,startedAt);
+        rmSync(audio,{force:true});
+      });
+    } catch(error) {
+      const code=(error as {code?:string}).code??"SPEECH_ALIGNMENT_FAILED";
+      if(code==="MEDIA_WORK_BUSY")return;
+      const transient=["PROCESS_TIMEOUT","PROCESS_STALLED","SPEECH_INTERRUPTED"].includes(code);
+      run("UPDATE assembly_subtitle_alignments SET status=CASE WHEN ? AND attempts<2 THEN 'queued' ELSE 'failed' END,error_json=?,finished_at=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",
+        transient?1:0,toJson({code,message:error instanceof Error?error.message:String(error)}),nowIso(),nowIso(),row.id,startedAt);
+    }
+  }).finally(()=>executing.delete(row.id));
+  speechLane=promise;
+  executing.set(row.id,promise);return promise;
+}
+export async function tickSpeechAlignment() {
+  const row=get<AlignmentRow>(`SELECT * FROM assembly_subtitle_alignments WHERE status='queued'
+    AND NOT EXISTS(SELECT 1 FROM media_work_runs m WHERE m.status='running' AND m.kind='subtitle-alignment' AND m.target_id=assembly_subtitle_alignments.assembly_id)
+    ORDER BY created_at,id LIMIT 1`);
+  if(!row)return {did:false};
+  await execute(row);return {did:true,id:row.id};
+}
+/** Download renders wait only for this assembly; unrelated production stays live. */
+export async function ensureSpeechAlignment(assemblyId:string,renderId:string) {
+  const queued=queueSpeechAlignment(assemblyId,renderId);
+  if(!queued.ok)throw new Error(queued.error);
+  const deadline=Date.now()+960000;
+  while(Date.now()<deadline) {
+    const row=get<AlignmentRow>("SELECT * FROM assembly_subtitle_alignments WHERE id=?",queued.id)!;
+    if(["succeeded","partial","failed"].includes(row.status))return;
+    if(row.status==="superseded")throw new Error("校准期间字幕或剪辑已修改，请按当前配置重新导出");
+    if(row.status==="queued")await execute(row);
+    else await new Promise(resolve=>setTimeout(resolve,500));
+  }
+  throw new Error("实际语音校准仍在执行，保留原任务，请稍后再次导出");
+}

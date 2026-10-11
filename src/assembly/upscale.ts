@@ -127,6 +127,17 @@ export async function refreshAssemblyFeatureSoundtrack(id:string,featureId:strin
  * render work is permitted here; returned 720P and packaging remain frozen. */
 export async function exportLatestAssemblyFeature(id:string) {
   if(assemblyDeliveryMode(id)!=="upscale")throw new UpscaleError("UPSCALE_MODE_REQUIRED","请先选择正片超分后总装模式");
+  if(get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')",id))
+    throw new UpscaleError("ASSEMBLY_BUSY","原合成任务正在执行、暂停或取消，请先处理该任务；未重置原任务");
+  // Calibration changes subtitle inputs. Finish it before freezing the export's
+  // input version so a valid calibration is not mistaken for a concurrent edit.
+  if(!acceptedUpscaleUpload(id)) {
+    const speechSource=await ensureAssemblyFeatureMaster(id);
+    const {prepareRenderedAssemblySubtitles}=await import("./subtitles.ts");
+    prepareRenderedAssemblySubtitles(id,speechSource.id);
+    const {ensureSpeechAlignment}=await import("./speech-alignment.ts");
+    await ensureSpeechAlignment(id,speechSource.id);
+  }
   const requested=assemblyFeatureExportVersion(id);
   if(!requested)throw new UpscaleError("ASSEMBLY_NOT_FOUND","总装不存在",404);
   const guard=()=>{

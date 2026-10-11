@@ -300,7 +300,8 @@ test("480P 名义画布不缩小 560x752 原镜头：变速后保留每帧像素
   assert.ok(masterFrames.length >= originalFrames.length);
   const { queueAssemblySubtitleRender, tickAssemblySubtitleRender } = await import("./subtitles.ts");
   const trackId = `lossless-sub-${serial}`, stamp = nowIso();
-  run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES(?,?,?,?,'draft',?,'{}',?,?)",
+  assert.ok(get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=?",f.id),"master completion now seeds the subtitle draft");
+  run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,status,cues_json,style_json,created_at,updated_at) VALUES(?,?,?,?,'draft',?,'{}',?,?) ON CONFLICT(assembly_id) DO UPDATE SET id=excluded.id,cues_json=excluded.cues_json,style_json=excluded.style_json",
     trackId, f.id, queued.render.id, master.source_edl_hash,
     toJson([{id:"lossless-cue",kind:"dialogue",speaker:"角色",text:"字幕不应损伤其余画面",startMs:0,endMs:600,shotId:f.clips[0].shotId,shotCode:"SH001"}]), stamp, stamp);
   assert.equal(queueAssemblySubtitleRender(f.id).ok, true);

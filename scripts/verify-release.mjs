@@ -218,6 +218,8 @@ run(process.execPath, [
   "src/pipeline/video-result-recovery.test.ts",
   "src/episodes/episode-management.test.ts",
   "src/assembly/subtitles.test.ts",
+  "src/assembly/speech-match.test.ts",
+  "src/assembly/speech-alignment.test.ts",
   "src/assembly/upscale.test.ts",
   "src/assembly/avc-track-config.test.ts",
   "src/assembly/render-input-version.test.ts",

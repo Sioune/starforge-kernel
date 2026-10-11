@@ -917,6 +917,8 @@ export type AssemblySubtitleStyle = {
 };
 export type AssemblySubtitleTrack = {
   id: string; assemblyId: string; sourceRenderId: string | null; alignmentMode: "structured" | "speech-aligned";
+  alignment?: { id:string;status:string;progress:number;phase:string|null;matched:number;total:number;
+    unresolved:Array<{cueId:string;reason?:string}>;error:{code:string;message:string}|null } | null;
   outputRole?: "feature" | "final";
   status: "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled"; progress: number | null;
   cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle; stale: boolean;
@@ -1461,6 +1463,8 @@ export const api = {
   assemblySubtitleFeed: (limit = 50, dramaId?: string, options: CallOptions = {}) => call<{ tracks: AssemblySubtitleFeedItem[] }>("GET", `/api/assembly-subtitles?view=summary&limit=${limit}${dramaId ? `&dramaId=${encodeURIComponent(dramaId)}` : ""}`, undefined, options),
   generateAssemblySubtitles: (id: string, renderId?: string) =>
     call<{ track: AssemblySubtitleTrack }>("POST", `/api/assemblies/${id}/subtitles/generate`, { renderId }),
+  alignAssemblySubtitles: (id:string) =>
+    call<{track:AssemblySubtitleTrack}>("POST",`/api/assemblies/${id}/subtitles/align`,{}),
   saveAssemblySubtitles: (id: string, body: { cues: AssemblySubtitleCue[]; style: AssemblySubtitleStyle }) =>
     call<{ track: AssemblySubtitleTrack }>("PATCH", `/api/assemblies/${id}/subtitles`, body),
   renderAssemblySubtitles: (id: string) =>

@@ -1227,6 +1227,12 @@ async function renderAssembly(assemblyId: string, renderId: string, startedAt: s
   );
   if (Number(completed.changes) !== 1) throw new Error("ASSEMBLY_ATTEMPT_CHANGED：渲染执行权已变化，不覆盖新一轮结果");
   run("UPDATE assemblies SET status='rendered', updated_at=? WHERE id=? AND edl_json=?", nowIso(), assemblyId, assemblyRow.edl_json);
+  // Speech work has its own durable queue; successful video is never invalidated
+  // by a missing model or a subtitle edit. Existing authored cues stay intact.
+  try {
+    const {prepareRenderedAssemblySubtitles}=await import("./subtitles.ts");
+    prepareRenderedAssemblySubtitles(assemblyId,renderId);
+  } catch(error) { console.error("[字幕时间校准] 总装已完成，字幕接续需处理",assemblyId,error); }
 }
 
 export async function tickAssemblyRender(): Promise<{ did: boolean; renderId?: string; status?: AssemblyRenderStatus }> {

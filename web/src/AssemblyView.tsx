@@ -436,6 +436,15 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     }, signal);
   };
   useEffect(() => { void loadSubtitles(); }, [assemblyId]);
+  const completedSubtitleSource=assembly?.renders.find(render=>render.status==="succeeded")?.id;
+  useEffect(()=>{
+    if(!completedSubtitleSource)return;
+    void loadSubtitles();
+    // The render receipt can be visible just before its subtitle handoff is
+    // queued. Observe that bounded handoff, then the alignment poll takes over.
+    const handoff=setTimeout(()=>void loadSubtitles(),1000);
+    return ()=>clearTimeout(handoff);
+  },[assemblyId,completedSubtitleSource]);
   useEffect(() => { setSelectedSubtitleCueId(""); setSubtitleFocusId(""); }, [assemblyId]);
   useEffect(() => {
     setSelectedSubtitleCueId(current => subtitleCues.some(cue => cue.id === current) ? current : "");
@@ -693,11 +702,11 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   const awaitingFinal = Boolean(upscale?.mode === "upscale" && upscale.upload && !upscale.finalReady
     && subtitle?.status !== "paused" && subtitle?.status !== "cancelled");
   useEffect(() => {
-    if (!activeSubtitle && !awaitingFinal) return;
+    if (!activeSubtitle && !awaitingFinal && !["queued","running"].includes(subtitle?.alignment?.status??"") && !activeRender) return;
     // The upload response can precede the pipeline's next tick/queue claim.
     // Keep observing this handoff so the page follows the actual final render.
     return startPolling(() => Promise.all([loadSubtitles(), loadUpscale()]), 2000, false);
-  }, [assemblyId, subtitle?.id, subtitle?.status, awaitingFinal]);
+  }, [assemblyId, subtitle?.id, subtitle?.status, subtitle?.alignment?.status, awaitingFinal, activeRender?.id]);
 
   const selectedIndex = clips.findIndex((clip) => clip.id === selectedId);
   const selected = clips[selectedIndex];
@@ -1270,6 +1279,24 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally { setSubtitleBusy(""); }
+  };
+
+  const alignSubtitleTimes = async () => {
+    setSubtitleBusy("align");setError("");
+    let revision=subtitleRevision.current;
+    try {
+      if(subtitleDirty) {
+        const saved=await api.saveAssemblySubtitles(assemblyId,{cues:subtitleCues,style:subtitleStyle});
+        if(!applySubtitleTrack(saved.track,revision)) {
+          setSubtitleFeedback({kind:"warning",text:"保存期间又有修改，已保留新修改；请保存后再校准。"});return;
+        }
+        revision=subtitleRevision.current;
+      }
+      const result=await api.alignAssemblySubtitles(assemblyId);
+      applySubtitleTrack(result.track,revision);
+      setSubtitleFeedback({kind:"success",text:"已安排按整片声音校准实际开口和结束时间，文字、拆分和样式保留，可以离开本页。"});
+    } catch(e) {setError(e instanceof Error?e.message:String(e));}
+    finally {setSubtitleBusy("");}
   };
 
   const updateSubtitleCue = (id: string, patch: Partial<AssemblySubtitleCue>) => {
@@ -2008,7 +2035,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
           <div>
             <span className="assembly-subtitle-kicker">POST PRODUCTION · SUBTITLES</span>
             <h2>字幕制作</h2>
-            <div className="hint">从分镜结构化对白和旁白生成整集时间轴，并按剪入点、倍速及转场自动换算。语音识别通路后续只负责校准实际开口时间。</div>
+            <div className="hint">整片渲染完成后，自动识别音轨中的实际开口和结束时间，校准对白及旁白字幕。保留文字、拆分和样式；无法可靠匹配的条目保留原时间并提示核对。</div>
           </div>
           <div className="assembly-subtitle-actions">
             {subtitle && <span className={`tag ${subtitle.status === "succeeded" ? "ok" : subtitle.status === "failed" ? "err" : "warn"}`}>{subtitleStatusLabel(subtitle.status,subtitle.outputRole)}</span>}
@@ -2016,6 +2043,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
               {subtitleBusy === "generate" ? "生成中…" : subtitle ? "重新生成底稿" : "生成字幕底稿"}
             </button>
             {subtitle && <button disabled={subtitleBusy !== "" || activeSubtitle || !subtitleDirty} onClick={() => void saveSubtitles()}>{subtitleBusy === "save" ? "保存中…" : "保存字幕"}</button>}
+            {subtitle && <button disabled={subtitleBusy!=="" || activeSubtitle || ["queued","running"].includes(subtitle.alignment?.status??"")} onClick={()=>void alignSubtitleTimes()}>
+              {subtitleBusy==="align"?"提交中…":"按声音校准时间"}
+            </button>}
             {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || recapSaving || (!upscale?.upload && subtitleCues.every((cue) => !cue.text.trim()))} onClick={() => void renderSubtitles()}>
               {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `合成中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : upscale?.mode === "upscale" ? upscale.upload ? "生成正式成片" : "生成待超分正片" : "生成字幕版成片"}
             </button>}
@@ -2032,6 +2062,19 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
         {subtitle?.sourceRenderRepairable && <div className="assembly-subtitle-source-note">点击“生成字幕版成片”会保留当前已调整的字幕，并自动烧录到最新的无字幕母版。</div>}
         {subtitle?.status === "succeeded" && subtitle.renderStale && <div className="assembly-subtitle-source-note">字幕、包装或源文件已变化，历史成片保留但不作为当前成果。请生成当前版本字幕成片；自动流程会从对应合成检查点接回。</div>}
         {subtitle?.error && <div className="err-box">{subtitle.error.message}</div>}
+        {subtitle?.alignment && <div className="assembly-subtitle-source-note" role="status">
+          {["queued","running"].includes(subtitle.alignment.status)
+            ? `${subtitle.alignment.phase??"等待实际语音校准"} · ${Math.round(subtitle.alignment.progress*100)}%（本集字幕烧录将等待校准）`
+            : subtitle.alignment.status==="failed" ? `语音校准未完成：${subtitle.alignment.error?.message??"请点击按声音校准时间重试"}`
+            : subtitle.alignment.status==="superseded" ? "字幕或源视频已修改，可按最新内容重新校准时间。"
+            : `已按实际声音校准 ${subtitle.alignment.matched}/${subtitle.alignment.total} 条对白和旁白。`}
+          {subtitle.alignment.unresolved.length>0 && <details><summary>{subtitle.alignment.unresolved.length} 条需要核对，已保留原时间</summary>
+            {subtitle.alignment.unresolved.map(item=>{const cue=subtitleCues.find(c=>c.id===item.cueId);return <p key={item.cueId}>
+              <button className="ghost" onClick={()=>{setSelectedSubtitleCueId(item.cueId);if(cue)seekAssemblyTimeline(cue.startMs);}}>预览 {cue?.shotCode??"字幕"}</button> {cue?.text}：{item.reason}
+            </p>;})}
+          </details>}
+          {subtitleDirty && <div>当前有未保存修改，后台校准结果不会覆盖正在编辑的内容。</div>}
+        </div>}
         {activeSubtitle && (
           <div className="assembly-subtitle-rendering">
             <div><span style={{ width: `${Math.max(2, Math.round((subtitle?.progress ?? 0) * 100))}%` }} /></div>
