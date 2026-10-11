@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { budgetMediaProcessArgs, mediaProcessThreads } from "./media-process-budget.ts";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { constants, getPriority } from "node:os";
+import { budgetMediaProcessArgs, mediaProcessThreads, lowerMediaProcessPriority } from "./media-process-budget.ts";
 
 test("media budget caps decoder/encoder/filter threads without changing quality or copy settings", () => {
   const original = ["-y", "-i", "source.mp4", "-vf", "subtitles=track.ass", "-c:v", "libx264", "-crf", "0", "-c:a", "copy", "out.mp4"];
@@ -13,6 +16,20 @@ test("media budget caps decoder/encoder/filter threads without changing quality 
   const copy = budgetMediaProcessArgs("ffmpeg", ["-i", "a.mp4", "-c:v", "copy", "-c:a", "copy", "b.mp4"]);
   assert.equal(copy[copy.indexOf("-c:v") + 1], "copy"); assert.equal(copy[copy.indexOf("-c:a") + 1], "copy");
   assert.deepEqual(budgetMediaProcessArgs("ffprobe.exe", original), original);
+});
+
+test("owned media process gets lower OS scheduling priority; API/control processes remain untouched", async () => {
+  const child = spawn(process.execPath, ["-e", "setTimeout(()=>{},10000)"], { windowsHide: true });
+  const exited = once(child, "exit");
+  try {
+    await once(child, "spawn");
+    const before = getPriority(child.pid!);
+    assert.equal(lowerMediaProcessPriority("ffprobe.exe", child.pid!), false);
+    assert.equal(getPriority(child.pid!), before);
+    assert.equal(lowerMediaProcessPriority("ffmpeg.exe", child.pid!), true);
+    assert.equal(getPriority(child.pid!), constants.priority.PRIORITY_BELOW_NORMAL);
+  } finally { child.kill(); await exited; }
+  assert.equal(lowerMediaProcessPriority("ffmpeg", 2147483647), false, "a failed hint cannot fail a render");
 });
 
 test("explicit single-thread codecs stay single-thread and unlimited parallelism is bounded", () => {

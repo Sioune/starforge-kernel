@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { acquireMediaResources, mediaProcessUnits } from "./media-resource-budget.ts";
 import { mediaExecutionContext } from "./media-context.ts";
-import { budgetMediaProcessArgs } from "./media-process-budget.ts";
+import { budgetMediaProcessArgs, lowerMediaProcessPriority } from "./media-process-budget.ts";
 
 export class ProcessWatchdogError extends Error {
   code: "PROCESS_TIMEOUT" | "PROCESS_STALLED" | "PROCESS_CANCELLED";
@@ -44,6 +44,7 @@ export async function runObservedProcess(executable: string, args: string[], opt
     await new Promise<void>((resolve, reject) => {
     if (options.signal?.aborted) { reject(new ProcessWatchdogError("PROCESS_CANCELLED", "媒体任务已取消")); return; }
     const child = spawn(executable, args, { cwd: options.cwd, env: options.env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    if (child.pid) lowerMediaProcessPriority(executable, child.pid);
     let stderr = "";
     let lastOutputAt = Date.now();
     let failure: Error | undefined;

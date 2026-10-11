@@ -1,5 +1,16 @@
-import { availableParallelism } from "node:os";
+import { availableParallelism, constants, setPriority } from "node:os";
 import { basename } from "node:path";
+
+function isFfmpeg(executable: string): boolean {
+  return basename(executable).replace(/\.exe$/iu, "").toLowerCase() === "ffmpeg";
+}
+
+/** OS scheduling preference only; process ownership, deadlines and quality are unchanged. */
+export function lowerMediaProcessPriority(executable: string, pid: number): boolean {
+  if (!isFfmpeg(executable)) return false;
+  try { setPriority(pid, constants.priority.PRIORITY_BELOW_NORMAL); return true; }
+  catch { return false; } // An exited child or denied OS hint cannot fail an otherwise valid render.
+}
 
 export function mediaProcessThreads(): number {
   const configured = Number(process.env.KERNEL_MEDIA_PROCESS_THREADS);
@@ -10,7 +21,7 @@ export function mediaProcessThreads(): number {
 /** Bound decoder, encoder and filter parallelism. Copy codecs, dimensions, fps,
  * bitrate, quality settings and explicit single-thread codecs remain untouched. */
 export function budgetMediaProcessArgs(executable: string, original: string[]): string[] {
-  if (basename(executable).replace(/\.exe$/iu, "").toLowerCase() !== "ffmpeg") return original;
+  if (!isFfmpeg(executable)) return original;
   if (original.some(arg => ["-version", "-h", "-help", "-encoders", "-decoders", "-filters", "-formats"].includes(arg))) return original;
   const threads = mediaProcessThreads();
   const args = original.slice();
