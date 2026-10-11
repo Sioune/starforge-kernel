@@ -7,6 +7,13 @@ const fields: Record<string, string[]> = {
   episode_shot_pipelines: ["status", "stage", "run_id", "scope_shot_id", "config_json", "state_json", "active_job_id", "error_json"],
   prompt_remediation_cycles: ["status", "audit_json", "job_id"],
   durable_text_invocations: ["status", "scope_json", "result_json", "adapter_settled_at", "process_id", "recovery_next_at", "retry_authorized_at"],
+  assemblies: ["episode_id", "status", "canvas_width", "canvas_height", "fps", "edl_json", "qc_json",
+    "delivery_mode", "upscale_json", "include_recap", "include_preview", "include_bgm", "bgm_volume_db", "bgm_ducking", "bgm_mode", "bgm_custom_path"],
+  assembly_renders: ["assembly_id", "status", "output_path", "width", "height", "duration_ms", "source_edl_hash", "source_input_version", "business_owner_json", "error_json"],
+  assembly_subtitle_tracks: ["assembly_id", "status", "source_render_id", "source_edl_hash", "source_input_version", "alignment_mode",
+    "business_owner_json", "cues_json", "style_json", "srt_path", "ass_path", "output_path", "error_json"],
+  assembly_recaps: ["episode_id", "kind", "source_episode_id", "status", "config_json", "source_manifest_json", "output_path", "duration_ms", "business_owner_json", "error_json"],
+  media_work_runs: ["status", "input_version", "error"],
 };
 
 /** Metadata only. Input/receipt changes wake passive checks; progress and heartbeats do not.

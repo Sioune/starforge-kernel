@@ -62,3 +62,24 @@ test("another connection's receipt wakes an already settled sweep; rolled-back l
     assert.notEqual(recoveryInputVersion(db), before);
   } finally { writer?.close(); db.close(); rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("subtitle edits, master configuration and returned footage wake recovery; media progress cannot renew retry budgets", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    db.exec("CREATE TABLE scheduling_input_revision(id INTEGER PRIMARY KEY,version INTEGER); INSERT INTO scheduling_input_revision VALUES(1,0);"
+      + "CREATE TABLE assemblies(id TEXT PRIMARY KEY,fps INTEGER,upscale_json TEXT);"
+      + "CREATE TABLE assembly_subtitle_tracks(id TEXT PRIMARY KEY,status TEXT,cues_json TEXT,style_json TEXT,progress REAL,updated_at TEXT);");
+    installRecoveryRevision(db);
+    db.exec("INSERT INTO assemblies VALUES('assembly',30,'{}'); INSERT INTO assembly_subtitle_tracks VALUES('track','failed','[]','{}',0,'one');");
+    const version = recoveryInputVersion(db), gate = createRecoveryRecheck();
+    gate.settled("recovery", version, version);
+    db.exec("UPDATE assembly_subtitle_tracks SET progress=0.5,updated_at='two'");
+    assert.equal(gate.needed("recovery", recoveryInputVersion(db)), false);
+    for (const sql of ["UPDATE assembly_subtitle_tracks SET style_json='{\"fontSize\":34}'",
+      "UPDATE assembly_subtitle_tracks SET cues_json='[\"修正字幕\"]'", "UPDATE assemblies SET fps=24",
+      "UPDATE assemblies SET upscale_json='{\"upload\":true}'"]) {
+      const before = recoveryInputVersion(db); gate.settled("recovery", before, before);
+      db.exec(sql); assert.equal(gate.needed("recovery", recoveryInputVersion(db)), true, sql);
+    }
+  } finally { db.close(); }
+});
