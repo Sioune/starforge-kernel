@@ -1,5 +1,6 @@
 import { invokeText } from "../engine/invoke.ts";
 import type { DurableInvokeScope } from "../engine/durable-invoke.ts";
+import { auditDialogueNaturalness, NATURAL_DIALOGUE_POLICY } from "../cognition/dialogue-naturalness.ts";
 import {
   shotCognitionPromptBlock,
   type CharacterCognitionBrief,
@@ -33,7 +34,7 @@ export type ResplitOptions = {
   cognitionBrief?: CharacterCognitionBrief;
   /** 项目级生产契约摘要；与人物认知计划分开，所有剧集均可继承。 */
   productionBrief?: string;
-  /** 从导入剧本和对白中提取的具名角色；用于阻止模型把姓名降级成“我/他/新娘”等代称。 */
+  /** 身份元数据和画面指令用准确姓名；不限制 dialogue.line 中的自然口语代词。 */
   knownCharacterNames?: string[];
   /** 原文确实使用的未具名角色称谓；只允许这些称谓继续沿用。 */
   allowedGenericCharacterNames?: string[];
@@ -296,6 +297,8 @@ export function buildSystemPrompt(options: ResplitOptions): string {
   return `你是漫剧分镜导演，负责把一集的剧情重新拆成可执行的分镜。你遵守「EP 方法论」的硬约束，不写空话。
 **画面的风格与质感一律以「项目级生产契约」为准，不要自行添加任何风格词（例如动漫、二次元、3D、CG、写实等）。**${targetRule}${narrativeRule}${productionRule}${cognitionRule}
 
+${NATURAL_DIALOGUE_POLICY}
+
 # 硬约束（违反即为不合格）
 1. 每个分镜时长必须在 ${minSeconds}–${maxSeconds} 秒之间（整数）。
    **时长必须由这一镜实际承载的内容量算出来，不是随便取一个合规值。**
@@ -312,7 +315,7 @@ export function buildSystemPrompt(options: ResplitOptions): string {
 7. 禁止使用"开始动作""情绪变化""完成动作""终态稳定"这类通用模板句代替具体导演描写。每一段都要写清：谁、受什么触发、朝哪里、动作如何开始/变化/结束。
 8. **所有描述必须完整，不得压缩或截断**：beats.action、firstFrame、performance、camera、lastFrame 都要写成完整句子，不得用"……""..."结尾，不得只写关键词。每个 beat 至少写清触发、动作过程、接触/方向和可见结果；单个 beat 建议不少于 20 个汉字。
 9. **禁止自行补充人物着装和外观**。所有角色的脸型、发型、服装、体型、材质与造型都已经由资产库参考图锁定。不要写"身穿""穿着""白色战甲""银色外套"等服装、颜色、材质、款式或身体比例描述；人物只写动作、位置、朝向、视线、表情、姿态、接触关系与道具状态。
-10. **具名角色姓名锁**：原文或人物表中已有姓名的角色，在 dialogue.speaker、focusCharacters、cognitionTasks 和导演描述中必须始终使用原姓名；禁止把苏昭宁一类姓名改成“我/你/他/她/新娘/新郎/男人/女人/家人”等代称。只有原文从未给出姓名的临时角色才允许使用原有角色称谓，严禁为了省事创造泛化角色名。
+10. **具名角色姓名锁只约束身份标记与画面指令**：dialogue.speaker、focusCharacters、cognitionTasks.characterName 和导演描述中使用原姓名，不能用“我/你/他/她/新娘/新郎”等代替人物身份。dialogue.line 中允许自然口语代词与原有关系称谓，不能机械改成人名。只有原文未具名的临时角色才能沿用原有角色称谓。
 
 # 取舍原则
 - 优先保证观众能看清这一镜要交代的事情，而不是把动作塞满。
@@ -370,7 +373,7 @@ export function buildUserPrompt(source: ResplitSource, options: ResplitOptions):
       "",
       "# 具名角色姓名锁（硬约束）",
       knownCharacterNames.join("、"),
-      "上述姓名来自原始材料。凡对应这些人物，必须使用原姓名，不得改成我/你/他/她/新娘/新郎/男人/女人/家人等代称；未在本集出场的人物不要强行加入。",
+      "上述姓名只锁定 dialogue.speaker、focusCharacters、cognitionTasks.characterName 和画面导演描述中的身份；dialogue.line 允许自然使用我、你、他、她和原有关系称谓，不要求说出姓名。未在本集出场的人物不要强行加入。",
     );
   }
   if (options.productionBrief) parts.push("", "# 项目级生产契约", options.productionBrief);
@@ -384,6 +387,7 @@ export function buildUserPrompt(source: ResplitSource, options: ResplitOptions):
       "请把上述要求落实到每镜的 focusCharacters 与 cognitionTasks；没有认知任务的镜头仍输出空数组。",
     );
   }
+  parts.push("", NATURAL_DIALOGUE_POLICY);
   parts.push(
     "",
     "# 任务",
@@ -587,6 +591,7 @@ export function summarizeNarrative(shots: Pick<ResplitShot, "durationSec" | "dia
 export function validateResplitPlan(
   plan: unknown,
   options: ResplitOptions,
+  source?: Pick<ResplitSource, "sourceScript">,
 ): { shots: ResplitShot[]; problems: string[]; advisories: string[] } {
   const problems: string[] = [];
   const advisories: string[] = [];
@@ -856,6 +861,9 @@ export function validateResplitPlan(
     }
   }
 
+  for (const issue of auditDialogueNaturalness(shots, knownCharacterNames, source?.sourceScript)) {
+    advisories.push(`第 ${issue.shotIndexes.map((index) => index + 1).join("、")} 镜对白自然度：${issue.message}`);
+  }
   return { shots, problems, advisories };
 }
 
@@ -873,6 +881,7 @@ function repairPrompt(problems: string[]): string {
     "你的上一次输出存在下列问题，请修正后**重新输出完整 JSON**（不要只给修改部分，不要解释）：",
     ...problems.slice(0, 20).map((p) => `- ${p}`),
     "",
+    "若问题涉及对白称名，只调整本次新增对白；dialogue.speaker 仍使用登记姓名，dialogue.line 允许自然代词。原文逐字保留，不删除有剧情动机的介绍、命令或呼喊。",
     "特别注意：时长必须在范围内；beats 必须从 0 连续覆盖到镜头结束；不得使用模板句；原文台词必须逐字保留，新增短对白不得创造新剧情事实；角色能说出的命令、计划、判断和风险必须写成对白，旁白只作最后手段且不得与对白重叠；所有描述字段必须写成完整句子，禁止省略号、截断和关键词式缩写；禁止补充人物服装、颜色、材质或造型描述。",
   ].join("\n");
 }
@@ -928,7 +937,7 @@ export async function resplitEpisode(
       continue;
     }
 
-    const { shots, problems, advisories } = validateResplitPlan(parsed, effectiveOptions);
+    const { shots, problems, advisories } = validateResplitPlan(parsed, effectiveOptions, source);
     if (problems.length === 0 && advisories.length > 0 && attempt === 0) {
       // 合规但不理想（例如时长清一色）→ 带着具体问题再要一次，而不是直接接受
       lastProblems = advisories;

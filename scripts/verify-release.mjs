@@ -182,6 +182,8 @@ run(process.execPath, [
   "src/assets/asset-coverage-basis.test.ts",
   "src/import/episode-import.test.ts",
   "src/import/shot-resplit.test.ts",
+  "src/cognition/dialogue-naturalness.test.ts",
+  "src/cognition/character-cognition.test.ts",
   "src/pipeline/episode-pipeline.test.ts",
   "src/pipeline/retry-ledger.test.ts",
   "src/pipeline/keyframe-replan-recovery.test.ts",

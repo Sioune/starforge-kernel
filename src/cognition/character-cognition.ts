@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
 import { getEpisode, listShots, updateShot, type Shot } from "../domain.ts";
+import { NATURAL_DIALOGUE_POLICY } from "./dialogue-naturalness.ts";
 
-export const CHARACTER_COGNITION_VERSION = "character-cognition-v1";
+export const CHARACTER_COGNITION_VERSION = "character-cognition-v2";
 
 export type CharacterRoleTier = "main" | "supporting" | "one-off" | "group";
 export type FamiliarityLevel = "unseen" | "seen" | "recognized" | "familiar" | "established";
@@ -288,7 +289,7 @@ function audienceGoal(name: string, type: CognitionTaskType, role: CharacterRole
       ? "让观众迅速理解" + name + "在本镜的功能，不额外占用长期姓名记忆。"
       : "让观众首次把" + name + "与“" + shot.title + "”中的核心行动或立场绑定。";
   }
-  if (type === "reinforce") return "再次用" + name + "的姓名、主动动作或明确反应巩固识别，避免只靠脸。";
+  if (type === "reinforce") return "用" + name + "一致的主动动作、判断、口吻或关系反应巩固识别，不重复自报姓名或职务。";
   if (type === "differentiate") return "用独立站位、动作结果或说话顺序把" + name + "与同场人物区分。";
   if (type === "relationship") return "通过可见互动说明" + name + "与另一人物的关系变化。";
   return "让" + name + "此前建立的特征在剧情结果中得到兑现。";
@@ -299,7 +300,7 @@ function recognitionCue(shot: Shot, name: string, type: CognitionTaskType): stri
     return "优先保留" + name + "的原始对白、口型和说后反应；同镜不要让其他新角色抢占首次识别。";
   }
   if (type === "introduce") {
-    return "给" + name + "一次不被群像遮蔽的独立构图和完整动作结果；必要时由在场角色自然称呼姓名。";
+    return "给" + name + "一次不被群像遮蔽的独立构图和完整动作结果；姓名与已确认职务可由已配置的后期人物标注承担，仅在听者确有需要时自然介绍。";
   }
   return "让" + name + "承接一个与前次一致的标志性动作、判断或反应，并保留清晰面部可见时间。";
 }
@@ -528,7 +529,8 @@ export function cognitionBriefForEpisode(episodeId: string): CharacterCognitionB
   if (!plan?.enabled || !episode) return undefined;
   const profiles = listCharacterCognitionProfiles(episode.dramaId);
   return {
-    version: plan.version,
+    // 历史计划也继承当前表达规则，不迁移或重写已确认分镜和台词。
+    version: CHARACTER_COGNITION_VERSION,
     episodeCode: plan.episodeCode,
     directives: plan.characters
       .filter((character) => character.roleTier !== "group")
@@ -541,9 +543,9 @@ export function cognitionBriefForEpisode(episodeId: string): CharacterCognitionB
           familiarityBefore: character.familiarityBefore,
           requiredTask,
           audienceGoal: requiredTask === "introduce"
-            ? "首次出现时用姓名、独立构图、标志性行动中的至少两项建立识别。"
+            ? "首次出现用独立构图与标志性行动建立识别，结合已配置的姓名及已确认职务标注；必要介绍须符合听者实际需要，不强制新增自报姓名台词。"
             : requiredTask === "reinforce"
-              ? "至少安排一次与前次一致的姓名、立场或标志性行动强化。"
+              ? "用与前次一致的立场、标志性行动、口吻或关系反应强化识别，不重复姓名职务介绍。"
               : "不重复介绍，用既有特征推动剧情并兑现人物能力或关系。",
         };
       }),
@@ -561,5 +563,6 @@ export function shotCognitionPromptBlock(shot: Pick<Shot, "focusCharacters" | "c
     lines.push("- " + task.characterName + "｜" + task.type + "｜" + task.priority + "：" + task.audienceTakeaway + " 识别手段：" + task.recognitionCue);
   });
   lines.push("- 这些要求用于构图、动作、对白与反应优先级；不得据此自行编造人物外观、服装、关系或新剧情事实。");
+  lines.push("- 历史任务中的姓名要求只用于人物身份对应，不要求每镜报姓名。既有对白逐字保留，不为认知任务额外补台词；人物名片只由后期字幕承担，关键帧不得生成名片文字。", NATURAL_DIALOGUE_POLICY);
   return lines.join("\n");
 }

@@ -1368,7 +1368,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
     }
     return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_OUTPUT_INVALID", message } });
   }
-  const validated = validateResplitPlan(parsed, options);
+  const validated = validateResplitPlan(parsed, options, currentSource);
   const issues = [...validated.problems, ...validated.advisories];
   if (issues.length > 0 && (requestOptions.resplitAttempt ?? 0) < 1) {
     const retry = createJob({
@@ -1474,6 +1474,7 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
       knownCharacterNames: extractSourceCharacterNames(source),
       allowedGenericCharacterNames: extractSourceGenericCharacterNames(source),
     },
+    source,
   );
   if (validation.problems.length > 0) {
     return fail(c as never, 400, "PLAN_INVALID", validation.problems.join("；"));
