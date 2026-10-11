@@ -61,6 +61,7 @@ import {
 import { inspectSystemTools, powershellExecutable } from "./system-tools.ts";
 import { mediaResponse } from "./media/serve.ts";
 import { measureBackground } from "./performance/metrics.ts";
+import { readCostSummary } from "./performance/statistics-reader.ts";
 import {
   listPendingDistributionTasks,
   migrateXiaohongshuTasksToAssisted,
@@ -187,6 +188,11 @@ const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
     console.log(`[内核] 参考图公网地址：${cfg.publicBaseUrl ?? "（未配置）"}`);
   }
 });
+// Display-only cold statistics warm independently after the socket is listening.
+// Never make page startup wait for this worker, and never invoke a provider.
+if (serveWeb) setTimeout(() => {
+  void readCostSummary().catch(error => console.warn("[费用统计] 预热暂未完成，页面读取可重试", String(error)));
+}, 500).unref();
 
 // Node 默认 requestTimeout 约 5 分钟，v4 Pro 整集拆镜可能超过这个时间。
 // 这里显式提高，与 invokeText 的 20 分钟默认等待时间配合，避免服务端先断开。

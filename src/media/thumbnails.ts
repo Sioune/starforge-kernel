@@ -31,8 +31,8 @@ export async function thumbnail(path: string, size: number): Promise<string> {
     try {
       await mkdir(root, { recursive: true });
       await runObservedProcess(FFMPEG_EXECUTABLE, ["-hide_banner", "-loglevel", "error", "-y", "-i", path,
-        "-frames:v", "1", "-vf", `scale=${edge}:${edge}:force_original_aspect_ratio=decrease`, "-q:v", "5", "-threads", "1", temp],
-        { timeoutMs: 20_000, idleTimeoutMs: 20_000 });
+        "-frames:v", "1", "-vf", `scale=${edge}:${edge}:force_original_aspect_ratio=decrease`, "-q:v", "5", "-threads", "1", "-filter_threads", "1", temp],
+        { timeoutMs: 20_000, idleTimeoutMs: 20_000, resourceUnits: 1 });
       if (version(await stat(path)) !== stamp) throw new Error("源文件已变化，请重新获取缩略图");
       await rename(temp, output);
       return output;

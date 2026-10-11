@@ -9,6 +9,7 @@ import { currentProviderLease, ensureProviderAccountLeaseSchema, isProviderOwner
   recoverDeadProviderLeases, releaseProviderLease, renewProviderLease, tryAcquireProviderLease,
   withProviderLeaseContext, providerProcessToken, cancelProviderLeaseRequest } from "./provider-account-lease.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
+import { installRecoveryRevision } from "../performance/recovery-recheck.ts";
 
 export type DurableInvokeScope = { dramaId?: string; targetType?: string; targetId?: string; taskRole?: string; idempotencyKey?: string };
 export type DurableInvokeResult =
@@ -55,6 +56,8 @@ export function ensureDurableInvokeSchema(): void {
   if (!columns.some((column) => column.name === "retry_authorized_at")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN retry_authorized_at INTEGER");
   if (!columns.some((column) => column.name === "superseded_by")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN superseded_by TEXT");
   if (!columns.some((column) => column.name === "recovery_next_at")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN recovery_next_at INTEGER");
+  db.exec("CREATE INDEX IF NOT EXISTS idx_durable_text_activity ON durable_text_invocations(status,process_id,adapter_settled_at)");
+  installRecoveryRevision(db);
   initialized = true;
 }
 

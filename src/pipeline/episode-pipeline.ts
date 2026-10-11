@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { all, db, fromJson, get, newId, nowIso, run, toJson, withReadContext } from "../db.ts";
 import { schedulingRead, schedulingYield } from "./scheduling-reads.ts";
+import { createRecoveryRecheck, installRecoveryRevision, recoveryInputVersion } from "../performance/recovery-recheck.ts";
 import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDependencies } from "./scheduling-dependencies.ts";
 import { measureBackground } from "../performance/metrics.ts";
 import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
@@ -521,6 +522,7 @@ function ensureShotPipelineTable(): void {
     FOREIGN KEY(parent_pipeline_id) REFERENCES episode_pipelines(id) ON DELETE CASCADE
   )`);
   run("CREATE INDEX IF NOT EXISTS idx_shot_pipeline_parent_run ON episode_shot_pipelines(parent_pipeline_id,run_id,status)");
+  installRecoveryRevision(db);
   shotPipelineTableReady = true;
 }
 
@@ -3367,6 +3369,7 @@ async function reconnectAssetPreparationBranches(yieldIfBusy:()=>Promise<void>|u
     if(!parent || parent.run_id!==snapshot.run_id || !["running","attention"].includes(parent.status)
       || pipelineConfig(parent).runScope!=="production" || pipelineConfig(parent).executionMode!=="end-to-end")continue;
     for(const savedRow of shotRows(parent)) {
+      await yieldIfBusy();
       let row=savedRow;
       const currentParent=get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?",parent.id);
       if(!currentParent || currentParent.run_id!==parent.run_id || !["running","attention"].includes(currentParent.status))break;
@@ -3420,6 +3423,9 @@ async function reconnectFailedVideoKeyframes(yieldIfBusy:()=>Promise<void>|undef
     const config=pipelineConfig(parent);
     if(config.executionMode!=="end-to-end" || config.runScope!=="production" || config.autoReviewEnabled===false)continue;
     for(const row of shotRows(parent)) {
+      await yieldIfBusy();
+      if(row.status!=="attention" || row.stage!=="generate-videos" || row.active_job_id || pipelineLaneById.has(row.id)
+        || fromJson<{code?:string}>(row.error_json,{}).code!=="KEYFRAME_CONTINUITY_BLOCKED")continue;
       const state=pipelineState(row), shot=row.scope_shot_id?getShot(row.scope_shot_id):undefined;
       if(!shot || row.status!=="attention" || row.stage!=="generate-videos" || row.active_job_id || pipelineLaneById.has(row.id)
         || fromJson<{code?:string}>(row.error_json,{}).code!=="KEYFRAME_CONTINUITY_BLOCKED"
@@ -7353,17 +7359,21 @@ async function reconcileScopedDependencyResolutions(yieldIfBusy: () => Promise<v
   }
 }
 
+const recoverySweep = createRecoveryRecheck();
 export async function tickEpisodePipelines(baseUrl: string, options: PipelineTickOptions = {}): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
-  return measureBackground("episode-pipeline", () => tickEpisodePipelinesWork(baseUrl, options));
+  return measureBackground("episode-pipeline", () => withReadContext(() => tickEpisodePipelinesWork(baseUrl, options)));
 }
 
 async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
   ensureShotPipelineTable();
   const yieldIfBusy = schedulingYield();
+  const recoveryVersion = recoveryInputVersion(db);
+  if (recoverySweep.needed("passive-recovery", recoveryVersion)) {
   // Adopt only our prior dependency failure. Human pause/cancel, unrelated
   // attention and exhausted source rounds retain their original decisions.
   for (const parent of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
     for (const child of shotRows(parent)) {
+      await yieldIfBusy();
       if (!['running', 'attention'].includes(child.status) || pipelineLaneById.has(child.id)
         || !shotResumeScopeAllows(pipelineState(parent), parent.run_id, child.id)
         || child.status === 'attention' && fromJson<{ code?: string }>(child.error_json, {}).code !== 'KEYFRAME_DEPENDENCY_REVIEW_BLOCKED') continue;
@@ -7392,6 +7402,8 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconcileScopedDependencyResolutions(yieldIfBusy);
   await reconcilePassedKeyframeSelections(yieldIfBusy);
   reconcileAutomaticShotContinuations();
+  recoverySweep.settled("passive-recovery", recoveryVersion, recoveryInputVersion(db));
+  }
   const rows = all<PipelineRow>(
     "SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC",
   );

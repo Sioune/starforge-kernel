@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { measuredSql, memoHit } from "./performance/metrics.ts";
 import { installInputRevision, installPendingAuditIndex } from "./performance/input-revision.ts";
+import { installRecoveryRevision } from "./performance/recovery-recheck.ts";
 import { installCostRevision } from "./performance/cost-revision.ts";
 import { installAssetNavigationRevision } from "./performance/asset-navigation-revision.ts";
 import { installClosedWaitRevision } from "./performance/closed-wait-revision.ts";
@@ -402,6 +403,7 @@ ensureColumn("distribution_tasks", "cover_landscape_path", "cover_landscape_path
 ensureColumn("distribution_tasks", "platform_options_json", "platform_options_json TEXT NOT NULL DEFAULT '{}'");
 
 installInputRevision(db);
+installRecoveryRevision(db);
 installPendingAuditIndex(db);
 installCostRevision(db);
 installAssetNavigationRevision(db);

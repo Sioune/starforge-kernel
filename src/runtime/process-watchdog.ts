@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { acquireMediaResources, mediaProcessUnits } from "./media-resource-budget.ts";
 import { mediaExecutionContext } from "./media-context.ts";
+import { budgetMediaProcessArgs } from "./media-process-budget.ts";
 
 export class ProcessWatchdogError extends Error {
   code: "PROCESS_TIMEOUT" | "PROCESS_STALLED" | "PROCESS_CANCELLED";
@@ -21,6 +22,7 @@ export async function runObservedProcess(executable: string, args: string[], opt
   onStderr?: (chunk: string) => void;
   resourceUnits?: number;
 }): Promise<void> {
+  args = budgetMediaProcessArgs(executable, args);
   const context = mediaExecutionContext.getStore();
   const signal = context ? AbortSignal.any([context.signal, ...(options.signal ? [options.signal] : [])]) : options.signal;
   const units = options.resourceUnits ?? mediaProcessUnits(executable);

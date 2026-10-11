@@ -70,6 +70,8 @@ run(process.execPath, [
   "scripts/service-supervisor.test.mjs",
   "scripts/background-launch.test.mjs",
   "src/db.test.ts",
+  "src/performance/recovery-recheck.test.ts",
+  "src/runtime/media-process-budget.test.ts",
   "src/performance/performance-stages.test.ts",
   "src/performance/cost-revision.test.ts",
   "src/performance/cost-display.test.ts",
