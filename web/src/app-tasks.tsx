@@ -2,6 +2,8 @@ import { type TaskCenterStatus, DISTRIBUTION_STATUS_LABEL, distributionPlatformL
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask } from "./api.ts";
 import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
+import {PipelineMessage} from "./pipeline-message.tsx";
+import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
 import { mergeTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { createProgressiveFeed, feedTask } from "./progressive-feed.ts";
 import { RuntimeWorkPanel } from "./runtime-work.tsx";
@@ -23,6 +25,7 @@ export type TaskCenterEntry = {
   href: string | null;
   action: string;
   error: string | null;
+  messageInfo?:CheckpointMessageInfo;
   pinned: boolean;
   prioritizedAt: string | null;
   priorityKind?: "job" | "render" | "subtitle" | "distribution";
@@ -231,19 +234,21 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
         title: `${pipeline.episodeCode} ${pipeline.episodeTitle} · ${pipeline.stageLabel}`,
         target: pipeline.dramaTitle || pipeline.episodeTitle,
         category: taskCenterCategoryForPipeline(pipeline.stage),
-        status: pipeline.status,
+        status: pipeline.messageInfo?.attention?"attention":pipeline.status,
         progress: pipeline.progress,
         createdAt: pipeline.updatedAt,
         finishedAt: null,
         meta: [
           pipeline.laneLabel,
-          pipeline.message,
+          ...(pipeline.messageInfo?[]:[pipeline.message]),
           pipeline.retryCount > 0 ? `重试 ${pipeline.retryCount}` : "",
           pipeline.skippedCount > 0 ? `已跳过 ${pipeline.skippedCount}` : "",
         ].filter(Boolean),
-        href: pipeline.status === "waiting-upload" && pipeline.assemblyId ? `#/assembly/${pipeline.assemblyId}` : `#/episode/${pipeline.episodeId}`,
-        action: pipeline.status === "waiting-upload" ? "上传超分正片" : pipeline.status === "attention" ? "去处理" : pipeline.status === "paused" ? "查看任务" : "查看剧集",
-        error: pipeline.error?.message ?? null,
+        href:pipeline.messageInfo?.attention?pipeline.messageInfo.blockers.find(b=>b.mode==="manual")?.href??`#/episode/${pipeline.episodeId}`
+          :pipeline.status === "waiting-upload" && pipeline.assemblyId ? `#/assembly/${pipeline.assemblyId}` : `#/episode/${pipeline.episodeId}`,
+        action:pipeline.messageInfo?.attention?pipeline.messageInfo.blockers.find(b=>b.mode==="manual")?.actionLabel??"去处理"
+          :pipeline.status === "waiting-upload" ? "上传超分正片" : pipeline.status === "attention" ? "去处理" : pipeline.status === "paused" ? "查看任务" : "查看剧集",
+        error: pipeline.error?.message ?? null,messageInfo:pipeline.messageInfo,
         pinned: false,
         prioritizedAt: null,
       }));
@@ -348,7 +353,7 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
     return tabEntries.filter((entry) => {
       if (category !== "all" && entry.category !== category) return false;
       if (!keyword) return true;
-      return [entry.id, entry.title, entry.target, ...entry.meta, entry.error ?? ""].some((value) => value.toLocaleLowerCase("zh-CN").includes(keyword));
+      return [entry.id, entry.title, entry.target, ...entry.meta,entry.messageInfo?.summary??"", entry.error ?? ""].some((value) => value.toLocaleLowerCase("zh-CN").includes(keyword));
     });
   }, [tabEntries, category, query]);
   const pageScope = JSON.stringify([dramaId, tab, category, query]);
@@ -545,7 +550,8 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
                       {entry.progress !== null && (entry.status === "queued" || entry.status === "running") && (
                         <div className="task-center-progress"><span style={{ width: `${Math.max(2, Math.min(100, Math.round(entry.progress * 100)))}%` }} /><small>{Math.round(entry.progress * 100)}%</small></div>
                       )}
-                      {entry.error && <div className="task-center-row-error"><strong>失败原因</strong><span>{entry.error}</span></div>}
+                      {entry.messageInfo&&<PipelineMessage text={entry.messageInfo.summary} info={entry.messageInfo}/>}
+                      {!entry.messageInfo&&entry.error&&<div className="task-center-row-error"><strong>失败原因</strong><PipelineMessage text={entry.error}/></div>}
                     </div>
                     <div className="task-center-row-actions">
                       {entry.status === "queued" && entry.priorityKind && (

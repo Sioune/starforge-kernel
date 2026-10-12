@@ -15,3 +15,9 @@ test("没有 Job 的等待和待处理镜头可进入两种任务中心，活 Jo
   assert.equal(entries.find(e => e.id === "blocked")!.status, "attention");
   assert.equal(parent.checkpoints!.length, 3, "不修改服务器摘要");
 });
+
+test("独立资产活任务不能遮住仍需人决定的原检查点",()=>{
+  const parent={id:"p",activeJobId:null,episodeTitle:"本集",checkpoints:[{id:"c",activeJobId:"live-asset",shotCode:"SH007",status:"running",
+    messageInfo:{attention:true}}]} as PipelineExecutionItem;
+  assert(pipelineTaskEntries([parent],new Set(["live-asset"])).some(row=>row.id==="c"));
+});

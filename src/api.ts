@@ -116,6 +116,7 @@ import {
 } from "./shots/reference-plan.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
 import { getShotIdentityDecision, resolveShotIdentityDecision } from "./pipeline/identity-decisions.ts";
+import {checkpointMessagePage} from "./pipeline/checkpoint-messages.ts";
 import type { IdentityDecisionSubmission } from "./assets/human-entity-decisions.ts";
 import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, KeyframeManualReviewError,
   listKeyframeManualReviews, reviewKeyframeManually, runKeyframeImageQc } from "./shots/keyframe-image-qc.ts";
@@ -847,6 +848,13 @@ api.get("/pipeline-feed", (c) => {
     return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧项目不存在");
   }
   return c.json({ ok: true, ...getPipelineExecutionSnapshot(dramaId || undefined) });
+});
+
+api.get("/episodes/:id/pipeline/checkpoints/:checkpointId/messages",c=>{
+  try{
+    const page=checkpointMessagePage(c.req.param("id"),c.req.param("checkpointId"),Number(c.req.query("offset")??0),c.req.query("version"));
+    return page?c.json({ok:true,...page}):fail(c as never,404,"CHECKPOINT_NOT_FOUND","当前剧集不存在这个检查点");
+  }catch(error){const e=error as Error&{code?:string};return fail(c as never,409,e.code??"CHECKPOINT_MESSAGES_FAILED",e.message);}
 });
 
 api.get("/episodes/:id/pipeline", (c) => {
@@ -3833,7 +3841,7 @@ api.get("/runtime/text-invocations", (c) => c.json({ ok: true,
     activeOnly: c.req.query("activeOnly") === "true", limit: Number(c.req.query("limit") || 50) }) }));
 api.get("/runtime/media-work", (c) => c.json({ ok: true, work: listMediaWork(), resources: mediaResourceSnapshot(), resourceDiagnostics: mediaResourceDiagnostics() }));
 api.get("/runtime/jimeng-owners", (c) => c.json({ ok: true, owners: listJimengTakeoverOwners() }));
-api.get("/runtime/automation", (c) => c.json({ ok: true, ...automationRuntimeSnapshot(c.req.query("dramaId")) }));
+api.get("/runtime/automation", (c) => c.json({ ok: true, ...automationRuntimeSnapshot(c.req.query("dramaId"),c.req.query("view")==="summary") }));
 // Historical aggregation is explicit, not part of every lightweight queue poll.
 api.get("/runtime/automation/metrics", async (c) => {
   try { return c.json({ ok: true, ...await readExecutionMetrics(c.req.query("dramaId")) }); }

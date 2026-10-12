@@ -128,6 +128,7 @@ test("技术失败只暂停当前资产分支，另一个新资产继续；原�
 
 test("同一资产技术异常最多三次尝试，耗尽不无限调用；其他新资产照常审核",async()=>{
   const f=await fixture(),seal=newSeal(f),calls:string[]=[];mockAssetWorkflow(calls);
+  run("UPDATE episode_shot_pipelines SET message=? WHERE id=?","遗留重复记录；".repeat(20000),f.row.id);
   const working=globalThis.fetch;let failedCalls=0;
   globalThis.fetch=async(url,init)=>String(url).includes(seal.id)
     ? (++failedCalls,Response.json({ok:false,error:{code:"HTTP_503",message:"持续服务故障",retryable:true}},{status:503})):working(url,init);
@@ -139,11 +140,27 @@ test("同一资产技术异常最多三次尝试，耗尽不无限调用；其�
   }
   let row=checkpoint(f.episode.id),failure=row.state.assetPreparationFailures[seal.id];
   assert.equal(failedCalls,3);assert.equal(row.state.recoveryIssues[failure.recoveryKey].status,"needs_decision");
+  assert.equal(failure.recoveryAttempts,3);assert(failure.firstFailedAt);assert(row.message.length<600);
   assert.equal(row.state.recoveryIssues[failure.recoveryKey].nextCheckAt,undefined);
   const box=newSeal(f,"铜匣");for(let i=0;i<8;i++)await step();
   assert.equal(failedCalls,3);assert.equal(getAssetItem(box.id)?.status,"approved");
   assert.equal(getAssetItem(seal.id)?.status,"draft");
   assert.equal(checkpoint(f.episode.id).state.recoveryIssues.original.status,"needs_decision");
+});
+
+test("后续明确不可重试的相同故障不能借旧技术退避再次恢复，其他独立资产继续",async()=>{
+  const f=await fixture(),seal=newSeal(f),calls:string[]=[];mockAssetWorkflow(calls);
+  const working=globalThis.fetch;let failedCalls=0;
+  globalThis.fetch=async(url,init)=>String(url).includes(seal.id)
+    ?(++failedCalls,Response.json({ok:false,error:{code:"HTTP_503",message:"原故障已明确不可重试",retryable:failedCalls===1}},{status:503})):working(url,init);
+  await step();let row=checkpoint(f.episode.id),block=row.state.assetPreparationFailures[seal.id];
+  row.state.recoveryIssues[block.recoveryKey].nextCheckAt=new Date(0).toISOString();
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?",toJson(row.state),row.id);
+  await step();row=checkpoint(f.episode.id);block=row.state.assetPreparationFailures[seal.id];
+  assert.equal(block.retryable,false);assert.equal(block.recoveryAttempts,2);
+  assert.equal(row.state.recoveryIssues[block.recoveryKey].status,"needs_decision");
+  const other=newSeal(f,"铜匣");for(let i=0;i<8;i++)await step();
+  assert.equal(failedCalls,2);assert.equal(getAssetItem(other.id)?.status,"approved");
 });
 
 test("原失败任务未丢失；新批准且含最新驳回的设定自动接续，原次数不重置",async()=>{

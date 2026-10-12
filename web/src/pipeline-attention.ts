@@ -4,14 +4,15 @@ export type PipelineAttention = { id: string; target: string; message: string; r
 export function pipelineAttentionNotices(pipelines: PipelineExecutionItem[]): PipelineAttention[] {
   return pipelines.flatMap(parent => {
     if (parent.status === "paused") return [];
-    const children = (parent.checkpoints ?? []).filter(child => child.status === "attention" && child.error);
-    const targets = children.length ? children : parent.status === "attention" && parent.error ? [parent] : [];
+    const children = (parent.checkpoints ?? []).filter(child => (child.status === "attention" && child.error)||child.messageInfo?.attention);
+    const targets = children.length ? children : parent.status === "attention" && (parent.error||parent.messageInfo?.attention) ? [parent] : [];
     return targets.map(target => ({
-      id: `${target.id}:${target.updatedAt}:${target.error!.code}`,
+      id: `${target.id}:${target.messageInfo?.fingerprint??target.updatedAt}:${target.error?.code??"PIPELINE_ACTION_REQUIRED"}`,
       target: `${parent.dramaTitle} · ${parent.episodeCode}${"shotCode" in target ? ` · ${target.shotCode}` : ""}`,
-      message: target.error!.code === "ASSET_DISCOVERY_DECISION" ? "本镜原文与所选资产的对应关系需要确认，打开镜头即可处理。" : target.message,
-      ...(target.error!.code === "ASSET_DISCOVERY_DECISION" ? { actionLabel: "处理实体对应" } : {}),
-      reason: target.error!.message,
+      message:target.messageInfo?.summary??(target.error?.code === "ASSET_DISCOVERY_DECISION" ? "本镜原文与所选资产的对应关系需要确认，打开镜头即可处理。" : target.message.slice(0,260)),
+      ...(target.messageInfo?.blockers.find(b=>b.mode==="manual")?{actionLabel:target.messageInfo.blockers.find(b=>b.mode==="manual")!.actionLabel}
+        :target.error?.code === "ASSET_DISCOVERY_DECISION" ? { actionLabel: "处理实体对应" } : {}),
+      reason:target.messageInfo?target.messageInfo.blockers.filter(b=>b.mode==="manual").map(b=>`${b.label}：${b.message}`).join("\n"):(target.error?.message??target.message).slice(0,1000),
       href: "shotId" in target && target.shotId ? `#/shot/${target.shotId}` : `#/episode/${parent.episodeId}`,
     }));
   });

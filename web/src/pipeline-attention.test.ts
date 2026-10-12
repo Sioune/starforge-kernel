@@ -31,3 +31,14 @@ test("实体判断提醒给出就地处理入口，保留完整原因供展开�
   assert.equal(notice.actionLabel, "处理实体对应"); assert.equal(notice.href, "#/shot/s");
   assert.match(notice.message, /打开镜头即可处理/); assert.equal(notice.reason, parent.checkpoints![0].error!.message);
 });
+
+test("独立资产运行时原实体决定立即提醒，只有新的真实卡点才重新提醒",()=>{
+  const node={id:"c",shotId:"s",shotCode:"SH007",status:"running",updatedAt:"tick1",error:null,message:"正在准备独立资产",
+    messageInfo:{attention:true,summary:"原实体对应需确认；另有一项原产物需处理",fingerprint:"actual-gates",blockers:[
+      {key:"identity",label:"实体对应",message:"桌案对应需确认",mode:"manual",actionLabel:"处理实体对应",href:"#/shot/s"}]}};
+  const parent={id:"p",status:"running",dramaTitle:"凤阙",episodeId:"e",episodeCode:"E12",checkpoints:[node]} as PipelineExecutionItem;
+  const notice=pipelineAttentionNotices([parent])[0];assert(notice);assert.equal(notice.actionLabel,"处理实体对应");
+  node.updatedAt="tick2";assert.equal(pipelineAttentionNotices([parent])[0].id,notice.id);
+  node.messageInfo.fingerprint="new-terminal-original";assert.notEqual(pipelineAttentionNotices([parent])[0].id,notice.id);
+  assert.deepEqual(pipelineAttentionNotices([{...parent,status:"paused"}]),[]);
+});

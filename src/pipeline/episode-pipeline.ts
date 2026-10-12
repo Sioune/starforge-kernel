@@ -89,6 +89,7 @@ import { aggregateRetryLedger } from "./retry-ledger.ts";
 import { acceptedBriefAfter, freshAssetCandidateAfter, assetGenerationJobs, assetPreparationInputVersion, assetPreparationOrder,
   hasUnreviewedHumanRejection, MAX_ASSET_GENERATIONS_PER_RUN, repairableAssetImageReview } from "./asset-preparation-policy.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
+import {checkpointMessageInfo,checkpointMessageFields,independentAssetStatusMessage,type CheckpointMessageInfo} from "./checkpoint-messages.ts";
 import type { ManualShotHold } from "./manual-shot-hold.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
 import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
@@ -208,6 +209,7 @@ type PipelineState = {
   } };
   assetPreparationFailures?: Record<string, { inputVersion: string; failedAt: string; code: string; message: string;
     jobId: string | null; action?: string; discovery?: PipelineState["assetDiscovery"]; recoveryKey?: string;
+    firstFailedAt?:string; recoveryAttempts?:number;retryable?:boolean;
     recoveredAt?: string; result?: string }>;
   assetImageReviews?: Record<string, { assetId: string; checkedAt: string; automatic: boolean; review: AutoReviewResult; feedback: string }>;
   upscaleWait?: { featureId: string; runId: string; preparedAt: string };
@@ -921,22 +923,35 @@ function updatePipeline(row: PipelineRow, patch: {
   activeJobId?: string | null;
   progress?: number;
   message?: string;
-  error?: { code: string; message: string } | null;
+  error?: { code: string; message: string;retryable?:boolean } | null;
   finishedAt?: string | null;
 }, ownerStatus: EpisodePipelineStatus = "running"): void {
   let state = patch.state ?? pipelineState(row);
   if (patch.status === "attention" && state.independentAssetPreparation) {
     const branch=state.independentAssetPreparation, item=getAssetItem(branch.itemId);
+    const priorFailure=state.assetPreparationFailures?.[branch.itemId];
+    const inputVersion=item?assetPreparationInputVersion(item):"deleted";
+    const sameFailure=priorFailure?.inputVersion===inputVersion&&!priorFailure.recoveredAt;
     const failure={inputVersion:item?assetPreparationInputVersion(item):"deleted",failedAt:nowIso(),
+      firstFailedAt:sameFailure?priorFailure.firstFailedAt??priorFailure.failedAt:nowIso(),
+      recoveryAttempts:(sameFailure?priorFailure.recoveryAttempts??0:0)+1,
+      retryable:patch.error?.retryable,
       code:patch.error?.code??"ASSET_PREPARATION_BLOCKED",message:patch.error?.message??patch.message??row.message,
       jobId:patch.activeJobId===undefined?row.active_job_id:patch.activeJobId,action:state.activeAction,discovery:state.assetDiscovery,
       recoveryKey:state.activeRecoveryKey};
+    const issue=failure.recoveryKey?state.recoveryIssues?.[failure.recoveryKey]:undefined;
+    if(issue&&(failure.retryable===false||failure.recoveryAttempts>=3||issue.code!==failure.code&&!isTransientTechnicalFailure(failure.code))){
+      state={...state,recoveryIssues:{...state.recoveryIssues,[issue.key]:{...issue,code:failure.code,message:failure.message,
+        status:"needs_decision",nextCheckAt:undefined,updatedAt:nowIso(),
+        ...(failure.retryable===false||issue.code!==failure.code?{category:"decision",action:"request-decision"}: {})}}};
+    }
     state={...state,independentAssetPreparation:undefined,
       assetPreparationFailures:{...state.assetPreparationFailures,[branch.itemId]:failure},
       activeAction:branch.suspended.activeAction,activeTargetId:branch.suspended.activeTargetId,
       assetDiscovery:branch.suspended.assetDiscovery,activeRecoveryKey:undefined};
     patch={...patch,stage:branch.suspended.stage,activeJobId:branch.suspended.activeJobId,error:branch.suspended.error,
-      message:`${branch.suspended.message}；独立资产「${item?.title??branch.itemId}」待处理：${failure.message}`};
+      message:independentAssetStatusMessage(branch.suspended.error.message,item?.title??branch.itemId,
+        failure.recoveryAttempts>=3?`恢复尝试已达三次，请处理原任务或提供新候选。${failure.message}`:failure.message)};
     recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:branch.itemId,kind:"recovery",
       detail:{...failure,sourceAction:failure.action,action:"asset-branch-blocked"}});
   } else if (patch.status === "attention" && (patch.stage??row.stage)==="prepare-assets" && state.activeTargetId
@@ -3360,6 +3375,7 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
       const issue=block.recoveryKey?state.recoveryIssues?.[block.recoveryKey]:undefined;
       // A past polling issue cannot authorize another turn after the original
       // receipt becomes terminal. Wait for actual new candidate/input evidence.
+      if(!freshAssetCandidateAfter(item,block.failedAt)&&(block.retryable===false||block.recoveryAttempts!==undefined&&block.recoveryAttempts>=3))return false;
       if(!freshAssetCandidateAfter(item,block.failedAt)
         && (!issue || issue.code!==block.code || issue.category!=="technical" || !recoveryDue(issue,row.run_id)))return false;
     }
@@ -3495,7 +3511,7 @@ function closeIndependentAssetPreparation(row:PipelineRow,state:PipelineState,re
     ...(failure?{assetPreparationFailures:{...state.assetPreparationFailures,[branch.itemId]:{...failure,recoveredAt:nowIso(),result}}}:{}),
   };
   updatePipeline(row,{status:"attention",stage:branch.suspended.stage,state:next,activeJobId:branch.suspended.activeJobId,
-    error:branch.suspended.error,message:`${branch.suspended.message}；独立资产已就绪：${getAssetItem(branch.itemId)?.title}。原实体/质量决定仍保留。`});
+    error:branch.suspended.error,message:independentAssetStatusMessage(branch.suspended.error.message,getAssetItem(branch.itemId)?.title??branch.itemId,"已就绪，原实体／质量决定仍需处理。")});
   recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:branch.itemId,kind:"recovery",
     detail:{action:"asset-branch-completed",result,originalGate:branch.suspended.error}});
 }
@@ -6541,10 +6557,11 @@ export function getEpisodePipeline(episodeId: string, summary = false) {
         : `历史流水线记录与当前素材不一致：仅找到 ${videos}/${shots.length} 个优选视频；继续后会先补齐缺失视频，不会直接进入总装`
       : row.message,
     error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+    messageInfo:checkpointMessageInfo(row),
     activeJobId: row.active_job_id ?? (activeChildren.length === 1 ? activeChildren[0].active_job_id : null),
     shotCheckpoints: children.map((child) => ({ id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)?.code ?? "",
       status: child.status, stage: child.stage, stageLabel: STAGE_LABELS[child.stage], activeJobId: child.active_job_id,
-      message: child.message, progress: child.progress, updatedAt: child.updated_at,
+      ...checkpointMessageFields(child), progress: child.progress, updatedAt: child.updated_at,
       error: fromJson<{ code: string; message: string } | null>(child.error_json, null),
       dependencyWait: pipelineState(child).dependencyWait ?? null,
       identityDecisionPending: fromJson<{code?:string}>(child.error_json,{}).code==="ASSET_DISCOVERY_DECISION"
@@ -6653,13 +6670,14 @@ export type PipelineExecutionItem = {
   laneLabel: string;
   progress: number;
   message: string;
+  messageInfo?:CheckpointMessageInfo;
   activeJobId: string | null;
   retryCount: number;
   skippedCount: number;
   error: { code: string; message: string } | null;
   updatedAt: string;
   checkpoints?: Array<{ id: string; shotId?: string; shotCode: string; status: EpisodePipelineStatus; stage: EpisodePipelineStage;
-    stageLabel: string; lane: PipelineLane; laneLabel: string; progress: number; message: string;
+    stageLabel: string; lane: PipelineLane; laneLabel: string; progress: number; message: string;messageInfo?:CheckpointMessageInfo;
     activeJobId: string | null; error: { code: string; message: string } | null; updatedAt: string }>;
 };
 
@@ -6694,12 +6712,13 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
       ? listShots(row.episode_id).map(shot => shot.id) : []);
     const checkpoints = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row)
       .filter(child => validShotIds.has(child.scope_shot_id!) && ["running", "paused", "attention"].includes(child.status))
-      .map(child => ({ id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)!.code,
+      .map(child => {const messages=checkpointMessageFields({...child,status:row.status==="paused"?"paused":child.status});return { id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)!.code,
         status: row.status === "paused" ? "paused" as const : row.status === "attention" && child.status === "running" ? "attention" as const : child.status, stage: child.stage,
         stageLabel: STAGE_LABELS[child.stage], lane: pipelineLaneForStage(child.stage), laneLabel: PIPELINE_LANE_LABELS[pipelineLaneForStage(child.stage)],
-        progress: child.progress, message: row.status === "paused" ? `整集已暂停；${child.message}`
-          : row.status === "attention" && child.status === "running" ? `整集等待处理；${child.message}` : child.message, activeJobId: child.active_job_id,
-        error: fromJson<{ code: string; message: string } | null>(child.error_json, null), updatedAt: child.updated_at })) : [];
+        progress: child.progress, message: row.status === "paused" ? `整集已暂停；${messages.message}`
+          : row.status === "attention" && child.status === "running" ? `整集等待处理；${messages.message}`:messages.message,
+        messageInfo:messages.messageInfo, activeJobId: child.active_job_id,
+        error: fromJson<{ code: string; message: string } | null>(child.error_json, null), updatedAt: child.updated_at };}) : [];
     if (row.status === "running") {
       const nodes = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row).filter((child) => child.status === "running"
         && shotResumeScopeAllows(state, row.run_id, child.id)) : [row];
@@ -6723,7 +6742,7 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
       lane,
       laneLabel: PIPELINE_LANE_LABELS[lane],
       progress: row.progress,
-      message: row.message,
+      ...checkpointMessageFields(row),
       activeJobId: row.active_job_id,
       retryCount,
       skippedCount: Object.keys(state.skippedTasks ?? {}).length,
@@ -6940,7 +6959,7 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     // Explicit terminal provider/transport failures must not fall through to
     // generic retry/skip. Content gates retain their dedicated repair routing.
     if (retryable === false && !NON_RETRYABLE_TARGET_ERRORS.has(code)) {
-      updatePipeline(latest, { status: "attention", error: { code, message },
+      updatePipeline(latest, { status: "attention", error: { code, message,retryable:false },
         message: `${label} 当前错误明确不可重试；原任务、候选和检查点保留，不循环重试或跳过：${message}` });
       return { did: true, pipelineId: latest.id, detail: `explicit non-retryable: ${code}` };
     }

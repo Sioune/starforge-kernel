@@ -180,6 +180,15 @@ h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
 .job-cancel-action:hover:not(:disabled) { border-color: rgba(255, 100, 108, .48); background: rgba(255, 100, 108, .13); color: #ffd1d3; }
 .job-running-target { overflow: hidden; margin-top: 3px; color: #cbd1de; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .job-running-meta { display: flex; gap: 10px; margin-top: 3px; color: var(--muted); font-size: 10.5px; }
+.pipeline-message { min-width: 0; overflow-wrap: anywhere; }
+.pipeline-message-summary { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; margin: 6px 0; color: var(--muted); line-height: 1.6; }
+.pipeline-blockers { display: grid; gap: 8px; padding: 0; margin: 8px 0; list-style: none; }
+.pipeline-blockers li { padding: 8px 10px; border-left: 2px solid #db9257; background: rgba(219,146,87,.05); }
+.pipeline-blockers li > div { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; font-size: 12px; }
+.pipeline-blockers li p { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; margin: 4px 0; font-size: 12px; color: var(--muted); }
+.pipeline-blockers li a { font-size: 12px; }
+.pipeline-message-details summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.pipeline-message-record { max-height: 280px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; padding: 10px; background: #111820; color: #bbc7d2; }
 .job-completed-item { position: relative; }
 .job-completed-item::before { position: absolute; top: 12px; bottom: 12px; left: 0; width: 2px; border-radius: 2px; background: var(--ok); content: ""; }
 .job-completed-item.failed::before { background: var(--err); }

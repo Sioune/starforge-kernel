@@ -1,6 +1,7 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { startPolling } from "./polling.ts";
 import { IdentityDecisionCard } from "./identity-decision-card.tsx";
+import {PipelineMessage} from "./pipeline-message.tsx";
 import { createDraftReadFence } from "./draft-read-fence.ts";
 import { type AssetListItem } from "./api.ts";
 import { api, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
@@ -825,7 +826,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, shots: episodeShots
             <strong>{pipeline.stageLabel}</strong>
             <span className="mono">{Math.round(pipeline.progress * 100)}%</span>
           </div>
-          <p>{pipeline.message}</p>
+          <PipelineMessage text={pipeline.message} info={pipeline.messageInfo}/>
           {pipeline.shotCheckpoints?.filter(node => node.identityDecisionPending || (node.status === "attention" && node.error?.code === "ASSET_DISCOVERY_DECISION"))
             .map(node => <IdentityDecisionCard key={node.id} episodeId={episodeId} shotId={node.shotId}
               refreshKey={node.updatedAt} onChanged={() => { pipelineResult.reload(); onChanged(); }} />)}
@@ -834,11 +835,11 @@ export function EpisodePipelinePanel({ episodeId, onChanged, shots: episodeShots
             {pipeline.shotCheckpoints!.map(node => <div key={node.id} className="pipeline-lane-card">
               <a href={`#/shot/${node.shotId}`}>{node.shotCode}</a>
               <strong>{node.stageLabel} · {node.status === "attention" ? "需要处理" : node.status === "completed" ? "已完成" : node.status === "paused" ? "已暂停" : node.status === "cancelled" ? "已取消" : "推进中"}</strong>
-              <p>{node.message}</p>
+              <PipelineMessage text={node.message} info={node.messageInfo}/>
               {node.dependencyWait && <small>等待前置镜头：{node.dependencyWait.reason}</small>}
               {node.recoveryIssues.map(issue => <small key={issue.key}>{issue.message}
                 {issue.nextCheckAt && ` · 下次检查 ${new Date(issue.nextCheckAt).toLocaleTimeString("zh-CN")}`}</small>)}
-              {node.error && <p>{node.error.message}</p>}
+              {!node.messageInfo&&node.error&&<PipelineMessage text={node.error.message}/>}
               {node.status === "attention" && ["running", "attention"].includes(pipeline.status)
                 && ["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "write-video-prompts", "generate-videos"].includes(pipeline.stage)
                 && <><button className="sm" disabled={busy !== ""} onClick={() => void resumeShot(node)}>

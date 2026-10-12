@@ -5,5 +5,5 @@ export function pipelineTaskEntries(pipelines: PipelineExecutionItem[], activeJo
   return pipelines.flatMap(pipeline => [pipeline, ...(pipeline.checkpoints ?? []).map(checkpoint => ({
     ...pipeline, ...checkpoint, episodeTitle: `${pipeline.episodeTitle} · ${checkpoint.shotCode}`,
     retryCount: 0, skippedCount: 0, checkpoints: undefined,
-  }))]).filter(pipeline => !pipeline.activeJobId || !activeJobIds.has(pipeline.activeJobId));
+  }))]).filter(pipeline => pipeline.messageInfo?.attention||!pipeline.activeJobId || !activeJobIds.has(pipeline.activeJobId));
 }

@@ -2,6 +2,7 @@ import { Component, startTransition, useCallback, useEffect, useMemo, useRef, us
 import { type AssetNavOverview, type PipelineExecutionItem } from "./api.ts";
 import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
 import { pipelineAttentionNotices, readAttentionAcknowledgements, PIPELINE_ATTENTION_ACK_KEY } from "./pipeline-attention.ts";
+import {PipelineMessage} from "./pipeline-message.tsx";
 import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type ShotNav } from "./api.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
@@ -560,11 +561,11 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
                   <div className="job-running-main">
                     <div className="job-running-item-head">
                       <strong>{checkpoint.episodeCode} {checkpoint.episodeTitle} · {checkpoint.stageLabel}</strong>
-                      <span className={`job-running-status ${checkpoint.status}`}>{checkpoint.status === "attention" ? "待处理" : checkpoint.status === "paused" ? "已暂停" : "推进中"}</span>
+                      <span className={`job-running-status ${checkpoint.messageInfo?.attention?"attention":checkpoint.status}`}>{checkpoint.messageInfo?.attention?"需要你处理":checkpoint.status === "attention" ? "待处理" : checkpoint.status === "paused" ? "已暂停" : "推进中"}</span>
                     </div>
                     <div className="job-running-target">{checkpoint.dramaTitle}</div>
-                    <div className="job-running-meta"><span>{checkpoint.message}</span></div>
-                    {checkpoint.error && <div className="job-running-meta"><span>{checkpoint.error.message}</span></div>}
+                    <PipelineMessage text={checkpoint.message} info={checkpoint.messageInfo} onNavigate={()=>setActivePanelOpen(false)}/>
+                    {!checkpoint.messageInfo&&checkpoint.error&&<PipelineMessage text={checkpoint.error.message}/>}
                   </div>
                   <div className="job-running-actions"><a className="job-running-action" href={`#/episode/${checkpoint.episodeId}`} onClick={() => setActivePanelOpen(false)}>查看进展</a></div>
                 </div>

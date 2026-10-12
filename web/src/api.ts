@@ -1,5 +1,6 @@
 import type { RecapTemplate, RecapTemplateId } from "../../src/shared/recap-template.ts";
 import type { PropState } from "../../src/shots/prop-state-evidence.ts";
+import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
 const base = "";
 
 const getCache = new Map<string, { expiresAt: number; value: unknown }>();
@@ -138,12 +139,13 @@ export type EpisodePipeline = {
   };
   progress: number;
   message: string;
+  messageInfo?:CheckpointMessageInfo;
   error: { code: string; message: string } | null;
   activeJobId: string | null;
   shotCheckpoints?: Array<{
     id: string; shotId: string; shotCode: string; status: string; stage: string; stageLabel: string;
     updatedAt: string;
-    activeJobId: string | null; message: string; progress: number;
+    activeJobId: string | null; message: string; messageInfo?:CheckpointMessageInfo;progress: number;
     error: { code: string; message: string } | null;
     dependencyWait: { shotId: string; reason: string } | null;
     identityDecisionPending?: boolean;
@@ -230,6 +232,7 @@ export type PipelineExecutionItem = {
   laneLabel: string;
   progress: number;
   message: string;
+  messageInfo?:CheckpointMessageInfo;
   activeJobId: string | null;
   retryCount: number;
   skippedCount: number;
@@ -237,7 +240,7 @@ export type PipelineExecutionItem = {
   updatedAt: string;
   checkpoints?: Array<{ id: string; shotId?: string; shotCode: string; status: "running" | "paused" | "attention";
     stage: EpisodePipeline["stage"]; stageLabel: string; lane: PipelineLaneId; laneLabel: string;
-    progress: number; message: string; activeJobId: string | null;
+    progress: number; message: string;messageInfo?:CheckpointMessageInfo; activeJobId: string | null;
     error: { code: string; message: string } | null; updatedAt: string }>;
 };
 export type PipelineFeed = {
@@ -1106,6 +1109,8 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/resume`, checkpoint),
   shotIdentityDecision: (id: string, shotId: string) =>
     call<{ decision: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionCard | null }>("GET", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`),
+  checkpointMessages:(url:string,offset=0,version?:string,signal?:AbortSignal)=>
+    call<{text:string;totalChars:number;nextOffset:number|null;version:string}>("GET",`${url}?${new URLSearchParams({offset:String(offset),...(version?{version}:{})})}`,undefined,{signal}),
   resolveShotIdentityDecision: (id: string, shotId: string, body: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionSubmission) =>
     call<{ pipeline: EpisodePipeline; receiptId: string; resumed: boolean; pending?: boolean }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`, body,
       {signal:AbortSignal.timeout(30_000)}),
