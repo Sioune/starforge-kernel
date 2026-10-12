@@ -69,16 +69,16 @@ if (arg("--child")) {
     db.close(); process.disconnect?.();
   } else {
     await import("../src/server.ts");
-    // Background generation stays OFF. Only one explicitly requested local
-    // subtitle tick is permitted, tied to the private fixture's queued track.
+    // Background generation stays OFF. Only an explicitly requested local
+    // subtitle tick for one of these private fixtures is permitted.
     let ticking = false;
     process.on("message", async message => {
       if (!message.tickSubtitles || ticking) return;
       ticking = true;
       try {
         const fixtures = JSON.parse(readFileSync(join(directory, "fixture.json"), "utf8"));
-        assert.equal(message.assemblyId, fixtures["subtitle-real-render"].assemblyId);
-        assert.equal(db.prepare("SELECT COUNT(*) n FROM assembly_subtitle_tracks WHERE status IN ('queued','running')").get().n, 1);
+        assert(["subtitle-real-render", "label-generic-ensure"].some(name => fixtures[name].assemblyId === message.assemblyId));
+        assert.deepEqual(db.prepare("SELECT assembly_id FROM assembly_subtitle_tracks WHERE status IN ('queued','running')").all().map(row => row.assembly_id), [message.assemblyId]);
         const { tickAssemblySubtitleRender } = await import("../src/assembly/subtitles.ts");
         const result = await tickAssemblySubtitleRender(); process.send?.({ tickSubtitles: true, result });
       } catch (error) { process.send?.({ tickSubtitles: true, error: String(error) }); }

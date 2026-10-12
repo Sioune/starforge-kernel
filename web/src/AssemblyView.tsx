@@ -661,7 +661,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
       else setSubtitleCues(current => [...current.filter(cue => cue.kind !== "character"), ...result.track.cues.filter(cue => cue.kind === "character")]
         .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs));
       setLabelFeedback({ kind: accepted ? "success" : "warning", text: accepted
-        ? `已把 ${result.added} 条人物标注写入字幕轨，重新生成字幕版成片即可看到。`
+        ? upscale?.mode === "upscale"
+          ? `已把 ${result.added} 条人物标注写入字幕轨。请重新下载待超分正片，再超分到720P并回传，名片会随正片保留。`
+          : `已把 ${result.added} 条人物标注写入字幕轨，重新生成字幕版成片即可看到。`
         : `已把 ${result.added} 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。` });
     } catch (e) {
       setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
