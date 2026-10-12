@@ -25,6 +25,19 @@ function sourceVersion(renderId:string): {source:Source;version:string}|null {
     mediaInputFileVersion(source.output_path),process.env.KERNEL_SPEECH_MODEL_PATH??"unconfigured",
     process.env.KERNEL_SPEECH_MODEL_PATH?mediaInputFileVersion(join(process.env.KERNEL_SPEECH_MODEL_PATH,"model.bin")):null]))};
 }
+/** A visual card edit cannot invalidate completed calibration of unchanged spoken cues. */
+export function retainSpeechAlignmentForCharacterUpdate(assemblyId:string, before:string, after:string) {
+  const spoken=(json:string)=>subtitleCuesHash(toJson(fromJson<TimedCue[]>(json,[]).filter(c=>c.kind!=="character")));
+  if(spoken(before)!==spoken(after))return;
+  const track=get<{source_render_id:string}>("SELECT source_render_id FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(!track)return;
+  const row=get<AlignmentRow>("SELECT * FROM assembly_subtitle_alignments WHERE assembly_id=? AND render_id=? ORDER BY rowid DESC LIMIT 1",assemblyId,track.source_render_id);
+  if(!row || !["succeeded","partial"].includes(row.status) || sourceVersion(row.render_id)?.version!==row.input_version)return;
+  const previous=subtitleCuesHash(before);
+  if(previous!==row.cues_hash && previous!==row.output_cues_hash)return;
+  run("UPDATE assembly_subtitle_alignments SET output_cues_hash=? WHERE id=? AND status=? AND cues_hash=?",
+    subtitleCuesHash(after),row.id,row.status,row.cues_hash);
+}
 export function speechAlignmentStatus(assemblyId:string) {
   const track=get<{cues_json:string;source_render_id:string}>("SELECT cues_json,source_render_id FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
   if(!track)return null;

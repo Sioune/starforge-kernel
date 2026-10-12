@@ -16,11 +16,12 @@ import { assemblyDeliveryMode, acceptedUpscaleUpload, receiptFileCurrent, writeU
 import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { subtitleCanvasScale } from "./subtitle-layout.ts";
 import { ANCIENT_CHARACTER_THEMES, ancientCharacterCard, ancientCharacterPhase, isAncientCharacterStyle } from "../shared/character-label-style.ts";
+import { mergeCharacterLabelCues } from "../shared/character-label-cues.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
 import { assertMediaWorkCurrent } from "../runtime/media-work.ts";
-import { ensureSpeechAlignment, queueSpeechAlignment, speechAlignmentStatus, subtitleCuesHash } from "./speech-alignment.ts";
+import { ensureSpeechAlignment, queueSpeechAlignment, retainSpeechAlignmentForCharacterUpdate, speechAlignmentStatus, subtitleCuesHash } from "./speech-alignment.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
@@ -40,6 +41,8 @@ export type AssemblySubtitleCue = {
   styleId?: CharacterLabelStyleId;
   /** character 专用：淡入/淡出时长（毫秒）。 */
   fadeMs?: number;
+  /** Stable label identity; old tracks are matched by speaker until first application. */
+  characterLabelId?: string;
 };
 
 export type AssemblySubtitleStyle = {
@@ -236,6 +239,7 @@ function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
         cues.push({
           id: newId("sub"),
           kind: "character",
+          characterLabelId: label.id,
           speaker: label.characterName,
           text: label.subtitle,
           startMs,
@@ -286,6 +290,7 @@ function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
             anchor: cue.anchor,
             styleId: cue.styleId,
             fadeMs: Math.max(0, Math.min(2000, Math.round(Number(cue.fadeMs ?? 400)))),
+            ...(cue.characterLabelId ? { characterLabelId: String(cue.characterLabelId) } : {}),
           }
         : {}),
     }))
@@ -789,7 +794,7 @@ export function applySpeechAlignedSubtitles(assemblyId:string,renderId:string,ex
 }
 
 /**
- * 只按当前人物标注配置刷新 character cue，保留人工调整过的对白/旁白。
+ * 只刷新人物文字与样式，已有字幕（包括人物名片）的时间由作者决定。
  * 标注配置改动后走这里，避免“改一个标注就把整条字幕轨重算”。
  */
 export function syncCharacterLabelCues(assemblyId: string) {
@@ -797,16 +802,16 @@ export function syncCharacterLabelCues(assemblyId: string) {
   const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
   if (!assembly || !row) return { ok: false as const, error: "请先生成字幕底稿" };
   if (row.status === "queued" || row.status === "running") return { ok: false as const, error: "字幕版正在渲染，暂时不能修改" };
-  const existing = normalizeCues(fromJson<AssemblySubtitleCue[]>(row.cues_json, []));
+  const existing = fromJson<AssemblySubtitleCue[]>(row.cues_json, []);
   const rebuilt = buildStructuredCues(assembly).filter((cue) => cue.kind === "character");
-  const cues = [...existing.filter((cue) => cue.kind !== "character"), ...rebuilt]
-    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  const cues = mergeCharacterLabelCues(existing, rebuilt);
   const style = normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json, {}), assembly.canvas_height);
   const paths = writeSidecars(row, assembly, cues, style);
   run(
     `UPDATE assembly_subtitle_tracks SET cues_json=?, srt_path=?, ass_path=?, output_path=NULL, status='draft', error_json=NULL, updated_at=? WHERE id=?`,
     toJson(cues), paths.srtPath, paths.assPath, nowIso(), row.id,
   );
+  retainSpeechAlignmentForCharacterUpdate(assemblyId, row.cues_json, toJson(cues));
   return { ok: true as const, added: rebuilt.length, track: getAssemblySubtitleTrack(assemblyId)! };
 }
 

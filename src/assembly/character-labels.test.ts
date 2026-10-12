@@ -207,6 +207,8 @@ test("极短首次镜头不消耗名片，后续出场补上；480P长职务换�
   const edl = JSON.parse(edlJson);
   edl.clips[0].sourceOutMs = 500;
   db.prepare("UPDATE assemblies SET edl_json=?,canvas_width=480,canvas_height=640 WHERE id='asm_cl2'").run(JSON.stringify(edl));
+  // Exercise first generation for this new EDL, rather than replacing authored card timings.
+  db.prepare("UPDATE assembly_subtitle_tracks SET cues_json='[]' WHERE assembly_id='asm_cl2'").run();
   const result = syncCharacterLabelCues("asm_cl2"); assert(result.ok);
   const cue = result.track.cues.find(c => c.kind === "character" && c.speaker === "林见星");
   assert(cue); assert.equal(cue.shotCode, "SH002"); assert(cue.startMs >= 500);
@@ -241,4 +243,31 @@ test("两款古装样式输出原生矢量边框、专用字体、展开与淡�
     if (styleId === "ink-scroll") assert.match(ass, /\\fnKaiTi/u);
     assert(ass.split("\n").filter(line => line.startsWith("Dialogue:") && line.includes(`Character-${styleId}`)).length > 3);
   }
+});
+
+test("反复应用人物标注保留整条已调字幕轴和名片 ID，不触发对白重新校准", async () => {
+  const { queueSpeechAlignment, speechAlignmentStatus, subtitleCuesHash } = await import("./speech-alignment.ts");
+  const track = getAssemblySubtitleTrack("asm_cl")!;
+  const adjusted = track.cues.map(c => ({ ...c, startMs: c.startMs + 1500, endMs: c.endMs + 2000 }));
+  const spoken = [
+    { id: "spoken-manual", kind: "dialogue" as const, speaker: "林见星", text: "正确对白", startMs: 5000.25, endMs: 6800.5, shotId: "sht_cl1", shotCode: "SH001" },
+    { id: "narration-manual", kind: "narration" as const, speaker: "旁白", text: "正确旁白", startMs: 7000, endMs: 8900, shotId: "sht_cl1", shotCode: "SH001" },
+  ];
+  const allCues = [...adjusted, ...spoken].sort((a,b) => a.startMs-b.startMs || a.endMs-b.endMs);
+  db.prepare("UPDATE assembly_subtitle_tracks SET cues_json=?,alignment_mode='speech-aligned' WHERE assembly_id='asm_cl'").run(JSON.stringify(allCues));
+  const queued = queueSpeechAlignment("asm_cl", "rnd_cl"); assert(queued.ok);
+  db.prepare("UPDATE assembly_subtitle_alignments SET status='partial',output_cues_hash=? WHERE id=?").run(subtitleCuesHash(JSON.stringify(allCues)), queued.id);
+  const label = listCharacterLabels("dra_cl").find(l => l.characterName === "林见星")!;
+  upsertCharacterLabel("dra_cl", { id: label.id, subtitle: "最新职务", styleId: "imperial-gold", holdMs: 8000 });
+  const first = syncCharacterLabelCues("asm_cl"); assert(first.ok);
+  const persisted = JSON.parse((db.prepare("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id='asm_cl'").get() as {cues_json:string}).cues_json) as typeof allCues;
+  assert.deepEqual(persisted.filter(c=>c.kind!=="character"), spoken);
+  assert.deepEqual(first.track.cues.filter(c=>c.kind==="character").map(c=>[c.id,c.startMs,c.endMs,c.shotId]),
+    adjusted.filter(c=>c.kind==="character").map(c=>[c.id,c.startMs,c.endMs,c.shotId]));
+  assert.equal(first.track.cues.find(c=>c.speaker==="林见星")!.text, "最新职务");
+  assert.equal(speechAlignmentStatus("asm_cl")!.status,"partial");
+  assert.equal(queueSpeechAlignment("asm_cl","rnd_cl").id, queued.id);
+  const second = syncCharacterLabelCues("asm_cl"); assert(second.ok);
+  assert.deepEqual(second.track.cues, first.track.cues);
+  assert.equal(speechAlignmentStatus("asm_cl")!.status,"partial");
 });

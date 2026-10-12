@@ -12,6 +12,7 @@ import { RECAP_TEMPLATES, recapTemplate, type RecapTemplateId } from "../../src/
 import { DEFAULT_BGM_VOLUME_DB } from "../../src/shared/bgm-volume.ts";
 import { ANCIENT_CHARACTER_STYLE_IDS, ANCIENT_CHARACTER_THEMES, ancientCharacterCard, isAncientCharacterStyle } from "../../src/shared/character-label-style.ts";
 import { CharacterLabelCard, LiveCharacterLabelCard } from "./CharacterLabelCard.tsx";
+import { mergeCharacterLabelCues } from "../../src/shared/character-label-cues.ts";
 
 function statusLabel(status: string): string {
   return {
@@ -665,8 +666,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
       setSubtitle(result.track);
       const accepted = !hadDraft && revision === subtitleRevision.current;
       if (accepted) applySubtitleTrack(result.track, revision);
-      else setSubtitleCues(current => [...current.filter(cue => cue.kind !== "character"), ...result.track.cues.filter(cue => cue.kind === "character")]
-        .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs));
+      else setSubtitleCues(current => mergeCharacterLabelCues(current, result.track.cues));
       setLabelFeedback({ kind: accepted ? "success" : "warning", text: accepted
         ? upscale?.mode === "upscale"
           ? `已把 ${result.added} 条人物标注写入字幕轨。请重新下载待超分正片，再超分到720P并回传，名片会随正片保留。`
@@ -2171,7 +2171,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                   </button>
                 </div>
               </div>
-              <small className="assembly-character-label-help">名片按分镜定位，可在下方字幕列表调整起止时间。请在下载480P待超分正片前应用并重新生成；已回传720P正片的最终拼接沿用其画面。</small>
+              <small className="assembly-character-label-help">新名片按分镜默认定位；再次应用只更新文字和样式，保留已调整的字幕时间。可在下方字幕列表调整起止时间；上方显示秒数用于首次新增。请在下载480P待超分正片前应用并重新生成；已回传720P正片的最终拼接沿用其画面。</small>
               <div className="assembly-ancient-style-samples">
                 {ANCIENT_CHARACTER_STYLE_IDS.map(styleId => {
                   const sample = characterLabels.find(label => label.enabled) ?? characterLabels[0];

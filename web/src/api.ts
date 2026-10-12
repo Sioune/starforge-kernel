@@ -914,7 +914,7 @@ export type RecapSegment = {
 export type AssemblySubtitleCue = {
   id: string; kind: "dialogue" | "narration" | "character"; speaker: string; text: string;
   startMs: number; endMs: number; shotId: string; shotCode: string;
-  anchor?: CharacterLabelAnchor; styleId?: CharacterLabelStyleId; fadeMs?: number;
+  anchor?: CharacterLabelAnchor; styleId?: CharacterLabelStyleId; fadeMs?: number; characterLabelId?: string;
 };
 export type AssemblySubtitleStyle = {
   fontName: string; fontSize: number; primaryColor: string; narrationColor: string;

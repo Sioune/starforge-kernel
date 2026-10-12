@@ -15,7 +15,7 @@ const arg = name => { const i = process.argv.indexOf(name); return i < 0 ? undef
 const root = resolve(import.meta.dirname, "..");
 const cases = ["timeline-save", "subtitle-save", "old-read-after-save", "label-save", "label-ensure", "label-apply",
   "label-generic-ensure", "label-generic-add-edit-delete", "label-apply-unsaved",
-  "label-ancient-paper", "label-ancient-gold",
+  "label-ancient-paper", "label-ancient-gold", "label-saved-timing", "label-draft-timing",
   "subtitle-autosave-changed", "subtitle-real-render", "recap-coalescing", "recap-failure-leave", "save-route-switch"];
 const isolated = value => {
   const full = resolve(value), local = relative(resolve(tmpdir()), full);
@@ -243,6 +243,45 @@ if (arg("--child")) {
       await c.page.getByText("已把 1 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。", { exact: true }).waitFor();
       assert.equal(await c.cue().inputValue(), ""); assert.equal(await c.button("保存字幕").isEnabled(), true);
     });
+    for (const name of ["label-saved-timing", "label-draft-timing"]) {
+      await runCase(name, async c => {
+        c.allow("POST", "/character-labels"); c.allow("POST", "/subtitles/sync-character-labels"); c.allow("PATCH", "/subtitles");
+        await c.page.locator('.assembly-character-label-row input[type="checkbox"]').check();
+        await c.button("应用到字幕").click();
+        const cardRow = c.page.locator(".assembly-subtitle-cue.character");
+        await cardRow.waitFor();
+        const cardTime = cardRow.locator('input[type="number"]');
+        const dialogueTime = c.page.locator('.assembly-subtitle-cue.dialogue input[type="number"]');
+        await cardTime.nth(0).fill("0.5"); await cardTime.nth(1).fill("1.1");
+        await dialogueTime.nth(0).fill("0.4"); await dialogueTime.nth(1).fill("1.4");
+        const firstCard = (await c.read("/subtitles")).track.cues.find(x=>x.kind==="character");
+        if (name === "label-saved-timing") {
+          await c.button("保存字幕").click();
+          await c.wait(async()=> (await c.read("/subtitles")).track.cues.find(x=>x.kind==="character")?.startMs===500,"Saved authored card timing");
+        }
+        await c.label().fill("更新后的人物身份");
+        c.hold("POST", "/subtitles/sync-character-labels", "timing-apply");
+        await c.button("应用到字幕").click(); await c.committed("timing-apply");
+        if (name === "label-draft-timing") {
+          // An edit made after backend commit must win over its late response too.
+          await cardTime.nth(0).fill("0.6"); await cardTime.nth(1).fill("1.2");
+        }
+        await c.release("timing-apply");
+        await c.wait(async()=>await c.button("应用到字幕").isEnabled(),"Apply response merged");
+        const expectedStart=name==="label-saved-timing"?"0.5":"0.6";
+        const expectedEnd=name==="label-saved-timing"?"1.1":"1.2";
+        assert.equal(await cardTime.nth(0).inputValue(),expectedStart); assert.equal(await cardTime.nth(1).inputValue(),expectedEnd);
+        assert.equal(await dialogueTime.nth(0).inputValue(),"0.4"); assert.equal(await dialogueTime.nth(1).inputValue(),"1.4");
+        assert.equal(await cardRow.locator("textarea").inputValue(),"更新后的人物身份");
+        if(name==="label-draft-timing")await c.button("保存字幕").click();
+        await c.wait(async()=> (await c.read("/subtitles")).track.cues.find(x=>x.kind==="character")?.startMs===Number(expectedStart)*1000,"Applied timing persisted");
+        const saved=(await c.read("/subtitles")).track;
+        assert.equal(saved.cues.find(x=>x.kind==="character").id,firstCard.id);
+        assert.equal(saved.cues.find(x=>x.kind==="character").endMs,Number(expectedEnd)*1000);
+        assert.equal(saved.cues.find(x=>x.kind==="dialogue").startMs,400);
+        assert.equal(saved.cues.find(x=>x.kind==="dialogue").endMs,1400);
+      });
+    }
     await runCase("label-generic-ensure", async c => {
       c.allow("POST", "/character-labels/ensure"); await c.button("从角色圣经补齐").click();
       await c.wait(async () => (await c.read("/character-labels")).labels.length === 2, "Generic cast seeded");
