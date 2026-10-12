@@ -222,6 +222,51 @@ test("冗余挂载解码不接管外来 ID、不补挂缺失实体、不删身�
   assert.throws(() => parseAssetDiscovery(toJson(raw), assetDiscoveryInput(f.shot.id, "完整清点", "inventory"), true), /不同实体/);
 });
 
+test("实际起止帧引文的展示标签可确定解码，原报告不改且独立审核仍必须通过", () => {
+  const f = shortSourceFixture();
+  const raw = { ...f.report, entities: [{ ...f.report.entities[0]!, quote: `起始画面：${f.current}` }],
+    bindings: [{ ...f.bindings[0]!, sourceQuote: `起始画面：${f.first}`,
+    currentQuote: `结束画面：${f.current}` }] };
+  const original = toJson(raw), parsed = parseAssetDiscovery(original, f.input);
+  assert.equal(parsed.bindings![0]!.sourceQuote, f.first);
+  assert.equal(parsed.bindings![0]!.currentQuote, f.current);
+  assert.equal(parsed.entities[0]!.quote, f.current);
+  assert.equal(toJson(raw), original);
+  assert.equal(assetDiscoveryPlan(f.input, parsed).ok, false);
+  const created = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local",
+    request: sceneBindingAuditRequest(f.input.scene!, parsed.bindings!) });
+  assert.ok(created.ok);
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({ approved: false,
+    reason: "同类型容器仍需确认", checks: [{ kind: "prop", mention: f.mention, valid: false, evidence: "原文未唯一证明对应" }] }) }), created.job.id);
+  assert.throws(() => assertSceneBindingApproval({ context: f.input.scene!, bindings: parsed.bindings!, auditJobId: created.job.id }), /通过/);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+});
+
+test("展示标签解码不接受错帧、虚构内容、台词或非邻镜 ID", () => {
+  const f = shortSourceFixture(), other = fixture("prop");
+  const bindings = { ...f.bindings[0]!, sourceQuote: `起始画面：${f.first}`, currentQuote: `起始画面：${f.current}` };
+  for (const changed of [
+    { sourceQuote: "起始画面：他将另一只匣子拿进屋内。" },
+    { sourceQuote: `结束画面：${f.first}多出来的改写` },
+    { currentQuote: "起始画面：我说这就是同一只匣子。" },
+    { itemIds: [other.items[0]!.id] },
+  ]) assert.throws(() => parseAssetDiscovery(toJson({ ...f.report, bindings: [{ ...bindings, ...changed }] }), f.input));
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+});
+
+test("描述中的时段标签只还原唯一完整可见动作，不借台词、错误时段或拼接正文", () => {
+  const f = shortSourceFixture(), action = "太监将匣子平稳放在御前案面。";
+  const labelled = "动作过程：1-3秒 太监将匣子平稳放在御前案面；";
+  updateShot(f.shot.id, { prompt: labelled, specJson: toJson({ firstFrame: f.current, lastFrame: f.current,
+    beats: [{ startSec: 1, endSec: 3, action }], dialogue: [{ speaker: "太监", line: "这只匣子是证物。", startSec: 3, endSec: 4 }],
+    sceneContinuity: { mode: "continuous", previousShotId: f.previous.id } }) });
+  const input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  const raw = { ...f.report, entities: [{ ...f.report.entities[0]!, quote: labelled }] };
+  assert.equal(parseAssetDiscovery(toJson(raw), input).entities[0]!.quote, action);
+  for (const quote of [labelled.replace("1-3", "2-3"), labelled + "又换了一只匣子", "3-4秒 这只匣子是证物；"])
+    assert.throws(() => parseAssetDiscovery(toJson({ ...raw, entities: [{ ...raw.entities[0]!, quote }] }), input), /逐字出场/);
+});
+
 test("两镜引文格式解码不改原报告、剧情或 ID，必须独立审核才能复用且可撤销", () => {
   const f=shortSourceFixture();
   const report={decision:"covered",reason:"沿用邻镜道具",corrections:[],entities:[{...f.report.entities[0]!,name:f.name}],

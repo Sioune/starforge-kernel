@@ -13,7 +13,7 @@ import { get, fromJson } from "../db.ts";
 import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
 import { mountedStoryHistory, type MountedStoryHistory } from "./mounted-story-evidence.ts";
 import { currentHumanEntityDecisions, type HumanEntityDecisionReceipt } from "./human-entity-decisions.ts";
-import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, decodeSceneQuotePair, sceneVisibleQuote,
+import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, decodeSceneQuotePair, decodeVisibleStoryQuote, sceneVisibleQuote,
   SCENE_BINDINGS_SCHEMA, SCENE_BINDINGS_EVIDENCE_SCHEMA,
   assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
 import { formalCorrectionContext, formalCorrectionReferences, validateFormalCorrections, FORMAL_CORRECTIONS_SCHEMA,
@@ -228,6 +228,8 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
     && report.bindings?.some(binding => binding.itemIds.some(id => !input.mounted?.some(item => item.itemId === id))))
     report.decision = "mount";
   const seen = new Set<string>();
+  report.entities = report.entities.map(entity => entity && typeof entity.quote === "string"
+    ? { ...entity, quote: decodeVisibleStoryQuote(input.confirmed, entity.quote) } : entity);
   for (const entity of report.entities) {
     if (!entity || !["character", "location", "prop"].includes(entity.kind)
       || [entity.name, entity.visual, entity.quote, entity.reason].some(v => typeof v !== "string" || !v.trim())) return invalid("实体信息缺失");

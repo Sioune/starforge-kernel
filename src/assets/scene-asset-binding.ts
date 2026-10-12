@@ -76,15 +76,46 @@ export function sceneVisibleQuote(story: string, quote: string): boolean {
   return typeof quote === "string" && quote.trim().length >= 2 && visibleStory(story).some(text => text.includes(quote));
 }
 
+/** Reports sometimes copy the presentation label around an exact frame quote.
+ * Remove only that wrapper when its body is present in the corresponding field;
+ * never repair wording, borrow dialogue, or search a different source shot. */
+export function decodeVisibleStoryQuote(story: string, quote: string): string {
+  if (sceneVisibleQuote(story, quote)) return quote;
+  const labelled = /^(起始画面|结束画面)[：:]([\s\S]+)$/u.exec(quote);
+  try {
+    const value = JSON.parse(story), narrative = value.narrative;
+    if (labelled) {
+      const text = narrative?.[labelled[1] === "起始画面" ? "firstFrame" : "lastFrame"];
+      const body = labelled[2]!.trim();
+      return body.length >= 2 && typeof text === "string" && text.includes(body) ? body : quote;
+    }
+    // The presentation uses time labels and semicolons between complete beats.
+    // Decode only a complete, unique action with the exact registered time range
+    // and a literal occurrence in the existing description; dialogue is excluded.
+    const timed = /^(?:动作过程[：:])?(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)秒\s+([\s\S]+)$/u.exec(quote);
+    if (!timed || typeof value.description !== "string" || !value.description.includes(quote)) return quote;
+    const body = timed[3]!.replace(/[；;]$/u, ""), beats = Array.isArray(narrative?.beats) ? narrative.beats : [];
+    const matches = beats.filter((beat: { startSec?: unknown; endSec?: unknown; action?: unknown }) =>
+      beat.startSec === Number(timed[1]) && beat.endSec === Number(timed[2]) && typeof beat.action === "string"
+      && (beat.action === body || beat.action.replace(/。$/u, "") === body));
+    return matches.length === 1 ? matches[0].action : quote;
+  } catch { return quote; }
+}
+
 /** Decode only the known labelled pair already present in the immutable report.
  * Both extracted strings must be exact visible story fragments. Identity is
  * still unapproved and must go through the ordinary independent binding audit. */
 export function decodeSceneQuotePair(context: SceneAssetContext | undefined, binding: SceneAssetBinding): SceneAssetBinding {
-  if (!context || !binding || typeof binding.sourceQuote !== "string" || binding.currentQuote !== undefined) return binding;
-  const pair = /^本镜：「(.+)」；上一镜：「(.+)」$/u.exec(binding.sourceQuote);
-  if (!pair || !visibleStory(context.current).some(text => text.includes(pair[1]!))
-    || !visibleStory(context.previous).some(text => text.includes(pair[2]!))) return binding;
-  return { ...binding, currentQuote: pair[1]!, sourceQuote: pair[2]! };
+  if (!context || !binding || typeof binding.sourceQuote !== "string") return binding;
+  let decoded = binding;
+  if (binding.currentQuote === undefined) {
+    const pair = /^本镜：「(.+)」；上一镜：「(.+)」$/u.exec(binding.sourceQuote);
+    if (pair && visibleStory(context.current).some(text => text.includes(pair[1]!))
+      && visibleStory(context.previous).some(text => text.includes(pair[2]!)))
+      decoded = { ...binding, currentQuote: pair[1]!, sourceQuote: pair[2]! };
+  }
+  return { ...decoded, sourceQuote: decodeVisibleStoryQuote(context.previous, decoded.sourceQuote),
+    ...(typeof decoded.currentQuote === "string" ? { currentQuote: decodeVisibleStoryQuote(context.current, decoded.currentQuote) } : {}) };
 }
 
 /** A short source name is a proposal, not an alias approval. Require actual

@@ -112,6 +112,39 @@ async function historyRecoveryFixture() {
   return { ...f, paper, source, gap, original, oldJobId: oldJob.job.id, sourceJobId: sourceJob.job.id, currentProposal, state };
 }
 
+for (const scenario of ["changed-history", "unchanged", "foreign-owner", "inflight", "paused", "cancelled", "keyframe-gated"] as const)
+test(`旧来源报告耗尽后仅新的本镜历史证据唤醒原自动化，保护原账本：${scenario}`, async () => {
+  const f = await historyRecoveryFixture(), row = checkpoint(f.episode.id), parentId = row.parent_pipeline_id;
+  const oldInput = f.state.assetDiscovery.input;
+  const input = scenario === "unchanged" ? assetDiscoveryInput(f.shot.id, oldInput.trigger, "inventory") : oldInput;
+  const owner = { pipelineId: parentId, runId: row.run_id, shotNodeId: row.id };
+  const request = assetDiscoveryRequest(input);
+  const original = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local",
+    request: { ...request, options: { ...request.options, pipelineOwner: scenario === "foreign-owner" ? { ...owner, runId: "foreign" } : owner } } });
+  assert.ok(original.ok);finish(original.job.id, { decision: "covered", reason: "无效的旧清点", entities: [], corrections: [], bindings: [] });
+  const error = { code: "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", message: "旧来源报告修复已耗尽" };
+  const state = { ...f.state, assetDiscovery: { input, invalidJobId: original.job.id }, blockedInputSignature: undefined };
+  run(`UPDATE ${row.table} SET status='attention',active_job_id=?,state_json=?,error_json=? WHERE id=?`,
+    original.job.id, toJson(state), toJson(error), row.id);
+  run("UPDATE episode_pipelines SET status='attention',error_json=? WHERE id=?", toJson(error), parentId);
+  if (scenario === "inflight") {
+    const pending = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local",
+      request: { ...request, options: { ...request.options, pipelineOwner: owner } } });assert.ok(pending.ok);
+  }
+  if (scenario === "paused") pauseEpisodePipeline(f.episode.id);
+  if (scenario === "cancelled") cancelEpisodePipeline(f.episode.id);
+  if (scenario === "keyframe-gated") {
+    const parent = get<any>("SELECT config_json FROM episode_pipelines WHERE id=?", parentId)!;
+    run("UPDATE episode_pipelines SET config_json=? WHERE id=?", toJson({ ...JSON.parse(parent.config_json), executionMode: "keyframe-gated" }), parentId);
+  }
+  const before = checkpoint(f.episode.id), jobs = all("SELECT * FROM jobs ORDER BY id");
+  reconcileAutomaticShotContinuations(f.episode.id);reconcileAutomaticShotContinuations(f.episode.id);
+  const status = get<any>("SELECT status FROM episode_pipelines WHERE id=?", parentId)!.status;
+  assert.equal(status, scenario === "changed-history" ? "running" : scenario === "paused" || scenario === "cancelled" ? scenario : "attention");
+  assert.deepEqual(checkpoint(f.episode.id), before, "唤醒父级不篡改原子节点或假装清点已经通过");
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs, "接续识别本身不发起生成或代替独立审核");
+});
+
 for (const outcome of ["approved", "denied", "paused", "cancelled", "foreign-run", "invalid-source"] as const)
 test(`E08 SH007 旧紧邻核验遗漏残信：${outcome}，保留代次、回执和内容预算`, async () => {
   const f = await historyRecoveryFixture(), old = get<any>("SELECT * FROM jobs WHERE id=?", f.oldJobId);
@@ -1622,7 +1655,7 @@ async function scenePipelineFixture(shortSource = false) {
   return { ...f, previous, item, own, proposal, pending, audit, sourceJobId: row.active_job_id };
 }
 
-for (const outcome of ["approved", "mounted-denied", "binding-denied", "paused"] as const)
+for (const outcome of ["approved", "frame-label-approved", "mounted-denied", "binding-denied", "paused"] as const)
 test(`E07 双引文与已有短称恢复须两个独立回执，保留预算和原资产：${outcome}`, async () => {
   const f=fixture("空景"),first="旧档房内，旧纸平铺长案上，青禾站在长案旁。",
     current="承接上一镜，旧纸与旧档并列平铺长案，青禾仍站在长案旁，纸页位置未变。";
@@ -1643,7 +1676,9 @@ test(`E07 双引文与已有短称恢复须两个独立回执，保留预算和�
   const proposal={decision:"covered",reason:"原道具可沿用，但本镜仍需复用挂载",corrections:[],entities:[
     {kind:"prop",name:paper.entityName,quote:current,visual:"沿用原纸片",reason:"承接长案纸页"},
     {kind:"prop",name:archive.entityName,quote:current,visual:"沿用原旧档",reason:"本镜可见旧档"}],
-    bindings:[{kind:"prop",mention:paper.entityName,itemIds:[paper.id],sourceQuote:`本镜：「${current}」；上一镜：「${first}」`,reason:"同一长案纸片"}]};
+    bindings:[{kind:"prop",mention:paper.entityName,itemIds:[paper.id],
+      ...(outcome==="frame-label-approved"?{sourceQuote:`起始画面：${first}`,currentQuote:`结束画面：${current}`}
+        :{sourceQuote:`本镜：「${current}」；上一镜：「${first}」`}),reason:"同一长案纸片"}]};
   finish(sourceId,proposal);
   const legacy=assetDiscoveryRequest(row.state.assetDiscovery.input,2),original=requestOf(sourceId);
   run("UPDATE jobs SET input_json=? WHERE id=?",toJson({...original,...legacy,options:{...original.options,...legacy.options}}),sourceId);
@@ -1663,7 +1698,7 @@ test(`E07 双引文与已有短称恢复须两个独立回执，保留预算和�
   if(!mountedOk){assert.equal(row.status,"attention");assert.equal(listShotAssetRefs(f.shot.id).length,1);return;}
   assert.equal(requestOf(row.active_job_id).options.taskRole,"scene-asset-binding-audit");
   assert.equal(row.state.assetDiscovery.mountedAuditJobId,mountedId);
-  const bindingOk=outcome==="approved";
+  const bindingOk=outcome==="approved"||outcome==="frame-label-approved";
   finish(row.active_job_id,{approved:bindingOk,reason:"独立核对两镜长案纸页",checks:[{kind:"prop",mention:paper.entityName,valid:bindingOk,evidence:`${first}；${current}`} ]});
   await step();row=own()!;
   assert.equal(listAssetItems({dramaId:f.drama.id}).length,2);assert.equal(count(f.shot.id,"image"),0);assert.equal(count(f.shot.id,"video"),0);

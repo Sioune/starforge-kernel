@@ -649,6 +649,32 @@ function returnedOwnedTextReceipt(child: PipelineRow, parent: PipelineRow): bool
   return true;
 }
 
+/** A failed inventory also depends on scoped predecessor/history evidence.
+ * That evidence can change without the shot's media checkpoint signature changing.
+ * Reopen only the owned, settled malformed report; the stage still re-inventories
+ * current inputs and independently audits them, retaining all generation budgets. */
+function changedOwnedDiscoveryInput(child: PipelineRow, parent: PipelineRow): string | undefined {
+  const config = pipelineConfig(parent), state = pipelineState(child), pending = state.assetDiscovery;
+  if (child.status !== "attention" || !child.scope_shot_id || pipelineLaneById.has(child.id)
+    || config.executionMode !== "end-to-end" || config.runScope !== "production"
+    || !["ASSET_DISCOVERY_INVALID", "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED"].includes(fromJson<{code?:string}>(child.error_json,{}).code??"")
+    || !pending || !["inventory", "mounted"].includes(pending.input.purpose??"")
+    || pending.proposal || pending.reconciliation || pending.appearance || pending.input.formal || state.independentAssetPreparation) return;
+  const execution = child.active_job_id ? getJobExecution(child.active_job_id) : undefined;
+  const owner = execution?.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+  if (execution?.job.status !== "succeeded" || execution.job.capability !== "text" || execution.job.output?.kind !== "text"
+    || execution.job.targetType !== "shot" || execution.job.targetId !== child.scope_shot_id
+    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id
+    || !assetDiscoveryReceiptInput(execution.request,pending.input)) return;
+  if(get<{n:number}>(`SELECT COUNT(*) n FROM jobs WHERE target_type='shot' AND target_id=? AND capability='text'
+    AND status IN ('queued','running') AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=?
+    AND json_extract(input_json,'$.options.pipelineOwner.runId')=? AND json_extract(input_json,'$.options.pipelineOwner.shotNodeId')=?`,
+    child.scope_shot_id,parent.id,parent.run_id,child.id)?.n)return;
+  const current = assetDiscoveryInput(child.scope_shot_id,pending.input.trigger,pending.input.purpose,
+    undefined,false,pending.input.mountedTargetIds);
+  return current.inputSignature !== pending.input.inputSignature ? current.inputSignature : undefined;
+}
+
 function manualHeldResultReady(child: PipelineRow, shot: Shot): boolean {
   const hold = pipelineState(child).manualShotHold;
   const asset = hold && usableSelectedAsset(shot.id, hold.kind);
@@ -721,8 +747,9 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     if (current.status === "paused" && current.stage !== "keyframe-review" && !holdReleased) continue;
     const frontier = shotFrontier(parent, shot, childState);
     const signature = current.status === "attention" ? shotCheckpointSignature(shot) : undefined;
-    const changedBlockedInput = current.status === "attention" && Boolean(childState.blockedInputSignature)
-      && childState.blockedInputSignature !== signature;
+    const changedDiscoveryInput = changedOwnedDiscoveryInput(current,parent);
+    const changedBlockedInput = current.status === "attention" && (Boolean(childState.blockedInputSignature)
+      && childState.blockedInputSignature !== signature || Boolean(changedDiscoveryInput));
     const actualVideo = frontier === "create-assembly";
     const gateReleased = current.stage === "keyframe-review" && frontier !== "keyframe-review";
     // A human hold must not detach an in-flight prompt or paid generation.
@@ -753,6 +780,10 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
           delete nextState.blockedInputSignature;
           updatePipeline(current, { status: "running", state: nextState, error: null, finishedAt: null,
             message: `${shot.code} 实际依赖已变化，保留原资产文字回执继续核对；不清任务指针或提前记成功` });
+          if(changedDiscoveryInput)recordAutomationEvent({episodeId:parent.episode_id,runId:parent.run_id,targetId:shot.id,kind:"recovery",
+            detail:{action:"asset-discovery-input-handoff",checkpointId:current.id,originalJobId:current.active_job_id,
+              previousInputSignature:childState.assetDiscovery.input.inputSignature,inputSignature:changedDiscoveryInput,
+              previousError:fromJson(current.error_json,null),result:"validating",budget:"unchanged"}});
         }
         continue;
       }
@@ -797,7 +828,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shots.some(shot => shot.id === child.scope_shot_id));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!, childState = pipelineState(child);
-      if (child.status === "attention") return Boolean(returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
         || (childState.blockedInputSignature && childState.blockedInputSignature !== shotCheckpointSignature(shot)));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
