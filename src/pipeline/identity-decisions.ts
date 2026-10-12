@@ -20,6 +20,23 @@ const typesFor = (kind: string) => kind === "character" ? ["identity-face", "sta
   : [kind === "location" ? "location-master" : "prop-master"];
 type Node = { id: string; parent_pipeline_id: string; run_id: string; status: string; stage: string;
   updated_at: string; active_job_id: string | null; state_json: string; error_json: string | null };
+type Discovery = { input: AssetDiscoveryInput; proposal?: AssetDiscoveryReport;
+  mountedAuditJobId?: string; reconciliation?: unknown; appearance?: unknown };
+type DecisionState = { assetDiscovery?: Discovery; blockedInputSignature?: string;
+  independentAssetPreparation?: { suspended: { stage: string; activeJobId: string | null;
+    assetDiscovery?: Discovery; error: { code: string; message: string } } };
+  humanIdentityRecovery?: { receiptId: string } };
+
+/** Independent asset work lends the execution slot, not ownership of the original
+ * refusal. Its progress must not hide or invalidate the human decision. */
+function identityGate(node: Node | undefined): Node | undefined {
+  if (!node) return;
+  if (node.status === "attention" && fromJson<{ code?: string }>(node.error_json, {}).code === "ASSET_DISCOVERY_DECISION") return node;
+  const state = fromJson<DecisionState>(node.state_json, {}), suspended = state.independentAssetPreparation?.suspended;
+  if (node.status !== "running" || suspended?.error.code !== "ASSET_DISCOVERY_DECISION") return;
+  return { ...node, status: "attention", stage: suspended.stage, active_job_id: suspended.activeJobId,
+    error_json: JSON.stringify(suspended.error), state_json: JSON.stringify({ ...state, assetDiscovery: suspended.assetDiscovery }) };
+}
 
 /** Read the original owned refusal, never infer questions from prose or generate
  * entities from a model's error message. Reading this card creates no work. */
@@ -32,8 +49,8 @@ export function getShotIdentityDecision(episodeId: string, shotId: string): Iden
     || !["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "write-video-prompts", "generate-videos"].includes(parent.stage)
     || fromJson<{ shotSchedulerVersion?: number }>(parent.state_json, {}).shotSchedulerVersion !== 1
     || fromJson<{ runScope?: string }>(parent.config_json, {}).runScope === "assembly") return null;
-  const node = get<Node>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND run_id=? AND scope_shot_id=?", parent.id, parent.run_id, shot.id);
-  if (!node || node.status !== "attention" || fromJson<{ code?: string }>(node.error_json, {}).code !== "ASSET_DISCOVERY_DECISION") return null;
+  const node = identityGate(get<Node>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND run_id=? AND scope_shot_id=?", parent.id, parent.run_id, shot.id));
+  if (!node) return null;
   const pending = fromJson<{ assetDiscovery?: { input: AssetDiscoveryInput; proposal?: AssetDiscoveryReport;
     mountedAuditJobId?: string; reconciliation?: unknown; appearance?: unknown } }>(node.state_json, {}).assetDiscovery;
   if (!pending?.proposal || pending.reconciliation || pending.appearance || pending.mountedAuditJobId || !node.active_job_id) return null;
@@ -63,6 +80,7 @@ export function getShotIdentityDecision(episodeId: string, shotId: string): Iden
     if (!currentItemIds.length) return null;
     const assets = library.filter(item => item.kind === entity.kind && requiredTypes.includes(item.itemType)).map(item => ({
       id: item.id, name: item.entityName, title: item.title, itemType: item.itemType, variant: item.variant, status: item.status,
+      identitySignature: entityIdentitySignature([item.id]),
       ...(item.approvedAssetId ? { previewUrl: `/api/assets/${item.approvedAssetId}/file` } : {}),
     }));
     const previouslyConfirmed = Boolean(humanIdentity?.decisions.some(choice => choice.kind === entity.kind && choice.name === entity.name
@@ -73,10 +91,12 @@ export function getShotIdentityDecision(episodeId: string, shotId: string): Iden
         assets.filter(item => currentItemIds.includes(item.id) && item.itemType === type).length === 1) });
   }
   if (!questions.length) return null;
-  const basis = { runId: parent.run_id, checkpointId: node.id, checkpointUpdatedAt: node.updated_at,
+  const basis = { runId: parent.run_id, checkpointId: node.id,
     auditJobId: execution.job.id, inputSignature: current.inputSignature,
+    refusal: { proposal: pending.proposal, audit },
     questions: questions.map(question => ({ key: question.key, quote: question.quote, currentItemIds: question.currentItemIds,
-      assets: question.assets.map(item => [item.id, entityIdentitySignature([item.id])]) })) };
+      canConfirm: question.canConfirm, previouslyConfirmed: question.previouslyConfirmed,
+      identity: entityIdentitySignature(question.currentItemIds) })) };
   return { token: createHash("sha256").update(JSON.stringify(basis)).digest("hex"), runId: parent.run_id,
     checkpointId: node.id, checkpointUpdatedAt: node.updated_at, auditJobId: execution.job.id,
     shotId: shot.id, shotCode: shot.code, title: shot.title, questions };
@@ -91,14 +111,17 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
     conflict("请在对应关系卡片中逐项选择后提交");
   for (const choice of body.choices) if (!choice || typeof choice.key !== "string" || !["confirm", "replace"].includes(choice.action)
     || !Array.isArray(choice.itemIds) || choice.itemIds.some(id => typeof id !== "string")
-    || Object.keys(choice).some(key => !["key", "action", "itemIds"].includes(key))) conflict("对应关系选择不完整");
+    || (choice.identitySignatures !== undefined && (!Array.isArray(choice.identitySignatures)
+      || choice.identitySignatures.some(signature => typeof signature !== "string" || !/^[a-f0-9]{64}$/u.test(signature))))
+    || Object.keys(choice).some(key => !["key", "action", "itemIds", "identitySignatures"].includes(key))) conflict("对应关系选择不完整");
   const prior = currentHumanEntityDecisions(shotId);
   if (prior?.token === body.token) {
     const node = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", prior.checkpointId);
     const choices = prior.submittedChoices;
-    if (getShot(shotId)?.episodeId !== episodeId || node?.run_id !== prior.runId || node.status !== "running"
+    if (getShot(shotId)?.episodeId !== episodeId || node?.run_id !== prior.runId || !["running", "attention", "completed"].includes(node.status)
       || !isDeepStrictEqual(body.choices, choices)) conflict("该决定已经保存，当前状态或选择已变化，请刷新查看");
-    return { pipeline: getEpisodePipeline(episodeId), receiptId: prior.id, resumed: true };
+    const resumed = fromJson<DecisionState>(node.state_json, {}).humanIdentityRecovery?.receiptId === prior.id;
+    return { pipeline: getEpisodePipeline(episodeId), receiptId: prior.id, resumed, pending: !resumed };
   }
   const card = getShotIdentityDecision(episodeId, shotId);
   if (!card || card.token !== body.token) conflict("剧情、挂载或检查点已经变化，请刷新对应关系卡片后选择");
@@ -114,6 +137,13 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
     if (items.some(item => !item) || new Set(items.map(item => item!.name)).size !== 1
       || !question.requiredTypes.every(type => items.filter(item => item!.itemType === type).length === 1))
       conflict("只能选择本剧同种类的完整实体，人物面部和造型须属于同一人物");
+    // The menu may gain unrelated assets while a user chooses. Bind only the
+    // actual replacement IDs to what was shown, rather than invalidating the
+    // entire card on every library addition or image approval.
+    if ((choice.action === "replace" || choice.identitySignatures !== undefined)
+      && (choice.identitySignatures?.length !== items.length
+        || items.some((item, index) => item!.identitySignature !== choice.identitySignatures![index])))
+      conflict("所选资产身份已变化，请刷新卡片后重新选择");
     return { kind: question.kind, name: items[0]!.name, quote: question.quote, itemIds: [...choice.itemIds],
       originalName: question.name, originalItemIds: question.currentItemIds, action: choice.action,
       identitySignature: entityIdentitySignature(choice.itemIds) };
@@ -130,8 +160,7 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
   db.exec("SAVEPOINT human_identity_decision");
   try {
     const originalNode = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", card.checkpointId)!;
-    const originalState = fromJson<{ assetDiscovery: { input: AssetDiscoveryInput }; blockedInputSignature?: string }>(originalNode.state_json,
-      {} as { assetDiscovery: { input: AssetDiscoveryInput } });
+    const originalState = fromJson<DecisionState>(identityGate(originalNode)!.state_json, {});
     const shot = getShot(shotId)!;
     const oldSpec = fromJson<Record<string, unknown>>(shot.specJson, {});
     for (const choice of decisions) if (choice.action === "replace") {
@@ -147,8 +176,8 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
       decisions: [...(prior?.decisions ?? []).filter(previous => !decisions.some(choice => choice.kind === previous.kind
         && (choice.quote === previous.quote || choice.originalItemIds.some(id => previous.itemIds.includes(id))))), ...decisions],
       submittedChoices: body.choices,
-      originalInputSignature: originalState.assetDiscovery.input.inputSignature,
-      originalFailureSignature: originalState.blockedInputSignature ?? originalState.assetDiscovery.input.inputSignature };
+      originalInputSignature: originalState.assetDiscovery!.input.inputSignature,
+      originalFailureSignature: originalState.blockedInputSignature ?? originalState.assetDiscovery!.input.inputSignature };
     // Lazy schema belongs to the explicit decision transaction, never a read,
     // boot migration or automatic blanket approval. Retain every prior receipt.
     db.exec("CREATE TABLE IF NOT EXISTS shot_identity_decisions (id TEXT PRIMARY KEY,shot_id TEXT NOT NULL,token TEXT UNIQUE NOT NULL,receipt_json TEXT NOT NULL)");
@@ -158,30 +187,61 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
     updateShot(shotId, { specJson: JSON.stringify({ ...currentSpec, humanEntityDecision: receipt,
       humanEntityDecisionHistory: [...history, ...(oldSpec.humanEntityDecision ? [oldSpec.humanEntityDecision] : [])] }) });
     if (!currentHumanEntityDecisions(shotId)) conflict("身份决定与当前原文或挂载不匹配，未接续任务");
-    resumeEpisodeShotPipeline(episodeId, shotId, { runId: card.runId,
-      checkpointId: card.checkpointId, checkpointUpdatedAt: card.checkpointUpdatedAt }, true);
+    const resumed = reconnectSavedShotIdentityDecision(episodeId, shotId);
+    db.exec("RELEASE human_identity_decision");
+    return { pipeline: getEpisodePipeline(episodeId), receiptId: receipt.id, resumed, pending: !resumed };
+  } catch (error) { db.exec("ROLLBACK TO human_identity_decision; RELEASE human_identity_decision"); throw error; }
+}
+
+/** Durable handoff after an independent asset branch releases its execution
+ * slot. No new decision, image approval or generation budget is inferred. */
+export function reconnectSavedShotIdentityDecision(episodeId: string, shotId: string): boolean {
+  const receipt = currentHumanEntityDecisions(shotId);
+  if (!receipt || getShot(shotId)?.episodeId !== episodeId) return false;
+  const parent = get<{ run_id: string; status: string }>("SELECT run_id,status FROM episode_pipelines WHERE episode_id=?", episodeId);
+  const node = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", receipt.checkpointId);
+  const state = node && fromJson<DecisionState>(node.state_json, {});
+  if (!node || parent?.run_id !== receipt.runId || !["running", "attention"].includes(parent.status)
+    || node.run_id !== receipt.runId || state?.independentAssetPreparation
+    || node.status !== "attention" || fromJson<{ code?: string }>(node.error_json, {}).code !== "ASSET_DISCOVERY_DECISION"
+    || node.active_job_id !== receipt.auditJobId || state?.assetDiscovery?.input.inputSignature !== receipt.originalInputSignature) return false;
+  const audit = getJobExecution(receipt.auditJobId), owner = audit?.request.options?.pipelineOwner as
+    { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (audit?.job.status !== "succeeded" || owner?.pipelineId !== node.parent_pipeline_id || owner.runId !== node.run_id
+    || owner.shotNodeId !== node.id || !state.assetDiscovery.proposal
+    || !mountedEvidenceAuditReceiptMatches(audit.request, state.assetDiscovery.input, state.assetDiscovery.proposal)) return false;
+  db.exec("SAVEPOINT saved_identity_handoff");
+  try {
+    resumeEpisodeShotPipeline(episodeId, shotId, { runId: receipt.runId,
+      checkpointId: receipt.checkpointId, checkpointUpdatedAt: node.updated_at }, true);
     // Start a fresh text-only inventory immediately. Leaving the old partial
     // preparation report in place could otherwise advance to prompt writing
     // before the full original inventory (including new actors) was revisited.
-    const priorInput = originalState.assetDiscovery.input;
-    const purpose = decisions.some(choice => choice.action === "replace") ? "inventory" : priorInput.purpose;
+    const priorInput = state.assetDiscovery.input;
+    const purpose = receipt.submittedChoices.some(choice => choice.action === "replace") ? "inventory" : priorInput.purpose;
     const input = assetDiscoveryInput(shotId, priorInput.trigger, purpose,
       priorInput.formal?.candidate.id, priorInput.formal?.visualAvailable, purpose === "mounted" ? priorInput.mountedTargetIds : undefined);
     const request = assetDiscoveryRequest(input);
     const created = createJob({ capability: "text", targetType: "shot", targetId: shotId,
-      profileId: getJobExecution(card.auditJobId)!.job.profileId,
-      request: { ...request, options: { ...request.options, pipelineOwner: { pipelineId: originalNode.parent_pipeline_id,
-        runId: card.runId, shotNodeId: card.checkpointId } } }, idempotencyKey: `human-identity-inventory:${receipt.id}` });
+      profileId: audit.job.profileId,
+      request: { ...request, options: { ...request.options, pipelineOwner: { pipelineId: node.parent_pipeline_id,
+        runId: receipt.runId, shotNodeId: receipt.checkpointId } } }, idempotencyKey: `human-identity-inventory:${receipt.id}` });
     if (!created.ok) conflict(created.error.message);
-    const resumed = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", card.checkpointId)!;
-    const state = fromJson<Record<string, unknown>>(resumed.state_json, {});
+    const resumed = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", receipt.checkpointId)!;
+    const freshState = fromJson<Record<string, unknown>>(resumed.state_json, {});
     run("UPDATE episode_shot_pipelines SET active_job_id=?,state_json=?,message=?,updated_at=? WHERE id=? AND run_id=?",
-      created.job.id, JSON.stringify({ ...state, activeAction: "asset-discovery", activeTargetId: shotId,
+      created.job.id, JSON.stringify({ ...freshState, activeAction: "asset-discovery", activeTargetId: shotId,
         activeRecoveryKey: undefined, assetDiscovery: { input },
-        humanIdentityRecovery: { receiptId: receipt.id, originalAuditJobId: card.auditJobId,
-          inventoryJobId: created.job.id, previousError: fromJson(originalNode.error_json, null), submittedAt: receipt.decidedAt } }),
-      "身份选择已保存，正在重新完整清点并独立核验；原拒绝、图片审核及生成预算保留", nowIso(), card.checkpointId, card.runId);
-    db.exec("RELEASE human_identity_decision");
-    return { pipeline: getEpisodePipeline(episodeId), receiptId: receipt.id, resumed: true };
-  } catch (error) { db.exec("ROLLBACK TO human_identity_decision; RELEASE human_identity_decision"); throw error; }
+        humanIdentityRecovery: { receiptId: receipt.id, originalAuditJobId: receipt.auditJobId,
+          inventoryJobId: created.job.id, previousError: fromJson(node.error_json, null), submittedAt: receipt.decidedAt } }),
+      "身份选择已保存，正在重新完整清点并独立核验；原拒绝、图片审核及生成预算保留", nowIso(), receipt.checkpointId, receipt.runId);
+    db.exec("RELEASE saved_identity_handoff");
+    return true;
+  } catch (error) {
+    db.exec("ROLLBACK TO saved_identity_handoff; RELEASE saved_identity_handoff");
+    // Persist the explicit answer even if the lane is finishing its last
+    // callback. The scheduler retries the handoff after that slot is released.
+    if ((error as {code?:string}).code === "PIPELINE_CHECKPOINT_BUSY") return false;
+    throw error;
+  }
 }

@@ -22,9 +22,9 @@ export type IdentityDecisionCard = {
   shotId: string; shotCode: string; title: string;
   questions: Array<{ key: string; kind: HumanEntityDecision["kind"]; name: string; quote: string; reason: string;
     currentItemIds: string[]; canConfirm: boolean; previouslyConfirmed: boolean; requiredTypes: string[];
-    assets: Array<{ id: string; name: string; title: string; itemType: string; variant: string; status: string; previewUrl?: string }> }>;
+    assets: Array<{ id: string; name: string; title: string; itemType: string; variant: string; status: string; identitySignature: string; previewUrl?: string }> }>;
 };
-export type IdentityDecisionSubmission = { token: string; choices: Array<{ key: string; action: "confirm" | "replace"; itemIds: string[] }> };
+export type IdentityDecisionSubmission = { token: string; choices: Array<{ key: string; action: "confirm" | "replace"; itemIds: string[]; identitySignatures?: string[] }> };
 
 /** Identity choices remain local to the exact authored story and selected IDs.
  * Adding another required asset or approving an image does not erase a choice. */

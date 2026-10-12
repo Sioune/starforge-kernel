@@ -146,6 +146,7 @@ export type EpisodePipeline = {
     activeJobId: string | null; message: string; progress: number;
     error: { code: string; message: string } | null;
     dependencyWait: { shotId: string; reason: string } | null;
+    identityDecisionPending?: boolean;
     recoveryIssues: Array<{ key: string; status: string; message: string; nextCheckAt?: string }>;
   }>;
   skippedTasks: Array<{
@@ -1106,7 +1107,8 @@ export const api = {
   shotIdentityDecision: (id: string, shotId: string) =>
     call<{ decision: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionCard | null }>("GET", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`),
   resolveShotIdentityDecision: (id: string, shotId: string, body: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionSubmission) =>
-    call<{ pipeline: EpisodePipeline; receiptId: string; resumed: boolean }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`, body),
+    call<{ pipeline: EpisodePipeline; receiptId: string; resumed: boolean; pending?: boolean }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`, body,
+      {signal:AbortSignal.timeout(30_000)}),
   resumeEpisodePipeline: (id: string, config: Partial<Pick<EpisodePipeline["config"],
     "executionMode" | "textProfileId" | "imageProfileId" | "videoProfileId" | "jimengModel">> = {}) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/resume`, config),

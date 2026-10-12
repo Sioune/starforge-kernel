@@ -8,16 +8,18 @@ const dir = mkdtempSync(join(tmpdir(), "starforge-identity-decisions-"));
 process.env.KERNEL_DATA_DIR = dir;
 const { db, all, get, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, getShot, updateShot } = await import("../domain.ts");
-const { createAssetItem, getAssetItem } = await import("../assets/asset-items.ts");
+const { createAssetItem, getAssetItem, approveAssetDesignBrief } = await import("../assets/asset-items.ts");
 const { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } = await import("../assets/shot-refs.ts");
 const { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput } = await import("../assets/runtime-asset-discovery.ts");
 const { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches } = await import("../assets/mounted-evidence-audit.ts");
-const { currentHumanEntityDecisions } = await import("../assets/human-entity-decisions.ts");
+const { currentHumanEntityDecisions, entityIdentitySignature } = await import("../assets/human-entity-decisions.ts");
 const { mountedPropIntroductionApproved } = await import("../assets/mounted-story-evidence.ts");
 const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
 const { createJob } = await import("../engine/runner.ts");
-const { startEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, tickEpisodePipelines } = await import("./episode-pipeline.ts");
-const { getShotIdentityDecision, resolveShotIdentityDecision } = await import("./identity-decisions.ts");
+const { startEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, tickEpisodePipelines, inspectAssetPreparationRecovery } = await import("./episode-pipeline.ts");
+const { assetPreparationInputVersion } = await import("./asset-preparation-policy.ts");
+const { planRecoveryIssue } = await import("./recovery-policy.ts");
+const { getShotIdentityDecision, resolveShotIdentityDecision, reconnectSavedShotIdentityDecision } = await import("./identity-decisions.ts");
 const { api } = await import("../api.ts");
 seedProfilesIfEmpty();
 const fetchBefore = globalThis.fetch;
@@ -72,7 +74,8 @@ function fixture() {
 }
 function submission(f: ReturnType<typeof fixture>) {
   const card = getShotIdentityDecision(f.episode.id, f.shot.id)!; assert.ok(card);
-  return { token: card.token, choices: card.questions.map(question => ({ key: question.key, action: "confirm" as const, itemIds: question.currentItemIds })) };
+  return { token: card.token, choices: card.questions.map(question => ({ key: question.key, action: "confirm" as const, itemIds: question.currentItemIds,
+    identitySignatures: question.currentItemIds.map(id=>question.assets.find(item=>item.id===id)!.identitySignature) })) };
 }
 async function step() {
   await tickEpisodePipelines("http://identity-test.local");
@@ -81,6 +84,91 @@ async function step() {
   assert.ok(getPipelineExecutionSnapshot().lanes.every(l => !l.active));
 }
 const child = (f: ReturnType<typeof fixture>) => get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.nodeId)!;
+
+test("后台进度、图片就绪及新增无关资产不使已选对应卡片过期", () => {
+  const f=fixture(), body=submission(f);
+  run("UPDATE episode_shot_pipelines SET updated_at='2026-10-12T06:00:00.000Z',message='独立进度更新' WHERE id=?",f.nodeId);
+  run("UPDATE asset_items SET status='generated' WHERE id=?",f.cloth.id);
+  createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"OTHER",entityName:"新出现的无关物件",itemType:"prop-master",title:"独立新资产"});
+  assert.equal(getShotIdentityDecision(f.episode.id,f.shot.id)!.token,body.token);
+  assert.equal(resolveShotIdentityDecision(f.episode.id,f.shot.id,body).resumed,true);
+});
+
+test("替换菜单的所选实体身份改变仍拒绝旧选择，不受无关资产进度影响", () => {
+  const f=fixture();
+  const alt=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"ALT_SIG",entityName:"旧证包布",itemType:"prop-master",title:"替换旧布"});
+  const body=submission(f);
+  (body.choices[1] as any)={...body.choices[1],action:"replace",itemIds:[alt.id],identitySignatures:[entityIdentitySignature([alt.id])]};
+  run("UPDATE asset_items SET variant='另一个身份版本' WHERE id=?",alt.id);
+  assert.equal(getShotIdentityDecision(f.episode.id,f.shot.id)!.token,body.token);
+  const before=[rows("jobs"),rows("shots"),rows("shot_asset_refs")];
+  assert.throws(()=>resolveShotIdentityDecision(f.episode.id,f.shot.id,body),/所选资产身份已变化/);
+  assert.deepEqual([rows("jobs"),rows("shots"),rows("shot_asset_refs")],before);
+});
+
+test("独立资产占用执行位时可保存身份决定，原任务不被替换，结束后调度自动且仅接续一次", async () => {
+  const f=fixture();approveAssetDesignBrief(f.shelf.id,{prompt:"沿用本镜暗格书架原形制，不改变可见剧情"});
+  const body=submission(f);
+  const image=createJob({capability:"image",targetType:"asset-item",targetId:f.shelf.id,profileId:"image-codex-local",request:{prompt:"原独立资产任务"}});
+  assert.ok(image.ok,JSON.stringify(image));
+  const branch={itemId:f.shelf.id,startedAt:"2026-10-12T05:00:00.000Z",suspended:{stage:"prepare-assets",activeJobId:f.auditId,
+    activeAction:f.state.activeAction,activeTargetId:f.shot.id,assetDiscovery:f.state.assetDiscovery,
+    error:{code:"ASSET_DISCOVERY_DECISION",message:"原身份否决"},message:"原检查点"}};
+  run("UPDATE episode_pipelines SET status='running' WHERE id=?",f.parent.id);
+  run("UPDATE episode_shot_pipelines SET status='running',error_json=NULL,active_job_id=?,state_json=?,updated_at=? WHERE id=?",image.job.id,
+    toJson({...f.state,activeAction:"asset-image",activeTargetId:f.shelf.id,assetDiscovery:undefined,independentAssetPreparation:branch}),"2026-10-12T06:00:00.000Z",f.nodeId);
+  const before=child(f), jobs=rows("jobs");
+  assert.equal(getShotIdentityDecision(f.episode.id,f.shot.id)!.token,body.token);
+  const result=resolveShotIdentityDecision(f.episode.id,f.shot.id,body);
+  assert.equal(result.resumed,false); assert.equal(result.pending,true);
+  assert.deepEqual(child(f),before); assert.deepEqual(rows("jobs"),jobs);
+  assert.equal(resolveShotIdentityDecision(f.episode.id,f.shot.id,body).receiptId,result.receiptId);
+  assert.equal(reconnectSavedShotIdentityDecision(f.episode.id,f.shot.id),false);
+  run("UPDATE jobs SET status='succeeded' WHERE id=?",image.job.id);
+  run("UPDATE episode_shot_pipelines SET status='attention',error_json=?,active_job_id=?,state_json=?,updated_at=? WHERE id=?",
+    toJson(branch.suspended.error),f.auditId,toJson(f.state),"2026-10-12T06:01:00.000Z",f.nodeId);
+  await step();
+  const next=child(f), recovered=JSON.parse(next.state_json);
+  assert.equal(next.status,"running");assert.notEqual(next.active_job_id,f.auditId);
+  assert.equal(recovered.humanIdentityRecovery.receiptId,result.receiptId);
+  assert.equal(recovered.humanIdentityRecovery.originalAuditJobId,f.auditId);
+  assert.deepEqual(recovered.assetGenerationAttempts,f.state.assetGenerationAttempts);
+  assert.equal(rows("jobs").length,jobs.length+1);
+  await step();assert.equal(rows("jobs").length,jobs.length+1);
+  assert.equal(rows("jobs").filter(j=>["image","video"].includes(String(j.capability))).length,1);
+});
+
+test("暂存身份决定不会解除整集暂停、取消或跨轮检查点", () => {
+  for(const status of ["paused","cancelled"]){
+    const f=fixture(), body=submission(f);resolveShotIdentityDecision(f.episode.id,f.shot.id,body);
+    run("UPDATE episode_shot_pipelines SET status='attention',active_job_id=?,state_json=?,error_json=? WHERE id=?",
+      f.auditId,toJson(f.state),toJson({code:"ASSET_DISCOVERY_DECISION",message:"原否决"}),f.nodeId);
+    run("UPDATE episode_pipelines SET status=? WHERE id=?",status,f.parent.id);
+    const before=[rows("jobs"),rows("episode_pipelines"),rows("episode_shot_pipelines")];
+    assert.equal(reconnectSavedShotIdentityDecision(f.episode.id,f.shot.id),false);
+    assert.deepEqual([rows("jobs"),rows("episode_pipelines"),rows("episode_shot_pipelines")],before);
+  }
+});
+
+for(const terminal of [false,true])test(`独立资产恢复遵循最新失败证据，旧轮询不能重接已中断原图：${terminal}`,async()=>{
+  const f=fixture();
+  run("UPDATE asset_items SET created_at='2099-01-01T00:00:00.000Z' WHERE id=?",f.shelf.id);
+  const key=`prepare-assets:asset-image:${f.shelf.id}`;
+  const issue=planRecoveryIssue({key,runId:f.parent.runId,inputVersion:"original-image-receipt",code:"CODEX_IMAGE_RECOVERY_PENDING",message:"旧等待回收"});
+  issue.nextCheckAt="2000-01-01T00:00:00.000Z";
+  const state={...f.state,recoveryIssues:{...f.state.recoveryIssues,[key]:issue},assetPreparationFailures:{[f.shelf.id]:{
+    inputVersion:assetPreparationInputVersion(getAssetItem(f.shelf.id)!),failedAt:"2026-10-12T00:00:00.000Z",
+    code:terminal?"CODEX_IMAGE_ORIGINAL_INTERRUPTED":issue.code,message:"原线程当前证据",jobId:null,action:"asset-image",recoveryKey:key}}};
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?",toJson(state),f.nodeId);
+  const plan=inspectAssetPreparationRecovery(f.episode.id).find(row=>row.checkpointId===f.nodeId)?.plan;
+  assert.equal(Boolean(plan),!terminal);
+  if(terminal){
+    const before=child(f),jobs=rows("jobs");
+    for(let i=0;i<3;i++)await step();
+    assert.deepEqual(child(f),before);assert.deepEqual(rows("jobs"),jobs);
+    assert.equal(getShotIdentityDecision(f.episode.id,f.shot.id)!.questions.length,2);
+  }
+});
 
 test("原否决结构化为两项准确问题：已通过的书架不再询问，GET不建任务不改业务", async () => {
   const f = fixture(), before = rows("jobs"), refs = rows("shot_asset_refs"), nodes = rows("episode_shot_pipelines");
@@ -145,7 +233,7 @@ test(`过期、非法或未决定请求拒绝且无新增写入：${kind}`, () =
 test("换选正确物件只替换本镜引用，保留原资产及他镜引用，未批准候选仍需原图片审核", () => {
   const f = fixture(); addShotAssetRef({ shotId: f.sibling.id, itemId: f.cloth.id });
   const alt = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "WRAP", entityName: "包裹旧证的布", itemType: "prop-master", title: "证物旧布" });
-  const body = submission(f); (body.choices[1] as any) = { ...body.choices[1], action: "replace", itemIds: [alt.id] };
+  const body = submission(f); (body.choices[1] as any) = { ...body.choices[1], action: "replace", itemIds: [alt.id], identitySignatures:[entityIdentitySignature([alt.id])] };
   resolveShotIdentityDecision(f.episode.id, f.shot.id, body);
   assert.ok(!listShotAssetRefs(f.shot.id).some(r => r.itemId === f.cloth.id)); assert.ok(listShotAssetRefs(f.shot.id).some(r => r.itemId === alt.id));
   assert.ok(listShotAssetRefs(f.sibling.id).some(r => r.itemId === f.cloth.id)); assert.equal(getAssetItem(f.cloth.id)!.status, "draft");
@@ -163,7 +251,7 @@ test("局部挂载核验中的换选转为完整清点，不保留已撤挂的�
   run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson({ ...f.state, assetDiscovery: { input, proposal, proposalJobId: "original-scoped-analysis" } }), f.nodeId);
   const alt = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "LOCAL", entityName: "正确旧布", itemType: "prop-master", title: "正确旧布" });
   const card = getShotIdentityDecision(f.episode.id, f.shot.id)!; assert.ok(card);
-  resolveShotIdentityDecision(f.episode.id, f.shot.id, { token: card.token, choices: [{ key: card.questions[0].key, action: "replace", itemIds: [alt.id] }] });
+  resolveShotIdentityDecision(f.episode.id, f.shot.id, { token: card.token, choices: [{ key: card.questions[0].key, action: "replace", itemIds: [alt.id], identitySignatures:[entityIdentitySignature([alt.id])] }] });
   const state = JSON.parse(child(f).state_json);
   assert.equal(state.assetDiscovery.input.purpose, "inventory"); assert.equal(state.assetDiscovery.input.mountedTargetIds, undefined);
   assert.ok(!state.assetDiscovery.input.mounted.some((item: any) => item.itemId === f.cloth.id));
@@ -189,7 +277,7 @@ for (const outcome of [true, false]) test(`真实调度接回原节点，新独�
   else { assert.equal(node.status, "attention"); assert.equal(getShotIdentityDecision(f.episode.id, f.shot.id)!.questions.length, 1);
     const count = rows("jobs").length; await step(); assert.equal(rows("jobs").length, count); assert.equal(mountedPropIntroductionApproved(f.shot.id, f.cloth.id), false); }
   assert.deepEqual(state.retryAttempts, f.state.retryAttempts); assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.auditId), old);
-  assert.equal(getAssetItem(f.cloth.id)!.status, "draft"); assert.equal(rows("jobs").filter(j => ["image", "video"].includes(String(j.capability))).length, 0);
+  assert.equal(getAssetItem(f.cloth.id)!.status, "draft"); assert.equal(rows("jobs").filter(j => j.drama_id===f.drama.id && ["image", "video"].includes(String(j.capability))).length, 0);
 });
 
 test("新挂载独立角色和图片准备进度不会擦除决定，改原文或选中实体身份立即失效", () => {
@@ -221,7 +309,7 @@ test("新冲突不能重复确认原决定；换选后保留另一项已确认�
   assert.throws(() => resolveShotIdentityDecision(f.episode.id, f.shot.id, { token: card.token, choices: [{ key: card.questions[0].key, action: "confirm", itemIds: [f.cloth.id] }] }));
   const alt = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "REAL", entityName: "旧证包布", itemType: "prop-master", title: "正确版本" });
   const fresh = getShotIdentityDecision(f.episode.id, f.shot.id)!;
-  const body = { token: fresh.token, choices: [{ key: fresh.questions[0].key, action: "replace" as const, itemIds: [alt.id] }] };
+  const body = { token: fresh.token, choices: [{ key: fresh.questions[0].key, action: "replace" as const, itemIds: [alt.id], identitySignatures:[entityIdentitySignature([alt.id])] }] };
   resolveShotIdentityDecision(f.episode.id, f.shot.id, body);
   assert.deepEqual(currentHumanEntityDecisions(f.shot.id)!.decisions.map(choice => choice.name).sort(), ["旧证包布", "苏靖书房"].sort());
   const jobs = rows("jobs"); resolveShotIdentityDecision(f.episode.id, f.shot.id, body); assert.deepEqual(rows("jobs"), jobs);

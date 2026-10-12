@@ -826,7 +826,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, shots: episodeShots
             <span className="mono">{Math.round(pipeline.progress * 100)}%</span>
           </div>
           <p>{pipeline.message}</p>
-          {pipeline.shotCheckpoints?.filter(node => node.status === "attention" && node.error?.code === "ASSET_DISCOVERY_DECISION")
+          {pipeline.shotCheckpoints?.filter(node => node.identityDecisionPending || (node.status === "attention" && node.error?.code === "ASSET_DISCOVERY_DECISION"))
             .map(node => <IdentityDecisionCard key={node.id} episodeId={episodeId} shotId={node.shotId}
               refreshKey={node.updatedAt} onChanged={() => { pipelineResult.reload(); onChanged(); }} />)}
           {Boolean(pipeline.shotCheckpoints?.length) && <details className="pipeline-resume-audit">

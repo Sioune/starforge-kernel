@@ -3358,7 +3358,10 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
     const block=state.assetPreparationFailures?.[item.id];
     if(block && !block.recoveredAt && block.inputVersion===assetPreparationInputVersion(item)) {
       const issue=block.recoveryKey?state.recoveryIssues?.[block.recoveryKey]:undefined;
-      if(!issue || issue.category!=="technical" || !recoveryDue(issue,row.run_id))return false;
+      // A past polling issue cannot authorize another turn after the original
+      // receipt becomes terminal. Wait for actual new candidate/input evidence.
+      if(!freshAssetCandidateAfter(item,block.failedAt)
+        && (!issue || issue.code!==block.code || issue.category!=="technical" || !recoveryDue(issue,row.run_id)))return false;
     }
     const issue=propAssetPreparationIssue(item.id,new Set([shot.id]));
     if(issue && issue.code!=="PROP_STORY_INTRODUCTION_UNCONFIRMED")return false;
@@ -3425,6 +3428,17 @@ async function reconnectAssetPreparationBranches(yieldIfBusy:()=>Promise<void>|u
         detail:{action:plan.kind,sourceJobId:plan.sourceJobId,previousError:error,
           paidAttempts:assetGenerationJobs(plan.item.id,parent.id,row.run_id).length,paidLimit:MAX_ASSET_GENERATIONS_PER_RUN,result:"started"}});
     }
+  }
+}
+
+async function reconnectSavedIdentityDecisions(yieldIfBusy:()=>Promise<void>|undefined) {
+  const nodes=all<{episode_id:string;scope_shot_id:string}>(`SELECT episode_id,scope_shot_id FROM episode_shot_pipelines
+    WHERE status='attention' AND json_extract(error_json,'$.code')='ASSET_DISCOVERY_DECISION'`);
+  if(!nodes.length)return;
+  const { reconnectSavedShotIdentityDecision }=await import("./identity-decisions.ts");
+  for(const node of nodes){
+    await yieldIfBusy();
+    reconnectSavedShotIdentityDecision(node.episode_id,node.scope_shot_id);
   }
 }
 
@@ -6533,6 +6547,8 @@ export function getEpisodePipeline(episodeId: string, summary = false) {
       message: child.message, progress: child.progress, updatedAt: child.updated_at,
       error: fromJson<{ code: string; message: string } | null>(child.error_json, null),
       dependencyWait: pipelineState(child).dependencyWait ?? null,
+      identityDecisionPending: fromJson<{code?:string}>(child.error_json,{}).code==="ASSET_DISCOVERY_DECISION"
+        || pipelineState(child).independentAssetPreparation?.suspended.error.code==="ASSET_DISCOVERY_DECISION",
       recoveryIssues: Object.values(pipelineState(child).recoveryIssues ?? {}).filter((issue) => issue.status !== "resolved"),
     })),
     skippedTasks: Object.values(state.skippedTasks ?? {}).sort((a, b) => a.skippedAt.localeCompare(b.skippedAt)),
@@ -7428,6 +7444,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   await reconnectStrategyContext(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
+  await reconnectSavedIdentityDecisions(yieldIfBusy);
   await reconnectAssetPreparationBranches(yieldIfBusy);
   await reconnectFailedVideoKeyframes(yieldIfBusy);
   await reconcileScopedDependencyResolutions(yieldIfBusy);
