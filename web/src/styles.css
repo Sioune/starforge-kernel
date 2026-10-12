@@ -1916,6 +1916,14 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
   transition: opacity 400ms ease;
 }
 .assembly-character-label.is-leaving { opacity: 0; }
+.assembly-character-label.is-ancient { display: block; padding: 0; border-radius: 0; animation: none; transition: none; }
+.ancient-character-card { display: block; width: 100%; height: auto; overflow: visible; }
+.assembly-ancient-style-samples { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.assembly-ancient-style-sample { display: grid; gap: 8px; min-width: 0; padding: 12px; border: 1px solid #ffffff14; border-radius: 8px; }
+.assembly-ancient-style-art { display: flex; align-items: center; justify-content: center; min-height: 110px; padding: 14px; background: #302e2a; border-radius: 4px; }
+.assembly-ancient-style-art .ancient-character-card { max-width: 260px; max-height: 150px; }
+.assembly-ancient-style-sample small { color: var(--muted); }
+@media (max-width: 600px) { .assembly-ancient-style-samples { grid-template-columns: 1fr; } }
 .assembly-character-label strong { font-size: 1.35em; font-weight: 700; line-height: 1.15; }
 .assembly-character-label span { font-size: 1em; line-height: 1.2; opacity: 0.94; }
 

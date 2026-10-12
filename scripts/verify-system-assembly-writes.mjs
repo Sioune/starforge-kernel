@@ -15,6 +15,7 @@ const arg = name => { const i = process.argv.indexOf(name); return i < 0 ? undef
 const root = resolve(import.meta.dirname, "..");
 const cases = ["timeline-save", "subtitle-save", "old-read-after-save", "label-save", "label-ensure", "label-apply",
   "label-generic-ensure", "label-generic-add-edit-delete", "label-apply-unsaved",
+  "label-ancient-paper", "label-ancient-gold",
   "subtitle-autosave-changed", "subtitle-real-render", "recap-coalescing", "recap-failure-leave", "save-route-switch"];
 const isolated = value => {
   const full = resolve(value), local = relative(resolve(tmpdir()), full);
@@ -47,8 +48,9 @@ if (arg("--child")) {
       "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", video], { timeoutMs: 30000 });
     const fixtures = {};
     for (const name of [...cases, "protected-control"]) {
-      const firstName = name.startsWith("label-generic") ? "苏昭宁" : "林见星";
-      const secondName = name.startsWith("label-generic") ? "谢沉渊" : "祁野";
+      const costume = name.startsWith("label-generic") || name.startsWith("label-ancient");
+      const firstName = costume ? "苏昭宁" : "林见星";
+      const secondName = costume ? "谢沉渊" : "祁野";
       const drama = createDrama({ title: `真实后端页面隔离 ${name}`, enginePreferences: { automationMode: "codex" } });
       const episode = createEpisode({ dramaId: drama.id, code: "TEST", title: name });
       const shot = createShot({ episodeId: episode.id, code: "SH001", title: "纯本地测试", durationMs: 2000,
@@ -77,7 +79,7 @@ if (arg("--child")) {
       ticking = true;
       try {
         const fixtures = JSON.parse(readFileSync(join(directory, "fixture.json"), "utf8"));
-        assert(["subtitle-real-render", "label-generic-ensure"].some(name => fixtures[name].assemblyId === message.assemblyId));
+        assert(["subtitle-real-render", "label-generic-ensure", "label-ancient-paper", "label-ancient-gold"].some(name => fixtures[name].assemblyId === message.assemblyId));
         assert.deepEqual(db.prepare("SELECT assembly_id FROM assembly_subtitle_tracks WHERE status IN ('queued','running')").all().map(row => row.assembly_id), [message.assemblyId]);
         const { tickAssemblySubtitleRender } = await import("../src/assembly/subtitles.ts");
         const result = await tickAssemblySubtitleRender(); process.send?.({ tickSubtitles: true, result });
@@ -290,6 +292,37 @@ if (arg("--child")) {
       await c.wait(async () => (await c.read("/subtitles")).track.cues.find(x => x.kind === "dialogue")?.text === "未保存的对白修改", "Dialogue draft and label both saved");
       assert((await c.read("/subtitles")).track.cues.some(x => x.kind === "character" && x.text === "最新职务待保存"));
     });
+    for (const [name, title, styleId] of [["label-ancient-paper", "宣纸墨韵", "ink-scroll"], ["label-ancient-gold", "墨金诏令", "imperial-gold"]]) {
+      await runCase(name, async c => {
+        c.allow("POST", "/character-labels"); c.allow("POST", "/subtitles/sync-character-labels");
+        await c.page.locator('.assembly-character-label-row input[type="checkbox"]').check(); await c.label().fill("镇国侯嫡女");
+        await c.button("整组使用" + title).click();
+        assert.equal(await c.page.locator('.assembly-character-label-row select').first().inputValue(), styleId);
+        await c.button("应用到字幕").click();
+        await c.page.getByText("已把 1 条人物标注写入字幕轨，重新生成字幕版成片即可看到。", { exact: true }).waitFor();
+        assert.equal((await c.read("/character-labels")).labels[0].styleId, styleId);
+        const video = c.page.locator('.assembly-video-stage video');
+        await video.evaluate(element => { element.pause(); element.currentTime = 1; });
+        await c.wait(async () => await c.page.locator('.assembly-character-label.is-ancient svg').count() === 1, "Ancient live preview appears");
+        await c.page.locator('.assembly-ancient-style-samples').screenshot({ path: join(output, name + '-samples.png') });
+        await c.page.locator('.assembly-video-stage').screenshot({ path: join(output, name + '-player.png') });
+        const polygons = c.page.locator('.assembly-character-label.is-ancient polygon');
+        const held = await polygons.first().getAttribute('opacity'); await delay(100);
+        assert.equal(await polygons.first().getAttribute('opacity'), held, "Paused card animation must stop");
+        await video.evaluate(element => { element.currentTime = 0; });
+        await c.wait(async () => await c.page.locator('.assembly-character-label.is-ancient').count() === 0, "Before cue start no premature nameplate");
+        c.allow("POST", "/subtitles/render"); c.allow("PATCH", "/subtitles"); await c.button("生成字幕版成片").click();
+        await c.page.getByText("字幕版成片已提交成功，正在后台烧录，可离开本页继续其他工作。", { exact: true }).waitFor();
+        const done = new Promise((ok, fail) => { const timer = setTimeout(() => fail(new Error("Ancient native render timed out")), 30000);
+          const receive = message => { if (!message.tickSubtitles) return; clearTimeout(timer); server.off("message", receive);
+            if (message.error) fail(new Error(message.error)); else ok(message.result); }; server.on("message", receive); });
+        server.send({ tickSubtitles: true, assemblyId: c.fixture.assemblyId }); await done;
+        await c.wait(async () => (await c.read("/subtitles")).track.status === "succeeded", "Ancient nameplate rendered by native queue");
+        const row = db.prepare("SELECT output_path,ass_path FROM assembly_subtitle_tracks WHERE assembly_id=?").get(c.fixture.assemblyId);
+        assert(statSync(row.output_path).size > 1000); assert.match(readFileSync(row.ass_path, "utf8"), /\\p1/u);
+        assert(readFileSync(row.ass_path, "utf8").includes("Character-" + styleId));
+      });
+    }
     await runCase("subtitle-autosave-changed", async c => {
       c.allow("PATCH", "/subtitles"); c.hold("PATCH", "/subtitles", "autosave"); await c.cue().fill("旧提交字幕"); await c.button("生成字幕版成片").click();
       await c.committed("autosave"); await c.cue().fill("最新草稿字幕"); await c.release("autosave");

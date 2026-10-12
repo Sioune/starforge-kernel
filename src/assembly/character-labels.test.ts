@@ -215,3 +215,30 @@ test("极短首次镜头不消耗名片，后续出场补上；480P长职务换�
   assert.match(line, /\\fs26/u, "480P名片应按画幅缩放姓名字号");
   assert(line.split("\\N").length >= 3, "长职务应该换行，不越出画面");
 });
+
+test("古装项目新增默认宣纸，旧样式保留，并可切换保存墨金", () => {
+  drama("dra_ancient");
+  db.prepare("UPDATE dramas SET production_contract_json=? WHERE id=?").run('{"genre":"真人古装权谋剧"}', "dra_ancient");
+  asset("ait_ancient", "dra_ancient", "苏昭宁", { 职务: "镇国侯嫡女" });
+  const seeded = ensureCharacterLabels("dra_ancient"); assert(seeded.ok);
+  assert.equal(seeded.labels[0]!.styleId, "ink-scroll");
+  const selected = upsertCharacterLabel("dra_ancient", { id: seeded.labels[0]!.id, styleId: "imperial-gold" }); assert(selected.ok);
+  assert.equal(selected.label.styleId, "imperial-gold");
+  assert.equal(ensureCharacterLabels("dra_ancient").labels![0]!.styleId, "imperial-gold");
+});
+
+test("两款古装样式输出原生矢量边框、专用字体、展开与淡出，旧科技样式仍保留", () => {
+  for (const styleId of ["ink-scroll", "imperial-gold"] as const) {
+    const label = listCharacterLabels("dra_cl").find(l => l.characterName === "林见星")!;
+    upsertCharacterLabel("dra_cl", { id: label.id, styleId, anchor: "top-left" });
+    const result = syncCharacterLabelCues("asm_cl2"); assert(result.ok);
+    assert.equal(result.track.cues.find(c => c.kind === "character" && c.speaker === "林见星")!.styleId, styleId);
+    const {ass_path} = db.prepare("SELECT ass_path FROM assembly_subtitle_tracks WHERE assembly_id='asm_cl2'").get() as {ass_path:string};
+    const ass = readFileSync(ass_path, "utf8");
+    assert.match(ass, /Style: Character-tech-cyan/u);
+    assert.match(ass, /\\p1/u); assert.match(ass, /\\t\(0,400,\\clip/u); assert.match(ass, /\\fad\(400,400\)/u);
+    assert.match(ass, /\\fnSimSun/u);
+    if (styleId === "ink-scroll") assert.match(ass, /\\fnKaiTi/u);
+    assert(ass.split("\n").filter(line => line.startsWith("Dialogue:") && line.includes(`Character-${styleId}`)).length > 3);
+  }
+});

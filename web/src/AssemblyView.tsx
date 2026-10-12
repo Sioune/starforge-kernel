@@ -10,6 +10,8 @@ import { hasAssemblyQcReport } from "../../src/shared/assembly-qc.ts";
 import { resolveAssemblyAdviceClip, resolveAssemblyAdviceTrim } from "../../src/shared/assembly-advice.ts";
 import { RECAP_TEMPLATES, recapTemplate, type RecapTemplateId } from "../../src/shared/recap-template.ts";
 import { DEFAULT_BGM_VOLUME_DB } from "../../src/shared/bgm-volume.ts";
+import { ANCIENT_CHARACTER_STYLE_IDS, ANCIENT_CHARACTER_THEMES, ancientCharacterCard, isAncientCharacterStyle } from "../../src/shared/character-label-style.ts";
+import { CharacterLabelCard, LiveCharacterLabelCard } from "./CharacterLabelCard.tsx";
 
 function statusLabel(status: string): string {
   return {
@@ -564,6 +566,11 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     labelDraftRevision.current++; labelDirtyRef.current = true;
     setCharacterLabels((current) => current.map((label) => (label.id === id ? { ...label, ...patch } : label)));
   };
+  const applyAncientLabelStyle = (styleId: CharacterLabel["styleId"]) => {
+    labelDraftRevision.current++; labelDirtyRef.current = true;
+    setCharacterLabels(current => current.map(label => ({ ...label, styleId })));
+    setLabelFeedback({ kind: "success", text: "已为本剧人物统一选择样式，点“应用到字幕”保存并更新当前集。" });
+  };
 
   const persistCharacterLabels = async () => {
     const names = characterLabels.map(label => label.characterName.trim());
@@ -771,8 +778,8 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   // 人物标注按九宫格定位与专用样式单独预览；多留一个淡出时长，让离开时也能看到渐隐。
   const activeCharacterCues = subtitle && subtitlePreviewEnabled
     ? subtitleCues.filter((cue) => cue.kind === "character" && cue.speaker.trim()
-        && previewTimelineMs >= cue.startMs - (cue.fadeMs ?? 400)
-        && previewTimelineMs < cue.endMs + (cue.fadeMs ?? 400))
+        && previewTimelineMs >= cue.startMs - (isAncientCharacterStyle(cue.styleId) ? 0 : (cue.fadeMs ?? 400))
+        && previewTimelineMs < cue.endMs + (isAncientCharacterStyle(cue.styleId) ? 0 : (cue.fadeMs ?? 400)))
     : [];
   useEffect(() => {
     setCutSelection(null);
@@ -1566,6 +1573,16 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                   }}
                 />
                 {subtitlePreviewEnabled && subtitle && activeCharacterCues.map((cue) => {
+                  if (isAncientCharacterStyle(cue.styleId)) {
+                    const width = assembly.canvas.width, height = assembly.canvas.height;
+                    const layout = ancientCharacterCard(cue.styleId, cue.speaker, cue.text, width, height);
+                    return <div key={cue.id} className={`assembly-character-label is-ancient anchor-${cue.anchor ?? "bottom-left"}`}
+                      style={{ width: `${layout.width / width * 100}%` }}>
+                      <LiveCharacterLabelCard styleId={cue.styleId} name={cue.speaker} subtitle={cue.text} canvasWidth={width} canvasHeight={height}
+                        video={videoRef.current} timelineStartMs={clipTimelineStartMs(clips, selectedIndex)} sourceInMs={selected?.sourceInMs ?? 0} speed={selected ? clipSpeed(selected) : 1}
+                        timeMs={previewTimelineMs} startMs={cue.startMs} endMs={cue.endMs} fadeMs={cue.fadeMs ?? 400} />
+                    </div>;
+                  }
                   const leaving = previewTimelineMs >= cue.endMs;
                   return (
                     <div
@@ -2155,6 +2172,18 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                 </div>
               </div>
               <small className="assembly-character-label-help">名片按分镜定位，可在下方字幕列表调整起止时间。请在下载480P待超分正片前应用并重新生成；已回传720P正片的最终拼接沿用其画面。</small>
+              <div className="assembly-ancient-style-samples">
+                {ANCIENT_CHARACTER_STYLE_IDS.map(styleId => {
+                  const sample = characterLabels.find(label => label.enabled) ?? characterLabels[0];
+                  return <div key={styleId} className="assembly-ancient-style-sample">
+                    <strong>{ANCIENT_CHARACTER_THEMES[styleId].label}</strong>
+                    <div className="assembly-ancient-style-art"><CharacterLabelCard styleId={styleId} name={sample?.characterName || "人物姓名"}
+                      subtitle={sample?.subtitle || (sample ? "" : "职务或身份")} canvasWidth={832} canvasHeight={1112} /></div>
+                    <small>{ANCIENT_CHARACTER_THEMES[styleId].description}</small>
+                    <button disabled={labelBusy !== "" || characterLabels.length === 0} onClick={() => applyAncientLabelStyle(styleId)}>整组使用{ANCIENT_CHARACTER_THEMES[styleId].label}</button>
+                  </div>;
+                })}
+              </div>
               {labelAddOpen && <div className="assembly-character-label-add">
                 <input aria-label="新增人物姓名" placeholder="姓名（与分镜中的人物名称一致）" maxLength={40} value={labelNewName} disabled={labelBusy !== ""} onChange={e => setLabelNewName(e.target.value)} />
                 <input aria-label="新增人物职务" placeholder="职务或一句话简介（可留空）" maxLength={60} value={labelNewSubtitle} disabled={labelBusy !== ""} onChange={e => setLabelNewSubtitle(e.target.value)} />
@@ -2181,6 +2210,8 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                         <option value="clean-white">简约白字</option>
                         <option value="gold-title">金边标题</option>
                         <option value="tech-cyan">科技青</option>
+                        <option value="ink-scroll">宣纸墨韵</option>
+                        <option value="imperial-gold">墨金诏令</option>
                       </select>
                       <select aria-label={`${label.characterName}的名片位置`} value={label.anchor} onChange={(e) => patchCharacterLabel(label.id, { anchor: e.target.value as CharacterLabel["anchor"] })}>
                         <option value="bottom-left">左下</option>

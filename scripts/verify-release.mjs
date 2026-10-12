@@ -121,6 +121,7 @@ run(process.execPath, [
   "src/shared/automation-mode.test.ts",
   "src/shared/pipeline-mode.test.ts",
   "src/shared/assembly-advice.test.ts",
+  "src/shared/character-label-style.test.ts",
   "src/shots/style-guard.test.ts",
   "src/shots/scene-continuity.test.ts",
   "src/shots/scene-background.test.ts",

@@ -15,6 +15,7 @@ import { CHARACTER_LABEL_STYLE_IDS, listCharacterLabels, type CharacterLabelAnch
 import { assemblyDeliveryMode, acceptedUpscaleUpload, receiptFileCurrent, writeUpscaleState, readUpscaleState, upscaleUploadFeature, type UpscaleReceipt } from "./upscale-state.ts";
 import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { subtitleCanvasScale } from "./subtitle-layout.ts";
+import { ANCIENT_CHARACTER_THEMES, ancientCharacterCard, ancientCharacterPhase, isAncientCharacterStyle } from "../shared/character-label-style.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
@@ -348,6 +349,8 @@ const CHARACTER_LABEL_ASS_STYLES: Record<CharacterLabelStyleId, {
   "clean-white": { fontSize: 44, nameSize: 46, subSize: 32, primary: "#FFFFFF", outline: "#0A0A0A", back: "&H80000000", borderStyle: 1, outlineWidth: 3, shadow: 1 },
   "gold-title": { fontSize: 44, nameSize: 50, subSize: 30, primary: "#F2D18C", outline: "#3B2A12", back: "&H80000000", borderStyle: 1, outlineWidth: 3, shadow: 1 },
   "tech-cyan": { fontSize: 44, nameSize: 46, subSize: 30, primary: "#9CEBFF", outline: "#06242E", back: "&H70000000", borderStyle: 3, outlineWidth: 6, shadow: 0 },
+  "ink-scroll": { fontSize: 44, nameSize: 52, subSize: 30, primary: "#28231F", outline: "#F1E3C8", back: "&HFF000000", borderStyle: 1, outlineWidth: 0, shadow: 0 },
+  "imperial-gold": { fontSize: 44, nameSize: 50, subSize: 30, primary: "#F0D59A", outline: "#191B1C", back: "&HFF000000", borderStyle: 1, outlineWidth: 0, shadow: 0 },
 };
 
 const CHARACTER_ANCHOR_ALIGN: Record<CharacterLabelAnchor, number> = {
@@ -365,7 +368,7 @@ function characterStyleLine(styleId: CharacterLabelStyleId, style: AssemblySubti
   const scale = Math.min(width / 832, height / 1112);
   return [
     "Style: " + characterStyleName(styleId),
-    style.fontName,
+    isAncientCharacterStyle(styleId) ? ANCIENT_CHARACTER_THEMES[styleId].nameFont : style.fontName,
     Math.max(12, Math.round(preset.fontSize * scale)),
     assColor(preset.primary),
     assColor(preset.primary),
@@ -373,7 +376,7 @@ function characterStyleLine(styleId: CharacterLabelStyleId, style: AssemblySubti
     preset.back,
     "-1,0,0,0,100,100,0,0",
     String(preset.borderStyle),
-    String(Math.max(1, Math.round(preset.outlineWidth * scale))),
+    String(preset.outlineWidth ? Math.max(1, Math.round(preset.outlineWidth * scale)) : 0),
     String(Math.round(preset.shadow * scale)),
     "2,48,48,64,1",
   ].join(",");
@@ -406,6 +409,29 @@ function characterDialogue(cue: AssemblySubtitleCue, width: number, height: numb
   const wrappedSubtitle = assEscape(wrapSubtitle(subtitle, Math.max(1, Math.floor(availableWidth / subSize)), true));
   const text = `{\\fs${nameSize}}${wrappedName}${subtitle ? `\\N{\\fs${subSize}}${wrappedSubtitle}` : ""}`;
   return `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${characterStyleName(styleId)},,0,0,0,,${override}${text}`;
+}
+
+function ancientCharacterDialogues(cue: AssemblySubtitleCue, width: number, height: number): string[] {
+  if (!isAncientCharacterStyle(cue.styleId)) return [characterDialogue(cue, width, height)];
+  const styleId = cue.styleId, layout = ancientCharacterCard(styleId, cue.speaker, cue.text, width, height);
+  const anchor = cue.anchor ?? "bottom-left", point = characterAnchorPoint(anchor, width, height);
+  const x = Math.round(point.x - (anchor.endsWith("right") ? layout.width : anchor.endsWith("center") ? layout.width / 2 : 0));
+  const y = Math.round(point.y - (anchor.startsWith("bottom") ? layout.height : anchor.startsWith("middle") ? layout.height / 2 : 0));
+  const fade = Math.round(ancientCharacterPhase(cue.startMs, cue.endMs, cue.fadeMs ?? 400, cue.startMs).fade);
+  const clip = fade ? `\\clip(${x},${y},${x},${y + layout.height})\\t(0,${fade},\\clip(${x},${y},${x + layout.width},${y + layout.height}))` : "";
+  const event = (layer: number, override: string, text: string) =>
+    `Dialogue: ${layer},${assTime(cue.startMs)},${assTime(cue.endMs)},${characterStyleName(styleId)},,0,0,0,,{\\an7\\fad(${fade},${fade})\\bord0\\shad0${override}}${text}`;
+  const color = (value: string) => assColor(value).replace("&H00", "&H") + "&";
+  const output = layout.shapes.map(shape => {
+    const alpha = Math.round((1 - shape.opacity) * 255).toString(16).padStart(2, "0").toUpperCase();
+    const minX = Math.min(...shape.points.map(point => point[0])), minY = Math.min(...shape.points.map(point => point[1]));
+    const points = shape.points.map(([px, py], index) => `${index === 0 ? "m" : "l"} ${Math.round(px - minX)} ${Math.round(py - minY)}`).join(" ");
+    return event(0, `\\pos(${Math.round(x + minX)},${Math.round(y + minY)})\\1c${color(shape.color)}\\1a&H${alpha}&\\p1${styleId === "ink-scroll" || shape.trim ? clip : ""}`, points);
+  });
+  for (const line of layout.lines) output.push(event(1,
+    `\\pos(${Math.round(x + line.x)},${Math.round(y + line.y)})\\fn${line.font}\\fs${line.size}\\b${line.bold ? 1 : 0}\\1c${color(line.color)}\\1a&H00&${styleId === "ink-scroll" ? clip : ""}`,
+    line.text));
+  return output;
 }
 
 function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle, canvasWidth?: number): string {
@@ -453,9 +479,9 @@ function subtitleAss(assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: 
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ...cues.map((cue) => cue.kind === "character"
-      ? characterDialogue(cue, assembly.canvas_width, assembly.canvas_height)
-      : `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style, assembly.canvas_width))}`),
+    ...cues.flatMap((cue) => cue.kind === "character"
+      ? ancientCharacterDialogues(cue, assembly.canvas_width, assembly.canvas_height)
+      : [`Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${cue.kind === "narration" ? "Narration" : "Dialogue"},${assEscape(cue.speaker)},0,0,0,,${assEscape(subtitleText(cue, style, assembly.canvas_width))}`]),
     "",
   ].join("\r\n");
 }

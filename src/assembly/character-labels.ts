@@ -1,4 +1,7 @@
 import { all, fromJson, get, newId, nowIso, run } from "../db.ts";
+import { CHARACTER_LABEL_STYLE_IDS, type CharacterLabelStyleId } from "../shared/character-label-style.ts";
+export { CHARACTER_LABEL_STYLE_IDS };
+export type { CharacterLabelStyleId };
 
 /** 九宫格锚点：标注贴在画面哪个位置（方案 A）。 */
 export type CharacterLabelAnchor =
@@ -7,7 +10,6 @@ export type CharacterLabelAnchor =
   | "bottom-left" | "bottom-center" | "bottom-right";
 
 /** 可选的标注样式。渲染时每个样式对应一条独立的 ASS Style。 */
-export type CharacterLabelStyleId = "card-dark" | "clean-white" | "gold-title" | "tech-cyan";
 
 export const CHARACTER_LABEL_ANCHORS: readonly CharacterLabelAnchor[] = [
   "top-left", "top-center", "top-right",
@@ -15,9 +17,6 @@ export const CHARACTER_LABEL_ANCHORS: readonly CharacterLabelAnchor[] = [
   "bottom-left", "bottom-center", "bottom-right",
 ];
 
-export const CHARACTER_LABEL_STYLE_IDS: readonly CharacterLabelStyleId[] = [
-  "card-dark", "clean-white", "gold-title", "tech-cyan",
-];
 
 export type CharacterLabel = {
   id: string;
@@ -156,6 +155,14 @@ function normalizeStyleId(value: unknown, fallback: CharacterLabelStyleId = "car
   return CHARACTER_LABEL_STYLE_IDS.includes(value as CharacterLabelStyleId) ? value as CharacterLabelStyleId : fallback;
 }
 
+/** New costume-drama cards start in the paper style; existing/manual selections are preserved. */
+function defaultCharacterStyle(dramaId: string): CharacterLabelStyleId {
+  const drama = get<{ description: string; production_contract_json: string }>("SELECT description,production_contract_json FROM dramas WHERE id=?", dramaId);
+  if (!drama) return "card-dark";
+  const genre = sourceRecord(drama.production_contract_json).genre;
+  return /古装|古风|古代/u.test(`${typeof genre === "string" ? genre : ""}\n${drama.description}`) ? "ink-scroll" : "card-dark";
+}
+
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -218,7 +225,7 @@ export function upsertCharacterLabel(
   if (current && duplicate && duplicate.id !== current.id) return { ok: false as const, error: "该人物已有标注，请编辑已有记录" };
   const subtitle = String(input.subtitle ?? current?.subtitle ?? "").replace(/\s+/gu, " ").trim().slice(0, 60);
   const enabled = input.enabled === undefined ? (current ? Boolean(current.enabled) : true) : Boolean(input.enabled);
-  const styleId = normalizeStyleId(input.styleId ?? current?.style_id);
+  const styleId = normalizeStyleId(input.styleId ?? current?.style_id, defaultCharacterStyle(dramaId));
   const anchor = normalizeAnchor(input.anchor ?? current?.anchor);
   const holdMs = clampNumber(input.holdMs ?? current?.hold_ms, 800, 12_000, 3600);
   const fadeMs = clampNumber(input.fadeMs ?? current?.fade_ms, 0, 2000, 400);
@@ -286,7 +293,7 @@ export function ensureCharacterLabels(dramaId: string) {
       characterName: item.characterName,
       subtitle: item.subtitle,
       enabled: item.enabled,
-      styleId: "card-dark",
+      styleId: defaultCharacterStyle(dramaId),
       anchor: "bottom-left",
       holdMs: 3600,
       fadeMs: 400,

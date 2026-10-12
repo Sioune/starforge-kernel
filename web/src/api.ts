@@ -1,4 +1,6 @@
 import type { RecapTemplate, RecapTemplateId } from "../../src/shared/recap-template.ts";
+import type { CharacterLabelStyleId } from "../../src/shared/character-label-style.ts";
+export type { CharacterLabelStyleId };
 import type { PropState } from "../../src/shots/prop-state-evidence.ts";
 import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
 const base = "";
@@ -886,7 +888,6 @@ export type CharacterLabelAnchor =
   | "top-left" | "top-center" | "top-right"
   | "middle-left" | "middle-center" | "middle-right"
   | "bottom-left" | "bottom-center" | "bottom-right";
-export type CharacterLabelStyleId = "card-dark" | "clean-white" | "gold-title" | "tech-cyan";
 export type CharacterLabel = {
   id: string; dramaId: string; characterName: string; subtitle: string;
   enabled: boolean; styleId: CharacterLabelStyleId; anchor: CharacterLabelAnchor;
