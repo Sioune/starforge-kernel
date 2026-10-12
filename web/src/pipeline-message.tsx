@@ -19,7 +19,9 @@ export function PipelineMessage({text,info,onNavigate}:{text:string;info?:Checkp
     }catch(e){if(active.current===controller)setError(e instanceof Error?e.message:String(e));}
     finally{if(active.current===controller){active.current=null;setBusy(false);}}
   };
-  const summary=info?.summary??preview(text);
+  // Preserve current progress and derived legacy-completion explanations. The
+  // metadata summary replaces only unbounded historical checkpoint messages.
+  const summary=text.length>600?(info?.summary??preview(text)):preview(text||info?.summary||"");
   return <div className="pipeline-message">
     <p className="pipeline-message-summary">{summary}</p>
     {Boolean(info?.blockers.length)&&<ul className="pipeline-blockers">{info!.blockers.map(blocker=><li key={blocker.key}>
