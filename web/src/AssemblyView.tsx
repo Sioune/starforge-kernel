@@ -362,6 +362,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   const [characterLabels, setCharacterLabels] = useState<CharacterLabel[]>([]);
   const labelDraftRevision = useRef(0), labelDirtyRef = useRef(false);
   const [labelBusy, setLabelBusy] = useState("");
+  const [labelAddOpen, setLabelAddOpen] = useState(false);
+  const [labelNewName, setLabelNewName] = useState("");
+  const [labelNewSubtitle, setLabelNewSubtitle] = useState("");
   const [labelFeedback, setLabelFeedback] = useState<{ kind: "success" | "warning" | "error"; text: string } | null>(null);
   const [recapSegments, setRecapSegments] = useState<RecapSegment[]>([]);
   const [recapTemplateOwner, setRecapTemplateOwner] = useState("");
@@ -562,14 +565,48 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     setCharacterLabels((current) => current.map((label) => (label.id === id ? { ...label, ...patch } : label)));
   };
 
+  const persistCharacterLabels = async () => {
+    const names = characterLabels.map(label => label.characterName.trim());
+    if (names.some(name => !name)) throw new Error("请填写人物姓名");
+    if (new Set(names).size !== names.length) throw new Error("同一人物只能保留一条标注，请修改重复姓名");
+    for (const label of characterLabels) await api.saveCharacterLabel(assemblyId, label);
+  };
+
+  const addCharacterLabel = async () => {
+    const characterName = labelNewName.trim();
+    if (!characterName) return;
+    if (characterLabels.some(label => label.characterName.trim() === characterName)) {
+      setLabelFeedback({ kind: "error", text: "该人物已有标注，请编辑已有记录。" }); return;
+    }
+    setLabelBusy("add"); setLabelFeedback(null);
+    try {
+      const result = await api.saveCharacterLabel(assemblyId, { characterName, subtitle: labelNewSubtitle, createOnly: true,
+        sortOrder: characterLabels.reduce((max, label) => Math.max(max, label.sortOrder + 1), 0) });
+      labelDraftRevision.current++;
+      setCharacterLabels(current => [...current.filter(label => label.id !== result.label.id), result.label]);
+      setLabelNewName(""); setLabelNewSubtitle(""); setLabelAddOpen(false);
+      setLabelFeedback({ kind: "success", text: "人物已新增。可继续调整样式，再点“应用到字幕”。" });
+    } catch (e) { setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) }); }
+    finally { setLabelBusy(""); }
+  };
+
+  const removeCharacterLabel = async (id: string) => {
+    setLabelBusy("delete"); setLabelFeedback(null);
+    try {
+      await api.deleteCharacterLabel(assemblyId, id);
+      labelDraftRevision.current++;
+      setCharacterLabels(current => current.filter(label => label.id !== id));
+      setLabelFeedback({ kind: "success", text: "人物标注已删除。点“应用到字幕”更新当前集的名片。" });
+    } catch (e) { setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) }); }
+    finally { setLabelBusy(""); }
+  };
+
   const saveCharacterLabels = async () => {
     const revision = labelDraftRevision.current;
     setLabelBusy("save");
     setLabelFeedback(null);
     try {
-      for (const label of characterLabels) {
-        await api.saveCharacterLabel(assemblyId, label);
-      }
+      await persistCharacterLabels();
       const accepted = revision === labelDraftRevision.current;
       if (accepted) labelDirtyRef.current = false;
       await loadCharacterLabels();
@@ -593,7 +630,8 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
         : [...current, ...result.labels.filter(label => !current.some(draft => draft.id === label.id))]);
       setLabelFeedback({
         kind: result.created > 0 ? "success" : "warning",
-        text: result.created > 0 ? `已按角色圣经补齐 ${result.created} 位主要人物。` : "没有需要补齐的人物（项目里可能已经全部存在或角色名不匹配）。",
+        text: result.created > 0 ? `已从当前剧角色资料补齐 ${result.created} 位人物。没有明确职务的仅显示姓名，可手动补充。`
+          : result.labels.length ? "当前角色均已有标注，已保留你的设置。" : "当前剧尚无可读取的角色资料，请点“新增人物”手动添加。",
       });
     } catch (e) {
       setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
@@ -607,10 +645,21 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     setLabelBusy("apply");
     setLabelFeedback(null);
     try {
+      if (labelDirtyRef.current) {
+        const labelRevision = labelDraftRevision.current;
+        await persistCharacterLabels();
+        if (labelRevision !== labelDraftRevision.current) {
+          setLabelFeedback({ kind: "warning", text: "已保存提交时的人物标注；期间的新修改已保留，请再次应用。" }); return;
+        }
+        labelDirtyRef.current = false;
+        await loadCharacterLabels();
+      }
       const result = await api.syncCharacterLabelCues(assemblyId);
       setSubtitle(result.track);
       const accepted = !hadDraft && revision === subtitleRevision.current;
       if (accepted) applySubtitleTrack(result.track, revision);
+      else setSubtitleCues(current => [...current.filter(cue => cue.kind !== "character"), ...result.track.cues.filter(cue => cue.kind === "character")]
+        .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs));
       setLabelFeedback({ kind: accepted ? "success" : "warning", text: accepted
         ? `已把 ${result.added} 条人物标注写入字幕轨，重新生成字幕版成片即可看到。`
         : `已把 ${result.added} 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。` });
@@ -719,7 +768,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     : [];
   // 人物标注按九宫格定位与专用样式单独预览；多留一个淡出时长，让离开时也能看到渐隐。
   const activeCharacterCues = subtitle && subtitlePreviewEnabled
-    ? subtitleCues.filter((cue) => cue.kind === "character" && cue.text.trim()
+    ? subtitleCues.filter((cue) => cue.kind === "character" && cue.speaker.trim()
         && previewTimelineMs >= cue.startMs - (cue.fadeMs ?? 400)
         && previewTimelineMs < cue.endMs + (cue.fadeMs ?? 400))
     : [];
@@ -2046,7 +2095,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
             {subtitle && <button disabled={subtitleBusy!=="" || activeSubtitle || ["queued","running"].includes(subtitle.alignment?.status??"")} onClick={()=>void alignSubtitleTimes()}>
               {subtitleBusy==="align"?"提交中…":"按声音校准时间"}
             </button>}
-            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || recapSaving || (!upscale?.upload && subtitleCues.every((cue) => !cue.text.trim()))} onClick={() => void renderSubtitles()}>
+            {subtitle && <button className="primary" disabled={subtitleBusy !== "" || activeSubtitle || recapSaving || (!upscale?.upload && subtitleCues.every((cue) => !cue.text.trim() && !(cue.kind === "character" && cue.speaker.trim())))} onClick={() => void renderSubtitles()}>
               {subtitleBusy === "render" ? "提交中…" : subtitle.status === "running" ? `合成中 ${Math.round((subtitle.progress ?? 0) * 100)}%` : upscale?.mode === "upscale" ? upscale.upload ? "生成正式成片" : "生成待超分正片" : "生成字幕版成片"}
             </button>}
           </div>
@@ -2088,25 +2137,33 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
               <div className="assembly-character-labels-head">
                 <div>
                   <strong>人物标注</strong>
-                  <small>新人物首次出场时贴一张「姓名 + 职务」名片；与对白字幕同轨烧录，带淡入淡出。</small>
+                  <small>每集首次出场显示「姓名 + 职务」名片；职务可留空。人物设置在本剧各集共用，应用只更新当前集。</small>
                 </div>
                 <div className="row">
                   <button disabled={labelBusy !== ""} onClick={() => void ensureCharacterLabels()}>
                     {labelBusy === "ensure" ? "补齐中…" : "从角色圣经补齐"}
                   </button>
+                  <button disabled={labelBusy !== ""} onClick={() => setLabelAddOpen(open => !open)}>新增人物</button>
                   <button disabled={labelBusy !== ""} onClick={() => void saveCharacterLabels()}>
                     {labelBusy === "save" ? "保存中…" : "保存标注"}
                   </button>
-                  <button className="primary" disabled={labelBusy !== ""} onClick={() => void applyCharacterLabels()}>
+                  <button className="primary" disabled={labelBusy !== "" || activeSubtitle} onClick={() => void applyCharacterLabels()}>
                     {labelBusy === "apply" ? "应用中…" : "应用到字幕"}
                   </button>
                 </div>
               </div>
+              <small className="assembly-character-label-help">名片按分镜定位，可在下方字幕列表调整起止时间。请在下载480P待超分正片前应用并重新生成；已回传720P正片的最终拼接沿用其画面。</small>
+              {labelAddOpen && <div className="assembly-character-label-add">
+                <input aria-label="新增人物姓名" placeholder="姓名（与分镜中的人物名称一致）" maxLength={40} value={labelNewName} disabled={labelBusy !== ""} onChange={e => setLabelNewName(e.target.value)} />
+                <input aria-label="新增人物职务" placeholder="职务或一句话简介（可留空）" maxLength={60} value={labelNewSubtitle} disabled={labelBusy !== ""} onChange={e => setLabelNewSubtitle(e.target.value)} />
+                <button disabled={labelBusy !== "" || !labelNewName.trim()} onClick={() => void addCharacterLabel()}>{labelBusy === "add" ? "新增中…" : "添加人物"}</button>
+                <button disabled={labelBusy !== ""} onClick={() => setLabelAddOpen(false)}>取消</button>
+              </div>}
               {labelFeedback && (
                 <div className={`assembly-subtitle-feedback is-${labelFeedback.kind}`} role="status">{labelFeedback.text}</div>
               )}
               {characterLabels.length === 0 && (
-                <div className="assembly-subtitle-empty">还没有人物标注。点「从角色圣经补齐」按项目里的角色自动生成，再逐条调整。</div>
+                <div className="assembly-subtitle-empty">还没有人物标注。点「从角色圣经补齐」读取当前剧的角色资料，或点「新增人物」手动添加。</div>
               )}
               {characterLabels.length > 0 && (
                 <div className="assembly-character-label-list">
@@ -2114,26 +2171,28 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                     <div key={label.id} className="assembly-character-label-row">
                       <label className="assembly-character-label-toggle">
                         <input type="checkbox" checked={label.enabled} onChange={(e) => patchCharacterLabel(label.id, { enabled: e.target.checked })} />
-                        <strong>{label.characterName}</strong>
+                        <input aria-label="人物姓名" maxLength={40} value={label.characterName} onChange={e => patchCharacterLabel(label.id, { characterName: e.target.value })} />
                       </label>
-                      <input value={label.subtitle} placeholder="职务或一句话简介" onChange={(e) => patchCharacterLabel(label.id, { subtitle: e.target.value })} />
-                      <select value={label.styleId} onChange={(e) => patchCharacterLabel(label.id, { styleId: e.target.value as CharacterLabel["styleId"] })}>
+                      <input aria-label={`${label.characterName}的职务`} maxLength={60} value={label.subtitle} placeholder="职务或一句话简介" onChange={(e) => patchCharacterLabel(label.id, { subtitle: e.target.value })} />
+                      <select aria-label={`${label.characterName}的名片样式`} value={label.styleId} onChange={(e) => patchCharacterLabel(label.id, { styleId: e.target.value as CharacterLabel["styleId"] })}>
                         <option value="card-dark">深色胶囊</option>
                         <option value="clean-white">简约白字</option>
                         <option value="gold-title">金边标题</option>
                         <option value="tech-cyan">科技青</option>
                       </select>
-                      <select value={label.anchor} onChange={(e) => patchCharacterLabel(label.id, { anchor: e.target.value as CharacterLabel["anchor"] })}>
+                      <select aria-label={`${label.characterName}的名片位置`} value={label.anchor} onChange={(e) => patchCharacterLabel(label.id, { anchor: e.target.value as CharacterLabel["anchor"] })}>
                         <option value="bottom-left">左下</option>
                         <option value="bottom-center">中下</option>
                         <option value="bottom-right">右下</option>
                         <option value="middle-left">左中</option>
+                        <option value="middle-center">居中</option>
                         <option value="middle-right">右中</option>
                         <option value="top-left">左上</option>
                         <option value="top-center">中上</option>
                         <option value="top-right">右上</option>
                       </select>
-                      <input type="number" min={800} max={12000} step={200} value={label.holdMs} title="停留时长（毫秒）" onChange={(e) => patchCharacterLabel(label.id, { holdMs: Number(e.target.value) })} />
+                      <label className="assembly-character-label-duration">显示秒数<input aria-label={`${label.characterName}的显示秒数`} type="number" min={0.8} max={12} step={0.2} value={label.holdMs / 1000} onChange={(e) => patchCharacterLabel(label.id, { holdMs: Number(e.target.value) * 1000 })} /></label>
+                      <button disabled={labelBusy !== ""} onClick={() => void removeCharacterLabel(label.id)}>删除标注</button>
                     </div>
                   ))}
                 </div>

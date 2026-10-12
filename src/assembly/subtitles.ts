@@ -210,10 +210,11 @@ function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
   const episode = getEpisode(row.episode_id);
   const labelByName = new Map(
     (episode ? listCharacterLabels(episode.dramaId) : [])
-      .filter((label) => label.enabled && label.subtitle.trim())
+      .filter((label) => label.enabled && label.characterName.trim())
       .map((label) => [label.characterName, label] as const),
   );
   const introduced = new Set<string>();
+  const anchorAvailable = new Map<CharacterLabelAnchor, number>();
 
   edl.clips.forEach((clip, index) => {
     const durationMs = clipDurationMs(clip);
@@ -224,12 +225,13 @@ function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
     if (shot) {
       for (const name of shotCharacterNames(shot)) {
         if (!name || introduced.has(name)) continue;
-        introduced.add(name);
         const label = labelByName.get(name);
         if (!label) continue;
-        const startMs = clipStartMs + 220;
+        const startMs = Math.max(clipStartMs + 220, anchorAvailable.get(label.anchor) ?? 0);
         const endMs = Math.min(startMs + label.holdMs, clipStartMs + durationMs - 120);
         if (endMs - startMs < 800) continue;
+        introduced.add(name);
+        anchorAvailable.set(label.anchor, endMs + 120);
         cues.push({
           id: newId("sub"),
           kind: "character",
@@ -286,7 +288,7 @@ function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
           }
         : {}),
     }))
-    .filter((cue) => cue.text && Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) && cue.endMs >= cue.startMs + 100)
+    .filter((cue) => (cue.text || (cue.kind === "character" && cue.speaker)) && Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) && cue.endMs >= cue.startMs + 100)
     .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
 }
 
@@ -358,20 +360,21 @@ function characterStyleName(styleId: CharacterLabelStyleId): string {
   return `Character-${styleId}`;
 }
 
-function characterStyleLine(styleId: CharacterLabelStyleId, style: AssemblySubtitleStyle): string {
+function characterStyleLine(styleId: CharacterLabelStyleId, style: AssemblySubtitleStyle, width: number, height: number): string {
   const preset = CHARACTER_LABEL_ASS_STYLES[styleId];
+  const scale = Math.min(width / 832, height / 1112);
   return [
     "Style: " + characterStyleName(styleId),
     style.fontName,
-    preset.fontSize,
+    Math.max(12, Math.round(preset.fontSize * scale)),
     assColor(preset.primary),
     assColor(preset.primary),
     assColor(preset.outline),
     preset.back,
     "-1,0,0,0,100,100,0,0",
     String(preset.borderStyle),
-    String(preset.outlineWidth),
-    String(preset.shadow),
+    String(Math.max(1, Math.round(preset.outlineWidth * scale))),
+    String(Math.round(preset.shadow * scale)),
     "2,48,48,64,1",
   ].join(",");
 }
@@ -395,7 +398,13 @@ function characterDialogue(cue: AssemblySubtitleCue, width: number, height: numb
   const override = `{\\an${CHARACTER_ANCHOR_ALIGN[anchor]}\\pos(${x},${y})\\fad(${fade},${fade})}`;
   const name = sanitizeAssText(cue.speaker);
   const subtitle = sanitizeAssText(cue.text);
-  const text = `{\\fs${preset.nameSize}}${name}\\N{\\fs${preset.subSize}}${subtitle}`;
+  const scale = Math.min(width / 832, height / 1112);
+  const nameSize = Math.max(12, Math.round(preset.nameSize * scale));
+  const subSize = Math.max(10, Math.round(preset.subSize * scale));
+  const availableWidth = Math.max(1, width * 0.84 - 2 * preset.outlineWidth * scale);
+  const wrappedName = assEscape(wrapSubtitle(name, Math.max(1, Math.floor(availableWidth / nameSize)), true));
+  const wrappedSubtitle = assEscape(wrapSubtitle(subtitle, Math.max(1, Math.floor(availableWidth / subSize)), true));
+  const text = `{\\fs${nameSize}}${wrappedName}${subtitle ? `\\N{\\fs${subSize}}${wrappedSubtitle}` : ""}`;
   return `Dialogue: 0,${assTime(cue.startMs)},${assTime(cue.endMs)},${characterStyleName(styleId)},,0,0,0,,${override}${text}`;
 }
 
@@ -440,7 +449,7 @@ function subtitleAss(assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: 
     "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
     `Style: Dialogue,${style.fontName},${style.fontSize},${assColor(style.primaryColor)},${assColor(style.primaryColor)},${assColor(style.outlineColor)},&H70000000,-1,0,0,0,100,100,0,0,1,${style.outlineWidth},1,2,48,48,${style.marginBottom},1`,
     `Style: Narration,${style.fontName},${style.fontSize},${assColor(style.narrationColor)},${assColor(style.narrationColor)},${assColor(style.outlineColor)},&H70000000,-1,0,0,0,100,100,0,0,1,${style.outlineWidth},1,2,48,48,${style.marginBottom},1`,
-    ...CHARACTER_LABEL_STYLE_IDS.map((styleId) => characterStyleLine(styleId, style)),
+    ...CHARACTER_LABEL_STYLE_IDS.map((styleId) => characterStyleLine(styleId, style, assembly.canvas_width, assembly.canvas_height)),
     "",
     "[Events]",
     "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",

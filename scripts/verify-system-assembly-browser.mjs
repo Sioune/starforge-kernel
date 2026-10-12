@@ -295,7 +295,8 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
       await open(a); const label = page.locator('.assembly-character-label-row input[placeholder="职务或一句话简介"]'); await label.waitFor();
       await page.getByRole("button", { name: "从角色圣经补齐", exact: true }).click();
       await wait(() => gates.some(gate => gate.key === "ensure"), "held label ensure"); await label.fill("");
-      gates.find(gate => gate.key === "ensure").release(); await page.getByText("新增角色", { exact: true }).waitFor();
+      gates.find(gate => gate.key === "ensure").release(); await page.getByLabel("人物姓名", { exact: true }).nth(1).waitFor();
+      assert.equal(await page.getByLabel("人物姓名", { exact: true }).nth(1).inputValue(), "新增角色");
       assert.equal(await label.first().inputValue(), ""); assert.equal(await label.count(), 2);
       assert.equal(await label.nth(1).inputValue(), "新增说明");
     });

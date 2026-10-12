@@ -1,4 +1,4 @@
-import { all, get, newId, nowIso, run } from "../db.ts";
+import { all, fromJson, get, newId, nowIso, run } from "../db.ts";
 
 /** 九宫格锚点：标注贴在画面哪个位置（方案 A）。 */
 export type CharacterLabelAnchor =
@@ -52,22 +52,101 @@ type CharacterLabelRow = {
   updated_at: string;
 };
 
-/**
- * 《流放垃圾星》第一季角色圣经的主要人物标注文案。
- *
- * 只作为“首次生成”时的默认值：按角色名与项目里已有的角色档案/分镜焦点匹配，
- * 匹配不上的不会写入，也不会覆盖人工改过的内容。
- */
-export const CHARACTER_LABEL_DEFAULTS: readonly { characterName: string; subtitle: string }[] = [
-  { characterName: "林见星", subtitle: "危机供应链工程师" },
-  { characterName: "祁野", subtitle: "被通缉的前联邦试飞员" },
-  { characterName: "鹿岚", subtitle: "废舰拆解师" },
-  { characterName: "唐小满", subtitle: "无声地图师" },
-  { characterName: "螺丝", subtitle: "维修机器人" },
-  { characterName: "石砾", subtitle: "铁犬队首领" },
-  { characterName: "沈雾白", subtitle: "天穹资源区域董事" },
-  { characterName: "段魁", subtitle: "锈星管制官" },
-];
+type LabelCandidate = { characterName: string; subtitle: string; enabled: boolean };
+
+function sourceRecord(json: string): Record<string, unknown> {
+  const value = fromJson<unknown>(json, {});
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function characterName(value: unknown): string {
+  if (typeof value !== "string") return "";
+  const name = value.replace(/\s+/gu, " ").trim();
+  return name && name.length <= 40 && !/^(?:旁白|画外音|配音|无|无对白|无人|narrator|voiceover)$/iu.test(name) ? name : "";
+}
+
+/** Only reuse short identity statements already present in the project's records. No AI call or title guessing. */
+export function characterLabelSubtitle(name: string, source: Record<string, unknown>): string {
+  const compact = (value: unknown) => typeof value === "string" ? value.replace(/\s+/gu, " ").trim() : "";
+  const brief = source.aiDesignBrief && typeof source.aiDesignBrief === "object"
+    ? source.aiDesignBrief as Record<string, unknown> : {};
+  for (const record of [source, brief]) {
+    for (const key of ["labelSubtitle", "jobTitle", "occupation", "职务", "职业", "身份"]) {
+      const text = compact(record[key]);
+      if (text && text.length <= 60) return text;
+    }
+  }
+  // Imported character bibles use e.g. 女主｜28岁｜危机供应链工程师.
+  const position = compact(source.定位);
+  if (position) {
+    const parts = position.split(/[｜|]/u).filter(part => part.trim() && !/^(?:[男女]主(?:角)?|配角|\d+\s*岁(?:左右)?)$/u.test(part.trim()));
+    const text = parts.map(part => part.trim()).join(" · ");
+    if (text && text.length <= 40) return text;
+  }
+  // A visual brief can start with a literal identity sentence; never copy its facial/wardrobe instructions.
+  const identity = compact(brief.visualIdentity ?? source.identityHook);
+  if (!identity.startsWith(name)) return "";
+  const head = identity.slice(name.length).replace(/^[，,:：\s]+/u, "").split(/[。；;，,]/u)
+    .filter(part => part && !/^(?:约?\d+[^岁]*岁.*|(?:成年|青年|中年|老年)?[男女]性)$/u.test(part));
+  let text = (head[0] ?? "").replace(/^是/u, "").replace(/^.*?剧中的/u, "")
+    .replace(/^(?:青年至壮年之间的)?成年[男女]性/u, "").trim();
+  if (!text || text.length > 24 || /(?:面部|锚点|骨相|肤色|五官|脸|外观|造型|服装|身形|体型|气质|资产|角色|未知|不明|不能|不赋予|并非|不是|待确认|未确认|身份未|神秘|真实|演员|\d)/u.test(text)) text = "";
+  return text;
+}
+
+/** All sources are scoped to this drama; drafts and variants never overwrite an existing label. */
+export function characterLabelCandidates(dramaId: string): LabelCandidate[] {
+  const candidates = new Map<string, LabelCandidate>();
+  const add = (raw: unknown, subtitle = "", enabled = true) => {
+    const name = characterName(raw);
+    if (!name) return;
+    const current = candidates.get(name);
+    if (!current) candidates.set(name, { characterName: name, subtitle, enabled });
+    else {
+      if (!current.subtitle && subtitle) current.subtitle = subtitle;
+      current.enabled = current.enabled && enabled;
+    }
+  };
+  for (const row of all<{ entity_name: string; category: string; spec_json: string }>(
+    `SELECT entity_name, category, spec_json FROM asset_items WHERE drama_id=? AND kind='character' AND status<>'archived'
+      ORDER BY CASE item_type WHEN 'identity-face' THEN 0 ELSE 1 END, CASE status WHEN 'approved' THEN 0 ELSE 1 END, updated_at DESC, id`, dramaId,
+  )) {
+    const source = sourceRecord(row.spec_json);
+    const brief = source.aiDesignBrief as { visualIdentity?: unknown } | undefined;
+    const group = typeof brief?.visualIdentity === "string" && /群体|群像/u.test(brief.visualIdentity.split(/[。；]/u)[0] ?? "");
+    add(row.entity_name, characterLabelSubtitle(row.entity_name, source), row.category !== "character-one-off" && !group);
+  }
+  for (const row of all<{ character_name: string; identity_hook: string; role_tier: string; source_json: string }>(
+    "SELECT character_name,identity_hook,role_tier,source_json FROM character_cognition_profiles WHERE drama_id=? ORDER BY character_name", dramaId,
+  )) {
+    add(row.character_name, characterLabelSubtitle(row.character_name, { ...sourceRecord(row.source_json), identityHook: row.identity_hook }), !["one-off", "group"].includes(row.role_tier));
+  }
+  const shots = all<{ focus_characters_json: string; spec_json: string }>(
+    `SELECT s.focus_characters_json,s.spec_json FROM shots s JOIN episodes e ON e.id=s.episode_id
+      WHERE e.drama_id=? ORDER BY e.ord,s.ord`, dramaId,
+  );
+  for (const row of shots) {
+    const focus = fromJson<unknown>(row.focus_characters_json, []);
+    if (Array.isArray(focus)) for (const name of focus) add(name);
+  }
+  for (const row of shots) {
+    const spec = sourceRecord(row.spec_json);
+    if (Array.isArray(spec.dialogue)) for (const line of spec.dialogue) {
+      if (line && typeof line === "object") {
+        const name = characterName((line as { speaker?: unknown }).speaker);
+        // Letter-reading/recording/voiceover can be stored in dialogue. Retain the entry for editing,
+        // but don't automatically introduce it as a person without a roster, focus or character record.
+        add(name, "", candidates.has(name));
+      }
+    }
+  }
+  for (const row of all<{ source_script: string }>("SELECT source_script FROM episodes WHERE drama_id=? ORDER BY ord", dramaId)) {
+    for (const match of row.source_script.matchAll(/【项目具名角色[^】]*】([^\n]+)/gu)) {
+      for (const name of match[1]!.split(/[、，,]/u)) add(name);
+    }
+  }
+  return [...candidates.values()];
+}
 
 function normalizeAnchor(value: unknown, fallback: CharacterLabelAnchor = "bottom-left"): CharacterLabelAnchor {
   return CHARACTER_LABEL_ANCHORS.includes(value as CharacterLabelAnchor) ? value as CharacterLabelAnchor : fallback;
@@ -124,14 +203,19 @@ export function upsertCharacterLabel(
     holdMs?: number;
     fadeMs?: number;
     sortOrder?: number;
+    createOnly?: boolean;
   },
 ) {
+  if (!get("SELECT id FROM dramas WHERE id=?", dramaId)) return { ok: false as const, error: "项目不存在" };
   const current = input.id ? get<CharacterLabelRow>("SELECT * FROM character_labels WHERE id=?", input.id) : undefined;
   if (input.id && (!current || current.drama_id !== dramaId)) {
     return { ok: false as const, error: "人物标注不存在或不属于当前项目" };
   }
   const characterName = String(input.characterName ?? current?.character_name ?? "").trim().slice(0, 40);
   if (!characterName) return { ok: false as const, error: "请填写人物名称" };
+  const duplicate = get<{ id: string }>("SELECT id FROM character_labels WHERE drama_id=? AND character_name=?", dramaId, characterName);
+  if (input.createOnly && duplicate) return { ok: false as const, error: "该人物已有标注，请编辑已有记录" };
+  if (current && duplicate && duplicate.id !== current.id) return { ok: false as const, error: "该人物已有标注，请编辑已有记录" };
   const subtitle = String(input.subtitle ?? current?.subtitle ?? "").replace(/\s+/gu, " ").trim().slice(0, 60);
   const enabled = input.enabled === undefined ? (current ? Boolean(current.enabled) : true) : Boolean(input.enabled);
   const styleId = normalizeStyleId(input.styleId ?? current?.style_id);
@@ -192,31 +276,21 @@ export function ensureCharacterLabels(dramaId: string) {
   if (!get<{ id: string }>("SELECT id FROM dramas WHERE id=?", dramaId)) {
     return { ok: false as const, error: "项目不存在" };
   }
-  const known = new Set<string>();
-  for (const row of all<{ character_name: string }>(
-    "SELECT character_name FROM character_cognition_profiles WHERE drama_id=?", dramaId,
-  )) known.add(row.character_name);
-  for (const row of all<{ focus_characters_json: string }>(
-    `SELECT s.focus_characters_json FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE e.drama_id=?`,
-    dramaId,
-  )) {
-    try {
-      for (const name of JSON.parse(row.focus_characters_json || "[]") as string[]) known.add(String(name));
-    } catch { /* 忽略历史脏数据 */ }
-  }
-  const existing = new Set(listCharacterLabels(dramaId).map((label) => label.characterName));
+  const labels = listCharacterLabels(dramaId);
+  const existing = new Set(labels.map((label) => label.characterName));
+  const nextOrder = labels.reduce((max, label) => Math.max(max, label.sortOrder + 1), 0);
   let created = 0;
-  CHARACTER_LABEL_DEFAULTS.forEach((item, index) => {
-    if (existing.has(item.characterName) || !known.has(item.characterName)) return;
+  characterLabelCandidates(dramaId).forEach((item, index) => {
+    if (existing.has(item.characterName)) return;
     const result = upsertCharacterLabel(dramaId, {
       characterName: item.characterName,
       subtitle: item.subtitle,
-      enabled: true,
+      enabled: item.enabled,
       styleId: "card-dark",
       anchor: "bottom-left",
       holdMs: 3600,
       fadeMs: 400,
-      sortOrder: index,
+      sortOrder: nextOrder + index,
     });
     if (result.ok) created += 1;
   });

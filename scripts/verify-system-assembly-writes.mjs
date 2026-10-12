@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 const arg = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
 const root = resolve(import.meta.dirname, "..");
 const cases = ["timeline-save", "subtitle-save", "old-read-after-save", "label-save", "label-ensure", "label-apply",
+  "label-generic-ensure", "label-generic-add-edit-delete", "label-apply-unsaved",
   "subtitle-autosave-changed", "subtitle-real-render", "recap-coalescing", "recap-failure-leave", "save-route-switch"];
 const isolated = value => {
   const full = resolve(value), local = relative(resolve(tmpdir()), full);
@@ -46,10 +47,12 @@ if (arg("--child")) {
       "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:v", "libx264", "-c:a", "aac", "-shortest", video], { timeoutMs: 30000 });
     const fixtures = {};
     for (const name of [...cases, "protected-control"]) {
+      const firstName = name.startsWith("label-generic") ? "苏昭宁" : "林见星";
+      const secondName = name.startsWith("label-generic") ? "谢沉渊" : "祁野";
       const drama = createDrama({ title: `真实后端页面隔离 ${name}`, enginePreferences: { automationMode: "codex" } });
       const episode = createEpisode({ dramaId: drama.id, code: "TEST", title: name });
       const shot = createShot({ episodeId: episode.id, code: "SH001", title: "纯本地测试", durationMs: 2000,
-        focusCharacters: ["林见星", "祁野"], specJson: JSON.stringify({ dialogue: [{ speaker: "林见星", line: "初始字幕", startSec: .3, endSec: 1.3 }] }) });
+        focusCharacters: [firstName, secondName], specJson: JSON.stringify({ dialogue: [{ speaker: firstName, line: "初始字幕", startSec: .3, endSec: 1.3 }] }) });
       const asset = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4", path: video,
         bytes: statSync(video).size, sha256: hash(readFileSync(video)), width: 192, height: 256, durationMs: 2000 });
       assert.equal(selectAsset(shot.id, asset.id), true);
@@ -58,7 +61,7 @@ if (arg("--child")) {
       run("UPDATE assemblies SET canvas_width=192,canvas_height=256,fps=12,include_recap=0,include_preview=0,include_bgm=0 WHERE id=?", id);
       const queued = await queueAssemblyRender(id); assert.equal(queued.ok, true);
       await tickAssemblyRender(); assert.equal(getAssemblyRender(queued.render.id).status, "succeeded");
-      const label = upsertCharacterLabel(drama.id, { characterName: "林见星", subtitle: "初始人物说明", enabled: false }); assert.equal(label.ok, true);
+      const label = upsertCharacterLabel(drama.id, { characterName: firstName, subtitle: "初始人物说明", enabled: false }); assert.equal(label.ok, true);
       const subtitles = generateAssemblySubtitles(id); assert.equal(subtitles.ok, true); assert.equal(subtitles.track.cues.length, 1);
       fixtures[name] = { assemblyId: id, dramaId: drama.id, episodeId: episode.id, labelId: label.label.id, renderId: queued.render.id };
     }
@@ -222,7 +225,7 @@ if (arg("--child")) {
     await runCase("label-ensure", async c => {
       c.allow("POST", "/character-labels/ensure"); c.hold("POST", "/character-labels/ensure", "ensure"); await c.button("从角色圣经补齐").click();
       await c.committed("ensure"); await c.label().fill(""); await c.release("ensure");
-      await c.page.getByText("已按角色圣经补齐 1 位主要人物。", { exact: true }).waitFor();
+      await c.page.getByText("已从当前剧角色资料补齐 1 位人物。没有明确职务的仅显示姓名，可手动补充。", { exact: true }).waitFor();
       assert.equal(await c.label().inputValue(), ""); const labels = (await c.read("/character-labels")).labels;
       assert.equal(labels.length, 2); assert.equal(labels.find(x => x.characterName === "林见星").subtitle, "初始人物说明");
       assert.equal(await c.page.locator('.assembly-character-label-row input[placeholder="职务或一句话简介"]').count(), 2);
@@ -237,6 +240,55 @@ if (arg("--child")) {
       await c.cue().fill(""); await c.release("apply");
       await c.page.getByText("已把 1 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。", { exact: true }).waitFor();
       assert.equal(await c.cue().inputValue(), ""); assert.equal(await c.button("保存字幕").isEnabled(), true);
+    });
+    await runCase("label-generic-ensure", async c => {
+      c.allow("POST", "/character-labels/ensure"); await c.button("从角色圣经补齐").click();
+      await c.wait(async () => (await c.read("/character-labels")).labels.length === 2, "Generic cast seeded");
+      await c.page.getByText("已从当前剧角色资料补齐 1 位人物。没有明确职务的仅显示姓名，可手动补充。", { exact: true }).waitFor();
+      const labels = (await c.read("/character-labels")).labels;
+      assert.deepEqual(labels.map(l => l.characterName), ["苏昭宁", "谢沉渊"]);
+      assert.equal(labels[1].subtitle, "");
+      c.allow("POST", "/subtitles/sync-character-labels"); await c.button("应用到字幕").click();
+      await c.wait(async () => (await c.read("/subtitles")).track.cues.some(cue => cue.kind === "character" && cue.speaker === "谢沉渊" && cue.text === ""), "Name-only label persisted into subtitle track");
+      await c.page.getByText("已把 1 条人物标注写入字幕轨，重新生成字幕版成片即可看到。", { exact: true }).waitFor();
+      await c.page.locator(".assembly-character-labels").screenshot({ path: join(output, "generic-cast-panel.png") });
+      c.allow("PATCH", "/subtitles"); c.allow("POST", "/subtitles/render"); await c.button("生成字幕版成片").click();
+      await c.page.getByText("字幕版成片已提交成功，正在后台烧录，可离开本页继续其他工作。", { exact: true }).waitFor();
+      const done = new Promise((ok, fail) => { const timer = setTimeout(() => fail(new Error("Name-only local render timed out")), 30000);
+        const receive = message => { if (!message.tickSubtitles) return; clearTimeout(timer); server.off("message", receive);
+          if (message.error) fail(new Error(message.error)); else ok(message.result); }; server.on("message", receive); });
+      server.send({ tickSubtitles: true, assemblyId: c.fixture.assemblyId }); await done;
+      await c.wait(async () => (await c.read("/subtitles")).track.status === "succeeded", "Name-only card actually rendered");
+      const row = db.prepare("SELECT output_path,ass_path FROM assembly_subtitle_tracks WHERE assembly_id=?").get(c.fixture.assemblyId);
+      assert(statSync(row.output_path).size > 1000); assert.match(readFileSync(row.ass_path, "utf8"), /谢沉渊/u);
+    });
+    await runCase("label-generic-add-edit-delete", async c => {
+      c.allow("POST", "/character-labels");
+      await c.button("新增人物").click(); await c.page.getByLabel("新增人物姓名", { exact: true }).fill("谢沉渊");
+      await c.button("添加人物").click(); await c.page.getByText("人物已新增。可继续调整样式，再点“应用到字幕”。", { exact: true }).waitFor();
+      const row = c.page.locator(".assembly-character-label-row").nth(1);
+      await row.getByLabel("人物姓名", { exact: true }).fill("谢沉渊改名"); await row.locator('input[placeholder="职务或一句话简介"]').fill("摄政王");
+      await row.locator('input[type="number"]').fill("4.2"); await row.locator("select").nth(1).selectOption("top-right");
+      await c.button("保存标注").click(); await c.page.getByText("人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      let labels = (await c.read("/character-labels")).labels;
+      const added = labels.find(l => l.characterName === "谢沉渊改名");
+      assert(added); assert.equal(added.subtitle, "摄政王"); assert.equal(added.holdMs, 4200); assert.equal(added.anchor, "top-right");
+      await c.button("新增人物").click(); await c.page.getByLabel("新增人物姓名", { exact: true }).fill("谢沉渊改名");
+      await c.button("添加人物").click(); await c.page.getByText("该人物已有标注，请编辑已有记录。", { exact: true }).waitFor(); await c.button("取消").click();
+      c.allow("DELETE", "/character-labels/" + added.id); await row.getByRole("button", { name: "删除标注", exact: true }).click();
+      await c.wait(async () => (await c.read("/character-labels")).labels.length === 1, "Deleted through actual backend");
+      await c.page.getByText("人物标注已删除。点“应用到字幕”更新当前集的名片。", { exact: true }).waitFor();
+    });
+    await runCase("label-apply-unsaved", async c => {
+      c.allow("POST", "/character-labels"); c.allow("POST", "/subtitles/sync-character-labels");
+      await c.label().fill("最新职务待保存"); await c.page.locator('.assembly-character-label-row input[type="checkbox"]').check();
+      await c.cue().fill("未保存的对白修改"); await c.button("应用到字幕").click();
+      await c.page.getByText("已把 1 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。", { exact: true }).waitFor();
+      assert.equal((await c.read("/character-labels")).labels[0].subtitle, "最新职务待保存");
+      assert.equal(await c.cue().inputValue(), "未保存的对白修改");
+      c.allow("PATCH", "/subtitles"); await c.button("保存字幕").click();
+      await c.wait(async () => (await c.read("/subtitles")).track.cues.find(x => x.kind === "dialogue")?.text === "未保存的对白修改", "Dialogue draft and label both saved");
+      assert((await c.read("/subtitles")).track.cues.some(x => x.kind === "character" && x.text === "最新职务待保存"));
     });
     await runCase("subtitle-autosave-changed", async c => {
       c.allow("PATCH", "/subtitles"); c.hold("PATCH", "/subtitles", "autosave"); await c.cue().fill("旧提交字幕"); await c.button("生成字幕版成片").click();
@@ -257,7 +309,7 @@ if (arg("--child")) {
       server.send({ tickSubtitles: true, assemblyId: c.fixture.assemblyId }); await acknowledgement;
       await c.wait(async () => (await c.read("/subtitles")).track.status === "succeeded", "Actual FFmpeg subtitle output");
       const row = db.prepare("SELECT output_path,srt_path FROM assembly_subtitle_tracks WHERE assembly_id=?").get(c.fixture.assemblyId);
-      assert.ok(statSync(row.output_path).size > 1000); assert.match(readFileSync(row.srt_path, "utf8"), /真正落档并烧录的字幕/);
+      assert.ok(statSync(row.output_path).size > 1000); assert.match(readFileSync(row.srt_path, "utf8").replace(/\r?\n/gu, ""), /真正落档并烧录的字幕/);
       await c.wait(async () => await c.cue().isEnabled(), "UI unlocks after real render completion");
     });
     await runCase("recap-coalescing", async c => {

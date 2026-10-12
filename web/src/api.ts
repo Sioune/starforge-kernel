@@ -1461,7 +1461,7 @@ export const api = {
   characterLabels: (assemblyId: string) => call<{ labels: CharacterLabel[] }>("GET", `/api/assemblies/${assemblyId}/character-labels`),
   ensureCharacterLabels: (assemblyId: string) =>
     call<{ created: number; labels: CharacterLabel[] }>("POST", `/api/assemblies/${assemblyId}/character-labels/ensure`),
-  saveCharacterLabel: (assemblyId: string, label: Partial<CharacterLabel> & { id?: string }) =>
+  saveCharacterLabel: (assemblyId: string, label: Partial<CharacterLabel> & { id?: string; createOnly?: boolean }) =>
     call<{ label: CharacterLabel }>("POST", `/api/assemblies/${assemblyId}/character-labels`, label),
   deleteCharacterLabel: (assemblyId: string, labelId: string) =>
     call<{ ok: boolean }>("DELETE", `/api/assemblies/${assemblyId}/character-labels/${labelId}`),

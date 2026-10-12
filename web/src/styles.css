@@ -1884,11 +1884,17 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
 .assembly-character-label-list { margin-top: 12px; display: grid; gap: 8px; }
 .assembly-character-label-row {
   display: grid;
-  grid-template-columns: 130px minmax(160px, 1fr) 118px 104px 96px;
+  grid-template-columns: minmax(130px, 1fr) minmax(160px, 2fr) 118px 104px 96px auto;
   gap: 8px;
   align-items: center;
 }
 .assembly-character-label-toggle { display: flex; align-items: center; gap: 8px; }
+.assembly-character-label-toggle input[type="checkbox"] { width: auto; flex: 0 0 auto; }
+.assembly-character-label-toggle input[aria-label="人物姓名"] { min-width: 0; }
+.assembly-character-label-help { display: block; margin-top: 10px; color: var(--muted); line-height: 1.6; }
+.assembly-character-label-duration { font-size: 12px; color: var(--muted); }
+.assembly-character-label-add { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.assembly-character-label-add input { flex: 1 1 200px; min-width: 0; }
 .assembly-character-label-row input,
 .assembly-character-label-row select { width: 100%; }
 @media (max-width: 980px) {
