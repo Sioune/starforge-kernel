@@ -65,6 +65,14 @@ test("有真实退避且未用完三次恢复额度的资产明确显示自动�
   issue.status="needs_decision";issue.attempts.technical=3;issue.nextCheckAt=undefined;row.state_json=toJson(state);
   assert.equal(checkpointMessageInfo(row).blockers[1].mode,"manual");
 });
+
+test("旧检查点只有错误代码而没有原因也能读取，不捏造原因或改变原生产授权",()=>{
+  const f=fixture();run("UPDATE episode_pipelines SET error_json=? WHERE id=?",toJson({code:"KEYFRAME_ASSET_COVERAGE_BLOCKED"}),f.p.id);
+  const before=get("SELECT * FROM episode_pipelines WHERE id=?",f.p.id);
+  const entry=getPipelineExecutionSnapshot().pipelines.find(p=>p.id===f.p.id)!;
+  assert(entry.messageInfo!.summary.includes("原记录没有附具体原因"));
+  assert.deepEqual(get("SELECT * FROM episode_pipelines WHERE id=?",f.p.id),before);
+});
 test("单条错误本身过长时仍保持有界当前原因，不整段带入状态",()=>{
   const message=independentAssetStatusMessage("原身份待决定；".repeat(30000),"地下草图","原结果未回收；".repeat(30000));
   assert(message.length<=600);assert(message.startsWith("原卡点：原身份待决定"));assert(message.includes("地下草图"));

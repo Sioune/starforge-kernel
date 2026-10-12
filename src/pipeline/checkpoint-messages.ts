@@ -18,7 +18,10 @@ const fullMessage=(row:Row)=>{
   return error?.message&&row.message!==error.message?`当前原因：${error.message}\n\n原始运行记录：\n${row.message}`:row.message;
 };
 export function checkpointMessageInfo(row:Row):CheckpointMessageInfo{
-  const state=fromJson<State>(row.state_json,{}),error=state.independentAssetPreparation?.suspended.error??fromJson<ErrorInfo|null>(row.error_json,null);
+  const state=fromJson<State>(row.state_json,{})??{};
+  const rawError=state.independentAssetPreparation?.suspended?.error??fromJson<ErrorInfo|null>(row.error_json,null);
+  const error=rawError?{code:String(rawError.code??"CHECKPOINT_BLOCKED"),
+    message:typeof rawError.message==="string"&&rawError.message.trim()?rawError.message:"原记录没有附具体原因，请查看当前检查点。"}:null;
   const href=row.scope_shot_id?`#/shot/${row.scope_shot_id}`:`#/episode/${row.episode_id}`;
   const blockers:CheckpointMessageInfo["blockers"]=[];
   const eligible=["running","attention"].includes(row.status);
@@ -32,15 +35,16 @@ export function checkpointMessageInfo(row:Row):CheckpointMessageInfo{
   for(const[id,failure]of failures){
     if(failure.recoveredAt)continue;
     const item=getAssetItem(id);if(!item||item.dramaId!==dramaId)continue;
+    const code=String(failure.code??"ASSET_RECOVERY_UNKNOWN");
     const issue=failure.recoveryKey?state.recoveryIssues?.[failure.recoveryKey]:undefined;
-    const automatic=eligible&&failure.retryable!==false&&issue?.runId===row.run_id&&issue.code===failure.code&&issue.category==="technical"
-      &&["retry_at","waiting_provider"].includes(issue.status)&&issue.attempts.technical<3&&Boolean(issue.nextCheckAt);
-    const original=failure.code.startsWith("CODEX_IMAGE_ORIGINAL_")||failure.code==="CODEX_IMAGE_FILE_MISSING";
-    const reason=failure.code==="CODEX_IMAGE_ORIGINAL_INTERRUPTED"?"原生成线程已中断，需核对原产物或上传已有文件。"
-      :failure.code==="CODEX_IMAGE_FILE_MISSING"?"原图像任务没有有效产物，需核对原任务或提供新候选。":shortMessage(failure.message,180);
-    blockers.push({key:`asset:${id}:${failure.code}`,label:item.title,message:reason,mode:automatic?"automatic":"manual",
+    const automatic=eligible&&failure.retryable!==false&&issue?.runId===row.run_id&&issue.code===code&&issue.category==="technical"
+      &&["retry_at","waiting_provider"].includes(issue.status)&&(issue.attempts?.technical??3)<3&&Boolean(issue.nextCheckAt);
+    const original=code.startsWith("CODEX_IMAGE_ORIGINAL_")||code==="CODEX_IMAGE_FILE_MISSING";
+    const reason=code==="CODEX_IMAGE_ORIGINAL_INTERRUPTED"?"原生成线程已中断，需核对原产物或上传已有文件。"
+      :code==="CODEX_IMAGE_FILE_MISSING"?"原图像任务没有有效产物，需核对原任务或提供新候选。":shortMessage(failure.message||"原资产尚未恢复，请核对当前资产。",180);
+    blockers.push({key:`asset:${id}:${code}`,label:item.title,message:reason,mode:automatic?"automatic":"manual",
       actionLabel:automatic?"查看恢复进展":original?"核对原任务／上传候选":"检查资产",href:`#/asset/${id}`,
-      ...(failure.jobId?{jobId:failure.jobId}:{}),...(issue?.code===failure.code?{attempts:issue.attempts.technical}: {})});
+      ...(failure.jobId?{jobId:failure.jobId}:{}),...(issue?.code===code?{attempts:issue.attempts?.technical}: {})});
   }
   const assetManual=blockers.filter(b=>b.key.startsWith("asset:")&&b.mode==="manual").length;
   const primary=error?.code==="ASSET_DISCOVERY_DECISION"?"需确认本镜原文与资产的对应关系。"

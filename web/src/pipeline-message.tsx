@@ -24,7 +24,7 @@ export function PipelineMessage({text,info,onNavigate}:{text:string;info?:Checkp
     <p className="pipeline-message-summary">{summary}</p>
     {Boolean(info?.blockers.length)&&<ul className="pipeline-blockers">{info!.blockers.map(blocker=><li key={blocker.key}>
       <div><strong>{blocker.label}</strong><span className={blocker.mode==="manual"?"needs-attention":""}>{blocker.mode==="manual"?"需要你处理":"自动恢复中"}
-        {blocker.attempts!==undefined&&blocker.mode==="automatic"?` · 第 ${blocker.attempts}/3 次`:""}</span></div>
+        {blocker.attempts!==undefined&&blocker.mode==="automatic"?` · 尝试 ${blocker.attempts}/3 次`:""}</span></div>
       <p>{blocker.message}</p><a href={blocker.href} onClick={onNavigate}>{blocker.actionLabel}</a>
     </li>)}</ul>}
     {(info?info.rawLength>summary.length:text.length>220)&&<details className="pipeline-message-details" open={open} onToggle={event=>{
