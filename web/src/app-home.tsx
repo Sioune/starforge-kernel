@@ -266,7 +266,7 @@ function DramaAutomaticImageLimitSettings({ drama, onSaved, onDirtyChange }: { d
   };
   return <div className="project-wizard-wide">
     <label><span>自动生图上限（张，含首次生图）</span><input aria-label="自动生图上限" type="number" min={1} max={MAX_AUTOMATIC_IMAGE_LIMIT} step={1}
-      value={value} onChange={e => { fence.changed("limit"); setValue(e.target.value); setFeedback(""); }} /></label>
+      value={value} onChange={e => { fence.changed("limit"); setValue(e.target.value); onDirtyChange(busy || e.target.value !== String(automaticImageLimit(drama.enginePreferences))); setFeedback(""); }} /></label>
     <p className="hint">默认 4 张，可按本剧复杂度设为 2、5、6 张等（1–12）。逐张修复并审核，达到上限仍未通过才转人工；文字修复、复审和原任务接回不另算一张。已有收费预算和质量判断继续生效。</p>
     <button disabled={busy || limit === undefined} onClick={() => void save()}>{busy ? "保存生图上限中…" : "保存生图上限"}</button>
     {feedback && <p className="hint" role="status">{feedback}</p>}
