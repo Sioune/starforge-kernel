@@ -7128,9 +7128,12 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
 
     const contentRetry = ["ASSET_BRIEF_REVIEW_FAILED", "ASSET_IMAGE_REVIEW_FAILED", "KEYFRAME_IMAGE_REVIEW_FAILED",
       "CODEX_PROMPT_INVALID", "ASSET_BRIEF_INVALID", "PROMPT_INVALID"].includes(code);
+    const contentRetryLimit = code === "ASSET_IMAGE_REVIEW_FAILED"
+      ? Math.max(0, imageAttemptLimitForDrama(targetId ? getAssetItem(targetId)?.dramaId : undefined) - 1)
+      : MAX_TARGET_RETRIES;
     // Clearing an unknown failed image/video job would authorize another paid submission.
     // Only an explicit bounded content repair may create a new generation attempt.
-    if (targetId && contentRetry && nextAttempts <= MAX_TARGET_RETRIES) {
+    if (targetId && contentRetry && nextAttempts <= contentRetryLimit) {
       const nextState = clearActiveState(latest, {
         ...state,
         ...(code==="ASSET_IMAGE_REVIEW_FAILED" ? {
@@ -7154,10 +7157,10 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
         status: "running",
         activeJobId: null,
         state: nextState,
-        message: `${label}处理失败，正在进行第 ${nextAttempts}/${MAX_TARGET_RETRIES} 次重试：${message}`,
+        message: `${label}处理失败，正在进行第 ${nextAttempts}/${contentRetryLimit} 次重试：${message}`,
         error: null,
       });
-      return { did: true, pipelineId: latest.id, detail: `retry ${nextAttempts}/${MAX_TARGET_RETRIES}: ${code}` };
+      return { did: true, pipelineId: latest.id, detail: `retry ${nextAttempts}/${contentRetryLimit}: ${code}` };
     }
 
     if (targetId && latest.stage === "prepare-assets" && code !== "PIPELINE_JOB_CANCELLED") {

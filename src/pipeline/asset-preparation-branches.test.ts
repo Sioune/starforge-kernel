@@ -53,10 +53,11 @@ function newSeal(f:Awaited<ReturnType<typeof fixture>>,name="先皇后私印") {
   const item=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:newId("P"),entityName:name,itemType:"prop-master",title:name});
   addShotAssetRef({shotId:f.shot.id,itemId:item.id});return item;
 }
-function mockAssetWorkflow(calls:string[],failFirst=false){
+function mockAssetWorkflow(calls:string[],failFirst:boolean|number=false){
   let imageAudits=0;
+  const failingImages=typeof failFirst==="number"?failFirst:failFirst?1:0;
   adapter.run=async(_ctx,request)=>{const image=(request.referenceImages?.length??0)>0;calls.push(`audit:${image?"image":"brief"}`);
-    return {ok:true,output:{kind:"text",text:toJson(review(image && ++imageAudits===1 && failFirst))}};};
+    return {ok:true,output:{kind:"text",text:toJson(review(image && ++imageAudits<=failingImages))}};};
   globalThis.fetch=async(url,init)=>{
     const path=new URL(String(url)).pathname.replace(/^\/api/u,"");calls.push(path);
     if(path.endsWith("/design-brief")) {
@@ -71,6 +72,8 @@ function mockAssetWorkflow(calls:string[],failFirst=false){
       const asset=createShotAsset({dramaId:item.dramaId!,shotId:shot.id,kind:"image",mime:"image/png",path:file,bytes:10,sha256:result.job.id});
       run("UPDATE assets SET shot_id=NULL,asset_item_id=?,job_id=? WHERE id=?",itemId,result.job.id,asset.id);
       run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"file",assetId:asset.id}),result.job.id);
+      // Mirror the runner's completion transition before invoking real candidate QC/rejection.
+      run("UPDATE asset_items SET status='generated' WHERE id=? AND status<>'approved'",itemId);
     }
     return response;
   };
@@ -187,6 +190,22 @@ test("原失败任务未丢失；新批准且含最新驳回的设定自动接�
   assert.equal(row.state.assetPreparationFailures[f.old.id].result,"approved-asset-present");
   assert.equal(get<any>("SELECT status FROM jobs WHERE id=?",original.job.id).status,"failed");
   assert.equal(calls.filter(c=>c.endsWith("/generate")).length,1);
+});
+
+for(const limit of [2,4,6]) for(const finalPass of [true,false]) test(`资产 ${limit} 张完整修复闭环：第 ${limit} 张${finalPass?"通过批准":"仍失败转人工"}，不被三次修复提前停止`,async()=>{
+  const f=await fixture(),seal=newSeal(f),calls:string[]=[];
+  updateDrama(f.drama.id,{enginePreferences:{...f.drama.enginePreferences,"kernel.engine.pipeline.image-attempt-limit":String(limit)}});
+  mockAssetWorkflow(calls,finalPass?limit-1:limit);
+  run("UPDATE episode_pipelines SET config_json=json_set(config_json,'$.autoReviewEnabled',json('true')) WHERE episode_id=?",f.episode.id);
+  run("UPDATE episode_shot_pipelines SET config_json=json_set(config_json,'$.autoReviewEnabled',json('true')) WHERE episode_id=?",f.episode.id);
+  for(let i=0;i<limit*6+4;i++)await step();
+  assert.equal(calls.filter(c=>c.endsWith("/generate")).length,limit,toJson(calls));
+  assert.equal(calls.filter(c=>c==="audit:image").length,limit);
+  assert.equal(getAssetItem(seal.id)?.status,finalPass?"approved":"draft");
+  if(!finalPass) assert.equal(checkpoint(f.episode.id).status,"attention","All rejected candidates stay blocked for a human decision");
+  assert.equal(calls.filter(c=>c.endsWith("/design-brief")).length,limit);
+  for(let i=0;i<3;i++)await step();
+  assert.equal(calls.filter(c=>c.endsWith("/generate")).length,limit,"Repeated dispatch cannot spend an extra image");
 });
 
 test("首次图片形制驳回先修改并重审设定，再生成和审核；自动驳回来源可辨",async()=>{
