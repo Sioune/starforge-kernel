@@ -3,6 +3,7 @@ import { createDraftReadFence } from "./draft-read-fence.ts";
 import { api, type Drama, type EpisodeSummary, type ImportPreview, type ImportResult, type ProductionContract } from "./api.ts";
 import { useAsync, StudioHero, ErrorLine, useManagementConfirmation, Crumbs, prefetchEpisodeNavigation } from "./app-shared.tsx";
 import { RECAP_TEMPLATES, type RecapTemplateId } from "../../src/shared/recap-template.ts";
+import { AUTOMATIC_IMAGE_LIMIT_KEY, automaticImageLimit, MAX_AUTOMATIC_IMAGE_LIMIT, parseAutomaticImageLimit } from "../../src/shared/automatic-image-limit.ts";
 
 export function DramaList() {
   const { data, error, reload } = useAsync(() => api.dramas(), []);
@@ -237,11 +238,47 @@ export function EpisodeImportPanel({ dramaId, onDone }: { dramaId: string; onDon
   );
 }
 
+function DramaAutomaticImageLimitSettings({ drama, onSaved, onDirtyChange }: { drama: Drama; onSaved: () => void; onDirtyChange: (dirty: boolean) => void }) {
+  const [value, setValue] = useState(String(automaticImageLimit(drama.enginePreferences)));
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const fence = useMemo(() => createDraftReadFence<"limit">(), [drama.id]);
+  useEffect(() => { fence.open(); return () => fence.close(); }, [fence]);
+  useEffect(() => { if (fence.pristine("limit")) setValue(String(automaticImageLimit(drama.enginePreferences))); },
+    [fence, drama.enginePreferences[AUTOMATIC_IMAGE_LIMIT_KEY]]);
+  const limit = parseAutomaticImageLimit(value);
+  useEffect(() => { onDirtyChange(busy || value !== String(automaticImageLimit(drama.enginePreferences))); },
+    [busy,value,drama.enginePreferences[AUTOMATIC_IMAGE_LIMIT_KEY],onDirtyChange]);
+  const save = async () => {
+    if (limit === undefined) return;
+    const submitted = fence.captureWrite(["limit"]);
+    setBusy(true); setFeedback("");
+    try {
+      const result = await api.updateDramaEnginePreferences(drama.id, { [AUTOMATIC_IMAGE_LIMIT_KEY]: String(limit) });
+      if (!fence.isActiveWrite(submitted)) return;
+      const current = fence.isCurrentWrite(submitted);
+      if (current) setValue(String(automaticImageLimit(result.drama.enginePreferences)));
+      setFeedback(current ? `已保存：本剧每镜／每份资产每轮最多 ${limit} 张；已有次数保留，后续重试使用新上限。`
+        : "已保存提交时的生图上限；保存期间的新修改已保留，请再次保存。");
+      onSaved();
+    } catch (e) { if (fence.isActiveWrite(submitted)) setFeedback(e instanceof Error ? e.message : String(e)); }
+    finally { if (fence.isActiveWrite(submitted)) setBusy(false); }
+  };
+  return <div className="project-wizard-wide">
+    <label><span>自动生图上限（张，含首次生图）</span><input aria-label="自动生图上限" type="number" min={1} max={MAX_AUTOMATIC_IMAGE_LIMIT} step={1}
+      value={value} onChange={e => { fence.changed("limit"); setValue(e.target.value); setFeedback(""); }} /></label>
+    <p className="hint">默认 4 张，可按本剧复杂度设为 2、5、6 张等（1–12）。逐张修复并审核，达到上限仍未通过才转人工；文字修复、复审和原任务接回不另算一张。已有收费预算和质量判断继续生效。</p>
+    <button disabled={busy || limit === undefined} onClick={() => void save()}>{busy ? "保存生图上限中…" : "保存生图上限"}</button>
+    {feedback && <p className="hint" role="status">{feedback}</p>}
+  </div>;
+}
+
 export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved: () => void }) {
   const dashboard = useAsync(() => api.dramaDashboard(drama.id), [drama.id]);
   const [contract, setContract] = useState<ProductionContract>(drama.productionContract);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [imageLimitDirty, setImageLimitDirty] = useState(false);
   const [error, setError] = useState("");
   const [note, setNote] = useState("");
   const draftFence = useMemo(() => createDraftReadFence<"contract">(), [drama.id]);
@@ -269,7 +306,7 @@ export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved
     <section className="project-control-center">
       <div className="project-dashboard-head">
         <div><span className="project-dashboard-kicker">PROJECT CONTROL CENTER</span><h2>项目生产总览</h2></div>
-        <button className="ghost" onClick={() => setEditing((value) => !value)}>{editing ? "收起生产契约" : "编辑生产契约"}</button>
+        <button className="ghost" onClick={() => setEditing((value) => !value)}>{editing ? "收起生产设置" : "编辑基本信息与生产设置"}</button>
       </div>
       <ErrorLine text={dashboard.error} />
       <div className="project-metric-grid">
@@ -284,8 +321,10 @@ export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved
         <span>契约 v{drama.productionContractVersion}</span><b>{contract.genre}</b><span>{contract.delivery.aspectRatio} · {contract.delivery.resolution}</span>
         <span>单镜 {contract.pacing.minShotSeconds}–{contract.pacing.maxShotSeconds}s</span><span>单集 {contract.pacing.targetEpisodeSeconds}s</span>
         <span>总装默认 {contract.pacing.defaultAssemblySpeed}×</span><span>{contract.dialogue.dialogueFirst ? "对白优先" : "旁白可优先"}</span>
+        <span>自动生图最多 {automaticImageLimit(drama.enginePreferences)} 张／轮</span>
       </div>
       {editing && <div className="project-contract-editor">
+        <DramaAutomaticImageLimitSettings drama={drama} onSaved={onSaved} onDirtyChange={setImageLimitDirty} />
         <label><span>题材与节奏</span><input value={contract.genre} onChange={(e) => changeContract({ ...contract, genre: e.target.value })} /></label>
         <label><span>画幅</span><select value={contract.delivery.aspectRatio} onChange={(e) => patchDelivery({ aspectRatio: e.target.value })}><option>3:4</option><option>9:16</option><option>1:1</option><option>4:3</option><option>16:9</option></select></label>
         <label className="project-wizard-wide"><span>视觉语言</span><input value={contract.visualLanguage} onChange={(e) => changeContract({ ...contract, visualLanguage: e.target.value })} /></label>
@@ -298,7 +337,7 @@ export function ProjectControlCenter({ drama, onSaved }: { drama: Drama; onSaved
         <label><span>总装默认倍速</span><input type="number" min={0.25} max={4} step={0.05} value={contract.pacing.defaultAssemblySpeed} onChange={(e) => patchPacing({ defaultAssemblySpeed: Number(e.target.value) })} /></label>
         <label className="project-wizard-wide"><span>对白 / 旁白策略</span><textarea rows={2} value={contract.dialogue.narrationPolicy} onChange={(e) => changeContract({ ...contract, dialogue: { ...contract.dialogue, narrationPolicy: e.target.value } })} /></label>
         <label className="project-wizard-wide"><span>禁用内容</span><textarea rows={2} value={contract.forbiddenContent} onChange={(e) => changeContract({ ...contract, forbiddenContent: e.target.value })} /></label>
-        <div className="project-contract-actions"><button className="primary" disabled={busy || contract.pacing.maxShotSeconds < contract.pacing.minShotSeconds} onClick={() => void save()}>{busy ? "保存中…" : "保存并发布新版本"}</button><span className="hint">保存后供本项目后续拆镜、提示词和自动化读取。</span></div>
+        <div className="project-contract-actions"><button className="primary" disabled={busy || imageLimitDirty || contract.pacing.maxShotSeconds < contract.pacing.minShotSeconds} onClick={() => void save()}>{busy ? "保存中…" : "保存并发布新版本"}</button><span className="hint">{imageLimitDirty ? "请先保存上方生图上限，再发布生产契约。" : "保存后供本项目后续拆镜、提示词和自动化读取。"}</span></div>
         <ErrorLine text={error} />
       </div>}
       {note && <p className="hint">{note}</p>}

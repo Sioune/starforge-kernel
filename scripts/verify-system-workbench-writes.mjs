@@ -15,7 +15,7 @@ const arg = key => { const at = process.argv.indexOf(key); return at < 0 ? undef
 const root = resolve(import.meta.dirname, "..");
 const names = ["asset-design", "asset-continuity", "asset-unrelated-edit", "asset-continuity-rejected",
   "shot-narrative", "shot-keyframe", "shot-video", "asset-route", "shot-route", "keyframe-changed-no-followup", "keyframe-leave-no-followup",
-  "keyframe-prepare-read-changed", "keyframe-prepare-read-leave", "contract-save", "contract-route", "episode-save", "episode-route",
+  "keyframe-prepare-read-changed", "keyframe-prepare-read-leave", "contract-save", "contract-route", "contract-image-limit-save", "contract-image-limit-route", "episode-save", "episode-route",
   "episode-shot-save", "episode-shot-close", "provider-save", "provider-secret-save", "provider-secret-superseded", "provider-route",
   "refhost-save", "refhost-probe-changed", "refhost-probe-leave"];
 const keyframes = suffix => ["左上", "右上", "左下", "右下"].map(x => `${x}：控制台指示灯${suffix}。`).join("\n");
@@ -163,7 +163,7 @@ if (arg("--child")) {
         await page.goto(`${origin}/#/${kind}${id ? `/${id}` : ""}`);
         if (kind === "asset") { await page.getByRole("heading", { name: `资产 ${target.title}`, exact: true }).waitFor(); await assetPrompt().waitFor(); }
         else if (kind === "shot") { await shotPrompt("video").waitFor(); await wait(async () => await shotPrompt("narrative").inputValue() === "控制台指示灯熄灭。", "Initial actual shot loaded"); }
-        else if (kind === "drama") await button("编辑生产契约").waitFor();
+        else if (kind === "drama") await button("编辑基本信息与生产设置").waitFor();
         else if (kind === "episode") await page.getByRole("heading", { name: "本集内容", exact: true }).waitFor();
         else await page.locator(`[data-profile-id="${target.profileId}"]`).waitFor();
       };
@@ -276,14 +276,14 @@ if (arg("--child")) {
     });
     for (const leave of [false, true]) await runCase(`contract-${leave ? "route" : "save"}`, async c => {
       const defaultWorldRules = (await c.read()).drama.productionContract.worldRules;
-      c.allow("PATCH"); c.hold("PATCH", "", "save"); await c.button("编辑生产契约").click();
+      c.allow("PATCH"); c.hold("PATCH", "", "save"); await c.button("编辑基本信息与生产设置").click();
       const genre = () => c.page.getByRole("textbox", { name: "题材与节奏", exact: true });
       await genre().fill("提交的科幻生产契约"); await c.page.getByRole("textbox", { name: "世界观与连续性", exact: true }).fill("提交的世界规则");
       await c.button("保存并发布新版本").click(); await c.committed("save");
       assert.equal((await c.read()).drama.productionContract.genre, "提交的科幻生产契约");
       if (leave) {
         await c.page.evaluate(id => { location.hash = `#/drama/${id}`; }, fixtures["protected-control"].dramaId);
-        await c.button("编辑生产契约").click(); await genre().waitFor();
+        await c.button("编辑基本信息与生产设置").click(); await genre().waitFor();
       } else { await genre().fill("新古风契约待保存"); await c.page.getByRole("textbox", { name: "世界观与连续性", exact: true }).fill(""); }
       await c.release("save");
       if (leave) { await delay(250); assert.notEqual(await genre().inputValue(), "提交的科幻生产契约"); assert.equal(c.caseCommands.length, 1); }
@@ -294,10 +294,41 @@ if (arg("--child")) {
         const saved = (await c.read()).drama.productionContract; assert.equal(saved.genre, "新古风契约待保存");
         assert.equal(c.caseCommands[1].body.productionContract.worldRules, "", "The clear was submitted, not lost before saving");
         assert.equal(saved.worldRules, defaultWorldRules, "Required production rules retain the existing server normalization");
-        await c.button("编辑生产契约").click();
+        await c.button("编辑基本信息与生产设置").click();
         assert.equal(await c.page.getByRole("textbox", { name: "世界观与连续性", exact: true }).inputValue(), defaultWorldRules);
         assert.equal(c.caseCommands.length, 2);
       } c.noGeneration();
+    });
+    for (const leave of [false, true]) await runCase(`contract-image-limit-${leave ? "route" : "save"}`, async c => {
+      const key="kernel.engine.pipeline.image-attempt-limit",original=(await c.read()).drama;
+      await c.button("编辑基本信息与生产设置").click();
+      const input=()=>c.page.getByRole("spinbutton",{name:"自动生图上限",exact:true});
+      assert.equal(await input().inputValue(),"4");
+      for(const invalid of ["", "0", "13", "1.5"]) {
+        await input().fill(invalid);assert.equal(await c.button("保存生图上限").isEnabled(),false);
+        assert.equal(await c.button("保存并发布新版本").isEnabled(),false,"Do not close and discard the unsaved limit draft");
+      }
+      c.allow("PATCH","/engine-preferences");c.hold("PATCH","/engine-preferences","limit-save");
+      await input().fill("2");await c.button("保存生图上限").click();await c.committed("limit-save");
+      assert.equal((await c.read()).drama.enginePreferences[key],"2");
+      if(leave) {
+        await c.open(fixtures["protected-control"],"drama");await c.button("编辑基本信息与生产设置").click();
+        assert.equal(await input().inputValue(),"4");await input().fill("5");
+      } else await input().fill("6");
+      await c.release("limit-save");
+      if(leave) {
+        await delay(200);assert.equal(await input().inputValue(),"5");assert.equal(c.caseCommands.length,1);
+      } else {
+        await c.page.getByText("已保存提交时的生图上限；保存期间的新修改已保留，请再次保存。",{exact:true}).waitFor();
+        assert.equal(await input().inputValue(),"6");await c.button("保存生图上限").click();
+        await c.wait(async()=>(await c.read()).drama.enginePreferences[key]==="6","Project image ceiling saved");
+        await c.page.getByText("已保存：本剧每镜／每份资产每轮最多 6 张；已有次数保留，后续重试使用新上限。",{exact:true}).waitFor();
+        assert.equal(c.caseCommands.length,2);
+      }
+      const saved=(await c.read()).drama;
+      assert.equal(saved.productionContractHash,original.productionContractHash);
+      for(const [k,v] of Object.entries(original.enginePreferences))assert.equal(saved.enginePreferences[k],v);
+      c.noGeneration();
     });
     for (const leave of [false, true]) await runCase(`episode-${leave ? "route" : "save"}`, async c => {
       const card = () => c.page.getByRole("heading", { name: "本集内容", exact: true }).locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' card ')][1]");

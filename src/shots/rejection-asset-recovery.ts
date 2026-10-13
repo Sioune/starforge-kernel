@@ -8,6 +8,7 @@ import { getProfile } from "../providers/registry.ts";
 import { autoReviewAllowsProgress } from "../workflow/auto-review.ts";
 import { auditAssetImage, getEpisodePipeline } from "../pipeline/episode-pipeline.ts";
 import { isTransientTechnicalFailure, technicalRecoveryDelayMs } from "../pipeline/recovery-policy.ts";
+import { imageAttemptLimitForDrama } from "../pipeline/image-attempt-limit.ts";
 import {
   createRejectionAuditRetryJob,
   getRejectionRemediationCycle,
@@ -27,7 +28,6 @@ class RecoveryError extends Error {
   technical: boolean;
   constructor(code: string, message: string, technical = false) { super(message); this.code = code; this.technical = technical; }
 }
-const MAX_QUALITY_REPAIRS = 2;
 const activeCycles = new Map<string, Promise<void>>();
 const activeItemIds = new Set<string>();
 type Recovery = NonNullable<RejectionAudit["assetRecovery"]>;
@@ -97,10 +97,11 @@ async function applyPendingRejection(baseUrl: string, cycle: PromptRemediationCy
   const next: Recovery = { ...recovery, pendingRejection: undefined, technicalAttempts: 0,
     action: "rewrite-design", nextCheckAt: undefined,
     lastError: { code: "ASSET_IMAGE_QUALITY_FAILED", message: pending.reason, kind: "quality" } };
-  if ((next.qualityAttempts ?? 0) > MAX_QUALITY_REPAIRS)
-    stop(cycle, `完成 ${MAX_QUALITY_REPAIRS} 次设计修正后仍未通过图片质检：${pending.reason}`, next);
+  const limit = imageAttemptLimitForDrama(getAssetItem(itemId)?.dramaId);
+  if ((next.qualityAttempts ?? 0) >= limit)
+    stop(cycle, `本轮 ${limit} 张候选仍未通过图片质检：${pending.reason}`, next);
   else updateRejectionAssetRecovery(cycle.id, { recovery: next,
-    summary: `图片未通过；已保存驳回理由，自动修正设计后再生成候选（${next.qualityAttempts}/${MAX_QUALITY_REPAIRS}）。` });
+    summary: `图片未通过；已保存驳回理由，自动修正设计后再生成候选（${next.qualityAttempts}/${limit} 张）。` });
 }
 
 /**
@@ -221,6 +222,12 @@ async function advanceRecovery(baseUrl: string, cycle: PromptRemediationCycle): 
     ? { wave: cycle.audit.assetRecovery.wave, itemId: item.id }
     : { ...(cycle.audit.assetRecovery ?? { wave: 1 }), itemId: item.id, nextCheckAt: undefined };
   if (recovery.pendingRejection) { await applyPendingRejection(baseUrl, cycle, item.id, recovery); return true; }
+  // Lowering the setting does not cancel an in-flight job, but cannot queue another image.
+  const imageLimit = imageAttemptLimitForDrama(item.dramaId);
+  if (!recovery.jobId && (recovery.qualityAttempts ?? 0) >= imageLimit) {
+    stop(cycle, `本轮 ${recovery.qualityAttempts} 张候选未通过，已达到本剧 ${imageLimit} 张上限`, recovery);
+    return true;
+  }
   if (recovery?.itemId === item.id && recovery.jobId) {
     if (recovery.phase === "brief") {
       const result = await apiCall<{

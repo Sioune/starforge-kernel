@@ -1,4 +1,4 @@
-import { KEYFRAME_ROUND_IMAGES, KEYFRAME_ROUND_REPLANS, newKeyframeRound, canReplanKeyframe,
+import { KEYFRAME_ROUND_REPLANS, keyframeImageLimit, newKeyframeRound, canReplanKeyframe,
   recordKeyframeGeneration, recordKeyframeQc, keyframeRoundFailed, canRetryKeyframeExecution, type KeyframeRound } from "./keyframe-round.ts";
 import { createHash } from "node:crypto";
 import { reconcileMediaQueueOwners } from "../runtime/media-queue-owner.ts";
@@ -87,7 +87,9 @@ import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssu
 import { fairShotOrder, shotDependencyWait } from "./shot-scheduler.ts";
 import { aggregateRetryLedger } from "./retry-ledger.ts";
 import { acceptedBriefAfter, freshAssetCandidateAfter, assetGenerationJobs, assetPreparationInputVersion, assetPreparationOrder,
-  hasUnreviewedHumanRejection, MAX_ASSET_GENERATIONS_PER_RUN, repairableAssetImageReview } from "./asset-preparation-policy.ts";
+  hasUnreviewedHumanRejection, repairableAssetImageReview } from "./asset-preparation-policy.ts";
+import { imageAttemptLimitForDrama, imageAttemptLimitForShot } from "./image-attempt-limit.ts";
+import { automaticImageReplanLimit } from "../shared/automatic-image-limit.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
 import {checkpointMessageInfo,checkpointMessageFields,independentAssetStatusMessage,type CheckpointMessageInfo} from "./checkpoint-messages.ts";
 import type { ManualShotHold } from "./manual-shot-hold.ts";
@@ -1260,7 +1262,14 @@ const MAX_TARGET_RETRIES = 3;
 const MAX_VIDEO_PROMPT_REWRITES = 2;
 /** 同一轮流水线最多两次重新规划；每次必须真正改写四格输入才可再次付费生图。 */
 const MAX_KEYFRAME_AUTO_REPLANS = 2;
-function currentKeyframeRound(state: PipelineState, shotId: string) { return state.keyframeRounds?.[shotId]?.at(-1); }
+function currentKeyframeRound(state: PipelineState, shotId: string): KeyframeRound | undefined {
+  const round = state.keyframeRounds?.[shotId]?.at(-1);
+  if (!round) return;
+  const imageLimit = imageAttemptLimitForShot(shotId);
+  // A setting change adjusts the ceiling of this same ledger, never its paid count.
+  return { ...round, imageLimit, replanLimit: round.replanLimit === 2 ? 2
+    : Math.max(round.replanLimit ?? KEYFRAME_ROUND_REPLANS, automaticImageReplanLimit(imageLimit)) };
+}
 function withKeyframeRound(state: PipelineState, shotId: string, round: KeyframeRound): PipelineState {
   const rounds = state.keyframeRounds?.[shotId] ?? [];
   return { ...state, keyframeRounds: { ...state.keyframeRounds, [shotId]: rounds.at(-1)?.id === round.id
@@ -1274,13 +1283,13 @@ function keyframeRoundForHumanResume(row: PipelineRow, state: PipelineState, sho
     || (row.active_job_id && active?.status !== "succeeded")) return state;
   const shot = getShot(shotId);
   if (shot && keyframeExecutionRetryReady(state, shot)) return state;
-  return withKeyframeRound(state, shotId, newKeyframeRound(newId("kround"), nowIso(), state.keyframeRemediationAttempts?.[shotId]?.attempts ?? 0));
+  return withKeyframeRound(state, shotId, newKeyframeRound(newId("kround"), nowIso(), state.keyframeRemediationAttempts?.[shotId]?.attempts ?? 0, imageAttemptLimitForShot(shotId)));
 }
 function keyframeExecutionRetryReady(state: PipelineState, shot: Shot): boolean {
   const review = state.assetDiscoveryReports?.[shot.id];
   const execution = review && getJobExecution(review.jobId);
   const input = execution?.job.status === "succeeded" ? assetDiscoveryCurrentReceiptInput(execution.request) : undefined;
-  const candidateId = state.keyframeBlocks?.[shot.id]?.candidateAssetId ?? currentKeyframeRound(state, shot.id)?.generations[0]?.assetId;
+  const candidateId = state.keyframeBlocks?.[shot.id]?.candidateAssetId ?? currentKeyframeRound(state, shot.id)?.generations.at(-1)?.assetId;
   return Boolean(shot.keyframePrompt && shot.keyframePanels.length === 4
     && canRetryKeyframeExecution(currentKeyframeRound(state, shot.id), keyframeInputSignature(shot),
       candidateId,
@@ -1501,13 +1510,13 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
     if (target) {
       const shot = getShot(target.shotId)!;
       const round = currentKeyframeRound(state, shot.id)!;
-      const candidateId = target.candidateAssetId ?? round.generations[0]!.assetId!;
+      const candidateId = target.candidateAssetId ?? round.generations.at(-1)!.assetId!;
       const review = state.assetDiscoveryReports![shot.id]!;
       const audit = state.keyframeStrategyAudits![shot.id]!;
       const qc = getKeyframeImageQc(candidateId);
       const correction = review.report.reason + "\n" + (qc?.report?.summary ?? target.reason);
       const saved = updateShot(shot.id, { keyframePrompt: shot.keyframePrompt
-        + "\n\n# 本轮第二次渲染：纠正上一张实际画面的执行偏差\n"
+        + `\n\n# 本轮第 ${round.generations.length + 1} 次渲染：纠正上一张实际画面的执行偏差\n`
         + "保持上述原四格、已确认剧情和正式参考。上一张候选质检失败，不是新的形制或剧情参考；不要复制其错误。\n"
         + correction });
       if (!saved) return false;
@@ -1515,12 +1524,12 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
       const retryAttempts = { ...state.retryAttempts };
       delete retryAttempts[retryKeyFor("generate-keyframes", "keyframe-image", shot.id)];
       state = withKeyframeRound(state, shot.id, { ...round, executionRetry: {
-        sourceAssetId: candidateId, sourceJobId: round.generations[0]!.jobId,
+        sourceAssetId: candidateId, sourceJobId: round.generations.at(-1)!.jobId,
         auditJobId: audit.auditJobId, reason: correction } });
       updatePipeline(row, { activeJobId: null, error: null, state: { ...state,
         keyframeBlocks: nextBlocks, retryAttempts, keyframeRemediationJob: undefined,
         keyframeHardFailure: undefined },
-        message: `${shot.code} 已核验为候选执行偏差；保留原有效四格与正式资产，按质检反馈生成本轮第二张，仍须独立质检` });
+        message: `${shot.code} 已核验为候选执行偏差；保留原有效四格与正式资产，按质检反馈生成本轮第 ${round.generations.length + 1}/${keyframeImageLimit(round)} 张，仍须独立质检` });
       return true;
     }
   }
@@ -3360,7 +3369,7 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
     const jobs=assetGenerationJobs(failedItem.id,parent.id,row.run_id);
     const failedAt=failure?.failedAt??row.updated_at;
     if(approvedAssetItemReady(failedItem) || ((freshAssetCandidateAfter(failedItem,failedAt)
-      || (acceptedBriefAfter(failedItem,failedAt) && jobs.length<MAX_ASSET_GENERATIONS_PER_RUN))
+      || (acceptedBriefAfter(failedItem,failedAt) && jobs.length<imageAttemptLimitForDrama(failedItem.dramaId)))
       && !propAssetPreparationIssue(failedItem.id,new Set([shot.id]))
       && !assetPreparationOrder([failedItem]).errors.length))
       return {kind:"accepted-asset" as const,item:failedItem,sourceJobId:failure?.jobId??jobs.find(j=>j.status==="failed")?.id??null};
@@ -3412,7 +3421,7 @@ function assetPreparationRecoveryPlan(row: PipelineRow, parent: PipelineRow) {
     }
     const issue=propAssetPreparationIssue(item.id,new Set([shot.id]));
     if(issue && issue.code!=="PROP_STORY_INTRODUCTION_UNCONFIRMED")return false;
-    return assetGenerationJobs(item.id,parent.id,row.run_id).length<MAX_ASSET_GENERATIONS_PER_RUN
+    return assetGenerationJobs(item.id,parent.id,row.run_id).length<imageAttemptLimitForDrama(item.dramaId)
       || Boolean(block && freshAssetCandidateAfter(item,block.failedAt));
   });
   return item?{kind:"independent-asset" as const,item,sourceJobId:state.assetPreparationFailures?.[item.id]?.jobId??null}:undefined;
@@ -3473,9 +3482,70 @@ async function reconnectAssetPreparationBranches(yieldIfBusy:()=>Promise<void>|u
           :`「${plan.item.title}」独立准备；本镜原阻断仍需决定：${error.message}`});
       recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:plan.item.id,kind:"recovery",
         detail:{action:plan.kind,sourceJobId:plan.sourceJobId,previousError:error,
-          paidAttempts:assetGenerationJobs(plan.item.id,parent.id,row.run_id).length,paidLimit:MAX_ASSET_GENERATIONS_PER_RUN,result:"started"}});
+          paidAttempts:assetGenerationJobs(plan.item.id,parent.id,row.run_id).length,paidLimit:imageAttemptLimitForDrama(plan.item.dramaId),result:"started"}});
     }
   }
+}
+
+/** Increasing the configured ceiling resumes only the same owned, evidence-backed image round. */
+export async function reconcileImageLimitChanges(yieldIfBusy:()=>Promise<void>|undefined = () => undefined) {
+  let resumed = 0;
+  ensureShotPipelineTable();
+  for (const parentSnapshot of all<PipelineRow>(`SELECT * FROM episode_pipelines p WHERE status IN ('running','attention')
+    AND (json_extract(error_json,'$.code')='KEYFRAME_IMAGE_ROUND_EXHAUSTED' OR EXISTS(
+      SELECT 1 FROM episode_shot_pipelines s WHERE s.parent_pipeline_id=p.id AND s.run_id=p.run_id
+      AND s.status='attention' AND s.stage='generate-keyframes' AND json_extract(s.error_json,'$.code')='KEYFRAME_IMAGE_ROUND_EXHAUSTED'))`)) {
+    await yieldIfBusy();
+    const parent = reloadPipeline(parentSnapshot);
+    if (!parent || parent.run_id !== parentSnapshot.run_id || !["running","attention"].includes(parent.status)
+      || pipelineConfig(parent).runScope !== "production" || pipelineConfig(parent).autoReviewEnabled === false) continue;
+    const children = shotRows(parent);
+    for (const snapshot of children.length ? children : [parent]) {
+      await yieldIfBusy();
+      const currentParent = reloadPipeline(parent);
+      if (!currentParent || currentParent.run_id !== parent.run_id || !["running","attention"].includes(currentParent.status)) break;
+      const row = snapshot.scope_shot_id
+        ? get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?",snapshot.id)
+        : reloadPipeline(snapshot);
+      if (!row || row.run_id !== parent.run_id || row.status !== "attention" || row.stage !== "generate-keyframes"
+        || row.active_job_id || pipelineLaneById.has(row.id)
+        || fromJson<{code?:string}>(row.error_json,{}).code !== "KEYFRAME_IMAGE_ROUND_EXHAUSTED"
+        || !shotResumeScopeAllows(pipelineState(currentParent),parent.run_id,row.id)) continue;
+      const state = pipelineState(row), hard = state.keyframeHardFailure;
+      const shot = hard ? getShot(hard.shotId) : undefined;
+      const savedRound = shot ? state.keyframeRounds?.[shot.id]?.at(-1) : undefined;
+      const round = shot ? currentKeyframeRound(state,shot.id) : undefined;
+      if (!shot || !savedRound || !round || hard!.category === IMAGE_SAFETY_CATEGORY || (savedRound.imageLimit ?? 2) >= keyframeImageLimit(round)
+        || !round.generations.length || round.generations.length >= keyframeImageLimit(round)
+        || !round.generations.every(g => g.qc === "failed")
+        || !canReplanKeyframe(round,state.keyframeRemediationAttempts?.[shot.id]?.attempts ?? 0)
+        || hard!.remediationSignature !== keyframeInputSignature(shot) || !hard!.repairEvidence
+        || !hard!.repairEvidence.findings.some(f => f.severity === "error")
+        || !hard!.repairEvidence.findings.filter(f => f.severity === "error").every(f => f.applicability === "applicable"
+          && f.evidence.length > 0 && Boolean(f.repair.instruction.trim())
+          && ["rewrite-prompt","replan-shot","correct-asset"].includes(f.repair.action))) continue;
+      const last = round.generations.at(-1)!;
+      const original = getJobExecution(last.jobId), candidate = last.assetId ? getAsset(last.assetId) : undefined;
+      const manual = candidate ? getKeyframeImageQc(candidate.id)?.manualReview : undefined;
+      const owner = original?.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+      if (!candidate || manual?.valid || manual?.decision === "revoke" || candidate.kind !== "image" || candidate.shotId !== shot.id || !existsSync(candidate.path) || candidate.jobId !== last.jobId
+        || original?.job.status !== "succeeded" || original.job.capability !== "image" || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id
+        || children.length > 0 && owner.shotNodeId !== row.id
+        || hard!.repairEvidence.sourceAssetId !== candidate.id
+        || listRejections("shot",shot.id).some(r=>!r.resolved && (!r.assetId || r.assetId === candidate.id))) continue;
+      const next = withKeyframeRound(clearActiveState(row,state),shot.id,round);
+      delete next.blockedInputSignature;
+      updatePipeline(row,{status:"running",error:null,finishedAt:null,state:next,
+        message:`${shot.code} 生图上限已提高到 ${keyframeImageLimit(round)} 张；沿用原轮已生 ${round.generations.length} 张与质检证据，继续限次修复`},currentParent.status);
+      if (currentParent.status === "attention" && row.id !== parent.id) updatePipeline(currentParent,{status:"running",error:null,finishedAt:null,
+        message:"本剧生图上限已提高，原检查点继续；其他人工质量判断仍保留"});
+      recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:shot.id,kind:"recovery",
+        detail:{action:"image-limit-increased",roundId:round.id,previousLimit:savedRound.imageLimit??2,
+          imageLimit:keyframeImageLimit(round),paidAttempts:round.generations.length,result:"resumed-original-round"}});
+      resumed++;
+    }
+  }
+  return resumed;
 }
 
 async function reconnectSavedIdentityDecisions(yieldIfBusy:()=>Promise<void>|undefined) {
@@ -3520,13 +3590,13 @@ async function reconnectFailedVideoKeyframes(yieldIfBusy:()=>Promise<void>|undef
       next.keyframeBlocks={...state.keyframeBlocks,[shot.id]:{...keyframeBlock(shot,"空间/剧情连续性",qc.report!.summary,image.id),repairEvidence:evidence}};
       next.keyframeHardFailure={shotId:shot.id,category:"空间/剧情连续性",consecutive:1,remediationSignature:keyframeInputSignature(shot),repairEvidence:evidence};
       delete next.blockedInputSignature;
-      const remaining=KEYFRAME_ROUND_IMAGES-round.generations.length;
+      const remaining=keyframeImageLimit(round)-round.generations.length;
       // The current automatic selection failed current QC; retain the file as a candidate, not a usable selected reference.
       run("UPDATE assets SET selected=0 WHERE id=? AND shot_id=?",image.id,shot.id);
       updatePipeline(row,{status:remaining>0?"running":"attention",stage:"generate-keyframes",state:next,
-        error:remaining>0?null:{code:"KEYFRAME_IMAGE_ROUND_EXHAUSTED",message:`${shot.code} 当前原轮 ${KEYFRAME_ROUND_IMAGES} 次生图已用完；需提供合格候选、人工复核或明确批准新轮预算。具体缺陷：${qc.report!.feedback}`},
+        error:remaining>0?null:{code:"KEYFRAME_IMAGE_ROUND_EXHAUSTED",message:`${shot.code} 当前原轮 ${keyframeImageLimit(round)} 次生图已用完；需提供合格候选、人工复核或明确批准新轮预算。具体缺陷：${qc.report!.feedback}`},
         message:remaining>0?`${shot.code} 生视频前发现真实连续性缺陷，返回原图修复；原轮剩余 ${remaining} 次生图，须修复和审核后再生视频`
-          :`${shot.code} 连续性缺陷已定位，原轮两次生图预算用完；已保留全部候选和审核。请复核/替换合格图或批准新轮，其余独立分支继续。`},parent.status);
+          :`${shot.code} 连续性缺陷已定位，原轮 ${keyframeImageLimit(round)} 次生图预算用完；已保留全部候选和审核。请复核/替换合格图或批准新轮，其余独立分支继续。`},parent.status);
       if(remaining>0 && parent.status==="attention")updatePipeline(parent,{status:"running",error:null,finishedAt:null,message:"原轮剩余预算内修复关键帧，其余独立分支继续"});
       recordAutomationEvent({episodeId:row.episode_id,runId:row.run_id,targetId:shot.id,kind:"recovery",
         detail:{action:"return-preflight-to-image-round",assetId:image.id,roundId:round.id,remainingPaidImages:remaining,result:remaining>0?"repairing":"needs-budget-decision"}});
@@ -3743,8 +3813,8 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
         return;
       }
       updatePipeline(row, { state: { ...state, activeAction: "asset-image", activeTargetId: target.id }, message: `正在生成资产候选：${target.title}` });
-      if(assetGenerationJobs(target.id,row.parent_pipeline_id??row.id,row.run_id).length>=MAX_ASSET_GENERATIONS_PER_RUN)
-        throw new PipelineApiError("ASSET_IMAGE_BUDGET_EXHAUSTED",`「${target.title}」本轮候选生成预算已用完；原任务和审核记录保留，需要人工决定追加预算或提供新候选`,false);
+      if(assetGenerationJobs(target.id,row.parent_pipeline_id??row.id,row.run_id).length>=imageAttemptLimitForDrama(target.dramaId))
+        throw new PipelineApiError("ASSET_IMAGE_BUDGET_EXHAUSTED",`「${target.title}」本轮 ${imageAttemptLimitForDrama(target.dramaId)} 张候选生成上限已用完；原任务和审核记录保留，需要人工决定追加预算或提供新候选`,false);
       const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/asset-items/${target.id}/generate`, {
         profileId: config.imageProfileId,
       });
@@ -4082,9 +4152,8 @@ function repairCompletedKeyframeDependency(row: PipelineRow, dependency: NonNull
   if (!round) {
     const original = getJobExecution(image.jobId)!;
     if ((original.job.output as { assetId?: string } | null)?.assetId !== image.id) return false;
-    // Adopt the already-paid legacy image as attempt one, retaining its lifetime
-    // cap of two text replans. Only one corrected image remains in this round.
-    round = recordKeyframeGeneration({ ...newKeyframeRound(newId("kround"), nowIso(), 0), replanLimit: 2 }, image.jobId,
+    // Adopt the paid legacy image as attempt one, retaining its smaller historical text budget.
+    round = recordKeyframeGeneration({ ...newKeyframeRound(newId("kround"), nowIso(), 0, imageAttemptLimitForShot(shotId)), replanLimit: 2 }, image.jobId,
       String(original.request.options?.keyframeSourceSignature ?? signature));
   }
   const next = withKeyframeRound(clearActiveState(source, state), shotId, recordKeyframeQc(round, image.jobId, image.id, "failed"));
@@ -4401,7 +4470,7 @@ async function tickGenerationStage(
             : !canReplanKeyframe(currentKeyframeRound(state, entry.shotId), state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0));
         updatePipeline(row, {
           status: "attention", activeJobId: null, state: clearActiveState(row, state),
-          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => { const round = currentKeyframeRound(state, entry.shotId); return round ? `${entry.shotCode} 本轮已生图 ${round.generations.length}/${KEYFRAME_ROUND_IMAGES} 次，文字方案修正 ${Math.max(0, (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) - round.replanBaseline)}/${round.replanLimit ?? KEYFRAME_ROUND_REPLANS} 次，仍未通过；请人工介入` : `${entry.shotCode} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限`; }).join("；")}；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
+          message: `${blocked.length} 镜待修复（${blocked.map((entry) => entry.shotCode).join("、")}）${waiting.length ? `；${waiting.length} 镜等待前镜优选` : ""}。${exhausted.length ? `${exhausted.map((entry) => { const round = currentKeyframeRound(state, entry.shotId); return round ? `${entry.shotCode} 本轮已生图 ${round.generations.length}/${keyframeImageLimit(round)} 次，文字方案修正 ${Math.max(0, (state.keyframeRemediationAttempts?.[entry.shotId]?.attempts ?? 0) - round.replanBaseline)}/${round.replanLimit ?? KEYFRAME_ROUND_REPLANS} 次，仍未通过；请人工介入` : `${entry.shotCode} 已达到每轮 ${MAX_KEYFRAME_AUTO_REPLANS} 次自动重规划上限`; }).join("；")}；` : ""}其余独立镜头已处理；请检查候选图并修改分镜机位/状态参考后从检查点继续。`,
           error: { code: blocked.some((entry) => entry.category === IMAGE_SAFETY_CATEGORY) ? "IMAGE_SAFETY_ADAPTATION_REQUIRED" : "KEYFRAME_REPAIR_REQUIRED",
             message: "仍有未通过的关键帧镜头；关键帧阶段不得判为完成，也不会进入生视频。" },
         });
@@ -4552,11 +4621,11 @@ async function tickGenerationStage(
     });
     let imageRound = capability === "image" ? currentKeyframeRound(pipelineState(row), shot.id) : undefined;
     if (capability === "image") {
-      imageRound ??= newKeyframeRound(newId("kround"), nowIso(), pipelineState(row).keyframeRemediationAttempts?.[shot.id]?.attempts ?? 0);
-      if (imageRound.generations.length >= KEYFRAME_ROUND_IMAGES) {
+      imageRound ??= newKeyframeRound(newId("kround"), nowIso(), pipelineState(row).keyframeRemediationAttempts?.[shot.id]?.attempts ?? 0, imageAttemptLimitForShot(shot.id));
+      if (imageRound.generations.length >= keyframeImageLimit(imageRound)) {
         updatePipeline(row, { status: "attention", activeJobId: null, state: clearActiveState(row, pipelineState(row)),
-          error: { code: "KEYFRAME_IMAGE_ROUND_EXHAUSTED", message: `${shot.code} 本轮已提交两次生图；候选和审核记录保留，请人工介入核对。` },
-          message: `${shot.code} 本轮两次生图预算已用完；请人工检查候选和质检结果后继续。` });
+          error: { code: "KEYFRAME_IMAGE_ROUND_EXHAUSTED", message: `${shot.code} 本轮已提交 ${imageRound.generations.length}/${keyframeImageLimit(imageRound)} 次生图；候选和审核记录保留，请人工介入核对。` },
+          message: `${shot.code} 本轮 ${keyframeImageLimit(imageRound)} 次生图上限已用完；请人工检查候选和质检结果后继续。` });
         return;
       }
       updatePipeline(row, { state: withKeyframeRound(pipelineState(row), shot.id, imageRound) });
@@ -4728,7 +4797,7 @@ async function tickGenerationStage(
         const completedRound = currentKeyframeRound(pipelineState(row), shot.id);
         if (keyframeRoundFailed(completedRound)) {
           updatePipeline(row, { status: "attention", activeJobId: null, state: clearActiveState(row, pipelineState(row)),
-            message: `${shot.code} 本轮两次生图及质检均未通过，已保留两张候选；请人工介入：${reason}`,
+            message: `${shot.code} 本轮 ${keyframeImageLimit(completedRound!)} 次生图及质检均未通过，已保留 ${completedRound!.generations.length} 张候选；请人工介入：${reason}`,
             error: { code: "KEYFRAME_IMAGE_ROUND_EXHAUSTED", message: reason } });
           return;
         }
@@ -6148,7 +6217,7 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
     updatePipeline(child, { status: "running", finishedAt: null, error: null, activeJobId: promptResume.jobId,
       state: { ...promptResume.state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
         previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
-      message: freshRound ? "本镜新一轮最多两次生图并逐次质检；首次不通过自动修正方案再生图，仍不通过提醒人工介入。历史任务与次数保留。" : "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
+      message: freshRound ? `本镜新一轮最多 ${imageAttemptLimitForShot(shot.id)} 次生图并逐次质检；未通过则按证据修正方案，达到上限仍未通过提醒人工介入。历史任务与次数保留。` : "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
     const written = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
     if (written?.run_id !== parent.run_id || written.status !== "running")
       throw new PipelineApiError("SHOT_CHECKPOINT_CHANGED", "检查点在操作期间变化，未恢复其他任务");
@@ -7494,6 +7563,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   await reconnectStrategyContext(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
+  await reconcileImageLimitChanges(yieldIfBusy);
   await reconnectSavedIdentityDecisions(yieldIfBusy);
   await reconnectAssetPreparationBranches(yieldIfBusy);
   await reconnectFailedVideoKeyframes(yieldIfBusy);

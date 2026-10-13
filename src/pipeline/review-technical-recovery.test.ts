@@ -62,7 +62,7 @@ async function step() {
   assert.ok(getPipelineExecutionSnapshot().lanes.every(lane => !lane.active));
 }
 function fixture(dramaId?: string, code = "E01") {
-  const drama = dramaId ? { id: dramaId } : createDrama({ title: "原关键帧复审恢复", enginePreferences: { automationMode: "codex" } });
+  const drama = dramaId ? { id: dramaId } : createDrama({ title: "原关键帧复审恢复", enginePreferences: { automationMode: "codex", "kernel.engine.pipeline.image-attempt-limit": "2" } });
   const episode = createEpisode({ dramaId: drama.id, code, title: "窗外云层" });
   const shot = createShot({ episodeId: episode.id, code: "SH001", title: "云层", prompt: "云层缓慢流动", videoPrompt: "固定机位，云层缓慢流动。" });
   const path = join(directory, `${shot.id}.png`);

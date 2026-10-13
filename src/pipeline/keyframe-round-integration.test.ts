@@ -17,8 +17,8 @@ const { createJob, getJobExecution } = await import("../engine/runner.ts");
 const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature, resumeEpisodeShotPipeline } = await import("./episode-pipeline.ts");
 const originalFetch = globalThis.fetch;
 after(() => { globalThis.fetch = originalFetch; db.close(); rmSync(dir, { recursive: true, force: true }); });
-test("真实流水线首张失败继续方案修正；第二张质检失败立即给出人工介入检查点，不再空等或提交第三张", async () => {
-  const drama = createDrama({ title: "两次图片质检", enginePreferences: { automationMode: "codex" } });
+for (const limit of [2, 4, 6]) test(`真实流水线按项目 ${limit} 张上限逐张质检；未耗尽不因第二张失败停止，耗尽后不多提交`, async () => {
+  const drama = createDrama({ title: "项目图片质检上限", enginePreferences: { automationMode: "codex", "kernel.engine.pipeline.image-attempt-limit": String(limit) } });
   const ep = createEpisode({ dramaId: drama.id, code: "E07", title: "SH007", sourceScript: "空房间，机位逐渐推进。" });
   const shot = createShot({ episodeId: ep.id, code: "SH007", title: "空景", prompt: "空房间，机位逐渐推进。", keyframePrompt: "等分四宫格，空房间。" });
   updateShot(shot.id, { keyframePanels: ["左上", "右上", "左下", "右下"].map((position, i) => ({ position, role: ["First", "过渡1", "过渡2", "Last"][i]!, description: "空房间，原确认机位" })) });
@@ -52,7 +52,7 @@ test("真实流水线首张失败继续方案修正；第二张质检失败立�
     run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,references_json,profile_id,created_at,updated_at)
       VALUES(?,?,'failed',?,'[]',?,?,?)`, asset.id, shot.id, toJson({ version: "keyframe-image-qc-v3", overall: "fail", score: 50,
       summary: "空间构图不符", feedback: "调整机位", hardIssues: ["空间构图不符"], findings: [], continuitySignature: keyframeContinuitySignature(shot.id, asset.id) }), p.config.textProfileId, at, at);
-    const round = recordKeyframeGeneration(state?.keyframeRounds[shot.id].at(-1) ?? newKeyframeRound("human-round", at, 2), jobId, keyframeInputSignature(getShot(shot.id)!));
+    const round = recordKeyframeGeneration(state?.keyframeRounds[shot.id].at(-1) ?? newKeyframeRound("human-round", at, 2, limit), jobId, keyframeInputSignature(getShot(shot.id)!));
     const next = { ...state, activeAction: "keyframe-image", activeTargetId: shot.id,
       keyframeRounds: { [shot.id]: [round] }, keyframeBlocks: {}, keyframeHardFailure: undefined,
       keyframeRemediationJob: undefined, keyframeRemediationAttempts: { [shot.id]: { attempts: index === 1 ? 2 : 3 } } };
@@ -104,12 +104,16 @@ test("真实流水线首张失败继续方案修正；第二张质检失败立�
   assert.deepEqual(getShot(shot.id)!.keyframePanels, originalShot.keyframePanels);
   assert(getShot(shot.id)!.keyframePrompt.startsWith(originalShot.keyframePrompt));
   assert.match(getShot(shot.id)!.keyframePrompt, /纠正上一张实际画面的执行偏差/);
-  candidate(2, state); await tick();
-  state = JSON.parse(child().state_json);
+  for(let index=2;index<=limit;index++) {
+    candidate(index, state); await tick();
+    state = JSON.parse(child().state_json);
+    assert.equal(child().status,index===limit?"attention":"running");
+    assert.equal(state.keyframeRounds[shot.id][0].generations.length,index);
+  }
   assert.equal(child().status, "attention");
   assert.equal(JSON.parse(child().error_json!).code, "KEYFRAME_IMAGE_ROUND_EXHAUSTED");
-  assert.deepEqual(state.keyframeRounds[shot.id][0].generations.map((item: any) => item.qc), ["failed", "failed"]);
+  assert.deepEqual(state.keyframeRounds[shot.id][0].generations.map((item: any) => item.qc), Array(limit).fill("failed"));
   assert.equal(getPipelineExecutionSnapshot().pipelines[0].checkpoints?.find(item => item.id === childId)?.shotId, shot.id);
   await tick();
-  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability='image' AND target_id=?", shot.id)?.n, 2);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability='image' AND target_id=?", shot.id)?.n, limit);
 });

@@ -6,7 +6,7 @@ import { after, afterEach, test } from "node:test";
 
 const directory=mkdtempSync(join(tmpdir(),"starforge-e09-branches-"));process.env.KERNEL_DATA_DIR=directory;
 const {db,all,get,run,toJson,newId}=await import("../db.ts");
-const {createDrama,createEpisode,createShot,createShotAsset,getShot,updateShot}=await import("../domain.ts");
+const {createDrama,createEpisode,createShot,createShotAsset,getShot,updateShot,getDrama,updateDrama}=await import("../domain.ts");
 const {createAssetItem,approveAssetDesignBrief,approveAssetItem,getAssetItem,addDependency,addRejection,
   composeAssetDesignFeedback,listRejections}=await import("../assets/asset-items.ts");
 const {addShotAssetRef}=await import("../assets/shot-refs.ts");
@@ -87,12 +87,14 @@ test("独立私印走完设定→候选→审核→批准，原实体待决定�
   assert.equal(all<any>("SELECT * FROM automation_runtime_events WHERE run_id=? AND detail_json LIKE '%asset-branch-completed%'",row.run_id).length,1);
 });
 
-test("共享资产四次额度耗尽仅堵住自己及真实下游；独立私印完整准备，不产生第五次收费生成",async()=>{
+for(const limit of [2,4,6]) test(`共享资产 ${limit} 次额度耗尽仅堵住自己及真实下游；独立私印继续，不额外生成`,async()=>{
   const f=await fixture(),dependent=newSeal(f,"依赖门闩的铜匣"),document=newSeal(f),calls:string[]=[];
+  const drama=getDrama(f.episode.dramaId)!;
+  updateDrama(drama.id,{enginePreferences:{...drama.enginePreferences,"kernel.engine.pipeline.image-attempt-limit":String(limit)}});
   addDependency({itemId:dependent.id,dependsOnId:f.old.id,role:"reference",required:true});
   approveAssetDesignBrief(f.old.id,{prompt},{feedbackSignature:composeAssetDesignFeedback(f.old.id).signature});
   const originals:string[]=[];
-  for(let i=0;i<MAX_ASSET_GENERATIONS_PER_RUN;i++){
+  for(let i=0;i<limit;i++){
     const job=createJob({capability:"image",targetType:"asset-item",targetId:f.old.id,profileId:"image-codex-local",request:{prompt,
       options:{pipelineOwner:{pipelineId:f.row.parent_pipeline_id,runId:f.row.run_id,shotNodeId:f.row.id}}}});assert.ok(job.ok,toJson(job));
     run("UPDATE jobs SET status='failed' WHERE id=?",job.job.id);originals.push(job.job.id);
@@ -108,7 +110,7 @@ test("共享资产四次额度耗尽仅堵住自己及真实下游；独立私�
   assert.equal(getAssetItem(document.id)?.status,"approved",toJson({calls,row:checkpoint(f.episode.id)}));
   assert.equal(getAssetItem(dependent.id)?.status,"draft");assert.equal(getAssetItem(f.old.id)?.status,"draft");
   assert.deepEqual(all("SELECT * FROM jobs WHERE target_id=?",f.old.id),before);
-  assert.equal(originals.length,4);assert.equal(calls.filter(c=>c.endsWith("/generate")).length,1);
+  assert.equal(originals.length,limit);assert.equal(calls.filter(c=>c.endsWith("/generate")).length,1);
   assert.equal(calls.some(c=>c.includes(dependent.id)),false);
   assert.equal(JSON.parse(checkpoint(f.episode.id).error_json).code,"ASSET_IMAGE_BUDGET_EXHAUSTED");
   assert.equal(checkpoint(f.episode.id).run_id,f.row.run_id);

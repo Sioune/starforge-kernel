@@ -129,6 +129,7 @@ import {
   workflowProfileForMode,
 } from "./workflow/automation-mode.ts";
 import type { AutomationMode } from "./shared/automation-mode.ts";
+import { AUTOMATIC_IMAGE_LIMIT_KEY, parseAutomaticImageLimit } from "./shared/automatic-image-limit.ts";
 import { planReferencePacking } from "./shots/reference-packer.ts";
 import { inspectKeyframeReadiness } from "./shots/keyframe-readiness.ts";
 import {
@@ -659,6 +660,9 @@ api.patch("/dramas/:id/engine-preferences", async (c) => {
   const cleanPatch = Object.fromEntries(
     Object.entries(body.patch).filter(([key, value]) => key.trim() && typeof value === "string"),
   );
+  if (AUTOMATIC_IMAGE_LIMIT_KEY in body.patch && (typeof body.patch[AUTOMATIC_IMAGE_LIMIT_KEY] !== "string"
+    || parseAutomaticImageLimit(body.patch[AUTOMATIC_IMAGE_LIMIT_KEY]) === undefined))
+    return fail(c as never, 400, "AUTOMATIC_IMAGE_LIMIT_INVALID", "自动生图上限必须是 1–12 的整数（含首次生图）");
   const updated = updateDrama(drama.id, {
     enginePreferences: patchAutomationPreferences(drama.enginePreferences, cleanPatch),
   });

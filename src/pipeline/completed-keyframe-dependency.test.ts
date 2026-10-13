@@ -32,7 +32,7 @@ async function step() {
 }
 const boundary = "会议室内，林见星仍坐在长桌尽头，面对密钥；六名密钥持有人看着她，表决状态保持三比三。";
 async function fixture(mode: "stale" | "missing" | "legacy" = "stale") {
-  const drama = createDrama({ title: "E36 已完成前镜依赖", enginePreferences: { automationMode: "codex" } });
+  const drama = createDrama({ title: "E36 已完成前镜依赖", enginePreferences: { automationMode: "codex", "kernel.engine.pipeline.image-attempt-limit": "2" } });
   const episode = createEpisode({ dramaId: drama.id, code: "E36", title: "连续链" });
   const shots = [1, 2, 3].map(i => createShot({ episodeId: episode.id, code: `SH00${i}`, title: `连续${i}`,
     prompt: boundary, keyframePrompt: boundary, specJson: toJson({ firstFrame: boundary, lastFrame: boundary }) }));
