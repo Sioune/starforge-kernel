@@ -1,5 +1,6 @@
 // Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
+export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v2';
 export async function referenceComposer(page) {
   const scope = page.locator('[data-content-generator-references="true"]:visible');
   if (await scope.count() !== 1) throw new Error('JIMENG_UPLOAD_SCOPE_UNCERTAIN: 未唯一定位当前可见参考图编辑器');
@@ -35,7 +36,13 @@ export async function readVisibleReferenceSnapshot(page, options = {}) {
   if (options.expand !== false) await expandReferencePanel(page, options);
   const scope = await referenceComposer(page);
   return scope.evaluate(scope => {
-    const items = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')];
+    // Jimeng rotates CSS module hashes. Recognize the card class family,
+    // excluding upload/group/panel controls, rather than one historic hash.
+    const items = [...scope.querySelectorAll('[class*="reference-"]')].filter(item => [...item.classList]
+      .some(name => name.startsWith('reference-item-') || /^reference-[A-Za-z0-9_]+$/u.test(name)
+        && item.querySelector('[class*="remove-button-"]:not([class*="remove-button-container-"])')));
+    if (!items.some(item => item.querySelector('img')) && scope.querySelector('img[class*="image-"]'))
+      throw new Error('JIMENG_REFERENCE_LAYOUT_UNSUPPORTED: 当前编辑器已有附件预览，但附件卡结构未被识别；停止补传，保留原任务');
     return items.filter(item => !items.some(other => other !== item && item.contains(other))).flatMap((item, domIndex) => {
       const image = item.querySelector('img');
       const src = image?.currentSrc || image?.src || '';
@@ -57,7 +64,9 @@ export async function clearOwnedReferenceImages(page, { isCurrent = async () => 
     const scope = await referenceComposer(page);
     await check();
     const clicked = await scope.evaluate(scope => {
-      const items = [...scope.querySelectorAll('[class*="reference-item-"], [class*="reference-EKnjfr"]')];
+      const items = [...scope.querySelectorAll('[class*="reference-"]')].filter(item => [...item.classList]
+        .some(name => name.startsWith('reference-item-') || /^reference-[A-Za-z0-9_]+$/u.test(name)
+          && item.querySelector('[class*="remove-button-"]:not([class*="remove-button-container-"])')));
       const removeSelector = '[class*="remove-button-"]:not([class*="remove-button-container-"])';
       const item = items.filter(item => !items.some(other => other !== item && item.contains(other)))
         .reverse().find(item => item.querySelector('img') && item.querySelector(removeSelector));

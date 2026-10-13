@@ -222,6 +222,7 @@ run(process.execPath, [
   "src/pipeline/director-checkpoint-recovery.test.ts",
   "src/pipeline/director-regeneration-recovery.test.ts",
   "src/pipeline/video-result-recovery.test.ts",
+  "src/pipeline/video-preparation-handoff.test.ts",
   "src/episodes/episode-management.test.ts",
   "src/assembly/subtitles.test.ts",
   "src/assembly/speech-match.test.ts",

@@ -180,6 +180,14 @@ test('上传技术修复限定未付费自动准备；提交身份、人工确�
  const {canRepairJimengUploadPreparation,JIMENG_UPLOAD_REPAIR_VERSION}=await import('../../shared/jimeng-recovery.ts');
  const base={state:'awaiting_manual',error:'提交前准备失败：JIMENG_UPLOAD_INPUT_UNAVAILABLE: 原输入缺失',confirmationPolicy:{mode:'auto-below-limit'},automation:{checkpoint:'model_selected'}};
  assert.equal(canRepairJimengUploadPreparation(base),true);
+ const timeout={...base,error:'提交前准备失败：JIMENG_REFERENCE_UPLOAD_TIMEOUT: serial 上传超时，0/1。已用尽自动恢复次数',
+  uploadAudit:{receivedCount:0},automation:{...base.automation,uploadedReferenceCount:0}};
+ assert.equal(canRepairJimengUploadPreparation(timeout),true);assert.equal(canResumeJimengPreparation(timeout),true);
+ for(const patch of [{uploadAudit:{receivedCount:6}},{automation:{...timeout.automation,uploadedReferenceCount:6}},
+  {automation:{...timeout.automation,referenceLayoutVersion:JIMENG_UPLOAD_REPAIR_VERSION}},
+  {automation:{...timeout.automation,uploadRepair:{version:JIMENG_UPLOAD_REPAIR_VERSION}}},
+  {error:'提交前准备失败：JIMENG_REFERENCE_UPLOAD_TIMEOUT: serial 上传超时，6/13'},
+  {error:'提交前准备失败：JIMENG_OTHER_TIMEOUT: serial 上传超时，0/1'}])assert.equal(canRepairJimengUploadPreparation({...timeout,...patch}),false);
  for(const patch of [{state:'paused'},{state:'cancelled'},{state:'failed'},{submittedAt:'paid'}, {submissionAttempt:{}},{boundRecord:{}},
   {confirmationDecision:'manual_required'},{confirmationPolicy:{mode:'manual'}},{error:'即梦明确拒绝此镜：平台规则'},
   {error:'等待人工批准费用'},{automation:{checkpoint:'submitted'}},

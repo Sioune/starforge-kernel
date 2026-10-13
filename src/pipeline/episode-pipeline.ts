@@ -16,7 +16,8 @@ import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../e
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
 import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resume-scope.ts";
 import { getProfile } from "../providers/registry.ts";
-import { getJimengBrowserTask, normalizeJimengBrowserModel } from "../providers/adapters/jimeng-browser.ts";
+import { getJimengBrowserTask, normalizeJimengBrowserModel, repairJimengUploadPreparation } from "../providers/adapters/jimeng-browser.ts";
+import { JIMENG_UPLOAD_REPAIR_VERSION, canRepairJimengUploadPreparation, isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { existingVideoJob as findExistingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
 import {
   approveAssetDesignBrief,
@@ -711,6 +712,30 @@ function resolvedOwnedVariantReceipt(child: PipelineRow, parent: PipelineRow): b
   } catch { return false; }
 }
 
+/** A versioned fix for an automatic, unsubmitted upload failure is evidence of
+ * recovery, not a human approval. Wake the exact original video checkpoint;
+ * retaining its Job prevents the dispatcher from creating another generation. */
+function recoveredOriginalVideoPreparation(child: PipelineRow, parent: PipelineRow): boolean {
+  if (child.status !== "attention" || child.stage !== "generate-videos" || !child.active_job_id
+    || pipelineLaneById.has(child.id) || !["VIDEO_RESULT_UNRESOLVED","JIMENG_PREPARATION_ATTENTION"].includes(fromJson<{code?:string}>(child.error_json,{}).code ?? "")
+    || pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production") return false;
+  const execution = getJobExecution(child.active_job_id), state = pipelineState(child);
+  const owner = execution?.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+  const shot = getShot(child.scope_shot_id!);
+  if (!shot || execution?.job.status !== "running" || execution.job.adapter !== "jimeng-browser"
+    || execution.job.capability !== "video" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
+    || owner && (owner.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId && owner.shotNodeId !== child.id)
+    || !state.blockedInputSignature || state.blockedInputSignature !== shotCheckpointSignature(shot)) return false;
+  let task = getJimengBrowserTask(child.active_job_id);
+  if (task && canRepairJimengUploadPreparation(task)) {
+    if (!repairJimengUploadPreparation(task.id)) return false;
+    task = getJimengBrowserTask(task.id);
+  }
+  return Boolean(task && task.jobId === child.active_job_id && task.automation.uploadRepair?.version === JIMENG_UPLOAD_REPAIR_VERSION
+    && !isJimengPollingDormant(task) && !["failed","completed"].includes(task.state)
+    && task.confirmationPolicy.mode === "auto-below-limit" && task.confirmationDecision !== "manual_required");
+}
+
 function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
   ensureShotPipelineTable();
   const shots = listShots(parent.episode_id);
@@ -831,9 +856,10 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     const automatic = config.executionMode === "end-to-end" && config.runScope === "production";
     const permitted = children.filter(child => shotResumeScopeAllows(state, parent.run_id, child.id)
       && shots.some(shot => shot.id === child.scope_shot_id));
+    const preparations = permitted.filter(child => recoveredOriginalVideoPreparation(child, parent));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!, childState = pipelineState(child);
-      if (child.status === "attention") return Boolean(returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
         || (childState.blockedInputSignature && childState.blockedInputSignature !== shotCheckpointSignature(shot)));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -845,7 +871,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
-    const returned = permitted.filter(child => returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
+    const returned = permitted.filter(child => preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
     if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
     if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
@@ -857,11 +883,13 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
         next.activeRecoveryKey = key;
       }
       const variant = fromJson<{ code?: string }>(repaired.error_json, {}).code === "MOUNTING_VARIANT_AMBIGUOUS";
+      const preparation = preparations.some(child => child.id === repaired.id);
       updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
-        message: variant ? "本镜唯一已挂载造型已核对，自动接回原清点回执验证并补齐其他资产；不替换原选择或增加预算"
+        message: preparation ? "参考图读取兼容修复已生效，接回原视频任务继续准备；原任务编号、工作位、预算与尝试记录保留"
+          : variant ? "本镜唯一已挂载造型已核对，自动接回原清点回执验证并补齐其他资产；不替换原选择或增加预算"
           : "原文字任务已有新的成功回执，自动接回原检查点验证；未批准内容或补充生成预算" });
       recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
-        detail: { action: variant ? "mounted-variant-receipt-handoff" : "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
+        detail: { action: preparation ? "original-video-preparation-handoff" : variant ? "mounted-variant-receipt-handoff" : "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
           previousError: fromJson(repaired.error_json, null), result: "validating", budget: "unchanged" } });
     }
     if (parent.status === "attention") recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id,

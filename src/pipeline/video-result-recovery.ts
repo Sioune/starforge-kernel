@@ -88,7 +88,9 @@ export function reconcileVideoResult(
   const task = getJimengBrowserTask(jobId);
   const platformFailure = jimengPlatformFailure(task);
   if (platformFailure) return { status: "blocked", ...platformFailure };
-  if (task && ["paused", "cancelled", "awaiting_manual"].includes(task.state))
+  if (task?.state === "awaiting_manual") return { status: "blocked", code: "JIMENG_PREPARATION_ATTENTION", retryable: false,
+    message: task.error || "原即梦任务等待人工处理；请在任务详情核对原错误和恢复操作，不新建收费任务" };
+  if (task && ["paused", "cancelled"].includes(task.state))
     return { status: "blocked", message: "原即梦任务已暂停、取消或要求人工处理，不自动覆盖该决定" };
   const assetId = (job.output as { assetId?: string } | null)?.assetId;
   const asset = assetId ? getAsset(assetId) : undefined;

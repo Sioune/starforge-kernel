@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
-import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch } from "./reference-upload.mjs";
+import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
 import { assertPreparedSubmissionContext } from "./submission-context.mjs";
@@ -1662,6 +1662,7 @@ async function main() {
       },
       generationSettingsAudit: selectedSettings,
       automationCheckpoint: "model_selected",
+      referenceLayoutVersion: REFERENCE_LAYOUT_VERSION,
     });
     const uploadResult = await uploadReferences(page, task, {
       isCurrent: isCurrentUpload,

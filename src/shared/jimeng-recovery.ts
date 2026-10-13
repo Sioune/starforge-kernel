@@ -1,10 +1,11 @@
 /** Presentation and explicit recovery only. Never authorizes a new paid attempt. */
+import { REFERENCE_LAYOUT_VERSION } from '../../tools/jimeng/scripts/reference-upload.mjs';
 export function canResumeJimengPreparation(task: {
   state: string; error?: string; submittedAt?: string; submissionAttempt?: unknown; boundRecord?: unknown;
   confirmationDecision?: string; automation?: { checkpoint?: string };
 }): boolean {
   const error = task.error ?? '';
-  const recognized = /^提交前准备失败：(?:Error: )?JIMENG_(?:CREATE_(?:ENTRY_UNCERTAIN|NOT_FRESH)|SUBMIT_CONTEXT_LOST):/u.test(error);
+  const recognized = /^提交前准备失败：(?:Error: )?JIMENG_(?:CREATE_(?:ENTRY_UNCERTAIN|NOT_FRESH)|SUBMIT_CONTEXT_LOST|REFERENCE_UPLOAD_TIMEOUT|REFERENCE_LAYOUT_UNSUPPORTED|UPLOAD_INPUT_UNAVAILABLE):/u.test(error);
   // A browser click timeout is resumable only when its call log identifies
   // this composer's reference-panel/upload controls. Never infer it from a
   // generic timeout or from a generation/payment button.
@@ -17,19 +18,23 @@ export function canResumeJimengPreparation(task: {
     && (recognized || referenceControlTimeout);
 }
 
-export const JIMENG_UPLOAD_REPAIR_VERSION = 'serial-owned-chooser-v1';
+export const JIMENG_UPLOAD_REPAIR_VERSION = REFERENCE_LAYOUT_VERSION;
 /** One corrective preparation pass after installing a genuinely different
  * upload path. It retains the exhausted technical counter and never renews
  * payment, quality or user-approved budgets. */
 export function canRepairJimengUploadPreparation(task: {
   state: string; error?: string; submittedAt?: string; submissionAttempt?: unknown; boundRecord?: unknown;
   confirmationDecision?: string; confirmationPolicy?: { mode: string };
-  automation?: { checkpoint?: string; uploadRepair?: { version: string } };
+  uploadAudit?: { receivedCount?: number };
+  automation?: { checkpoint?: string; referenceLayoutVersion?: string; uploadedReferenceCount?: number; uploadRepair?: { version: string } };
 }): boolean {
   return task.state === 'awaiting_manual' && !task.submissionAttempt && !task.submittedAt && !task.boundRecord
     && task.confirmationPolicy?.mode === 'auto-below-limit' && task.confirmationDecision !== 'manual_required'
     && ['task_created','page_opened','model_selected','references_uploaded','prompt_filled'].includes(task.automation?.checkpoint ?? '')
-    && /^提交前准备失败：(?:Error: )?JIMENG_UPLOAD_INPUT_UNAVAILABLE:/u.test(task.error ?? '')
+    && (/^提交前准备失败：(?:Error: )?JIMENG_UPLOAD_INPUT_UNAVAILABLE:/u.test(task.error ?? '')
+      || /^提交前准备失败：(?:Error: )?JIMENG_REFERENCE_UPLOAD_TIMEOUT: (?:batch|serial) 上传超时，0\/\d+/u.test(task.error ?? '')
+        && task.uploadAudit?.receivedCount === 0 && task.automation?.uploadedReferenceCount === 0)
+    && task.automation?.referenceLayoutVersion !== JIMENG_UPLOAD_REPAIR_VERSION
     && task.automation?.uploadRepair?.version !== JIMENG_UPLOAD_REPAIR_VERSION;
 }
 

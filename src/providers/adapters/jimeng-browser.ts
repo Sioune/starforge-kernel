@@ -94,6 +94,7 @@ export type JimengAutomationProgress = {
   lease?: JimengAutomationLease;
   preparationResumes?: Array<{ at: string; previousError: string; previousAttempts: number }>;
   uploadRepair?: { version: string; at: string; previousError: string; previousAttempts: number };
+  referenceLayoutVersion?: string;
 };
 
 export type JimengConversationWitness = {
@@ -311,6 +312,7 @@ function defaultAutomation(task: Pick<JimengBrowserTask, "conversationTitle" | "
     uploadedReferenceCount: 0,
     stageAttempt: 0,
     maxStageAttempts: 3,
+    referenceLayoutVersion: JIMENG_UPLOAD_REPAIR_VERSION,
     dedicatedSessionName: `🤖 ${task.conversationTitle}`.slice(0, 60),
   };
 }
@@ -959,6 +961,7 @@ export function updateJimengBrowserTask(
     resultWatchInstalledAt?: string;
     automationCheckpoint?: JimengAutomationCheckpoint;
     uploadedReferenceCount?: number;
+    referenceLayoutVersion?: string;
     selectedModel?: string;
     modelAudit?: JimengModelAudit;
     generationSettingsAudit?: JimengGenerationSettingsAudit;
@@ -993,6 +996,7 @@ export function updateJimengBrowserTask(
     checkpoint: nextCheckpoint,
     checkpointAt: checkpointChanged ? new Date().toISOString() : current.automation.checkpointAt,
     uploadedReferenceCount: definedPatch.uploadedReferenceCount ?? current.automation.uploadedReferenceCount,
+    referenceLayoutVersion: definedPatch.referenceLayoutVersion ?? current.automation.referenceLayoutVersion,
     selectedModel: definedPatch.selectedModel ?? current.automation.selectedModel,
     modelAudit: definedPatch.modelAudit ?? current.automation.modelAudit,
     generationSettingsAudit: definedPatch.generationSettingsAudit ?? current.automation.generationSettingsAudit,
@@ -1006,6 +1010,7 @@ export function updateJimengBrowserTask(
   delete definedPatch.resultWatchInstalledAt;
   delete definedPatch.automationCheckpoint;
   delete definedPatch.uploadedReferenceCount;
+  delete definedPatch.referenceLayoutVersion;
   delete definedPatch.selectedModel;
   delete definedPatch.modelAudit;
   delete definedPatch.generationSettingsAudit;

@@ -3,6 +3,54 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch } from './reference-upload.mjs';
 
+test('当前附件卡换CSS哈希仍读全数并清理；7张含重复卡不能误报0，也不读取其他编辑器与预览', {timeout:90000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ try{
+  for(const hash of ['ZXWZpE','New_hash42']){
+   const page=await browser.newPage();
+   await page.setContent(`<div hidden data-content-generator-references="true"><img id="history"></div><img id="tooltip">
+    <div data-content-generator-references="true" class="panel-visible-New" id="active"><button aria-label="收起素材面板">收起</button><div class="list-p8xpkm" id="list"></div></div>
+    <button onclick="payments++">生成</button><script>window.payments=0;const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII=';
+    for(let i=0;i<7;i++){const item=document.createElement('div');item.className='item-LtCXxo';item.innerHTML='<div class="trigger-ORX4CK"><div role="button" aria-roledescription="sortable"><div class="item-visual-Mo55FH"><div class="reference-${hash}"><div class="content-qKLRo8"><img alt="'+i+'" src="'+png+'"></div><div class="remove-button-container-NDXmFk"><div class="remove-button-AqxP2p">删除</div></div></div></div></div></div>';item.querySelector('.remove-button-AqxP2p').onclick=()=>item.remove();document.querySelector('#list').append(item);}
+    document.querySelector('#active').insertAdjacentHTML('beforeend','<div class="reference-upload"><img src="'+png+'"></div><div class="reference-preview"><img src="'+png+'"></div>');</script>`);
+   const snapshot=await readVisibleReferenceSnapshot(page);
+   assert.equal(snapshot.length,7);assert.equal(new Set(snapshot.map(i=>i.src)).size,1,'Duplicates are kept for rejection, never erased by URL deduplication');
+   assert.deepEqual(snapshot.map(i=>i.dataIndex),[0,1,2,3,4,5,6]);
+   assert.equal((await clearOwnedReferenceImages(page)).removed,7);assert.equal((await readVisibleReferenceSnapshot(page)).length,0);
+   assert.equal(await page.locator('#history,#tooltip').count(),2);assert.equal(await page.evaluate(()=>payments),0);await page.close();
+  }
+ }finally{await browser.close();}
+});
+
+test('未知附件结构有预览时明确中止，不能把读取失败当成0张并反复补传',async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ try{const page=await browser.newPage();await page.setContent('<div data-content-generator-references="true"><div class="unknown-card"><img class="image-new" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII="></div></div>');
+  await assert.rejects(readVisibleReferenceSnapshot(page),/JIMENG_REFERENCE_LAYOUT_UNSUPPORTED/);
+  await assert.rejects(clearOwnedReferenceImages(page),/JIMENG_REFERENCE_LAYOUT_UNSUPPORTED/);
+  assert.equal(await page.locator('.unknown-card').count(),1);
+ }finally{await browser.close();}
+});
+
+test('新版附件卡真实多选上传13/20张，首批6张被读取后接续，不触发重复逐张补传', {timeout:90000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ try{
+  for(const total of [13,20]){
+   const page=await browser.newPage();
+   await page.setContent(`<div data-content-generator-references="true" id="active"><button aria-label="收起素材面板">收起</button><button id="new-reference-upload-0" onclick="document.querySelector('#files').click()">上传</button><input id="files" hidden type="file" multiple onchange="for(const file of this.files){const item=document.createElement('div');item.className='reference-ZXWZpE';const image=document.createElement('img');const reader=new FileReader();reader.onload=()=>image.src=reader.result;reader.readAsDataURL(file);image.alt=file.name;const remove=document.createElement('div');remove.className='remove-button-AqxP2p';remove.onclick=()=>item.remove();item.append(image,remove);document.querySelector('#active').append(item);}this.value=''"/></div><button onclick="payments++">生成</button><script>window.payments=0</script>`);
+   const paths=Array.from({length:total},(_,i)=>({name:String(i+1)+'.svg',mimeType:'image/svg+xml',buffer:Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="rgb('+i+',0,0)"/></svg>')}));
+   const batches=[];
+   const result=await uploadReferenceFiles(paths,{select:async(files,transport)=>{batches.push({count:files.length,transport});await chooseReferenceFilesStandard(page,files,{transport});},
+    read:()=>readVisibleReferenceSnapshot(page),clear:()=>clearOwnedReferenceImages(page),wait:ms=>page.waitForTimeout(ms),settleMs:1,timeoutMs:5000,
+    audit:async expected=>{const rows=await readVisibleReferenceSnapshot(page);return{orderVerified:rows.every((r,i)=>r.alt===paths[i].name),uniqueCount:new Set(rows.map(r=>r.src)).size,duplicateCount:rows.length-new Set(rows.map(r=>r.src)).size};}});
+   assert.equal(result.count,total);assert.equal(result.uploadMode,'batch');assert.deepEqual(batches.map(b=>b.count),total===13?[6,6,1]:[6,6,6,2]);
+   assert(batches.every(b=>b.transport==='filechooser'));assert.equal(await page.evaluate(()=>payments),0);await page.close();
+  }
+ }finally{await browser.close();}
+});
+
 test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/10 张，正确删除内层按钮', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });

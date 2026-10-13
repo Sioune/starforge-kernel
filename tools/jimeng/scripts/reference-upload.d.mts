@@ -1,3 +1,4 @@
+export const REFERENCE_LAYOUT_VERSION: string;
 export function preparationFailurePatch(task: {
   state: string;
   submittedAt?: string;
