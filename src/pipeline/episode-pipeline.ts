@@ -91,6 +91,8 @@ import { acceptedBriefAfter, freshAssetCandidateAfter, assetGenerationJobs, asse
 import { imageAttemptLimitForDrama, imageAttemptLimitForShot } from "./image-attempt-limit.ts";
 import { automaticImageReplanLimit } from "../shared/automatic-image-limit.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
+import { planningCompletion, planningCompletionCurrent, legacyPlanningCompletion,
+  type PlanningCompletion, type PlanningStage } from "./planning-completion.ts";
 import {checkpointMessageInfo,checkpointMessageFields,independentAssetStatusMessage,type CheckpointMessageInfo} from "./checkpoint-messages.ts";
 import type { ManualShotHold } from "./manual-shot-hold.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
@@ -203,6 +205,7 @@ type PipelineResumeAudit = {
   };
 };
 type PipelineState = {
+  planningCompletions?: Partial<Record<PlanningStage, PlanningCompletion>>;
   /** Asset-only branch: the shot's refused identity/quality gate remains suspended, never passed. */
   independentAssetPreparation?: { itemId: string; startedAt: string;
     identityAudit?: { input: AssetDiscoveryInput; report: AssetDiscoveryReport; jobId: string }; suspended: {
@@ -885,6 +888,68 @@ export async function reconcileAutomaticShotContinuationsBatch(yieldIfBusy = sch
 /** Successful human writes are a wake-up signal, never an approval or a retry
  * authorization. Capture the original run before the HTTP operation; ignore late
  * responses from replaced runs, rejected requests and deliberate pauses/cancels. */
+export function episodePlanningRunId(episodeId: string): string | undefined {
+  return get<{ run_id: string }>("SELECT run_id FROM episode_pipelines WHERE episode_id=? AND status IN ('running','attention','paused')", episodeId)?.run_id;
+}
+
+/** The apply endpoints call this only after hard validation/atomic application.
+ * Capture the run before asynchronous work; a late response cannot certify a new run. */
+export function recordEpisodePlanningCompletion(episodeId: string, runId: string | undefined, stage: PlanningStage,
+  settings?: PlanningCompletion["settings"]): void {
+  if (!runId) return;
+  const row = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE episode_id=? AND run_id=? AND stage IN ('resplit','mount-assets')", episodeId, runId);
+  const receipt = row && planningCompletion(episodeId, runId, stage, nowIso(), settings);
+  if (!row || !receipt) return;
+  const state = pipelineState(row);
+  updatePipeline(row, { state: { ...state, planningCompletions: { ...state.planningCompletions, [stage]: receipt } } });
+}
+
+/** Completion of pre-shot work is a separate handoff from a shot's own recovery.
+ * Never overwrite manual shots, replay the failed splitter, or infer approval
+ * from mounted placeholders. Downstream readiness and QC run normally. */
+export function reconcileAutomaticPlanningContinuations(episodeId?: string, source = "scheduler"): number {
+  let resumed = 0;
+  for (const row of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status IN ('running','attention')
+    AND stage IN ('resplit','mount-assets')${episodeId ? " AND episode_id=?" : ""}`, ...(episodeId ? [episodeId] : []))) {
+    const config = pipelineConfig(row), state = pipelineState(row);
+    if (config.executionMode !== "end-to-end" || config.runScope !== "production" || pipelineLaneById.has(row.id)
+      || state.episodeCancellation || !shotResumeScopeAllows(state, row.run_id)) continue;
+    const active = row.active_job_id ? getJobExecution(row.active_job_id) : undefined;
+    if (row.active_job_id && (!active || ["queued", "running", "cancelled"].includes(active.job.status))) continue;
+    if (get(`SELECT id FROM jobs WHERE target_type='episode' AND target_id=? AND status IN ('queued','running')
+      AND json_extract(input_json,'$.options.taskRole') IN ('episode-resplit','asset-mount')`, row.episode_id)) continue;
+    const recorded = state.planningCompletions?.resplit;
+    const split = planningCompletionCurrent(row.episode_id, row.run_id, recorded) ? recorded
+      : row.stage === "resplit" ? legacyPlanningCompletion(row.episode_id, row.run_id, row.started_at ?? row.created_at) : undefined;
+    if (row.stage === "resplit" && !split) continue;
+    const shots = listShots(row.episode_id);
+    const mountReceipt = state.planningCompletions?.["mount-assets"];
+    const mounted = (!mountReceipt || planningCompletionCurrent(row.episode_id, row.run_id, mountReceipt))
+      && shots.length > 0 && shots.every(shot => assetCoverageBasis(shot.id) === "current"
+      && Boolean(get(`SELECT shot_id FROM shot_asset_coverage WHERE shot_id=? AND source='mounting-plan' AND checked_at>=?`,
+        shot.id, [split?.acceptedAt ?? row.started_at ?? row.created_at, getEpisode(row.episode_id)!.updatedAt].sort().at(-1)!)));
+    if (row.stage === "mount-assets" && !mounted) continue;
+    const stage = mounted ? "prepare-assets" : "mount-assets";
+    const next = clearActiveState(row, state);
+    next.planningCompletions = { ...next.planningCompletions, ...(split ? { resplit: split } : {}),
+      ...(mounted ? { "mount-assets": planningCompletion(row.episode_id, row.run_id, "mount-assets", nowIso()) } : {}) };
+    if (split?.settings) run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=? AND status=?",
+      toJson({ ...config, ...split.settings }), row.id, row.run_id, row.status);
+    updatePipeline(row, { status: "running", stage, state: next, activeJobId: null, error: null, finishedAt: null,
+      progress: BASE_PROGRESS[stage],
+      message: mounted ? `已核对 ${shots.length} 镜正式拆镜及完整资产挂载，原自动化接续补齐和审核资产；不重复拆镜或挂载`
+        : `已核对 ${shots.length} 镜正式拆镜，原自动化接续资产挂载；不重写手动成果` });
+    recordAutomationEvent({ episodeId: row.episode_id, runId: row.run_id, kind: "recovery", detail: {
+      action: "planning-completion-handoff", source, previousStage: row.stage, stage, originalJobId: row.active_job_id,
+      previousError: fromJson(row.error_json, null), split, shots: shots.length, mountingComplete: mounted,
+      result: "resumed", budget: "unchanged" } });
+    const fresh = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.id)!;
+    if (mounted) synchronizeShotPipelines(fresh);
+    resumed++;
+  }
+  return resumed;
+}
+
 export function handBackManualIntervention(requestId: string | undefined) {
   if (!requestId) return;
   const receipts = all<{ run_id: string; action: string }>(
@@ -892,7 +957,10 @@ export function handBackManualIntervention(requestId: string | undefined) {
   for (const receipt of receipts) {
     if (/:(pause|cancel|reset|resume)$/u.test(receipt.action)) continue;
     const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE run_id=? AND status='attention'", receipt.run_id);
-    if (parent) reconcileAutomaticShotContinuations(parent.episode_id, `human:${requestId}`);
+    if (parent) {
+      reconcileAutomaticPlanningContinuations(parent.episode_id, `human:${requestId}`);
+      reconcileAutomaticShotContinuations(parent.episode_id, `human:${requestId}`);
+    }
   }
 }
 
@@ -2272,7 +2340,8 @@ async function tickResplit(baseUrl: string, row: PipelineRow, config: EpisodePip
     return;
   }
   if (task.status !== "succeeded" || !task.plan) {
-    throw new PipelineApiError(task.error?.code ?? "RESPLIT_FAILED", task.error?.message ?? "拆镜没有返回可用方案", task.error?.retryable);
+    throw new PipelineApiError(task.error?.code ?? "RESPLIT_FAILED", [task.error?.message ?? "拆镜没有返回可用方案",
+      ...(Array.isArray(task.error?.detail) ? task.error.detail.slice(0, 20) : [])].join("；"), task.error?.retryable);
   }
   const applied = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/resplit/apply`, {
     minSeconds: config.minSeconds,
@@ -7566,6 +7635,10 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
   await reconnectLegacyEvidenceReviews(yieldIfBusy);
   await reconnectStrategyContext(yieldIfBusy);
   await reconnectAutomaticDependencies(yieldIfBusy);
+  for (const planning of all<{ episode_id: string }>("SELECT episode_id FROM episode_pipelines WHERE status IN ('running','attention') AND stage IN ('resplit','mount-assets')")) {
+    await yieldIfBusy();
+    reconcileAutomaticPlanningContinuations(planning.episode_id);
+  }
   await reconcileImageLimitChanges(yieldIfBusy);
   await reconnectSavedIdentityDecisions(yieldIfBusy);
   await reconnectAssetPreparationBranches(yieldIfBusy);

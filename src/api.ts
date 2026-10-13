@@ -191,6 +191,7 @@ import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHea
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
+  episodePlanningRunId, recordEpisodePlanningCompletion,
   keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
@@ -831,6 +832,7 @@ api.post("/episodes/:id/mount-assets/preview", async (c) => {
 api.post("/episodes/:id/mount-assets/apply", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const planningRunId = episodePlanningRunId(episode.id);
   const body = (await c.req.json().catch(() => ({}))) as { plan?: unknown };
   const plan = body.plan as Parameters<typeof applyEpisodeMounting>[0] | undefined;
   if (!plan?.shots || !Array.isArray(plan.shots)) {
@@ -838,6 +840,8 @@ api.post("/episodes/:id/mount-assets/apply", async (c) => {
   }
   try {
     const result = applyEpisodeMounting({ ...plan, episodeId: episode.id });
+    if (!result.skipped.length && plan.coverageScope !== "delta")
+      recordEpisodePlanningCompletion(episode.id, planningRunId, "mount-assets");
     return c.json({ ok: true, result });
   } catch (error) {
     const coded = error as Error & { code?: string };
@@ -1233,6 +1237,9 @@ api.post("/episodes/:id/resplit/preview", async (c) => {
 });
 
 type CodexResplitJobOptions = {
+  retryOfJobId?: string;
+  taskRole?: string;
+  pipelineOwner?: { pipelineId?: string; runId?: string; shotNodeId?: string };
   codexSystemPrompt?: string;
   codexOutputSchema?: unknown;
   resplit?: ResplitOptions;
@@ -1360,6 +1367,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
   }
   const text = job.output?.kind === "text" ? job.output.text : "";
   let parsed: unknown;
+  let parseError: string | undefined;
   try {
     parsed = extractJson(text ?? "");
   } catch (error) {
@@ -1378,11 +1386,16 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
       });
       if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮输出格式不合格，已自动交给 Codex 修正一次。" });
     }
-    return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_OUTPUT_INVALID", message } });
+    parseError = message;
   }
-  const validated = validateResplitPlan(parsed, options, currentSource);
-  const issues = [...validated.problems, ...validated.advisories];
-  if (issues.length > 0 && (requestOptions.resplitAttempt ?? 0) < 1) {
+  let validated = validateResplitPlan(parsed, options, currentSource);
+  const issues = [...(parseError ? [parseError] : []), ...validated.problems,
+    ...(validated.shots.length ? [] : ["拆镜没有返回任何镜头"]), ...validated.advisories];
+  // Timing/coverage advisories are visible recommendations, not EP failures.
+  // Natural-dialogue polish can use the bounded repair, keeping a valid original
+  // available if the attempted polish introduces a hard failure.
+  if ((validated.problems.length > 0 || !validated.shots.length || validated.advisories.some(issue => issue.includes("对白自然度")))
+    && (requestOptions.resplitAttempt ?? 0) < 1) {
     const retry = createJob({
       capability: "text", targetType: "episode", targetId: episode.id, profileId: job.profileId,
       idempotencyKey: `auto-retry:${job.id}`,
@@ -1393,14 +1406,33 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
         options: { ...requestOptions, resplitAttempt: 1 },
       },
     });
-    if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮结果未通过 EP 校验，已自动交给 Codex 修正一次。" });
+    if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: validated.problems.length || !validated.shots.length
+      ? "首轮结果未通过 EP 校验，已自动交给 Codex 修正一次。" : "首轮硬性校验已通过，正在优化对白自然度；合格原方案保留。" });
+  }
+  if ((validated.problems.length > 0 || validated.shots.length === 0) && typeof requestOptions.retryOfJobId === "string") {
+    const original = getJobExecution(requestOptions.retryOfJobId);
+    const previousOptions = original?.request.options as CodexResplitJobOptions | undefined;
+    const previousOwner = previousOptions?.pipelineOwner;
+    const owner = requestOptions.pipelineOwner;
+    if (original?.job.status === "succeeded" && original.job.targetType === "episode" && original.job.targetId === episode.id
+      && original.job.output?.kind === "text" && previousOptions?.taskRole === "episode-resplit"
+      && JSON.stringify(previousOptions.resplit) === JSON.stringify(options)
+      && JSON.stringify(previousOwner) === JSON.stringify(owner)
+      && original.request.prompt.startsWith(buildUserPrompt(currentSource, options))) {
+      try {
+        const previous = validateResplitPlan(extractJson(original.job.output.text ?? ""), options, currentSource);
+        if (!previous.problems.length && previous.shots.length) validated = { ...previous,
+          advisories: [...previous.advisories, "优化版未通过硬性校验，保留已通过校验的原方案；请按提示检查建议项。"] };
+      } catch { /* A malformed/stale original is never a fallback. */ }
+    }
   }
   if (validated.problems.length > 0 || validated.shots.length === 0) {
     return c.json({
       ok: true,
       status: "failed",
       job,
-      error: { code: "CODEX_PLAN_INVALID", message: "Codex 两次结果都未通过 EP 校验", detail: issues.slice(0, 20) },
+      error: { code: parseError ? "CODEX_OUTPUT_INVALID" : "CODEX_PLAN_INVALID",
+        message: parseError ?? "拆镜结果未通过 EP 校验", detail: issues.slice(0, 20) },
     });
   }
   const totalSeconds = validated.shots.reduce((sum, shot) => sum + shot.durationSec, 0);
@@ -1424,6 +1456,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
 api.post("/episodes/:id/resplit/apply", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const planningRunId = episodePlanningRunId(episode.id);
   const source = resplitSourceFor(episode);
   const sourceIssue = resplitSourceProblem(source);
   if (sourceIssue) return fail(c as never, 409, "EPISODE_SOURCE_REQUIRED", sourceIssue);
@@ -1474,6 +1507,7 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
     const d = Number(s.durationSec ?? 0);
     return !s.title || !(s.videoPrompt || s.prompt) || d < minSeconds || d > maxSeconds;
   });
+  if (!typed.length) return fail(c as never, 400, "PLAN_INVALID", "拆镜方案为空，未替换现有分镜");
   if (invalid.length > 0) {
     return fail(c as never, 400, "PLAN_INVALID", `有 ${invalid.length} 个分镜不符合时长或缺少必要字段`);
   }
@@ -1528,6 +1562,9 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
   const cognition = getEpisodeCognitionPlan(episode.id)?.enabled
     ? buildEpisodeCognitionPlan(episode.id, { enabled: true, applyToShots: true })
     : null;
+  recordEpisodePlanningCompletion(episode.id, planningRunId, "resplit", {
+    minSeconds, maxSeconds, targetSeconds, narrativeEnhancement: body.narrativeEnhancement !== false,
+  });
   return c.json({
     ok: true,
     applied: true as const,
