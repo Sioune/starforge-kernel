@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { all, db, get, run, toJson, fromJson } from "../db.ts";
 import { powershellExecutable } from "../system-tools.ts";
 import type { JimengBrowserTask, JimengWorkerSlot } from "./adapters/jimeng-browser.ts";
+import { jimengPreparationIssue } from "../engine/jimeng-input-eligibility.ts";
 
 export type TakeoverProcessIdentity = { pid: number; birth: string };
 export type TakeoverProcessProbe =
@@ -11,7 +12,7 @@ export type TakeoverProcessProbe =
   | { state: "unknown"; reason: string };
 export type TakeoverWorker = { slot: JimengWorkerSlot; cdpPort: number; profileDir: string };
 export type TakeoverAction = "prepare" | "submit" | "collect";
-export type TakeoverTask = Pick<JimengBrowserTask, "id" | "state" | "workerSlot" | "submittedAt" | "submissionAttempt" | "automation" | "confirmationDecision">;
+export type TakeoverTask = Pick<JimengBrowserTask, "id" | "state" | "workerSlot" | "submittedAt" | "submissionAttempt" | "boundRecord" | "automation" | "confirmationDecision">;
 export type TakeoverDependencies = {
   now?: () => number;
   probeProcess?: (pid: number) => Promise<TakeoverProcessProbe>;
@@ -84,7 +85,7 @@ export function probeTakeoverProcess(pid: number): Promise<TakeoverProcessProbe>
 
 const submittedCheckpoints = new Set(["submitted", "conversation_renamed", "result_watch_installed", "result_detected", "result_collected"]);
 export function hasJimengSubmission(task: TakeoverTask): boolean {
-  return Boolean(task.submissionAttempt || task.submittedAt || submittedCheckpoints.has(task.automation.checkpoint)
+  return Boolean(task.submissionAttempt || task.submittedAt || task.boundRecord || submittedCheckpoints.has(task.automation.checkpoint)
     || ["submitted", "awaiting_collection", "collecting_result", "completed"].includes(task.state));
 }
 
@@ -92,6 +93,7 @@ export function hasJimengSubmission(task: TakeoverTask): boolean {
 export function jimengTakeoverAction(task: TakeoverTask): TakeoverAction | null {
   if (["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(task.state)) return null;
   if (hasJimengSubmission(task)) return "collect";
+  if (jimengPreparationIssue(task.id)) return null;
   if (["awaiting_confirmation", "auto_confirming"].includes(task.state)) return task.confirmationDecision === "manual_required" ? null : "submit";
   return ["awaiting_browser", "filling", "blocked_setup", "blocked_interference"].includes(task.state) ? "prepare" : null;
 }

@@ -87,6 +87,7 @@ run(process.execPath, [
   "src/engine/job-list.test.ts",
   "src/engine/durable-invoke.test.ts",
   "src/engine/runner-reliability.test.ts",
+  "src/engine/jimeng-input-eligibility.test.ts",
   "src/engine/process-identity.test.ts",
   "src/engine/provider-process-owner.test.ts",
   "src/engine/codex-image-receipt.test.ts",

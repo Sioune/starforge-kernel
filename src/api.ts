@@ -1,5 +1,6 @@
 import { Hono, type Context } from "hono";
 import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./engine/job-business-owner.ts";
+import { jimengPreparationIssue, installJimengKeyframeEligibility } from "./engine/jimeng-input-eligibility.ts";
 import { listDurableTextInvocations, cancelDurableTextInvocation, authorizeDurableTextRetry } from "./engine/durable-invoke.ts";
 import { readResultReceipt, reconcileResultOnce, resultReceiptVersion } from "./engine/result-receipts.ts";
 import { listMediaWork } from "./runtime/media-work.ts";
@@ -213,6 +214,10 @@ const CAPABILITIES: Capability[] = ["text", "image", "video", "voice"];
  */
 const ALLOWED_ASPECTS = ["3:4", "9:16", "1:1", "4:3", "16:9"];
 
+installJimengKeyframeEligibility(assetId => {
+  const qc = getKeyframeImageQc(assetId);
+  return !qc || keyframeQcAccepted(qc);
+});
 export const api = new Hono();
 api.use("*", (c, next) => {
   const pipelineId = c.req.header("x-kernel-pipeline-id"), runId = c.req.header("x-kernel-pipeline-run");
@@ -4117,6 +4122,22 @@ api.post("/browser-automation/jimeng/tasks/:id/claim", async (c) => {
     return fail(c as never, 409, "JIMENG_TASK_PAUSED", "该即梦任务已由用户暂停；恢复后才会重新进入自动化队列");
   }
   return fail(c as never, 409, "JIMENG_TASK_TERMINAL", "该即梦任务已经结束");
+});
+
+/** Final business-input fence immediately before either potentially paid click.
+ * The original nonce stays durable if the fence refuses; collection, never a
+ * second submit, resolves an uncertain receipt. */
+api.post("/browser-automation/jimeng/tasks/:id/submission-preflight", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { leaseToken?: string; nonce?: string };
+  const task = getJimengBrowserTask(c.req.param('id'));
+  if (!task || !verifyJimengLease(task, body.leaseToken ?? ''))
+    return fail(c as never, 423, 'JIMENG_LEASE_INVALID', '提交检查没有有效工作位租约');
+  if (!body.nonce || task.submissionAttempt?.nonce !== body.nonce || task.submittedAt || task.boundRecord
+    || !['awaiting_confirmation','auto_confirming'].includes(task.state))
+    return fail(c as never, 409, 'JIMENG_SUBMISSION_CHANGED', '提交身份或任务状态已变化，不能继续确认');
+  const issue = jimengPreparationIssue(task.id);
+  if (issue) return fail(c as never, 409, issue.split(':')[0]!, issue);
+  return c.json({ ok: true });
 });
 
 api.post("/browser-automation/jimeng/tasks/:id/heartbeat", async (c) => {

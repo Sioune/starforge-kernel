@@ -15,6 +15,7 @@ import { FileTaskIndex } from "../../performance/file-task-index.ts";
 import { captureObservedProcess, ProcessWatchdogError } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
 import { isJimengTakeoverTaskCoolingDown } from "../takeover-owner.ts";
+import { jimengPreparationIssue } from "../../engine/jimeng-input-eligibility.ts";
 import { canResumeJimengPreparation, canRepairJimengUploadPreparation, canRepairJimengSubmissionPreparation, JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION } from "../../shared/jimeng-recovery.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
@@ -466,6 +467,7 @@ function repairJimengPreparationVersion(id: string, kind: 'upload' | 'submission
   const current = getJimengBrowserTask(id);
   const eligible = kind === 'upload' ? canRepairJimengUploadPreparation : canRepairJimengSubmissionPreparation;
   if (!isJimengAutoTakeoverEnabled() || !current || !eligible(current) || isJimengLeaseActive(current)) return false;
+  if (jimengPreparationIssue(id, 'repair')) return false;
   if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
     && get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", id, current.workerSlot ?? '')) return false;
   const now = new Date().toISOString();
@@ -473,6 +475,20 @@ function repairJimengPreparationVersion(id: string, kind: 'upload' | 'submission
     at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt };
   saveTask({ ...current, state: 'awaiting_browser', error: '', updatedAt: now,
     automation: { ...current.automation, ...(kind === 'upload' ? {uploadRepair:repair} : {submissionRepair:repair}) } });
+  return true;
+}
+
+/** Retire only obsolete, still-unpaid input, never a paused user decision or
+ * paid receipt. Old requests remain inspectable and do not hold the queue head. */
+export function suspendObsoleteJimengPreparation(id: string): boolean {
+  const task = getJimengBrowserTask(id);
+  if (!task || task.submissionAttempt || task.submittedAt || task.boundRecord || isJimengLeaseActive(task)
+    || ['paused','cancelled','completed','failed','awaiting_manual'].includes(task.state)) return false;
+  const issue = jimengPreparationIssue(id, 'repair');
+  if (!issue || !/^JIMENG_(INPUT_SUPERSEDED|INPUT_CHANGED|KEYFRAME_NOT_READY|CHECKPOINT_CHANGED):/.test(issue)) return false;
+  if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
+    && get("SELECT id FROM jimeng_takeover_attempts WHERE task_id=? AND status IN ('reserved','running')", id)) return false;
+  saveTask({ ...task, state: 'awaiting_manual', error: issue, updatedAt: new Date().toISOString() });
   return true;
 }
 
@@ -543,6 +559,8 @@ export function claimJimengBrowserTask(
   if (current.state === "awaiting_manual") {
     return { ok: false, reason: "manual_attention", task: current };
   }
+  if (!current.submissionAttempt && !current.submittedAt && !current.boundRecord && jimengPreparationIssue(id))
+    return { ok: false, reason: "manual_attention", task: current };
   if (current.workerSlot && workerSlot !== current.workerSlot) {
     return { ok: false, reason: "wrong_worker", task: current };
   }
@@ -559,6 +577,7 @@ export function claimJimengBrowserTask(
       // The scheduler may reuse an idle slot while its old task backs off.
       // The claim-time FIFO must apply the same rule or it rejects that head.
       .filter((task) => !isJimengTakeoverTaskCoolingDown(task.id))
+      .filter((task) => task.submissionAttempt || task.submittedAt || task.boundRecord || !jimengPreparationIssue(task.id))
       .sort(compareJimengAutomationQueue)[0];
     if (next && next.id !== current.id) return { ok: false, reason: "not_next", task: current };
   }
@@ -1085,7 +1104,16 @@ export function validateJimengGenerationPatch(current: JimengBrowserTask, patch:
     if (Object.hasOwn(patch, key) && patch[key] !== undefined && (!patch[key] || typeof patch[key] !== "object" || Array.isArray(patch[key])))
       throw new Error("JIMENG_SUBMISSION_IDENTITY_INVALID: 不能清除或伪造已保存的提交/结果身份");
   }
-  if (patch.submissionAttempt) assertSubmissionAttempt(current, patch.submissionAttempt);
+  if (patch.submissionAttempt) {
+    // Check again at durable intent, even if the browser already held a lease
+    // when a new request / QA result arrived. Existing receipts stay immutable
+    // and collectible; this cannot authorize a second paid click.
+    if (!current.submissionAttempt) {
+      const issue = jimengPreparationIssue(current.id);
+      if (issue) throw new Error(issue);
+    }
+    assertSubmissionAttempt(current, patch.submissionAttempt);
+  }
   const next = { ...current, submissionAttempt: patch.submissionAttempt ?? current.submissionAttempt };
   if (patch.boundRecord) {
     assertBoundRecord(next, patch.boundRecord);

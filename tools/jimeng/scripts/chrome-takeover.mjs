@@ -1352,11 +1352,16 @@ async function main() {
       const workspaceName = await readSubmissionWorkspaceName(page);
       const beforeSubmissionNames = await readSubmissionWorkspaceNames(page);
       await assertPreparedSubmissionContext(page, task, { isCurrent: isCurrentUpload });
-      const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: randomUUID(), workspaceNames: beforeSubmissionNames,
+      const submissionNonce = randomUUID();
+      const submissionPreflight = () => jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/submission-preflight`, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ leaseToken, nonce: submissionNonce }),
+      });
+      const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: submissionNonce, workspaceNames: beforeSubmissionNames,
         getTask: () => getTask(kernelApi, jobId),
         persist: async (submissionAttempt) => (await patchTask(kernelApi, jobId, leaseToken, { submissionAttempt, generationSettingsAudit: selectedSettings })).task,
         click: async () => {
           if (task.automation?.conversationWorkspace) await verifyNamedTaskConversation(page, task, task.automation.conversationWorkspace);
+          await submissionPreflight();
           await submit.click();
         },
       });
@@ -1379,6 +1384,7 @@ async function main() {
         if (current.submissionAttempt?.nonce !== submissionAttempt.nonce || current.submittedAt
           || ["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(current.state))
           throw new Error("提交期间任务已变化，禁止继续确认");
+        await submissionPreflight();
         await confirmation.click();
       }
       await page.waitForTimeout(2_000);
