@@ -48,8 +48,13 @@ export function jimengPreparationIssue(id: string, phase: "execute" | "repair" =
     return "JIMENG_INPUT_CHANGED: 当前优选关键帧已变化，旧参考请求不再提交";
   if (frozen && !selected && get("SELECT id FROM shots WHERE id=?", job.target_id))
     return "JIMENG_INPUT_CHANGED: 本镜已无优选关键帧，需恢复合格参考后继续";
-  const qc = selected ? get("SELECT asset_id FROM keyframe_image_qc WHERE asset_id=?", selected.id) : null;
-  if (qc && (!keyframeAccepted || !keyframeAccepted(selected!.id)))
-    return "JIMENG_KEYFRAME_NOT_READY: 当前优选关键帧质检尚未通过或已失效，不能付费提交";
+  const qc = selected ? get<{ status: string }>("SELECT status FROM keyframe_image_qc WHERE asset_id=?", selected.id) : null;
+  if (qc && (!keyframeAccepted || !keyframeAccepted(selected!.id))) {
+    // An in-flight audit is a dependency wait, not a failed preparation. Keep
+    // the original request queued so normal completion can admit it next round.
+    if (['pending','running'].includes(qc.status))
+      return "JIMENG_KEYFRAME_WAITING: 当前优选关键帧正在质检，完成后按原请求接续";
+    return "JIMENG_KEYFRAME_NOT_READY: 当前优选关键帧质检未通过或已失效，不能付费提交";
+  }
   return null;
 }

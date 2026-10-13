@@ -87,9 +87,17 @@ test('当前参考改变或质检驳回会阻止旧输入；不会把兄弟候�
   assert.equal(jimengPreparationIssue(t.id),null);
   run("INSERT INTO keyframe_image_qc(asset_id,shot_id,status,created_at,updated_at) VALUES(?,?,'failed',?,?)",a.id,f.s.id,new Date().toISOString(),new Date().toISOString());
   assert.match(jimengPreparationIssue(t.id)!,/KEYFRAME_NOT_READY/);
+  run("UPDATE keyframe_image_qc SET status='running' WHERE asset_id=?",a.id);
+  assert.match(jimengPreparationIssue(t.id)!,/KEYFRAME_WAITING/);
+  assert.equal(jimengTakeoverAction(t),null);
+  assert.equal(browser.suspendObsoleteJimengPreparation(t.id),false,'pending QA is not an irreversible manual stop');
+  assert.equal(browser.getJimengBrowserTask(t.id)?.state,'awaiting_browser');
   run("UPDATE keyframe_image_qc SET status='passed',report_json=? WHERE asset_id=?",JSON.stringify({version:'keyframe-image-qc-v2',overall:'pass',summary:'通过',hardIssues:[],warnings:[],score:90}),a.id);
   assert.equal(jimengPreparationIssue(t.id),null);
+  assert.equal(jimengTakeoverAction(t),'prepare','same request becomes runnable on QA completion');
   const b=createShotAsset({dramaId:f.d.id,shotId:f.s.id,kind:'image',mime:'image/png',path:join(dir,'replacement.png'),bytes:1,sha256:'b'.repeat(64)});
+  run("INSERT INTO keyframe_image_qc(asset_id,shot_id,status,created_at,updated_at) VALUES(?,?,'failed',?,?)",b.id,f.s.id,new Date().toISOString(),new Date().toISOString());
+  assert.equal(jimengPreparationIssue(t.id),null,'failed sibling cannot invalidate the current passed selection');
   selectAsset(f.s.id,b.id);
   assert.match(jimengPreparationIssue(t.id)!,/INPUT_CHANGED/);
 });
