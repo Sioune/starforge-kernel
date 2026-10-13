@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test, after } from 'node:test';
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 const directory = mkdtempSync(join(tmpdir(), 'starforge-generation-identity-'));
@@ -41,6 +41,20 @@ test('真实 API 保存提交身份、结果绑定和来源；错误归属不能
   for (const key of ['submissionAttempt', 'boundRecord', 'resultSource']) assert.equal((await patch({ [key]: null })).status, 409);
   const second = await fixture(); updateJimengBrowserTask(second.task.id, { submissionAttempt: second.attempt });
   assert.throws(() => updateJimengBrowserTask(second.task.id, { boundRecord: { ...boundRecord, submissionNonce: second.attempt.nonce } }), /ALREADY_OWNED/);
+});
+
+test('真实 API 回写旧任务的执行版本到 automation；不能静默丢标记或重置计数和预算',async()=>{
+ const {task}=await fixture();const path=join(ASSET_DIR,'jimeng-browser','tasks',task.id+'.json');
+ const legacy=JSON.parse(readFileSync(path,'utf8'));delete legacy.automation.referenceLayoutVersion;delete legacy.automation.submissionContextVersion;legacy.automation.stageAttempt=3;
+ writeFileSync(path,JSON.stringify(legacy));
+ const {JIMENG_UPLOAD_REPAIR_VERSION,JIMENG_SUBMISSION_REPAIR_VERSION}=await import('../../shared/jimeng-recovery.ts');
+ const patch=async(body:unknown)=>api.request(`/browser-automation/jimeng/tasks/${task.id}`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify(body)});
+ assert.equal((await patch({referenceLayoutVersion:'unverified'})).status,400);assert.equal((await patch({submissionContextVersion:'unverified'})).status,400);
+ assert.equal((await patch({referenceLayoutVersion:JIMENG_UPLOAD_REPAIR_VERSION,submissionContextVersion:JIMENG_SUBMISSION_REPAIR_VERSION})).status,200);
+ const updated=getJimengBrowserTask(task.id)!;
+ assert.equal(updated.automation.referenceLayoutVersion,JIMENG_UPLOAD_REPAIR_VERSION);assert.equal(updated.automation.submissionContextVersion,JIMENG_SUBMISSION_REPAIR_VERSION);
+ assert.equal(updated.automation.stageAttempt,3);assert.deepEqual(updated.confirmationPolicy,legacy.confirmationPolicy);assert.equal(updated.state,legacy.state);
+ assert.equal('referenceLayoutVersion' in updated,false);assert.equal('submissionContextVersion' in updated,false);assert.equal(updated.submissionAttempt,undefined);
 });
 test('自动标题的原会话定位回执独立于重命名和视频出现；原提交列表与定位身份不可替换',async()=>{
  const {task,attempt}=await fixture();const receipt={...attempt,workspaceNames:['默认创作','原先会话']};

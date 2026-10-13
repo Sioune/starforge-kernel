@@ -4529,6 +4529,8 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     uploadAudit: body.uploadAudit,
     automationCheckpoint: body.automationCheckpoint,
     uploadedReferenceCount,
+    referenceLayoutVersion: body.referenceLayoutVersion,
+    submissionContextVersion: body.submissionContextVersion,
     selectedModel: body.selectedModel?.trim(),
     modelAudit: body.modelAudit,
     generationSettingsAudit: body.generationSettingsAudit,
