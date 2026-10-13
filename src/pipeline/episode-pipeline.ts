@@ -16,8 +16,8 @@ import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../e
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
 import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resume-scope.ts";
 import { getProfile } from "../providers/registry.ts";
-import { getJimengBrowserTask, normalizeJimengBrowserModel, repairJimengUploadPreparation } from "../providers/adapters/jimeng-browser.ts";
-import { JIMENG_UPLOAD_REPAIR_VERSION, canRepairJimengUploadPreparation, isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
+import { getJimengBrowserTask, normalizeJimengBrowserModel, repairJimengUploadPreparation, repairJimengSubmissionPreparation } from "../providers/adapters/jimeng-browser.ts";
+import { JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION, canRepairJimengUploadPreparation, canRepairJimengSubmissionPreparation, isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { existingVideoJob as findExistingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
 import {
   approveAssetDesignBrief,
@@ -730,8 +730,12 @@ function recoveredOriginalVideoPreparation(child: PipelineRow, parent: PipelineR
   if (task && canRepairJimengUploadPreparation(task)) {
     if (!repairJimengUploadPreparation(task.id)) return false;
     task = getJimengBrowserTask(task.id);
+  } else if (task && canRepairJimengSubmissionPreparation(task)) {
+    if (!repairJimengSubmissionPreparation(task.id)) return false;
+    task = getJimengBrowserTask(task.id);
   }
-  return Boolean(task && task.jobId === child.active_job_id && task.automation.uploadRepair?.version === JIMENG_UPLOAD_REPAIR_VERSION
+  return Boolean(task && task.jobId === child.active_job_id
+    && (task.automation.uploadRepair?.version === JIMENG_UPLOAD_REPAIR_VERSION || task.automation.submissionRepair?.version === JIMENG_SUBMISSION_REPAIR_VERSION)
     && !isJimengPollingDormant(task) && !["failed","completed"].includes(task.state)
     && task.confirmationPolicy.mode === "auto-below-limit" && task.confirmationDecision !== "manual_required");
 }

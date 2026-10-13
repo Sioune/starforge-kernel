@@ -11,14 +11,14 @@ const {createDrama,createEpisode,createShot,updateShot}=await import("../domain.
 const {createJob}=await import("../engine/runner.ts");
 const {getJimengBrowserTask,updateJimengBrowserTask}=await import("../providers/adapters/jimeng-browser.ts");
 const {startEpisodePipeline,tickEpisodePipelines,getPipelineExecutionSnapshot,reconcileAutomaticShotContinuations}=await import("./episode-pipeline.ts");
-const {JIMENG_UPLOAD_REPAIR_VERSION}=await import("../shared/jimeng-recovery.ts");
+const {JIMENG_UPLOAD_REPAIR_VERSION,JIMENG_SUBMISSION_REPAIR_VERSION}=await import("../shared/jimeng-recovery.ts");
 const {reconcileVideoResult}=await import("./video-result-recovery.ts");
 const {getShot}=await import("../domain.ts");
 after(()=>{db.close();rmSync(directory,{recursive:true,force:true});});
 globalThis.fetch=async()=>{throw Error("Handoff must not call providers or create paid work");};
 let serial=0;
 const error="提交前准备失败：JIMENG_REFERENCE_UPLOAD_TIMEOUT: serial 上传超时，0/1。已用尽自动恢复次数；保留原任务和素材，等待处理";
-async function fixture(){
+async function fixture(preparationError=error,checkpoint="model_selected"){
  process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED="0";process.env.KERNEL_JIMENG_AUTO_TAKEOVER="0";
  run("UPDATE episode_pipelines SET status='paused'");
  const drama=createDrama({title:"上传兼容恢复"}),episode=createEpisode({dramaId:drama.id,code:`E${++serial}`,title:"原视频"});
@@ -28,9 +28,9 @@ async function fixture(){
  const id=created.job.id,at=nowIso();run("UPDATE jobs SET status='running',remote_task_id=?,attempt=1,cost_micros=123 WHERE id=?",id,id);
  const root=join(directory,"assets","jimeng-browser","tasks");mkdirSync(root,{recursive:true});
  writeFileSync(join(root,id+".json"),toJson({id,jobId:id,state:"awaiting_manual",prompt:"原视频内容",promptSha256:"a".repeat(64),options:{},referenceImages:[],
-  workerSlot:"B",createdAt:at,updatedAt:at,confirmationPolicy:{mode:"auto-below-limit",maxCreditsPerVideo:300},error,
+  workerSlot:"B",createdAt:at,updatedAt:at,confirmationPolicy:{mode:"auto-below-limit",maxCreditsPerVideo:300},error:preparationError,
   uploadAudit:{expectedCount:1,receivedCount:0,uniqueCount:0,duplicateCount:0,fingerprints:[],verifiedAt:at},
-  automation:{checkpoint:"model_selected",checkpointAt:at,stageAttempt:3,maxStageAttempts:3,uploadedReferenceCount:0,dedicatedSessionName:"原镜头"}}));
+  automation:{checkpoint,checkpointAt:at,stageAttempt:3,maxStageAttempts:3,uploadedReferenceCount:0,dedicatedSessionName:"原镜头"}}));
  run("UPDATE episode_pipelines SET stage='generate-videos',status='running',active_job_id=?,state_json=? WHERE id=?",id,
   toJson({activeAction:"video",activeTargetId:shot.id}),parent.id);
  await tickEpisodePipelines("http://isolated");
@@ -81,4 +81,27 @@ test("修复后仍失败仅保留明确上传原因与人工恢复入口，不�
  reconcileAutomaticShotContinuations(f.episode.id);
  assert.equal(f.child().status,"attention");assert.equal(getJimengBrowserTask(f.id)!.state,"awaiting_manual");
  const result=reconcileVideoResult(getShot(f.shot.id)!,f.id);assert.equal(result.status,"blocked");if(result.status==="blocked")assert.equal(result.message,error);
+});
+
+const submitError="提交前准备失败：JIMENG_SUBMIT_CONTEXT_LOST: 提示词准备后页面已切换或编辑器未就绪（结果详情 0、参考编辑器 1、模式 视频生成、参数入口 1、提交入口 0）；从原任务重新准备并核验。已用尽自动恢复次数";
+test("旧提交按钮故障接回同一视频任务；保留上一上传修复和耗尽计数，新版本仍失败不得循环",async()=>{
+ const f=await fixture(submitError,"prompt_filled"),before=get<any>("SELECT COUNT(*) n FROM jobs")!.n;
+ updateJimengBrowserTask(f.id,{referenceLayoutVersion:JIMENG_UPLOAD_REPAIR_VERSION});
+ process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED="1";process.env.KERNEL_JIMENG_AUTO_TAKEOVER="1";
+ reconcileAutomaticShotContinuations(f.episode.id);const task=getJimengBrowserTask(f.id)!;
+ assert.equal(f.child().status,"running");assert.equal(f.child().active_job_id,f.id);assert.equal(task.state,"awaiting_browser");
+ assert.equal(task.automation.submissionRepair?.version,JIMENG_SUBMISSION_REPAIR_VERSION);assert.equal(task.automation.referenceLayoutVersion,JIMENG_UPLOAD_REPAIR_VERSION);
+ assert.equal(task.automation.stageAttempt,3);assert.equal(task.confirmationPolicy.maxCreditsPerVideo,300);assert.equal(get<any>("SELECT COUNT(*) n FROM jobs")!.n,before);
+ updateJimengBrowserTask(f.id,{state:"awaiting_manual",error:submitError,submissionContextVersion:JIMENG_SUBMISSION_REPAIR_VERSION});
+ run("UPDATE episode_shot_pipelines SET status='attention',error_json=? WHERE id=?",toJson({code:"JIMENG_PREPARATION_ATTENTION",message:submitError}),f.child().id);
+ reconcileAutomaticShotContinuations(f.episode.id);assert.equal(f.child().status,"attention");assert.equal(getJimengBrowserTask(f.id)!.state,"awaiting_manual");
+});
+for(const refusal of ["paid","manual-budget","already-current","source-changed"])test(`提交控件升级仍保留 ${refusal} 的原预算、任务与人工判断`,async()=>{
+ const f=await fixture(submitError,"prompt_filled");
+ if(refusal==="paid")updateJimengBrowserTask(f.id,{submittedAt:nowIso()});
+ if(refusal==="manual-budget")updateJimengBrowserTask(f.id,{confirmationDecision:"manual_required"});
+ if(refusal==="already-current")updateJimengBrowserTask(f.id,{submissionContextVersion:JIMENG_SUBMISSION_REPAIR_VERSION});
+ if(refusal==="source-changed")updateShot(f.shot.id,{prompt:"更换剧情后不能提交旧镜头"});
+ process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED="1";process.env.KERNEL_JIMENG_AUTO_TAKEOVER="1";
+ reconcileAutomaticShotContinuations(f.episode.id);assert.equal(f.child().status,"attention");assert.equal(getJimengBrowserTask(f.id)!.automation.submissionRepair,undefined);
 });

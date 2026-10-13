@@ -15,7 +15,7 @@ import { FileTaskIndex } from "../../performance/file-task-index.ts";
 import { captureObservedProcess, ProcessWatchdogError } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
 import { isJimengTakeoverTaskCoolingDown } from "../takeover-owner.ts";
-import { canResumeJimengPreparation, canRepairJimengUploadPreparation, JIMENG_UPLOAD_REPAIR_VERSION } from "../../shared/jimeng-recovery.ts";
+import { canResumeJimengPreparation, canRepairJimengUploadPreparation, canRepairJimengSubmissionPreparation, JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION } from "../../shared/jimeng-recovery.ts";
 
 export type JimengBrowserTaskState = "awaiting_browser" | "filling" | "auto_confirming" | "awaiting_confirmation" | "submitted" | "awaiting_collection" | "collecting_result" | "blocked_setup" | "blocked_interference" | "awaiting_manual" | "paused" | "cancelled" | "completed" | "failed";
 export type JimengConfirmationDecision = "auto_approved" | "manual_required";
@@ -95,6 +95,8 @@ export type JimengAutomationProgress = {
   preparationResumes?: Array<{ at: string; previousError: string; previousAttempts: number }>;
   uploadRepair?: { version: string; at: string; previousError: string; previousAttempts: number };
   referenceLayoutVersion?: string;
+  submissionRepair?: { version: string; at: string; previousError: string; previousAttempts: number };
+  submissionContextVersion?: string;
 };
 
 export type JimengConversationWitness = {
@@ -313,6 +315,7 @@ function defaultAutomation(task: Pick<JimengBrowserTask, "conversationTitle" | "
     stageAttempt: 0,
     maxStageAttempts: 3,
     referenceLayoutVersion: JIMENG_UPLOAD_REPAIR_VERSION,
+    submissionContextVersion: JIMENG_SUBMISSION_REPAIR_VERSION,
     dedicatedSessionName: `🤖 ${task.conversationTitle}`.slice(0, 60),
   };
 }
@@ -452,14 +455,24 @@ export function resumeJimengBrowserTask(id: string, expectedUpdatedAt?: string):
 /** Caller must verify the original Job and business owner are still runnable.
  * No submission evidence is cleared and no existing attempt counter is reset. */
 export function repairJimengUploadPreparation(id: string): boolean {
+  return repairJimengPreparationVersion(id, 'upload');
+}
+
+export function repairJimengSubmissionPreparation(id: string): boolean {
+  return repairJimengPreparationVersion(id, 'submission');
+}
+
+function repairJimengPreparationVersion(id: string, kind: 'upload' | 'submission'): boolean {
   const current = getJimengBrowserTask(id);
-  if (!isJimengAutoTakeoverEnabled() || !current || !canRepairJimengUploadPreparation(current) || isJimengLeaseActive(current)) return false;
+  const eligible = kind === 'upload' ? canRepairJimengUploadPreparation : canRepairJimengSubmissionPreparation;
+  if (!isJimengAutoTakeoverEnabled() || !current || !eligible(current) || isJimengLeaseActive(current)) return false;
   if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
     && get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", id, current.workerSlot ?? '')) return false;
   const now = new Date().toISOString();
+  const repair = { version: kind === 'upload' ? JIMENG_UPLOAD_REPAIR_VERSION : JIMENG_SUBMISSION_REPAIR_VERSION,
+    at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt };
   saveTask({ ...current, state: 'awaiting_browser', error: '', updatedAt: now,
-    automation: { ...current.automation, uploadRepair: { version: JIMENG_UPLOAD_REPAIR_VERSION,
-      at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt } } });
+    automation: { ...current.automation, ...(kind === 'upload' ? {uploadRepair:repair} : {submissionRepair:repair}) } });
   return true;
 }
 
@@ -962,6 +975,7 @@ export function updateJimengBrowserTask(
     automationCheckpoint?: JimengAutomationCheckpoint;
     uploadedReferenceCount?: number;
     referenceLayoutVersion?: string;
+    submissionContextVersion?: string;
     selectedModel?: string;
     modelAudit?: JimengModelAudit;
     generationSettingsAudit?: JimengGenerationSettingsAudit;
@@ -997,6 +1011,7 @@ export function updateJimengBrowserTask(
     checkpointAt: checkpointChanged ? new Date().toISOString() : current.automation.checkpointAt,
     uploadedReferenceCount: definedPatch.uploadedReferenceCount ?? current.automation.uploadedReferenceCount,
     referenceLayoutVersion: definedPatch.referenceLayoutVersion ?? current.automation.referenceLayoutVersion,
+    submissionContextVersion: definedPatch.submissionContextVersion ?? current.automation.submissionContextVersion,
     selectedModel: definedPatch.selectedModel ?? current.automation.selectedModel,
     modelAudit: definedPatch.modelAudit ?? current.automation.modelAudit,
     generationSettingsAudit: definedPatch.generationSettingsAudit ?? current.automation.generationSettingsAudit,
@@ -1011,6 +1026,7 @@ export function updateJimengBrowserTask(
   delete definedPatch.automationCheckpoint;
   delete definedPatch.uploadedReferenceCount;
   delete definedPatch.referenceLayoutVersion;
+  delete definedPatch.submissionContextVersion;
   delete definedPatch.selectedModel;
   delete definedPatch.modelAudit;
   delete definedPatch.generationSettingsAudit;

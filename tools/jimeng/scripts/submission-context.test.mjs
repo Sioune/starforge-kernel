@@ -1,6 +1,6 @@
 import test, {before,after} from 'node:test';
 import assert from 'node:assert/strict';
-import {assertPreparedSubmissionContext} from './submission-context.mjs';
+import {assertPreparedSubmissionContext,generationSubmitButton} from './submission-context.mjs';
 import {preparationFailurePatch} from './reference-upload.mjs';
 const task={id:'job_fixture',state:'awaiting_confirmation',automation:{checkpoint:'prompt_filled',stageAttempt:0,maxStageAttempts:3}};
 const editor='<div data-content-generator-references="true"><img alt="原参考"></div><div role="combobox">视频生成</div><button id="settings">3:4 480P</button><button class="submit-button-hEPL4O" onclick="payments++">生成</button><div contenteditable="true">原提示词</div><script>window.payments=0;window.changes=0;document.addEventListener("click",()=>changes++);</script>';
@@ -50,3 +50,26 @@ test('旧版未分类的缺按钮错误接回原预算，不循环显示35%；�
  assert.equal(preparationFailurePatch(task,new Error('未知业务否决'),'submit'),null);
  assert.equal(preparationFailurePatch(task,new Error('页面预计需要 500 积分，超过自动确认上限 300'),'submit'),null);
 });
+
+test('新版无文字提交按钮按稳定标记选择；display:contents、外部历史及顶部生成按钮不串单', {timeout:90000}, async()=>fixture(async page=>{
+ const current=editor.replace('class="submit-button-hEPL4O"','id="current" data-generator-submit-available="true" class="button-new submit-button-Gpcdtv submit-button-PqSGK1"').replace('>生成</button><div contenteditable','><svg width="16" height="16"></svg></button><div contenteditable');
+ await page.setContent(`<header><button onclick="historyPayments++">生成</button></header><button data-generator-submit-available="true" class="submit-button-history" onclick="historyPayments++">历史</button><div data-create-mode-generator="active" style="display:contents">${current}</div><div hidden data-create-mode-generator="active">${editor}</div><script>window.historyPayments=0;</script>`);
+ const context=await assertPreparedSubmissionContext(page,task);assert.equal(context.submit,1);assert.equal(context.generators,1);
+ const button=await generationSubmitButton(page);assert.equal(await button.getAttribute('id'),'current');assert.equal(await button.isEnabled(),true);
+ assert.equal(await page.evaluate(()=>payments+historyPayments),0);
+ await button.click();assert.equal(await page.evaluate(()=>payments),1);assert.equal(await page.evaluate(()=>historyPayments),0);
+}));
+test('旧版按钮类名后缀变化仍识别；缺失、双提交、标记不可用都拒绝选择', {timeout:90000}, async()=>fixture(async page=>{
+ await page.setContent(editor.replace('submit-button-hEPL4O','submit-button-newHash'));
+ assert.equal((await assertPreparedSubmissionContext(page,task)).submit,1);assert.equal(await (await generationSubmitButton(page)).count(),1);
+ for(const html of [editor.replace('submit-button-hEPL4O','other-button'),editor+'<button class="submit-button-other">另一个</button>',editor.replace('class="submit-button-hEPL4O"','data-generator-submit-available="false" class="submit-button-new"')]){
+  await page.setContent(html);await assert.rejects(assertPreparedSubmissionContext(page,task),/CONTEXT_LOST/);
+  await assert.rejects(generationSubmitButton(page),/CONTEXT_LOST/);assert.equal(await page.evaluate(()=>payments+changes),0);
+ }
+}));
+test('嵌套双活跃编辑器与历史详情不能获得提交权', {timeout:90000}, async()=>fixture(async page=>{
+ await page.setContent(`<div data-create-mode-generator="active"><div data-create-mode-generator="active">${editor}</div></div>`);
+ await assert.rejects(assertPreparedSubmissionContext(page,task),/CONTEXT_LOST/);await assert.rejects(generationSubmitButton(page),/CONTEXT_LOST/);
+ await page.setContent(`<div data-create-mode-generator="active">${editor}</div><div data-detail-surface-appearance="main-frame-2026">历史详情<button data-generator-submit-available="true">重做</button></div>`);
+ await assert.rejects(assertPreparedSubmissionContext(page,task),/CONTEXT_LOST/);assert.equal(await page.evaluate(()=>payments+changes),0);
+}));

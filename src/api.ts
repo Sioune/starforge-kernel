@@ -203,7 +203,7 @@ import {
   updateDistributionChannel, updateDistributionTask, type DistributionPlatform,
 } from "./distribution/distribution.ts";
 import { distributionPoster, findBilibiliPosters, findKuaishouPoster } from "./distribution/posters.ts";
-import { JIMENG_UPLOAD_REPAIR_VERSION } from "./shared/jimeng-recovery.ts";
+import { JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION } from "./shared/jimeng-recovery.ts";
 
 const CAPABILITIES: Capability[] = ["text", "image", "video", "voice"];
 
@@ -4301,6 +4301,7 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
     automationCheckpoint?: JimengAutomationCheckpoint;
     uploadedReferenceCount?: number;
     referenceLayoutVersion?: string;
+    submissionContextVersion?: string;
     selectedModel?: string;
     modelAudit?: JimengModelAudit;
     generationSettingsAudit?: JimengGenerationSettingsAudit;
@@ -4325,6 +4326,8 @@ api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
   const allowedCheckpoints: JimengAutomationCheckpoint[] = ["task_created", "page_opened", "model_selected", "references_uploaded", "prompt_filled", "submitted", "conversation_renamed", "result_watch_installed", "result_detected", "result_collected"];
   if (body.referenceLayoutVersion !== undefined && body.referenceLayoutVersion !== JIMENG_UPLOAD_REPAIR_VERSION)
     return fail(c as never, 400, "JIMENG_REFERENCE_LAYOUT_VERSION_INVALID", "参考图读取版本与当前执行器不一致");
+  if (body.submissionContextVersion !== undefined && body.submissionContextVersion !== JIMENG_SUBMISSION_REPAIR_VERSION)
+    return fail(c as never, 400, "JIMENG_SUBMISSION_CONTEXT_VERSION_INVALID", "提交入口核验版本与当前执行器不一致");
   if (body.state && !allowedStates.includes(body.state)) {
     return fail(c as never, 400, "INVALID_JIMENG_STATE", "即梦网页任务状态无效");
   }

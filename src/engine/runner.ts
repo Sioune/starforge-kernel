@@ -1,5 +1,5 @@
 import { ASSET_DIR, ROOT, all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
-import { getJimengBrowserTask, repairJimengUploadPreparation } from "../providers/adapters/jimeng-browser.ts";
+import { getJimengBrowserTask, repairJimengUploadPreparation, repairJimengSubmissionPreparation } from "../providers/adapters/jimeng-browser.ts";
 import { isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { getAdapter } from "../providers/adapters/index.ts";
@@ -1074,7 +1074,7 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
       if (task && job.capability === 'video' && job.target_type === 'shot'
         && businessOwnerDisposition(job) === 'runnable' && !inFlightJobIds.has(job.id)
         && !listProviderLeases().some(lease => lease.task_id === job.id)
-        && repairJimengUploadPreparation(job.id)) task = getJimengBrowserTask(job.id);
+        && (repairJimengUploadPreparation(job.id) || repairJimengSubmissionPreparation(job.id))) task = getJimengBrowserTask(job.id);
       if (task && isJimengPollingDormant(task)) {
         cancelProviderLeaseRequest(job.id);
         return false;

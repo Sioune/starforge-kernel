@@ -6,7 +6,7 @@ import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyName
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
-import { assertPreparedSubmissionContext } from "./submission-context.mjs";
+import { assertPreparedSubmissionContext, generationSubmitButton, SUBMISSION_CONTEXT_VERSION } from "./submission-context.mjs";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -422,8 +422,7 @@ async function nameTaskConversation(page, task, kernelApi, jobId, leaseToken, af
 }
 
 async function submitReadiness(page) {
-  const submit = page.locator("button.submit-button-hEPL4O:visible, button.submit-button-mPqQot:visible").last();
-  if (!(await submit.count())) return { found: false, enabled: false, reason: "submit-button-not-found" };
+  const submit = await generationSubmitButton(page);
   await page.waitForTimeout(1_000);
   const enabled = await submit.isEnabled();
   return {
@@ -1319,8 +1318,7 @@ async function main() {
       const claimed = await acquireLease(kernelApi, jobId, task);
       leaseToken = claimed.leaseToken;
       await assertPreparedSubmissionContext(page, task, { isCurrent: isCurrentUpload });
-      const submit = page.locator("button.submit-button-hEPL4O:visible, button.submit-button-mPqQot:visible").last();
-      if (!(await submit.count())) throw new Error("没有找到生成提交按钮");
+      const submit = await generationSubmitButton(page);
       const selectedSettings = await configureSettings(page, task);
       const before = await pageSnapshot(page, `before-submit-${jobId}`);
       const uploadAudit = await remoteReferenceAudit(page, task.referenceImages.length);
@@ -1353,6 +1351,7 @@ async function main() {
         throw new Error("JIMENG_CREATE_NOT_FRESH: 任务新对话已混入生成记录，禁止向历史或另一线程分组付费提交");
       const workspaceName = await readSubmissionWorkspaceName(page);
       const beforeSubmissionNames = await readSubmissionWorkspaceNames(page);
+      await assertPreparedSubmissionContext(page, task, { isCurrent: isCurrentUpload });
       const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: randomUUID(), workspaceNames: beforeSubmissionNames,
         getTask: () => getTask(kernelApi, jobId),
         persist: async (submissionAttempt) => (await patchTask(kernelApi, jobId, leaseToken, { submissionAttempt, generationSettingsAudit: selectedSettings })).task,
@@ -1663,6 +1662,7 @@ async function main() {
       generationSettingsAudit: selectedSettings,
       automationCheckpoint: "model_selected",
       referenceLayoutVersion: REFERENCE_LAYOUT_VERSION,
+      submissionContextVersion: SUBMISSION_CONTEXT_VERSION,
     });
     const uploadResult = await uploadReferences(page, task, {
       isCurrent: isCurrentUpload,

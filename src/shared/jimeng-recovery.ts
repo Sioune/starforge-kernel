@@ -1,5 +1,6 @@
 /** Presentation and explicit recovery only. Never authorizes a new paid attempt. */
 import { REFERENCE_LAYOUT_VERSION } from '../../tools/jimeng/scripts/reference-upload.mjs';
+import { SUBMISSION_CONTEXT_VERSION } from '../../tools/jimeng/scripts/submission-context.mjs';
 export function canResumeJimengPreparation(task: {
   state: string; error?: string; submittedAt?: string; submissionAttempt?: unknown; boundRecord?: unknown;
   confirmationDecision?: string; automation?: { checkpoint?: string };
@@ -19,6 +20,23 @@ export function canResumeJimengPreparation(task: {
 }
 
 export const JIMENG_UPLOAD_REPAIR_VERSION = REFERENCE_LAYOUT_VERSION;
+export const JIMENG_SUBMISSION_REPAIR_VERSION = SUBMISSION_CONTEXT_VERSION;
+/** Only the exact pre-payment missing-button evidence from the old selector
+ * gets one pass. A real detail view, other mode, ambiguous editor or changed
+ * task must keep its ordinary recovery or human decision. */
+export function canRepairJimengSubmissionPreparation(task: {
+  state:string; error?:string; submittedAt?:string; submissionAttempt?:unknown; boundRecord?:unknown;
+  confirmationDecision?:string; confirmationPolicy?:{mode:string};
+  automation?:{checkpoint?:string; submissionContextVersion?:string; submissionRepair?:{version:string}};
+}): boolean {
+  return task.state === 'awaiting_manual' && !task.submittedAt && !task.submissionAttempt && !task.boundRecord
+    && task.confirmationPolicy?.mode === 'auto-below-limit' && task.confirmationDecision !== 'manual_required'
+    && task.automation?.checkpoint === 'prompt_filled'
+    && /^提交前准备失败：(?:Error: )?JIMENG_SUBMIT_CONTEXT_LOST: /u.test(task.error ?? '')
+    && (task.error ?? '').includes('结果详情 0、参考编辑器 1、模式 视频生成、参数入口 1、提交入口 0')
+    && task.automation.submissionContextVersion !== JIMENG_SUBMISSION_REPAIR_VERSION
+    && task.automation.submissionRepair?.version !== JIMENG_SUBMISSION_REPAIR_VERSION;
+}
 /** One corrective preparation pass after installing a genuinely different
  * upload path. It retains the exhausted technical counter and never renews
  * payment, quality or user-approved budgets. */

@@ -193,3 +193,20 @@ test('上传技术修复限定未付费自动准备；提交身份、人工确�
   {error:'等待人工批准费用'},{automation:{checkpoint:'submitted'}},
   {automation:{...base.automation,uploadRepair:{version:JIMENG_UPLOAD_REPAIR_VERSION}}}])assert.equal(canRepairJimengUploadPreparation({...base,...patch}),false);
 });
+
+test('旧提交控件缺失仅获一次版本修复；真实换页、歧义、付费与人工预算均不覆盖',async()=>{
+ const {canRepairJimengSubmissionPreparation,JIMENG_SUBMISSION_REPAIR_VERSION}=await import('../../shared/jimeng-recovery.ts');
+ const message='提交前准备失败：JIMENG_SUBMIT_CONTEXT_LOST: 编辑器未就绪（结果详情 0、参考编辑器 1、模式 视频生成、参数入口 1、提交入口 0）；从原任务重新准备';
+ const base={state:'awaiting_manual',error:message,confirmationPolicy:{mode:'auto-below-limit'},automation:{checkpoint:'prompt_filled'}};
+ assert.equal(canRepairJimengSubmissionPreparation(base),true);
+ for(const patch of [{state:'paused'},{state:'cancelled'},{state:'failed'},{state:'awaiting_confirmation'},
+  {submittedAt:'paid'},{submissionAttempt:{}},{boundRecord:{}},{confirmationDecision:'manual_required'},
+  {confirmationPolicy:{mode:'manual'}},{automation:{checkpoint:'model_selected'}},
+  {automation:{...base.automation,submissionContextVersion:JIMENG_SUBMISSION_REPAIR_VERSION}},
+  {automation:{...base.automation,submissionRepair:{version:JIMENG_SUBMISSION_REPAIR_VERSION}}},
+  {error:message.replace('结果详情 0','结果详情 1')},{error:message.replace('参考编辑器 1','参考编辑器 2')},
+  {error:message.replace('模式 视频生成','模式 Agent 模式')},{error:message.replace('参数入口 1','参数入口 0')},
+  {error:message.replace('提交入口 0','提交入口 2')},{error:'页面预计需要500积分，超过原预算'},
+  {error:'JIMENG_PLATFORM_REFUSED: 明确拒绝'}, {error:message.replace('JIMENG_SUBMIT_CONTEXT_LOST','JIMENG_OTHER')}])
+  assert.equal(canRepairJimengSubmissionPreparation({...base,...patch}),false);
+});
