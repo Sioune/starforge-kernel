@@ -912,7 +912,9 @@ export function reconcileAutomaticPlanningContinuations(episodeId?: string, sour
   for (const row of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status IN ('running','attention')
     AND stage IN ('resplit','mount-assets')${episodeId ? " AND episode_id=?" : ""}`, ...(episodeId ? [episodeId] : []))) {
     const config = pipelineConfig(row), state = pipelineState(row);
-    if (config.executionMode !== "end-to-end" || config.runScope !== "production" || pipelineLaneById.has(row.id)
+    const ownTick = source === "original-stage" && pipelineOperationContext.getStore()?.id === row.id
+      && pipelineOperationContext.getStore()?.run_id === row.run_id;
+    if (config.executionMode !== "end-to-end" || config.runScope !== "production" || pipelineLaneById.has(row.id) && !ownTick
       || state.episodeCancellation || !shotResumeScopeAllows(state, row.run_id)) continue;
     const active = row.active_job_id ? getJobExecution(row.active_job_id) : undefined;
     if (row.active_job_id && (!active || ["queued", "running", "cancelled"].includes(active.job.status))) continue;
@@ -2293,6 +2295,7 @@ export function previewEpisodePipelineResume(
 }
 
 async function tickResplit(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
+  if (reconcileAutomaticPlanningContinuations(row.episode_id, "original-stage")) return;
   const mode = assertPipelineTextRoute(config);
   // 运行模式是路由的唯一真相；不再根据一个可能残留的下拉框值猜测通路。
   if (mode === "deepseek") {
@@ -2304,6 +2307,7 @@ async function tickResplit(baseUrl: string, row: PipelineRow, config: EpisodePip
       narrativeEnhancement: true,
       profileId: config.textProfileId,
     }, { timeoutMs: 15 * 60 * 1000 });
+    if (reconcileAutomaticPlanningContinuations(row.episode_id, "original-stage")) return;
     const applied = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/resplit/apply`, {
       minSeconds: config.minSeconds,
       maxSeconds: config.maxSeconds,
@@ -2331,6 +2335,7 @@ async function tickResplit(baseUrl: string, row: PipelineRow, config: EpisodePip
     return;
   }
   const task = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/resplit/codex/${row.active_job_id}`);
+  if (reconcileAutomaticPlanningContinuations(row.episode_id, "original-stage")) return;
   if (task.status === "queued" || task.status === "running") {
     updatePipeline(row, { message: task.status === "queued" ? "正式拆镜任务排队中" : "正在生成正式拆镜方案" });
     return;
@@ -2367,11 +2372,13 @@ async function tickMount(baseUrl: string, row: PipelineRow, config: EpisodePipel
 }
 
 async function tickMountCurrent(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
+  if (reconcileAutomaticPlanningContinuations(row.episode_id, "original-stage")) return;
   const mode = assertPipelineTextRoute(config);
   if (mode === "deepseek") {
     const preview = await apiCall<{ plan: unknown }>(baseUrl, "POST", `/api/episodes/${row.episode_id}/mount-assets/preview`, {
       profileId: config.textProfileId,
     }, { timeoutMs: 15 * 60 * 1000 });
+    if (reconcileAutomaticPlanningContinuations(row.episode_id, "original-stage")) return;
     const applied = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/mount-assets/apply`, { plan: preview.plan });
     advance(
       row,
@@ -2389,6 +2396,7 @@ async function tickMountCurrent(baseUrl: string, row: PipelineRow, config: Episo
     return;
   }
   const task = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/mount-assets/codex/${row.active_job_id}`);
+  if (reconcileAutomaticPlanningContinuations(row.episode_id, "original-stage")) return;
   if (task.status === "queued" || task.status === "running") {
     updatePipeline(row, { message: task.status === "queued" ? "资产挂载分析排队中" : "正在核对资产库与分镜实体" });
     return;

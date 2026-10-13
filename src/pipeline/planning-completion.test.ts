@@ -11,7 +11,7 @@ const { db, get, all, run, toJson, nowIso } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, listShots, replaceEpisodeShots, updateShot, updateEpisode } = await import("../domain.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { planEpisodeMountingFromOutput, applyEpisodeMounting } = await import("../assets/asset-mounting.ts");
-const { startEpisodePipeline, reconcileAutomaticPlanningContinuations, recordEpisodePlanningCompletion, getEpisodePipeline } = await import("./episode-pipeline.ts");
+const { startEpisodePipeline, reconcileAutomaticPlanningContinuations, recordEpisodePlanningCompletion, getEpisodePipeline, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 const { beginManualIntervention, settleManualIntervention } = await import("./manual-interventions.ts");
 const { planningSource, legacyPlanningCompletion } = await import("./planning-completion.ts");
 const { buildUserPrompt, validateResplitPlan } = await import("../import/shot-resplit.ts");
@@ -173,4 +173,29 @@ test("同一轮旧版本接续幂等，完成证据只修改检查点，不生�
   assert.equal(f.row().stage, "mount-assets");
   assert.equal(JSON.parse(f.row().state_json).planningCompletions.resplit.sourceJobId, job);
   assert.equal(reconcileAutomaticPlanningContinuations(f.episode.id), 0); assert.equal(f.countJobs(), before);
+});
+test("旧拆镜回执晚到时，原执行通道交回手动成果而不重写新分镜", async () => {
+  run("UPDATE episode_pipelines SET status='paused'");
+  const f = fixture("running"), original = storedJob(f, plan, { pipelineOwner: { pipelineId: f.row().id, runId: f.row().run_id } });
+  run("UPDATE episode_pipelines SET active_job_id=? WHERE id=?", original, f.row().id);
+  let release!: () => void, reached!: () => void, appliedCalls = 0;
+  const arrived = new Promise<void>(resolve => { reached = resolve; });
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith(`/resplit/codex/${original}`)) {
+      reached(); await held; return Response.json({ ok: true, status: "succeeded", plan: { shots: [] } });
+    }
+    appliedCalls++; throw new Error("Late old plan must never be applied");
+  };
+  try {
+    await tickEpisodePipelines("http://local"); await arrived;
+    await apply(f);
+    assert.equal(f.row().stage, "resplit", "Executing original stage still holds its settled result until its own handoff");
+    release();
+    for (let n = 0; n < 100 && f.row().stage === "resplit"; n++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(f.row().stage, "mount-assets"); assert.equal(appliedCalls, 0);
+    assert.equal(listShots(f.episode.id)[0]!.title, "查找旧证");
+  } finally { release(); globalThis.fetch = previousFetch; }
 });
