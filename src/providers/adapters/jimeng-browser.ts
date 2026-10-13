@@ -14,7 +14,7 @@ import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE, PYTHON_EXECUTABLE } from "../../
 import { FileTaskIndex } from "../../performance/file-task-index.ts";
 import { captureObservedProcess, ProcessWatchdogError } from "../../runtime/process-watchdog.ts";
 import { withMediaWork } from "../../runtime/media-work.ts";
-import { isJimengTakeoverTaskCoolingDown } from "../takeover-owner.ts";
+import { isJimengTakeoverTaskCoolingDown, hasJimengSubmission } from "../takeover-owner.ts";
 import { jimengPreparationIssue } from "../../engine/jimeng-input-eligibility.ts";
 import { canResumeJimengPreparation, canRepairJimengUploadPreparation, canRepairJimengSubmissionPreparation, JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION } from "../../shared/jimeng-recovery.ts";
 
@@ -1111,7 +1111,7 @@ export function validateJimengGenerationPatch(current: JimengBrowserTask, patch:
     // Check again at durable intent, even if the browser already held a lease
     // when a new request / QA result arrived. Existing receipts stay immutable
     // and collectible; this cannot authorize a second paid click.
-    if (!current.submissionAttempt) {
+    if (!current.submissionAttempt && !hasJimengSubmission(current)) {
       const issue = jimengPreparationIssue(current.id);
       if (issue) throw new Error(issue);
     }

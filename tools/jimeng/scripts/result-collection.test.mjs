@@ -134,7 +134,11 @@ test('生产控制器回收及原任务恢复共用身份读取/会话定位；�
   const source = readFileSync(new URL('./chrome-takeover.mjs', import.meta.url), 'utf8');
   assert.match(source, /const readExactRecord = \(\) => readTaskGenerationRecords\(page, task\)/);
   assert.match(source, /await restoreGenerationWorkspace\(page, task\)/);
-  assert.match(source, /workspaceName, nonce: randomUUID\(\)/);
+  assert.match(source, /const submissionNonce = randomUUID\(\)/);
+  assert.match(source, /workspaceName, nonce: submissionNonce/);
+  assert.match(source, /body: JSON\.stringify\(\{ leaseToken, nonce: submissionNonce \}\)/);
+  assert.match(source, /await submissionPreflight\(\);\s+await submit\.click\(\)/);
+  assert.match(source, /await submissionPreflight\(\);\s+await confirmation\.click\(\)/);
   assert.doesNotMatch(source, /未找到与任务提示词完全一致/);
   const submit = source.slice(source.indexOf('const submitted = await patchTask'), source.indexOf('if (command === "recover-submitted")'));
   assert.ok(submit.indexOf('captureSubmittedConversation') < submit.indexOf('releaseLease'), 'capture delayed result before release');
