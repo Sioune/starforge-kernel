@@ -6984,6 +6984,32 @@ function reconcileAvailableCheckpointEvidence(row: PipelineRow): PipelineRow {
   const recovery = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
   const active = row.active_job_id ? getJobExecution(row.active_job_id) : undefined;
   if (row.active_job_id && (!active || ["queued", "running", "cancelled"].includes(active.job.status))) return row;
+  const pending = state.keyframeRemediationJob;
+  if (row.stage === "generate-keyframes" && recovery?.code === "KEYFRAME_STRATEGY_AUDIT_INVALID"
+    && recovery.category === "technical" && recovery.runId === row.run_id && pending?.technicalError?.code === recovery.code
+    && pending.proposalJobId && pending.validationInput && recovery.inputVersion === pending.inputSignature
+    && active?.job.status === "succeeded" && active.job.capability === "text" && active.job.output?.kind === "text"
+    && active.job.targetType === "shot" && active.job.targetId === pending.shotId && active.job.id === pending.jobId
+    && active.request.options?.taskRole === "keyframe-strategy-audit" && active.request.options.autoApplyPrompt === false) {
+    const owner = active.request.options.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+    const shot = getShot(pending.shotId);
+    if (owner?.pipelineId === (row.parent_pipeline_id ?? row.id) && owner.runId === row.run_id
+      && owner.shotNodeId === (row.scope_shot_id ? row.id : undefined)
+      && shot && keyframeInputSignature(shot) === pending.inputSignature) {
+      try {
+        // A parser correction can make an existing negative receipt valid. This
+        // removes only its stale transport wait; its actual verdict still gates
+        // the proposal. No model replay, approval or renewed budget occurs here.
+        parseStrategyAudit(active.job.output.text ?? "", pending.validationInput);
+        const next = clearActiveState(row, state);
+        next.keyframeRemediationJob = { ...pending, technicalError: undefined };
+        next.recoveryIssues![recovery.key] = { ...next.recoveryIssues![recovery.key]!,
+          resolutionEvidence: "original-analysis-recovered", resolutionJobId: active.job.id };
+        updatePipeline(row, { state: next, error: null, message: "已接回原重规划核验报告，按实际结论处理；未重审、未批准、未重复生图" });
+        return reloadPipeline(row) ?? row;
+      } catch { /* Genuinely invalid evidence keeps its original recovery. */ }
+    }
+  }
   if (row.stage === "prepare-assets" && recovery?.category === "technical" && state.activeTargetId) {
     const target = getAssetItem(state.activeTargetId);
     if (target && active?.job.targetType === "asset-item" && active.job.targetId === target.id

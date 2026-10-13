@@ -58,3 +58,16 @@ test("同义改写的独立否决保留为 equivalent，相同引文不能伪造
   const identical = { ...input, before: ["终端，独占画面。"], after: ["终端独占画面"] };
   assert.throws(() => parseStrategyAudit(JSON.stringify(strategyReport(identical)), identical), /相同引文/);
 });
+
+test("否决报告的无关附带变化允许空问题对应，仍核对逐字证据且不能伪造通过",()=>{
+  for(const verdict of ["uncertain","conflict"] as const){
+    const report=strategyReport(input,verdict);report.changes[0]!.issueIds=[];
+    assert.equal(parseStrategyAudit(JSON.stringify(report),input).verdict,verdict);
+    report.changes[0]!.after.quote="凭空的附带变化";
+    assert.throws(()=>parseStrategyAudit(JSON.stringify(report),input),/原文不匹配/);
+  }
+  const approved=strategyReport(input);approved.changes[0]!.issueIds=[];
+  assert.throws(()=>parseStrategyAudit(JSON.stringify(approved),input),/变化没有对应原问题/);
+  const fabricated=strategyReport(input,"uncertain");fabricated.changes[0]!.issueIds=["虚构问题"];
+  assert.throws(()=>parseStrategyAudit(JSON.stringify(fabricated),input),/变化没有对应原问题/);
+});

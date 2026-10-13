@@ -150,6 +150,42 @@ test("对照报告连续四次截断仅重审原改稿，累计技术退避且�
   assert.equal(parent.keyframeStrategyAudits[f.shot.id].auditJobId, finished.state.keyframeStrategyAudits[f.shot.id].auditJobId);
 });
 
+test("已有有效否决从旧解析错误立即接回，保留原报告和12次记录，有限改稿而不重审或收费",async()=>{
+  const f=await proposed(),row=checkpoint(f.episode.id),original=keyframeInputSignature(getShot(f.shot.id)!);
+  const report=strategyReport(row.state.keyframeRemediationJob.validationInput,"uncertain");report.changes[0]!.issueIds=[];
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"text",text:toJson(report)}),row.active_job_id);
+  const raw=get<any>("SELECT input_json,output_json FROM jobs WHERE id=?",row.active_job_id);
+  const key=`replan:${f.shot.id}`;
+  row.state.keyframeRemediationJob.technicalError={code:"KEYFRAME_STRATEGY_AUDIT_INVALID",message:"变化没有对应原问题",retryable:true};
+  row.state.activeRecoveryKey=key;row.state.recoveryIssues={[key]:{key,runId:row.run_id,inputVersion:original,code:"KEYFRAME_STRATEGY_AUDIT_INVALID",message:"旧解析错误",retryable:true,category:"technical",action:"poll-original",attempts:{technical:12,content:0,paid:0},status:"waiting_provider",firstSeenAt:new Date().toISOString(),updatedAt:new Date().toISOString(),nextCheckAt:"2099-01-01T00:00:00Z"}};
+  run(`UPDATE ${row.table} SET state_json=? WHERE id=?`,toJson(row.state),row.id);
+  await step();const recovered=checkpoint(f.episode.id);
+  assert.equal(recovered.state.keyframeRemediationJob,undefined,JSON.stringify({nodeId:row.id,parent:row.parent_pipeline_id,run:row.run_id,scope:row.scope_shot_id,options:JSON.parse(raw.input_json).options,signature:original,activeSignature:row.state.keyframeRemediationJob.inputSignature}));assert.equal(recovered.state.keyframeStrategyAudits[f.shot.id].report.verdict,"uncertain");
+  assert.equal(recovered.state.recoveryIssues[key].attempts.technical,12);assert.equal(recovered.state.recoveryIssues[key].resolutionJobId,row.active_job_id);
+  assert.equal(recovered.state.recoveryIssues[key].status,"resolved");assert.equal(keyframeInputSignature(getShot(f.shot.id)!),original);
+  assert.equal(count(f.shot.id),2);assert.equal(count(f.shot.id,"image"),0);assert.deepEqual(get<any>("SELECT input_json,output_json FROM jobs WHERE id=?",row.active_job_id),raw);
+  await step();assert.equal(count(f.shot.id),3);assert.equal(checkpoint(f.episode.id).state.keyframeRemediationAttempts[f.shot.id].attempts,2);
+});
+
+test("旧报告接回不得使用别的流程、代次或任务角色的回执",async()=>{
+  for(const change of ["foreign-owner","foreign-run","foreign-role"]){
+    const f=await proposed(),row=checkpoint(f.episode.id),key=`replan:${f.shot.id}`;
+    const report=strategyReport(row.state.keyframeRemediationJob.validationInput,"uncertain");report.changes[0]!.issueIds=[];
+    const request=JSON.parse(get<any>("SELECT input_json FROM jobs WHERE id=?",row.active_job_id).input_json);
+    if(change==="foreign-owner")request.options.pipelineOwner.pipelineId="other-pipeline";
+    if(change==="foreign-run")request.options.pipelineOwner.runId="other-run";
+    if(change==="foreign-role")request.options.taskRole="other-audit";
+    run("UPDATE jobs SET status='succeeded',output_json=?,input_json=? WHERE id=?",toJson({kind:"text",text:toJson(report)}),toJson(request),row.active_job_id);
+    row.state.keyframeRemediationJob.technicalError={code:"KEYFRAME_STRATEGY_AUDIT_INVALID",message:"旧解析错误",retryable:true};
+    row.state.activeRecoveryKey=key;row.state.recoveryIssues={[key]:{key,runId:row.run_id,inputVersion:row.state.keyframeRemediationJob.inputSignature,code:"KEYFRAME_STRATEGY_AUDIT_INVALID",message:"旧解析错误",retryable:true,category:"technical",action:"poll-original",attempts:{technical:12,content:0,paid:0},status:"waiting_provider",firstSeenAt:new Date().toISOString(),updatedAt:new Date().toISOString(),nextCheckAt:"2099-01-01T00:00:00Z"}};
+    run(`UPDATE ${row.table} SET state_json=? WHERE id=?`,toJson(row.state),row.id);
+    await step();const current=checkpoint(f.episode.id);
+    assert.equal(current.state.keyframeRemediationJob.jobId,row.active_job_id);assert.equal(current.state.recoveryIssues[key].status,"waiting_provider");
+    assert.equal(current.state.keyframeStrategyAudits?.[f.shot.id],undefined);assert.equal(count(f.shot.id),2);assert.equal(count(f.shot.id,"image"),0);
+    run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?",f.episode.id);
+  }
+});
+
 test("独立对照期间人工复核优选优先，迟到否决不撤图、不重规划", async () => {
   const f = await proposed();
   const path = join(directory, `${f.shot.id}.png`);
