@@ -485,7 +485,10 @@ export function suspendObsoleteJimengPreparation(id: string): boolean {
   if (!task || task.submissionAttempt || task.submittedAt || task.boundRecord || isJimengLeaseActive(task)
     || ['paused','cancelled','completed','failed','awaiting_manual'].includes(task.state)) return false;
   const issue = jimengPreparationIssue(id, 'repair');
-  if (!issue || !/^JIMENG_(INPUT_SUPERSEDED|INPUT_CHANGED|KEYFRAME_NOT_READY|CHECKPOINT_CHANGED):/.test(issue)) return false;
+  // A current request may be waiting for its child checkpoint to adopt it or
+  // for a quality decision. Those dependencies can become ready again; only
+  // permanently replaced input is retired here.
+  if (!issue || !/^JIMENG_(INPUT_SUPERSEDED|INPUT_CHANGED):/.test(issue)) return false;
   if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
     && get("SELECT id FROM jimeng_takeover_attempts WHERE task_id=? AND status IN ('reserved','running')", id)) return false;
   saveTask({ ...task, state: 'awaiting_manual', error: issue, updatedAt: new Date().toISOString() });

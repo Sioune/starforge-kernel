@@ -51,6 +51,10 @@ test('新请求占有正在运行的子节点时，旧请求不能复活、排�
   const old = await f.request('job_old_input');
   browser.updateJimengBrowserTask(old.id,{state:'blocked_interference',error:'旧上传故障'});
   const fresh = await f.request('job_current_input');
+  run("UPDATE episode_shot_pipelines SET active_job_id=? WHERE id=?",old.id,f.node);
+  assert.match(jimengPreparationIssue(fresh.id)!,/CHECKPOINT_CHANGED/);
+  assert.equal(browser.suspendObsoleteJimengPreparation(fresh.id),false,'new input waits for checkpoint adoption instead of getting permanently parked');
+  run("UPDATE episode_shot_pipelines SET active_job_id=? WHERE id=?",fresh.id,f.node);
   assert.match(jimengPreparationIssue(old.id)!,/INPUT_SUPERSEDED/);
   assert.equal(jimengTakeoverAction(old),null);
   assert.equal(browser.claimJimengBrowserTask(old.id,'old',300,'A').ok,false);
@@ -87,6 +91,7 @@ test('当前参考改变或质检驳回会阻止旧输入；不会把兄弟候�
   assert.equal(jimengPreparationIssue(t.id),null);
   run("INSERT INTO keyframe_image_qc(asset_id,shot_id,status,created_at,updated_at) VALUES(?,?,'failed',?,?)",a.id,f.s.id,new Date().toISOString(),new Date().toISOString());
   assert.match(jimengPreparationIssue(t.id)!,/KEYFRAME_NOT_READY/);
+  assert.equal(browser.suspendObsoleteJimengPreparation(t.id),false,'a quality decision does not retire unchanged input');
   run("UPDATE keyframe_image_qc SET status='running' WHERE asset_id=?",a.id);
   assert.match(jimengPreparationIssue(t.id)!,/KEYFRAME_WAITING/);
   assert.equal(jimengTakeoverAction(t),null);
