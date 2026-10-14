@@ -596,8 +596,8 @@ export const PIPELINE_STEPS: { stage: EpisodePipeline["stage"]; label: string }[
   { stage: "delivery-qc", label: "终检" },
 ];
 
-export function EpisodePipelinePanel({ episodeId, onChanged, shots: episodeShots, hasExistingAssembly = false }: {
-  episodeId: string; onChanged: () => Promise<unknown>; shots?: Pick<Shot, "id" | "hasPreferredVideo">[]; hasExistingAssembly?: boolean;
+export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, shots: episodeShots, hasExistingAssembly = false }: {
+  episodeId: string; onChanged: () => Promise<unknown>; onContentChanged: () => Promise<unknown>; shots?: Pick<Shot, "id" | "hasPreferredVideo">[]; hasExistingAssembly?: boolean;
 }) {
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const pipelineResult = useAsync(() => api.episodePipeline(episodeId, showDiagnostics), [episodeId, showDiagnostics]);
@@ -640,9 +640,9 @@ export function EpisodePipelinePanel({ episodeId, onChanged, shots: episodeShots
     if (!pipeline || (pipeline.status !== "running" && pipeline.status !== "attention")) return;
     return startPolling(async signal => {
       const next = await pipelineResult.reload();
-      if (!signal.aborted && next) await contentReads.refresh(next.pipeline, onChanged);
+      if (!signal.aborted && next) await contentReads.refresh(next.pipeline, onContentChanged, episodeId);
     }, showDiagnostics ? 15_000 : pipeline.status === "attention" ? 10_000 : 2000, false);
-  }, [pipeline?.id, pipeline?.status, pipelineResult.reload, onChanged, showDiagnostics, contentReads]);
+  }, [pipeline?.id, pipeline?.status, pipelineResult.reload, onContentChanged, showDiagnostics, contentReads]);
 
   const start = async () => {
     if (forceResplit && !window.confirm("将忽略并重建现有分镜。旧分镜会从本集制作链中移除；已有图片或视频文件会保留为脱离分镜的归档，但不再计入本集成果。是否继续？")) return;
@@ -1168,7 +1168,7 @@ export function CharacterCognitionPanel({ episodeId, onChanged }: { episodeId: s
 export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; reviewJobId?: string }) {
   const contentFence = useMemo(() => createDraftReadFence<"synopsis" | "script" | "title">(), [episodeId]);
   useEffect(() => { contentFence.open(); return () => contentFence.close(); }, [contentFence]);
-  const { data, error, reload } = useAsync(() => api.episode(episodeId), [episodeId]);
+  const { data, error, reload, reloadFresh } = useAsync(() => api.episode(episodeId), [episodeId]);
   const reviewTask = useAsync(
     () => reviewJobId ? api.job(reviewJobId) : Promise.resolve({ job: null as Job | null }),
     [reviewJobId],
@@ -1413,7 +1413,7 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
         {declaredSec > 0 && ` · 原标注 ${declaredSec} 秒`}
       </p>
       <ErrorLine text={error} />
-      {data && <EpisodePipelinePanel episodeId={episodeId} shots={data.shots} hasExistingAssembly={Boolean(data.episode.assemblyComplete)} onChanged={reload} />}
+      {data && <EpisodePipelinePanel episodeId={episodeId} shots={data.shots} hasExistingAssembly={Boolean(data.episode.assemblyComplete)} onChanged={reload} onContentChanged={reloadFresh} />}
       {data && <CharacterCognitionPanel episodeId={episodeId} onChanged={reload} />}
 
       {compare ? (

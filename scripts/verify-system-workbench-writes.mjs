@@ -17,7 +17,7 @@ const root = resolve(import.meta.dirname, "..");
 const names = ["asset-design", "asset-continuity", "asset-unrelated-edit", "asset-continuity-rejected",
   "shot-narrative", "shot-keyframe", "shot-video", "asset-route", "shot-route", "keyframe-changed-no-followup", "keyframe-leave-no-followup",
   "keyframe-prepare-read-changed", "keyframe-prepare-read-leave", "contract-save", "contract-route", "contract-image-limit-save", "contract-image-limit-route", "episode-save", "episode-route",
-  "episode-shot-save", "episode-shot-close", "provider-save", "provider-secret-save", "provider-secret-superseded", "provider-route",
+  "episode-shot-save", "episode-shot-close", "episode-content-refresh", "provider-save", "provider-secret-save", "provider-secret-superseded", "provider-route",
   "refhost-save", "refhost-probe-changed", "refhost-probe-leave"];
 const keyframes = suffix => ["左上", "右上", "左下", "右下"].map(x => `${x}：控制台指示灯${suffix}。`).join("\n");
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -52,6 +52,13 @@ if (arg("--child")) {
       const episode = createEpisode({ dramaId: drama.id, code: "TEST", title: name, synopsis: "初始梗概", sourceScript: "初始剧本原文" });
       const shot = createShot({ episodeId: episode.id, code: "SH001", title: name, prompt: "控制台指示灯熄灭。",
         keyframePrompt: keyframes("熄灭"), videoPrompt: "固定机位，控制台指示灯由暗转亮。" });
+      if (name === "episode-content-refresh") {
+        // Persisted display fixture only: no active job, provider lease or
+        // generation; all automation remains disabled throughout acceptance.
+        const at = new Date().toISOString();
+        db.prepare("INSERT INTO episode_pipelines(id,episode_id,run_id,status,stage,config_json,state_json,message,created_at,updated_at) VALUES(?,?,?,'running','generate-videos','{}','{}','隔离内容刷新观察',?,?)")
+          .run(`pip_refresh_${index}`, episode.id, `run_refresh_${index}`, at, at);
+      }
       const item = createAssetItem({ dramaId: drama.id, kind: "prop", itemType: "prop-master", category: "prop-key",
         entityCode: `MAIN${index}`, entityName: "控制台", title: `资产 ${name}`, prompt: "初始控制台形制", negativePrompt: "初始负向约束",
         specJson: JSON.stringify({ continuity: { aliases: ["初始别名"], distinctFrom: [], locks: ["初始固定属性"] } }) });
@@ -105,7 +112,7 @@ if (arg("--child")) {
       return { shots: scoped("shots", name.startsWith("shot-") || name.startsWith("keyframe-") || name.startsWith("episode-shot-"), fixture.shotId),
         items: scoped("asset_items", name.startsWith("asset-"), fixture.itemId),
         dramas: scoped("dramas", name.startsWith("contract-"), fixture.dramaId),
-        episodes: scoped("episodes", name === "episode-save" || name === "episode-route", fixture.episodeId),
+        episodes: scoped("episodes", ["episode-save", "episode-route", "episode-content-refresh"].includes(name), fixture.episodeId),
         profiles: scoped("provider_profiles", name.startsWith("provider-"), fixture.profileId),
         settings: name.startsWith("refhost-") ? rowsHash("app_settings", "WHERE key<>?", ["reference-host"]) : rowsHash("app_settings") };
     };
@@ -118,10 +125,10 @@ if (arg("--child")) {
       const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
       await context.addInitScript(id => localStorage.setItem("kernel.dramaId", id), fixture.dramaId);
       const page = await context.newPage(); page.setDefaultTimeout(7000);
-      const allowed = new Set(), plans = [], gates = [], caseCommands = [];
+      const allowed = new Set(), plans = [], gates = [], caseCommands = [], pageReads = [];
       const base = name.startsWith("asset-") ? `/api/asset-items/${fixture.itemId}` : name.startsWith("contract-") ? `/api/dramas/${fixture.dramaId}`
         : name.startsWith("provider-") ? `/api/profiles/${fixture.profileId}` : name.startsWith("refhost-") ? "/api/reference-host"
-        : name === "episode-save" || name === "episode-route" ? `/api/episodes/${fixture.episodeId}` : `/api/shots/${fixture.shotId}`;
+        : ["episode-save", "episode-route", "episode-content-refresh"].includes(name) ? `/api/episodes/${fixture.episodeId}` : `/api/shots/${fixture.shotId}`;
       const path = suffix => base + suffix;
       const wait = async (condition, label) => { const start = Date.now(); while (!await condition()) { assert.ok(Date.now() - start < 15000, label); await delay(25); } };
       page.on("pageerror", error => errors.push({ name, error: error.message }));
@@ -129,6 +136,7 @@ if (arg("--child")) {
         const request = route.request(), url = new URL(request.url()), method = request.method();
         if (url.origin !== origin) { denied.push({ name, origin: url.origin }); return route.abort(); }
         const writing = !["GET", "HEAD"].includes(method), key = `${method} ${url.pathname}`;
+        if (method === "GET") pageReads.push({ path: url.pathname, at: Date.now() });
         if (writing && !allowed.has(key)) { denied.push({ name, key });
           return route.fulfill({ status: 403, json: { ok: false, error: { message: "禁止测试范围外操作" } } }); }
         const at = plans.findIndex(x => x.key === key), plan = at < 0 ? null : plans.splice(at, 1)[0];
@@ -150,6 +158,12 @@ if (arg("--child")) {
       const read = suffix => fetch(origin + path(suffix ?? "")).then(async response => {
         const body = await response.json(); assert.equal(response.status, 200, JSON.stringify(body)); return body;
       });
+      const send = async (method, suffix, body) => {
+        assert(allowed.has(`${method} ${path(suffix)}`), "Second editor write must be explicitly allowed");
+        const response = await fetch(origin + path(suffix), { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        const value = await response.json(), command = { name, method, path: path(suffix), body, status: response.status, result: value, source: "second-editor" };
+        commands.push(command); caseCommands.push(command); assert.equal(response.status, 200); return value;
+      };
       const button = text => page.getByRole("button", { name: text, exact: true });
       const assetPrompt = () => page.getByRole("textbox", { name: "正向生图提示词", exact: true });
       const negative = () => page.getByRole("textbox", { name: "负向约束", exact: true });
@@ -173,7 +187,7 @@ if (arg("--child")) {
       try {
         await open(); assert.deepEqual(immutable(), before, "Opening pages changed data or created jobs");
         await test({ fixture, page, path, allow, hold, committed, release, read, wait, button, assetPrompt, negative, aliases, distinct, locks,
-          shotPrompt, shotCard, shotSave, open, caseCommands, noGeneration });
+          shotPrompt, shotCard, shotSave, open, caseCommands, noGeneration, send, pageReads });
         assert.deepEqual(outside(fixture, name), protectedBefore, "A save changed outside its exact target");
         assert.deepEqual(immutable(), before, "Generation, sources or dependencies changed during manual save");
         results.push({ name, passed: true, realCommands: caseCommands.length });
@@ -356,6 +370,32 @@ if (arg("--child")) {
         await c.page.getByText("已保存。后续 AI 重新拆分镜、资产挂载等解析都会使用本次保存的最新内容。", { exact: true }).waitFor();
         const saved = (await c.read()).episode; assert.equal(saved.sourceScript, ""); assert.equal(saved.synopsis, "新梗概待保存");
       } c.noGeneration();
+    });
+    await runCase("episode-content-refresh", async c => {
+      await c.page.locator(".episode-pipeline-card.is-running").waitFor();
+      const bodies = () => c.pageReads.filter(read => read.path === c.path(""));
+      const statuses = () => c.pageReads.filter(read => read.path === c.path("/pipeline"));
+      assert.equal(bodies().length, 1, "Initial full episode read primes the ordinary cache");
+      const initialRead = bodies()[0].at;
+      assert(Date.now() - initialRead < 2000, "Remote content edit must occur inside the existing 4-second cache window");
+      c.allow("PATCH");
+      await c.send("PATCH", "", { sourceScript: "另一个窗口在缓存期限内保存的新剧本" });
+      await c.page.getByText("另一个窗口在缓存期限内保存的新剧本", { exact: true }).waitFor();
+      assert.equal(bodies().length, 2, "New contentVersion must produce a fresh real body GET");
+      assert(bodies()[1].at - initialRead < 4000, "Fresh body must arrive before the original cached receipt expires");
+
+      const card = c.page.getByRole("heading", { name: "本集内容", exact: true }).locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' card ')][1]");
+      await card.getByRole("button", { name: "编辑", exact: true }).click();
+      const draft = c.page.getByRole("textbox", { name: "本集最新内容", exact: true });
+      await draft.fill("本地正在输入的新草稿");
+      await c.send("PATCH", "", { sourceScript: "后台再次保存的新剧本" });
+      await c.wait(() => bodies().length === 3, "Second real content change reloads the body");
+      await delay(100); assert.equal(await draft.inputValue(), "本地正在输入的新草稿", "Fresh read cannot overwrite the local dirty script");
+      assert.equal((await c.read()).episode.sourceScript, "后台再次保存的新剧本");
+      const statusCount = statuses().length;
+      await c.wait(() => statuses().length >= statusCount + 2, "Unchanged version still polls execution status");
+      assert.equal(bodies().length, 3, "Same-version heartbeats must not keep rereading the body");
+      assert.equal(c.caseCommands.length, 2); c.noGeneration();
     });
     for (const close of [false, true]) await runCase(`episode-shot-${close ? "close" : "save"}`, async c => {
       await c.button("展开详情").click();

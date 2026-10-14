@@ -16,6 +16,13 @@ export function withPageReads<T>(signal: AbortSignal, load: () => T): T {
   try { return load(); } finally { pageReadSignal = previous; }
 }
 
+/** A server content revision can advance without a write from this browser.
+ * Evict its related read group before the page reloads, including old in-flight
+ * receipts. Shared subscribers retain their own cancellation and reread fence. */
+export function invalidateEpisodeContentReads(episodeId: string): void {
+  reads.invalidate(dependencies.affected(`/api/episodes/${episodeId}`));
+}
+
 export class WriteResultUnknownError extends Error {
   readonly code = "WRITE_RESULT_UNKNOWN";
   constructor(cause: unknown) {

@@ -147,8 +147,8 @@ function installShadowBoundaries(directory) {
   sqlite.backup = (database, destination, ...args) => { if (!inside(destination)) deny('externalDatabase'); return originalBackup(database, destination, ...args); };
   sqlite.DatabaseSync = class ShadowDatabase extends NativeDatabase {
     constructor(path, ...options) { if (path !== ':memory:' && !inside(path)) deny('externalDatabase'); super(path, ...options); }
-    exec(sql) { if (/\bATTACH\b|\bVACUUM\s+INTO\b/iu.test(sql)) deny('externalDatabase'); return super.exec(sql); }
-    prepare(sql) { if (/\bATTACH\b|\bVACUUM\s+INTO\b/iu.test(sql)) deny('externalDatabase'); return super.prepare(sql); }
+    exec(sql) { if (/\b(?:ATTACH|VACUUM)\b/iu.test(sql)) deny('externalDatabase'); return super.exec(sql); }
+    prepare(sql) { if (/\b(?:ATTACH|VACUUM)\b/iu.test(sql)) deny('externalDatabase'); return super.prepare(sql); }
   };
   // node:sqlite's experimental named exports are not updated by
   // syncBuiltinESMExports on the supported Node 24 runtime. Route later imports
@@ -283,6 +283,12 @@ if (process.argv.includes('--child')) {
   for (const [name, original] of Object.entries(before)) {
     const current = after[name]; tableCounts[name] = { before: original.length, after: current?.length ?? null };
     if (name !== 'provider_process_owners') { if (!current || rowHash(original) !== rowHash(current)) changedTables.push(name); continue; }
+    if (!current) { changedTables.push(name); continue; }
+    // Reusing an original PID must not hide replacement of its owner row.
+    if (original.some(row => row.process_id === shadowPid)) {
+      if (rowHash(original) !== rowHash(current)) changedTables.push(name);
+      continue;
+    }
     const oldOther = original.filter(row => row.process_id !== shadowPid), newOther = (current ?? []).filter(row => row.process_id !== shadowPid);
     if (rowHash(oldOther) !== rowHash(newOther)) changedTables.push(name);
     const owned = current?.filter(row => row.process_id === shadowPid) ?? [];

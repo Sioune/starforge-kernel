@@ -1,4 +1,4 @@
-import type { EpisodePipeline } from "./api.ts";
+import { invalidateEpisodeContentReads, type EpisodePipeline } from "./api.ts";
 
 /** Heartbeats/errors belong to the status card, not the full script editor. */
 export function pipelineContentReadKey(pipeline: EpisodePipeline | null): string {
@@ -19,10 +19,14 @@ export class PipelineContentReadTracker {
     this.key = key;
     return changed;
   }
-  async refresh(pipeline: EpisodePipeline | null, read: () => Promise<unknown>) {
+  async refresh(pipeline: EpisodePipeline | null, read: () => Promise<unknown>, episodeId: string) {
     const key = pipelineContentReadKey(pipeline);
     if (this.key === undefined) { this.key = key; return; }
     if (this.key === key) return;
+    // Background work or another window may have changed the body while its
+    // ordinary GET cache is still valid. A cached receipt cannot acknowledge
+    // this newly observed server content version.
+    invalidateEpisodeContentReads(episodeId);
     // useAsync returns undefined on a failed/cancelled read. Do not acknowledge
     // that content revision, so the next status poll can recover it.
     if (await read() !== undefined) this.key = key;

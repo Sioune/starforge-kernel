@@ -38,21 +38,25 @@ test('manual refresh during a pending read queues exactly one fresh followup; er
 });
 test('summary API uses compact endpoint and page abort does not cancel a shared global notification read',async () => {
   const original=globalThis.fetch;
-  const globalResult=deferred<Response>(), ownedResult=deferred<Response>();
+  const sharedResult=deferred<Response>();
   const calls:Array<{url:string;signal:AbortSignal|null|undefined}>=[];
   globalThis.fetch=((url,init)=>{
     calls.push({url:String(url),signal:init?.signal});
-    return init?.signal?ownedResult.promise:globalResult.promise;
+    return sharedResult.promise;
   }) as typeof fetch;
   try {
     const globalRead=api.jobSummaries(7,'active');
     const deduplicated=api.jobSummaries(7,'active');
     const controller=new AbortController();
     const ownedRead=api.jobSummaries(7,'active',undefined,{signal:controller.signal});
-    assert.equal(calls.length,2); assert.match(calls[0].url,/view=summary/);
-    controller.abort(); assert.equal(calls[1].signal?.aborted,true); assert.equal(calls[0].signal,undefined);
-    ownedResult.resolve(new Response(JSON.stringify({ok:true,jobs:[]})));
-    globalResult.resolve(new Response(JSON.stringify({ok:true,jobs:[{id:'job_global'}]})));
-    const [a,b]=await Promise.all([globalRead,deduplicated,ownedRead]); assert.equal(a.jobs[0].id,'job_global'); assert.equal(b.jobs[0].id,'job_global');
+    assert.equal(calls.length,1); assert.match(calls[0].url,/view=summary/);
+    assert.ok(calls[0].signal); assert.equal(calls[0].signal.aborted,false);
+    controller.abort();
+    await assert.rejects(ownedRead,error=>error instanceof Error && error.name==='AbortError');
+    assert.equal(calls[0].signal.aborted,false,'global subscribers must retain their transport');
+    sharedResult.resolve(new Response(JSON.stringify({ok:true,jobs:[{id:'job_global'}]})));
+    const [a,b]=await Promise.all([globalRead,deduplicated]);
+    assert.equal(a.jobs[0].id,'job_global'); assert.equal(b.jobs[0].id,'job_global');
+    assert.equal(calls.length,1);
   } finally { globalThis.fetch=original; }
 });

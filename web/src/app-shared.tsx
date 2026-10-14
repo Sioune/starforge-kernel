@@ -60,6 +60,14 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
 
+  const reloadFresh = useCallback(() => {
+    // A server content revision cannot reuse an already resolved older group.
+    // Cancel only this page's subscriptions; other shared readers keep theirs.
+    requestId.current += 1;
+    activeRead.current?.controller.abort(); activeRead.current = null;
+    return reload();
+  }, [reload]);
+
   useEffect(() => {
     reload();
     return () => {
@@ -68,7 +76,7 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
     };
   }, [reload]);
 
-  return { data, error, loading, reload };
+  return { data, error, loading, reload, reloadFresh };
 }
 
 export type ProjectScope = {

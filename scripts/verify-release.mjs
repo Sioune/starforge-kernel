@@ -78,6 +78,7 @@ run(process.execPath, [
   "scripts/performance-release-guard.test.mjs",
   "scripts/final-api-stop.test.mjs",
   "scripts/publish-performance-release.test.mjs",
+  "scripts/background-isolation.test.mjs",
   "src/db.test.ts",
   "src/performance/recovery-recheck.test.ts",
   "src/runtime/media-process-budget.test.ts",
@@ -295,6 +296,9 @@ for (const script of [
   "scripts/verify-system-distribution-writes.mjs",
   "scripts/verify-performance-recovery.mjs",
   "scripts/verify-production-startup-shadow.mjs",
+  "scripts/background-isolation.mjs",
+  "scripts/benchmark-background.mjs",
+  "scripts/benchmark-task-discovery.mjs",
   "scripts/stage-performance-release.mjs",
   "scripts/performance-release-guard.mjs",
 ]) {
