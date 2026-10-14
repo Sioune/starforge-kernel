@@ -752,6 +752,53 @@ function originalDiscoveryCheckpointCanContinue(child: PipelineRow, parent: Pipe
     && owner?.pipelineId === parent.id && owner.runId === parent.run_id && owner.shotNodeId === child.id);
 }
 
+/** A later explicit shot approval supersedes only its never-dispatched shape
+ * audit. It does not resurrect cancelled analysis, waive inventory/QC, release
+ * pauses or change the configured keyframe gate. Ready references are required
+ * so approval before asset completion remains waiting until completion arrives. */
+function humanResolvedCancelledAppearance(child: PipelineRow, parent: PipelineRow) {
+  const state = pipelineState(child), pending = state.assetDiscovery, appearance = pending?.appearance;
+  const config = pipelineConfig(parent);
+  if (child.status !== "attention" || !child.scope_shot_id || !child.active_job_id || pipelineLaneById.has(child.id)
+    || !["prepare-assets", "write-keyframe-prompts", "generate-keyframes"].includes(child.stage)
+    || config.runScope !== "production" || state.manualShotHold || state.independentAssetPreparation
+    || fromJson<{ code?: string }>(child.error_json, {}).code !== "ASSET_DISCOVERY_FAILED"
+    || state.activeAction !== "asset-discovery" || state.activeTargetId !== child.scope_shot_id
+    || !appearance || pending.proposal || pending.reconciliation || pending.input.formal
+    || pending.input.shotId !== child.scope_shot_id || appearance.context.shotId !== child.scope_shot_id
+    || appearance.context.episodeId !== parent.episode_id) return;
+  const shot = getShot(child.scope_shot_id), approval = propContinuityApproval(child.scope_shot_id);
+  if (!shot || shot.episodeId !== parent.episode_id || !approval.approved || !approval.decisionId || !approval.decidedAt) return;
+  const execution = getJobExecution(child.active_job_id);
+  const raw = get<{ attempt: number; started_at: string | null; remote_task_id: string | null; output_json: string | null }>(
+    "SELECT attempt,started_at,remote_task_id,output_json FROM jobs WHERE id=?", child.active_job_id);
+  const job = execution?.job, request = execution && assetOutputBaseRequest(execution.request);
+  const owner = request?.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (!job || job.status !== "cancelled" || job.capability !== "text" || job.targetType !== "shot" || job.targetId !== shot.id
+    || !job.finishedAt || !raw || raw.attempt !== 0 || raw.started_at || raw.remote_task_id || raw.output_json
+    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id
+    || ![config.textProfileId, reviewProfileFor(config, true)].includes(job.profileId)
+    || !request || !Number.isFinite(Date.parse(approval.decidedAt)) || !Number.isFinite(Date.parse(child.updated_at))
+    || !Number.isFinite(Date.parse(job.finishedAt))
+    || Date.parse(approval.decidedAt) <= Math.max(Date.parse(child.updated_at), Date.parse(job.finishedAt))) return;
+  try {
+    const expected = appearance.plan ? propAppearanceAuditRequest(appearance.context, appearance.plan)
+      : propAppearanceRequest(appearance.context);
+    if (request.options?.taskRole !== expected.options?.taskRole || request.prompt !== expected.prompt
+      || toJson(request.referenceImages) !== toJson(expected.referenceImages)) return;
+  } catch { return; }
+  const refs = listShotAssetRefs(shot.id);
+  if (!refs.length || refs.some(ref => !ref.ready)
+    || !uniqueReferencedItems(parent.episode_id, new Set([shot.id])).every(approvedAssetItemReady)
+    || get(`SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND status IN ('queued','running')
+      AND (capability IN ('image','video') OR (capability='text'
+        AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=?
+        AND json_extract(input_json,'$.options.pipelineOwner.runId')=?
+        AND json_extract(input_json,'$.options.pipelineOwner.shotNodeId')=?)) LIMIT 1`, shot.id, parent.id, parent.run_id, child.id)) return;
+  return { decisionId: approval.decisionId, decidedAt: approval.decidedAt, originalJobId: job.id,
+    inputSignature: pending.input.inputSignature, approvedAssetIds: refs.map(ref => ref.resolvedAssetId).sort() };
+}
+
 function changedBlockedCheckpointCanContinue(child: PipelineRow, parent: PipelineRow, shot: Shot): boolean {
   if (child.status !== "attention" || pipelineLaneById.has(child.id)) return false;
   const state = pipelineState(child);
@@ -878,10 +925,14 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     const automatic = config.executionMode === "end-to-end" && config.runScope === "production";
     const permitted = children.filter(child => shotResumeScopeAllows(state, parent.run_id, child.id)
       && shots.some(shot => shot.id === child.scope_shot_id));
+    const manualAssetHandoffs = new Map(permitted.flatMap(child => {
+      const proof = humanResolvedCancelledAppearance(child, parent);
+      return proof ? [[child.id, proof] as const] : [];
+    }));
     const preparations = permitted.filter(child => recoveredOriginalVideoPreparation(child, parent));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!;
-      if (child.status === "attention") return Boolean(preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
         || changedBlockedCheckpointCanContinue(child, parent, shot));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -893,7 +944,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
-    const returned = permitted.filter(child => preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
+    const returned = permitted.filter(child => manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
     if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
     if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
@@ -906,12 +957,15 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       }
       const variant = fromJson<{ code?: string }>(repaired.error_json, {}).code === "MOUNTING_VARIANT_AMBIGUOUS";
       const preparation = preparations.some(child => child.id === repaired.id);
+      const manualAssets = manualAssetHandoffs.get(repaired.id);
       updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
-        message: preparation ? "参考图读取兼容修复已生效，接回原视频任务继续准备；原任务编号、工作位、预算与尝试记录保留"
+        message: manualAssets ? "人工特批与资产补全已核对，接回原镜头准备阶段；旧取消文字任务保留，不重投，继续原清点和质检"
+          : preparation ? "参考图读取兼容修复已生效，接回原视频任务继续准备；原任务编号、工作位、预算与尝试记录保留"
           : variant ? "本镜唯一已挂载造型已核对，自动接回原清点回执验证并补齐其他资产；不替换原选择或增加预算"
           : "原文字任务已有新的成功回执，自动接回原检查点验证；未批准内容或补充生成预算" });
       recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
-        detail: { action: preparation ? "original-video-preparation-handoff" : variant ? "mounted-variant-receipt-handoff" : "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
+        detail: { action: manualAssets ? "human-asset-completion-handoff" : preparation ? "original-video-preparation-handoff" : variant ? "mounted-variant-receipt-handoff" : "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
+          ...(manualAssets ? { manualAssetCompletion: manualAssets } : {}),
           previousError: fromJson(repaired.error_json, null), result: "validating", budget: "unchanged" } });
     }
     if (parent.status === "attention") recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id,
