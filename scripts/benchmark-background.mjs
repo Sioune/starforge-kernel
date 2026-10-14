@@ -95,21 +95,35 @@ if (process.argv.includes('--child')) {
   const taskPackagesUnchanged = manifestHash(taskManifest(taskDirectory)) === manifestHash(originalTasks);
   if (!business.allBusinessRowsUnchanged || !taskPackagesUnchanged || unsafeCount(boundary.counts)) failure ??= 'BUSINESS_OR_BOUNDARY_CHANGED';
   const snapshot = performanceSnapshot();
+  // Keep the listener alive until the parent consumes its final real response.
+  assert.equal(typeof process.send, 'function', 'Private replay requires its owning IPC parent');
+  const acknowledged = new Promise(resolve => {
+    const finish = value => { clearTimeout(timer); process.off('message', receive); process.off('disconnect', disconnected); resolve(value); };
+    const receive = message => { if (message?.type === 'replay-observed') finish(true); };
+    const disconnected = () => finish(false);
+    const timer = setTimeout(() => finish(false), 15000);
+    process.on('message', receive); process.once('disconnect', disconnected);
+  });
   // Reports contain hashes/counts/timings, never inputs, task payloads or errors.
-  process.send?.({ done: true, passed: !failure && times.length === rounds, rounds, times, runningPipelines, ...business, taskPackagesUnchanged,
+  process.send({ done: true, passed: !failure && times.length === rounds, rounds, times, runningPipelines, ...business, taskPackagesUnchanged,
     afterImportProof, afterImportTaskPackagesUnchanged,
     originalTaskFiles: Object.keys(originalTasks).length, originalTaskManifestSha256: manifestHash(originalTasks),
     guards: { ...boundary.counts, productionTouched: false, resourcesRedirected: true },
     performance: { eventLoop: snapshot.eventLoop, background: snapshot.background, synchronousWork: snapshot.synchronousWork, sqlQueries: snapshot.sqlQueries },
     ...(failure ? { failure } : {}) });
+  if (!await acknowledged) process.exitCode = 1;
   await new Promise(done => server.close(done)); db.close(); process.disconnect?.();
 } else {
   assert(arg('--db') && arg('--tasks') && arg('--out'), 'Explicit --db, --tasks and --out required');
   const database = fs.realpathSync(resolve(arg('--db'))), tasks = fs.realpathSync(resolve(arg('--tasks'))), out = resolve(arg('--out'));
   assert(fs.statSync(database).isFile() && fs.statSync(tasks).isDirectory());
   assert(!productionPath(out) && !productionPath(physicalDestination(out)), 'Evidence cannot redirect into production');
-  const candidate = fs.realpathSync(resolve(arg('--root') ?? join(import.meta.dirname, '..'))), baseline = fs.realpathSync(resolve(arg('--baseline-root') ?? 'C:/Starforge/current'));
-  const sourceFingerprint = releaseSourceFingerprint(candidate), baselineSourceFingerprint = releaseSourceFingerprint(baseline);
+  const candidateOnly = process.argv.includes('--candidate-only');
+  assert(!candidateOnly || !arg('--baseline-root'), 'Candidate preservation must not claim a baseline comparison');
+  const candidate = fs.realpathSync(resolve(arg('--root') ?? join(import.meta.dirname, '..')));
+  const baseline = candidateOnly ? undefined : fs.realpathSync(resolve(arg('--baseline-root') ?? 'C:/Starforge/current'));
+  const sourceFingerprint = releaseSourceFingerprint(candidate), baselineSourceFingerprint = baseline && releaseSourceFingerprint(baseline);
+  const lanes = candidateOnly ? [['candidate', candidate]] : [['baseline', baseline], ['candidate', candidate]];
   const work = privateDirectory(fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'starforge-background-benchmark-'))), copiedTasks = join(work, 'source-tasks'); fs.mkdirSync(copiedTasks);
   const live = new sqlite.DatabaseSync(database, { readOnly: true });
   try { live.exec('PRAGMA query_only=ON'); await sqlite.backup(live, join(work, 'snapshot.sqlite')); } finally { live.close(); }
@@ -120,16 +134,16 @@ if (process.argv.includes('--child')) {
   const cleanEnvironment = {};
   for (const name of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'COMSPEC', 'PATHEXT']) if (process.env[name]) cleanEnvironment[name] = process.env[name];
   const measurements = []; let failure;
-  for (const [label, root] of [['baseline', baseline], ['candidate', candidate]]) {
+  for (const [label, root] of lanes) {
     const data = join(work, label); fs.mkdirSync(join(data, 'assets/jimeng-browser/tasks'), { recursive: true }); fs.mkdirSync(join(data, 'tmp'));
     fs.copyFileSync(join(work, 'snapshot.sqlite'), join(data, 'kernel.sqlite'));
     for (const name of Object.keys(sourceTasksBefore)) fs.copyFileSync(join(copiedTasks, name), join(data, 'assets/jimeng-browser/tasks', name));
     const child = fork(import.meta.filename, ['--child', '--data', data, '--root', root, '--rounds', arg('--rounds') ?? '10', '--gap-ms', arg('--gap-ms') ?? '250'],
       { cwd: data, env: cleanEnvironment, execArgv: [], windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-    let ready = false, done = false, port, stats, stderr = '', exitObserved = false;
+    let ready = false, done = false, port, stats, stderr = '', exitObserved = false, privateExitCode;
     child.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-20000); });
     child.on('message', message => { if (message.ready) { ready = true; port = message.port; } if (message.done) { done = true; stats = message; } });
-    const exited = new Promise(done => child.once('exit', code => { exitObserved = true; done(code); })); child.once('error', () => { failure = 'PRIVATE_CHILD_FAILED'; });
+    const exited = new Promise(done => child.once('exit', code => { exitObserved = true; privateExitCode = code; done(code); })); child.once('error', () => { failure = 'PRIVATE_CHILD_FAILED'; });
     const health = [];
     try {
       const deadline = Date.now() + 45000;
@@ -139,6 +153,7 @@ if (process.argv.includes('--child')) {
         assert(child.exitCode === null && Date.now() < replayDeadline, 'Private replay did not finish');
         const started = performance.now(); await (await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(10000) })).text(); health.push(performance.now() - started); await delay(100);
       }
+      child.send({ type: 'replay-observed' });
       assert.equal(await exited, 0, 'Private child failed');
     } catch { failure ??= 'PRIVATE_REPLAY_FAILED'; }
     finally {
@@ -146,24 +161,25 @@ if (process.argv.includes('--child')) {
     }
     if (failure || !stats?.passed) fs.writeFileSync(join(data, 'private-replay-stderr.log'), stderr, { flag: 'wx' });
     health.sort((a,b) => a-b);
-    measurements.push({ label, root, ...stats, privateProcessExited: exitObserved,
+    measurements.push({ label, root, ...stats, privateProcessExited: exitObserved, privateExitCode,
       health: { samples: health.length, p95Ms: health[Math.max(0, Math.ceil(health.length * .95) - 1)] ?? null, maxMs: health.at(-1) ?? null } });
-    if (!stats?.passed || !exitObserved) failure ??= 'PRIVATE_REPLAY_FAILED';
+    if (!stats?.passed || !exitObserved || privateExitCode !== 0) failure ??= 'PRIVATE_REPLAY_FAILED';
     if (failure) break;
   }
-  let candidateSourceUnchanged = true, baselineSourceUnchanged = true;
+  let candidateSourceUnchanged = true, baselineSourceUnchanged = baseline ? true : undefined;
   try { assertReleaseSourceUnchanged(candidate, sourceFingerprint); } catch { candidateSourceUnchanged = false; }
-  try { assertReleaseSourceUnchanged(baseline, baselineSourceFingerprint); } catch { baselineSourceUnchanged = false; }
-  if (!candidateSourceUnchanged || !baselineSourceUnchanged) failure ??= 'SOURCE_CHANGED';
+  if (baseline) try { assertReleaseSourceUnchanged(baseline, baselineSourceFingerprint); } catch { baselineSourceUnchanged = false; }
+  if (!candidateSourceUnchanged || baselineSourceUnchanged === false) failure ??= 'SOURCE_CHANGED';
   // Only initial copy freshness is required; independent live work is recorded.
   const sourceTaskSnapshotUnchanged = manifestHash(taskManifest(tasks)) === manifestHash(sourceTasksBefore);
-  const report = { at: new Date().toISOString(), source: candidate, candidateSource: candidate, sourceFingerprint,
-    baselineSource: baseline, baselineRevision: baselineSourceFingerprint.revision, baselineSourceFingerprint,
-    candidateSourceUnchanged, baselineSourceUnchanged, passed: !failure && measurements.length === 2 && measurements.every(value => value.passed),
+  const report = { at: new Date().toISOString(), mode: candidateOnly ? 'candidate-preservation' : 'baseline-candidate-comparison',
+    source: candidate, candidateSource: candidate, sourceFingerprint,
+    ...(baseline ? { baselineSource: baseline, baselineRevision: baselineSourceFingerprint.revision, baselineSourceFingerprint, baselineSourceUnchanged } : {}),
+    candidateSourceUnchanged, passed: !failure && measurements.length === lanes.length && measurements.every(value => value.passed),
     productionTouched: false, sourceReadOnly: true, externalCallsDisabled: true, resourcesRedirected: true,
     sourceTaskSnapshotUnchanged, sourceSnapshotChangesObserved: !sourceTaskSnapshotUnchanged,
-    allBusinessRowsUnchanged: measurements.length === 2 && measurements.every(value => value.allBusinessRowsUnchanged),
-    taskPackagesUnchanged: measurements.length === 2 && measurements.every(value => value.taskPackagesUnchanged), measurements,
+    allBusinessRowsUnchanged: measurements.length === lanes.length && measurements.every(value => value.allBusinessRowsUnchanged),
+    taskPackagesUnchanged: measurements.length === lanes.length && measurements.every(value => value.taskPackagesUnchanged), measurements,
     ...(failure ? { failure } : {}) };
   fs.mkdirSync(dirname(out), { recursive: true }); fs.writeFileSync(out, JSON.stringify(report, null, 2) + '\n', { flag: 'wx' });
   console.log(JSON.stringify({ passed: report.passed, productionTouched: false, allBusinessRowsUnchanged: report.allBusinessRowsUnchanged, taskPackagesUnchanged: report.taskPackagesUnchanged, out }));

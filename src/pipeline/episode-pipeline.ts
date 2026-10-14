@@ -740,6 +740,28 @@ function recoveredOriginalVideoPreparation(child: PipelineRow, parent: PipelineR
     && task.confirmationPolicy.mode === "auto-below-limit" && task.confirmationDecision !== "manual_required");
 }
 
+/** Input changes do not authorize replacing a cancelled or foreign discovery.
+ * Both parent handoff and child synchronization must be able to continue the
+ * same owned text checkpoint before advertising runnable work. */
+function originalDiscoveryCheckpointCanContinue(child: PipelineRow, parent: PipelineRow, shot: Shot): boolean {
+  const discovery = pipelineState(child).assetDiscovery;
+  const execution = child.active_job_id ? getJobExecution(child.active_job_id) : undefined;
+  const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  return Boolean(discovery && execution?.job.capability === "text" && execution.job.targetType === "shot"
+    && execution.job.targetId === shot.id && execution.job.status !== "cancelled" && discovery.input.shotId === shot.id
+    && owner?.pipelineId === parent.id && owner.runId === parent.run_id && owner.shotNodeId === child.id);
+}
+
+function changedBlockedCheckpointCanContinue(child: PipelineRow, parent: PipelineRow, shot: Shot): boolean {
+  if (child.status !== "attention" || pipelineLaneById.has(child.id)) return false;
+  const state = pipelineState(child);
+  if (!state.blockedInputSignature || state.blockedInputSignature === shotCheckpointSignature(shot)) return false;
+  if (!state.assetDiscovery) return true;
+  const frontier = shotFrontier(parent, shot, state);
+  return frontier === "create-assembly" || (child.stage === "keyframe-review" && frontier !== "keyframe-review")
+    || originalDiscoveryCheckpointCanContinue(child, parent, shot);
+}
+
 function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
   ensureShotPipelineTable();
   const shots = listShots(parent.episode_id);
@@ -805,11 +827,7 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
         // Shared asset approval may wake a failed text checkpoint. Its original
         // discovery receipt still belongs to the stage; clearing only the job
         // pointer leaves a dangling checkpoint and falsely resolves its outage.
-        const execution = current.active_job_id ? getJobExecution(current.active_job_id) : undefined;
-        const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
-        if (execution?.job.capability === "text" && execution.job.targetType === "shot" && execution.job.targetId === shot.id
-          && execution.job.status !== "cancelled" && childState.assetDiscovery.input.shotId === shot.id
-          && owner?.pipelineId === parent.id && owner.runId === parent.run_id && owner.shotNodeId === current.id) {
+        if (originalDiscoveryCheckpointCanContinue(current, parent, shot)) {
           const nextState = { ...childState, activeRecoveryKey: undefined };
           delete nextState.blockedInputSignature;
           updatePipeline(current, { status: "running", state: nextState, error: null, finishedAt: null,
@@ -862,9 +880,9 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shots.some(shot => shot.id === child.scope_shot_id));
     const preparations = permitted.filter(child => recoveredOriginalVideoPreparation(child, parent));
     const repaired = permitted.find(child => {
-      const shot = getShot(child.scope_shot_id!)!, childState = pipelineState(child);
+      const shot = getShot(child.scope_shot_id!)!;
       if (child.status === "attention") return Boolean(preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
-        || (childState.blockedInputSignature && childState.blockedInputSignature !== shotCheckpointSignature(shot)));
+        || changedBlockedCheckpointCanContinue(child, parent, shot));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
       if (child.status === "running") return child.stage !== "generate-keyframes" || Boolean(child.active_job_id)

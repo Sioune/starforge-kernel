@@ -7,7 +7,7 @@ import { join, resolve, relative } from 'node:path';
 import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { probe, sameProcess, store, setDesired } from './service-supervisor.mjs';
-import { openApiStopHandle, withFinalStopFence, withSupervisorStopFence } from './performance-release-guard.mjs';
+import { openApiStopHandle, withFinalStopFence, withSupervisorStopFence, captureFencedBaseline, verifyFencedBaseline, snapshot, verifySnapshot } from './performance-release-guard.mjs';
 
 const powershell = join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
 const helper = join(import.meta.dirname, 'final-api-stop.ps1');
@@ -114,6 +114,28 @@ test('Windows native API handle identity, bounded freeze and failure recovery us
         assert.equal(control.get('desired').mode, 'running'); assert(!handle.exited());
         const before = counter(f.apiCounter); await increased(f.apiCounter, before);
       } finally { data.close(); control.db.close(); }
+    });
+    await t.test('full original capture happens while the API runs; dual writer fences and bounded native freeze preserve that latest baseline', async () => {
+      const g = await fixture(), database = join(g.directory, 'frozen.sqlite'), data = new DatabaseSync(database), tasks = join(g.directory, 'tasks'); mkdirSync(tasks);
+      data.exec("CREATE TABLE claims(id TEXT); CREATE TABLE original_choices(id TEXT,selected TEXT); INSERT INTO original_choices VALUES('original','before'); CREATE TABLE observations(id TEXT,n INTEGER); INSERT INTO observations VALUES('wait',1)");
+      const plan = { database, tasks, backup: g.directory }, preflight = join(g.directory, 'preflight.json'); writeFileSync(preflight, JSON.stringify(snapshot(plan)), { flag: 'wx' });
+      const original = readFileSync(preflight), old = JSON.parse(original); data.exec("UPDATE original_choices SET selected='latest-original-human-choice'; UPDATE observations SET n=2");
+      const competing = new DatabaseSync(database); competing.exec('PRAGMA busy_timeout=1'); const control = store(g.config); await setDesired(control, 'running');
+      const handle = await g.handle({}, 5000, preflight + '.api-exit.json'); let frozen;
+      try {
+        await withSupervisorStopFence(control, commit => withFinalStopFence(database, {
+          prepare: async writer => {
+            assert.throws(() => competing.exec("INSERT INTO claims VALUES('new execution')"), /locked/);
+            frozen = captureFencedBaseline(plan, preflight, writer, { readIdle: () => ({ idle: data.prepare('SELECT COUNT(*) n FROM claims').get().n === 0 }) });
+            const before = counter(g.apiCounter); await increased(g.apiCounter, before); await handle.freeze();
+          }, check: writer => verifyFencedBaseline(plan, frozen, writer),
+          stop: async () => { await handle.terminate(); commit(); }, exited: () => handle.exited(), resume: () => handle.resume(),
+        }));
+        assert(handle.exited()); assert(readFileSync(preflight).equals(original)); assert.notDeepEqual(frozen.value.fingerprints.original_choices, old.fingerprints.original_choices);
+        assert.notDeepEqual(frozen.value.fingerprints.observations, old.fingerprints.observations); verifySnapshot(frozen.value, snapshot(plan));
+        assert.equal(data.prepare('SELECT selected FROM original_choices').get().selected, 'latest-original-human-choice');
+        const peer = counter(g.peerCounter); await increased(g.peerCounter, peer);
+      } finally { data.close(); competing.close(); control.db.close(); await g.cleanup(); }
     });
     await t.test('confirmed same-handle termination writes exit receipt, commits supervisor stop and preserves browser process', async () => {
       const database = join(f.directory, 'stop.sqlite'), data = new DatabaseSync(database); data.exec('CREATE TABLE claims(id TEXT)');

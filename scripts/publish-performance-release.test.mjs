@@ -60,3 +60,45 @@ exit 0
     rmSync(directory, { recursive: true, force: true });
   }
 });
+test('Windows publisher binds the returned frozen baseline bytes and copies those latest originals instead of old preflight data', { skip: process.platform !== 'win32', timeout: 20000 }, async () => {
+  const root = join(process.env.PUBLIC || 'C:/Users/Public', 'Documents'), directory = mkdtempSync(join(root, 'starforge-frozen-publisher-'));
+  const script = join(directory, 'fixture.ps1');
+  writeFileSync(script, `
+$ErrorActionPreference='Stop'
+$tokens=$null;$errors=$null
+$ast=[Management.Automation.Language.Parser]::ParseFile($env:SF_FIXTURE_PUBLISHER,[ref]$tokens,[ref]$errors)
+if($errors.Count){throw 'Publisher syntax invalid'}
+foreach($name in @('FileSha256','StopHost')){
+  $function=$ast.Find({param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name},$false)
+  Invoke-Expression $function.Extent.Text
+}
+$preflight=Join-Path $PSScriptRoot 'preflight.json';$frozen=$preflight+'.fenced-snapshot.json';$before=Join-Path $PSScriptRoot 'before.json'
+[IO.File]::WriteAllText($preflight,'old-observation-and-choice')
+[IO.File]::WriteAllText($frozen,'latest-original-observation-and-human-choice')
+$script:outcome=@{stopped=$true;fencedSnapshot=$frozen;fencedSnapshotSha256=(FileSha256 $frozen)}
+function Guard {param($mode,$file) return $script:outcome}
+function Get-NetTCPConnection {param($State,$LocalPort,$ErrorAction) return $null}
+if(!(StopHost $preflight)){throw 'Verified fixture stop failed'}
+if($script:lastFencedSnapshot -ne $frozen){throw 'Frozen baseline was not selected'}
+$copy=$ast.Find({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Copy-Item' -and $node.Extent.Text -match 'lastFencedSnapshot'},$false)
+if(!$copy){throw 'Publisher does not copy its verified frozen baseline'}
+Invoke-Expression $copy.Extent.Text
+if([IO.File]::ReadAllText($before) -ne 'latest-original-observation-and-human-choice'){throw 'Publisher copied stale original values'}
+if([IO.File]::ReadAllText($preflight) -ne 'old-observation-and-choice'){throw 'Original preflight evidence was overwritten'}
+foreach($patch in @(@{fencedSnapshot=(Join-Path $PSScriptRoot 'foreign.json')},@{fencedSnapshotSha256=('f'*64)})){
+  $original=$script:outcome.Clone();foreach($key in $patch.Keys){$script:outcome[$key]=$patch[$key]}
+  $refused=$false;try{StopHost $preflight | Out-Null}catch{$refused=$true}
+  if(!$refused){throw 'Forged frozen identity or bytes accepted'}
+  $script:outcome=$original
+}
+@{passed=$true;productionTouched=$false;latestFrozenValuesUsed=$true;preflightRetained=$true}|ConvertTo-Json -Compress
+`);
+  try {
+    const result = await execute(powershell, ['-NoLogo','-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',script],
+      { windowsHide: true, env: { ...process.env, SF_FIXTURE_PUBLISHER: join(import.meta.dirname, 'publish-performance-release.ps1') }, timeout: 20000 });
+    const report = JSON.parse(result.stdout.trim()); assert.equal(report.passed, true); assert.equal(report.productionTouched, false);
+    assert.equal(report.latestFrozenValuesUsed, true); assert.equal(report.preflightRetained, true);
+  } finally {
+    assert.match(relative(resolve(root), resolve(directory)), /^starforge-frozen-publisher-[^/\\]+$/u); rmSync(directory, { recursive: true, force: true });
+  }
+});

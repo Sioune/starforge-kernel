@@ -4,7 +4,7 @@ import { resolve, join } from 'node:path';
 import { digest, validateBindings, assertCandidate, assertBaseline, releaseHelperNames, assertHelperHashes } from './performance-release-guard.mjs';
 const args = process.argv.slice(2), option = name => { const i = args.indexOf(name); assert(i >= 0 && args[i + 1], `Required ${name}`); return args[i + 1]; };
 const revision = option('--revision'), candidate = resolve(option('--candidate')), previous = resolve(option('--base-release'));
-const evidence = ['assembly', 'workbench', 'performance', 'startup'].map(kind => {
+const evidence = ['assembly', 'workbench', 'performance', 'startup', 'background'].map(kind => {
   const path = resolve(option(`--${kind}-report`)); return { kind, path, sha256: digest(readFileSync(path)) };
 });
 const manifest = JSON.parse(readFileSync(join(candidate, 'dist/release-manifest.json'), 'utf8'));

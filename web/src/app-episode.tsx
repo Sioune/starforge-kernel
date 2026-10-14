@@ -624,7 +624,16 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
   const [directorNotes, setDirectorNotes] = useState<Record<string, string>>({});
   const pipeline = pipelineResult.data?.pipeline ?? null;
   const contentReads = useMemo(() => new PipelineContentReadTracker(), [episodeId]);
-  useEffect(() => { if (pipelineResult.data) contentReads.seed(pipeline); }, [contentReads, pipelineResult.data]);
+  const [contentReadConfirmed, setContentReadConfirmed] = useState(false);
+  useEffect(() => {
+    if (!pipelineResult.data || pipeline && pipeline.episodeId !== episodeId) { setContentReadConfirmed(false); return; }
+    let active = true;
+    setContentReadConfirmed(contentReads.confirmed(pipeline));
+    void contentReads.refresh(pipeline, onContentChanged, episodeId)
+      .then(confirmed => { if (active) setContentReadConfirmed(confirmed); })
+      .catch(() => { if (active) setContentReadConfirmed(false); });
+    return () => { active = false; };
+  }, [episodeId, contentReads, pipelineResult.data, onContentChanged]);
   const preview = previewResult.data?.preview ?? null;
   const running = pipeline?.status === "running";
   const chosenJimengModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengModel) ?? JIMENG_VIDEO_MODELS[0];
@@ -637,12 +646,12 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
   }, [pipeline?.id]);
 
   useEffect(() => {
-    if (!pipeline || (pipeline.status !== "running" && pipeline.status !== "attention")) return;
+    if (contentReadConfirmed && (!pipeline || (pipeline.status !== "running" && pipeline.status !== "attention"))) return;
     return startPolling(async signal => {
       const next = await pipelineResult.reload();
       if (!signal.aborted && next) await contentReads.refresh(next.pipeline, onContentChanged, episodeId);
-    }, showDiagnostics ? 15_000 : pipeline.status === "attention" ? 10_000 : 2000, false);
-  }, [pipeline?.id, pipeline?.status, pipelineResult.reload, onContentChanged, showDiagnostics, contentReads]);
+    }, !contentReadConfirmed ? 2000 : showDiagnostics ? 15_000 : pipeline?.status === "attention" ? 10_000 : 2000, false);
+  }, [pipeline?.id, pipeline?.status, pipelineResult.reload, onContentChanged, showDiagnostics, contentReads, contentReadConfirmed]);
 
   const start = async () => {
     if (forceResplit && !window.confirm("将忽略并重建现有分镜。旧分镜会从本集制作链中移除；已有图片或视频文件会保留为脱离分镜的归档，但不再计入本集成果。是否继续？")) return;

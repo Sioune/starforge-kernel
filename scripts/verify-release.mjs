@@ -15,6 +15,9 @@ const systemDistribution = process.argv.includes("--system-distribution");
 const systemPassivePages = process.argv.includes("--system-passive-pages");
 const systemPerformanceRecovery = process.argv.includes("--system-performance-recovery");
 const systemProductionStartupShadow = process.argv.includes("--system-production-startup-shadow");
+const systemProductionBackgroundShadow = process.argv.includes("--system-production-background-shadow");
+if (systemProductionBackgroundShadow && ["--system-production-background-shadow-out", "--system-production-background-shadow-db", "--system-production-background-shadow-tasks"].some(name => !argument(name)))
+  throw new Error("Production background shadow requires explicit private evidence, read-only source database and task-package directory");
 if (systemProductionStartupShadow && ["--system-production-startup-shadow-out", "--system-production-startup-shadow-db", "--system-production-startup-shadow-tasks"].some(name => !argument(name)))
   throw new Error("Production startup shadow requires explicit private evidence, read-only source database and task-package directory");
 if (systemPerformanceRecovery && (!argument("--system-performance-recovery-out") || !argument("--system-performance-recovery-baseline")))
@@ -97,6 +100,7 @@ run(process.execPath, [
   "src/performance/media-readonly.test.ts",
   "src/performance/file-task-index.test.ts",
   "src/performance/background-scheduling.test.ts",
+  "src/pipeline/shot-continuation-evidence.test.ts",
   "src/performance/scoped-scheduling.test.ts",
   "src/engine/job-list.test.ts",
   "src/engine/durable-invoke.test.ts",
@@ -327,6 +331,11 @@ if (systemProductionStartupShadow) run(process.execPath, ["scripts/verify-produc
   "--out", resolve(argument("--system-production-startup-shadow-out")),
   "--db", resolve(argument("--system-production-startup-shadow-db")),
   "--tasks", resolve(argument("--system-production-startup-shadow-tasks"))]);
+if (systemProductionBackgroundShadow) run(process.execPath, ["scripts/benchmark-background.mjs", "--candidate-only", "--root", root,
+  "--rounds", "10", "--gap-ms", "750",
+  "--out", resolve(argument("--system-production-background-shadow-out")),
+  "--db", resolve(argument("--system-production-background-shadow-db")),
+  "--tasks", resolve(argument("--system-production-background-shadow-tasks"))]);
 if (systemMediaSoak) run(process.execPath, ["--import", "./scripts/test-runtime-isolation.mjs", "--test",
   "--test-name-pattern=持续多剧后段交付", "src/pipeline/assembly-delivery-runtime.test.ts"], {
     STARFORGE_DELIVERY_SOAK_SECONDS: String(mediaSoakSeconds), STARFORGE_DELIVERY_SOAK_OUT: resolve(argument("--system-media-soak-out")),
@@ -344,6 +353,7 @@ const manifest = {
   systemAcceptance: { actualBackendAssemblyUi: systemBrowser ? "passed" : "not-run", actualBackendWorkbenchUi: systemWorkbench ? "passed" : "not-run",
     performanceRecovery: systemPerformanceRecovery ? "passed" : "not-run",
     productionStartupShadow: systemProductionStartupShadow ? "passed" : "not-run",
+    productionBackgroundShadow: systemProductionBackgroundShadow ? "passed" : "not-run",
     actualBackendEpisodeActions: systemEpisodeActions ? "passed" : "not-run",
     sustainedActualMediaDelivery: systemMediaSoak ? "passed" : "not-run",
     durableAuditQueue: systemReviewQueue ? "passed" : "not-run",

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { DatabaseSync, backup } from 'node:sqlite';
 import { readFileSync, writeFileSync, readdirSync, existsSync, realpathSync, lstatSync, mkdirSync, copyFileSync } from 'node:fs';
-import { join, resolve, win32 } from 'node:path';
+import { join, resolve, dirname, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { releaseSourceFingerprint } from './release-source-fingerprint.mjs';
 
@@ -13,6 +13,7 @@ export function assertHelperHashes(plan, directory) {
   for (const name of releaseHelperNames) assert.equal(digest(readFileSync(join(directory, name))), plan.helperHashes[name], 'Verified publisher helper changed: ' + name);
 }
 const canonical = value => win32.normalize(value).replace(/[\\/]+$/u, '').toLowerCase();
+const activeFinalWriters = new WeakMap();
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/u.test(value);
 export function validateBindings(plan) {
   assert.equal(plan.schema, 1); assert(sha(plan.revision) && sha(plan.baseRevision)); assert.notEqual(plan.revision, plan.baseRevision);
@@ -131,13 +132,58 @@ export function leaseOwnerAlive(pid, probe = value => process.kill(value, 0)) {
   if (!Number.isSafeInteger(pid) || pid <= 0) return true;
   try { probe(pid); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
+function sealedAttentionShotStop(child, parent, job, evidence) {
+  // These exact asset inventory outcomes await a decision. Other attention
+  // codes can reopen automatically and need their own positive proof.
+  if (parent.stage !== 'prepare-assets' || parent.shot_scheduler_version !== 1
+    || child.status !== 'attention' || child.stage !== 'prepare-assets'
+    || child.active_action !== 'asset-discovery' || child.discovery_purpose !== 'inventory'
+    || !/^[a-f0-9]{64}$/u.test(child.blocked_input_signature ?? '')
+    || child.automatic_recovery_pending !== 0 || child.unresolved_issue_count !== 1 || child.sealed_decision_count !== 1
+    || !job || job.id !== child.active_job_id || job.capability !== 'text' || job.cost_micros !== 0
+    || ![null, ''].includes(job.remote_task_id) || job.target_type !== 'shot' || job.target_id !== child.scope_shot_id) return false;
+  const expectedStatus = { ASSET_DISCOVERY_FAILED: 'cancelled', ASSET_DISCOVERY_STORY_CONFLICT: 'succeeded' }[child.error_code];
+  if (!expectedStatus || job.status !== expectedStatus) return false;
+  if (child.error_code === 'ASSET_DISCOVERY_STORY_CONFLICT' && child.discovery_proposal_type !== 'object') return false;
+  const owner = parse(job.input_json)?.options?.pipelineOwner;
+  if (owner?.pipelineId !== parent.id || owner.runId !== child.run_id || owner.shotNodeId !== child.id) return false;
+  const times = [parent.started_at, child.created_at, job.created_at, job.finished_at, child.updated_at, parent.updated_at];
+  if (times.some(value => typeof value !== 'string' || !Number.isFinite(Date.parse(value)))
+    || times.some((value, index) => index > 0 && Date.parse(value) < Date.parse(times[index - 1]))) return false;
+  // A returned/changed successful receipt is an automatic wake-up condition.
+  // Match the same receipt sealed when this original checkpoint was blocked.
+  const output = parse(job.output_json), error = parse(job.error_json);
+  if (job.status === 'succeeded' && output?.kind !== 'text') return false;
+  if (child.blocked_job_id !== job.id || child.blocked_receipt_signature !== digest(JSON.stringify([job.status, job.finished_at, output, error]))) return false;
+  const refs = [], known = value => typeof value === 'string' && value.length > 0;
+  // An appearance plan or mounted audit can be a retained completed ancestor,
+  // rather than new work. Never infer that from the object's presence alone.
+  if (child.appearance_type === 'object') {
+    if (child.appearance_plan_type !== 'object' || !known(child.appearance_proposal_job_id) || child.mounted_audit_job_id !== null) return false;
+    refs.push(child.appearance_proposal_job_id);
+  } else if (child.appearance_type !== null || child.appearance_proposal_job_id !== null) return false;
+  if (child.mounted_audit_job_id !== null) {
+    if (!known(child.mounted_audit_job_id) || child.discovery_proposal_type !== 'object') return false;
+    refs.push(child.mounted_audit_job_id);
+  }
+  if (!Array.isArray(evidence.attentionReceipts) || evidence.attentionReceipts.length !== refs.length) return false;
+  return refs.every(id => {
+    const prior = evidence.attentionReceipts.find(receipt => receipt?.id === id), priorOwner = parse(prior?.input_json)?.options?.pipelineOwner;
+    if (!prior || prior.status !== 'succeeded' || prior.capability !== 'text' || prior.cost_micros !== 0 || ![null, ''].includes(prior.remote_task_id)
+      || prior.target_type !== 'shot' || prior.target_id !== child.scope_shot_id || parse(prior.output_json)?.kind !== 'text'
+      || priorOwner?.pipelineId !== parent.id || priorOwner.runId !== child.run_id || priorOwner.shotNodeId !== child.id) return false;
+    const created = Date.parse(prior.created_at), finished = Date.parse(prior.finished_at);
+    return Number.isFinite(created) && Number.isFinite(finished) && created >= Date.parse(child.created_at)
+      && created <= finished && finished <= Date.parse(job.created_at);
+  });
+}
 export function dormantShotPipeline(child, parent, attachedJob, evidence) {
   const known = value => typeof value === 'string' && value.length > 0;
   const emptyJob = value => value === null || value === '';
   if (!child || !parent || ![child.id, child.parent_pipeline_id, child.episode_id, child.run_id, child.scope_shot_id, parent.id, parent.episode_id, parent.run_id].every(known)
     || child.parent_pipeline_id !== parent.id || child.episode_id !== parent.episode_id
     || !['running', 'cancelled', 'completed', 'paused', 'attention'].includes(child.status)
-    || !['completed', 'cancelled', 'paused', 'waiting-upload'].includes(parent.status) || !emptyJob(parent.active_job_id)
+    || !['completed', 'cancelled', 'paused', 'waiting-upload', 'attention'].includes(parent.status) || !emptyJob(parent.active_job_id)
     || !evidence || !['jobs', 'leases', 'browserOwners', 'taskPackages'].every(key => Array.isArray(evidence[key]) && evidence[key].length === 0)) return false;
   const childUpdated = Date.parse(child.updated_at), parentUpdated = Date.parse(parent.updated_at), parentStarted = Date.parse(parent.started_at);
   if (!Number.isFinite(childUpdated) || !Number.isFinite(parentUpdated) || childUpdated > parentUpdated) return false;
@@ -146,6 +192,7 @@ export function dormantShotPipeline(child, parent, attachedJob, evidence) {
     if (!Number.isFinite(finished) || finished > parentUpdated || Number.isFinite(parentStarted) && finished < parentStarted) return false;
   }
   const sameRun = child.run_id === parent.run_id;
+  if (parent.status === 'attention' && (!sameRun || !sealedAttentionShotStop(child, parent, attachedJob, evidence))) return false;
   if (!sameRun && (!['completed', 'cancelled'].includes(parent.status) || !Number.isFinite(parentStarted) || childUpdated >= parentStarted || parentStarted > parentUpdated)) return false;
   if (parent.status === 'waiting-upload' && (!sameRun || parent.stage !== 'await-upscale')) return false;
   if (parent.status === 'completed' && parent.stage !== 'completed') return false;
@@ -180,6 +227,21 @@ function git(root, args) {
   const r = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
   assert.equal(r.status, 0, 'Git release identity unavailable'); return r.stdout.trim();
 }
+export function assertBackgroundAcceptance(result, plan) {
+  assert.equal(result.mode, 'candidate-preservation', 'Candidate-only original-row preservation required');
+  for (const key of ['passed', 'candidateSourceUnchanged', 'sourceReadOnly', 'externalCallsDisabled', 'resourcesRedirected', 'allBusinessRowsUnchanged', 'taskPackagesUnchanged']) assert.equal(result[key], true, `Background evidence must prove ${key}`);
+  assert.equal(result.productionTouched, false);
+  assert.equal(canonical(result.source), canonical(plan.candidate)); assert.equal(canonical(result.candidateSource), canonical(plan.candidate));
+  assert.deepEqual(result.sourceFingerprint, plan.sourceFingerprint);
+  for (const key of ['baselineSource', 'baselineRevision', 'baselineSourceFingerprint']) assert.equal(Object.hasOwn(result, key), false, 'Candidate preservation must not fabricate a baseline result');
+  assert(Array.isArray(result.measurements) && result.measurements.length === 1, 'Exactly one candidate preservation measurement required');
+  const measurement = result.measurements[0]; assert.equal(measurement.label, 'candidate'); assert.equal(canonical(measurement.root), canonical(plan.candidate));
+  for (const key of ['passed', 'privateProcessExited', 'afterImportTaskPackagesUnchanged', 'allBusinessRowsUnchanged', 'taskPackagesUnchanged']) assert.equal(measurement[key], true, `Background candidate must prove ${key}`);
+  assert.equal(measurement.privateExitCode, 0, 'Private replay must exit successfully');
+  assert.equal(measurement.afterImportProof?.allBusinessRowsUnchanged, true);
+  assert.equal(measurement.rounds, 10); assert(Array.isArray(measurement.times) && measurement.times.length === 10 && measurement.times.every(value => Number.isFinite(value) && value >= 0));
+  for (const key of ['outsideWrites', 'outsideDatabases', 'network', 'subprocesses', 'workers', 'destructiveSignals']) assert.equal(measurement.guards?.[key], 0, `Background boundary violation: ${key}`);
+}
 export function assertCandidate(plan) {
   validateBindings(plan); assert.equal(realpathSync(plan.candidate).toLowerCase(), resolve(plan.candidate).toLowerCase(), 'Candidate may not redirect');
   const manifest = JSON.parse(readFileSync(join(plan.candidate, 'dist/release-manifest.json'), 'utf8'));
@@ -189,7 +251,7 @@ export function assertCandidate(plan) {
   assert.deepEqual(releaseSourceFingerprint(plan.candidate), plan.sourceFingerprint);
   assert.deepEqual(manifest.sourceFingerprint, plan.sourceFingerprint);
   assertHelperHashes(plan, join(plan.candidate, 'scripts'));
-  for (const key of ['actualBackendAssemblyUi', 'actualBackendWorkbenchUi', 'performanceRecovery', 'productionStartupShadow']) assert.equal(manifest.systemAcceptance?.[key], 'passed', `${key} actual isolated acceptance required`);
+  for (const key of ['actualBackendAssemblyUi', 'actualBackendWorkbenchUi', 'performanceRecovery', 'productionStartupShadow', 'productionBackgroundShadow']) assert.equal(manifest.systemAcceptance?.[key], 'passed', `${key} actual isolated acceptance required`);
   for (const evidence of plan.evidence) {
     const bytes = readFileSync(evidence.path); assert.equal(digest(bytes), evidence.sha256, 'Acceptance evidence changed');
     const result = JSON.parse(bytes); assert.equal(result.passed, true); assert.equal(result.productionTouched, false);
@@ -199,13 +261,14 @@ export function assertCandidate(plan) {
     assert.deepEqual(result.sourceFingerprint, plan.sourceFingerprint, 'Exact tested source required');
     if (['assembly', 'workbench'].includes(evidence.kind)) { assert.equal(result.realBackendWrites, true); assert.equal(result.locallyAcknowledgedWrites, 0); }
     if (evidence.kind === 'startup') { assert.equal(result.allBusinessRowsUnchanged, true); assert.equal(result.taskPackagesUnchanged, true); }
+    if (evidence.kind === 'background') assertBackgroundAcceptance(result, plan);
     if (evidence.kind === 'performance') {
       assert.deepEqual(result.sourceFingerprint, plan.sourceFingerprint); assert.equal(result.baselineRevision, plan.baseRevision);
       assert.equal(canonical(result.baselineSource), canonical(plan.previous));
       assert.deepEqual(result.baselineSourceFingerprint, JSON.parse(readFileSync(join(plan.previous, 'dist/release-manifest.json'), 'utf8')).sourceFingerprint);
     }
   }
-  assert.deepEqual(plan.evidence.map(item => item.kind).sort(), ['assembly', 'workbench', 'performance', 'startup'].sort(), 'Every isolated gate must be bound exactly once');
+  assert.deepEqual(plan.evidence.map(item => item.kind).sort(), ['assembly', 'workbench', 'performance', 'startup', 'background'].sort(), 'Every isolated gate must be bound exactly once');
 }
 export function assertCurrent(plan, expected = plan.previous) {
   assert(lstatSync(plan.current).isSymbolicLink(), 'Current must be a junction');
@@ -247,7 +310,18 @@ export function readIdleState(plan) {
       (parked || dormant ? dormantJobs : activeJobs).push({ id: job.id, capability: job.capability, status: job.status });
     }
     const textRows = db.prepare("SELECT id,status,attempt,owner_id,process_id,process_token,lease_id,started_at,heartbeat_at,execution_deadline_at,adapter_settled_at,queue_deadline_at,deadline_at FROM durable_text_invocations WHERE status IN ('queued','running')").all();
-    const allJobs = new Map(db.prepare('SELECT id,status,capability,target_type,target_id,input_json,cost_micros,output_json FROM jobs').all().map(row => [row.id, row]));
+    // Keep complete status/target/payment metadata, without pulling every
+    // historical prompt and result into Node. Actual checkpoint receipts are
+    // fetched by ID; nonterminal/paid package owners are never skipped.
+    const allJobs = new Map(db.prepare(`SELECT id,status,capability,target_type,target_id,cost_micros,remote_task_id,created_at,finished_at,
+      CASE WHEN output_json IS NULL OR output_json IN ('','null','{}') THEN NULL ELSE 'present' END output_json FROM jobs`).all().map(row => [row.id, row]));
+    const readOwner = db.prepare("SELECT CASE WHEN json_valid(input_json) THEN json_extract(input_json,'$.options.pipelineOwner') ELSE NULL END owner FROM jobs WHERE id=?");
+    const jobOwners = new Map();
+    const ownerForId = id => { if (!jobOwners.has(id)) jobOwners.set(id, parse(readOwner.get(id)?.owner)); return jobOwners.get(id); };
+    for (const job of allJobs.values()) if (!['succeeded', 'failed', 'cancelled'].includes(job.status)) ownerForId(job.id);
+    const readReceipt = db.prepare(`SELECT id,status,capability,target_type,target_id,cost_micros,remote_task_id,created_at,finished_at,output_json,error_json,
+      CASE WHEN json_valid(input_json) THEN json_object('options',json_object('pipelineOwner',json_extract(input_json,'$.options.pipelineOwner'))) ELSE '{}' END input_json FROM jobs WHERE id=?`);
+    const receiptFor = id => id ? readReceipt.get(id) : undefined;
     const dormantIds = new Set(dormantJobs.map(row => row.id)), packageBlocks = [], packageEvidence = [];
     for (const name of readdirSync(plan.tasks).filter(name => name.endsWith('.json'))) {
       const task = parse(readFileSync(join(plan.tasks, name), 'utf8'));
@@ -255,13 +329,33 @@ export function readIdleState(plan) {
       const blocking = task?.id !== name.slice(0, -5) || taskPackageActive(task, linked, dormantIds.has(task?.id));
       if (blocking) packageBlocks.push({ id: task?.id ?? name, state: task?.state ?? 'invalid' });
       const paidInFlight = hasSubmissionEvidence(linked ?? {}, task) && !(task?.state === 'completed' && task.automation?.checkpoint === 'result_collected' && linked?.status === 'succeeded');
+      if ((blocking || paidInFlight) && linked) ownerForId(linked.id);
       packageEvidence.push({ task, linked, blocking: blocking || paidInFlight });
     }
     const leases = db.prepare('SELECT id,task_id,process_id FROM provider_account_leases').all().filter(row => leaseOwnerAlive(row.process_id));
     const browserOwners = db.prepare("SELECT task_id,slot,status FROM jimeng_takeover_attempts WHERE status IN ('reserved','running')").all();
-    const parents = new Map(db.prepare('SELECT id,episode_id,run_id,status,stage,active_job_id,started_at,finished_at,updated_at FROM episode_pipelines').all().map(row => [row.id, row]));
-    const jobOwners = new Map([...allJobs.values()].map(job => [job.id, parse(job.input_json)?.options?.pipelineOwner]));
-    const childRows = db.prepare("SELECT id,parent_pipeline_id,episode_id,run_id,scope_shot_id,status,stage,active_job_id,updated_at FROM episode_shot_pipelines WHERE status='running' OR (active_job_id IS NOT NULL AND active_job_id<>'')").all();
+    const parents = new Map(db.prepare("SELECT id,episode_id,run_id,status,stage,active_job_id,started_at,finished_at,updated_at,json_extract(state_json,'$.shotSchedulerVersion') shot_scheduler_version FROM episode_pipelines").all().map(row => [row.id, row]));
+    const childRows = db.prepare(`SELECT c.id,c.parent_pipeline_id,c.episode_id,c.run_id,c.scope_shot_id,c.status,c.stage,c.active_job_id,c.created_at,c.updated_at,
+      json_extract(c.error_json,'$.code') error_code,json_extract(c.state_json,'$.activeAction') active_action,
+      json_extract(c.state_json,'$.assetDiscovery.input.purpose') discovery_purpose,
+      json_type(c.state_json,'$.assetDiscovery.proposal') discovery_proposal_type,
+      json_type(c.state_json,'$.assetDiscovery.appearance') appearance_type,json_type(c.state_json,'$.assetDiscovery.appearance.plan') appearance_plan_type,
+      json_extract(c.state_json,'$.assetDiscovery.appearance.proposalJobId') appearance_proposal_job_id,
+      json_extract(c.state_json,'$.assetDiscovery.mountedAuditJobId') mounted_audit_job_id,
+      json_extract(c.state_json,'$.blockedInputSignature') blocked_input_signature,
+      json_extract(c.state_json,'$.blockedJobReceipt.jobId') blocked_job_id,json_extract(c.state_json,'$.blockedJobReceipt.signature') blocked_receipt_signature,
+      CASE WHEN json_extract(c.state_json,'$.independentAssetPreparation') IS NOT NULL
+        OR json_extract(c.state_json,'$.assetPreparationFailures') IS NOT NULL OR json_extract(c.state_json,'$.assetRepair') IS NOT NULL
+        OR json_extract(c.state_json,'$.keyframeRemediationJob') IS NOT NULL OR json_extract(c.state_json,'$.videoPromptTransportRetry') IS NOT NULL
+        OR json_extract(c.state_json,'$.assetDiscovery.reconciliation') IS NOT NULL OR json_extract(c.state_json,'$.assetDiscoveryScopeRepair') IS NOT NULL
+        THEN 1 ELSE 0 END automatic_recovery_pending,
+      (SELECT COUNT(*) FROM json_each(c.state_json,'$.recoveryIssues') r
+        WHERE json_extract(r.value,'$.status') IS NULL OR json_extract(r.value,'$.status')<>'resolved') unresolved_issue_count,
+      (SELECT COUNT(*) FROM json_each(c.state_json,'$.recoveryIssues') r
+        WHERE json_extract(r.value,'$.status')='needs_decision' AND json_extract(r.value,'$.nextCheckAt') IS NULL
+          AND json_extract(r.value,'$.runId')=c.run_id AND json_extract(r.value,'$.code')=json_extract(c.error_json,'$.code')
+          AND json_extract(r.value,'$.inputVersion')=json_extract(c.state_json,'$.blockedInputSignature')) sealed_decision_count
+      FROM episode_shot_pipelines c WHERE c.status='running' OR (c.active_job_id IS NOT NULL AND c.active_job_id<>'')`).all();
     const shotPipelines = [], dormantShotPipelines = [];
     for (const child of childRows) {
       const associated = job => { const owner = jobOwners.get(job.id);
@@ -269,11 +363,12 @@ export function readIdleState(plan) {
           || owner?.shotNodeId === child.id;
       };
       const associatedJobs = [...allJobs.values()].filter(associated), relatedIds = new Set(associatedJobs.map(job => job.id));
-      const reason = dormantShotPipeline(child, parents.get(child.parent_pipeline_id), allJobs.get(child.active_job_id), {
+      const reason = dormantShotPipeline(child, parents.get(child.parent_pipeline_id), receiptFor(child.active_job_id), {
         jobs: associatedJobs.filter(job => !['succeeded', 'failed', 'cancelled'].includes(job.status)),
         leases: leases.filter(row => relatedIds.has(row.task_id) || !allJobs.has(row.task_id)),
         browserOwners: browserOwners.filter(row => relatedIds.has(row.task_id) || !allJobs.has(row.task_id)),
         taskPackages: packageEvidence.filter(row => row.blocking && (!row.linked || relatedIds.has(row.linked.id))),
+        attentionReceipts: [child.appearance_proposal_job_id, child.mounted_audit_job_id].filter(id => id !== null && id !== undefined).map(receiptFor),
       });
       if (reason) dormantShotPipelines.push({ id: child.id, parentPipelineId: child.parent_pipeline_id, runId: child.run_id, status: child.status,
         parentStatus: parents.get(child.parent_pipeline_id).status, reason, executionFeedConfirmed: false });
@@ -343,13 +438,14 @@ export async function withFinalStopFence(database, { prepare = () => {}, check, 
     // Enter only after natural idle and OS evidence, never to manufacture idle.
     // Kernel reservations, leases and submission writes cannot pass this fence.
     db.exec('BEGIN IMMEDIATE');
-    await prepare();
-    const checked = check(); assert(!checked || typeof checked.then !== 'function', 'Final locked check must be synchronous');
+    activeFinalWriters.set(db, { path: canonical(realpathSync(database)), changes: db.prepare('SELECT total_changes() n').get().n });
+    await prepare(db);
+    const checked = check(db); assert(!checked || typeof checked.then !== 'function', 'Final locked check must be synchronous');
     await stop();
     const deadline = Date.now() + timeoutMs;
     while (!exited()) { assert(Date.now() < deadline, 'Verified API exit was not observed'); await new Promise(done => setTimeout(done, 20)); }
   } catch (error) { await resume(); throw error; }
-  finally { if (db.isTransaction) db.exec('ROLLBACK'); db.close(); }
+  finally { activeFinalWriters.delete(db); if (db.isTransaction) db.exec('ROLLBACK'); db.close(); }
 }
 export async function withSupervisorStopFence(control, operation) {
   control.db.exec('BEGIN IMMEDIATE');
@@ -441,6 +537,47 @@ export function verifySnapshot(before, after) {
   }
   assert.equal(after.integrity, 'ok'); return true;
 }
+function assertFinalWriter(plan, writer) {
+  const context = activeFinalWriters.get(writer);
+  assert(writer?.isTransaction && context?.path === canonical(realpathSync(plan.database)), 'An active final BEGIN IMMEDIATE on this exact database is required');
+  assert.equal(writer.prepare('SELECT total_changes() n').get().n, context.changes, 'Final kernel writer fence may not modify business rows');
+  return context;
+}
+function taskHashes(plan) {
+  return Object.fromEntries(readdirSync(plan.tasks).filter(name => name.endsWith('.json')).sort().map(name => [name, digest(readFileSync(join(plan.tasks, name)))]));
+}
+export function verifyFencedBaseline(plan, baseline, writer) {
+  const context = assertFinalWriter(plan, writer);
+  assert(context.baseline === baseline && context.dbIdle === true, 'Database idle facts must belong to this same continuous final writer fence');
+  // No SQL writer can commit during this exact transaction. Keep external
+  // bytes and OS ownership fresh instead of rereading all historical payloads.
+  for (const lease of Object.values(baseline.value.leases)) assert.equal(leaseOwnerAlive(lease.pid), false, 'Original lease now has a live or unknown owner');
+  assert.deepEqual(taskHashes(plan), baseline.value.tasks, 'Original browser task bytes changed');
+  assert.equal(digest(readFileSync(baseline.file)), baseline.sha256, 'Fenced snapshot evidence changed');
+}
+export function captureFencedBaseline(plan, preflightFile, writer, { readIdle = readIdleState, takeSnapshot = snapshot, write = writeFileSync } = {}) {
+  // Both writer fences are held after natural idle. The API is not frozen yet:
+  // scan large tables once here, then perform only fresh small checks while frozen.
+  const context = assertFinalWriter(plan, writer);
+  assert.equal(canonical(dirname(resolve(preflightFile))), canonical(resolve(plan.backup)), 'Frozen evidence must stay in this release backup');
+  assert(lstatSync(preflightFile).isFile() && !lstatSync(preflightFile).isSymbolicLink(), 'Original preflight snapshot must be a regular file');
+  const original = readFileSync(preflightFile), file = preflightFile + '.fenced-snapshot.json';
+  assert(!existsSync(file), 'Never replay a frozen snapshot');
+  assert.equal(JSON.parse(original).integrity, 'ok', 'Original preflight integrity proof required');
+  const initialTasks = taskHashes(plan);
+  assert.equal(readIdle(plan).idle, true, 'New work before fenced baseline');
+  context.dbIdle = true; context.dbIdleAt = Date.now();
+  assert.deepEqual(taskHashes(plan), initialTasks, 'Original browser task bytes changed');
+  const value = takeSnapshot(plan);
+  assertFinalWriter(plan, writer);
+  assert.deepEqual(value.tasks, initialTasks, 'Original browser task bytes changed');
+  assert.deepEqual(taskHashes(plan), initialTasks, 'Original browser task bytes changed');
+  assert(readFileSync(preflightFile).equals(original), 'Original preflight evidence changed');
+  const bytes = JSON.stringify(value);
+  write(file, bytes, { flag: 'wx' }); assert.equal(digest(readFileSync(file)), digest(bytes), 'Fenced snapshot write incomplete');
+  const baseline = { file, sha256: digest(bytes), value }; context.baseline = baseline;
+  return baseline;
+}
 async function command(plan, mode, file) {
   if (mode === 'preflight') { assertCandidate(plan); assertBaseline(plan); }
   else if (mode === 'begin') { writeFileSync(join(plan.backup, 'publisher-started.json'), JSON.stringify({ at: new Date().toISOString(), revision: plan.revision }), { flag: 'wx' }); }
@@ -500,6 +637,12 @@ async function command(plan, mode, file) {
     }
     assert.equal(owners.length, 1); const owner = owners[0]; assert.deepEqual(observed.listeners, [owner.pid]);
     const expectedRelease = target === canonical(plan.previous) ? plan.previous : plan.candidate;
+    // Preparing this same-PID handle never suspends the API. Do expensive native
+    // setup before the final two natural observations, then reprove OS ownership.
+    const receipt = file + '.api-exit.json'; let frozenBaseline, control;
+    assert(!existsSync(receipt), 'Do not replay an API stop attempt');
+    const handle = await openApiStopHandle(config.powershell, join(import.meta.dirname, 'final-api-stop.ps1'), { ...owner, port: config.port }, 5000, receipt);
+    try {
     const first = await observeIdle(plan, expectedRelease);
     if (!first.idle) return { stopped: false, busy: true, resumed: true, reason: 'New work before final maintenance' };
     await new Promise(done => setTimeout(done, 3000));
@@ -510,16 +653,15 @@ async function command(plan, mode, file) {
     assert(sameProcess(fresh.processes.find(row => row.pid === owner.pid), owner), 'API OS identity changed');
     assert.equal(ownedProcesses(fresh, config).length, 1);
     assert(Date.now() - Date.parse(idle.at) <= 5000, 'Idle evidence expired during OS ownership proof');
-    // Opening a handle does not freeze anything. The short final maintenance
-    // starts only after natural idle and full OS birth/command/listener proof.
-    const before = JSON.parse(readFileSync(file, 'utf8')), receipt = file + '.api-exit.json';
-    assert(!existsSync(receipt), 'Do not replay an API stop attempt');
-    const handle = await openApiStopHandle(config.powershell, join(import.meta.dirname, 'final-api-stop.ps1'), { ...owner, port: config.port }, 5000, receipt);
-    const control = store(config);
-    try {
+    control = store(config);
       await withSupervisorStopFence(control, commitStopped => withFinalStopFence(plan.database, {
-        prepare: () => { assert(Date.now() - Date.parse(idle.at) <= 5000, 'Natural idle evidence expired before final freeze'); return handle.freeze(); },
-        check: () => { assert(readIdleState(plan).idle, 'New work acquired before final freeze'); verifySnapshot(before, snapshot(plan)); },
+        prepare: writer => {
+          assert(Date.now() - Date.parse(idle.at) <= 5000, 'Natural idle evidence expired before final writer fence');
+          frozenBaseline = captureFencedBaseline(plan, file, writer);
+          assert(Date.now() - assertFinalWriter(plan, writer).dbIdleAt <= 5000, 'Locked idle evidence expired while capturing latest original data');
+          return handle.freeze();
+        },
+        check: writer => verifyFencedBaseline(plan, frozenBaseline, writer),
         // The supervisor writer fence prevents restart while this same native
         // handle terminates. Only a confirmed exit changes desired to stopped.
         stop: async () => { await handle.terminate(); const desired = commitStopped();
@@ -529,8 +671,9 @@ async function command(plan, mode, file) {
     } catch (error) {
       if (handle.released() && !handle.exited() && !existsSync(receipt)) return { stopped: false, busy: true, resumed: true, reason: 'Final qualification changed or expired; API release and supervisor rollback proved' };
       throw error;
-    } finally { try { await handle.resume(); } finally { control.db.close(); } }
-    return { stopped: true, verifiedApiPid: owner.pid, childrenStopped: 0 };
+    } finally { try { await handle.resume(); } finally { control?.db.close(); } }
+    return { stopped: true, verifiedApiPid: owner.pid, childrenStopped: 0,
+      fencedSnapshot: frozenBaseline.file, fencedSnapshotSha256: frozenBaseline.sha256 };
   } else if (mode === 'accept') {
     assertCurrent(plan, plan.candidate); const readings = [];
     for (const path of ['/api/health', '/api/diagnostics/performance', '/api/distribution/tasks?view=summary&limit=5', '/api/assemblies']) {

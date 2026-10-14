@@ -13,22 +13,28 @@ export function pipelineContentReadKey(pipeline: EpisodePipeline | null): string
 
 export class PipelineContentReadTracker {
   private key: string | undefined;
-  seed(pipeline: EpisodePipeline | null) { this.key ??= pipelineContentReadKey(pipeline); }
-  changed(pipeline: EpisodePipeline | null): boolean {
-    const key = pipelineContentReadKey(pipeline), changed = this.key !== undefined && key !== this.key;
-    this.key = key;
-    return changed;
+  private pending?: { key: string; promise: Promise<boolean> };
+  confirmed(pipeline: EpisodePipeline | null): boolean {
+    return this.key === pipelineContentReadKey(pipeline);
   }
-  async refresh(pipeline: EpisodePipeline | null, read: () => Promise<unknown>, episodeId: string) {
+  refresh(pipeline: EpisodePipeline | null, read: () => Promise<unknown>, episodeId: string): Promise<boolean> {
     const key = pipelineContentReadKey(pipeline);
-    if (this.key === undefined) { this.key = key; return; }
-    if (this.key === key) return;
+    if (this.key === key) return Promise.resolve(true);
+    if (this.pending?.key === key) return this.pending.promise;
     // Background work or another window may have changed the body while its
     // ordinary GET cache is still valid. A cached receipt cannot acknowledge
-    // this newly observed server content version.
+    // the first status either, including an episode without a pipeline.
+    const pending = { key, promise: Promise.resolve(false) };
+    this.pending = pending;
     invalidateEpisodeContentReads(episodeId);
-    // useAsync returns undefined on a failed/cancelled read. Do not acknowledge
-    // that content revision, so the next status poll can recover it.
-    if (await read() !== undefined) this.key = key;
+    pending.promise = (async () => {
+      // useAsync returns undefined on a failed/cancelled read. Never acknowledge
+      // that revision, or a late older receipt after a newer read has started.
+      const value = await read();
+      const confirmed = value !== undefined && this.pending === pending;
+      if (confirmed) this.key = key;
+      return confirmed;
+    })().finally(() => { if (this.pending === pending) this.pending = undefined; });
+    return pending.promise;
   }
 }

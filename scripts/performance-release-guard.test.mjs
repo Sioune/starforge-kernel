@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { validateBindings, disabledEnvironment, parkedOwner, dormantVideo, assertTwoIdle, recoveryAction, verifySnapshot,
-  expiredUnownedText, taskPackageActive, releaseHelperNames, assertHelperHashes, digest, disableEnvironmentFiles, restoreEnvironmentFiles, withFinalStopFence, provenSupervisorStop, confirmIdleExecution, dormantShotPipeline, leaseOwnerAlive, environmentChangePending } from './performance-release-guard.mjs';
+  expiredUnownedText, taskPackageActive, releaseHelperNames, assertHelperHashes, digest, disableEnvironmentFiles, restoreEnvironmentFiles, withFinalStopFence, provenSupervisorStop, confirmIdleExecution, dormantShotPipeline, leaseOwnerAlive, environmentChangePending, readIdleState, assertBackgroundAcceptance, captureFencedBaseline, verifyFencedBaseline, snapshot } from './performance-release-guard.mjs';
 const revision = 'a'.repeat(40), baseRevision = 'b'.repeat(40);
 const plan = () => ({ schema: 1, revision, baseRevision, candidate: 'C:/Starforge/releases/performance-recovery-candidate', previous: 'C:/Starforge/releases/old-release',
   current: 'C:/Starforge/current', backup: `C:/Starforge/shared/backups/performance-recovery-${revision}`, rollback: `C:/Starforge/current-before-performance-recovery-${revision}`,
@@ -17,6 +17,29 @@ test('release bindings reject another checkout, current path, shared data, backu
   for (const patch of [{ candidate: 'C:/Starforge/shared/data' }, { current: 'C:/Starforge/current/../shared' },
     { backup: 'C:/Starforge/shared/backups/old' }, { rollback: 'C:/Starforge/releases/old-release' }, { revision: 'a'.repeat(7) },
     { candidate: 'C:/Starforge/releases/old-release' }, { config: 'C:/Users/user/config.json' }, { origin: 'https://external.invalid' }]) assert.throws(() => validateBindings({ ...plan(), ...patch }));
+});
+test('the fifth background gate binds only ten strict candidate rounds, original rows and packages, zero outside operations and an exited private process', () => {
+  const binding = plan(), report = () => ({ mode: 'candidate-preservation', source: binding.candidate, candidateSource: binding.candidate,
+    sourceFingerprint: binding.sourceFingerprint, passed: true, productionTouched: false, candidateSourceUnchanged: true, sourceReadOnly: true,
+    externalCallsDisabled: true, resourcesRedirected: true, allBusinessRowsUnchanged: true, taskPackagesUnchanged: true,
+    measurements: [{ label: 'candidate', root: binding.candidate, passed: true, privateProcessExited: true, privateExitCode: 0, afterImportProof: { allBusinessRowsUnchanged: true },
+      afterImportTaskPackagesUnchanged: true, allBusinessRowsUnchanged: true, taskPackagesUnchanged: true, rounds: 10, times: Array(10).fill(1),
+      guards: { outsideWrites: 0, outsideDatabases: 0, network: 0, subprocesses: 0, workers: 0, destructiveSignals: 0 } }] });
+  assertBackgroundAcceptance(report(), binding);
+  for (const patch of [{ mode: 'baseline-candidate-comparison' }, { productionTouched: true }, { source: 'C:/fixture/other' },
+    { candidateSource: 'C:/fixture/other' }, { candidateSourceUnchanged: false }, { sourceReadOnly: false }, { externalCallsDisabled: false },
+    { resourcesRedirected: false }, { allBusinessRowsUnchanged: false }, { taskPackagesUnchanged: false }, { measurements: [] },
+    { sourceFingerprint: { ...binding.sourceFingerprint, digest: 'f'.repeat(64) } }, { baselineSource: 'C:/fixture/old' }]) assert.throws(() => assertBackgroundAcceptance({ ...report(), ...patch }, binding));
+  for (const patch of [{ label: 'baseline' }, { root: 'C:/fixture/other' }, { passed: false }, { privateProcessExited: false },
+    { afterImportProof: { allBusinessRowsUnchanged: false } }, { afterImportTaskPackagesUnchanged: false }, { allBusinessRowsUnchanged: false },
+    { taskPackagesUnchanged: false }, { privateExitCode: null }, { privateExitCode: 1 }, { privateExitCode: undefined }, { rounds: 9 }, { times: Array(9).fill(1) }, { times: [...Array(9).fill(1), NaN] }]) {
+    const value = report(); value.measurements[0] = { ...value.measurements[0], ...patch }; assert.throws(() => assertBackgroundAcceptance(value, binding));
+  }
+  for (const key of Object.keys(report().measurements[0].guards)) {
+    const value = report(); value.measurements[0].guards[key] = 1; assert.throws(() => assertBackgroundAcceptance(value, binding));
+    const missing = report(); delete missing.measurements[0].guards[key]; assert.throws(() => assertBackgroundAcceptance(missing, binding));
+  }
+  const duplicated = report(); duplicated.measurements.push(duplicated.measurements[0]); assert.throws(() => assertBackgroundAcceptance(duplicated, binding));
 });
 test('maintenance changes exactly three flags and preserves UTF-8 secret bytes, BOM and line endings', () => {
   for (const newline of ['\n', '\r\n']) {
@@ -86,6 +109,92 @@ test('active job references require a terminal exactly owned job; unknown, runni
     { input_json: JSON.stringify({ options: { pipelineOwner: { pipelineId: p.id, runId: 'other', shotNodeId: c.id } } }) }]) assert.equal(dormantShotPipeline(c, p, { ...j, ...patch }, e), false);
   for (const category of Object.keys(e)) assert.equal(dormantShotPipeline(historicalChild(), p, undefined, { ...e, [category]: [{ id: 'real-in-flight' }] }), false);
   assert.equal(dormantShotPipeline(historicalChild(), p, undefined, {}), false);
+});
+const attentionCheckpoint = () => {
+  const p = { ...historicalParent(), status: 'attention', stage: 'prepare-assets', finished_at: null, shot_scheduler_version: 1 };
+  const j = { id: 'job_stopped', capability: 'text', status: 'cancelled', target_type: 'shot', target_id: 'shot_old', cost_micros: 0,
+    remote_task_id: null, created_at: '2026-10-01T00:30:00Z', finished_at: '2026-10-01T01:00:00Z', output_json: 'null', error_json: 'null',
+    input_json: JSON.stringify({ options: { pipelineOwner: { pipelineId: p.id, runId: p.run_id, shotNodeId: 'child_old' } } }) };
+  const c = { ...historicalChild(), status: 'attention', stage: 'prepare-assets', created_at: '2026-10-01T00:10:00Z', active_job_id: j.id,
+    error_code: 'ASSET_DISCOVERY_FAILED', active_action: 'asset-discovery', discovery_purpose: 'inventory',
+    discovery_proposal_type: null, appearance_type: null, appearance_plan_type: null, appearance_proposal_job_id: null, mounted_audit_job_id: null,
+    blocked_input_signature: 'a'.repeat(64), blocked_job_id: j.id, automatic_recovery_pending: 0, unresolved_issue_count: 1, sealed_decision_count: 1,
+    blocked_receipt_signature: digest(JSON.stringify([j.status, j.finished_at, null, null])) };
+  return { c, p, j, e: { ...noShotExecution(), attentionReceipts: [] } };
+};
+test('attention qualifies only the sealed original asset inventory decision with an unchanged terminal text receipt', () => {
+  const { c, p, j, e } = attentionCheckpoint();
+  assert.equal(dormantShotPipeline(c, p, j, e), 'parent_attention_same_run_no_execution');
+  const success = { ...j, status: 'succeeded', output_json: JSON.stringify({ kind: 'text', text: 'fixture original story refusal' }) };
+  const conflict = { ...c, discovery_proposal_type: 'object', error_code: 'ASSET_DISCOVERY_STORY_CONFLICT', blocked_receipt_signature: digest(JSON.stringify([success.status, success.finished_at, JSON.parse(success.output_json), null])) };
+  assert.equal(dormantShotPipeline(conflict, p, success, e), 'parent_attention_same_run_no_execution');
+  for (const patch of [{ status: 'running' }, { stage: 'generate-keyframes' }, { error_code: 'ASSET_DISCOVERY_INVALID' },
+    { error_code: 'ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED' }, { error_code: 'unknown' }, { active_action: null }, { discovery_purpose: 'mounted' },
+    { blocked_input_signature: null }, { blocked_input_signature: 'deleted' }, { blocked_job_id: 'other' }, { blocked_receipt_signature: 'b'.repeat(64) },
+    { automatic_recovery_pending: 1 }, { unresolved_issue_count: 0 }, { unresolved_issue_count: 2 }, { sealed_decision_count: 0 },
+    { created_at: '2026-10-01T00:45:00Z' }, { run_id: 'superseded' }]) assert.equal(dormantShotPipeline({ ...c, ...patch }, p, j, e), false);
+  for (const patch of [{ status: 'running' }, { shot_scheduler_version: 0 }, { stage: 'generate-videos' }, { active_job_id: 'active' },
+    { started_at: '2026-10-01T01:00:00Z' }, { run_id: 'new-run' }]) assert.equal(dormantShotPipeline(c, { ...p, ...patch }, j, e), false);
+  for (const patch of [{ status: 'queued' }, { status: 'running' }, { status: 'failed' }, { capability: 'video' }, { cost_micros: 1 },
+    { remote_task_id: 'paid-task' }, { target_id: 'other' }, { input_json: '{}' },
+    { input_json: JSON.stringify({ options: { pipelineOwner: { pipelineId: p.id, runId: p.run_id, shotNodeId: 'other' } } }) },
+    { finished_at: '2026-10-01T02:30:00Z' }, { output_json: JSON.stringify({ kind: 'text', text: 'new receipt' }) }]) assert.equal(dormantShotPipeline(c, p, { ...j, ...patch }, e), false);
+  for (const category of Object.keys(e)) assert.equal(dormantShotPipeline(c, p, j, { ...e, [category]: [{ id: 'live-or-uncollected' }] }), false);
+});
+test('retained appearance plans and mounted audits need exactly owned settled ancestor receipts rather than object-presence assumptions', () => {
+  const { c, p, j, e } = attentionCheckpoint(), prior = { ...j, id: 'proposal', status: 'succeeded', created_at: '2026-10-01T00:12:00Z',
+    finished_at: '2026-10-01T00:20:00Z', output_json: JSON.stringify({ kind: 'text', text: 'fixture original audit' }) };
+  const appearance = { ...c, appearance_type: 'object', appearance_plan_type: 'object', appearance_proposal_job_id: prior.id };
+  const mounted = { ...c, discovery_proposal_type: 'object', mounted_audit_job_id: prior.id };
+  for (const checkpoint of [appearance, mounted]) {
+    const proof = { ...e, attentionReceipts: [prior] };
+    assert.equal(dormantShotPipeline(checkpoint, p, j, proof), 'parent_attention_same_run_no_execution');
+    assert.equal(dormantShotPipeline(checkpoint, p, j, e), false);
+    assert.equal(dormantShotPipeline(checkpoint, p, j, { ...proof, attentionReceipts: [prior, prior] }), false);
+    for (const patch of [{ id: 'unknown' }, { status: 'running' }, { status: 'cancelled' }, { cost_micros: 1 }, { remote_task_id: 'submitted' },
+      { capability: 'video' }, { input_json: '{}' }, { target_id: 'other' }, { created_at: '2026-10-01T00:05:00Z' },
+      { finished_at: '2026-10-01T00:35:00Z' }, { output_json: '{"kind":"image"}' }]) {
+      assert.equal(dormantShotPipeline(checkpoint, p, j, { ...proof, attentionReceipts: [{ ...prior, ...patch }] }), false);
+    }
+  }
+  assert.equal(dormantShotPipeline({ ...appearance, appearance_plan_type: null }, p, j, { ...e, attentionReceipts: [prior] }), false);
+  assert.equal(dormantShotPipeline({ ...c, appearance_type: 'array' }, p, j, e), false);
+});
+test('isolated database attention classification retains global QC, media, execution and paid package blockers', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'starforge-attention-idle-fixture-')), tasks = join(directory, 'tasks'), database = join(directory, 'kernel.sqlite');
+  mkdirSync(tasks); const fixture = new DatabaseSync(database);
+  const { c, p, j } = attentionCheckpoint();
+  try {
+    fixture.exec(`CREATE TABLE jobs(id TEXT PRIMARY KEY,status TEXT,capability TEXT,target_type TEXT,target_id TEXT,input_json TEXT,cost_micros INTEGER,
+      output_json TEXT,error_json TEXT,remote_task_id TEXT,created_at TEXT,finished_at TEXT,attempt INTEGER DEFAULT 1);
+      CREATE TABLE episode_pipelines(id TEXT PRIMARY KEY,episode_id TEXT,run_id TEXT,status TEXT,stage TEXT,active_job_id TEXT,started_at TEXT,finished_at TEXT,updated_at TEXT,state_json TEXT);
+      CREATE TABLE episode_shot_pipelines(id TEXT PRIMARY KEY,parent_pipeline_id TEXT,episode_id TEXT,run_id TEXT,scope_shot_id TEXT,status TEXT,stage TEXT,active_job_id TEXT,created_at TEXT,updated_at TEXT,state_json TEXT,error_json TEXT);
+      CREATE TABLE durable_text_invocations(id TEXT,status TEXT,attempt INTEGER,owner_id TEXT,process_id INTEGER,process_token TEXT,lease_id TEXT,started_at INTEGER,heartbeat_at INTEGER,execution_deadline_at INTEGER,adapter_settled_at INTEGER,queue_deadline_at INTEGER,deadline_at INTEGER);
+      CREATE TABLE provider_account_leases(id TEXT,task_id TEXT,process_id INTEGER); CREATE TABLE jimeng_takeover_attempts(task_id TEXT,slot INTEGER,status TEXT);
+      CREATE TABLE keyframe_image_qc(asset_id TEXT,status TEXT); CREATE TABLE media_work_runs(id TEXT,status TEXT);`);
+    fixture.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)').run(j.id,j.status,j.capability,j.target_type,j.target_id,j.input_json,j.cost_micros,j.output_json,j.error_json,j.remote_task_id,j.created_at,j.finished_at);
+    fixture.prepare('INSERT INTO episode_pipelines VALUES(?,?,?,?,?,?,?,?,?,?)').run(p.id,p.episode_id,p.run_id,p.status,p.stage,p.active_job_id,p.started_at,p.finished_at,p.updated_at,JSON.stringify({ shotSchedulerVersion: 1 }));
+    const state = { activeAction: c.active_action, assetDiscovery: { input: { purpose: c.discovery_purpose } }, blockedInputSignature: c.blocked_input_signature,
+      blockedJobReceipt: { jobId: c.blocked_job_id, signature: c.blocked_receipt_signature },
+      recoveryIssues: { original: { status: 'needs_decision', code: c.error_code, runId: c.run_id, inputVersion: c.blocked_input_signature } } };
+    fixture.prepare('INSERT INTO episode_shot_pipelines VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(c.id,c.parent_pipeline_id,c.episode_id,c.run_id,c.scope_shot_id,c.status,c.stage,c.active_job_id,c.created_at,c.updated_at,JSON.stringify(state),JSON.stringify({ code: c.error_code }));
+    const plan = { database, tasks, baseRevision, previous: 'fixture-only' };
+    const parked = readIdleState(plan); assert.equal(parked.idle, true); assert.equal(parked.dormantShotPipelines.length, 1);
+    const activeFeed = await confirmIdleExecution(parked, async () => ({ ok: true, json: async () => ({ ok: true, lanes: [{ active: 1 }] }) })); assert.equal(activeFeed.idle, false);
+    const emptyFeed = await confirmIdleExecution(parked, async () => ({ ok: true, json: async () => ({ ok: true, lanes: [{ active: 0 }] }) })); assert.equal(emptyFeed.idle, true);
+    fixture.prepare("INSERT INTO keyframe_image_qc VALUES('qc','queued')").run(); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM keyframe_image_qc');
+    fixture.prepare("INSERT INTO media_work_runs VALUES('media','running')").run(); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM media_work_runs');
+    fixture.prepare("INSERT INTO provider_account_leases VALUES('lease',?,?)").run(j.id,process.pid); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM provider_account_leases');
+    fixture.exec("INSERT INTO jimeng_takeover_attempts VALUES('unknown-task',1,'reserved')"); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM jimeng_takeover_attempts');
+    fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify({ ...state, recoveryIssues: { original: { ...state.recoveryIssues.original, nextCheckAt: '2099-01-01T00:00:00Z' } } })); assert.equal(readIdleState(plan).idle, false);
+    fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify({ ...state, videoPromptTransportRetry: { attempts: 1 } })); assert.equal(readIdleState(plan).idle, false);
+    fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify(state));
+    fixture.prepare("INSERT INTO jobs VALUES('paid','failed','video','shot',?, '{}',100,'null','null','paid-task',?, ?,1)").run(c.scope_shot_id,j.created_at,j.finished_at);
+    writeFileSync(join(tasks, 'paid.json'), JSON.stringify({ id: 'paid', jobId: 'paid', state: 'cancelled', submissionAttempt: { fixture: true } }));
+    const paid = readIdleState(plan); assert.equal(paid.idle, false); assert.equal(paid.blocks.shotPipelines.length, 1); assert.equal(paid.dormantShotPipelines.length, 0);
+  } finally {
+    fixture.close(); assert.match(relative(resolve(tmpdir()), resolve(directory)), /^starforge-attention-idle-fixture-[^/\\]+$/u); rmSync(directory, { recursive: true, force: true });
+  }
 });
 test('historical metadata cannot clear actual global work and only a zero execution feed confirms its dormant qualification', async () => {
   const reason = dormantShotPipeline(historicalChild(), historicalParent(), undefined, noShotExecution()); assert(reason);
@@ -191,6 +300,65 @@ test('file-only claim race or exit timeout restores the API before releasing the
       resume: () => { assert.throws(() => competing.exec('INSERT INTO claims VALUES(3)'), /locked/); } }), /exit/);
     competing.exec('INSERT INTO claims VALUES(4)');
   } finally { connection.close(); competing.close(); f.cleanup(); }
+});
+function frozenDatabaseFixture() {
+  const f = fixture(), database = join(f.directory, 'kernel.sqlite'), tasks = join(f.directory, 'tasks'); mkdirSync(tasks);
+  const connection = new DatabaseSync(database);
+  connection.exec(`CREATE TABLE jobs(id TEXT PRIMARY KEY,status TEXT,capability TEXT,target_type TEXT,target_id TEXT,input_json TEXT,cost_micros INTEGER,
+    output_json TEXT,error_json TEXT,remote_task_id TEXT,created_at TEXT,finished_at TEXT,attempt INTEGER DEFAULT 1);
+    CREATE TABLE episode_pipelines(id TEXT PRIMARY KEY,episode_id TEXT,run_id TEXT,status TEXT,stage TEXT,active_job_id TEXT,started_at TEXT,finished_at TEXT,updated_at TEXT,state_json TEXT);
+    CREATE TABLE episode_shot_pipelines(id TEXT PRIMARY KEY,parent_pipeline_id TEXT,episode_id TEXT,run_id TEXT,scope_shot_id TEXT,status TEXT,stage TEXT,active_job_id TEXT,created_at TEXT,updated_at TEXT,state_json TEXT,error_json TEXT);
+    CREATE TABLE durable_text_invocations(id TEXT,status TEXT,attempt INTEGER,owner_id TEXT,process_id INTEGER,process_token TEXT,lease_id TEXT,started_at INTEGER,heartbeat_at INTEGER,execution_deadline_at INTEGER,adapter_settled_at INTEGER,queue_deadline_at INTEGER,deadline_at INTEGER);
+    CREATE TABLE provider_account_leases(id TEXT,task_id TEXT,process_id INTEGER); CREATE TABLE jimeng_takeover_attempts(task_id TEXT,slot INTEGER,status TEXT);
+    CREATE TABLE keyframe_image_qc(asset_id TEXT,status TEXT); CREATE TABLE media_work_runs(id TEXT,status TEXT);
+    CREATE TABLE manual_choices(id TEXT,selected TEXT); INSERT INTO manual_choices VALUES('original','first');
+    CREATE TABLE automation_runtime_events(id TEXT,observation INTEGER); INSERT INTO automation_runtime_events VALUES('observe',1);`);
+  const plan = { database, tasks, backup: f.directory, baseRevision, previous: 'fixture-only' }, preflight = join(f.directory, 'preflight.json');
+  writeFileSync(preflight, JSON.stringify(snapshot(plan)), { flag: 'wx' });
+  return { ...f, connection, plan, preflight, cleanup: () => { connection.close(); f.cleanup(); } };
+}
+test('the frozen complete baseline preserves latest finished human choices and observations without overwriting the earlier evidence', async () => {
+  const f = frozenDatabaseFixture(); let frozen, stopped = false;
+  try {
+    const original = readFileSync(f.preflight), old = JSON.parse(original);
+    f.connection.exec("UPDATE manual_choices SET selected='latest-human-choice'; UPDATE automation_runtime_events SET observation=2");
+    assert.throws(() => captureFencedBaseline(f.plan, f.preflight, f.connection), /active final BEGIN IMMEDIATE/);
+    f.connection.exec('BEGIN IMMEDIATE'); assert.throws(() => captureFencedBaseline(f.plan, f.preflight, f.connection), /active final BEGIN IMMEDIATE/); f.connection.exec('ROLLBACK');
+    let fullScans = 0, classifications = 0;
+    await withFinalStopFence(f.plan.database, { prepare: writer => {
+      frozen = captureFencedBaseline(f.plan, f.preflight, writer, { readIdle: plan => { classifications++; return readIdleState(plan); }, takeSnapshot: plan => { fullScans++; return snapshot(plan); } });
+      assert.throws(() => captureFencedBaseline(f.plan, f.preflight, writer), /Never replay/);
+    }, check: writer => verifyFencedBaseline(f.plan, frozen, writer), stop: () => { stopped = true; }, exited: () => stopped });
+    assert.equal(fullScans, 1); assert.equal(classifications, 1);
+    assert(stopped); assert(readFileSync(f.preflight).equals(original)); assert.equal(frozen.file, f.preflight + '.fenced-snapshot.json');
+    assert.equal(digest(readFileSync(frozen.file)), frozen.sha256); assert.notDeepEqual(frozen.value.fingerprints.manual_choices, old.fingerprints.manual_choices);
+    assert.notDeepEqual(frozen.value.fingerprints.automation_runtime_events, old.fingerprints.automation_runtime_events); verifySnapshot(frozen.value, snapshot(f.plan));
+    f.connection.exec("UPDATE manual_choices SET selected='changed-after-frozen-proof'"); assert.throws(() => verifySnapshot(frozen.value, snapshot(f.plan)), /Business data changed: manual_choices/);
+  } finally { f.cleanup(); }
+});
+test('new real jobs or payment collection before the final frozen capture resume instead of rebasing busy work', async () => {
+  const f = frozenDatabaseFixture(); let stopped = 0, resumed = 0;
+  const rejected = () => withFinalStopFence(f.plan.database, { check: writer => captureFencedBaseline(f.plan, f.preflight, writer), stop: () => stopped++, exited: () => true, resume: () => resumed++ });
+  try {
+    f.connection.exec("INSERT INTO jobs(id,status,capability,target_type,target_id,input_json,cost_micros) VALUES('job_live','queued','text','shot','shot','{}',0)");
+    await assert.rejects(rejected(), /New work before fenced baseline/); assert.equal(f.connection.prepare('SELECT COUNT(*) n FROM jobs').get().n, 1);
+    f.connection.exec('DELETE FROM jobs');
+    writeFileSync(join(f.plan.tasks, 'paid.json'), JSON.stringify({ id: 'paid', jobId: 'paid', state: 'awaiting_collection', submissionAttempt: { fixture: true } }));
+    await assert.rejects(rejected(), /New work before fenced baseline/); assert.equal(stopped, 0); assert.equal(resumed, 2);
+    assert.throws(() => readFileSync(f.preflight + '.fenced-snapshot.json'), /ENOENT/);
+  } finally { f.cleanup(); }
+});
+test('original task bytes changing after the frozen capture invalidate the complete baseline and resume', async () => {
+  const f = frozenDatabaseFixture(), task = join(f.plan.tasks, 'original.json'); let captures = 0, stopped = 0, resumed = false;
+  writeFileSync(task, JSON.stringify({ id: 'original', state: 'cancelled', originalSelection: 'preserved' }));
+  try {
+    await assert.rejects(withFinalStopFence(f.plan.database, {
+      check: writer => captureFencedBaseline(f.plan, f.preflight, writer, { takeSnapshot: plan => {
+        const value = snapshot(plan); if (++captures === 1) writeFileSync(task, JSON.stringify({ id: 'original', state: 'cancelled', originalSelection: 'changed-after-freeze' })); return value;
+      } }), stop: () => stopped++, exited: () => true, resume: () => { resumed = true; },
+    }), /Original browser task bytes changed/);
+    assert.equal(stopped, 0); assert(resumed); assert.throws(() => readFileSync(f.preflight + '.fenced-snapshot.json'), /ENOENT/);
+  } finally { f.cleanup(); }
 });
 test('two distinct recent natural idle checks are required and last-minute activity vetoes maintenance', () => {
   const now = Date.now(), first = { idle: true, at: new Date(now - 3500).toISOString(), baseRevision, previous: plan().previous }, second = { ...first, at: new Date(now).toISOString() };

@@ -51,6 +51,7 @@ function RestoreMissingCurrent {
   return $true
 }
 function StopHost([string]$snapshot) {
+  $script:lastFencedSnapshot=$null
   $receipt=$snapshot+'.api-exit.json'
   try {$stop=Guard 'stop-verified-host' $snapshot}finally{
     # The same native handle writes this durable receipt before returning. A
@@ -63,6 +64,12 @@ function StopHost([string]$snapshot) {
   }
   if(!$stop.stopped){if($stop.busy -and $stop.resumed){return $false};throw 'Final API stop has no outcome proof'}
   $script:maintenanceStarted=$true
+  if($stop.fencedSnapshot){
+    $expectedFrozen=[IO.Path]::GetFullPath($snapshot+'.fenced-snapshot.json')
+    if([IO.Path]::GetFullPath([string]$stop.fencedSnapshot) -ne $expectedFrozen -or $stop.fencedSnapshotSha256 -notmatch '^[a-f0-9]{64}$'){throw 'Frozen baseline identity changed'}
+    if(!(Test-Path -LiteralPath $expectedFrozen) -or (FileSha256 $expectedFrozen) -ne $stop.fencedSnapshotSha256){throw 'Frozen baseline bytes changed'}
+    $script:lastFencedSnapshot=$expectedFrozen
+  }elseif(!$stop.alreadyExited){throw 'Verified API stop did not provide its frozen baseline'}
   $deadline=[DateTime]::UtcNow.AddSeconds(30)
   while(Get-NetTCPConnection -State Listen -LocalPort 8788 -ErrorAction SilentlyContinue) {
     if([DateTime]::UtcNow -gt $deadline){throw 'Verified API host did not stop'}
@@ -117,7 +124,8 @@ try {
       Guard 'restore-env' | Out-Null; $environmentChanged=$false
       Start-Sleep -Seconds 10; continue
     }
-    Copy-Item -LiteralPath $attemptSnapshot -Destination $before
+    if(!$script:lastFencedSnapshot){throw 'Initial publication requires its verified frozen baseline'}
+    Copy-Item -LiteralPath $script:lastFencedSnapshot -Destination $before
     break
   }while($true)
   # A last-moment admission must be detected before any pointer change. Its

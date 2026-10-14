@@ -17,7 +17,7 @@ const root = resolve(import.meta.dirname, "..");
 const names = ["asset-design", "asset-continuity", "asset-unrelated-edit", "asset-continuity-rejected",
   "shot-narrative", "shot-keyframe", "shot-video", "asset-route", "shot-route", "keyframe-changed-no-followup", "keyframe-leave-no-followup",
   "keyframe-prepare-read-changed", "keyframe-prepare-read-leave", "contract-save", "contract-route", "contract-image-limit-save", "contract-image-limit-route", "episode-save", "episode-route",
-  "episode-shot-save", "episode-shot-close", "episode-content-refresh", "provider-save", "provider-secret-save", "provider-secret-superseded", "provider-route",
+  "episode-shot-save", "episode-shot-close", "episode-content-refresh", "episode-content-reopen", "episode-content-null-reopen", "provider-save", "provider-secret-save", "provider-secret-superseded", "provider-route",
   "refhost-save", "refhost-probe-changed", "refhost-probe-leave"];
 const keyframes = suffix => ["左上", "右上", "左下", "右下"].map(x => `${x}：控制台指示灯${suffix}。`).join("\n");
 const hash = value => createHash("sha256").update(value).digest("hex");
@@ -52,7 +52,7 @@ if (arg("--child")) {
       const episode = createEpisode({ dramaId: drama.id, code: "TEST", title: name, synopsis: "初始梗概", sourceScript: "初始剧本原文" });
       const shot = createShot({ episodeId: episode.id, code: "SH001", title: name, prompt: "控制台指示灯熄灭。",
         keyframePrompt: keyframes("熄灭"), videoPrompt: "固定机位，控制台指示灯由暗转亮。" });
-      if (name === "episode-content-refresh") {
+      if (["episode-content-refresh", "episode-content-reopen"].includes(name)) {
         // Persisted display fixture only: no active job, provider lease or
         // generation; all automation remains disabled throughout acceptance.
         const at = new Date().toISOString();
@@ -112,7 +112,7 @@ if (arg("--child")) {
       return { shots: scoped("shots", name.startsWith("shot-") || name.startsWith("keyframe-") || name.startsWith("episode-shot-"), fixture.shotId),
         items: scoped("asset_items", name.startsWith("asset-"), fixture.itemId),
         dramas: scoped("dramas", name.startsWith("contract-"), fixture.dramaId),
-        episodes: scoped("episodes", ["episode-save", "episode-route", "episode-content-refresh"].includes(name), fixture.episodeId),
+        episodes: scoped("episodes", ["episode-save", "episode-route"].includes(name) || name.startsWith("episode-content-"), fixture.episodeId),
         profiles: scoped("provider_profiles", name.startsWith("provider-"), fixture.profileId),
         settings: name.startsWith("refhost-") ? rowsHash("app_settings", "WHERE key<>?", ["reference-host"]) : rowsHash("app_settings") };
     };
@@ -128,7 +128,7 @@ if (arg("--child")) {
       const allowed = new Set(), plans = [], gates = [], caseCommands = [], pageReads = [];
       const base = name.startsWith("asset-") ? `/api/asset-items/${fixture.itemId}` : name.startsWith("contract-") ? `/api/dramas/${fixture.dramaId}`
         : name.startsWith("provider-") ? `/api/profiles/${fixture.profileId}` : name.startsWith("refhost-") ? "/api/reference-host"
-        : ["episode-save", "episode-route", "episode-content-refresh"].includes(name) ? `/api/episodes/${fixture.episodeId}` : `/api/shots/${fixture.shotId}`;
+        : ["episode-save", "episode-route"].includes(name) || name.startsWith("episode-content-") ? `/api/episodes/${fixture.episodeId}` : `/api/shots/${fixture.shotId}`;
       const path = suffix => base + suffix;
       const wait = async (condition, label) => { const start = Date.now(); while (!await condition()) { assert.ok(Date.now() - start < 15000, label); await delay(25); } };
       page.on("pageerror", error => errors.push({ name, error: error.message }));
@@ -182,6 +182,12 @@ if (arg("--child")) {
         else if (kind === "drama") await button("编辑基本信息与生产设置").waitFor();
         else if (kind === "episode") await page.getByRole("heading", { name: "本集内容", exact: true }).waitFor();
         else await page.locator(`[data-profile-id="${target.profileId}"]`).waitFor();
+        // More than one real running display fixture expands the task center
+        // over some page controls. Use its actual user-facing collapse action.
+        const taskCenter = page.locator(".job-running-pill");
+        await taskCenter.waitFor();
+        if (await taskCenter.getAttribute("aria-expanded") === "true") await taskCenter.click();
+        assert.equal(await taskCenter.getAttribute("aria-expanded"), "false");
       };
       const noGeneration = () => assert.equal(db.prepare("SELECT COUNT(*) n FROM jobs").get().n, 0);
       try {
@@ -375,27 +381,58 @@ if (arg("--child")) {
       await c.page.locator(".episode-pipeline-card.is-running").waitFor();
       const bodies = () => c.pageReads.filter(read => read.path === c.path(""));
       const statuses = () => c.pageReads.filter(read => read.path === c.path("/pipeline"));
-      assert.equal(bodies().length, 1, "Initial full episode read primes the ordinary cache");
-      const initialRead = bodies()[0].at;
+      await c.wait(() => bodies().length === 2, "First pipeline status confirms a fresh body before tracking versions");
+      const initialRead = bodies().at(-1).at;
       assert(Date.now() - initialRead < 2000, "Remote content edit must occur inside the existing 4-second cache window");
       c.allow("PATCH");
       await c.send("PATCH", "", { sourceScript: "另一个窗口在缓存期限内保存的新剧本" });
       await c.page.getByText("另一个窗口在缓存期限内保存的新剧本", { exact: true }).waitFor();
-      assert.equal(bodies().length, 2, "New contentVersion must produce a fresh real body GET");
-      assert(bodies()[1].at - initialRead < 4000, "Fresh body must arrive before the original cached receipt expires");
+      assert.equal(bodies().length, 3, "New contentVersion must produce a fresh real body GET");
+      assert(bodies()[2].at - initialRead < 4000, "Fresh body must arrive before the original cached receipt expires");
 
       const card = c.page.getByRole("heading", { name: "本集内容", exact: true }).locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' card ')][1]");
       await card.getByRole("button", { name: "编辑", exact: true }).click();
       const draft = c.page.getByRole("textbox", { name: "本集最新内容", exact: true });
       await draft.fill("本地正在输入的新草稿");
       await c.send("PATCH", "", { sourceScript: "后台再次保存的新剧本" });
-      await c.wait(() => bodies().length === 3, "Second real content change reloads the body");
+      await c.wait(() => bodies().length === 4, "Second real content change reloads the body");
       await delay(100); assert.equal(await draft.inputValue(), "本地正在输入的新草稿", "Fresh read cannot overwrite the local dirty script");
       assert.equal((await c.read()).episode.sourceScript, "后台再次保存的新剧本");
       const statusCount = statuses().length;
       await c.wait(() => statuses().length >= statusCount + 2, "Unchanged version still polls execution status");
-      assert.equal(bodies().length, 3, "Same-version heartbeats must not keep rereading the body");
+      assert.equal(bodies().length, 4, "Same-version heartbeats must not keep rereading the body");
       assert.equal(c.caseCommands.length, 2); c.noGeneration();
+    });
+    for (const hasPipeline of [true, false]) await runCase(`episode-content-${hasPipeline ? "reopen" : "null-reopen"}`, async c => {
+      const bodies = () => c.pageReads.filter(read => read.path === c.path(""));
+      const statuses = () => c.pageReads.filter(read => read.path === c.path("/pipeline"));
+      await c.wait(() => bodies().length === 2, "Initial status, including null, must confirm a fresh body");
+      await delay(100); const cachedAt = bodies().at(-1).at;
+      await c.page.evaluate(() => { location.hash = "#/profiles"; });
+      await c.page.getByRole("heading", { name: "供应商组合", exact: true }).waitFor();
+      c.allow("PATCH"); await c.send("PATCH", "", { sourceScript: "离页期间远端已更新的剧本", synopsis: "远端新梗概" });
+      assert(Date.now() - cachedAt < 2000, "Remote edit and reopen must occur inside the ordinary body cache window");
+      c.hold("GET", "", "first-fresh-reopen");
+      await c.page.evaluate(id => { location.hash = `#/episode/${id}`; }, c.fixture.episodeId);
+      await c.committed("first-fresh-reopen");
+      assert.equal(bodies().length, 3, "Reopened status must request fresh content even though the first body was cached");
+      assert(bodies().at(-1).at - cachedAt < 4000, "The old cached body must still be valid when fresh confirmation starts");
+      const card = c.page.getByRole("heading", { name: "本集内容", exact: true }).locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' card ')][1]");
+      await card.getByRole("button", { name: "编辑", exact: true }).click();
+      const draft = c.page.getByRole("textbox", { name: "本集最新内容", exact: true }); await draft.fill("重开后正在输入的本地草稿");
+      const statusCount = statuses().length;
+      await c.wait(() => statuses().length > statusCount, "A slow first confirmation shares the next same-version status poll");
+      assert.equal(bodies().length, 3, "Same-version polling must not repeatedly abort and restart a slow body read");
+      await c.release("first-fresh-reopen");
+      await c.wait(async () => await c.page.getByRole("textbox", { name: "剧情梗概", exact: true }).inputValue() === "远端新梗概", "Fresh server snapshot reaches the editor");
+      assert.equal(await draft.inputValue(), "重开后正在输入的本地草稿", "Fresh initial confirmation preserves local typing");
+      await card.getByRole("button", { name: "取消", exact: true }).click();
+      await c.page.getByText("离页期间远端已更新的剧本", { exact: true }).waitFor();
+      if (hasPipeline) {
+        const confirmedStatuses = statuses().length;
+        await c.wait(() => statuses().length >= confirmedStatuses + 2, "Confirmed unchanged pipeline continues status-only heartbeats");
+      } else await delay(250);
+      assert.equal(bodies().length, 3); assert.equal(c.caseCommands.length, 1); c.noGeneration();
     });
     for (const close of [false, true]) await runCase(`episode-shot-${close ? "close" : "save"}`, async c => {
       await c.button("展开详情").click();
