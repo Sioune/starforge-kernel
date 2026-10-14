@@ -155,3 +155,24 @@ test("已占用租约保持工作位，快照后新租约也阻止启动", async
   await pump.drain();
   assert.equal(started.includes(a.id), false);
 });
+
+test("增量发现忽略历史终态；真正开始前仍完整新鲜核对工作位租约", async () => {
+  const historic = await task("A"), candidate = await task("A");
+  api.updateJimengBrowserTask(historic.id, { state: "completed" });
+  let discoveryReads = 0, freshReads = 0, candidateReads = 0;
+  const liveLease = { owner: "other-current-owner", token: "fixture", acquiredAt: new Date().toISOString(),
+    heartbeatAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+  const pump = createJimengTakeoverPump({ workers,
+    list: (fresh, predicate) => {
+      if (fresh) freshReads++; else discoveryReads++;
+      const rows = [api.getJimengBrowserTask(candidate.id)!, { ...api.getJimengBrowserTask(historic.id)!,
+        ...(fresh ? { automation: { ...historic.automation, lease: liveLease } } : {}) }];
+      return rows.filter(row => !predicate || predicate(row));
+    }, get: id => { candidateReads++; return api.getJimengBrowserTask(id); }, assign: api.assignJimengWorkerSlot,
+    start: async () => { assert.fail("另一个任务的新鲜租约必须阻止启动，不采用发现缓存授权"); }, onError: error => { throw error; } });
+  pump.pump(); await pump.drain();
+  assert.equal(discoveryReads, 1); assert.equal(freshReads, 1); assert.equal(candidateReads, 1);
+  api.updateJimengBrowserTask(candidate.id, { state: "completed" });
+  pump.pump(); await pump.drain();
+  assert.equal(discoveryReads, 2); assert.equal(freshReads, 1, "没有可执行任务时不全量重读历史任务包");
+});

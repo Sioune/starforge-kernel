@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mountedPropIntroductionApproved } from "../assets/mounted-story-evidence.ts";
 import { existsSync } from "node:fs";
-import { fromJson, get, newId, nowIso, run, toJson, withReadContext, requestMemo } from "../db.ts";
+import { all, fromJson, get, newId, nowIso, run, toJson, withReadContext, requestMemo } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { getAssetItem, listAssetItems, referencingShots } from "../assets/asset-items.ts";
 import { listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
@@ -166,13 +166,22 @@ function propStateNeeds(shot: Shot, name: string, draft?: { imagePrompt?: string
   return { fall, groundedFirst };
 }
 
+/** Continuity needs entity names and registered aliases, not the library's long
+ * generation prompts, image history or review metadata. Keep the same catalog
+ * membership and fresh input-version invalidation with a narrow projection. */
+function propContinuityCatalog(dramaId: string) {
+  return requestMemo(`prop-continuity-catalog:${dramaId}`, () => all<{ id: string; entity_name: string; status: string; spec_json: string }>(
+    "SELECT id,entity_name,status,spec_json FROM asset_items WHERE drama_id=? AND kind='prop' AND status<>'archived' ORDER BY category,entity_name,variant,seq", dramaId)
+    .map(item => ({ id: item.id, entityName: item.entity_name, status: item.status, specJson: item.spec_json })));
+}
+
 /** Only the checkpoint's finding reasons, not the UI's downstream editing plan, are
  * cached. Return the actual prior image whose observations can change those reasons. */
 export function propCheckpointEvidenceSource(shotId: string): { catalogDramaId?: string; previousShotId?: string } {
   if (propContinuityApproval(shotId).approved) return {};
   const shot = getShot(shotId), episode = shot && getEpisode(shot.episodeId);
   if (!shot || !episode) return {};
-  const needsEvidence = listAssetItems({ dramaId: episode.dramaId, kind: "prop" }).some(item => {
+  const needsEvidence = propContinuityCatalog(episode.dramaId).some(item => {
     const name = item.entityName.trim();
     if (item.status === "archived" || name.length < 2) return false;
     const needs = propStateNeeds(shot, name, undefined, [...readAssetContinuity(item.specJson).aliases, ...localSceneAliases(shot.id, item.id)]);
@@ -192,7 +201,7 @@ function inspectPropContinuityRead(shotId: string, draft?: { imagePrompt?: strin
   const shots = listShots(episode.id);
   const index = shots.findIndex((candidate) => candidate.id === shot.id);
   const adjacent = index > 0 ? shots[index - 1] : undefined;
-  const items = listAssetItems({ dramaId: episode.dramaId, kind: "prop" }).filter(item => item.status !== "archived");
+  const items = propContinuityCatalog(episode.dramaId);
   const names = [...new Set([...items
     .map((item) => item.entityName.trim()), ...additionalPropNames.map(name => name.trim())].filter((name) => name.length >= 2))];
   const results: PropContinuityFinding[] = [];

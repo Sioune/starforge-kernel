@@ -120,4 +120,40 @@ test("跨镜前镜查询按集镜顺序读取，资产候选历史无需扫描�
   const assetPlan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN SELECT id,path FROM assets WHERE asset_item_id=? ORDER BY created_at DESC").all("fixture"));
   assert.ok(assetPlan.includes("idx_assets_item_history"), assetPlan);
   assert.ok(!assetPlan.includes("USE TEMP B-TREE"), assetPlan);
+  const pathPlan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN SELECT sha256 FROM assets WHERE path=? ORDER BY created_at DESC LIMIT 1").all("fixture.png"));
+  assert.ok(pathPlan.includes("idx_assets_path_history"), pathPlan); assert.ok(!pathPlan.includes("USE TEMP B-TREE"), pathPlan);
+  const pendingPlan = JSON.stringify(db.prepare("EXPLAIN QUERY PLAN SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND status IN ('queued','running') LIMIT 1").all(shot.id));
+  assert.ok(pendingPlan.includes("idx_jobs_target_pending"), pendingPlan);
+});
+
+test("单集签名分块期间的人工暂停保留原镜头和预算，不由预热快照唤醒", async () => {
+  const { setImmediate } = await import("node:timers/promises");
+  const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
+  const { startEpisodePipeline, getEpisodePipeline, reconcileAutomaticShotContinuationsBatch } = await import("../pipeline/episode-pipeline.ts");
+  seedProfilesIfEmpty();
+  const isolatedDrama = createDrama({ title: "分块核对取消保护" });
+  const isolatedEpisode = createEpisode({ dramaId: isolatedDrama.id, code: "E01", title: "分块核对" });
+  const isolatedShot = createShot({ episodeId: isolatedEpisode.id, code: "SH001", title: "原镜头", prompt: "静态空景" });
+  const parent = startEpisodePipeline(isolatedEpisode.id, { executionMode: "end-to-end", runScope: "production" })!;
+  getEpisodePipeline(isolatedEpisode.id, true);
+  const child = { id: "spip_chunked_signature_hold" };
+  const owner = get<{ run_id: string; config_json: string }>("SELECT run_id,config_json FROM episode_pipelines WHERE id=?", parent.id)!;
+  const created = new Date().toISOString();
+  run("INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,episode_id,scope_shot_id,run_id,status,stage,config_json,state_json,progress,message,created_at,updated_at) VALUES(?,?,?,?,?,'attention','generate-keyframes',?,'{}',0,'原输入等待',?,?)",
+    child.id, parent.id, isolatedEpisode.id, isolatedShot.id, owner.run_id, owner.config_json, created, created);
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=? WHERE id=?", JSON.stringify({ shotSchedulerVersion: 1 }), parent.id);
+  const preserved = JSON.stringify({ blockedInputSignature: "original-fixture-hold", retryAttempts: { original: 3 }, keyframeRounds: {} });
+  run("UPDATE episode_shot_pipelines SET status='attention',stage='generate-keyframes',state_json=? WHERE id=?", preserved, child.id);
+  const jobs = get<{ n: number }>("SELECT count(*) n FROM jobs")!.n;
+  let targetYields = 0;
+  await reconcileAutomaticShotContinuationsBatch(async () => {
+    await setImmediate();
+    if (get<{ status: string }>("SELECT status FROM episode_pipelines WHERE id=?", parent.id)?.status === "attention" && ++targetYields === 2)
+      run("UPDATE episode_pipelines SET status='paused' WHERE id=?", parent.id);
+  });
+  assert.ok(targetYields >= 2, "签名发现必须有单镜让出点");
+  assert.equal(get<{ status: string }>("SELECT status FROM episode_pipelines WHERE id=?", parent.id)!.status, "paused");
+  const held = get<{ status: string; state_json: string }>("SELECT status,state_json FROM episode_shot_pipelines WHERE id=?", child.id)!;
+  assert.equal(held.status, "attention"); assert.equal(held.state_json, preserved);
+  assert.equal(get<{ n: number }>("SELECT count(*) n FROM jobs")!.n, jobs);
 });

@@ -9,6 +9,7 @@ import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:http';
 import { performance } from 'node:perf_hooks';
+import { createHash } from 'node:crypto';
 
 const arg = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
 const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -42,6 +43,13 @@ if (process.argv.includes('--child')) {
   const { inspectPropContinuity } = await imp('src/shots/prop-continuity.ts');
   const { performanceSnapshot } = await imp('src/performance/metrics.ts');
   const originalJobs = db.prepare('SELECT COUNT(*) n FROM jobs').get().n;
+  const businessHashes = () => Object.fromEntries(db.prepare("SELECT name,sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all()
+    .filter(row => !/revision|cache/iu.test(row.name)).map(row => {
+      const primary = db.prepare(`PRAGMA table_info("${row.name}")`).all().filter(column => column.pk).sort((a,b)=>a.pk-b.pk).map(column => `"${column.name}"`);
+      const order = primary.length ? primary.join(',') : 'rowid';
+      return [row.name, createHash('sha256').update(JSON.stringify(db.prepare(`SELECT * FROM "${row.name}" ORDER BY ${order}`).all())).digest('hex')];
+    }));
+  const hashesBefore = process.argv.includes('--assert-business-unchanged') ? businessHashes() : undefined;
   const beforePipelines = db.prepare("SELECT episode_id,status FROM episode_pipelines WHERE status='running'").all();
   const results = [];
   const server = createServer((req, res) => {
@@ -51,20 +59,25 @@ if (process.argv.includes('--child')) {
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   process.send?.({ ready: true, port: server.address().port });
   await delay(300);
-  for (let i = 0; i < 4; i++) {
+  const rounds = Math.max(1, Math.min(20, Number(arg('--rounds') ?? 4)));
+  const gapMs = Math.max(0, Math.min(10_000, Number(arg('--gap-ms') ?? 250)));
+  for (let i = 0; i < rounds; i++) {
     const start = performance.now();
     tickVideoPromptAudits(); await tickEpisodePipelines('http://diagnostic.invalid');
     while (getPipelineExecutionSnapshot().lanes.some(lane => lane.active)) await delay(5);
     results.push(+(performance.now() - start).toFixed(2));
-    await delay(250);
+    await delay(gapMs);
   }
   const target = db.prepare("SELECT s.id FROM shots s JOIN episodes e ON e.id=s.episode_id JOIN dramas d ON d.id=e.drama_id WHERE d.title=? AND e.code=? AND s.code=?").get('凤阙九死','E03','SH006');
   const start = performance.now(); const findings = target ? inspectPropContinuity(target.id) : [];
   const propMs = performance.now() - start;
   const jobDelta = db.prepare('SELECT COUNT(*) n FROM jobs').get().n - originalJobs;
   assert.equal(jobDelta, 0, 'diagnostic must not create production-like paid jobs');
+  const hashesAfter = hashesBefore ? businessHashes() : undefined;
+  const changedBusinessTables = hashesBefore ? Object.keys(hashesBefore).filter(table => hashesAfter[table] !== hashesBefore[table]) : [];
+  if (hashesBefore) assert.deepEqual(changedBusinessTables, [], 'passive isolated replay must preserve every original business row');
   process.send?.({ done: true, results, beforePipelines, propMs, propFindings: findings.length,
-    rejectedCalls, jobDelta, performance: performanceSnapshot() });
+    rejectedCalls, jobDelta, businessUnchangedVerified: Boolean(hashesBefore), changedBusinessTables, performance: performanceSnapshot() });
   await new Promise(r => server.close(r)); db.close();
 } else {
   assert.ok(arg('--db'), 'Explicit --db is required');
@@ -76,7 +89,13 @@ if (process.argv.includes('--child')) {
   const report = { at: new Date().toISOString(), work, sourceReadOnly: true, externalCallsStubbed: true, measurements: [] };
   for (const [label, root] of roots) {
     const data = join(work, label); mkdirSync(data); copyFileSync(join(work, 'snapshot.sqlite'), join(data, 'kernel.sqlite'));
-    const child = fork(import.meta.filename, ['--child', '--data', data, '--root', root], { silent: true, windowsHide: true });
+    const child = fork(import.meta.filename, ['--child', '--data', data, '--root', root,
+      '--rounds', arg('--rounds') ?? '4', '--gap-ms', arg('--gap-ms') ?? '250',
+      ...(process.argv.includes('--assert-business-unchanged') ? ['--assert-business-unchanged'] : [])], {
+      silent: true, windowsHide: true,
+      ...(process.argv.includes('--profile') ? { execArgv: [...process.execArgv,
+        '--cpu-prof', `--cpu-prof-dir=${work}`, `--cpu-prof-name=${label}.cpuprofile`] } : {}),
+    });
     let done = false, port, stats, errors = '';
     child.stderr.on('data', chunk => { errors += chunk; });
     const ready = new Promise((resolveReady, reject) => {

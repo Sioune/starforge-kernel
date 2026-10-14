@@ -4,7 +4,7 @@ import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
 import { pipelineAttentionNotices, readAttentionAcknowledgements, PIPELINE_ATTENTION_ACK_KEY } from "./pipeline-attention.ts";
 import {PipelineMessage} from "./pipeline-message.tsx";
 import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
-import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask, type ShotNav } from "./api.ts";
+import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTaskSummary, type ShotNav } from "./api.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode, type AutomationMode } from "../../src/shared/automation-mode.ts";
 import { ProjectWriteFence } from "./project-write-fence.ts";
@@ -137,9 +137,9 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   const [completedAssemblyRenders, setCompletedAssemblyRenders] = useState<AssemblyRenderFeedItem[]>([]);
   const [activeSubtitleTracks, setActiveSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
   const [completedSubtitleTracks, setCompletedSubtitleTracks] = useState<AssemblySubtitleFeedItem[]>([]);
-  const [activeDistributionTasks, setActiveDistributionTasks] = useState<DistributionTask[]>([]);
+  const [activeDistributionTasks, setActiveDistributionTasks] = useState<DistributionTaskSummary[]>([]);
   const [pipelineWork, setPipelineWork] = useState<PipelineExecutionItem[]>([]);
-  const [completedDistributionTasks, setCompletedDistributionTasks] = useState<DistributionTask[]>([]);
+  const [completedDistributionTasks, setCompletedDistributionTasks] = useState<DistributionTaskSummary[]>([]);
   const [activePanelOpen, setActivePanelOpen] = useState(false);
   const [taskCenterTab, setTaskCenterTab] = useState<"active" | "completed">("completed");
   const [cancellingJobIds, setCancellingJobIds] = useState<Set<string>>(() => new Set());
@@ -348,7 +348,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
             setCompletedSubtitleTracks(nextCompletedTracks);
           }
           }),
-          api.distributionTasks(undefined, undefined, options).then(distributionResult => {
+          api.distributionTaskFeed(options).then(distributionResult => {
           if (stopped) return;
           const tasks = distributionResult.tasks;
           const activeStatuses = new Set(["awaiting_manual_publish", "queued_prepare", "preparing", "awaiting_confirmation", "queued_publish", "publishing", "queued_reconcile", "reconciling", "platform_reviewing", "platform_scheduled", "rejected", "needs_revision"]);
@@ -671,8 +671,8 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
                       <span className="job-task-id" title={task.id}>任务编号 {task.id}</span>
                       <span>字幕成片</span>
                       <span>{task.platform === "bilibili"
-                        ? task.cover?.valid && task.coverLandscape?.valid ? "4:3 + 16:9 双封面已绑定" : "双封面待处理"
-                        : task.cover?.valid ? "3:4 封面已绑定" : "封面待处理"}</span>
+                        ? task.coverBound && task.coverLandscapeBound ? "双封面已绑定，详情中复核" : "双封面待处理"
+                        : task.coverBound ? "封面已绑定，详情中复核" : "封面待处理"}</span>
                       {distributionTaskProgress(task) !== null && <span>进度 {Math.round(distributionTaskProgress(task)! * 100)}%</span>}
                     </div>
                   </div>

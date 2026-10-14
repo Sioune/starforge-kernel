@@ -22,6 +22,7 @@ import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-rende
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
 import { assertMediaWorkCurrent } from "../runtime/media-work.ts";
 import { ensureSpeechAlignment, queueSpeechAlignment, retainSpeechAlignmentForCharacterUpdate, speechAlignmentStatus, subtitleCuesHash } from "./speech-alignment.ts";
+import { assemblyStatusMemo, withAssemblyStatusReads } from "./status-read-context.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblySubtitleCueKind = "dialogue" | "narration" | "character";
@@ -494,6 +495,7 @@ function subtitleAss(assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: 
 /** Effective burn inputs only: progress, timestamps, cue IDs and saving identical
  * text must not purchase another automatic retry budget. No sidecars are written. */
 export function assemblySubtitleFeatureInputVersion(assemblyId: string, sourceRenderId?: string): string | undefined {
+  return assemblyStatusMemo(`subtitle-feature:${assemblyId}:${sourceRenderId ?? "current"}`, () => {
   const assembly = get<AssemblyRow & { fps: number }>("SELECT * FROM assemblies WHERE id=?", assemblyId);
   const track = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
   if (!assembly || !track) return undefined;
@@ -516,11 +518,13 @@ export function assemblySubtitleFeatureInputVersion(assemblyId: string, sourceRe
     } : null },
     files: [file(merge.lead?.path), file(merge.tail?.path), file(merge.bgmPath)],
   })).digest("hex");
+  });
 }
 
 /** The download contract covers the saved edit, subtitle contents/style and
  * soundtrack. Packaging toggles and returned 720P files are separate inputs. */
 export function assemblyFeatureContentVersion(assemblyId: string): string | undefined {
+  return assemblyStatusMemo(`feature-content:${assemblyId}`, () => {
   const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",assemblyId);
   if(!assembly)return undefined;
   const track=get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
@@ -528,14 +532,18 @@ export function assemblyFeatureContentVersion(assemblyId: string): string | unde
   const style=track ? normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(track.style_json,{}),assembly.canvas_height) : defaultSubtitleStyle(assembly.canvas_height);
   return createHash("sha256").update(toJson({policy:"current-feature-export-v1",master:assemblyRenderInputVersion(assemblyId),
     ass:subtitleAss(assembly,cues,style)})).digest("hex");
+  });
 }
 
 export function assemblyFeatureExportVersion(assemblyId: string): string | undefined {
+  return assemblyStatusMemo(`feature-export:${assemblyId}`, () => {
   const content=assemblyFeatureContentVersion(assemblyId);
   return content ? createHash("sha256").update(toJson({content,bgm:assemblyBgmSettings(assemblyId)})).digest("hex") : undefined;
+  });
 }
 
 export function assemblySubtitleRenderInputVersion(assemblyId: string): string | undefined {
+  return assemblyStatusMemo(`subtitle-render:${assemblyId}`, () => {
   const upload = acceptedUpscaleUpload(assemblyId);
   if (!upload) return assemblySubtitleFeatureInputVersion(assemblyId);
   const assembly = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)!;
@@ -546,6 +554,7 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
     soundtrack: edit ?? (upload.hasAudio === true ? null : { feature, file: mediaInputFileVersion(feature?.path) }),
     merge: {lead:merge.lead,tail:merge.tail},
     files: [mediaInputFileVersion(merge.lead?.path), mediaInputFileVersion(merge.tail?.path)] })).digest("hex");
+  });
 }
 
 /** Preserve provable, already-delivered v3 exports without rewriting receipts. */
@@ -629,13 +638,17 @@ function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
 }
 
 export function getAssemblySubtitleTrack(assemblyId: string) {
+  return withAssemblyStatusReads(() => assemblyStatusMemo(`track:${assemblyId}`, () => {
   const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
   return row ? publicTrack(row) : null;
+  }));
 }
 
 export function getAssemblySubtitleTrackById(id: string) {
+  return withAssemblyStatusReads(() => {
   const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id);
   return row ? { row, track: publicTrack(row) } : null;
+  });
 }
 
 export function prioritizeQueuedAssemblySubtitle(id: string, pinned: boolean) {

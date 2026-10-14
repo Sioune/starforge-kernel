@@ -10,6 +10,7 @@ import { join, resolve, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { releaseSourceFingerprint, assertReleaseSourceUnchanged } from "./release-source-fingerprint.mjs";
 
 const arg = key => { const at = process.argv.indexOf(key); return at < 0 ? undefined : process.argv[at + 1]; };
 const root = resolve(import.meta.dirname, "..");
@@ -67,6 +68,7 @@ if (arg("--child")) {
 } else {
   assert.ok(arg("--out"), "Explicit output directory required");
   const output = resolve(arg("--out")); mkdirSync(output, { recursive: true });
+  const sourceFingerprint = releaseSourceFingerprint(root);
   const directory = mkdtempSync(join(tmpdir(), "starforge-workbench-writes-"));
   const port = Number(arg("--port") ?? 8923); assert.ok(port >= 8920 && port <= 8929);
   await new Promise((ok, fail) => { const listener = createServer(); listener.once("error", fail);
@@ -438,7 +440,8 @@ if (arg("--child")) {
       } c.noGeneration();
     });
     assert.deepEqual(immutable(), original);
-    report = { at: new Date().toISOString(), source: root, directory, passed: results.every(x => x.passed) && !errors.length && !denied.length,
+    assertReleaseSourceUnchanged(root, sourceFingerprint);
+    report = { at: new Date().toISOString(), source: root, sourceFingerprint, directory, passed: results.every(x => x.passed) && !errors.length && !denied.length,
       productionTouched: false, realBackendWrites: true, locallyAcknowledgedWrites: 0,
       generationAndDependencyTablesUnchanged: true, outsideTargetUnchanged: true, sourceWritesScoped: true, results, commands, denied, errors };
     writeFileSync(join(output, "result.json"), JSON.stringify(report, null, 2)); assert.equal(report.passed, true, JSON.stringify(results));

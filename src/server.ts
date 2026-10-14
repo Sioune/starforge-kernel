@@ -14,6 +14,7 @@ import {
   pruneQueuedDuplicateAutoRetries,
   recoverInterruptedLocalJobs,
   tick,
+  withJobAdmissionBatch,
   WORKER_LANES,
   WORKER_LANE_LABELS,
   type WorkerLane,
@@ -63,6 +64,7 @@ import { inspectSystemTools, powershellExecutable } from "./system-tools.ts";
 import { mediaResponse } from "./media/serve.ts";
 import { measureBackground } from "./performance/metrics.ts";
 import { readCostSummary } from "./performance/statistics-reader.ts";
+import { ensureApiProcessPriority } from "./runtime/api-process-priority.ts";
 import {
   listPendingDistributionTasks,
   migrateXiaohongshuTasksToAssisted,
@@ -73,6 +75,7 @@ import {
   repairDistributionSubtitleBindings,
 } from "./distribution/distribution.ts";
 
+ensureApiProcessPriority();
 const migratedXiaohongshuTasks = migrateXiaohongshuTasksToAssisted();
 if (migratedXiaohongshuTasks > 0) {
   console.log(`[小红书辅助发行] 已将 ${migratedXiaohongshuTasks} 条旧自动化任务迁移为等待人工发布`);
@@ -436,7 +439,7 @@ function pumpLane(lane: WorkerLane) {
 function pumpAllLanes() {
   void measureBackground("video-prompt-audits", tickVideoPromptAudits)
     .catch((error) => console.error("[视频提示词审核] 推进出错，下轮继续", error));
-  for (const lane of WORKER_LANES) pumpLane(lane);
+  withJobAdmissionBatch(() => { for (const lane of WORKER_LANES) pumpLane(lane); });
 }
 
 if (backgroundAutomationEnabled) {

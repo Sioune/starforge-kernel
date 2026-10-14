@@ -98,12 +98,14 @@ import {
   listAssemblySubtitleFeed, prioritizeQueuedAssemblySubtitle, queueAssemblySubtitleRender, saveAssemblySubtitles, syncCharacterLabelCues, type AssemblySubtitleCue, type AssemblySubtitleStyle,
 } from "./assembly/subtitles.ts";
 import {
-  deleteCharacterLabel, ensureCharacterLabels, getCharacterLabel, listCharacterLabels, upsertCharacterLabel,
+  deleteCharacterLabel, ensureCharacterLabels, getCharacterLabel, listCharacterLabels, saveCharacterLabelBatch, upsertCharacterLabel, type CharacterLabelEdit,
 } from "./assembly/character-labels.ts";
 import {
   clearRecapSegment, listRecapSegments, queueRecapRender, RECAP_KINDS, type RecapKind,
 } from "./assembly/recap.ts";
 import { assemblyBgmInfo, assemblyBgmPath, assertBgmEditable, BgmError, uploadAssemblyBgm } from "./assembly/feature-bgm.ts";
+import { withAssemblyStatusReads } from "./assembly/status-read-context.ts";
+import { apiProcessPrioritySnapshot } from "./runtime/api-process-priority.ts";
 import { rememberBgmVolumeDb } from "./assembly/bgm-preferences.ts";
 import { assemblyBgmSettings, rememberUpscaleSoundtrackEdit } from "./assembly/upscale-soundtrack.ts";
 import { clampBgmVolumeDb, DEFAULT_BGM_VOLUME_DB } from "./shared/bgm-volume.ts";
@@ -200,10 +202,11 @@ import {
 import { getProjectDashboard } from "./projects/project-dashboard.ts";
 import {
   createDistributionTask, DISTRIBUTION_PLATFORMS, getDistributionTask, listDistributionCandidates,
-  listDistributionChannels, listDistributionTasks, transitionDistributionTask,
+  listDistributionChannels, listDistributionTasks, listDistributionTaskSummaries, transitionDistributionTask,
   updateDistributionChannel, updateDistributionTask, type DistributionPlatform,
 } from "./distribution/distribution.ts";
 import { distributionPoster, findBilibiliPosters, findKuaishouPoster } from "./distribution/posters.ts";
+import { DISTRIBUTION_TASK_STATUSES, type DistributionTaskStatus } from "./distribution/status.ts";
 import { JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION } from "./shared/jimeng-recovery.ts";
 
 const CAPABILITIES: Capability[] = ["text", "image", "video", "voice"];
@@ -329,7 +332,8 @@ for (const path of ["/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/de
   });
 }
 api.use("*", async (c, next) => {
-  await measureApi(`${c.req.method} ${c.req.path}`, () => ["GET", "HEAD"].includes(c.req.method) ? withRequestReads(next) : next());
+  await measureApi(`${c.req.method} ${c.req.path}`, () => ["GET", "HEAD"].includes(c.req.method) ? withRequestReads(next) : next(),
+    c.req.header("x-starforge-request-started-at"));
 });
 api.get("/diagnostics/performance", c => c.json({ok:true,...performanceSnapshot()}));
 
@@ -342,7 +346,7 @@ api.use("*", async (c, next) => {
     && c.req.path.endsWith("/result-callback");
   if (localOrigin || jimengResultCallback) {
     c.header("Access-Control-Allow-Origin", origin);
-    c.header("Access-Control-Allow-Headers", "content-type");
+    c.header("Access-Control-Allow-Headers", "content-type,x-starforge-request-started-at");
     c.header("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
   }
   if (c.req.method === "OPTIONS") return c.body(null, 204);
@@ -403,6 +407,7 @@ const systemTools = inspectSystemTools();
 api.get("/health", (c) => c.json({
   ok: true,
   at: new Date().toISOString(),
+  processPriority: apiProcessPrioritySnapshot(),
   runtime: {
     backgroundAutomationEnabled: isBackgroundAutomationEnabled(),
     distributionAutomationEnabled: isDistributionAutomationEnabled(),
@@ -1686,7 +1691,7 @@ api.delete("/assemblies/:id/clips/:clipId", async (c) => {
 });
 
 api.get("/assemblies/:id/ai-messages", (c) => {
-  const assembly = getAssembly(c.req.param("id"));
+  const assembly = assemblyIdentity(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   return c.json({ ok: true, messages: listAssemblyAiMessages(assembly.id) });
 });
@@ -1694,7 +1699,7 @@ api.get("/assemblies/:id/ai-messages", (c) => {
 api.post("/assemblies/:id/ai-ask", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { message?: string; profileId?: string };
   if (!body.message?.trim()) return fail(c as never, 400, "MESSAGE_REQUIRED", "请输入要分析的问题");
-  const assembly = getAssembly(c.req.param("id"));
+  const assembly = assemblyIdentity(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   const profileId = workflowProfileForMode({ mode: automationModeForDramaId(assembly.dramaId), key: "kernel.engine.assembly-director.text", capability: "text", requestedProfileId: body.profileId });
   const result = await askAssemblyAdvisor(assembly.id, body.message, { profileId });
@@ -1704,7 +1709,7 @@ api.post("/assemblies/:id/ai-ask", async (c) => {
 
 api.post("/assemblies/:id/director-run", async (c) => {
   const assemblyId = c.req.param("id");
-  const assembly = getAssembly(assemblyId);
+  const assembly = assemblyIdentity(assemblyId);
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   if (automationModeForDramaId(assembly.dramaId) !== "codex") {
     return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视觉审片通道；请使用人工精修，或切换 Codex 纯血模式。");
@@ -1771,7 +1776,7 @@ api.post("/assembly-renders/:id/priority", async (c) => {
 });
 
 api.get("/assemblies/:id/renders", (c) => {
-  const assembly = getAssembly(c.req.param("id"));
+  const assembly = assemblyIdentity(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   return c.json({ ok: true, renders: listAssemblyRenders(assembly.id) });
 });
@@ -1826,6 +1831,11 @@ api.get("/distribution/tasks", (c) => {
   const platformValue = c.req.query("platform");
   const platform = platformValue ? distributionPlatform(platformValue) : undefined;
   if (platformValue && !platform) return fail(c as never, 400, "PLATFORM_INVALID", "暂不支持该发行平台");
+  const status = c.req.query("status");
+  if (status && !(DISTRIBUTION_TASK_STATUSES as readonly string[]).includes(status)) return fail(c as never, 400, "STATUS_INVALID", "未知的发行任务状态");
+  if (c.req.query("view") === "summary") return c.json({ ok: true, tasks: listDistributionTaskSummaries({
+    dramaId, platform: platform ?? undefined, status: status as DistributionTaskStatus | undefined, limit: Number(c.req.query("limit") ?? 100),
+  }) });
   return c.json({ ok: true, tasks: listDistributionTasks(dramaId, platform ?? undefined) });
 });
 
@@ -1928,14 +1938,21 @@ api.delete("/dramas/:id/character-labels/:labelId", (c) => {
 });
 
 api.get("/assemblies/:id/subtitles", (c) => {
-  const assembly = getAssembly(c.req.param("id"));
+  const assembly = assemblyIdentity(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   return c.json({ ok: true, track: getAssemblySubtitleTrack(assembly.id) });
 });
 
 api.get("/assemblies/:id/upscale", (c) => {
-  if (!getAssembly(c.req.param("id"))) return fail(c as never,404,"ASSEMBLY_NOT_FOUND","总装不存在");
+  if (!assemblyIdentity(c.req.param("id"))) return fail(c as never,404,"ASSEMBLY_NOT_FOUND","总装不存在");
   return c.json({ok:true,upscale:assemblyUpscaleInfo(c.req.param("id"))});
+});
+api.get("/assemblies/:id/status", (c) => {
+  const assemblyId = c.req.param("id");
+  if (!assemblyIdentity(assemblyId)) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  return c.json(withAssemblyStatusReads(() => ({ ok: true,
+    subtitles: getAssemblySubtitleTrack(assemblyId), upscale: assemblyUpscaleInfo(assemblyId),
+  })));
 });
 api.patch("/assemblies/:id/delivery-mode", async (c) => {
   const body = await c.req.json().catch(() => ({}));
@@ -2002,11 +2019,14 @@ api.post("/assembly-subtitles/:id/priority", async (c) => {
 });
 
 /** 总装页面直接用 assemblyId 访问人物标注，避免前端再取一次 dramaId。 */
+function assemblyIdentity(assemblyId: string) {
+  return get<{ id: string; episodeId: string; dramaId: string }>(
+    "SELECT a.id,a.episode_id AS episodeId,e.drama_id AS dramaId FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?", assemblyId,
+  );
+}
+
 function dramaIdForAssembly(assemblyId: string): string | null {
-  const assembly = getAssembly(assemblyId);
-  if (!assembly) return null;
-  const episode = getEpisode(assembly.episodeId);
-  return episode?.dramaId ?? null;
+  return assemblyIdentity(assemblyId)?.dramaId ?? null;
 }
 
 api.get("/assemblies/:id/character-labels", (c) => {
@@ -2032,6 +2052,18 @@ api.post("/assemblies/:id/character-labels", async (c) => {
   return c.json({ ok: true, label: result.label });
 });
 
+api.patch("/assemblies/:id/character-labels/batch", async (c) => {
+  const dramaId = dramaIdForAssembly(c.req.param("id"));
+  if (!dramaId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    labels?: CharacterLabelEdit[]; expectedUpdatedAt?: Record<string, string>;
+  };
+  const result = saveCharacterLabelBatch(dramaId, body);
+  if (!result.ok) return fail(c as never, result.conflict ? 409 : 400,
+    result.conflict ? "CHARACTER_LABEL_CONFLICT" : "CHARACTER_LABEL_INVALID", result.error);
+  return c.json({ ok: true, saved: result.saved, labels: result.labels });
+});
+
 api.delete("/assemblies/:id/character-labels/:labelId", (c) => {
   const dramaId = dramaIdForAssembly(c.req.param("id"));
   if (!dramaId) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
@@ -2043,8 +2075,7 @@ api.delete("/assemblies/:id/character-labels/:labelId", (c) => {
 
 /** 片头片尾（前情回顾 / 下集预告）：按总装所属剧集读写。 */
 function episodeIdForAssembly(assemblyId: string): string | null {
-  const assembly = getAssembly(assemblyId);
-  return assembly?.episodeId ?? null;
+  return assemblyIdentity(assemblyId)?.episodeId ?? null;
 }
 
 api.get("/assemblies/:id/recaps", (c) => {
@@ -2162,7 +2193,7 @@ api.patch("/assemblies/:id/recap-options", async (c) => {
 });
 
 api.post("/assemblies/:id/subtitles/sync-character-labels", (c) => {
-  const assembly = getAssembly(c.req.param("id"));
+  const assembly = assemblyIdentity(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   const result = syncCharacterLabelCues(assembly.id);
   if (!result.ok) return fail(c as never, 409, "SUBTITLE_SYNC_BLOCKED", result.error);

@@ -1,4 +1,4 @@
-import { all, fromJson, get } from "../db.ts";
+import { all, fromJson, get, requestMemo } from "../db.ts";
 import { planShotReferences } from "../shots/reference-plan.ts";
 import { getShot, selectedAssets } from "../domain.ts";
 import { listShotAssetRefs } from "../assets/shot-refs.ts";
@@ -12,6 +12,7 @@ import { mountedReconciliationDependencies } from "../assets/mounted-asset-recon
 /** Only selected media, actual entity anchors and actual predecessor evidence. Collection
  * tokens cover new anchors and reordering; unrelated same-drama progress is not a dependency. */
 export function shotSchedulingDependencies(shotId: string, purpose: "checkpoint" | "frontier" = "checkpoint"): string[] {
+  return requestMemo(`scheduling-dependencies:${purpose}:${shotId}`, () => {
   const graph = continuityGraph();
   graph.add(videoReadDependencies(shotId));
   graph.selectedQc(shotId);
@@ -22,6 +23,7 @@ export function shotSchedulingDependencies(shotId: string, purpose: "checkpoint"
     if (prop.previousShotId) graph.selectedQc(prop.previousShotId);
   }
   return graph.keys();
+  });
 }
 
 export function episodeSchedulingDependencies(episodeId: string): string[] {
@@ -35,18 +37,20 @@ function continuityGraph() {
   const keys = new Set<string>(), reviewed = new Set<string>(), scenes = new Set<string>();
   const add = (values: readonly string[]) => { for (const key of values) keys.add(key); };
   function base(shotId: string) {
-    keys.add(`shot:${shotId}`);
+    const facts = requestMemo(`continuity-dependency-base:${shotId}`, () => {
+    const dependencies = [`shot:${shotId}`];
     const shot = getShot(shotId);
-    if (!shot) return undefined;
-    keys.add(`row:episodes:${shot.episodeId}`);
-    add(sceneBindingDependencies(shotId));
-    add(mountedStoryEvidenceDependencies(shotId));
-    add(mountedReconciliationDependencies(shotId));
+    if (!shot) return { dependencies, shot: undefined };
+    dependencies.push(`row:episodes:${shot.episodeId}`, ...sceneBindingDependencies(shotId),
+      ...mountedStoryEvidenceDependencies(shotId), ...mountedReconciliationDependencies(shotId));
     for (const ref of listShotAssetRefs(shot.id)) {
-      keys.add(`item:${ref.itemId}`);
-      if (ref.resolvedAssetId) keys.add(`row:assets:${ref.resolvedAssetId}`);
+      dependencies.push(`item:${ref.itemId}`);
+      if (ref.resolvedAssetId) dependencies.push(`row:assets:${ref.resolvedAssetId}`);
     }
-    return shot;
+    return { dependencies, shot };
+    });
+    add(facts.dependencies);
+    return facts.shot;
   }
   function selectedQc(shotId: string) {
     if (reviewed.has(shotId)) return;
@@ -94,6 +98,7 @@ function continuityGraph() {
  * unrelated library entities. Track collection changes plus the actual selected media,
  * and entity families so a newly approved face/outfit companion also invalidates. */
 export function videoReadDependencies(shotId: string): string[] {
+  return requestMemo(`video-read-dependencies:${shotId}`, () => {
   const row = get<{ episode_id: string; drama_id: string }>(`SELECT s.episode_id,e.drama_id
     FROM shots s JOIN episodes e ON e.id=s.episode_id WHERE s.id=?`, shotId);
   const keys = [`shot:${shotId}`, ...mountedStoryEvidenceDependencies(shotId), ...mountedReconciliationDependencies(shotId)];
@@ -120,4 +125,5 @@ export function videoReadDependencies(shotId: string): string[] {
   for (const ref of all<{ asset_id: string | null }>("SELECT asset_id FROM shot_references WHERE shot_id=?", shotId))
     if (ref.asset_id) keys.push(`row:assets:${ref.asset_id}`);
   return [...new Set(keys)];
+  });
 }

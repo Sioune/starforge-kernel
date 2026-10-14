@@ -27,13 +27,13 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
   const requestId = useRef(0);
   const loadRef = useRef(load);
   loadRef.current = load;
-  const activeRead = useRef<{ controller: AbortController; key: number; promise?: Promise<void> } | null>(null);
+  const activeRead = useRef<{ controller: AbortController; key: number; promise?: Promise<T | undefined> } | null>(null);
   const scopeKey = useRef(0);
-  const queuedReload = useRef(false);
-  const reloadRef = useRef<() => Promise<void>>(() => Promise.resolve());
 
   const reload = useCallback(() => {
-    if (activeRead.current?.key === scopeKey.current) { queuedReload.current = true; return activeRead.current.promise ?? Promise.resolve(); }
+    // Duplicate observers share this read; API invalidation rereads changed
+    // resources before accepting them, so no trailing stale reload is needed.
+    if (activeRead.current?.key === scopeKey.current) return activeRead.current.promise ?? Promise.resolve(undefined);
     const controller = new AbortController();
     const key = scopeKey.current;
     activeRead.current = { controller, key };
@@ -44,26 +44,26 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
         if (id !== requestId.current) return;
         setData(value);
         setError("");
+        return value;
       })
       .catch((e: unknown) => {
         if (id === requestId.current) setError(e instanceof Error ? e.message : String(e));
+        return undefined;
       })
       .finally(() => {
         if (id === requestId.current) {
           setLoading(false); activeRead.current = null;
-          if (queuedReload.current) { queuedReload.current=false; reloadRef.current(); }
         }
       });
     activeRead.current.promise = promise;
     return promise;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps);
-  reloadRef.current = reload;
 
   useEffect(() => {
     reload();
     return () => {
-      requestId.current += 1; scopeKey.current += 1; queuedReload.current=false;
+      requestId.current += 1; scopeKey.current += 1;
       activeRead.current?.controller.abort(); activeRead.current=null;
     };
   }, [reload]);
@@ -883,11 +883,11 @@ export const DISTRIBUTION_STATUS_LABEL: Record<DistributionTask["status"], strin
   cancelled: "已取消",
 };
 
-export function distributionPlatformLabel(task: DistributionTask) {
+export function distributionPlatformLabel(task: Pick<DistributionTask, "platform">) {
   return task.platform === "xiaohongshu" ? "小红书" : task.platform === "douyin" ? "抖音" : task.platform === "bilibili" ? "哔哩哔哩" : "快手";
 }
 
-export function distributionTaskCenterStatus(task: DistributionTask): TaskCenterStatus {
+export function distributionTaskCenterStatus(task: Pick<DistributionTask, "status">): TaskCenterStatus {
   if (task.status === "queued_prepare" || task.status === "queued_publish" || task.status === "queued_reconcile") return "queued";
   if (task.status === "preparing" || task.status === "publishing" || task.status === "reconciling") return "running";
   if (task.status === "draft" || task.status === "awaiting_manual_publish" || task.status === "awaiting_confirmation" || task.status === "platform_reviewing" || task.status === "platform_scheduled" || task.status === "rejected" || task.status === "needs_revision") return "attention";
@@ -895,7 +895,7 @@ export function distributionTaskCenterStatus(task: DistributionTask): TaskCenter
   return task.status === "cancelled" ? "cancelled" : "failed";
 }
 
-export function distributionTaskProgress(task: DistributionTask): number | null {
+export function distributionTaskProgress(task: Pick<DistributionTask, "status">): number | null {
   const progress: Partial<Record<DistributionTask["status"], number>> = {
     draft: 0.05, awaiting_manual_publish: 0.8, queued_prepare: 0.12, preparing: 0.45, awaiting_confirmation: 0.75,
     queued_publish: 0.82, publishing: 0.92, queued_reconcile: 0.84, reconciling: 0.94,

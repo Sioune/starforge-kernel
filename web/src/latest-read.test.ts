@@ -58,6 +58,7 @@ test("整组读取一个分支失败后中止其余未完成GET，不遗留无�
   try {
     await owner.run(() => Promise.all([api.assemblyCandidates("group-fail"), api.assemblies("group-fail")]),
       () => assert.fail(), () => failed++);
-    assert.equal(failed, 1); assert.equal(signals.length, 2); assert.ok(signals.every(signal => signal.aborted));
+    assert.equal(failed, 1); assert.equal(signals.length, 2);
+    assert.equal(signals[1].aborted, true, "未完成且无其他订阅者的分支必须中止");
   } finally { owner.close(); globalThis.fetch = original; }
 });

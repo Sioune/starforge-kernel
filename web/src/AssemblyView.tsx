@@ -13,6 +13,7 @@ import { DEFAULT_BGM_VOLUME_DB } from "../../src/shared/bgm-volume.ts";
 import { ANCIENT_CHARACTER_STYLE_IDS, ANCIENT_CHARACTER_THEMES, ancientCharacterCard, isAncientCharacterStyle } from "../../src/shared/character-label-style.ts";
 import { CharacterLabelCard, LiveCharacterLabelCard } from "./CharacterLabelCard.tsx";
 import { mergeCharacterLabelCues } from "../../src/shared/character-label-cues.ts";
+import { characterLabelChanges, reconcileCharacterLabelSave, reconcileCharacterLabelRead, missingCharacterLabelDraftIds, discardDeletedCharacterLabelDraft } from "./character-label-draft.ts";
 
 function statusLabel(status: string): string {
   return {
@@ -364,6 +365,11 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   const [subtitlePreviewEnabled, setSubtitlePreviewEnabled] = useState(true);
   const [characterLabels, setCharacterLabels] = useState<CharacterLabel[]>([]);
   const labelDraftRevision = useRef(0), labelDirtyRef = useRef(false);
+  const labelDraftRef = useRef<CharacterLabel[]>([]), labelSavedRef = useRef<CharacterLabel[]>([]);
+  const labelWritePending = useRef(false);
+  const [labelSaveCount, setLabelSaveCount] = useState<number | null>(null);
+  const [labelNeedsReview, setLabelNeedsReview] = useState(false);
+  const missingLabelDraftIds = missingCharacterLabelDraftIds(characterLabels, labelSavedRef.current);
   const [labelBusy, setLabelBusy] = useState("");
   const [labelAddOpen, setLabelAddOpen] = useState(false);
   const [labelNewName, setLabelNewName] = useState("");
@@ -430,12 +436,14 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   useEffect(() => { void load(); }, [assemblyId]);
   const loadSubtitles = (signal?: AbortSignal) => {
     const revision = subtitleRevision.current;
-    return subtitleRead.run(() => api.assemblySubtitles(assemblyId), result => {
-      setSubtitle(result.track);
+    return subtitleRead.run(() => api.assemblyStatus(assemblyId), result => {
+      setSubtitle(result.subtitles);
+      setUpscale(result.upscale);
       if (!subtitleDirtyRef.current && revision === subtitleRevision.current) {
-        setSubtitleCues(result.track?.cues ?? []);
-        setSubtitleStyle(result.track?.style ?? EMPTY_SUBTITLE_STYLE);
+        setSubtitleCues(result.subtitles?.cues ?? []);
+        setSubtitleStyle(result.subtitles?.style ?? EMPTY_SUBTITLE_STYLE);
       }
+      setUpscaleFeedback(current => current.startsWith("读取状态失败：") ? "" : current);
       readError("subtitles");
     }, e => {
       readError("subtitles", e);
@@ -464,7 +472,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   const loadCharacterLabels = () => {
     const revision = labelDraftRevision.current;
     return labelRead.run(() => api.characterLabels(assemblyId), result => {
-      if (!labelDirtyRef.current && revision === labelDraftRevision.current) setCharacterLabels(result.labels);
+      if (!labelDirtyRef.current && revision === labelDraftRevision.current) {
+        labelSavedRef.current = result.labels; labelDraftRef.current = result.labels; setCharacterLabels(result.labels);
+      }
       readError("labels");
     }, e => {
       readError("labels", e);
@@ -499,10 +509,6 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   recapCallbacks.current = { load: loadRecaps, error: error => setRecapFeedback({ kind: "error", text: `设置保存失败，将重新读取实际配置：${error instanceof Error ? error.message : String(error)}` }) };
   useEffect(() => { void loadRecaps(); }, [assemblyId]);
   const recapRunning = recapSegments.some((item) => item.status === "queued" || item.status === "running");
-  useEffect(() => {
-    if (!recapRunning) return;
-    return startPolling(loadRecaps, 3000, false);
-  }, [recapRunning, assemblyId]);
 
   const toggleRecapOption = (patch: Partial<typeof recapOptions>) => {
     recapOptionRevision.current++;
@@ -565,19 +571,73 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
 
   const patchCharacterLabel = (id: string, patch: Partial<CharacterLabel>) => {
     labelDraftRevision.current++; labelDirtyRef.current = true;
-    setCharacterLabels((current) => current.map((label) => (label.id === id ? { ...label, ...patch } : label)));
+    const next = labelDraftRef.current.map(label => label.id === id ? { ...label, ...patch } : label);
+    labelDraftRef.current = next; setCharacterLabels(next);
   };
   const applyAncientLabelStyle = (styleId: CharacterLabel["styleId"]) => {
     labelDraftRevision.current++; labelDirtyRef.current = true;
-    setCharacterLabels(current => current.map(label => ({ ...label, styleId })));
+    const next = labelDraftRef.current.map(label => ({ ...label, styleId }));
+    labelDraftRef.current = next; setCharacterLabels(next);
     setLabelFeedback({ kind: "success", text: "已为本剧人物统一选择样式，点“应用到字幕”保存并更新当前集。" });
   };
 
   const persistCharacterLabels = async () => {
-    const names = characterLabels.map(label => label.characterName.trim());
+    if (labelWritePending.current) throw new Error("人物标注正在保存，请等待这一批保存结束");
+    if (labelNeedsReview) throw new Error("请先核对已保存版本，当前草稿已保留");
+    const submitted = labelDraftRef.current.map(label => ({ ...label }));
+    const names = submitted.map(label => label.characterName.trim());
     if (names.some(name => !name)) throw new Error("请填写人物姓名");
     if (new Set(names).size !== names.length) throw new Error("同一人物只能保留一条标注，请修改重复姓名");
-    for (const label of characterLabels) await api.saveCharacterLabel(assemblyId, label);
+    const changes = characterLabelChanges(submitted, labelSavedRef.current);
+    if (!changes.length) { labelDirtyRef.current = false; return 0; }
+    const baseline = new Map(labelSavedRef.current.map(label => [label.id, label]));
+    if (changes.some(label => !baseline.has(label.id))) {
+      setLabelNeedsReview(true);
+      throw new Error("人物标注已变化，请先核对已保存版本；当前草稿已保留");
+    }
+    setLabelSaveCount(changes.length);
+    labelWritePending.current = true;
+    try {
+      const result = await api.saveCharacterLabels(assemblyId, { labels: changes,
+        expectedUpdatedAt: Object.fromEntries(changes.map(label => [label.id, baseline.get(label.id)!.updatedAt])) });
+      const merged = reconcileCharacterLabelSave(labelDraftRef.current, submitted, result.labels);
+      labelSavedRef.current = result.labels; labelDraftRef.current = merged;
+      labelDirtyRef.current = characterLabelChanges(merged, result.labels).length > 0;
+      setCharacterLabels(merged);
+      return result.saved;
+    } catch (error) {
+      const detail = error as { code?: string; payload?: { error?: { code?: string } } };
+      if (detail.code === "WRITE_RESULT_UNKNOWN" || detail.payload?.error?.code === "CHARACTER_LABEL_CONFLICT") setLabelNeedsReview(true);
+      throw error;
+    } finally { labelWritePending.current = false; setLabelSaveCount(null); }
+  };
+
+  const checkCharacterLabelSave = async () => {
+    setLabelBusy("check"); setLabelFeedback(null);
+    try {
+      const result = await api.characterLabels(assemblyId);
+      const merged = reconcileCharacterLabelRead(labelDraftRef.current, labelSavedRef.current, result.labels);
+      labelSavedRef.current = result.labels; labelDraftRef.current = merged;
+      labelDirtyRef.current = characterLabelChanges(merged, result.labels).length > 0;
+      const deleted = missingCharacterLabelDraftIds(merged, result.labels);
+      setCharacterLabels(merged); setLabelNeedsReview(deleted.size > 0);
+      setLabelFeedback({ kind: "warning", text: labelDirtyRef.current
+        ? deleted.size > 0 ? "检测到其他操作已删除的人物标注。对应草稿已保留，请逐条选择“舍弃此草稿”；其余修改仍可继续保存。"
+          : "已核对服务器实际保存版本，当前修改已保留。请核对人物内容后再保存；没有自动重发保存请求。"
+        : "已核对服务器实际保存版本，当前人物标注已保存。" });
+    } catch (error) { setLabelFeedback({ kind: "error", text: error instanceof Error ? error.message : String(error) }); }
+    finally { setLabelBusy(""); }
+  };
+
+  const discardDeletedLabelDraft = (id: string) => {
+    const next = discardDeletedCharacterLabelDraft(labelDraftRef.current, labelSavedRef.current, id);
+    if (next.length === labelDraftRef.current.length) return;
+    labelDraftRevision.current++;
+    labelDraftRef.current = next;
+    labelDirtyRef.current = characterLabelChanges(next, labelSavedRef.current).length > 0;
+    setCharacterLabels(next);
+    setLabelNeedsReview(missingCharacterLabelDraftIds(next, labelSavedRef.current).size > 0);
+    setLabelFeedback({ kind: "warning", text: "已舍弃这一条被删除的人物草稿，其他修改已保留。" });
   };
 
   const addCharacterLabel = async () => {
@@ -591,7 +651,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
       const result = await api.saveCharacterLabel(assemblyId, { characterName, subtitle: labelNewSubtitle, createOnly: true,
         sortOrder: characterLabels.reduce((max, label) => Math.max(max, label.sortOrder + 1), 0) });
       labelDraftRevision.current++;
-      setCharacterLabels(current => [...current.filter(label => label.id !== result.label.id), result.label]);
+      const next = [...labelDraftRef.current.filter(label => label.id !== result.label.id), result.label];
+      labelDraftRef.current = next; setCharacterLabels(next);
+      labelSavedRef.current = [...labelSavedRef.current.filter(label => label.id !== result.label.id), result.label];
       setLabelNewName(""); setLabelNewSubtitle(""); setLabelAddOpen(false);
       setLabelFeedback({ kind: "success", text: "人物已新增。可继续调整样式，再点“应用到字幕”。" });
     } catch (e) { setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) }); }
@@ -603,7 +665,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     try {
       await api.deleteCharacterLabel(assemblyId, id);
       labelDraftRevision.current++;
-      setCharacterLabels(current => current.filter(label => label.id !== id));
+      const next = labelDraftRef.current.filter(label => label.id !== id);
+      labelDraftRef.current = next; setCharacterLabels(next);
+      labelSavedRef.current = labelSavedRef.current.filter(label => label.id !== id);
       setLabelFeedback({ kind: "success", text: "人物标注已删除。点“应用到字幕”更新当前集的名片。" });
     } catch (e) { setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) }); }
     finally { setLabelBusy(""); }
@@ -614,12 +678,10 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     setLabelBusy("save");
     setLabelFeedback(null);
     try {
-      await persistCharacterLabels();
+      const saved = await persistCharacterLabels();
       const accepted = revision === labelDraftRevision.current;
-      if (accepted) labelDirtyRef.current = false;
-      await loadCharacterLabels();
       setLabelFeedback({ kind: accepted ? "success" : "warning", text: accepted
-        ? "人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。"
+        ? saved ? `已保存 ${saved} 条修改。点“应用到字幕”后重新生成字幕版成片即可看到名片。` : "人物标注没有未保存的修改。"
         : "已保存提交时的人物标注；保存期间的新修改已保留，尚未保存。" });
     } catch (e) {
       setLabelFeedback({ kind: "error", text: e instanceof Error ? e.message : String(e) });
@@ -634,8 +696,10 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     setLabelFeedback(null);
     try {
       const result = await api.ensureCharacterLabels(assemblyId);
-      setCharacterLabels(current => !labelDirtyRef.current && revision === labelDraftRevision.current ? result.labels
-        : [...current, ...result.labels.filter(label => !current.some(draft => draft.id === label.id))]);
+      const next = !labelDirtyRef.current && revision === labelDraftRevision.current ? result.labels
+        : reconcileCharacterLabelRead(labelDraftRef.current, labelSavedRef.current, result.labels);
+      labelDraftRef.current = next; setCharacterLabels(next);
+      labelSavedRef.current = result.labels;
       setLabelFeedback({
         kind: result.created > 0 ? "success" : "warning",
         text: result.created > 0 ? `已从当前剧角色资料补齐 ${result.created} 位人物。没有明确职务的仅显示姓名，可手动补充。`
@@ -659,8 +723,6 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
         if (labelRevision !== labelDraftRevision.current) {
           setLabelFeedback({ kind: "warning", text: "已保存提交时的人物标注；期间的新修改已保留，请再次应用。" }); return;
         }
-        labelDirtyRef.current = false;
-        await loadCharacterLabels();
       }
       const result = await api.syncCharacterLabelCues(assemblyId);
       setSubtitle(result.track);
@@ -699,21 +761,15 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   }, [directorProfileId]);
 
   const activeRender = assembly?.renders.find((render) => render.status === "queued" || render.status === "running");
-  useEffect(() => {
-    if (!activeRender) return;
-    return startPolling(load, 2000, false);
-  }, [assemblyId, activeRender?.id, activeRender?.status]);
 
   const activeSubtitle = subtitle?.status === "queued" || subtitle?.status === "running";
-  const loadUpscale = async () => {
-    try { const result=await api.assemblyUpscale(assemblyId); setUpscale(result.upscale); }
-    catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
-  };
-  useEffect(() => { void loadUpscale(); }, [assemblyId, subtitle?.status, subtitle?.fileName, subtitle?.renderStale, recapSaving, bgmBusy]);
+  // The combined status includes subtitles and upscale validity in one snapshot.
+  // Writes already return their own results; refresh once after BGM/options settle.
+  const statusOptionWrites = useRef(false);
   useEffect(() => {
-    if(!upscaleBusy)return;
-    return startPolling(loadUpscale,2000,false);
-  },[assemblyId,upscaleBusy]);
+    if (recapSaving || bgmBusy) { statusOptionWrites.current = true; return; }
+    if (statusOptionWrites.current) { statusOptionWrites.current = false; void loadSubtitles(); }
+  }, [assemblyId, recapSaving, bgmBusy]);
   const downloadFeature = async () => {
     setUpscaleBusy(true); setUpscaleFeedback("正在按当前剪辑、字幕和BGM配置准备完整待超分正片…");
     try {
@@ -759,12 +815,21 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   };
   const awaitingFinal = Boolean(upscale?.mode === "upscale" && upscale.upload && !upscale.finalReady
     && subtitle?.status !== "paused" && subtitle?.status !== "cancelled");
+  const needsStatusPoll = activeSubtitle || awaitingFinal || upscaleBusy
+    || ["queued", "running"].includes(subtitle?.alignment?.status ?? "") || Boolean(activeRender);
+  const pollReads = useRef((_signal: AbortSignal) => Promise.resolve());
+  pollReads.current = async signal => {
+    const reads: Promise<unknown>[] = [];
+    if (activeRender) reads.push(load(signal));
+    if (needsStatusPoll) reads.push(loadSubtitles(signal));
+    if (recapRunning) reads.push(loadRecaps(signal));
+    await Promise.allSettled(reads);
+  };
   useEffect(() => {
-    if (!activeSubtitle && !awaitingFinal && !["queued","running"].includes(subtitle?.alignment?.status??"") && !activeRender) return;
-    // The upload response can precede the pipeline's next tick/queue claim.
-    // Keep observing this handoff so the page follows the actual final render.
-    return startPolling(() => Promise.all([loadSubtitles(), loadUpscale()]), 2000, false);
-  }, [assemblyId, subtitle?.id, subtitle?.status, subtitle?.alignment?.status, awaitingFinal, activeRender?.id]);
+    if (!needsStatusPoll && !recapRunning) return;
+    // One non-overlapping scheduler owns every assembly background read.
+    return startPolling(signal => pollReads.current(signal), 2000, false);
+  }, [assemblyId, needsStatusPoll, recapRunning]);
 
   const selectedIndex = clips.findIndex((clip) => clip.id === selectedId);
   const selected = clips[selectedIndex];
@@ -2163,12 +2228,15 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                     {labelBusy === "ensure" ? "补齐中…" : "从角色圣经补齐"}
                   </button>
                   <button disabled={labelBusy !== ""} onClick={() => setLabelAddOpen(open => !open)}>新增人物</button>
-                  <button disabled={labelBusy !== ""} onClick={() => void saveCharacterLabels()}>
-                    {labelBusy === "save" ? "保存中…" : "保存标注"}
+                  <button disabled={labelBusy !== "" || labelNeedsReview || missingLabelDraftIds.size > 0} onClick={() => void saveCharacterLabels()}>
+                    {labelBusy === "save" ? labelSaveCount === null ? "核对修改中…" : `正在保存 ${labelSaveCount} 条修改…` : "保存标注"}
                   </button>
-                  <button className="primary" disabled={labelBusy !== "" || activeSubtitle} onClick={() => void applyCharacterLabels()}>
-                    {labelBusy === "apply" ? "应用中…" : "应用到字幕"}
+                  <button className="primary" disabled={labelBusy !== "" || activeSubtitle || labelNeedsReview || missingLabelDraftIds.size > 0} onClick={() => void applyCharacterLabels()}>
+                    {labelBusy === "apply" ? labelSaveCount === null ? "应用中…" : `正在保存 ${labelSaveCount} 条修改…` : "应用到字幕"}
                   </button>
+                  {(labelNeedsReview || missingLabelDraftIds.size > 0) && <button disabled={labelBusy !== ""} onClick={() => void checkCharacterLabelSave()}>
+                    {labelBusy === "check" ? "核对中…" : "核对已保存版本"}
+                  </button>}
                 </div>
               </div>
               <small className="assembly-character-label-help">新名片按分镜默认定位；再次应用只更新文字和样式，保留已调整的字幕时间。可在下方字幕列表调整起止时间；上方显示秒数用于首次新增。请在下载480P待超分正片前应用并重新生成；已回传720P正片的最终拼接沿用其画面。</small>
@@ -2225,7 +2293,10 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                         <option value="top-right">右上</option>
                       </select>
                       <label className="assembly-character-label-duration">显示秒数<input aria-label={`${label.characterName}的显示秒数`} type="number" min={0.8} max={12} step={0.2} value={label.holdMs / 1000} onChange={(e) => patchCharacterLabel(label.id, { holdMs: Number(e.target.value) * 1000 })} /></label>
-                      <button disabled={labelBusy !== ""} onClick={() => void removeCharacterLabel(label.id)}>删除标注</button>
+                      {missingLabelDraftIds.has(label.id)
+                        ? <div role="status"><small>此标注已被其他操作删除，当前仅保留本地草稿。</small>
+                          <button disabled={labelBusy !== ""} onClick={() => discardDeletedLabelDraft(label.id)}>舍弃此草稿</button></div>
+                        : <button disabled={labelBusy !== ""} onClick={() => void removeCharacterLabel(label.id)}>删除标注</button>}
                     </div>
                   ))}
                 </div>

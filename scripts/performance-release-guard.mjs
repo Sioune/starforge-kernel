@@ -1,0 +1,553 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { spawn, spawnSync } from 'node:child_process';
+import { DatabaseSync, backup } from 'node:sqlite';
+import { readFileSync, writeFileSync, readdirSync, existsSync, realpathSync, lstatSync, mkdirSync, copyFileSync } from 'node:fs';
+import { join, resolve, win32 } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { releaseSourceFingerprint } from './release-source-fingerprint.mjs';
+
+export const digest = value => createHash('sha256').update(value).digest('hex');
+export const releaseHelperNames = ['performance-release-guard.mjs', 'release-source-fingerprint.mjs', 'publish-performance-release.ps1', 'final-api-stop.ps1'];
+export function assertHelperHashes(plan, directory) {
+  for (const name of releaseHelperNames) assert.equal(digest(readFileSync(join(directory, name))), plan.helperHashes[name], 'Verified publisher helper changed: ' + name);
+}
+const canonical = value => win32.normalize(value).replace(/[\\/]+$/u, '').toLowerCase();
+const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/u.test(value);
+export function validateBindings(plan) {
+  assert.equal(plan.schema, 1); assert(sha(plan.revision) && sha(plan.baseRevision)); assert.notEqual(plan.revision, plan.baseRevision);
+  assert.equal(canonical(plan.current), canonical('C:/Starforge/current'));
+  assert.equal(canonical(plan.backup), canonical(`C:/Starforge/shared/backups/performance-recovery-${plan.revision}`));
+  assert.equal(canonical(plan.rollback), canonical(`C:/Starforge/current-before-performance-recovery-${plan.revision}`));
+  for (const key of ['candidate', 'previous']) {
+    assert.equal(canonical(win32.dirname(plan[key])), canonical('C:/Starforge/releases'));
+    assert(/^[a-zA-Z0-9_-]+$/u.test(win32.basename(plan[key]))); assert(!['.', '..'].includes(win32.basename(plan[key])));
+  }
+  assert.notEqual(canonical(plan.candidate), canonical(plan.previous));
+  assert.equal(canonical(plan.env), canonical('C:/Starforge/shared/production.env'));
+  assert.equal(canonical(plan.config), canonical('C:/Starforge/shared/service-supervisor.json'));
+  assert(/^[a-f0-9]{64}$/u.test(plan.configSha256));
+  assert.equal(canonical(plan.database), canonical('C:/Starforge/shared/data/kernel.sqlite'));
+  assert.equal(canonical(plan.tasks), canonical('C:/Starforge/shared/data/assets/jimeng-browser/tasks'));
+  assert.equal(plan.origin, 'http://127.0.0.1:8788'); assert.equal(plan.taskName, 'StarforgeKernelProduction');
+  assert(win32.isAbsolute(plan.node) && /(?:^|[\\/])node\.exe$/iu.test(plan.node));
+  assert.equal(plan.sourceFingerprint.revision, plan.revision); assert.equal(plan.sourceFingerprint.algorithm, 'sha256');
+  assert(/^[a-f0-9]{64}$/u.test(plan.sourceFingerprint.digest)); assert(plan.sourceFingerprint.files > 0);
+  assert.deepEqual(Object.keys(plan.helperHashes).sort(), releaseHelperNames.slice().sort());
+  assert(Object.values(plan.helperHashes).every(value => /^[a-f0-9]{64}$/u.test(value)));
+  return plan;
+}
+const flags = ['KERNEL_BACKGROUND_AUTOMATION_ENABLED', 'KERNEL_DISTRIBUTION_AUTOMATION_ENABLED', 'KERNEL_JIMENG_AUTO_TAKEOVER'];
+export function disabledEnvironment(bytes) {
+  const text = bytes.toString('utf8'); assert(Buffer.from(text, 'utf8').equals(bytes), 'Production environment must be losslessly UTF-8');
+  const originalFlags = {};
+  for (const key of flags) {
+    const matches = [...text.matchAll(new RegExp(`^(?:\\uFEFF)?${key}=([01])\\r?$`, 'gm'))];
+    assert.equal(matches.length, 1, 'Exactly one explicit value for each automation flag required'); originalFlags[key] = matches[0][1] === '1';
+  }
+  const disabled = text.replace(/^(\uFEFF?)(KERNEL_(?:BACKGROUND_AUTOMATION_ENABLED|DISTRIBUTION_AUTOMATION_ENABLED|JIMENG_AUTO_TAKEOVER))=([01])(?=\r?$)/gm, '$1$2=0');
+  return { bytes: Buffer.from(disabled, 'utf8'), originalFlags };
+}
+export function disableEnvironmentFiles(env, directory, write = writeFileSync) {
+  const original = readFileSync(env), target = join(directory, 'production.env'), disabled = disabledEnvironment(original);
+  if (existsSync(target)) assert(readFileSync(target).equals(original), 'Original environment changed while waiting');
+  else write(target, original, { flag: 'wx' });
+  write(join(directory, 'original-flags.json'), JSON.stringify(disabled.originalFlags));
+  write(join(directory, 'environment-change-intent.json'), JSON.stringify({ status: 'pending', originalSha256: digest(original), disabledSha256: digest(disabled.bytes) }));
+  // The write intent and original bytes exist before the only production write.
+  write(env, disabled.bytes);
+}
+export function environmentChangePending(directory) {
+  const file = join(directory, 'environment-change-intent.json'); if (!existsSync(file)) return false;
+  const intent = JSON.parse(readFileSync(file, 'utf8'));
+  assert(['pending', 'restoring', 'restored'].includes(intent.status), 'Unknown environment change intent');
+  return intent.status !== 'restored';
+}
+export function restoreEnvironmentFiles(env, directory) {
+  const original = readFileSync(join(directory, 'production.env')), intent = join(directory, 'environment-change-intent.json');
+  if (!existsSync(intent)) { assert(readFileSync(env).equals(original), 'No proven environment change intent'); return { restored: false, unchanged: true }; }
+  const proof = JSON.parse(readFileSync(intent, 'utf8'));
+  assert.equal(digest(original), proof.originalSha256, 'Original environment backup changed');
+  assert(['pending', 'restoring', 'restored'].includes(proof.status), 'Unknown environment change intent');
+  // A consumed intent never authorizes another write. In particular, another
+  // user may change the environment during the next natural idle wait.
+  if (proof.status === 'restored') return { restored: false, unchanged: true, reason: 'no_pending_change' };
+  const current = readFileSync(env), disabled = disabledEnvironment(original).bytes;
+  assert.equal(digest(disabled), proof.disabledSha256, 'Maintenance byte target changed');
+  const partial = target => current.length < target.length && current.equals(target.subarray(0, current.length));
+  assert(current.equals(original) || current.equals(disabled) || partial(disabled) || proof.status === 'restoring' && partial(original),
+    'Current environment changed outside the proven maintenance write; preserving external bytes');
+  writeFileSync(intent, JSON.stringify({ ...proof, status: 'restoring' }));
+  if (!current.equals(original)) { writeFileSync(env, original); assert(readFileSync(env).equals(original)); }
+  writeFileSync(intent, JSON.stringify({ ...proof, status: 'restored' }));
+  return { restored: true, unchanged: current.equals(original) };
+}
+export function parkedOwner(job, owner, parent, child) {
+  const parked = ['attention', 'paused', 'completed', 'cancelled', 'awaiting_keyframe_review'];
+  return Boolean(owner?.pipelineId && owner.runId && owner.shotNodeId && job.target_type === 'shot'
+    && parent?.id === owner.pipelineId && parent.run_id === owner.runId && parked.includes(parent.status) && !parent.active_job_id
+    && child?.id === owner.shotNodeId && child.parent_pipeline_id === owner.pipelineId && child.run_id === owner.runId
+    && child.scope_shot_id === job.target_id && parked.includes(child.status) && !child.active_job_id);
+}
+export function hasSubmissionEvidence(job, task) {
+  return Boolean(task?.submissionAttempt || task?.submittedAt || task?.boundRecord || task?.resultPath || task?.resultSource
+    || task?.remoteMediaUrl || task?.resultDetectedAt || task?.resultCollectionStartedAt || task?.remoteUrl
+    || ['submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected'].includes(task?.automation?.checkpoint)
+    || ['submitted', 'awaiting_collection', 'collecting_result', 'completed'].includes(task?.state)
+    || (Number(job.cost_micros) > 0) || job.output_json && job.output_json !== 'null' && job.output_json !== '{}');
+}
+export function dormantVideo(job, task, profile, owner, parent, child, now = Date.now()) {
+  const expiry = task?.automation?.lease?.expiresAt;
+  return Boolean(job.capability === 'video' && job.status === 'running' && job.remote_task_id === job.id
+    && profile?.adapter === 'jimeng-browser' && task?.id === job.id && task.jobId === job.id
+    && !hasSubmissionEvidence(job, task) && (!task?.automation?.lease || Number.isFinite(Date.parse(expiry)) && Date.parse(expiry) <= now)
+    && ['task_created', 'page_opened', 'model_selected', 'references_uploaded', 'prompt_filled'].includes(task?.automation?.checkpoint)
+    && ['awaiting_browser', 'paused', 'cancelled', 'awaiting_manual', 'awaiting_confirmation', 'auto_confirming', 'blocked_interference'].includes(task.state)
+    && parkedOwner(job, owner, parent, child));
+}
+export function assertTwoIdle(first, second, now = Date.now()) {
+  assert(first.idle && second.idle, 'Two naturally idle observations required');
+  const a = Date.parse(first.at), b = Date.parse(second.at);
+  assert(Number.isFinite(a) && Number.isFinite(b) && b - a >= 2000 && b - a <= 15000, 'Idle observations must be distinct and recent');
+  assert(now - b >= 0 && now - b <= 5000, 'Last idle proof expired');
+  assert.equal(first.baseRevision, second.baseRevision); assert.equal(first.previous, second.previous);
+  assert.equal(first.observedRelease, second.observedRelease); assert.equal(first.observedRevision, second.observedRevision);
+}
+export function taskPackageActive(task, linkedJob, provenDormant, now = Date.now()) {
+  if (!task || typeof task.id !== 'string' || typeof task.state !== 'string') return true;
+  const lease = task.automation?.lease;
+  if (lease && (!Number.isFinite(Date.parse(lease.expiresAt)) || Date.parse(lease.expiresAt) > now)) return true;
+  if (['completed', 'failed', 'cancelled', 'paused', 'awaiting_manual'].includes(task.state)) return false;
+  if (provenDormant && linkedJob?.id === task.id && task.jobId === task.id && !hasSubmissionEvidence(linkedJob, task)) return false;
+  return true;
+}
+export function expiredUnownedText(row, now = Date.now()) {
+  return row.status === 'queued' && row.attempt === 0
+    && ['owner_id', 'process_id', 'process_token', 'lease_id', 'started_at', 'heartbeat_at', 'execution_deadline_at', 'adapter_settled_at'].every(key => Object.hasOwn(row, key) && row[key] === null)
+    && Number.isFinite(row.queue_deadline_at) && row.queue_deadline_at > 0 && row.queue_deadline_at <= now
+    && Number.isFinite(row.deadline_at) && row.deadline_at > 0 && row.deadline_at <= now;
+}
+export function leaseOwnerAlive(pid, probe = value => process.kill(value, 0)) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return true;
+  try { probe(pid); return true; } catch (error) { return error.code !== 'ESRCH'; }
+}
+export function dormantShotPipeline(child, parent, attachedJob, evidence) {
+  const known = value => typeof value === 'string' && value.length > 0;
+  const emptyJob = value => value === null || value === '';
+  if (!child || !parent || ![child.id, child.parent_pipeline_id, child.episode_id, child.run_id, child.scope_shot_id, parent.id, parent.episode_id, parent.run_id].every(known)
+    || child.parent_pipeline_id !== parent.id || child.episode_id !== parent.episode_id
+    || !['running', 'cancelled', 'completed', 'paused', 'attention'].includes(child.status)
+    || !['completed', 'cancelled', 'paused', 'waiting-upload'].includes(parent.status) || !emptyJob(parent.active_job_id)
+    || !evidence || !['jobs', 'leases', 'browserOwners', 'taskPackages'].every(key => Array.isArray(evidence[key]) && evidence[key].length === 0)) return false;
+  const childUpdated = Date.parse(child.updated_at), parentUpdated = Date.parse(parent.updated_at), parentStarted = Date.parse(parent.started_at);
+  if (!Number.isFinite(childUpdated) || !Number.isFinite(parentUpdated) || childUpdated > parentUpdated) return false;
+  if (['completed', 'cancelled'].includes(parent.status)) {
+    const finished = Date.parse(parent.finished_at);
+    if (!Number.isFinite(finished) || finished > parentUpdated || Number.isFinite(parentStarted) && finished < parentStarted) return false;
+  }
+  const sameRun = child.run_id === parent.run_id;
+  if (!sameRun && (!['completed', 'cancelled'].includes(parent.status) || !Number.isFinite(parentStarted) || childUpdated >= parentStarted || parentStarted > parentUpdated)) return false;
+  if (parent.status === 'waiting-upload' && (!sameRun || parent.stage !== 'await-upscale')) return false;
+  if (parent.status === 'completed' && parent.stage !== 'completed') return false;
+  if (!emptyJob(child.active_job_id)) {
+    if (!known(child.active_job_id) || attachedJob?.id !== child.active_job_id || !['succeeded', 'failed', 'cancelled'].includes(attachedJob.status)) return false;
+    const owner = parse(attachedJob.input_json)?.options?.pipelineOwner;
+    if (owner && (owner.pipelineId !== parent.id || owner.runId !== child.run_id || owner.shotNodeId !== child.id)) return false;
+    if (!owner && !(attachedJob.target_type === 'shot' && attachedJob.target_id === child.scope_shot_id)) return false;
+  }
+  return !sameRun ? 'superseded_run_before_terminal_parent_no_execution'
+    : `parent_${parent.status.replace('-', '_')}_same_run_no_execution`;
+}
+export function recoveryAction(state) {
+  // A last-minute busy rejection must restore only the bytes changed for
+  // maintenance, without stopping the host that just acquired new work.
+  return { restoreEnvironment: state.environmentChanged, stopVerifiedHost: state.maintenanceStarted,
+    restorePreviousPointer: state.switched, startPreviousHost: state.maintenanceStarted };
+}
+export function provenSupervisorStop(desired, receipts, revision, target) {
+  return desired?.mode === 'stopped' && Number.isSafeInteger(desired.revision) && desired.revision > 0 && receipts.some(receipt =>
+    receipt?.stopped === true && receipt.desiredRevision === desired.revision && receipt.revision === revision && receipt.observedRelease === canonical(target));
+}
+function stopReceipts(plan) {
+  return readdirSync(plan.backup).filter(name => name.endsWith('.supervisor-stop.json')).map(name => {
+    const receipt = parse(readFileSync(join(plan.backup, name), 'utf8'));
+    const exitFile = join(plan.backup, name.replace(/\.supervisor-stop\.json$/u, '.api-exit.json'));
+    const exited = existsSync(exitFile) && parse(readFileSync(exitFile, 'utf8'));
+    return exited?.exited === true && Number.isInteger(exited.pid) && exited.pid > 0 && /^\d+$/u.test(exited.birth) && /^[a-f0-9]{64}$/u.test(exited.commandSha256) ? receipt : null;
+  });
+}
+function git(root, args) {
+  const r = spawnSync('git', ['-C', root, ...args], { encoding: 'utf8', windowsHide: true });
+  assert.equal(r.status, 0, 'Git release identity unavailable'); return r.stdout.trim();
+}
+export function assertCandidate(plan) {
+  validateBindings(plan); assert.equal(realpathSync(plan.candidate).toLowerCase(), resolve(plan.candidate).toLowerCase(), 'Candidate may not redirect');
+  const manifest = JSON.parse(readFileSync(join(plan.candidate, 'dist/release-manifest.json'), 'utf8'));
+  assert.equal(manifest.dirty, false); assert.equal(manifest.revision, plan.revision);
+  assert.equal(git(plan.candidate, ['rev-parse', 'HEAD']), plan.revision);
+  assert.equal(git(plan.candidate, ['status', '--porcelain']), '', 'Candidate must be clean');
+  assert.deepEqual(releaseSourceFingerprint(plan.candidate), plan.sourceFingerprint);
+  assert.deepEqual(manifest.sourceFingerprint, plan.sourceFingerprint);
+  assertHelperHashes(plan, join(plan.candidate, 'scripts'));
+  for (const key of ['actualBackendAssemblyUi', 'actualBackendWorkbenchUi', 'performanceRecovery', 'productionStartupShadow']) assert.equal(manifest.systemAcceptance?.[key], 'passed', `${key} actual isolated acceptance required`);
+  for (const evidence of plan.evidence) {
+    const bytes = readFileSync(evidence.path); assert.equal(digest(bytes), evidence.sha256, 'Acceptance evidence changed');
+    const result = JSON.parse(bytes); assert.equal(result.passed, true); assert.equal(result.productionTouched, false);
+    assert(Number.isFinite(Date.parse(result.at)) && Date.now() - Date.parse(result.at) >= 0 && Date.now() - Date.parse(result.at) < 86400000, 'Fresh isolated acceptance required');
+    if (Array.isArray(result.results)) assert(result.results.every(item => item.passed === true));
+    assert.equal(canonical(evidence.kind === 'performance' ? result.candidateSource : result.source), canonical(plan.candidate), 'Acceptance must run on exact candidate');
+    assert.deepEqual(result.sourceFingerprint, plan.sourceFingerprint, 'Exact tested source required');
+    if (['assembly', 'workbench'].includes(evidence.kind)) { assert.equal(result.realBackendWrites, true); assert.equal(result.locallyAcknowledgedWrites, 0); }
+    if (evidence.kind === 'startup') { assert.equal(result.allBusinessRowsUnchanged, true); assert.equal(result.taskPackagesUnchanged, true); }
+    if (evidence.kind === 'performance') {
+      assert.deepEqual(result.sourceFingerprint, plan.sourceFingerprint); assert.equal(result.baselineRevision, plan.baseRevision);
+      assert.equal(canonical(result.baselineSource), canonical(plan.previous));
+      assert.deepEqual(result.baselineSourceFingerprint, JSON.parse(readFileSync(join(plan.previous, 'dist/release-manifest.json'), 'utf8')).sourceFingerprint);
+    }
+  }
+  assert.deepEqual(plan.evidence.map(item => item.kind).sort(), ['assembly', 'workbench', 'performance', 'startup'].sort(), 'Every isolated gate must be bound exactly once');
+}
+export function assertCurrent(plan, expected = plan.previous) {
+  assert(lstatSync(plan.current).isSymbolicLink(), 'Current must be a junction');
+  assert.equal(canonical(realpathSync(plan.current)), canonical(expected), 'Current production pointer changed');
+}
+export function assertBaseline(plan) {
+  assertCurrent(plan); assert.equal(git(plan.current, ['rev-parse', 'HEAD']), plan.baseRevision);
+  const manifest = JSON.parse(readFileSync(join(plan.previous, 'dist/release-manifest.json'), 'utf8'));
+  assert.equal(manifest.revision, plan.baseRevision); assert.equal(manifest.dirty, false);
+  assert.equal(git(plan.previous, ['status', '--porcelain']), '', 'Accepted production source must remain clean');
+  assert.deepEqual(releaseSourceFingerprint(plan.previous), manifest.sourceFingerprint, 'Accepted production source fingerprint changed');
+  assert.equal(digest(readFileSync(plan.config)), plan.configSha256);
+}
+function openRead(plan) {
+  const db = new DatabaseSync(plan.database, { readOnly: true }); db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000; BEGIN'); return db;
+}
+const parse = value => { try { return JSON.parse(value); } catch { return null; } };
+export function readIdleState(plan) {
+  const db = openRead(plan);
+  try {
+    const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
+    const statuses = (table, values) => tables.has(table) ? db.prepare(`SELECT id FROM "${table}" WHERE status IN (${values.map(() => '?').join(',')})`).all(...values).map(row => row.id) : [];
+    const jobs = db.prepare("SELECT * FROM jobs WHERE status IN ('running','queued')").all();
+    const ownerFor = job => {
+      const owner = parse(job.input_json)?.options?.pipelineOwner;
+      if (!owner?.shotNodeId) return [owner, null, null];
+      return [owner, db.prepare('SELECT id,run_id,status,active_job_id FROM episode_pipelines WHERE id=?').get(owner.pipelineId),
+        db.prepare('SELECT id,parent_pipeline_id,run_id,scope_shot_id,status,active_job_id FROM episode_shot_pipelines WHERE id=?').get(owner.shotNodeId)];
+    };
+    const activeJobs = [], dormantJobs = [];
+    for (const job of jobs) {
+      const [owner, parent, child] = ownerFor(job);
+      const parked = job.status === 'queued' && job.attempt === 0 && !job.remote_task_id && !hasSubmissionEvidence(job, null) && parkedOwner(job, owner, parent, child);
+      let dormant = false;
+      if (job.capability === 'video' && /^job_[A-Za-z0-9_-]+$/u.test(job.id)) {
+        const file = join(plan.tasks, `${job.id}.json`);
+        if (existsSync(file)) dormant = dormantVideo(job, parse(readFileSync(file, 'utf8')), parse(job.profile_snapshot_json), owner, parent, child);
+      }
+      (parked || dormant ? dormantJobs : activeJobs).push({ id: job.id, capability: job.capability, status: job.status });
+    }
+    const textRows = db.prepare("SELECT id,status,attempt,owner_id,process_id,process_token,lease_id,started_at,heartbeat_at,execution_deadline_at,adapter_settled_at,queue_deadline_at,deadline_at FROM durable_text_invocations WHERE status IN ('queued','running')").all();
+    const allJobs = new Map(db.prepare('SELECT id,status,capability,target_type,target_id,input_json,cost_micros,output_json FROM jobs').all().map(row => [row.id, row]));
+    const dormantIds = new Set(dormantJobs.map(row => row.id)), packageBlocks = [], packageEvidence = [];
+    for (const name of readdirSync(plan.tasks).filter(name => name.endsWith('.json'))) {
+      const task = parse(readFileSync(join(plan.tasks, name), 'utf8'));
+      const linked = task && allJobs.get(task.jobId ?? task.id);
+      const blocking = task?.id !== name.slice(0, -5) || taskPackageActive(task, linked, dormantIds.has(task?.id));
+      if (blocking) packageBlocks.push({ id: task?.id ?? name, state: task?.state ?? 'invalid' });
+      const paidInFlight = hasSubmissionEvidence(linked ?? {}, task) && !(task?.state === 'completed' && task.automation?.checkpoint === 'result_collected' && linked?.status === 'succeeded');
+      packageEvidence.push({ task, linked, blocking: blocking || paidInFlight });
+    }
+    const leases = db.prepare('SELECT id,task_id,process_id FROM provider_account_leases').all().filter(row => leaseOwnerAlive(row.process_id));
+    const browserOwners = db.prepare("SELECT task_id,slot,status FROM jimeng_takeover_attempts WHERE status IN ('reserved','running')").all();
+    const parents = new Map(db.prepare('SELECT id,episode_id,run_id,status,stage,active_job_id,started_at,finished_at,updated_at FROM episode_pipelines').all().map(row => [row.id, row]));
+    const jobOwners = new Map([...allJobs.values()].map(job => [job.id, parse(job.input_json)?.options?.pipelineOwner]));
+    const childRows = db.prepare("SELECT id,parent_pipeline_id,episode_id,run_id,scope_shot_id,status,stage,active_job_id,updated_at FROM episode_shot_pipelines WHERE status='running' OR (active_job_id IS NOT NULL AND active_job_id<>'')").all();
+    const shotPipelines = [], dormantShotPipelines = [];
+    for (const child of childRows) {
+      const associated = job => { const owner = jobOwners.get(job.id);
+        return job.id === child.active_job_id || job.target_type === 'shot' && job.target_id === child.scope_shot_id
+          || owner?.shotNodeId === child.id;
+      };
+      const associatedJobs = [...allJobs.values()].filter(associated), relatedIds = new Set(associatedJobs.map(job => job.id));
+      const reason = dormantShotPipeline(child, parents.get(child.parent_pipeline_id), allJobs.get(child.active_job_id), {
+        jobs: associatedJobs.filter(job => !['succeeded', 'failed', 'cancelled'].includes(job.status)),
+        leases: leases.filter(row => relatedIds.has(row.task_id) || !allJobs.has(row.task_id)),
+        browserOwners: browserOwners.filter(row => relatedIds.has(row.task_id) || !allJobs.has(row.task_id)),
+        taskPackages: packageEvidence.filter(row => row.blocking && (!row.linked || relatedIds.has(row.linked.id))),
+      });
+      if (reason) dormantShotPipelines.push({ id: child.id, parentPipelineId: child.parent_pipeline_id, runId: child.run_id, status: child.status,
+        parentStatus: parents.get(child.parent_pipeline_id).status, reason, executionFeedConfirmed: false });
+      else shotPipelines.push({ id: child.id });
+    }
+    const blocks = { jobs: activeJobs, taskPackages: packageBlocks,
+      leases, browserOwners,
+      text: textRows.filter(row => !expiredUnownedText(row)).map(row => ({ id: row.id, status: row.status })), media: statuses('media_work_runs', ['running']),
+      render: statuses('assembly_renders', ['queued', 'running']), subtitle: statuses('assembly_subtitle_tracks', ['queued', 'running']),
+      recaps: statuses('assembly_recaps', ['queued', 'running']), manualEdits: statuses('shot_video_edits', ['queued', 'running']),
+      alignment: statuses('assembly_subtitle_alignments', ['queued', 'running']),
+      pipelines: db.prepare("SELECT id FROM episode_pipelines WHERE status='running' OR (active_job_id IS NOT NULL AND active_job_id<>'')").all(),
+      shotPipelines,
+      imageQc: tables.has('keyframe_image_qc') ? db.prepare("SELECT asset_id FROM keyframe_image_qc WHERE status IN ('queued','running')").all() : [],
+    };
+    return { at: new Date().toISOString(), baseRevision: plan.baseRevision, previous: plan.previous,
+      idle: Object.values(blocks).every(rows => rows.length === 0), blocks, dormantJobs, dormantShotPipelines,
+      dormantText: textRows.filter(row => expiredUnownedText(row)).map(row => ({ id: row.id, reason: 'unowned original deadlines already expired; never executed or rewritten' })) };
+  } finally { db.exec('ROLLBACK'); db.close(); }
+}
+export async function confirmIdleExecution(state, readFeed) {
+  const result = { ...state, blocks: { ...state.blocks }, idle: false };
+  if (state.idle !== true || Object.values(result.blocks).some(rows => !Array.isArray(rows) || rows.length > 0)) {
+    // Existing durable work already disproves idle. Do not add load or make
+    // ordinary waiting depend on an HTTP request to the busy API.
+    result.laneEvidence = { confirmed: false, reason: 'durable_work_active' };
+    result.at = new Date().toISOString(); return result;
+  }
+  const unconfirmed = reason => {
+    result.laneEvidence = { confirmed: false, reason };
+    result.blocks.unconfirmedExecution = [{ reason }];
+  };
+  try {
+    const response = await readFeed();
+    if (response?.ok !== true) unconfirmed('feed_http_unavailable');
+    else {
+      const feed = await response.json();
+      if (feed?.ok !== true || !Array.isArray(feed.lanes) || feed.lanes.length === 0) unconfirmed('feed_execution_state_unavailable');
+      else if (feed.lanes.some(lane => !lane || !Number.isFinite(lane.active) || lane.active < 0)) unconfirmed('feed_active_count_invalid');
+      else {
+        result.blocks.executingLanes = feed.lanes.filter(lane => lane.active > 0).map(lane => ({ id: lane.id, active: lane.active }));
+        result.laneEvidence = { confirmed: true };
+        result.idle = result.blocks.executingLanes.length === 0;
+        if (result.idle && Array.isArray(state.dormantShotPipelines)) result.dormantShotPipelines = state.dormantShotPipelines.map(row => ({ ...row, executionFeedConfirmed: true }));
+      }
+    }
+  } catch {
+    // Timeouts, malformed JSON and transport errors are unconfirmed execution
+    // evidence, never idle and never a reason to consume the one-shot publisher.
+    // Do not expose a response body, task payload or arbitrary exception text.
+    unconfirmed('feed_read_failed');
+  }
+  result.at = new Date().toISOString(); return result;
+}
+export async function observeIdle(plan, expected = realpathSync(plan.current)) {
+  assert([canonical(plan.previous), canonical(plan.candidate)].includes(canonical(expected)), 'Unexpected release for natural idle evidence');
+  validateBindings(plan); assertCurrent(plan, expected);
+  assert.equal(git(plan.current, ['rev-parse', 'HEAD']), canonical(expected) === canonical(plan.previous) ? plan.baseRevision : plan.revision);
+  assert.equal(digest(readFileSync(plan.config)), plan.configSha256, 'Service configuration changed');
+  const result = { ...readIdleState(plan), observedRelease: expected, observedRevision: canonical(expected) === canonical(plan.previous) ? plan.baseRevision : plan.revision };
+  return confirmIdleExecution(result, () => fetch(`${plan.origin}/api/pipeline-feed`, { signal: AbortSignal.timeout(5000) }));
+}
+export async function withFinalStopFence(database, { prepare = () => {}, check, stop, exited, resume = () => {}, timeoutMs = 2000 }) {
+  assert(existsSync(database), 'Final fence requires the existing database');
+  const db = new DatabaseSync(database); db.exec('PRAGMA busy_timeout=100');
+  try {
+    // Enter only after natural idle and OS evidence, never to manufacture idle.
+    // Kernel reservations, leases and submission writes cannot pass this fence.
+    db.exec('BEGIN IMMEDIATE');
+    await prepare();
+    const checked = check(); assert(!checked || typeof checked.then !== 'function', 'Final locked check must be synchronous');
+    await stop();
+    const deadline = Date.now() + timeoutMs;
+    while (!exited()) { assert(Date.now() < deadline, 'Verified API exit was not observed'); await new Promise(done => setTimeout(done, 20)); }
+  } catch (error) { await resume(); throw error; }
+  finally { if (db.isTransaction) db.exec('ROLLBACK'); db.close(); }
+}
+export async function withSupervisorStopFence(control, operation) {
+  control.db.exec('BEGIN IMMEDIATE');
+  try {
+    const desired = control.get('desired'); assert.equal(desired?.mode, 'running', 'Supervisor must still accept work before final maintenance');
+    let committed = false;
+    const result = await operation(() => {
+      assert(!committed, 'Supervisor stop already committed');
+      const stopped = { mode: 'stopped', revision: desired.revision + 1, at: new Date().toISOString() };
+      control.set('desired', stopped);
+      control.db.exec('COMMIT'); committed = true; return stopped;
+    });
+    assert(committed, 'Verified API exit must commit supervisor stop'); return result;
+  } finally { if (control.db.isTransaction) control.db.exec('ROLLBACK'); }
+}
+export async function openApiStopHandle(powershell, helper, owner, maxHoldMs = 5000, exitReceipt) {
+  const args = ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', helper,
+    '-ProcessId', String(owner.pid), '-ExpectedBirth', String(owner.birth), '-ExpectedCommandHash', owner.commandHash ?? digest(owner.command),
+    '-ExpectedPort', String(owner.port ?? 8788), '-MaxHoldMs', String(maxHoldMs)];
+  if (exitReceipt) args.push('-ExitReceipt', resolve(exitReceipt));
+  const child = spawn(powershell, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  let buffer = '', errors = '', closed = false, released = false, terminated = false, frozen = false, receiptFailed = false; const lines = [], pending = [];
+  const deliver = line => {
+    if (line === 'API_FROZEN') frozen = true;
+    if (line === 'API_RELEASED') { released = true; frozen = false; }
+    if (line === 'API_EXITED') { terminated = true; frozen = false; }
+    if (line === 'API_EXIT_RECEIPT_FAILED') {
+      receiptFailed = true;
+      const receiptIndex = pending.findIndex(item => item.expected === 'API_EXIT_RECEIPT_SAVED');
+      if (receiptIndex >= 0) { const item = pending.splice(receiptIndex, 1)[0]; clearTimeout(item.timer); item.reject(new Error('Verified API exit receipt could not be persisted')); }
+    }
+    const index = pending.findIndex(item => item.expected === line); if (index < 0) lines.push(line);
+    else { const item = pending.splice(index, 1)[0]; clearTimeout(item.timer); item.resolve(); } };
+  child.stdout.on('data', data => { buffer += data; let end; while ((end = buffer.indexOf('\n')) >= 0) { deliver(buffer.slice(0, end).trim()); buffer = buffer.slice(end + 1); } });
+  child.stderr.on('data', data => { errors = (errors + data).slice(-4000); });
+  const fail = () => { closed = true; for (const item of pending.splice(0)) { clearTimeout(item.timer); item.reject(new Error('Verified API handle protocol failed: ' + errors)); } };
+  child.once('error', fail); child.once('close', fail);
+  const wait = expected => {
+    if (expected === 'API_EXIT_RECEIPT_SAVED' && receiptFailed) return Promise.reject(new Error('Verified API exit receipt could not be persisted'));
+    const index = lines.indexOf(expected); if (index >= 0) { lines.splice(index, 1); return Promise.resolve(); }
+    if (closed) return Promise.reject(new Error('API handle helper exited without proof'));
+    return new Promise((resolve, reject) => { const item = { expected, resolve, reject }; item.timer = setTimeout(() => {
+      const index = pending.indexOf(item); if (index >= 0) pending.splice(index, 1); reject(new Error('API handle protocol timed out'));
+    }, 20000); pending.push(item); });
+  };
+  const send = value => { assert(!closed, 'API handle is no longer available'); child.stdin.write(value + '\n'); };
+  child.stdin.on('error', () => {});
+  const result = {
+    freeze: async () => { assert(!frozen && !released && !terminated); send('FREEZE'); await wait('API_FROZEN'); },
+    terminate: async () => {
+      try {
+        assert(frozen && !released && !terminated, 'API is no longer frozen'); send('CHECK'); await wait('API_FROZEN_PROOF'); send('KILL'); await wait('API_EXITED');
+        if (exitReceipt) await wait('API_EXIT_RECEIPT_SAVED');
+      } catch (error) {
+        if (terminated) error.verifiedApiExit = { pid: owner.pid, birth: owner.birth, commandSha256: owner.commandHash ?? digest(owner.command) };
+        throw error;
+      }
+    },
+    resume: async () => { if (released || terminated) return;
+      if (!closed) child.stdin.end('RESUME\n');
+      await wait('API_RELEASED'); assert(!frozen, 'API release proof missing'); },
+    closeInput: () => child.stdin.end(),
+    exited: () => terminated,
+    released: () => released,
+  };
+  try { await wait('HANDLE_READY'); return result; } catch (error) { child.stdin.end(); throw error; }
+}
+export function snapshot(plan) {
+  const db = openRead(plan), fingerprints = {}, tasks = {}, leases = {};
+  try {
+    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' AND name<>'provider_process_owners' ORDER BY name").all()) {
+      const rows = db.prepare(`SELECT * FROM "${name.replaceAll('"', '""')}"`).all();
+      fingerprints[name] = { count: rows.length, hash: digest(rows.map(row => JSON.stringify(row)).sort().join('\n')) };
+      if (name === 'provider_account_leases') for (const row of rows) leases[row.id] = { hash: digest(JSON.stringify(row)), pid: row.process_id };
+    }
+    for (const name of readdirSync(plan.tasks).filter(name => name.endsWith('.json')).sort()) tasks[name] = digest(readFileSync(join(plan.tasks, name)));
+    assert.equal(db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+    return { at: new Date().toISOString(), fingerprints, tasks, leases, integrity: 'ok' };
+  } finally { db.exec('ROLLBACK'); db.close(); }
+}
+export function verifySnapshot(before, after) {
+  assert.deepEqual(after.tasks, before.tasks, 'Original browser task bytes changed');
+  const names = new Set([...Object.keys(before.fingerprints), ...Object.keys(after.fingerprints)]);
+  for (const name of names) if (name !== 'provider_account_leases') assert.deepEqual(after.fingerprints[name], before.fingerprints[name], `Business data changed: ${name}`);
+  for (const [id, row] of Object.entries(after.leases)) assert.deepEqual(row, before.leases[id], 'Provider lease added or altered');
+  for (const [id, row] of Object.entries(before.leases)) if (!after.leases[id]) {
+    assert(Number.isSafeInteger(row.pid) && row.pid > 0, 'Only a valid original positive lease PID can prove exit');
+    try { process.kill(row.pid, 0); throw new Error('Live lease removed'); } catch (error) { assert.equal(error.code, 'ESRCH', 'Only definitely exited leases may disappear'); }
+  }
+  assert.equal(after.integrity, 'ok'); return true;
+}
+async function command(plan, mode, file) {
+  if (mode === 'preflight') { assertCandidate(plan); assertBaseline(plan); }
+  else if (mode === 'begin') { writeFileSync(join(plan.backup, 'publisher-started.json'), JSON.stringify({ at: new Date().toISOString(), revision: plan.revision }), { flag: 'wx' }); }
+  else if (mode === 'recovery-plan') return recoveryAction(JSON.parse(readFileSync(file, 'utf8')));
+  else if (mode === 'restore-missing-pointer-proof') {
+    assert(!existsSync(plan.current), 'Missing pointer recovery only');
+    assert(lstatSync(plan.rollback).isSymbolicLink(), 'Rollback must be the verified junction');
+    assert.equal(canonical(realpathSync(plan.rollback)), canonical(plan.previous));
+    assert.equal(digest(readFileSync(plan.config)), plan.configSha256);
+    const { loadConfig, store, probe, ownedProcesses } = await import(pathToFileURL(join(plan.previous, 'scripts/service-supervisor.mjs')).href);
+    const config = loadConfig(plan.config), control = store(config);
+    try {
+      assert(provenSupervisorStop(control.get('desired'), stopReceipts(plan), plan.revision, plan.previous), 'No original verified stop proof for missing pointer recovery');
+      const observed = await probe(config, [], true); assert.deepEqual(observed.listeners, []); assert.equal(ownedProcesses(observed, config).length, 0);
+      assert(provenSupervisorStop(control.get('desired'), stopReceipts(plan), plan.revision, plan.previous));
+    } finally { control.db.close(); }
+    return { restorePreviousPointer: true, stopped: true, processMutations: 0 };
+  }
+  else if (mode === 'idle') { const result = await observeIdle(plan); writeFileSync(file, JSON.stringify(result)); return result; }
+  else if (mode === 'snapshot') { assert(!existsSync(file)); const result = snapshot(plan); writeFileSync(file, JSON.stringify(result)); return { tables: Object.keys(result.fingerprints).length, taskPackages: Object.keys(result.tasks).length, integrity: result.integrity }; }
+  else if (mode === 'verify') { verifySnapshot(JSON.parse(readFileSync(file, 'utf8')), snapshot(plan)); return { passed: true }; }
+  else if (mode === 'two-idle') { assertTwoIdle(JSON.parse(readFileSync(join(plan.backup, 'idle-1.json'), 'utf8')), JSON.parse(readFileSync(join(plan.backup, 'idle-2.json'), 'utf8'))); }
+  else if (mode === 'disable-env') {
+    disableEnvironmentFiles(plan.env, plan.backup);
+  } else if (mode === 'restore-env') {
+    return { passed: true, mode, ...restoreEnvironmentFiles(plan.env, plan.backup) };
+  } else if (mode === 'environment-change-state') {
+    return { pending: environmentChangePending(plan.backup) };
+  } else if (mode === 'backup') {
+    const path = join(plan.backup, 'kernel.sqlite'); assert(!existsSync(path));
+    const db = new DatabaseSync(plan.database, { readOnly: true }); try { await backup(db, path); } finally { db.close(); }
+    const copied = new DatabaseSync(path, { readOnly: true }); try { assert.equal(copied.prepare('PRAGMA integrity_check').get().integrity_check, 'ok'); } finally { copied.close(); }
+    const destination = join(plan.backup, 'jimeng-task-packages'); assert(!existsSync(destination)); mkdirSync(destination);
+    for (const name of readdirSync(plan.tasks).filter(name => name.endsWith('.json'))) { copyFileSync(join(plan.tasks, name), join(destination, name)); assert.equal(digest(readFileSync(join(plan.tasks, name))), digest(readFileSync(join(destination, name)))); }
+    return { integrity: 'ok', taskPackages: readdirSync(destination).length };
+  } else if (mode === 'stop-verified-host') {
+    const { loadConfig, probe, ownedProcesses, sameProcess, store } = await import(pathToFileURL(join(plan.previous, 'scripts/service-supervisor.mjs')).href);
+    assert.equal(digest(readFileSync(plan.config)), plan.configSha256, 'Service configuration changed');
+    const config = loadConfig(plan.config);
+    const target = canonical(realpathSync(plan.current));
+    assert([canonical(plan.previous), canonical(plan.candidate)].includes(target), 'Unexpected release before stopping');
+    const observed = await probe(config, [], true), owners = ownedProcesses(observed, config);
+    if (!owners.length && !observed.listeners.length) {
+      // An absent host alone is insufficient: the accepted supervisor's spawn
+      // gate reads desired outside a writer transaction. A running supervisor
+      // may still spawn after an absence probe. Only our prior confirmed stop
+      // receipt with the unchanged stopped control revision proves maintenance.
+      const control = store(config);
+      try {
+        const desired = control.get('desired');
+        const proven = provenSupervisorStop(desired, stopReceipts(plan), plan.revision, target);
+        if (!proven) return { stopped: false, busy: true, resumed: true, reason: 'Absent API has no atomic supervisor stop proof; retaining pointer' };
+        assert(readIdleState(plan).idle); verifySnapshot(JSON.parse(readFileSync(file, 'utf8')), snapshot(plan));
+        const fresh = await probe(config, [], true); assert.deepEqual(fresh.listeners, []); assert.equal(ownedProcesses(fresh, config).length, 0);
+      } finally { control.db.close(); }
+      return { stopped: true, alreadyExited: true, childrenStopped: 0 };
+    }
+    assert.equal(owners.length, 1); const owner = owners[0]; assert.deepEqual(observed.listeners, [owner.pid]);
+    const expectedRelease = target === canonical(plan.previous) ? plan.previous : plan.candidate;
+    const first = await observeIdle(plan, expectedRelease);
+    if (!first.idle) return { stopped: false, busy: true, resumed: true, reason: 'New work before final maintenance' };
+    await new Promise(done => setTimeout(done, 3000));
+    const idle = await observeIdle(plan, expectedRelease);
+    if (!idle.idle) return { stopped: false, busy: true, resumed: true, reason: 'Work arrived between natural idle checks' };
+    assertTwoIdle(first, idle);
+    const fresh = await probe(config, [owner.pid], true); assert.deepEqual(fresh.listeners, [owner.pid]);
+    assert(sameProcess(fresh.processes.find(row => row.pid === owner.pid), owner), 'API OS identity changed');
+    assert.equal(ownedProcesses(fresh, config).length, 1);
+    assert(Date.now() - Date.parse(idle.at) <= 5000, 'Idle evidence expired during OS ownership proof');
+    // Opening a handle does not freeze anything. The short final maintenance
+    // starts only after natural idle and full OS birth/command/listener proof.
+    const before = JSON.parse(readFileSync(file, 'utf8')), receipt = file + '.api-exit.json';
+    assert(!existsSync(receipt), 'Do not replay an API stop attempt');
+    const handle = await openApiStopHandle(config.powershell, join(import.meta.dirname, 'final-api-stop.ps1'), { ...owner, port: config.port }, 5000, receipt);
+    const control = store(config);
+    try {
+      await withSupervisorStopFence(control, commitStopped => withFinalStopFence(plan.database, {
+        prepare: () => { assert(Date.now() - Date.parse(idle.at) <= 5000, 'Natural idle evidence expired before final freeze'); return handle.freeze(); },
+        check: () => { assert(readIdleState(plan).idle, 'New work acquired before final freeze'); verifySnapshot(before, snapshot(plan)); },
+        // The supervisor writer fence prevents restart while this same native
+        // handle terminates. Only a confirmed exit changes desired to stopped.
+        stop: async () => { await handle.terminate(); const desired = commitStopped();
+          writeFileSync(file + '.supervisor-stop.json', JSON.stringify({ stopped: true, revision: plan.revision, observedRelease: target, desiredRevision: desired.revision }), { flag: 'wx' });
+        }, exited: () => handle.exited(), resume: () => handle.resume(),
+      }));
+    } catch (error) {
+      if (handle.released() && !handle.exited() && !existsSync(receipt)) return { stopped: false, busy: true, resumed: true, reason: 'Final qualification changed or expired; API release and supervisor rollback proved' };
+      throw error;
+    } finally { try { await handle.resume(); } finally { control.db.close(); } }
+    return { stopped: true, verifiedApiPid: owner.pid, childrenStopped: 0 };
+  } else if (mode === 'accept') {
+    assertCurrent(plan, plan.candidate); const readings = [];
+    for (const path of ['/api/health', '/api/diagnostics/performance', '/api/distribution/tasks?view=summary&limit=5', '/api/assemblies']) {
+      const started = performance.now(), response = await fetch(plan.origin + path, { signal: AbortSignal.timeout(10000) });
+      const value = await response.json(), elapsedMs = Math.round(performance.now() - started); assert(response.ok && value.ok); assert(elapsedMs < 5000, 'Read-only production acceptance too slow');
+      if (path === '/api/health') { assert.equal(value.processPriority?.normal, true); assert(Object.values(value.runtime).every(enabled => enabled === false)); }
+      readings.push({ route: path.split('?')[0], elapsedMs });
+    }
+    writeFileSync(join(plan.backup, 'readonly-acceptance.json'), JSON.stringify({ passed: true, at: new Date().toISOString(), readings, mutations: 0 }));
+    verifySnapshot(JSON.parse(readFileSync(file, 'utf8')), snapshot(plan)); return { passed: true, readings };
+  } else throw new Error('Unknown release guard mode');
+  return { passed: true, mode };
+}
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  const [mode, planFile, file] = process.argv.slice(2); const plan = validateBindings(JSON.parse(readFileSync(planFile, 'utf8')));
+  try { assertHelperHashes(plan, import.meta.dirname); console.log(JSON.stringify(await command(plan, mode, file))); } catch (error) {
+    if (error.verifiedApiExit) console.log(JSON.stringify({ stopped: true, verifiedApiExited: true, receiptPersisted: false, needsSafeRecovery: true, ...error.verifiedApiExit }));
+    console.error(error.message); process.exitCode = 1;
+  }
+}

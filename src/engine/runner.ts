@@ -1,4 +1,5 @@
-import { ASSET_DIR, ROOT, all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { ASSET_DIR, ROOT, all, db, databaseVersion, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
+import { measureSyncWork } from "../performance/metrics.ts";
 import { getJimengBrowserTask, repairJimengUploadPreparation, repairJimengSubmissionPreparation, suspendObsoleteJimengPreparation } from "../providers/adapters/jimeng-browser.ts";
 import { isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
@@ -1021,6 +1022,36 @@ export async function reconcileOriginalCodexImageJob(jobId: string, options: { p
 }
 
 type ReservedJob = { job: JobRecord; startedNow: boolean; lease?: ProviderLease };
+let admissionBatch: Map<string, { version: string; rows: unknown[]; until?: number }> | undefined;
+/** Share queue metadata only during one synchronous dispatch turn. Claims,
+ * business ownership and provider/paid submission fences still read current
+ * state. A claim or another connection's commit invalidates this tiny snapshot;
+ * no cache survives the first await or an idle timer round. */
+export function withJobAdmissionBatch<T>(work: () => T): T {
+  const previous = admissionBatch;
+  admissionBatch = new Map();
+  try { return measureSyncWork("runner:admission-batch", work); }
+  finally { admissionBatch = previous; }
+}
+function admissionRows(sql: string): JobRecord[] {
+  if (!admissionBatch || db.isTransaction) return all<JobRecord>(sql);
+  const version = databaseVersion(), hit = admissionBatch.get(sql);
+  if (hit?.version === version) return hit.rows as JobRecord[];
+  const rows = all<JobRecord>(sql);
+  admissionBatch.set(sql, { version, rows });
+  return rows;
+}
+function admissionLeaseRequests(): ReturnType<typeof listProviderLeaseRequests> {
+  if (!admissionBatch || db.isTransaction) return listProviderLeaseRequests();
+  const key = "provider-lease-waiters", hit = admissionBatch.get(key), version = databaseVersion();
+  if (hit?.version === version && Date.now() < (hit.until ?? Infinity)) return hit.rows as ReturnType<typeof listProviderLeaseRequests>;
+  // This call retains the original expired/paused/dead waiter cleanup. A claim
+  // still performs its own fresh acquisition checks; only ordering metadata is
+  // shared, and a deadline/commit invalidates it within this synchronous turn.
+  const rows = listProviderLeaseRequests();
+  admissionBatch.set(key, { version: databaseVersion(), rows, until: Math.min(Infinity, ...rows.map(row => row.expires_at)) });
+  return rows;
+}
 
 /**
  * 同步完成任务占用，必须发生在第一个 await 之前。SQLite 的条件 UPDATE 让多个通道
@@ -1029,15 +1060,15 @@ type ReservedJob = { job: JobRecord; startedNow: boolean; lease?: ProviderLease 
 function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
   const laneKey = lane ?? "all";
   // Requests for full local lanes cannot keep otherwise usable account seats reserved.
-  const requests = listProviderLeaseRequests();
+  const requests = admissionLeaseRequests();
   for (const request of requests) {
     if (request.task_kind !== "job" || request.process_id !== process.pid) continue;
     const waitingJob = get<JobRecord>("SELECT * FROM jobs WHERE id=?", request.task_id);
     if (waitingJob && !laneHasCapacity(workerLaneForJob(waitingJob))) cancelProviderLeaseRequest(request.task_id);
   }
-  const leaseSequence = new Map(listProviderLeaseRequests().map((request) => [request.task_id, request.sequence]));
+  const leaseSequence = new Map(admissionLeaseRequests().map((request) => [request.task_id, request.sequence]));
   const reserveQueued = (): ReservedJob | undefined => {
-    const candidates = all<JobRecord>("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at,id")
+    const candidates = admissionRows("SELECT * FROM jobs WHERE status='queued' ORDER BY created_at,id")
       .filter((job) => !inFlightJobIds.has(job.id) && queuedBusinessOwnerReady(job) && laneHasCapacity(workerLaneForJob(job))).map((job) => {
         const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
         const workerLane = workerLaneForJob(job);
@@ -1065,7 +1096,7 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
     return undefined;
   };
   const reservePoll = (): ReservedJob | undefined => {
-    const remoteJobs = all<JobRecord>("SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at,id");
+    const remoteJobs = admissionRows("SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at,id");
     const running = remoteJobs.filter(job => {
       if (reconcileJimengPlatformFailure(job.id)) return false;
       const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
@@ -1153,7 +1184,7 @@ export async function tick(
   log: (m: string, e?: unknown) => void = () => {},
   lane?: WorkerLane,
 ): Promise<TickResult> {
-  const reserved = reserveJob(lane);
+  const reserved = measureSyncWork("runner:admission", () => reserveJob(lane));
   if (!reserved) return { did: false, reason: lane ? `${WORKER_LANE_LABELS[lane]}没有待推进的任务` : "没有待推进的任务" };
 
   const { job, startedNow, lease } = reserved;

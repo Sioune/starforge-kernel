@@ -3,7 +3,7 @@ import { isJimengTakeoverTaskCoolingDown, jimengTakeoverAction, validateJimengTa
 
 type Dependencies = {
   workers: TakeoverWorker[];
-  list: () => JimengBrowserTask[];
+  list: (fresh?: boolean, predicate?: (task: JimengBrowserTask) => boolean) => JimengBrowserTask[];
   get: (id: string) => JimengBrowserTask | undefined;
   assign: (id: string, slot: JimengWorkerSlot) => JimengBrowserTask | undefined;
   start: (task: JimengBrowserTask, worker: TakeoverWorker) => Promise<void>;
@@ -23,7 +23,11 @@ export function createJimengTakeoverPump(deps: Dependencies) {
       const assigned = new Map<JimengWorkerSlot, JimengBrowserTask>();
       const unassigned: JimengBrowserTask[] = [];
       const occupied = new Set<JimengWorkerSlot>();
-      const snapshot = deps.list();
+      // Discovery may use the watched index. Historical terminal packs cannot
+      // enter admission, and copying them every three seconds stalls the API.
+      // A candidate and the complete slot ownership are read fresh below.
+      const snapshot = deps.list(false, task => isJimengLeaseActive(task)
+        || !["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(task.state));
       // A living HTTP lease anywhere in this slot still owns the page, even
       // if another record would otherwise become this round's runnable head.
       for (const task of snapshot) if (task.workerSlot && isJimengLeaseActive(task)) occupied.add(task.workerSlot);
@@ -48,7 +52,7 @@ export function createJimengTakeoverPump(deps: Dependencies) {
           const latest = deps.get(taskId);
           if (!latest || latest.workerSlot !== worker.slot || !jimengTakeoverAction(latest) || isJimengLeaseActive(latest)
             || isJimengTakeoverTaskCoolingDown(latest.id)) return;
-          if (deps.list().some(other => other.workerSlot === worker.slot && isJimengLeaseActive(other))) return;
+          if (deps.list(true).some(other => other.workerSlot === worker.slot && isJimengLeaseActive(other))) return;
           await deps.start(latest, worker);
         }).catch(error => deps.onError(error, worker.slot)).finally(() => {
           if (starting.get(worker.slot) === work) starting.delete(worker.slot);

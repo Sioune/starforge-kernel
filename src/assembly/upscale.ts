@@ -15,12 +15,14 @@ import { resolveMergeInputs } from "./recap.ts";
 import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 import { assemblyBgmSettings, assertFeatureSoundtrackPlan, featureSoundtrackPlan } from "./upscale-soundtrack.ts";
 import { renderUpscaledFinal } from "./upscale-final-render.ts";
+import { withAssemblyStatusReads } from "./status-read-context.ts";
 
 export class UpscaleError extends Error {
   code: string; status: number;
   constructor(code: string, message: string, status = 409) { super(message); this.code=code; this.status=status; }
 }
 export function assemblyUpscaleInfo(id: string) {
+  return withAssemblyStatusReads(() => {
   const mode = assemblyDeliveryMode(id);
   const stored = readUpscaleState(id), feature = receiptFileCurrent(stored.feature) ? stored.feature : undefined,
     upload = acceptedUpscaleUpload(id);
@@ -42,6 +44,7 @@ export function assemblyUpscaleInfo(id: string) {
     uploadStale: Boolean(stored.upload && !upload), finalReady,
     final: finalReady && upload ? {width:upload.width,height:upload.height,
       durationMs:upload.durationMs+(merge?.lead?.durationMs ?? 0)+(merge?.tail?.durationMs ?? 0)} : null };
+  });
 }
 export function setAssemblyDeliveryMode(id: string, mode: AssemblyDeliveryMode) {
   const row = get<{ episode_id: string }>("SELECT episode_id FROM assemblies WHERE id=?", id);
@@ -226,9 +229,11 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
 
 /** Distribution must never publish the external-upscale intermediate. */
 export function assemblyFormalDeliveryReady(id: string): boolean {
+  return withAssemblyStatusReads(() => {
   if (assemblyDeliveryMode(id) !== "upscale") return true;
   try { const track = getAssemblySubtitleTrack(id);
   return Boolean(acceptedUpscaleUpload(id)
     && track?.outputRole === "final" && track.files.video && track.status === "succeeded"
     && assemblySubtitleRenderInputVersion(id)); } catch { return false; }
+  });
 }

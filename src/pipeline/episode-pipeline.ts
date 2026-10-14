@@ -8,7 +8,7 @@ import { all, db, fromJson, get, newId, nowIso, run, toJson, withReadContext } f
 import { schedulingRead, schedulingYield } from "./scheduling-reads.ts";
 import { createRecoveryRecheck, installRecoveryRevision, recoveryInputVersion } from "../performance/recovery-recheck.ts";
 import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDependencies } from "./scheduling-dependencies.ts";
-import { measureBackground } from "../performance/metrics.ts";
+import { measureBackground, measureSyncWork } from "../performance/metrics.ts";
 import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { cancelQueuedJob } from "../engine/runner.ts";
@@ -913,7 +913,33 @@ export async function reconcileAutomaticShotContinuationsBatch(yieldIfBusy = sch
     ORDER BY id`);
   for (const episode of episodes) {
     await yieldIfBusy();
-    reconcileAutomaticShotContinuations(episode.episode_id);
+    // Discover each blocked shot's expensive dependency signature separately.
+    // This only warms the existing versioned scheduling facts; the synchronous
+    // reconciliation below rereads the parent/run and makes every actual decision.
+    // Writes during a yield invalidate these facts through their original scopes.
+    // A pause/cancel therefore cannot be certified by the preparatory snapshot.
+    const parent = rowForEpisode(episode.episode_id);
+    if (parent && ["running", "attention"].includes(parent.status) && SHOT_WORK_STAGES.has(parent.stage)
+      && !pipelineLaneById.has(parent.id)) {
+      const children = shotRows(parent), state = pipelineState(parent);
+      if (parent.status === "attention" || children.some(child => child.status === "attention" && child.active_job_id)) {
+        for (const snapshot of children) {
+          if (snapshot.status !== "attention" || !snapshot.scope_shot_id || !pipelineState(snapshot).blockedInputSignature
+            || !shotResumeScopeAllows(state, parent.run_id, snapshot.id)) continue;
+          await yieldIfBusy();
+          const currentParent = rowForEpisode(episode.episode_id);
+          if (!currentParent || currentParent.run_id !== parent.run_id || !["running", "attention"].includes(currentParent.status)) break;
+          const child = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", snapshot.id);
+          const shot = child?.scope_shot_id ? getShot(child.scope_shot_id) : undefined;
+          if (!child || child.run_id !== parent.run_id || child.status !== "attention" || !shot
+            || !pipelineState(child).blockedInputSignature || !shotResumeScopeAllows(pipelineState(currentParent), parent.run_id, child.id)
+            || usableSelectedAsset(shot.id, "video")) continue;
+          measureSyncWork("pipeline:checkpoint-signature", () => shotCheckpointSignature(shot));
+          await yieldIfBusy();
+        }
+      }
+    }
+    measureSyncWork("pipeline:episode-continuations", () => reconcileAutomaticShotContinuations(episode.episode_id));
   }
 }
 
@@ -6750,6 +6776,7 @@ export function getEpisodePipeline(episodeId: string, summary = false) {
   return {
     view: summary ? "summary" : "detail",
     countsBasis: summary ? "registered-selections-not-qc" : "fresh-qc",
+    contentVersion: `${episodeId}:${get<{ version: number }>("SELECT version FROM scheduling_scope_revision WHERE scope=?", `display-episode:${episodeId}`)?.version ?? 0}`,
     id: row.id,
     runId: row.run_id,
     episodeId: row.episode_id,
@@ -7694,24 +7721,24 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
     reconcileCompletedVideoPromptState(row);
     await yieldIfBusy();
   }
-  recoverVideoAttention();
-  reconcileAssemblyQcAttention();
-  reconcileSubtitleRetryAttention();
-  await reconnectLegacyDependencySkips(yieldIfBusy);
-  await reconnectLegacyEvidenceReviews(yieldIfBusy);
-  await reconnectStrategyContext(yieldIfBusy);
-  await reconnectAutomaticDependencies(yieldIfBusy);
+   measureSyncWork("pipeline:video-attention", recoverVideoAttention);
+   measureSyncWork("pipeline:assembly-qc-attention", reconcileAssemblyQcAttention);
+   measureSyncWork("pipeline:subtitle-retry-attention", reconcileSubtitleRetryAttention);
+   await measureBackground("pipeline-phase:legacy-dependencies", () => reconnectLegacyDependencySkips(yieldIfBusy));
+   await measureBackground("pipeline-phase:legacy-evidence", () => reconnectLegacyEvidenceReviews(yieldIfBusy));
+   await measureBackground("pipeline-phase:strategy-context", () => reconnectStrategyContext(yieldIfBusy));
+   await measureBackground("pipeline-phase:automatic-dependencies", () => reconnectAutomaticDependencies(yieldIfBusy));
   for (const planning of all<{ episode_id: string }>("SELECT episode_id FROM episode_pipelines WHERE status IN ('running','attention') AND stage IN ('resplit','mount-assets')")) {
     await yieldIfBusy();
     reconcileAutomaticPlanningContinuations(planning.episode_id);
   }
-  await reconcileImageLimitChanges(yieldIfBusy);
-  await reconnectSavedIdentityDecisions(yieldIfBusy);
-  await reconnectAssetPreparationBranches(yieldIfBusy);
-  await reconnectFailedVideoKeyframes(yieldIfBusy);
-  await reconcileScopedDependencyResolutions(yieldIfBusy);
-  await reconcilePassedKeyframeSelections(yieldIfBusy);
-  await reconcileAutomaticShotContinuationsBatch(yieldIfBusy);
+   await measureBackground("pipeline-phase:image-limits", () => reconcileImageLimitChanges(yieldIfBusy));
+   await measureBackground("pipeline-phase:identity-decisions", () => reconnectSavedIdentityDecisions(yieldIfBusy));
+   await measureBackground("pipeline-phase:asset-preparation", () => reconnectAssetPreparationBranches(yieldIfBusy));
+   await measureBackground("pipeline-phase:failed-video-keyframes", () => reconnectFailedVideoKeyframes(yieldIfBusy));
+   await measureBackground("pipeline-phase:scoped-dependencies", () => reconcileScopedDependencyResolutions(yieldIfBusy));
+   await measureBackground("pipeline-phase:passed-keyframes", () => reconcilePassedKeyframeSelections(yieldIfBusy));
+   await measureBackground("pipeline-phase:continuations", () => reconcileAutomaticShotContinuationsBatch(yieldIfBusy));
   recoverySweep.settled("passive-recovery", recoveryVersion, recoveryInputVersion(db));
   }
   const rows = all<PipelineRow>(

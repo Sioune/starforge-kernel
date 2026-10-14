@@ -198,6 +198,73 @@ export function getCharacterLabel(id: string): CharacterLabel | null {
   return row ? toCharacterLabel(row) : null;
 }
 
+export type CharacterLabelEdit = Partial<CharacterLabel> & { id: string };
+
+/** Existing labels only. A stale editor never overwrites another saved revision. */
+export function saveCharacterLabelBatch(dramaId: string, input: {
+  labels?: CharacterLabelEdit[];
+  expectedUpdatedAt?: Record<string, string>;
+}) {
+  if (!input || !Array.isArray(input.labels) || input.labels.length > 500) {
+    return { ok: false as const, conflict: false, error: "请提交有效的人物标注列表，一次最多保存500条" };
+  }
+  const edits = input.labels;
+  const ids = edits.map(edit => typeof edit?.id === "string" ? edit.id : "");
+  if (ids.some(id => !id) || new Set(ids).size !== ids.length) {
+    return { ok: false as const, conflict: false, error: "人物标注编号缺失或重复" };
+  }
+  for (const edit of edits) {
+    const strings = [edit.characterName, edit.subtitle, edit.styleId, edit.anchor];
+    const numbers = [edit.holdMs, edit.fadeMs, edit.sortOrder];
+    if (strings.some(value => value !== undefined && typeof value !== "string")
+      || numbers.some(value => value !== undefined && (typeof value !== "number" || !Number.isFinite(value)))
+      || (edit.enabled !== undefined && typeof edit.enabled !== "boolean")
+      || (edit.styleId !== undefined && !CHARACTER_LABEL_STYLE_IDS.includes(edit.styleId))
+      || (edit.anchor !== undefined && !CHARACTER_LABEL_ANCHORS.includes(edit.anchor))) {
+      return { ok: false as const, conflict: false, error: "人物标注字段格式无效；姓名、职务、样式和位置需为文字，显示设置需为有效数字或开关" };
+    }
+  }
+  run("BEGIN IMMEDIATE");
+  try {
+    const current = listCharacterLabels(dramaId);
+    const byId = new Map(current.map(label => [label.id, label]));
+    for (const edit of edits) {
+      const label = byId.get(edit.id);
+      if (!label || typeof input.expectedUpdatedAt?.[edit.id] !== "string"
+        || input.expectedUpdatedAt[edit.id] !== label.updatedAt) {
+        run("ROLLBACK");
+        return { ok: false as const, conflict: true, error: "人物标注已被其他操作更新，请先核对已保存版本；当前草稿已保留" };
+      }
+    }
+    // Check the final names before writing, including labels outside this batch.
+    const finalNames = new Map(current.map(label => [label.id, label.characterName]));
+    for (const edit of edits) finalNames.set(edit.id, String(edit.characterName ?? byId.get(edit.id)!.characterName).trim().slice(0, 40));
+    const names = [...finalNames.values()];
+    if (names.some(name => !name) || new Set(names).size !== names.length) {
+      run("ROLLBACK");
+      return { ok: false as const, conflict: false, error: "请填写人物姓名，并保证同一人物只有一条标注" };
+    }
+    // Release old unique names inside the same transaction, so a valid name swap
+    // is atomic. Temporary names are never visible outside this transaction.
+    for (const edit of edits) if (finalNames.get(edit.id) !== byId.get(edit.id)!.characterName) {
+      run("UPDATE character_labels SET character_name=? WHERE id=?", newId("clb_pending"), edit.id);
+    }
+    for (const edit of edits) {
+      const result = upsertCharacterLabel(dramaId, { ...edit, characterName: finalNames.get(edit.id) });
+      if (!result.ok) {
+        run("ROLLBACK");
+        return { ok: false as const, conflict: false, error: result.error };
+      }
+    }
+    const labels = listCharacterLabels(dramaId);
+    run("COMMIT");
+    return { ok: true as const, saved: edits.length, labels };
+  } catch (error) {
+    run("ROLLBACK");
+    throw error;
+  }
+}
+
 export function upsertCharacterLabel(
   dramaId: string,
   input: {
@@ -225,12 +292,15 @@ export function upsertCharacterLabel(
   if (current && duplicate && duplicate.id !== current.id) return { ok: false as const, error: "该人物已有标注，请编辑已有记录" };
   const subtitle = String(input.subtitle ?? current?.subtitle ?? "").replace(/\s+/gu, " ").trim().slice(0, 60);
   const enabled = input.enabled === undefined ? (current ? Boolean(current.enabled) : true) : Boolean(input.enabled);
-  const styleId = normalizeStyleId(input.styleId ?? current?.style_id, defaultCharacterStyle(dramaId));
+  const requestedStyle = input.styleId ?? current?.style_id;
+  const styleId = CHARACTER_LABEL_STYLE_IDS.includes(requestedStyle as CharacterLabelStyleId)
+    ? requestedStyle as CharacterLabelStyleId : defaultCharacterStyle(dramaId);
   const anchor = normalizeAnchor(input.anchor ?? current?.anchor);
   const holdMs = clampNumber(input.holdMs ?? current?.hold_ms, 800, 12_000, 3600);
   const fadeMs = clampNumber(input.fadeMs ?? current?.fade_ms, 0, 2000, 400);
   const sortOrder = Math.max(0, Math.round(Number(input.sortOrder ?? current?.sort_order ?? 0)) || 0);
-  const now = nowIso();
+  // Millisecond equality must not allow a second editor to miss an intervening save.
+  const now = new Date(Math.max(Date.now(), Date.parse(current?.updated_at ?? "") + 1 || 0)).toISOString();
 
   if (current) {
     run(
@@ -247,11 +317,12 @@ export function upsertCharacterLabel(
     dramaId, characterName,
   );
   if (existing) {
+    const existingNow = new Date(Math.max(Date.now(), Date.parse(existing.updated_at) + 1 || 0)).toISOString();
     run(
       `UPDATE character_labels
           SET subtitle=?, enabled=?, style_id=?, anchor=?, hold_ms=?, fade_ms=?, sort_order=?, updated_at=?
         WHERE id=?`,
-      subtitle, enabled ? 1 : 0, styleId, anchor, holdMs, fadeMs, sortOrder, now, existing.id,
+      subtitle, enabled ? 1 : 0, styleId, anchor, holdMs, fadeMs, sortOrder, existingNow, existing.id,
     );
     return { ok: true as const, label: getCharacterLabel(existing.id)! };
   }

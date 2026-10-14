@@ -53,6 +53,11 @@ type TaskRow = {
   assembly_id?: string; media_duration_ms?: number | null;
 };
 
+type TaskListReads = {
+  formal: Map<string, boolean>;
+  posters: Map<string, ReturnType<typeof distributionPoster>>;
+};
+
 export type DistributionInteraction = { allowDuet: boolean; allowDownload: boolean; showInLocal: boolean };
 export type DistributionPlatformOptions = {
   configurationVersion?: number;
@@ -189,8 +194,24 @@ function publicChannel(row: ChannelRow) {
   };
 }
 
-function publicTask(row: TaskRow) {
-  const formalReady=!row.assembly_id || assemblyFormalDeliveryReady(row.assembly_id);
+function publicTask(row: TaskRow, reads?: TaskListReads) {
+  // A synchronous list observes each assembly once. Explicit prepare/publish
+  // calls do not receive this context and always validate current media again.
+  let formalReady = true;
+  if (row.assembly_id) {
+    if (reads?.formal.has(row.assembly_id)) formalReady = reads.formal.get(row.assembly_id)!;
+    else {
+      formalReady = assemblyFormalDeliveryReady(row.assembly_id);
+      reads?.formal.set(row.assembly_id, formalReady);
+    }
+  }
+  const poster = (path: string | null, ratio: "3:4" | "4:3" | "16:9") => {
+    const key = `${ratio}:${path ?? ""}`;
+    if (reads?.posters.has(key)) return structuredClone(reads.posters.get(key)!);
+    const result = distributionPoster(path, ratio);
+    reads?.posters.set(key, result);
+    return result;
+  };
   return {
     id: row.id,
     dramaId: row.drama_id,
@@ -203,9 +224,9 @@ function publicTask(row: TaskRow) {
     description: row.description,
     hashtags: fromJson<string[]>(row.hashtags_json, []),
     coverPath: row.cover_path,
-    cover: distributionPoster(row.cover_path, row.platform === "bilibili" ? "4:3" : "3:4"),
+    cover: poster(row.cover_path, row.platform === "bilibili" ? "4:3" : "3:4"),
     coverLandscapePath: row.cover_landscape_path,
-    coverLandscape: distributionPoster(row.cover_landscape_path, "16:9"),
+    coverLandscape: poster(row.cover_landscape_path, "16:9"),
     platformOptions: fromJson<DistributionPlatformOptions>(row.platform_options_json, {}),
     publishMode: row.publish_mode,
     scheduledAt: row.scheduled_at,
@@ -412,7 +433,44 @@ export function listDistributionTasks(dramaId?: string, platform?: DistributionP
     taskSelect(`${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""} ORDER BY dt.updated_at DESC LIMIT 200`),
     ...params,
   );
-  return rows.map(publicTask);
+  const reads: TaskListReads = { formal: new Map(), posters: new Map() };
+  return rows.map(row => publicTask(row, reads));
+}
+
+/** Notification data only. Binding is not proof of a valid poster or a current
+ * formal delivery; those checks remain in detail and explicit publishing. */
+export function listDistributionTaskSummaries(options: {
+  dramaId?: string; platform?: DistributionPlatform; status?: string; limit?: number;
+} = {}) {
+  const conditions: string[] = [], params: unknown[] = [];
+  if (options.dramaId) { conditions.push("dt.drama_id=?"); params.push(options.dramaId); }
+  if (options.platform) { conditions.push("dt.platform=?"); params.push(options.platform); }
+  if (options.status) { conditions.push("dt.status=?"); params.push(options.status); }
+  const requested = Number(options.limit ?? 200);
+  const limit = Number.isFinite(requested) ? Math.max(1, Math.min(500, Math.floor(requested))) : 200;
+  const rows = all<Pick<TaskRow, "id" | "drama_id" | "platform" | "status" | "error_json" | "priority" |
+    "prioritized_at" | "created_at" | "updated_at" | "published_at" | "drama_title" | "episode_code" |
+    "episode_title"> & { cover_bound: number; landscape_bound: number }>(`
+    SELECT dt.id,dt.drama_id,dt.platform,dt.status,dt.error_json,dt.priority,dt.prioritized_at,
+           dt.created_at,dt.updated_at,dt.published_at,
+           CASE WHEN length(trim(COALESCE(dt.cover_path,'')))>0 THEN 1 ELSE 0 END AS cover_bound,
+           CASE WHEN length(trim(COALESCE(dt.cover_landscape_path,'')))>0 THEN 1 ELSE 0 END AS landscape_bound,
+           d.title AS drama_title,e.code AS episode_code,e.title AS episode_title
+      FROM distribution_tasks dt
+      JOIN assembly_renders r ON r.id=dt.render_id
+      JOIN assemblies a ON a.id=r.assembly_id
+      JOIN episodes e ON e.id=a.episode_id
+      JOIN dramas d ON d.id=e.drama_id
+      ${conditions.length ? `WHERE ${conditions.join(" AND ")}` : ""}
+      ORDER BY dt.updated_at DESC,dt.id DESC LIMIT ?`, ...params, limit);
+  return rows.map(row => ({
+    id: row.id, dramaId: row.drama_id, platform: row.platform as DistributionPlatform, status: row.status,
+    dramaTitle: row.drama_title ?? "", episodeCode: row.episode_code ?? "", episodeTitle: row.episode_title ?? "",
+    createdAt: row.created_at, updatedAt: row.updated_at, publishedAt: row.published_at,
+    error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+    pinned: Number(row.priority || 0) > 0, prioritizedAt: row.prioritized_at,
+    coverBound: Boolean(row.cover_bound), coverLandscapeBound: Boolean(row.landscape_bound), view: "summary" as const,
+  }));
 }
 
 export function listPendingDistributionTasks(limit = 10, platform?: DistributionPlatform) {
@@ -422,7 +480,7 @@ export function listPendingDistributionTasks(limit = 10, platform?: Distribution
   return all<TaskRow>(
     taskSelect(`WHERE dt.status IN ('queued_prepare','awaiting_confirmation','queued_publish','queued_reconcile')${platformClause} ORDER BY dt.priority DESC, COALESCE(dt.prioritized_at,dt.updated_at) ASC, dt.updated_at ASC LIMIT ?`),
     ...(platform ? [platform] : []), Math.max(1, Math.min(50, limit)),
-  ).map(publicTask);
+  ).map(row => publicTask(row));
 }
 
 /**

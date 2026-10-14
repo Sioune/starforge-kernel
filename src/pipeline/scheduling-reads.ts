@@ -1,6 +1,7 @@
 import { setImmediate } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { db, withReadContext } from "../db.ts";
+import { beginBackgroundYield } from "../performance/metrics.ts";
 
 const revision = db.prepare("SELECT version FROM scheduling_input_revision WHERE id=1");
 const scopes = db.prepare(`SELECT scope,version FROM scheduling_scope_revision
@@ -82,6 +83,7 @@ export function schedulingYield(budgetMs = 20): () => Promise<void> | undefined 
   let since = performance.now();
   return () => {
     if (performance.now() - since < budgetMs) return undefined;
-    return setImmediate().then(() => { since = performance.now(); });
+    const finishYield = beginBackgroundYield();
+    return setImmediate().then(() => { finishYield(); since = performance.now(); });
   };
 }

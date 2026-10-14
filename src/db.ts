@@ -10,6 +10,7 @@ import { installRecoveryRevision } from "./performance/recovery-recheck.ts";
 import { installCostRevision } from "./performance/cost-revision.ts";
 import { installAssetNavigationRevision } from "./performance/asset-navigation-revision.ts";
 import { installClosedWaitRevision } from "./performance/closed-wait-revision.ts";
+import { installEpisodeContentRevision } from "./performance/episode-content-revision.ts";
 import { DEFAULT_BGM_VOLUME_DB } from "./shared/bgm-volume.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -156,6 +157,7 @@ ensureColumn("episodes", "duration_ms", "duration_ms INTEGER NOT NULL DEFAULT 0"
 // 标记"这张图是某个资产条目的候选产出"（与 shot_id 互斥）
 ensureColumn("assets", "asset_item_id", "asset_item_id TEXT");
 db.exec("CREATE INDEX IF NOT EXISTS idx_assets_item_history ON assets(asset_item_id, created_at DESC)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_assets_path_history ON assets(path, created_at DESC)");
 
 // 资产库三级分类：旧数据按种类迁移到稳妥的默认分类，后续可在详情页调整。
 ensureColumn("asset_items", "category", "category TEXT NOT NULL DEFAULT ''");
@@ -270,6 +272,7 @@ db.exec(`CREATE TRIGGER IF NOT EXISTS trg_shot_references_project_update
 ensureColumn("jobs", "drama_id", "drama_id TEXT REFERENCES dramas(id) ON DELETE CASCADE");
 backfillJobsProjectOwnership();
 db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_drama_status ON jobs (drama_id, status, priority, created_at)");
+db.exec("CREATE INDEX IF NOT EXISTS idx_jobs_target_pending ON jobs(target_type,target_id) WHERE status IN ('queued','running')");
 
 // Read-side pilot: preserve completion-time semantics and fetch narrow rows before labels.
 // Only additive indexes; original task bodies, submit markers and idempotency records are untouched.
@@ -409,6 +412,7 @@ installPendingAuditIndex(db);
 installCostRevision(db);
 installAssetNavigationRevision(db);
 installClosedWaitRevision(db);
+installEpisodeContentRevision(db);
 // Do not retain the startup timeout on the synchronous request-path connection.
 // Absorb brief cross-process commits, but surface persistent locks to callers.
 db.exec("PRAGMA busy_timeout = 100");
@@ -470,15 +474,26 @@ const dataVersionStatement = db.prepare("PRAGMA data_version");
 export function databaseVersion(): string {
   return `${(dataVersionStatement.get() as { data_version: number }).data_version}:${(changesStatement.get() as { n: number }).n}`;
 }
+/** SQLite result cells are immutable scalars or byte arrays, never nested parsed
+ * JSON. Copy row containers and blobs; share immutable strings instead of
+ * repeatedly serializing long prompt/spec cells on every intra-request hit.
+ * requestMemo still deep-clones arbitrary business objects separately. */
+function cloneSqlResult<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(row => cloneSqlResult(row)) as T;
+  if (!value || typeof value !== "object") return value;
+  const copy: Record<string, unknown> = {};
+  for (const [column, cell] of Object.entries(value)) copy[column] = ArrayBuffer.isView(cell) ? structuredClone(cell) : cell;
+  return copy as T;
+}
 function read<T>(mode: "all" | "get", sql: string, params: unknown[]): T {
   const scope = readScope.getStore();
   const key = `${mode}:${sql}:${JSON.stringify(params)}`;
   const hit = scope?.get(key);
   // Direct db.prepare(...).run() users also invalidate an intra-request hit.
   const version = scope ? databaseVersion() : "";
-  if (hit?.version === version) { memoHit(); return structuredClone(hit.value) as T; }
-  const value = measuredSql(() => statement(sql)[mode](...(params as never[]))) as T;
-  scope?.set(key, { version, value: structuredClone(value) });
+  if (hit?.version === version) { memoHit(); return cloneSqlResult(hit.value) as T; }
+  const value = measuredSql(() => statement(sql)[mode](...(params as never[])), sql) as T;
+  scope?.set(key, { version, value: cloneSqlResult(value) });
   return value;
 }
 export function all<T>(sql: string, ...params: unknown[]): T[] {
@@ -493,5 +508,5 @@ export function get<T>(sql: string, ...params: unknown[]): T | undefined {
 /** 执行写入，返回 changes 信息 */
 export function run(sql: string, ...params: unknown[]) {
   readScope.getStore()?.clear();
-  return measuredSql(() => db.prepare(sql).run(...(params as never[])));
+  return measuredSql(() => db.prepare(sql).run(...(params as never[])), sql);
 }

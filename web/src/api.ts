@@ -1,78 +1,71 @@
 import type { RecapTemplate, RecapTemplateId } from "../../src/shared/recap-template.ts";
 import type { CharacterLabelStyleId } from "../../src/shared/character-label-style.ts";
 export type { CharacterLabelStyleId };
+import { SharedReadPool } from "./shared-read-pool.ts";
+import { ApiReadDependencies } from "./api-invalidation.ts";
 import type { PropState } from "../../src/shots/prop-state-evidence.ts";
 import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
 const base = "";
 
-const getCache = new Map<string, { expiresAt: number; value: unknown }>();
-const getInflight = new Map<string, Promise<unknown>>();
-let cacheEpoch = 0;
-type CallOptions = { cacheMs?: number; signal?: AbortSignal };
+const reads = new SharedReadPool();
+const dependencies = new ApiReadDependencies();
+type CallOptions = { cacheMs?: number; signal?: AbortSignal; timeoutMs?: number };
 let pageReadSignal: AbortSignal | undefined;
 export function withPageReads<T>(signal: AbortSignal, load: () => T): T {
   const previous = pageReadSignal; pageReadSignal = signal;
   try { return load(); } finally { pageReadSignal = previous; }
 }
 
+export class WriteResultUnknownError extends Error {
+  readonly code = "WRITE_RESULT_UNKNOWN";
+  constructor(cause: unknown) {
+    super("请求未收到完整回执，结果尚未确认。请先刷新核对已保存状态，再决定是否重新操作；系统不会自动重放。", { cause });
+    this.name = "WriteResultUnknownError";
+  }
+}
+
+async function request<T>(method: string, path: string, body: unknown, signal?: AbortSignal): Promise<T> {
+  const multipart = typeof FormData !== "undefined" && body instanceof FormData;
+  const res = await fetch(base + path, { method,
+    headers: { "x-starforge-request-started-at": String(Date.now()), ...(body === undefined || multipart ? {} : { "content-type": "application/json" }) },
+    body: multipart ? body : body === undefined ? undefined : JSON.stringify(body), signal });
+  const text = await res.text();
+  let parsed: unknown = null;
+  try { parsed = JSON.parse(text); } catch { /* Missing write receipts are not success. */ }
+  const payload = parsed as { ok?: boolean; error?: { code: string; message: string; detail?: unknown } } | null;
+  if (!res.ok || payload?.ok === false) {
+    const detail = payload?.error?.detail;
+    const suffix = Array.isArray(detail) && detail.length > 0 ? `\n· ${detail.slice(0, 8).join("\n· ")}` : "";
+    const error = new Error((payload?.error?.message ?? `请求失败 ${res.status}`) + suffix) as Error & { payload?: unknown; code?: string; definiteRejection?: boolean };
+    error.payload = parsed; error.code = payload?.error?.code;
+    // An opaque gateway/internal failure can follow a committed write. Only a
+    // structured business refusal proves that retry cannot duplicate a write.
+    error.definiteRejection = method === "GET" || (res.status < 500 && typeof payload?.error?.code === "string" && typeof payload.error.message === "string");
+    throw error;
+  }
+  if (parsed === null) throw new Error("服务器未返回有效回执");
+  dependencies.remember(parsed);
+  return parsed as T;
+}
+
 async function call<T>(method: string, path: string, body?: unknown, options: CallOptions = {}): Promise<T> {
-  if (method !== "GET") { cacheEpoch++; getCache.clear(); getInflight.clear(); }
-  const epoch=cacheEpoch;
-  if (method === "GET" && !options.signal && pageReadSignal) options = { ...options, signal: pageReadSignal };
-  const key = `${method}:${path}`;
-  const cacheMs = options.signal ? 0 : options.cacheMs ?? 0;
-  // Page-owned abortable reads do not share a transport with global notifications.
-  const sharedGet = method === "GET" && !options.signal;
-
-  // GET 请求统一做 in-flight 去重；命中短 TTL 缓存时直接返回，避免页面切换、
-  // 路由校正和侧边栏同时请求同一份数据。写操作完成后清空缓存，保证不回读旧数据。
-  if (sharedGet) {
-    const hit = getCache.get(key);
-    if (hit && hit.expiresAt > Date.now()) return hit.value as T;
-    const pending = getInflight.get(key);
-    if (pending) return pending as Promise<T>;
+  if (method === "GET") {
+    const subscriber = options.signal ?? pageReadSignal;
+    return reads.read(path, signal => request<T>(method, path, body,
+      AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 30_000)])),
+      { signal: subscriber, cacheMs: options.cacheMs });
   }
-
-  const request = (async () => {
-    const res = await fetch(base + path, {
-      method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-      signal: options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(30_000)]) : undefined,
-    });
-    const text = await res.text();
-    let parsed: unknown = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
-    }
-    const payload = parsed as
-      | { ok?: boolean; error?: { code: string; message: string; detail?: unknown } }
-      | null;
-    if (!res.ok || payload?.ok === false) {
-      const baseMessage = payload?.error?.message ?? `请求失败 ${res.status}`;
-      const detail = payload?.error?.detail;
-      const suffix = Array.isArray(detail) && detail.length > 0 ? `\n· ${detail.slice(0, 8).join("\n· ")}` : "";
-      const error = new Error(baseMessage + suffix) as Error & { payload?: unknown };
-      // 把原始响应体挂上，界面需要拿 blocked / current 之类的结构化附带信息
-      error.payload = parsed;
-      throw error;
-    }
-    return parsed as T;
-  })();
-
-  if (sharedGet) getInflight.set(key, request);
-  try {
-    const value = await request;
-    if (method === "GET" && cacheMs > 0 && epoch === cacheEpoch) {
-      getCache.set(key, { expiresAt: Date.now() + cacheMs, value });
-    }
-    if (method !== "GET") getCache.clear();
-    return value;
-  } finally {
-    if (sharedGet && getInflight.get(key) === request) getInflight.delete(key);
-  }
+  const affected = dependencies.affected(path);
+  reads.invalidate(affected);
+  // A media/model operation may legitimately outlive a normal save. Preserve
+  // its existing lifecycle; only explicitly bounded saves add a new deadline.
+  const timeout = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
+  const signal = options.signal && timeout ? AbortSignal.any([options.signal, timeout]) : options.signal ?? timeout;
+  try { return await request<T>(method, path, body, signal); }
+  catch (error) {
+    if ((error as { definiteRejection?: boolean }).definiteRejection) throw error;
+    throw new WriteResultUnknownError(error);
+  } finally { reads.invalidate(affected); }
 }
 
 export type Drama = {
@@ -174,6 +167,7 @@ export type EpisodePipeline = {
     originalAssetId?: string; newAssetId?: string }>;
   partialCompletion: boolean;
   view?: "summary" | "detail";
+  contentVersion?: string;
   countsBasis?: string;
   sceneContinuity?: {
     total: number; continuous: number; sameLocation: number; newScene: number;
@@ -884,6 +878,8 @@ export type DistributionTask = {
   createdAt: string; updatedAt: string; preparedAt: string | null; publishedAt: string | null;
   pinned: boolean; prioritizedAt: string | null;
 };
+export type DistributionTaskSummary = Pick<DistributionTask, "id" | "dramaId" | "platform" | "status" | "dramaTitle" | "episodeCode" | "episodeTitle"
+  | "createdAt" | "updatedAt" | "publishedAt" | "error" | "pinned" | "prioritizedAt"> & { coverBound: boolean; coverLandscapeBound: boolean };
 export type CharacterLabelAnchor =
   | "top-left" | "top-center" | "top-right"
   | "middle-left" | "middle-center" | "middle-right"
@@ -1288,20 +1284,14 @@ export const api = {
     const form = new FormData();
     form.set("file", file);
     form.set("shotId", shotId);
-    const res = await fetch("/api/uploads", { method: "POST", body: form });
-    const parsed = (await res.json()) as { ok?: boolean; asset?: Asset; error?: { message: string } };
-    if (!res.ok || parsed.ok === false) throw new Error(parsed.error?.message ?? "上传失败");
-    getCache.clear();
+    const parsed = await call<{asset:Asset}>("POST", "/api/uploads", form);
     return parsed.asset!;
   },
   uploadShotVideo: async (shotId: string, file: File, select = true) => {
     const form = new FormData();
     form.set("file", file);
     form.set("select", select ? "true" : "false");
-    const res = await fetch(`/api/shots/${shotId}/video-uploads`, { method: "POST", body: form });
-    const parsed = (await res.json()) as { ok?: boolean; asset?: Asset; duplicate?: boolean; error?: { message: string } };
-    if (!res.ok || parsed.ok === false) throw new Error(parsed.error?.message ?? "视频回传失败");
-    getCache.clear();
+    const parsed = await call<{asset:Asset;duplicate?:boolean}>("POST", `/api/shots/${shotId}/video-uploads`, form);
     return { asset: parsed.asset!, duplicate: Boolean(parsed.duplicate) };
   },
   deleteShotVideoUpload: (shotId: string, assetId: string) =>
@@ -1437,23 +1427,17 @@ export const api = {
   dramaRecapTemplate: (dramaId: string) => call<{ template: RecapTemplate }>("GET", `/api/dramas/${dramaId}/recap-template`),
   uploadAssemblyBgm: async (assemblyId: string, file: File) => {
     const form = new FormData(); form.append("file",file);
-    const res = await fetch(`/api/assemblies/${assemblyId}/bgm/upload`,{method:"POST",body:form});
-    const value = await res.json();
-    if (!res.ok || value.ok === false) throw new Error(value.error?.message ?? "BGM 上传失败");
-    getCache.clear();
-    return value as {ok:true; bgm:AssemblyBgmInfo};
+    return call<{ok:true; bgm:AssemblyBgmInfo}>("POST", `/api/assemblies/${assemblyId}/bgm/upload`, form);
   },
   assemblyUpscale: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/upscale`),
+  assemblyStatus: (id: string) => call<{subtitles: AssemblySubtitleTrack | null; upscale: AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/status`),
   refreshAssemblyFeatureSoundtrack: (id: string, featureId: string) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/refresh`, {featureId}),
   exportLatestAssemblyFeature: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/export`, {}),
   setAssemblyDeliveryMode: (id: string, mode: "direct" | "upscale") => call<{upscale:AssemblyUpscaleInfo}>("PATCH", `/api/assemblies/${id}/delivery-mode`, {mode}),
   uploadAssemblyUpscale: async (id: string, featureId: string, file: File) => {
     const form=new FormData(); form.append("file",file); form.append("featureId",featureId);
     form.append("assembleFinal","true");
-    const res=await fetch(`/api/assemblies/${id}/upscale/upload`,{method:"POST",body:form});
-    const value=await res.json();
-    if(!res.ok || value.ok === false) throw new Error(value.error?.message ?? "超分视频上传失败");
-    getCache.clear(); return value as {ok:true;upscale:AssemblyUpscaleInfo;message:string};
+    return call<{ok:true;upscale:AssemblyUpscaleInfo;message:string}>("POST", `/api/assemblies/${id}/upscale/upload`, form);
   },
   generateRecap: (assemblyId: string, kind: RecapKind, config?: { beatMs?: number; coverMs?: number; fadeMs?: number }) =>
     call<{ segment: RecapSegment }>("POST", `/api/assemblies/${assemblyId}/recaps/${kind}/generate`, config ?? {}),
@@ -1464,6 +1448,15 @@ export const api = {
     call<{ created: number; labels: CharacterLabel[] }>("POST", `/api/assemblies/${assemblyId}/character-labels/ensure`),
   saveCharacterLabel: (assemblyId: string, label: Partial<CharacterLabel> & { id?: string; createOnly?: boolean }) =>
     call<{ label: CharacterLabel }>("POST", `/api/assemblies/${assemblyId}/character-labels`, label),
+  saveCharacterLabels: async (assemblyId: string, input: { labels: (Partial<CharacterLabel> & { id: string })[]; expectedUpdatedAt: Record<string, string> }) => {
+    const result = await call<{ saved: number; labels: CharacterLabel[] }>("PATCH", `/api/assemblies/${assemblyId}/character-labels/batch`, input, { timeoutMs: 30_000 });
+    if (!Number.isInteger(result.saved) || result.saved < 0 || result.saved > input.labels.length || !Array.isArray(result.labels)
+      || !result.labels.every(label => label && typeof label.id === "string" && typeof label.updatedAt === "string" && typeof label.characterName === "string")
+      || new Set(result.labels.map(label => label.id)).size !== result.labels.length
+      || !input.labels.every(edit => result.labels.some(label => label.id === edit.id)))
+      throw new WriteResultUnknownError(new Error("人物标注保存回执不完整"));
+    return result;
+  },
   deleteCharacterLabel: (assemblyId: string, labelId: string) =>
     call<{ ok: boolean }>("DELETE", `/api/assemblies/${assemblyId}/character-labels/${labelId}`),
   syncCharacterLabelCues: (assemblyId: string) =>
@@ -1496,6 +1489,8 @@ export const api = {
     call<{ candidates: DistributionCandidate[] }>("GET", `/api/distribution/candidates?dramaId=${encodeURIComponent(dramaId)}&platform=${platform}`),
   distributionTasks: (dramaId?: string, platform?: DistributionPlatform, options: CallOptions = {}) =>
     call<{ tasks: DistributionTask[] }>("GET", `/api/distribution/tasks?${dramaId ? `dramaId=${encodeURIComponent(dramaId)}&` : ""}${platform ? `platform=${platform}` : ""}`, undefined, options),
+  distributionTaskFeed: (options: CallOptions = {}) =>
+    call<{ tasks: DistributionTaskSummary[] }>("GET", "/api/distribution/tasks?view=summary", undefined, options),
   createDistributionTask: (body: { dramaId: string; platform: DistributionPlatform; renderId: string }) =>
     call<{ task: DistributionTask }>("POST", "/api/distribution/tasks", body),
   updateDistributionTask: (id: string, body: Partial<Pick<DistributionTask, "title" | "description" | "hashtags" | "coverPath" | "coverLandscapePath" | "platformOptions" | "publishMode" | "scheduledAt" | "visibility" | "authorDeclaration" | "collectionName" | "interaction">>) =>

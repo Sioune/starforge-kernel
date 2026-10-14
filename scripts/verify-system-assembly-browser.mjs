@@ -19,7 +19,7 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
       const response = await fetch(`${origin}/api/assemblies/${id}${suffix}`);
       assert.equal(response.status, 200); return response.json();
     };
-    return { detail: await read(""), recaps: await read("/recaps") };
+    return { detail: await read(""), recaps: await read("/recaps"), status: await read("/status") };
   }));
   const [a, b] = assemblyIds, dramaId = originals[0].detail.assembly.dramaId;
   const results = [], writes = [], mocks = [], errors = [];
@@ -58,7 +58,7 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
       const index = assemblyIds.findIndex(id => url.pathname.startsWith(`/api/assemblies/${id}`));
       if (index < 0) return route.continue();
       const id = assemblyIds[index], suffix = url.pathname.slice(`/api/assemblies/${id}`.length);
-      if (!["", "/subtitles", "/recaps", "/character-labels", "/ai-messages"].includes(suffix)) return route.continue();
+      if (!["", "/status", "/recaps", "/character-labels", "/ai-messages"].includes(suffix)) return route.continue();
       const key = `${id}${suffix}`;
       state.counts[key] = (state.counts[key] ?? 0) + 1;
       state.active[key] = (state.active[key] ?? 0) + 1;
@@ -70,17 +70,17 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
           value = structuredClone(originals[index].detail);
           // A distinct queued receipt is a display fixture, not a new render.
           if (state.running) value.assembly.renders = [{ id: `rnd_ui_${id}`, status: "queued", progress: 0, createdAt: "2026-01-01T00:00:00Z" }];
-        } else if (suffix === "/subtitles") {
-          value = { ok: true, track: { id: `str_ui_${id}`, assemblyId: id, status: state.running ? "queued" : "draft",
+        } else if (suffix === "/status") {
+          value = { ok: true, upscale: originals[index].status.upscale, subtitles: { id: `str_ui_${id}`, assemblyId: id, status: state.running ? "queued" : "draft",
             cues: [{ id: `cue_${id}`, kind: "dialogue", text: `隔离字幕${index}`, speaker: "测试人物", startMs: 0, endMs: 1000, shotId: "", shotCode: "SH001" }],
             style: { fontName: "Microsoft YaHei", fontSize: 46, primaryColor: "#FFFFFF", narrationColor: "#FFE0B2", outlineColor: "#11151A", outlineWidth: 3, marginBottom: 116, maxCharsPerLine: 16, showSpeaker: false },
             files: {}, alignmentMode: "structured" } };
-          state.tracks[id] = structuredClone(value.track);
+          state.tracks[id] = structuredClone(value.subtitles);
         } else if (suffix === "/recaps") {
           value = structuredClone(originals[index].recaps);
           Object.assign(value, state.options); Object.assign(value.bgm, { mode: state.options.bgmMode });
           if (state.running) value.segments = [{ id: `rec_ui_${id}`, kind: "recap", status: "queued", sourceEpisodeCode: "TEST", sourceEpisodeTitle: "隔离状态夹具", frameCount: 1, durationMs: 1000, exists: false }];
-        } else if (suffix === "/character-labels") value = { ok: true, labels: [{ id: `lbl_${id}`, characterName: `隔离角色${index}`, subtitle: "原始职务", enabled: true, styleId: "card-dark", anchor: "bottom-left", holdMs: 2000 }] };
+        } else if (suffix === "/character-labels") value = { ok: true, labels: [{ id: `lbl_${id}`, dramaId, characterName: `隔离角色${index}`, subtitle: "原始职务", enabled: true, styleId: "card-dark", anchor: "bottom-left", holdMs: 2000, fadeMs: 400, sortOrder: 0, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z" }] };
         else value = { ok: true, messages: [] };
         if (state.hold.delete(key)) await hold(key);
         try { await route.fulfill({ json: value }); } catch { /* Expected cancelled old read. */ }
@@ -134,7 +134,7 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
       await page.locator(".assembly-clip-row").first().waitFor();
     });
     await caseRun("detail-switch", async ({ page, state, open, gates, wait, aborted }) => {
-      for (const suffix of ["/subtitles", "/recaps", "/ai-messages", "/character-labels"]) state.hold.add(a + suffix);
+      for (const suffix of ["/status", "/recaps", "/ai-messages", "/character-labels"]) state.hold.add(a + suffix);
       await open(a); await wait(() => gates.length >= 4, "held detail resources");
       state.hold.add(b);
       await page.evaluate(id => { location.hash = `#/assembly/${id}`; }, b);
@@ -147,11 +147,11 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
       await page.waitForTimeout(350);
       assert.equal(await page.locator('.assembly-subtitle-cue textarea').inputValue(), "隔离字幕1");
       assert.equal(await page.getByLabel("入点（毫秒）", { exact: true }).count(), 1, "New clip did not become selected");
-      for (const suffix of ["/subtitles", "/recaps", "/ai-messages", "/character-labels"]) assert.ok(aborted.some(url => url.endsWith(`/api/assemblies/${a}${suffix}`)), `${suffix} old read was not aborted`);
+      for (const suffix of ["/status", "/recaps", "/ai-messages", "/character-labels"]) assert.ok(aborted.some(url => url.endsWith(`/api/assemblies/${a}${suffix}`)), `${suffix} old read was not aborted`);
     });
     await caseRun("draft-refresh", async ({ page, state, open, gates, wait }) => {
       await open(a); await page.locator('.assembly-subtitle-cue textarea').waitFor();
-      state.hold.add(a); state.hold.add(a + "/subtitles");
+      state.hold.add(a); state.hold.add(a + "/status");
       await page.getByRole("button", { name: "重新读取总装", exact: true }).click({ timeout: 2000 });
       await page.getByRole("button", { name: "重新读取字幕", exact: true }).click({ timeout: 2000 });
       await wait(() => gates.length >= 2, "held refresh");
@@ -242,21 +242,21 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
         await route.fulfill({ json: { ok: true, track } }); return true;
       };
       await open(a); const cue = page.locator('.assembly-subtitle-cue textarea'); await cue.waitFor();
-      state.hold.add(a + "/subtitles"); await page.getByRole("button", { name: "重新读取字幕", exact: true }).click();
-      await wait(() => gates.some(gate => gate.key === a + "/subtitles"), "held pre-edit subtitle read");
+      state.hold.add(a + "/status"); await page.getByRole("button", { name: "重新读取字幕", exact: true }).click();
+      await wait(() => gates.some(gate => gate.key === a + "/status"), "held pre-edit subtitle read");
       await cue.fill("正常保存的字幕"); await page.getByRole("button", { name: "保存字幕", exact: true }).click();
       await wait(() => gates.some(gate => gate.key === "save"), "held normal subtitle save");
       gates.find(gate => gate.key === "save").release();
       await page.getByText("字幕保存成功：文本、时间、样式及 SRT/ASS 文件已更新，并已绑定当前母版。", { exact: true }).waitFor();
-      gates.find(gate => gate.key === a + "/subtitles").release(); await page.waitForTimeout(350);
+      gates.find(gate => gate.key === a + "/status").release(); await page.waitForTimeout(350);
       assert.equal(await cue.inputValue(), "正常保存的字幕");
       assert.ok(await page.getByRole("button", { name: "保存字幕", exact: true }).isDisabled());
     });
     await caseRun("subtitle-render-after-unchanged-autosave", async ({ page, state, open, gates, wait, path }) => {
       let renderCalls = 0, committed, finished = false;
       state.handler = async (route, url) => {
-        if (!finished || url.pathname !== path("/subtitles")) return false;
-        await route.fulfill({ json: { ok: true, track: { ...committed, status: "succeeded" } } }); return true;
+        if (!finished || url.pathname !== path("/status")) return false;
+        await route.fulfill({ json: { ok: true, subtitles: { ...committed, status: "succeeded" }, upscale: originals[0].status.upscale } }); return true;
       };
       state.writeHandler = async (route, url, hold, record) => {
         if (route.request().method() === "PATCH" && url.pathname === path("/subtitles")) {
@@ -307,9 +307,11 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
         return false;
       };
       state.writeHandler = async (route, url, hold, record) => {
-        if (route.request().method() !== "POST" || url.pathname !== path("/character-labels")) return false;
-        committed = route.request().postDataJSON(); record({ method: "POST", path: url.pathname }); await hold("label-save");
-        await route.fulfill({ json: { ok: true, label: committed } }); return true;
+        if (route.request().method() !== "PATCH" || url.pathname !== path("/character-labels/batch")) return false;
+        const body = route.request().postDataJSON(); assert.equal(body.labels.length, 1);
+        assert.equal(body.expectedUpdatedAt[body.labels[0].id], "2026-01-01T00:00:00Z");
+        committed = { ...body.labels[0], updatedAt: "2026-01-02T00:00:00Z" }; record({ method: "PATCH", path: url.pathname }); await hold("label-save");
+        await route.fulfill({ json: { ok: true, saved: 1, labels: [committed] } }); return true;
       };
       await open(a); const label = page.locator('.assembly-character-label-row input[placeholder="职务或一句话简介"]'); await label.fill("已提交的说明");
       await page.getByRole("button", { name: "保存标注", exact: true }).click();
@@ -351,9 +353,9 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
       assert.ok(await page.getByRole("button", { name: "保存剪辑", exact: true }).isEnabled());
     });
     await caseRun("resource-errors-and-label-draft", async ({ page, state, open, gates, wait }) => {
-      for (const suffix of ["/subtitles", "/recaps", "/character-labels", "/ai-messages"]) state.failed.add(a + suffix);
+      for (const suffix of ["/status", "/recaps", "/character-labels", "/ai-messages"]) state.failed.add(a + suffix);
       await open(a);
-      for (const [suffix, button] of [["/subtitles", "重新读取字幕"], ["/recaps", "重新读取片头片尾"], ["/character-labels", "重新读取人物标注"], ["/ai-messages", "重新读取导演记录"]]) {
+      for (const [suffix, button] of [["/status", "重新读取字幕"], ["/recaps", "重新读取片头片尾"], ["/character-labels", "重新读取人物标注"], ["/ai-messages", "重新读取导演记录"]]) {
         await page.getByText(`验收暂时不可用${suffix}`, { exact: true }).waitFor();
         await page.getByRole("button", { name: button, exact: true }).click();
         await page.getByText(`验收暂时不可用${suffix}`, { exact: true }).waitFor({ state: "detached" });
@@ -398,21 +400,21 @@ export async function verifySystemAssemblyPages({ origin, assemblyIds, emptyDram
     });
     await caseRun("three-pollers-lifecycle", async ({ page, state, open, wait, gates, aborted }) => {
       state.running = true; await open(a); await page.locator('.assembly-subtitle-rendering').waitFor();
-      for (const suffix of ["", "/subtitles", "/recaps"]) state.hold.add(a + suffix);
-      await wait(() => [a, a + "/subtitles", a + "/recaps"].every(key => gates.some(gate => gate.key === key)), "three delayed pollers");
+      for (const suffix of ["", "/status", "/recaps"]) state.hold.add(a + suffix);
+      await wait(() => [a, a + "/status", a + "/recaps"].every(key => gates.some(gate => gate.key === key)), "three delayed resources under one scheduler");
       const count = { ...state.counts };
       await page.evaluate(() => Object.defineProperty(document, "hidden", { configurable: true, get: () => true }));
       await page.waitForTimeout(6500);
-      for (const key of [a, a + "/subtitles", a + "/recaps"]) { assert.equal(state.counts[key], count[key]); assert.equal(state.maxActive[key], 1); }
+      for (const key of [a, a + "/status", a + "/recaps"]) { assert.equal(state.counts[key], count[key]); assert.equal(state.maxActive[key], 1); }
       for (const gate of gates) gate.release(); await page.waitForTimeout(6200);
-      for (const key of [a, a + "/subtitles", a + "/recaps"]) assert.equal(state.counts[key], count[key], "Hidden page kept fast polling");
+      for (const key of [a, a + "/status", a + "/recaps"]) assert.equal(state.counts[key], count[key], "Hidden page kept fast polling");
       await page.evaluate(() => { delete document.hidden; });
-      const oldLength = gates.length; for (const suffix of ["", "/subtitles", "/recaps"]) state.hold.add(a + suffix);
+      const oldLength = gates.length; for (const suffix of ["", "/status", "/recaps"]) state.hold.add(a + suffix);
       await wait(() => gates.length >= oldLength + 3, "visible pollers resume");
       await page.evaluate(() => { location.hash = "#/profiles"; });
-      await wait(() => ["", "/subtitles", "/recaps"].every(suffix => aborted.some(url => url.endsWith(`/api/assemblies/${a}${suffix}`))), "poll cancellation on leave");
+      await wait(() => ["", "/status", "/recaps"].every(suffix => aborted.some(url => url.endsWith(`/api/assemblies/${a}${suffix}`))), "poll cancellation on leave");
       const end = { ...state.counts }; for (const gate of gates) gate.release(); await page.waitForTimeout(4000);
-      for (const key of [a, a + "/subtitles", a + "/recaps"]) assert.equal(state.counts[key], end[key], "Polling continued after leaving");
+      for (const key of [a, a + "/status", a + "/recaps"]) assert.equal(state.counts[key], end[key], "Polling continued after leaving");
     });
     assert.ok(results.length, "No requested assembly cases ran");
     const result = { at: new Date().toISOString(), passed: results.every(item => item.passed) && !errors.length && !writes.length, results, errors, forwardedWrites: writes,

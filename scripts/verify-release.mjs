@@ -13,6 +13,12 @@ const systemMediaSoak = process.argv.includes("--system-media-soak");
 const systemReviewQueue = process.argv.includes("--system-review-queue");
 const systemDistribution = process.argv.includes("--system-distribution");
 const systemPassivePages = process.argv.includes("--system-passive-pages");
+const systemPerformanceRecovery = process.argv.includes("--system-performance-recovery");
+const systemProductionStartupShadow = process.argv.includes("--system-production-startup-shadow");
+if (systemProductionStartupShadow && ["--system-production-startup-shadow-out", "--system-production-startup-shadow-db", "--system-production-startup-shadow-tasks"].some(name => !argument(name)))
+  throw new Error("Production startup shadow requires explicit private evidence, read-only source database and task-package directory");
+if (systemPerformanceRecovery && (!argument("--system-performance-recovery-out") || !argument("--system-performance-recovery-baseline")))
+  throw new Error("Performance recovery acceptance requires explicit evidence output and immutable baseline source");
 if (systemBrowser && !argument("--system-browser-out")) throw new Error("--system-browser requires an explicit --system-browser-out evidence directory");
 if (systemPressure && !argument("--system-pressure-out")) throw new Error("--system-pressure requires an explicit --system-pressure-out evidence file");
 if (systemWorkbench && !argument("--system-workbench-out")) throw new Error("--system-workbench requires an explicit --system-workbench-out evidence directory");
@@ -69,10 +75,17 @@ run(process.execPath, [
   "scripts/release-source-fingerprint.test.mjs",
   "scripts/service-supervisor.test.mjs",
   "scripts/background-launch.test.mjs",
+  "scripts/performance-release-guard.test.mjs",
+  "scripts/final-api-stop.test.mjs",
+  "scripts/publish-performance-release.test.mjs",
   "src/db.test.ts",
   "src/performance/recovery-recheck.test.ts",
   "src/runtime/media-process-budget.test.ts",
   "src/performance/performance-stages.test.ts",
+  "src/performance/background-observability.test.ts",
+  "src/performance/episode-content-revision.test.ts",
+  "src/runtime/api-process-priority.test.ts",
+  "src/engine/admission-batch.test.ts",
   "src/performance/cost-revision.test.ts",
   "src/performance/cost-display.test.ts",
   "src/performance/statistics-reader.test.ts",
@@ -109,6 +122,9 @@ run(process.execPath, [
   "web/src/asset-candidate-access.test.ts",
   "web/src/progressive-feed.test.ts",
   "web/src/read-request.test.ts",
+  "web/src/shared-read-pool.test.ts",
+  "web/src/pipeline-content-refresh.test.ts",
+  "web/src/character-label-draft.test.ts",
   "web/src/polling.test.ts",
   "web/src/latest-read.test.ts",
   "web/src/project-write-fence.test.ts",
@@ -153,6 +169,7 @@ run(process.execPath, [
   "src/runtime.test.ts",
   "src/system-tools.test.ts",
   "src/distribution/status.test.ts",
+  "src/distribution/task-feed.test.ts",
   "src/distribution/resubmit.test.ts",
   "src/distribution/cancellation.test.ts",
   "src/providers/adapters/jimeng-browser.test.ts",
@@ -235,6 +252,8 @@ run(process.execPath, [
   "src/assembly/render-coverage.test.ts",
   "src/assembly/advisor.test.ts",
   "src/assembly/character-labels.test.ts",
+  "src/assembly/character-label-batch.test.ts",
+  "src/assembly/status-read-context.test.ts",
   "src/assembly/recap.test.ts",
   "src/assembly/recap-bgm.test.ts",
   "src/assembly/recap-template.test.ts",
@@ -274,9 +293,15 @@ for (const script of [
   "scripts/release-source-fingerprint.mjs",
   "scripts/verify-system-review-queue.mjs",
   "scripts/verify-system-distribution-writes.mjs",
+  "scripts/verify-performance-recovery.mjs",
+  "scripts/verify-production-startup-shadow.mjs",
+  "scripts/stage-performance-release.mjs",
+  "scripts/performance-release-guard.mjs",
 ]) {
   run(process.execPath, ["--check", script]);
 }
+if (process.platform === "win32") run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+  "$ErrorActionPreference='Stop'; foreach($path in @('scripts/publish-performance-release.ps1','scripts/final-api-stop.ps1')) { $tokens=$null; $syntaxErrors=$null; [System.Management.Automation.Language.Parser]::ParseFile((Join-Path (Get-Location) $path),[ref]$tokens,[ref]$syntaxErrors) | Out-Null; if($syntaxErrors.Count) { throw ($syntaxErrors | Out-String) } }"]);
 
 const indexPath = join(root, "dist", "web", "index.html");
 if (!existsSync(indexPath)) throw new Error(`Missing production frontend: ${indexPath}`);
@@ -291,6 +316,13 @@ if (systemPressure) run(process.execPath, ["scripts/benchmark-scoped-write-press
 if (systemReviewQueue) run(process.execPath, ["scripts/verify-system-review-queue.mjs", "--out", resolve(argument("--system-review-queue-out"))]);
 if (systemDistribution) run(process.execPath, ["scripts/verify-system-distribution-writes.mjs", "--out", resolve(argument("--system-distribution-out"))]);
 if (systemPassivePages) run(process.execPath, ["scripts/verify-system-passive-pages.mjs", "--out", resolve(argument("--system-passive-pages-out"))]);
+if (systemPerformanceRecovery) run(process.execPath, ["scripts/verify-performance-recovery.mjs",
+  "--out", resolve(argument("--system-performance-recovery-out")),
+  "--baseline", resolve(argument("--system-performance-recovery-baseline"))]);
+if (systemProductionStartupShadow) run(process.execPath, ["scripts/verify-production-startup-shadow.mjs",
+  "--out", resolve(argument("--system-production-startup-shadow-out")),
+  "--db", resolve(argument("--system-production-startup-shadow-db")),
+  "--tasks", resolve(argument("--system-production-startup-shadow-tasks"))]);
 if (systemMediaSoak) run(process.execPath, ["--import", "./scripts/test-runtime-isolation.mjs", "--test",
   "--test-name-pattern=持续多剧后段交付", "src/pipeline/assembly-delivery-runtime.test.ts"], {
     STARFORGE_DELIVERY_SOAK_SECONDS: String(mediaSoakSeconds), STARFORGE_DELIVERY_SOAK_OUT: resolve(argument("--system-media-soak-out")),
@@ -306,6 +338,8 @@ const manifest = {
   node: process.versions.node,
   verifiedAt: new Date().toISOString(),
   systemAcceptance: { actualBackendAssemblyUi: systemBrowser ? "passed" : "not-run", actualBackendWorkbenchUi: systemWorkbench ? "passed" : "not-run",
+    performanceRecovery: systemPerformanceRecovery ? "passed" : "not-run",
+    productionStartupShadow: systemProductionStartupShadow ? "passed" : "not-run",
     actualBackendEpisodeActions: systemEpisodeActions ? "passed" : "not-run",
     sustainedActualMediaDelivery: systemMediaSoak ? "passed" : "not-run",
     durableAuditQueue: systemReviewQueue ? "passed" : "not-run",

@@ -10,10 +10,11 @@ import { join, resolve, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
+import { releaseSourceFingerprint, assertReleaseSourceUnchanged } from "./release-source-fingerprint.mjs";
 
 const arg = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
 const root = resolve(import.meta.dirname, "..");
-const cases = ["timeline-save", "subtitle-save", "old-read-after-save", "label-save", "label-ensure", "label-apply",
+const cases = ["timeline-save", "subtitle-save", "old-read-after-save", "label-save", "label-many-save", "label-conflict", "label-remote-delete", "label-unknown-result", "label-ensure", "label-apply",
   "label-generic-ensure", "label-generic-add-edit-delete", "label-apply-unsaved",
   "label-ancient-paper", "label-ancient-gold", "label-saved-timing", "label-draft-timing",
   "subtitle-autosave-changed", "subtitle-real-render", "recap-coalescing", "recap-failure-leave", "save-route-switch"];
@@ -64,6 +65,10 @@ if (arg("--child")) {
       const queued = await queueAssemblyRender(id); assert.equal(queued.ok, true);
       await tickAssemblyRender(); assert.equal(getAssemblyRender(queued.render.id).status, "succeeded");
       const label = upsertCharacterLabel(drama.id, { characterName: firstName, subtitle: "初始人物说明", enabled: false }); assert.equal(label.ok, true);
+      if(name==="label-remote-delete")assert.ok(upsertCharacterLabel(drama.id,{characterName:secondName,subtitle:"第二位原说明",sortOrder:1,enabled:false}).ok);
+      if (name === "label-many-save") for (let index = 1; index < 68; index++) {
+        assert.ok(upsertCharacterLabel(drama.id, { characterName: `其他人物${index}`, sortOrder: index }).ok);
+      }
       const subtitles = generateAssemblySubtitles(id); assert.equal(subtitles.ok, true); assert.equal(subtitles.track.cues.length, 1);
       fixtures[name] = { assemblyId: id, dramaId: drama.id, episodeId: episode.id, labelId: label.label.id, renderId: queued.render.id };
     }
@@ -90,6 +95,7 @@ if (arg("--child")) {
 } else {
   assert(arg("--out"), "Explicit evidence output required");
   const output = resolve(arg("--out")); mkdirSync(output, { recursive: true });
+  const sourceFingerprint = releaseSourceFingerprint(root);
   const port = Number(arg("--port") ?? 8922); assert.ok(port >= 8920 && port <= 8929);
   await new Promise((ok, fail) => { const listener = createServer(); listener.once("error", fail);
     listener.listen(port, "127.0.0.1", () => listener.close(ok)); });
@@ -138,13 +144,13 @@ if (arg("--child")) {
       const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
       await context.addInitScript(id => localStorage.setItem("kernel.dramaId", id), fixture.dramaId);
       const page = await context.newPage(); page.setDefaultTimeout(12000);
-      const plans = [], gates = [], mutations = new Set(), caseCommands = [];
+      const plans = [], gates = [], mutations = new Set(), expectedStatuses = new Map(), caseCommands = [];
       const path = suffix => `/api/assemblies/${fixture.assemblyId}${suffix}`;
       const read = suffix => jsonRead(path(suffix));
       const wait = async (condition, label) => { const started = Date.now();
         while (!await condition()) { assert.ok(Date.now() - started < 20000, label); await delay(25); } };
-      const hold = (method, suffix, key, failBeforeDispatch = false) => {
-        plans.push({ method, path: path(suffix), key, failBeforeDispatch });
+      const hold = (method, suffix, key, failBeforeDispatch = false, dropResponse = false) => {
+        plans.push({ method, path: path(suffix), key, failBeforeDispatch, dropResponse });
       };
       page.on("pageerror", error => errors.push({ name, error: error.message }));
       await context.route("**/*", async route => {
@@ -161,12 +167,25 @@ if (arg("--child")) {
         const response = await route.fetch();
         if (writing) {
           const command = { name, method, path: url.pathname, body: request.postDataJSON(), status: response.status(), response: await response.json() };
-          commands.push(command); caseCommands.push(command); assert.ok(response.ok(), JSON.stringify(command));
+          commands.push(command); caseCommands.push(command);
+          const expected = expectedStatuses.get(`${method} ${url.pathname}`);
+          assert.ok(expected ? response.status() === expected : response.ok(), JSON.stringify(command));
         }
+        if (plan?.dropResponse) return route.abort("failed");
         if (plan) await new Promise(release => gates.push({ key: plan.key, release }));
         try { await route.fulfill({ response }); } catch { /* Deliberately cancelled late response. */ }
       });
-      const allow = (method, suffix) => mutations.add(`${method} ${path(suffix)}`);
+      const allow = (method, suffix, expectedStatus) => {
+        const key = `${method} ${path(suffix)}`; mutations.add(key);
+        if (expectedStatus) expectedStatuses.set(key, expectedStatus); else expectedStatuses.delete(key);
+      };
+      const send = async (method, suffix, body) => {
+        assert.ok(mutations.has(`${method} ${path(suffix)}`), "Second editor command must be explicitly allowed in this fixture");
+        const response = await fetch(origin + path(suffix), { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        const data = await response.json();
+        const command = { name, method, path: path(suffix), body, status: response.status, response: data, source: "isolated-second-editor" };
+        commands.push(command); caseCommands.push(command); assert.ok(response.ok, JSON.stringify(command)); return data;
+      };
       const committed = async key => { await wait(() => gates.some(g => g.key === key), `Real backend receipt ${key}`); return gates.find(g => g.key === key); };
       const release = async key => (await committed(key)).release();
       const timeline = () => page.getByLabel("入点（毫秒）", { exact: true });
@@ -178,7 +197,7 @@ if (arg("--child")) {
         await page.locator(".assembly-subtitle-cue.dialogue textarea").waitFor(); await page.getByLabel("正片 BGM 模式", { exact: true }).waitFor(); };
       try {
         await open(); assert.deepEqual(outside(fixture), protectedBefore, "Opening UI mutated unrelated business data");
-        await test({ fixture, page, path, read, allow, hold, committed, release, wait, timeline, cue, label, button, open, caseCommands });
+        await test({ fixture, page, path, read, allow, send, hold, committed, release, wait, timeline, cue, label, button, open, caseCommands });
         assert.deepEqual(outside(fixture), protectedBefore, "Command mutated another assembly/project");
         assert.deepEqual(immutable(), immutableBefore, "UI commands created generation work or changed source data");
         results.push({ name, passed: true, realCommands: caseCommands.length });
@@ -215,14 +234,74 @@ if (arg("--child")) {
       assert.equal(await c.timeline().inputValue(), "333"); assert.equal((await c.read("")).assembly.clips[0].sourceInMs, 333);
     });
     await runCase("label-save", async c => {
-      c.allow("POST", "/character-labels"); c.hold("POST", "/character-labels", "save"); await c.label().fill("已提交说明"); await c.button("保存标注").click();
+      c.allow("PATCH", "/character-labels/batch"); c.hold("PATCH", "/character-labels/batch", "save"); await c.label().fill("已提交说明"); await c.button("保存标注").click();
       await c.committed("save"); assert.equal((await c.read("/character-labels")).labels[0].subtitle, "已提交说明");
       await c.label().fill("新说明待保存"); await c.release("save");
       await c.page.getByText("已保存提交时的人物标注；保存期间的新修改已保留，尚未保存。", { exact: true }).waitFor();
       assert.equal(await c.label().inputValue(), "新说明待保存"); await c.button("保存标注").click();
       await c.wait(async () => (await c.read("/character-labels")).labels[0].subtitle === "新说明待保存", "Latest label persisted");
-      await c.page.getByText("人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      await c.page.getByText("已保存 1 条修改。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
       assert.equal(c.caseCommands.length, 2);
+    });
+    await runCase("label-many-save", async c => {
+      const before = (await c.read("/character-labels")).labels; assert.equal(before.length, 68);
+      c.allow("PATCH", "/character-labels/batch"); await c.label().fill("只保存这一位"); await c.button("保存标注").click();
+      await c.page.getByText("已保存 1 条修改。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      assert.equal(c.caseCommands.length, 1); assert.equal(c.caseCommands[0].body.labels.length, 1);
+      const after = (await c.read("/character-labels")).labels;
+      assert.deepEqual(after.filter(label => label.id !== c.fixture.labelId), before.filter(label => label.id !== c.fixture.labelId));
+      await c.button("保存标注").click(); await c.page.getByText("人物标注没有未保存的修改。", { exact: true }).waitFor();
+      assert.equal(c.caseCommands.length, 1, "No-change save must not emit another write");
+    });
+    await runCase("label-conflict", async c => {
+      const original = (await c.read("/character-labels")).labels[0];
+      await c.label().fill("本窗口保留的草稿"); c.allow("PATCH", "/character-labels/batch");
+      await c.send("PATCH", "/character-labels/batch", { labels: [{ id: original.id, subtitle: "另一个窗口已保存" }],
+        expectedUpdatedAt: { [original.id]: original.updatedAt } });
+      c.allow("PATCH", "/character-labels/batch", 409); await c.button("保存标注").click();
+      await c.button("核对已保存版本").waitFor();
+      assert.equal((await c.read("/character-labels")).labels[0].subtitle, "另一个窗口已保存");
+      assert.equal(await c.label().inputValue(), "本窗口保留的草稿");
+      assert.equal(c.caseCommands.length, 2); assert.equal(c.caseCommands[1].status, 409);
+      await c.button("核对已保存版本").click();
+      await c.page.getByText("已核对服务器实际保存版本，当前修改已保留。请核对人物内容后再保存；没有自动重发保存请求。", { exact: true }).waitFor();
+      assert.equal(c.caseCommands.length, 2); assert.equal(await c.label().inputValue(), "本窗口保留的草稿");
+      c.allow("PATCH", "/character-labels/batch"); await c.button("保存标注").click();
+      await c.page.getByText("已保存 1 条修改。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      assert.equal((await c.read("/character-labels")).labels[0].subtitle, "本窗口保留的草稿"); assert.equal(c.caseCommands.length, 3);
+    });
+    await runCase("label-remote-delete",async c=>{
+      const rows=c.page.locator(".assembly-character-label-row"),original=(await c.read("/character-labels")).labels;
+      assert.equal(original.length,2);
+      await c.label().fill("被删除人物的本地草稿");await rows.nth(1).locator('input[placeholder="职务或一句话简介"]').fill("另一位的新修改");
+      c.allow("DELETE","/character-labels/"+original[0].id);await c.send("DELETE","/character-labels/"+original[0].id);
+      c.allow("PATCH","/character-labels/batch",409);await c.button("保存标注").click();await c.button("核对已保存版本").waitFor();
+      await c.button("核对已保存版本").click();await c.button("舍弃此草稿").waitFor();
+      assert.ok(await c.button("保存标注").isDisabled());assert.ok(await c.button("核对已保存版本").isVisible());
+      const deletedRow=rows.filter({has:c.page.getByRole("button",{name:"舍弃此草稿",exact:true})});
+      assert.equal(await deletedRow.locator('input[placeholder="职务或一句话简介"]').inputValue(),"被删除人物的本地草稿");assert.equal(c.caseCommands.length,2);
+      await c.button("舍弃此草稿").click();assert.equal(await rows.count(),1);
+      assert.equal(await c.label().inputValue(),"另一位的新修改");assert.equal(c.caseCommands.length,2,"Local discard must not send DELETE/POST or replay a save");
+      await c.wait(async()=>await c.button("保存标注").isEnabled(),"Explicit discard unblocks remaining drafts");
+      c.allow("PATCH","/character-labels/batch");await c.button("保存标注").click();
+      await c.page.getByText("已保存 1 条修改。点“应用到字幕”后重新生成字幕版成片即可看到名片。",{exact:true}).waitFor();
+      const after=(await c.read("/character-labels")).labels;assert.equal(after.length,1);assert.equal(after[0].id,original[1].id);assert.equal(after[0].subtitle,"另一位的新修改");
+      assert.equal(c.caseCommands.length,3);assert.equal(c.caseCommands[2].body.labels.length,1);assert.equal(c.caseCommands[2].body.labels[0].id,original[1].id);
+    });
+    await runCase("label-unknown-result", async c => {
+      c.allow("PATCH", "/character-labels/batch");
+      // The actual backend commits first. Dropping only the receipt reproduces
+      // the same uncertain outcome as a timeout without sleeping for 30 seconds.
+      c.hold("PATCH", "/character-labels/batch", "lost-receipt", false, true);
+      await c.label().fill("后端已经保存，回执丢失"); await c.button("保存标注").click();
+      await c.button("核对已保存版本").waitFor();
+      assert.equal((await c.read("/character-labels")).labels[0].subtitle, "后端已经保存，回执丢失");
+      assert.equal(c.caseCommands.length, 1); assert.ok(await c.button("保存标注").isDisabled());
+      await c.button("核对已保存版本").click();
+      await c.page.getByText("已核对服务器实际保存版本，当前人物标注已保存。", { exact: true }).waitFor();
+      assert.equal(c.caseCommands.length, 1, "Read confirmation must not replay the write");
+      await c.button("保存标注").click(); await c.page.getByText("人物标注没有未保存的修改。", { exact: true }).waitFor();
+      assert.equal(c.caseCommands.length, 1);
     });
     await runCase("label-ensure", async c => {
       c.allow("POST", "/character-labels/ensure"); c.hold("POST", "/character-labels/ensure", "ensure"); await c.button("从角色圣经补齐").click();
@@ -233,8 +312,8 @@ if (arg("--child")) {
       assert.equal(await c.page.locator('.assembly-character-label-row input[placeholder="职务或一句话简介"]').count(), 2);
     });
     await runCase("label-apply", async c => {
-      c.allow("POST", "/character-labels"); const checkbox = c.page.locator('.assembly-character-label-row input[type="checkbox"]').first(); await checkbox.check();
-      await c.button("保存标注").click(); await c.page.getByText("人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      c.allow("PATCH", "/character-labels/batch"); const checkbox = c.page.locator('.assembly-character-label-row input[type="checkbox"]').first(); await checkbox.check();
+      await c.button("保存标注").click(); await c.page.getByText("已保存 1 条修改。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
       c.allow("POST", "/subtitles/sync-character-labels"); c.hold("POST", "/subtitles/sync-character-labels", "apply");
       await c.cue().fill("未保存草稿"); await c.button("应用到字幕").click(); await c.committed("apply");
       const track = (await c.read("/subtitles")).track; assert.ok(track.cues.some(x => x.kind === "character"));
@@ -245,7 +324,7 @@ if (arg("--child")) {
     });
     for (const name of ["label-saved-timing", "label-draft-timing"]) {
       await runCase(name, async c => {
-        c.allow("POST", "/character-labels"); c.allow("POST", "/subtitles/sync-character-labels"); c.allow("PATCH", "/subtitles");
+        c.allow("PATCH", "/character-labels/batch"); c.allow("POST", "/subtitles/sync-character-labels"); c.allow("PATCH", "/subtitles");
         await c.page.locator('.assembly-character-label-row input[type="checkbox"]').check();
         await c.button("应用到字幕").click();
         const cardRow = c.page.locator(".assembly-subtitle-cue.character");
@@ -305,12 +384,13 @@ if (arg("--child")) {
     });
     await runCase("label-generic-add-edit-delete", async c => {
       c.allow("POST", "/character-labels");
+      c.allow("PATCH", "/character-labels/batch");
       await c.button("新增人物").click(); await c.page.getByLabel("新增人物姓名", { exact: true }).fill("谢沉渊");
       await c.button("添加人物").click(); await c.page.getByText("人物已新增。可继续调整样式，再点“应用到字幕”。", { exact: true }).waitFor();
       const row = c.page.locator(".assembly-character-label-row").nth(1);
       await row.getByLabel("人物姓名", { exact: true }).fill("谢沉渊改名"); await row.locator('input[placeholder="职务或一句话简介"]').fill("摄政王");
       await row.locator('input[type="number"]').fill("4.2"); await row.locator("select").nth(1).selectOption("top-right");
-      await c.button("保存标注").click(); await c.page.getByText("人物标注已保存。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
+      await c.button("保存标注").click(); await c.page.getByText("已保存 1 条修改。点“应用到字幕”后重新生成字幕版成片即可看到名片。", { exact: true }).waitFor();
       let labels = (await c.read("/character-labels")).labels;
       const added = labels.find(l => l.characterName === "谢沉渊改名");
       assert(added); assert.equal(added.subtitle, "摄政王"); assert.equal(added.holdMs, 4200); assert.equal(added.anchor, "top-right");
@@ -321,7 +401,7 @@ if (arg("--child")) {
       await c.page.getByText("人物标注已删除。点“应用到字幕”更新当前集的名片。", { exact: true }).waitFor();
     });
     await runCase("label-apply-unsaved", async c => {
-      c.allow("POST", "/character-labels"); c.allow("POST", "/subtitles/sync-character-labels");
+      c.allow("PATCH", "/character-labels/batch"); c.allow("POST", "/subtitles/sync-character-labels");
       await c.label().fill("最新职务待保存"); await c.page.locator('.assembly-character-label-row input[type="checkbox"]').check();
       await c.cue().fill("未保存的对白修改"); await c.button("应用到字幕").click();
       await c.page.getByText("已把 1 条人物标注写入已保存字幕轨；当前未保存的字幕修改已保留，请先处理这些修改再生成成片。", { exact: true }).waitFor();
@@ -333,7 +413,7 @@ if (arg("--child")) {
     });
     for (const [name, title, styleId] of [["label-ancient-paper", "宣纸墨韵", "ink-scroll"], ["label-ancient-gold", "墨金诏令", "imperial-gold"]]) {
       await runCase(name, async c => {
-        c.allow("POST", "/character-labels"); c.allow("POST", "/subtitles/sync-character-labels");
+        c.allow("PATCH", "/character-labels/batch"); c.allow("POST", "/subtitles/sync-character-labels");
         await c.page.locator('.assembly-character-label-row input[type="checkbox"]').check(); await c.label().fill("镇国侯嫡女");
         await c.button("整组使用" + title).click();
         assert.equal(await c.page.locator('.assembly-character-label-row select').first().inputValue(), styleId);
@@ -414,7 +494,8 @@ if (arg("--child")) {
     assert.deepEqual(immutable(), immutableBefore);
     assert.equal(db.prepare("SELECT COUNT(*) n FROM jobs").get().n, 0);
     assert.equal(db.prepare("SELECT COUNT(*) n FROM media_work_runs WHERE status='running'").get().n, 0);
-    result = { at: new Date().toISOString(), source: root, directory, origin, productionTouched: false, externalRequestsDisabled: true,
+    assertReleaseSourceUnchanged(root, sourceFingerprint);
+    result = { at: new Date().toISOString(), source: root, sourceFingerprint, directory, origin, productionTouched: false, externalRequestsDisabled: true,
       realBackendWrites: true, locallyAcknowledgedWrites: 0, sourceAndGenerationTablesUnchanged: true,
       passed: results.every(x => x.passed) && !errors.length && !denied.length, results, commands, denied, errors };
     writeFileSync(join(output, "result.json"), JSON.stringify(result, null, 2)); console.log(`REPORT ${join(output, "result.json")}`);
