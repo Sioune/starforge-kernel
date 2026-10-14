@@ -96,9 +96,20 @@ if (arg("--child")) {
   assert(arg("--out"), "Explicit evidence output required");
   const output = resolve(arg("--out")); mkdirSync(output, { recursive: true });
   const sourceFingerprint = releaseSourceFingerprint(root);
-  const port = Number(arg("--port") ?? 8922); assert.ok(port >= 8920 && port <= 8929);
-  await new Promise((ok, fail) => { const listener = createServer(); listener.once("error", fail);
-    listener.listen(port, "127.0.0.1", () => listener.close(ok)); });
+  const requestedPort = arg("--port");
+  const candidates = requestedPort === undefined ? [8922, 8920, 8921, 8923, 8924, 8925, 8926, 8927, 8928, 8929] : [Number(requestedPort)];
+  let port;
+  for (const candidatePort of candidates) {
+    assert.ok(candidatePort >= 8920 && candidatePort <= 8929);
+    try {
+      await new Promise((ok, fail) => { const listener = createServer(); listener.once("error", fail);
+        listener.listen(candidatePort, "127.0.0.1", () => listener.close(ok)); });
+      port = candidatePort; break;
+    } catch (error) {
+      if (requestedPort !== undefined || !["EACCES", "EADDRINUSE"].includes(error.code)) throw error;
+    }
+  }
+  assert.ok(port, "No private assembly test port is available");
   const directory = mkdtempSync(join(tmpdir(), "starforge-ui-writes-"));
   const launch = mode => fork(import.meta.filename, ["--child", mode, "--data", directory, "--port", String(port)],
     { cwd: root, windowsHide: true, execArgv: [], stdio: ["ignore", "pipe", "pipe", "ipc"] });
@@ -144,7 +155,7 @@ if (arg("--child")) {
       const context = await browser.newContext({ viewport: { width: 1440, height: 1100 } });
       await context.addInitScript(id => localStorage.setItem("kernel.dramaId", id), fixture.dramaId);
       const page = await context.newPage(); page.setDefaultTimeout(12000);
-      const plans = [], gates = [], mutations = new Set(), expectedStatuses = new Map(), caseCommands = [];
+      const plans = [], gates = [], mutations = new Set(), expectedStatuses = new Map(), caseCommands = [], writeAttempts = [];
       const path = suffix => `/api/assemblies/${fixture.assemblyId}${suffix}`;
       const read = suffix => jsonRead(path(suffix));
       const wait = async (condition, label) => { const started = Date.now();
@@ -159,6 +170,7 @@ if (arg("--child")) {
         const planIndex = plans.findIndex(p => p.method === method && p.path === url.pathname);
         const plan = planIndex < 0 ? null : plans.splice(planIndex, 1)[0];
         const writing = !["GET", "HEAD"].includes(method);
+        if (writing) writeAttempts.push({ method, path: url.pathname });
         if (writing && !mutations.has(`${method} ${url.pathname}`)) {
           denied.push({ name, method, path: url.pathname }); return route.fulfill({ status: 403, json: { ok: false, error: { message: "Out-of-scope test command" } } });
         }
@@ -197,7 +209,7 @@ if (arg("--child")) {
         await page.locator(".assembly-subtitle-cue.dialogue textarea").waitFor(); await page.getByLabel("正片 BGM 模式", { exact: true }).waitFor(); };
       try {
         await open(); assert.deepEqual(outside(fixture), protectedBefore, "Opening UI mutated unrelated business data");
-        await test({ fixture, page, path, read, allow, send, hold, committed, release, wait, timeline, cue, label, button, open, caseCommands });
+        await test({ fixture, page, path, read, allow, send, hold, committed, release, wait, timeline, cue, label, button, open, caseCommands, writeAttempts });
         assert.deepEqual(outside(fixture), protectedBefore, "Command mutated another assembly/project");
         assert.deepEqual(immutable(), immutableBefore, "UI commands created generation work or changed source data");
         results.push({ name, passed: true, realCommands: caseCommands.length });
@@ -477,13 +489,20 @@ if (arg("--child")) {
     await runCase("recap-failure-leave", async c => {
       c.allow("PATCH", "/recap-options"); c.hold("PATCH", "/recap-options", "fail", true);
       const mode = c.page.getByLabel("正片 BGM 模式", { exact: true }); await mode.selectOption("custom");
-      await c.page.getByText("设置保存失败，将重新读取实际配置：测试：请求尚未提交后端", { exact: true }).waitFor();
+      // A gateway 503 cannot prove non-submission to the browser. It must show
+      // an unknown result, then reconcile with a real read without replaying.
+      const feedback = c.page.getByText(/^设置保存失败，将重新读取实际配置：请求未收到完整回执，结果尚未确认。/);
+      await feedback.waitFor(); assert.match(await feedback.textContent(), /系统不会自动重放/);
       await c.wait(async () => await mode.inputValue() === "default", "Failed request restored actual mode");
-      assert.equal((await c.read("/recaps")).bgm.mode, "default"); c.hold("PATCH", "/recap-options", "patch"); await mode.selectOption("custom");
+      assert.equal((await c.read("/recaps")).bgm.mode, "default"); assert.equal(c.caseCommands.length, 0);
+      assert.equal(c.writeAttempts.length, 1); await delay(250); assert.equal(c.writeAttempts.length, 1, "Unknown write must not auto-replay");
+      c.hold("PATCH", "/recap-options", "patch"); await mode.selectOption("custom");
       await c.committed("patch"); await c.page.locator('.assembly-recap-bgm input[type="checkbox"]').first().check();
-      await c.page.evaluate(() => { location.hash = "#/profiles"; }); await c.release("patch");
+      await c.page.evaluate(() => { location.hash = "#/profiles"; });
+      await c.page.getByRole("heading", { name: "供应商组合", exact: true }).waitFor(); await c.release("patch");
       await c.wait(async () => { const value = await c.read("/recaps"); return value.includeBgm && value.bgm.mode === "custom"; }, "Captured old scope finishes after leaving");
-      assert.equal(c.caseCommands.length, 2);
+      assert.equal(c.caseCommands.length, 2); assert.equal(c.writeAttempts.length, 3);
+      assert.ok(await c.page.getByRole("heading", { name: "供应商组合", exact: true }).isVisible(), "Late old-scope completion must not leave the new page");
     });
     await runCase("save-route-switch", async c => {
       c.allow("PATCH", ""); c.hold("PATCH", "", "save"); await c.timeline().fill("444"); await c.button("保存剪辑").click(); await c.committed("save");
