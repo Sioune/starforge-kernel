@@ -71,3 +71,15 @@ test("否决报告的无关附带变化允许空问题对应，仍核对逐字�
   const fabricated=strategyReport(input,"uncertain");fabricated.changes[0]!.issueIds=["虚构问题"];
   assert.throws(()=>parseStrategyAudit(JSON.stringify(fabricated),input),/变化没有对应原问题/);
 });
+
+test("SH006 否决引用确认剧情或附件约束时按真实结论处理；不能用约束自证新方案通过",()=>{
+  for(const verdict of ["conflict","uncertain"] as const)for(const source of ["confirmed","references"] as const){
+    const report=strategyReport(input,verdict);
+    report.changes[0]!.before={source,quote:input[source]};
+    assert.equal(parseStrategyAudit(JSON.stringify(report),input).verdict,verdict);
+    report.changes[0]!.before.quote="虚构的原约束";
+    assert.throws(()=>parseStrategyAudit(JSON.stringify(report),input),/原文不匹配/);
+  }
+  const pass=strategyReport(input);pass.changes[0]!.before={source:"confirmed",quote:input.confirmed};
+  assert.throws(()=>parseStrategyAudit(JSON.stringify(pass),input),/变化前来源/);
+});

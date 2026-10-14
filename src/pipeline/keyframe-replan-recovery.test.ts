@@ -153,6 +153,7 @@ test("对照报告连续四次截断仅重审原改稿，累计技术退避且�
 test("已有有效否决从旧解析错误立即接回，保留原报告和12次记录，有限改稿而不重审或收费",async()=>{
   const f=await proposed(),row=checkpoint(f.episode.id),original=keyframeInputSignature(getShot(f.shot.id)!);
   const report=strategyReport(row.state.keyframeRemediationJob.validationInput,"uncertain");report.changes[0]!.issueIds=[];
+  report.changes[0]!.before={source:"confirmed",quote:row.state.keyframeRemediationJob.validationInput.confirmed};
   run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?",toJson({kind:"text",text:toJson(report)}),row.active_job_id);
   const raw=get<any>("SELECT input_json,output_json FROM jobs WHERE id=?",row.active_job_id);
   const key=`replan:${f.shot.id}`;

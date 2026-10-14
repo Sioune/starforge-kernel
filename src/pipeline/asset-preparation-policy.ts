@@ -6,10 +6,15 @@ import { assetBriefFeedbackIssue, assetPreparationWorkflow, composeAssetDesignFe
 import type { AutoReviewResult } from "../workflow/auto-review.ts";
 import { REVIEW_CONTRACT_VERSION } from "../workflow/review-rules.ts";
 import { structuredRepairContext } from "../workflow/review-repair.ts";
-import { DEFAULT_AUTOMATIC_IMAGE_LIMIT } from "../shared/automatic-image-limit.ts";
+import { imageAttemptLimitForDrama } from "./image-attempt-limit.ts";
 
-/** Keep the existing three content repairs; a changed input never refills payment allowance. */
-export const MAX_ASSET_GENERATIONS_PER_RUN = DEFAULT_AUTOMATIC_IMAGE_LIMIT;
+/** Original plus at most three regenerations; changed input never refills the allowance. */
+export const MAX_ASSET_GENERATIONS_PER_RUN = 4;
+export const ASSET_FINAL_ACCEPTANCE_POLICY = "asset-bounded-acceptance-v1";
+/** An original plus at most three regenerations; smaller explicitly set budgets still apply. */
+export function assetImageAttemptLimit(dramaId: string | null | undefined): number {
+  return Math.min(MAX_ASSET_GENERATIONS_PER_RUN, imageAttemptLimitForDrama(dramaId));
+}
 export function assetGenerationJobs(itemId: string, pipelineId: string, runId: string) {
   return all<{ id: string; status: string; created_at: string; error_json: string | null }>(`SELECT id,status,created_at,error_json FROM jobs
     WHERE target_type='asset-item' AND target_id=? AND capability='image'

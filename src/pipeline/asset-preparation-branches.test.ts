@@ -192,17 +192,19 @@ test("原失败任务未丢失；新批准且含最新驳回的设定自动接�
   assert.equal(calls.filter(c=>c.endsWith("/generate")).length,1);
 });
 
-for(const limit of [2,4,6]) for(const finalPass of [true,false]) test(`资产 ${limit} 张完整修复闭环：第 ${limit} 张${finalPass?"通过批准":"仍失败转人工"}，不被三次修复提前停止`,async()=>{
+for(const configured of [2,4,6]) for(const finalPass of [true,false]) test(`资产限次采纳：配置 ${configured} 张，第末张按用户规则批准，审核意见保留`,async()=>{
+  const limit=Math.min(4,configured);
   const f=await fixture(),seal=newSeal(f),calls:string[]=[];
-  updateDrama(f.drama.id,{enginePreferences:{...f.drama.enginePreferences,"kernel.engine.pipeline.image-attempt-limit":String(limit)}});
+  updateDrama(f.drama.id,{enginePreferences:{...f.drama.enginePreferences,"kernel.engine.pipeline.image-attempt-limit":String(configured)}});
   mockAssetWorkflow(calls,finalPass?limit-1:limit);
   run("UPDATE episode_pipelines SET config_json=json_set(config_json,'$.autoReviewEnabled',json('true')) WHERE episode_id=?",f.episode.id);
   run("UPDATE episode_shot_pipelines SET config_json=json_set(config_json,'$.autoReviewEnabled',json('true')) WHERE episode_id=?",f.episode.id);
   for(let i=0;i<limit*6+4;i++)await step();
   assert.equal(calls.filter(c=>c.endsWith("/generate")).length,limit,toJson(calls));
-  assert.equal(calls.filter(c=>c==="audit:image").length,limit);
-  assert.equal(getAssetItem(seal.id)?.status,finalPass?"approved":"draft");
-  if(!finalPass) assert.equal(checkpoint(f.episode.id).status,"attention","All rejected candidates stay blocked for a human decision");
+  assert.equal(calls.filter(c=>c==="audit:image").length,limit-1);
+  assert.equal(getAssetItem(seal.id)?.status,"approved");
+  assert.equal(JSON.parse(getAssetItem(seal.id)!.specJson).assetReviewAcceptance.policy,"asset-bounded-acceptance-v1");
+  assert.equal(JSON.parse(getAssetItem(seal.id)!.specJson).assetReviewAcceptance.review.status,"skipped","Final policy acceptance is not a fabricated QC pass");
   assert.equal(calls.filter(c=>c.endsWith("/design-brief")).length,limit);
   for(let i=0;i<3;i++)await step();
   assert.equal(calls.filter(c=>c.endsWith("/generate")).length,limit,"Repeated dispatch cannot spend an extra image");
@@ -247,7 +249,7 @@ for(const approved of [true,false])test(`整镜实体否决时，暗格书架单
   assert.equal(all<any>("SELECT id FROM jobs WHERE target_id=? AND capability='text'",f.shot.id).length,2);
 });
 
-test("有效但需剧情/质量决定的资产否决仅隔离该资产；另一个资产继续，没有自动付费重画",async()=>{
+test("资产质量意见进入限次修正，其他资产继续，旧整镜实体决定保留",async()=>{
   const f=await fixture(),seal=newSeal(f),box=newSeal(f,"铜匣"),calls:string[]=[];mockAssetWorkflow(calls);
   run("UPDATE episode_pipelines SET config_json=json_set(config_json,'$.autoReviewEnabled',json('true')) WHERE episode_id=?",f.episode.id);
   run("UPDATE episode_shot_pipelines SET config_json=json_set(config_json,'$.autoReviewEnabled',json('true')) WHERE episode_id=?",f.episode.id);
@@ -256,9 +258,9 @@ test("有效但需剧情/质量决定的资产否决仅隔离该资产；另一�
     return {ok:true,output:{kind:"text",text:toJson({...review(fail),findings:fail?[{...finding,repair:{action:"replan-shot",instruction:"须先确认该物件的剧情身份"}}]:[]})}};
   };
   for(let i=0;i<10;i++)await step();const row=checkpoint(f.episode.id);
-  assert.notEqual(getAssetItem(seal.id)?.status,"approved");assert.equal(getAssetItem(box.id)?.status,"approved",toJson({state:row.state,calls}));
-  assert.equal(row.state.assetPreparationFailures[seal.id].code,"ASSET_IMAGE_REVIEW_DECISION");
-  assert.equal(calls.filter(c=>c.includes(seal.id)&&c.endsWith("/generate")).length,1);
+  assert.equal(getAssetItem(seal.id)?.status,"approved");assert.equal(getAssetItem(box.id)?.status,"approved",toJson({state:row.state,calls}));
+  assert.equal(row.state.recoveryIssues.original.status,"needs_decision");
+  assert.equal(calls.filter(c=>c.includes(seal.id)&&c.endsWith("/generate")).length,2);
 });
 
 test("模糊质量驳回不会变成付费重画许可；版本更新和重复调度不重置预算",async()=>{
