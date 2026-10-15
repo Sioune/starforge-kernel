@@ -55,6 +55,23 @@ function finding(severity: "warning" | "error") {
     evidence: [{ sourceId: "image:1", location: "右下 Last", observation: severity === "error" ? "船票始终在关闭箱内，缺少下落" : "船票下落成立，构图略偏" }],
     expected: "船票可读地下落", repair: { action: "replan-shot", instruction: severity === "error" ? "调整右下机位清楚展示票从箱内飞散后下落" : "" } };
 }
+
+test("单格精修直接读取当前自动质检的缺陷，无需人工再次驳回；通过和失效报告不传入返工", async () => {
+  const f = fixture(), issue = finding("error");
+  mock(answer([], { overall: "fail", hardIssues: [issue.message], warnings: [], feedback: issue.repair.instruction, findings: [issue] }));
+  assert.equal((await runKeyframeImageQc(f.first.id, f.asset.id)).status, "failed");
+  const {planKeyframeRefine,listKeyframeRefineCandidates} = await import("./keyframe-refine.ts");
+  const planned = planKeyframeRefine({shotId:f.first.id,assetId:f.asset.id});assert(planned.ok);
+  assert(planned.plan.history[0]!.reasons.includes(issue.repair.instruction));
+  assert.match(listKeyframeRefineCandidates(f.first.id)[0]!.reason!, /核心剧情状态缺失/);
+  updateShot(f.first.id,{prompt:"剧情已修改，旧质检依据不再适用。"});
+  assert.equal(getKeyframeImageQc(f.asset.id)?.status,"stale");
+  const stale = planKeyframeRefine({shotId:f.first.id,assetId:f.asset.id});assert(stale.ok);
+  assert(stale.plan.history.every(entry=>!entry.reasons.length));
+  mock(answer());assert.equal((await runKeyframeImageQc(f.first.id,f.asset.id)).status,"warning");
+  const passed=planKeyframeRefine({shotId:f.first.id,assetId:f.asset.id});assert(passed.ok);
+  assert(passed.plan.history.every(entry=>!entry.reasons.length));
+});
 test("证据复核版本绑定，旧失败只读呈现待复核；改输入后不携带旧核对要求", async () => {
   const f = fixture();
   const pending = { ...finding("error"), repair: { action: "review-evidence", instruction: "核对末格实际是否有下落船票" } };
