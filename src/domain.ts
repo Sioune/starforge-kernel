@@ -417,6 +417,15 @@ export function createShotAsset(input: {
   return getAsset(id)!;
 }
 
+/** 一次读取整集的优选关键帧标记，不加载图片或质检详情。 */
+export function preferredKeyframeShotIds(episodeId: string): Set<string> {
+  return new Set(all<{ shotId: string }>(
+    `SELECT DISTINCT a.shot_id AS shotId FROM shots s
+     JOIN assets a ON a.shot_id=s.id
+     WHERE s.episode_id=? AND a.kind='image' AND a.selected=1`, episodeId,
+  ).map(row => row.shotId));
+}
+
 /** 左侧分镜导航用：快速判断该分镜是否已有某类优选产物。 */
 export function hasSelectedAsset(shotId: string, kind: string): boolean {
   return Boolean(get<{ id: string }>(

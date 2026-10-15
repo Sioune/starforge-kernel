@@ -700,7 +700,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     setCurrentError("");
     try {
       await api.selectAsset(shotId, asset.id);
-      if (isVideo) window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+      window.dispatchEvent(new Event("starforge:shot-nav-changed"));
       reload();
       continuity.reload();
     }
@@ -862,7 +862,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         setActiveReviewTarget(target);
         (target === "video" ? setVideoError : setKeyframeError)(`驳回已记录，但修复启动失败：${result.remediation.error.message}`);
       }
-      if (rejectingAsset.kind === "video") window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+      window.dispatchEvent(new Event("starforge:shot-nav-changed"));
       setRejectingAsset(null);
       setRejectReason("");
       reload();
@@ -965,7 +965,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     setCurrentError("");
     try {
       await Promise.all(rejections.map((rejection) => api.resolveRejection(rejection.id, true)));
-      if (asset.kind === "video") window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+      window.dispatchEvent(new Event("starforge:shot-nav-changed"));
       reload();
     } catch (e) {
       setCurrentError(e instanceof Error ? e.message : String(e));

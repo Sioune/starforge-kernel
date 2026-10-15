@@ -828,7 +828,7 @@ function DramaNavTree({ route }: { route: Route }) {
     loadedEpisodeIdsRef.current = Object.keys(shotsByEpisode);
   }, [shotsByEpisode]);
 
-  // 视频优选/驳回后，左侧导航已加载的剧集立即重取状态点，不要求刷新整页。
+  // 关键帧/视频优选或驳回后，左侧导航已加载的剧集立即重取状态点。
   useEffect(() => {
     const refresh = async () => {
       const episodeIds = loadedEpisodeIdsRef.current;
@@ -1033,8 +1033,8 @@ function DramaNavTree({ route }: { route: Route }) {
                           <div className="nav-sub nav-sub-nested">
                             {shots?.map((shot) => (
                               <a key={shot.id} href={`#/shot/${shot.id}`}
-                                title={shot.hasPreferredVideo ? "该分镜已有优选视频" : undefined}
-                                className={`nav-shot${shot.hasPreferredVideo ? " has-video" : ""}${route.name === "shot" && route.id === shot.id ? " active" : ""}`}>
+                                title={shot.hasPreferredVideo ? "该分镜已有优选视频" : shot.hasPreferredKeyframe ? "该分镜已有优选关键帧总图，尚无优选视频" : undefined}
+                                className={`nav-shot${shot.hasPreferredVideo ? " has-video" : shot.hasPreferredKeyframe ? " has-keyframe" : ""}${route.name === "shot" && route.id === shot.id ? " active" : ""}`}>
                                 <span className="nav-shot-label">{shot.code} {shot.title}</span>
                               </a>
                             ))}

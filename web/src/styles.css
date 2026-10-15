@@ -427,6 +427,7 @@ h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
 .nav-shot { display: flex; align-items: center; gap: 7px; padding: 3px 8px 3px 14px; border-radius: 6px;
   color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-shot::before { content: ""; width: 7px; height: 7px; flex: 0 0 auto; border-radius: 50%; background: transparent; }
+.nav-shot.has-keyframe:not(.has-video)::before { background: var(--accent); box-shadow: 0 0 0 2px rgba(232, 136, 91, .13); }
 .nav-shot.has-video::before { background: var(--ok); box-shadow: 0 0 0 2px rgba(62, 207, 142, .13); }
 .nav-shot-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .nav-shot:hover { background: var(--panel-2); color: var(--text); }

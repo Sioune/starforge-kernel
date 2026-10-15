@@ -117,7 +117,7 @@ export type Episode = {
   createdAt: string; updatedAt: string;
 };
 export type EpisodeSummary = Omit<Episode, "synopsis" | "sourceScript">;
-export type ShotNav = Pick<Shot, "id" | "episodeId" | "code" | "title" | "ord" | "hasPreferredVideo">;
+export type ShotNav = Pick<Shot, "id" | "episodeId" | "code" | "title" | "ord" | "hasPreferredKeyframe" | "hasPreferredVideo">;
 export type EpisodePipeline = {
   id: string;
   runId: string;
@@ -262,6 +262,8 @@ export type Shot = {
   cognitionTasks: CharacterCognitionTask[];
   /** 剧集接口附加：该分镜是否已有优选视频，用于左侧导航状态点。 */
   hasPreferredVideo?: boolean;
+  /** 剧集接口附加：该分镜是否已有优选关键帧总图。无优选视频时显示橙点。 */
+  hasPreferredKeyframe?: boolean;
 };
 export type PropContinuityFinding = {
   id: string; shotId: string; shotCode: string; propName: string;

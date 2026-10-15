@@ -139,7 +139,7 @@ import {
   addShotReference, createDrama, createEpisode, createShot, createShotAsset, createUploadedAsset,
   deleteShot, getAsset, getDrama,
   getEpisode, getShot, hasSelectedAsset, listAssets, listDramas, listEpisodes, listShotReferences, replaceEpisodeShots,
-  listShots, removeShotReference, selectAsset, selectedAssets, updateDrama, updateEpisode, updateShot,
+  listShots, preferredKeyframeShotIds, removeShotReference, selectAsset, selectedAssets, updateDrama, updateEpisode, updateShot,
 } from "./domain.ts";
 import {
   deleteDramaForManagement, deleteEpisodeForManagement, DramaManagementError, EpisodeManagementError,
@@ -729,6 +729,7 @@ api.post("/dramas/:id/episodes", async (c) => {
 api.get("/episodes/:id/nav", (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const keyframeShotIds = preferredKeyframeShotIds(episode.id);
   return c.json({
     ok: true,
     episode: episodeSummary(episode),
@@ -738,6 +739,7 @@ api.get("/episodes/:id/nav", (c) => {
       code: shot.code,
       title: shot.title,
       ord: shot.ord,
+      hasPreferredKeyframe: keyframeShotIds.has(shot.id),
       hasPreferredVideo: hasSelectedAsset(shot.id, "video"),
     })),
   });
@@ -746,11 +748,13 @@ api.get("/episodes/:id/nav", (c) => {
 api.get("/episodes/:id", (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const keyframeShotIds = preferredKeyframeShotIds(episode.id);
   return c.json({
     ok: true,
     episode,
     shots: listShots(episode.id).map((shot) => ({
       ...shot,
+      hasPreferredKeyframe: keyframeShotIds.has(shot.id),
       hasPreferredVideo: hasSelectedAsset(shot.id, "video"),
     })),
   });
@@ -1617,13 +1621,17 @@ api.delete("/episodes/:id", async (c) => {
   }
 });
 
-api.get("/episodes/:id/shots", (c) => c.json({
-  ok: true,
-  shots: listShots(c.req.param("id")).map((shot) => ({
-    ...shot,
-    hasPreferredVideo: hasSelectedAsset(shot.id, "video"),
-  })),
-}));
+api.get("/episodes/:id/shots", (c) => {
+  const episodeId = c.req.param("id"), keyframeShotIds = preferredKeyframeShotIds(episodeId);
+  return c.json({
+    ok: true,
+    shots: listShots(episodeId).map((shot) => ({
+      ...shot,
+      hasPreferredKeyframe: keyframeShotIds.has(shot.id),
+      hasPreferredVideo: hasSelectedAsset(shot.id, "video"),
+    })),
+  });
+});
 
 // ── 独立总装模块 ──────────────────────────────────────────────────
 api.get("/assemblies/candidates", (c) => c.json({
