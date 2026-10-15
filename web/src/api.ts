@@ -222,6 +222,9 @@ export type PipelineExecutionLane = {
 };
 export type PipelineExecutionItem = {
   assemblyId?: string;
+  keyframeGateWaiting?: boolean;
+  shotId?: string;
+  shotCode?: string;
   id: string;
   dramaId: string;
   dramaTitle: string;
@@ -242,6 +245,7 @@ export type PipelineExecutionItem = {
   error: { code: string; message: string } | null;
   updatedAt: string;
   checkpoints?: Array<{ id: string; shotId?: string; shotCode: string; status: "running" | "paused" | "attention";
+    keyframeGateWaiting?: boolean;
     stage: EpisodePipeline["stage"]; stageLabel: string; lane: PipelineLaneId; laneLabel: string;
     progress: number; message: string;messageInfo?:CheckpointMessageInfo; activeJobId: string | null;
     error: { code: string; message: string } | null; updatedAt: string }>;

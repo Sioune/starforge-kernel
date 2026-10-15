@@ -1,6 +1,6 @@
 import { Component, startTransition, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
 import { type AssetNavOverview, type PipelineExecutionItem } from "./api.ts";
-import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
+import { pipelineTaskEntries, pipelineTaskPresentation } from "./pipeline-task-entries.ts";
 import { pipelineAttentionNotices, readAttentionAcknowledgements, PIPELINE_ATTENTION_ACK_KEY } from "./pipeline-attention.ts";
 import {PipelineMessage} from "./pipeline-message.tsx";
 import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
@@ -436,6 +436,12 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
   }, []);
 
   const checkpointWork = useMemo(() => pipelineTaskEntries(pipelineWork, new Set(activeJobs.map(job => job.id))), [pipelineWork, activeJobs]);
+  const checkpointGroups = useMemo(() => ({
+    attention: checkpointWork.filter(checkpoint => pipelineTaskPresentation(checkpoint).kind === "attention"),
+    gate: checkpointWork.filter(checkpoint => pipelineTaskPresentation(checkpoint).kind === "keyframe-gate"),
+    normal: checkpointWork.filter(checkpoint => pipelineTaskPresentation(checkpoint).kind === "normal"),
+  }), [checkpointWork]);
+  const problemCount = checkpointGroups.attention.length + activeJobs.filter(job => job.browserAttention).length;
   const activeCount = activeJobs.length + activeAssemblyRenders.length + activeSubtitleTracks.length + activeDistributionTasks.length + checkpointWork.length;
   const completedTasks = useMemo(() => [
     ...completedJobs.map((job) => ({
@@ -498,6 +504,51 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
     }
   }, [activeCount, completedCount]);
 
+  const renderActiveJob = (job: Job) => {
+    const href = jobTargetHref(job);
+    return (
+      <div key={job.id} className={`job-running-item${job.browserAttention ? " is-attention" : ""}`}>
+        <div className="job-running-main">
+          <div className="job-running-item-head">
+            <strong>{jobResultLabel(job)}</strong>
+            {job.pinned && <span className="job-priority-badge">已置顶</span>}
+            <span className={`job-running-status ${job.browserAttention ? "failed" : job.queuePending ? "queued" : job.status}`} title={job.browserError}>{job.browserAttention ? '需要处理' : job.queuePending ? (job.queueLabel ?? "排队中") : job.status === "queued" ? "排队中" : "执行中"}</span>
+          </div>
+          <div className="job-running-target">{job.targetLabel ?? `任务目标 ${job.targetId}`}</div>
+          <div className="job-running-meta">
+            <span className="job-task-id" title={job.id}>任务编号 {job.id}</span>
+            <span>{job.workerLaneLabel}</span>
+            <span>{job.profileLabel || job.adapter}</span>
+            {job.progress !== null && !job.browserAttention && <span>进度 {Math.round(job.progress * 100)}%</span>}
+          </div>
+        </div>
+        <div className="job-running-actions">
+          {(job.status === "queued" || job.queuePending) && (
+            <button
+              type="button"
+              className={`job-priority-action${job.pinned ? " is-pinned" : ""}`}
+              disabled={prioritizingTaskIds.has(`job:${job.id}`)}
+              onClick={() => void toggleQueuedPriority("job", job)}
+            >
+              {prioritizingTaskIds.has(`job:${job.id}`) ? "调整中…" : job.pinned ? "取消置顶" : "置顶优先"}
+            </button>
+          )}
+          {(job.status === "queued" || job.queuePending) && (
+            <button
+              type="button"
+              className="job-cancel-action"
+              disabled={cancellingJobIds.has(job.id)}
+              onClick={() => void cancelQueuedJob(job)}
+            >
+              {cancellingJobIds.has(job.id) ? "取消中…" : "取消排队"}
+            </button>
+          )}
+          {href && <a className="job-running-action" href={href} onClick={() => setActivePanelOpen(false)}>查看任务</a>}
+        </div>
+      </div>
+    );
+  };
+
   if ((hidden && unreadAttention.length === 0) || (!jobSyncError && unreadAttention.length === 0 && notices.length === 0 && assemblyNotices.length === 0 && subtitleNotices.length === 0 && activeCount === 0 && completedCount === 0)) return null;
 
   return (
@@ -526,8 +577,9 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
         >
           <span className={`job-running-dot${activeCount === 0 ? " is-idle" : ""}`} />
           <span className="job-running-title">后台任务中心</span>
-          {attentionNotices.length > 0 && <span className="job-center-count active">{attentionNotices.length} 待人工处理</span>}
-          {activeCount > 0 && <span className="job-center-count active">{activeCount} 进行中</span>}
+          {problemCount > 0 && <span className="job-center-count attention">{problemCount} 需要处理</span>}
+          {checkpointGroups.gate.length > 0 && <span className="job-center-count gate">{checkpointGroups.gate.length} 待整集确认</span>}
+          {activeCount > 0 && <span className="job-center-count active">{activeCount} 未完成</span>}
           {completedCount > 0 && <span className="job-center-count completed">{completedCount} 已完成</span>}
           <span className="job-running-hint">{activePanelOpen ? "收起" : "查看记录"}</span>
           <span className="job-running-chevron" aria-hidden="true">⌄</span>
@@ -543,7 +595,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
                 className={taskCenterTab === "active" ? "active" : ""}
                 onClick={() => setTaskCenterTab("active")}
               >
-                进行中 <span>{activeCount}</span>
+                未完成 <span>{activeCount}</span>
               </button>
               <button
                 type="button"
@@ -556,67 +608,35 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
               </button>
             </div>
             <div className="job-running-list">
-              {taskCenterTab === "active" && checkpointWork.map(checkpoint => (
-                <div key={`checkpoint:${checkpoint.id}`} className="job-running-item">
+              {taskCenterTab === "active" && ([
+                { kind: "attention", title: "需要处理", entries: checkpointGroups.attention },
+                { kind: "keyframe-gate", title: "待整集确认", entries: checkpointGroups.gate },
+                { kind: "normal", title: "其他未完成任务", entries: checkpointGroups.normal },
+              ]).filter(group => group.entries.length > 0 || group.kind === "attention" && problemCount > 0).map(group => (
+                <section key={group.kind} className={`job-checkpoint-group ${group.kind}`} aria-label={group.title}>
+                  <h3 className="job-checkpoint-group-title">{group.title}<span>{group.kind === "attention" ? problemCount : group.entries.length}</span></h3>
+                  {group.entries.map(checkpoint => {
+                    const presentation = pipelineTaskPresentation(checkpoint);
+                    return <div key={`checkpoint:${checkpoint.id}`} data-checkpoint-id={checkpoint.id} className={`job-running-item is-${presentation.kind}`}>
                   <div className="job-running-main">
                     <div className="job-running-item-head">
                       <strong>{checkpoint.episodeCode} {checkpoint.episodeTitle} · {checkpoint.stageLabel}</strong>
-                      <span className={`job-running-status ${checkpoint.messageInfo?.attention?"attention":checkpoint.status}`}>{checkpoint.messageInfo?.attention?"需要你处理":checkpoint.status === "attention" ? "待处理" : checkpoint.status === "paused" ? "已暂停" : "推进中"}</span>
+                      <span className={`job-running-status ${presentation.kind === "normal" ? checkpoint.status === "attention" ? "waiting" : checkpoint.status : presentation.kind}`}>{presentation.label}</span>
                     </div>
                     <div className="job-running-target">{checkpoint.dramaTitle}</div>
-                    <PipelineMessage text={checkpoint.message} info={checkpoint.messageInfo} onNavigate={()=>setActivePanelOpen(false)}/>
-                    {!checkpoint.messageInfo&&checkpoint.error&&<PipelineMessage text={checkpoint.error.message}/>}
+                    <PipelineMessage text={presentation.message} info={presentation.kind === "keyframe-gate" || presentation.aggregateSummary ? undefined : checkpoint.messageInfo} onNavigate={()=>setActivePanelOpen(false)}/>
+                    {!checkpoint.messageInfo && checkpoint.error && !presentation.aggregateSummary && <PipelineMessage text={checkpoint.error.message}/>}
                   </div>
-                  <div className="job-running-actions"><a className="job-running-action" href={`#/episode/${checkpoint.episodeId}`} onClick={() => setActivePanelOpen(false)}>查看进展</a></div>
-                </div>
+                  <div className="job-running-actions"><a className="job-running-action" href={presentation.href} onClick={() => setActivePanelOpen(false)}>{presentation.action}</a></div>
+                </div>;
+                  })}
+                  {group.kind === "attention" && activeJobs.filter(job => job.browserAttention).map(renderActiveJob)}
+                </section>
               ))}
               {taskCenterTab === "active" && activeCount === 0 && (
                 <div className="job-center-empty">当前没有正在运行的任务</div>
               )}
-              {taskCenterTab === "active" && activeJobs.map((job) => {
-                const href = jobTargetHref(job);
-                return (
-                  <div key={job.id} className="job-running-item">
-                    <div className="job-running-main">
-                      <div className="job-running-item-head">
-                        <strong>{jobResultLabel(job)}</strong>
-                        {job.pinned && <span className="job-priority-badge">已置顶</span>}
-                        <span className={`job-running-status ${job.browserAttention ? "failed" : job.queuePending ? "queued" : job.status}`} title={job.browserError}>{job.browserAttention ? '需要处理' : job.queuePending ? (job.queueLabel ?? "排队中") : job.status === "queued" ? "排队中" : "执行中"}</span>
-                      </div>
-                      <div className="job-running-target">{job.targetLabel ?? `任务目标 ${job.targetId}`}</div>
-                      <div className="job-running-meta">
-                        <span className="job-task-id" title={job.id}>任务编号 {job.id}</span>
-                        <span>{job.workerLaneLabel}</span>
-                        <span>{job.profileLabel || job.adapter}</span>
-                        {job.progress !== null && !job.browserAttention && <span>进度 {Math.round(job.progress * 100)}%</span>}
-                      </div>
-                    </div>
-                    <div className="job-running-actions">
-                      {(job.status === "queued" || job.queuePending) && (
-                        <button
-                          type="button"
-                          className={`job-priority-action${job.pinned ? " is-pinned" : ""}`}
-                          disabled={prioritizingTaskIds.has(`job:${job.id}`)}
-                          onClick={() => void toggleQueuedPriority("job", job)}
-                        >
-                          {prioritizingTaskIds.has(`job:${job.id}`) ? "调整中…" : job.pinned ? "取消置顶" : "置顶优先"}
-                        </button>
-                      )}
-                      {(job.status === "queued" || job.queuePending) && (
-                        <button
-                          type="button"
-                          className="job-cancel-action"
-                          disabled={cancellingJobIds.has(job.id)}
-                          onClick={() => void cancelQueuedJob(job)}
-                        >
-                          {cancellingJobIds.has(job.id) ? "取消中…" : "取消排队"}
-                        </button>
-                      )}
-                      {href && <a className="job-running-action" href={href} onClick={() => setActivePanelOpen(false)}>查看任务</a>}
-                    </div>
-                  </div>
-                );
-              })}
+              {taskCenterTab === "active" && activeJobs.filter(job => !job.browserAttention).map(renderActiveJob)}
               {taskCenterTab === "active" && activeAssemblyRenders.map((render) => (
                 <div key={render.id} className="job-running-item">
                   <div className="job-running-main">

@@ -9,7 +9,7 @@ import { schedulingRead, schedulingYield } from "./scheduling-reads.ts";
 import { createRecoveryRecheck, installRecoveryRevision, recoveryInputVersion } from "../performance/recovery-recheck.ts";
 import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDependencies } from "./scheduling-dependencies.ts";
 import { measureBackground, measureSyncWork } from "../performance/metrics.ts";
-import { getAsset, getDrama, getEpisode, getShot, listShots, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
+import { getAsset, getDrama, getEpisode, getShot, listShots, preferredKeyframeShotIds, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { cancelQueuedJob } from "../engine/runner.ts";
 import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../engine/runner.ts";
@@ -7072,7 +7072,9 @@ export type PipelineExecutionItem = {
   updatedAt: string;
   checkpoints?: Array<{ id: string; shotId?: string; shotCode: string; status: EpisodePipelineStatus; stage: EpisodePipelineStage;
     stageLabel: string; lane: PipelineLane; laneLabel: string; progress: number; message: string;messageInfo?:CheckpointMessageInfo;
-    activeJobId: string | null; error: { code: string; message: string } | null; updatedAt: string }>;
+    activeJobId: string | null; error: { code: string; message: string } | null; updatedAt: string;
+    /** Display fact only; selection does not assert current QC or authorize resuming. */
+    keyframeGateWaiting: boolean }>;
 };
 
 const PIPELINE_LANES: PipelineLane[] = ["planning", "assets", "prompt", "image", "video", "assembly"];
@@ -7104,15 +7106,30 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
     const lane = pipelineLaneForStage(row.stage);
     const validShotIds = new Set(state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage)
       ? listShots(row.episode_id).map(shot => shot.id) : []);
-    const checkpoints = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row)
-      .filter(child => validShotIds.has(child.scope_shot_id!) && ["running", "paused", "attention"].includes(child.status))
-      .map(child => {const messages=checkpointMessageFields({...child,status:row.status==="paused"?"paused":child.status});return { id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)!.code,
+    const children = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row)
+      .filter(child => validShotIds.has(child.scope_shot_id!) && ["running", "paused", "attention"].includes(child.status)) : [];
+    const config = pipelineConfig(row);
+    const waitingAtEpisodeGate = shouldStopAtKeyframeGate(config.executionMode!, config.runScope!)
+      && (row.status === "running" || row.status === "attention"
+        || row.status === "paused" && row.stage === "keyframe-review" && state.completionTarget === "keyframes");
+    // Match the navigation's selected-image fact with one small query per
+    // eligible episode. Feed rendering must not run QC or inspect media files.
+    const selectedKeyframeShots = waitingAtEpisodeGate && children.some(child => child.status === "paused"
+      && child.stage === "keyframe-review" && !child.active_job_id) ? preferredKeyframeShotIds(row.episode_id) : new Set<string>();
+    const checkpoints = children.map(child => {
+      const messages = checkpointMessageFields({ ...child, status: row.status === "paused" ? "paused" : child.status });
+      const error = fromJson<{ code: string; message: string } | null>(child.error_json, null);
+      const keyframeGateWaiting = waitingAtEpisodeGate && child.status === "paused" && child.stage === "keyframe-review"
+        && !child.active_job_id && !error && selectedKeyframeShots.has(child.scope_shot_id!)
+        && !messages.messageInfo.blockers.some(blocker => blocker.mode === "manual");
+      return { id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)!.code,
         status: row.status === "paused" ? "paused" as const : row.status === "attention" && child.status === "running" ? "attention" as const : child.status, stage: child.stage,
         stageLabel: STAGE_LABELS[child.stage], lane: pipelineLaneForStage(child.stage), laneLabel: PIPELINE_LANE_LABELS[pipelineLaneForStage(child.stage)],
         progress: child.progress, message: row.status === "paused" ? `整集已暂停；${messages.message}`
           : row.status === "attention" && child.status === "running" ? `整集等待处理；${messages.message}`:messages.message,
         messageInfo:messages.messageInfo, activeJobId: child.active_job_id,
-        error: fromJson<{ code: string; message: string } | null>(child.error_json, null), updatedAt: child.updated_at };}) : [];
+        error, updatedAt: child.updated_at, keyframeGateWaiting };
+    });
     if (row.status === "running") {
       const nodes = state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage) ? shotRows(row).filter((child) => child.status === "running"
         && shotResumeScopeAllows(state, row.run_id, child.id)) : [row];

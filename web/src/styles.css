@@ -149,6 +149,27 @@ h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
 .job-center-count { flex: 0 0 auto; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; line-height: 1.45; }
 .job-center-count.active { border: 1px solid rgba(255, 158, 74, .28); background: rgba(255, 158, 74, .1); color: #ffb56e; }
 .job-center-count.completed { border: 1px solid rgba(84, 211, 148, .24); background: rgba(84, 211, 148, .09); color: #83e8b7; }
+.job-center-count.attention { border: 1px solid rgba(255, 100, 108, .4); background: rgba(255, 100, 108, .12); color: #ffb0b5; }
+.job-center-count.gate { border: 1px solid rgba(242, 125, 75, .25); background: rgba(242, 125, 75, .07); color: #eeb38e; }
+.job-running-pill { flex-wrap: wrap; }
+.job-checkpoint-group-title { display: flex; gap: 8px; align-items: center; margin: 0; padding: 9px 13px; font-size: 12px; color: var(--muted); background: rgba(255,255,255,.025); }
+.job-checkpoint-group-title span { font-size: 11px; opacity: .8; }
+.job-checkpoint-group.attention .job-checkpoint-group-title { color: #ffb0b5; background: rgba(255,100,108,.08); }
+.job-running-item.is-attention { border-left: 3px solid #ed7c85; background: rgba(255,100,108,.045); }
+.job-running-status.attention { color: #ffb0b5; border-color: rgba(255,100,108,.4); background: rgba(255,100,108,.1); }
+.job-running-item.is-keyframe-gate .job-running-item-head { flex-direction: column; align-items: flex-start; gap: 5px; }
+.job-running-item.is-keyframe-gate .job-running-item-head strong { max-width: 100%; }
+.job-running-status.keyframe-gate { max-width: 100%; white-space: normal; color: #eeb38e; border-color: rgba(242,125,75,.25); background: rgba(242,125,75,.07); }
+.job-running-status.waiting { color: #aeb9c6; border-color: rgba(143,161,184,.24); background: rgba(143,161,184,.08); }
+.task-center-group.is-attention .task-center-group-head { color: #ffb0b5; background: rgba(255,100,108,.07); }
+.task-center-group.is-attention .task-center-group-head h2 { color: inherit; }
+.task-center-row.is-attention { background: rgba(255,100,108,.035); }
+.task-center-group.is-attention .task-center-row.is-attention .task-center-status-rail { background: #ed7c85; }
+.task-center-group.is-attention .task-center-status.attention { color: #ffb0b5; border-color: rgba(255,100,108,.4); background: rgba(255,100,108,.1); }
+.task-center-row.is-keyframe-gate .task-center-status-rail { background: #f27d4b; }
+.task-center-row.is-keyframe-gate .task-center-row-head { flex-direction: column; align-items: flex-start; gap: 6px; }
+.task-center-row.is-keyframe-gate .task-center-row-head > strong { max-width: 100%; }
+.task-center-status.keyframe-gate { max-width: 100%; color: #eeb38e; border-color: rgba(242,125,75,.25); background: rgba(242,125,75,.07); white-space: normal; }
 .job-running-hint { color: var(--muted); margin-left: auto; }
 .job-running-chevron { color: var(--muted); font-size: 16px; line-height: 1; transform: rotate(0deg); transition: transform .18s ease; }
 .job-running-panel.is-open .job-running-chevron { transform: rotate(180deg); }

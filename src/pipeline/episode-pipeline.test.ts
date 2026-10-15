@@ -45,6 +45,100 @@ function fixture(title: string) {
   return { drama, episode, shot };
 }
 
+test("任务摘要按当前优选事实标记整集关键帧等待，不改写检查点或启动生成", () => {
+  const { drama, episode, shot } = fixture("任务中心关键帧确认摘要");
+  const missing = createShot({ episodeId: episode.id, code: "SH002", title: "只有候选", ord: 2 });
+  const blocked = createShot({ episodeId: episode.id, code: "SH003", title: "真实问题", ord: 3 });
+  startEpisodePipeline(episode.id, { executionMode: "keyframe-gated", runScope: "production" });
+  const parent = get<{ id: string; run_id: string }>("SELECT id,run_id FROM episode_pipelines WHERE episode_id=?", episode.id)!;
+  run("UPDATE episode_pipelines SET status='attention',stage='generate-keyframes',state_json=? WHERE id=?",
+    toJson({ shotSchedulerVersion: 1 }), parent.id);
+  // Initialize the existing lazy child schema before measuring read-only work.
+  getPipelineExecutionSnapshot(drama.id);
+  const at = new Date().toISOString();
+  for (const current of [shot, missing, blocked]) run(`INSERT INTO episode_shot_pipelines
+    (id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,
+     progress,message,error_json,created_at,updated_at) VALUES (?,?,?,?,?,'paused','keyframe-review','{}',?,NULL,.62,?,?,?,?)`,
+    `gate_${current.id}`, parent.id, current.id, episode.id, parent.run_id, toJson({ completionTarget: "keyframes" }),
+    "旧记录：已优选 1，待人工确认 0", current.id === blocked.id ? toJson({ code: "SOURCE_INVALID", message: "来源核验未通过" }) : null, at, at);
+  const selected = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", mime: "image/png",
+    path: join(testDataDir, "gate-display-only-missing.png"), bytes: 1, sha256: "selected-display-fact" });
+  selectAsset(shot.id, selected.id);
+  createShotAsset({ dramaId: drama.id, shotId: missing.id, kind: "image", mime: "image/png",
+    path: join(testDataDir, "gate-unselected-candidate.png"), bytes: 1, sha256: "candidate-only" });
+  const video = createShotAsset({ dramaId: drama.id, shotId: missing.id, kind: "video", mime: "video/mp4",
+    path: join(testDataDir, "gate-selected-video.mp4"), bytes: 1, sha256: "video-only" });
+  selectAsset(missing.id, video.id);
+  const blockedImage = createShotAsset({ dramaId: drama.id, shotId: blocked.id, kind: "image", mime: "image/png",
+    path: join(testDataDir, "gate-blocked-image.png"), bytes: 1, sha256: "selected-with-real-problem" });
+  selectAsset(blocked.id, blockedImage.id);
+  const before = get<{ n: number }>("SELECT total_changes() n")!.n;
+  const jobsBefore = get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n;
+  const read = () => getPipelineExecutionSnapshot(drama.id).pipelines.find(item => item.id === parent.id)!.checkpoints!;
+  let children = read();
+  assert.equal(children.find(child => child.shotId === shot.id)?.keyframeGateWaiting, true,
+    "Selection is a display fact, not a file/QC readiness claim");
+  assert.equal(children.find(child => child.shotId === missing.id)?.keyframeGateWaiting, false,
+    "A stale success message, unselected image or selected video cannot stand in for a selected image");
+  assert.equal(children.find(child => child.shotId === blocked.id)?.keyframeGateWaiting, false,
+    "An actual error takes precedence over selection");
+  assert(children.every(child => typeof child.keyframeGateWaiting === "boolean"));
+  assert.equal(get<{ n: number }>("SELECT total_changes() n")!.n, before);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs")!.n, jobsBefore);
+  run("UPDATE assets SET selected=0 WHERE id=?", selected.id);
+  assert.equal(read().find(child => child.shotId === shot.id)?.keyframeGateWaiting, false);
+  selectAsset(shot.id, selected.id);
+  assert.equal(read().find(child => child.shotId === shot.id)?.keyframeGateWaiting, true);
+  run("DELETE FROM assets WHERE id=?", selected.id);
+  children = read();
+  assert.equal(children.find(child => child.shotId === shot.id)?.keyframeGateWaiting, false,
+    "Deleted selection cannot survive in feed presentation state");
+  run("UPDATE episode_pipelines SET status='paused' WHERE id=?", parent.id);
+});
+
+test("仅标准分段关键帧闸门标记待整集确认，人工暂停和独立人工问题保持区分", () => {
+  const { drama, episode, shot } = fixture("任务中心关键帧暂停边界");
+  startEpisodePipeline(episode.id, { executionMode: "keyframe-gated", runScope: "production" });
+  const parent = get<{ id: string; run_id: string; config_json: string }>("SELECT id,run_id,config_json FROM episode_pipelines WHERE episode_id=?", episode.id)!;
+  const originalConfig = JSON.parse(parent.config_json);
+  const gateState = { shotSchedulerVersion: 1, completionTarget: "keyframes" };
+  run("UPDATE episode_pipelines SET status='paused',stage='keyframe-review',state_json=? WHERE id=?", toJson(gateState), parent.id);
+  getPipelineExecutionSnapshot(drama.id);
+  const childId = `gate_${shot.id}`, at = new Date().toISOString();
+  run(`INSERT INTO episode_shot_pipelines
+    (id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,
+     progress,message,error_json,created_at,updated_at) VALUES (?,?,?,?,?,'paused','keyframe-review','{}','{}',NULL,.62,'',NULL,?,?)`,
+    childId, parent.id, shot.id, episode.id, parent.run_id, at, at);
+  const image = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "image", mime: "image/png",
+    path: join(testDataDir, "gate-boundary-image.png"), bytes: 1, sha256: "gate-boundary-image" });
+  selectAsset(shot.id, image.id);
+  const read = () => getPipelineExecutionSnapshot(drama.id).pipelines.find(item => item.id === parent.id)!.checkpoints![0];
+  assert.equal(read().keyframeGateWaiting, true, "The normal whole-episode gate is itself paused");
+  run("UPDATE episode_pipelines SET stage='generate-keyframes' WHERE id=?", parent.id);
+  assert.equal(read().keyframeGateWaiting, false, "An explicit pause at another stage is not the completed keyframe gate");
+  run("UPDATE episode_pipelines SET stage='keyframe-review',state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), parent.id);
+  assert.equal(read().keyframeGateWaiting, false, "A paused stage without the completion receipt is not inferred from its label");
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson(gateState), parent.id);
+  for (const patch of [{ executionMode: "end-to-end" }, { runScope: "assembly" }]) {
+    run("UPDATE episode_pipelines SET config_json=? WHERE id=?", toJson({ ...originalConfig, ...patch }), parent.id);
+    assert.equal(read().keyframeGateWaiting, false);
+  }
+  run("UPDATE episode_pipelines SET config_json=? WHERE id=?", parent.config_json, parent.id);
+  run("UPDATE episode_shot_pipelines SET status='running' WHERE id=?", childId);
+  assert.equal(read().status, "paused", "Whole-episode pause still projects its original child state");
+  assert.equal(read().keyframeGateWaiting, false, "A projected pause cannot qualify a raw running child");
+  run("UPDATE episode_shot_pipelines SET status='paused',active_job_id='original-live-job' WHERE id=?", childId);
+  assert.equal(read().keyframeGateWaiting, false);
+  const item = createAssetItem({ dramaId: drama.id, kind: "prop", itemType: "prop-master", entityCode: "GATE", entityName: "控制台", title: "待核对原资产" });
+  run("UPDATE episode_shot_pipelines SET active_job_id=NULL,state_json=? WHERE id=?", toJson({
+    assetPreparationFailures: { [item.id]: { code: "CODEX_IMAGE_FILE_MISSING", message: "原图缺失", jobId: null, failedAt: at, retryable: false } },
+  }), childId);
+  const problem = read();
+  assert.equal(problem.messageInfo?.attention, false, "Paused checkpoints retain the existing attention policy");
+  assert(problem.messageInfo?.blockers.some(blocker => blocker.mode === "manual"));
+  assert.equal(problem.keyframeGateWaiting, false, "An independent unresolved manual problem must not get the reassuring gate label");
+});
+
 test("即梦已提交后本地回收失败不得自动创建第二个付费视频任务", async () => {
   const { drama, episode, shot } = fixture("即梦提交后回收超时保护");
   startEpisodePipeline(episode.id, { resplitPolicy: "continue", videoProfileId: "video-jimeng-browser" });

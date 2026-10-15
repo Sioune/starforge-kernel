@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PipelineExecutionItem } from "./api.ts";
-import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
+import { pipelineTaskEntries, pipelineTaskPresentation } from "./pipeline-task-entries.ts";
 
 test("没有 Job 的等待和待处理镜头可进入两种任务中心，活 Job 不重复计数", () => {
   const parent = { id: "parent", episodeTitle: "原集", activeJobId: null, checkpoints: [
@@ -20,4 +20,53 @@ test("独立资产活任务不能遮住仍需人决定的原检查点",()=>{
   const parent={id:"p",activeJobId:null,episodeTitle:"本集",checkpoints:[{id:"c",activeJobId:"live-asset",shotCode:"SH007",status:"running",
     messageInfo:{attention:true}}]} as PipelineExecutionItem;
   assert(pipelineTaskEntries([parent],new Set(["live-asset"])).some(row=>row.id==="c"));
+});
+
+const gate = () => ({ id: "gate", episodeId: "episode", shotId: "shot", status: "paused", stage: "keyframe-review",
+  keyframeGateWaiting: true, activeJobId: null, error: null, message: "旧记录：已优选1，待人工确认0" } as PipelineExecutionItem);
+
+test("已优选质量闸门使用独立文案和原镜头入口，旧暂停记录不能伪造当前优选", () => {
+  const item = gate(), display = pipelineTaskPresentation(item);
+  assert.equal(display.kind, "keyframe-gate");
+  assert.equal(display.label, "关键帧已优选 · 待整集确认");
+  assert.equal(display.href, "#/shot/shot");
+  assert(!display.message.includes("待人工确认0"));
+  for (const change of [{ keyframeGateWaiting: false }, { keyframeGateWaiting: undefined }, { activeJobId: "live" },
+    { status: "running" }, { stage: "prepare-assets" }]) {
+    assert.notEqual(pipelineTaskPresentation({ ...item, ...change } as PipelineExecutionItem).kind, "keyframe-gate");
+  }
+  assert.equal(item.message, "旧记录：已优选1，待人工确认0", "只改展示，不改原始记录");
+});
+
+test("原错误或人工卡点优先于已优选标记，普通依赖等待不冒充需要处理", () => {
+  assert.equal(pipelineTaskPresentation({ ...gate(), error: { code: "BLOCKED", message: "来源待核对" } }).kind, "attention");
+  const info = { attention: false, blockers: [{ key: "asset:original", mode: "manual", message: "原产物缺失", href: "#/asset/original", actionLabel: "核对原任务" }] } as PipelineExecutionItem["messageInfo"];
+  const display = pipelineTaskPresentation({ ...gate(), messageInfo: info });
+  assert.equal(display.kind, "attention"); assert.equal(display.href, "#/asset/original");
+  assert.equal(display.action, "核对原任务");
+  const dependent = pipelineTaskPresentation({ ...gate(), status: "attention", keyframeGateWaiting: false });
+  assert.equal(dependent.kind, "normal"); assert.equal(dependent.label, "等待整集处理");
+});
+
+test("暂停投影隐藏attention标志时，带活Job的原错误和人工卡点仍单独保留", () => {
+  for (const issue of [
+    { error: { code: "ORIGINAL", message: "核对原任务" } },
+    { messageInfo: { attention: false, blockers: [{ key: "original", mode: "manual", message: "核对原图" }] } },
+  ]) {
+    const parent = { ...gate(), id: "parent", shotId: undefined, keyframeGateWaiting: false, episodeTitle: "本集", checkpoints: [
+      { ...gate(), id: "child", shotCode: "SH007", activeJobId: "live-asset", ...issue },
+    ] } as PipelineExecutionItem;
+    const child = pipelineTaskEntries([parent], new Set(["live-asset"])).find(item => item.id === "child");
+    assert(child); assert.equal(pipelineTaskPresentation(child).kind, "attention");
+  }
+});
+
+test("父级汇总与子镜同一问题只突出一次，独立父级问题仍保留", () => {
+  const error = { code: "SOURCE", message: "来源报告失败" };
+  const parent = { ...gate(), id: "parent", shotId: undefined, status: "attention", stage: "generate-keyframes", error,
+    checkpoints: [{ ...gate(), id: "child", shotCode: "SH007", status: "attention", error }] } as PipelineExecutionItem;
+  const entries = pipelineTaskEntries([parent], new Set());
+  assert.deepEqual(entries.filter(entry => pipelineTaskPresentation(entry).kind === "attention").map(entry => entry.id), ["child"]);
+  assert.equal(pipelineTaskPresentation(parent).aggregateSummary, true);
+  assert.equal(pipelineTaskPresentation({ ...parent, error: { code: "OTHER", message: "独立父级问题" } }).kind, "attention");
 });

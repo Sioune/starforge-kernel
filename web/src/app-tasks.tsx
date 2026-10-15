@@ -1,7 +1,7 @@
 import { type TaskCenterStatus, DISTRIBUTION_STATUS_LABEL, distributionPlatformLabel, distributionTaskCenterStatus, distributionTaskProgress } from "./app-shared.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, type EpisodePipeline, type PipelineExecutionItem, type PipelineExecutionLane, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTask } from "./api.ts";
-import { pipelineTaskEntries } from "./pipeline-task-entries.ts";
+import { pipelineTaskEntries, pipelineTaskPresentation } from "./pipeline-task-entries.ts";
 import {PipelineMessage} from "./pipeline-message.tsx";
 import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
 import { mergeTaskJobSnapshots } from "./task-job-snapshots.ts";
@@ -18,6 +18,8 @@ export type TaskCenterEntry = {
   target: string;
   category: TaskCenterCategory;
   status: TaskCenterStatus;
+  statusLabel?: string;
+  pipelineKind?: ReturnType<typeof pipelineTaskPresentation>["kind"];
   progress: number | null;
   createdAt: string;
   finishedAt: string | null;
@@ -70,7 +72,7 @@ export function taskCenterCategoryForPipeline(stage: EpisodePipeline["stage"]): 
   if (stage === "resplit") return "planning";
   if (stage === "mount-assets" || stage === "prepare-assets") return "assets";
   if (stage === "write-keyframe-prompts" || stage === "write-video-prompts") return "prompts";
-  if (stage === "generate-keyframes") return "keyframes";
+  if (stage === "generate-keyframes" || stage === "keyframe-review") return "keyframes";
   if (stage === "generate-videos") return "video";
   if (["create-assembly", "technical-trim", "director-review", "assembly-qc", "render-master", "generate-subtitles", "render-subtitles", "delivery-qc", "await-upscale"].includes(stage)) return "assembly";
   return "other";
@@ -228,30 +230,34 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
     }));
     const jobIds = new Set(loadedJobs.filter(job => ["queued", "running"].includes(job.status)).map((job) => job.id));
     const normalizedPipelines = pipelineTaskEntries(pipelines, jobIds)
-      .map((pipeline): TaskCenterEntry => ({
+      .map((pipeline): TaskCenterEntry => {
+        const presentation = pipelineTaskPresentation(pipeline);
+        const showMessageInfo = presentation.kind !== "keyframe-gate" && !presentation.aggregateSummary;
+        return {
         key: `pipeline:${pipeline.id}`,
         id: pipeline.id,
         title: `${pipeline.episodeCode} ${pipeline.episodeTitle} · ${pipeline.stageLabel}`,
         target: pipeline.dramaTitle || pipeline.episodeTitle,
         category: taskCenterCategoryForPipeline(pipeline.stage),
-        status: pipeline.messageInfo?.attention?"attention":pipeline.status,
+        status: presentation.kind === "attention" ? "attention" : pipeline.status === "attention" ? "paused" : pipeline.status,
+        statusLabel: presentation.label,
+        pipelineKind: presentation.kind,
         progress: pipeline.progress,
         createdAt: pipeline.updatedAt,
         finishedAt: null,
         meta: [
           pipeline.laneLabel,
-          ...(pipeline.messageInfo?[]:[pipeline.message]),
+          ...(showMessageInfo && pipeline.messageInfo ? [] : [presentation.message]),
           pipeline.retryCount > 0 ? `重试 ${pipeline.retryCount}` : "",
           pipeline.skippedCount > 0 ? `已跳过 ${pipeline.skippedCount}` : "",
         ].filter(Boolean),
-        href:pipeline.messageInfo?.attention?pipeline.messageInfo.blockers.find(b=>b.mode==="manual")?.href??`#/episode/${pipeline.episodeId}`
-          :pipeline.status === "waiting-upload" && pipeline.assemblyId ? `#/assembly/${pipeline.assemblyId}` : `#/episode/${pipeline.episodeId}`,
-        action:pipeline.messageInfo?.attention?pipeline.messageInfo.blockers.find(b=>b.mode==="manual")?.actionLabel??"去处理"
-          :pipeline.status === "waiting-upload" ? "上传超分正片" : pipeline.status === "attention" ? "去处理" : pipeline.status === "paused" ? "查看任务" : "查看剧集",
-        error: pipeline.error?.message ?? null,messageInfo:pipeline.messageInfo,
+        href: pipeline.status === "waiting-upload" && pipeline.assemblyId ? `#/assembly/${pipeline.assemblyId}` : presentation.href,
+        action: pipeline.status === "waiting-upload" ? "上传超分正片" : presentation.action,
+        error: presentation.aggregateSummary ? null : pipeline.error?.message ?? null,
+        messageInfo: showMessageInfo ? pipeline.messageInfo : undefined,
         pinned: false,
         prioritizedAt: null,
-      }));
+      }; });
     const normalizedRenders = renders.map((render): TaskCenterEntry => ({
       key: `assembly:${render.id}`,
       id: render.id,
@@ -322,14 +328,14 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
     }));
     return [...normalizedJobs, ...normalizedPipelines, ...normalizedRenders, ...normalizedSubtitles, ...normalizedDistribution].sort((a, b) => {
       const rank = (status: TaskCenterStatus) => {
-        if (status === "running" || status === "queued") return 0;
-        if (status === "attention") return 1;
+        if (status === "attention") return 0;
+        if (status === "running" || status === "queued") return 1;
         if (status === "paused") return 2;
         return 3;
       };
       const rankDelta = rank(a.status) - rank(b.status);
       if (rankDelta !== 0) return rankDelta;
-      if (rank(a.status) === 0 && a.priorityKind && b.priorityKind) return queuePriorityCompare(a, b);
+      if (["running", "queued"].includes(a.status) && a.priorityKind && b.priorityKind) return queuePriorityCompare(a, b);
       return Date.parse(b.finishedAt ?? b.createdAt) - Date.parse(a.finishedAt ?? a.createdAt);
     });
   }, [distributionTasks, jobs, olderJobs, pipelines, renders, subtitleTracks]);
@@ -361,8 +367,12 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
   const pageIndex = pageState.scope === pageScope ? Math.min(pageState.index, pageCount - 1) : 0;
   const groupedEntries = useMemo(() => {
     const visible = filteredEntries.slice(pageIndex * 50, (pageIndex + 1) * 50);
-    return TASK_CENTER_CATEGORIES
-      .map((item) => ({ ...item, entries: visible.filter((entry) => entry.category === item.id) }))
+    const special = [
+      { id: "attention", label: "需要处理", entries: visible.filter(entry => entry.status === "attention") },
+      { id: "keyframe-gate", label: "待整集确认", entries: visible.filter(entry => entry.pipelineKind === "keyframe-gate") },
+    ];
+    return [...special, ...TASK_CENTER_CATEGORIES
+      .map((item) => ({ ...item, entries: visible.filter((entry) => entry.category === item.id && entry.status !== "attention" && entry.pipelineKind !== "keyframe-gate") }))]
       .filter((item) => item.entries.length > 0);
   }, [filteredEntries, pageIndex]);
 
@@ -454,7 +464,7 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
           <button type="button" disabled={refreshing} onClick={() => void load(true)}>{refreshing ? "同步中…" : "立即刷新"}</button>
         </div>
         <div className="task-center-stats" aria-label="后台任务统计">
-          <div className="task-center-stat is-active"><span>正在处理</span><strong>{activeCount}</strong><small>排队与执行中</small></div>
+          <div className="task-center-stat is-active"><span>未完成任务</span><strong>{activeCount}</strong><small>包含执行、等待确认和待处理</small></div>
           <div className="task-center-stat is-done"><span>成功完成</span><strong>{succeededCount}</strong><small>可审核或查看结果</small></div>
           <div className="task-center-stat is-failed"><span>需要处理</span><strong>{failedCount}</strong><small>失败任务及原因</small></div>
           <div className="task-center-stat"><span>任务记录</span><strong>{entries.length}</strong><small>当前载入的历史记录</small></div>
@@ -483,7 +493,7 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
       <section className="task-center-console">
         <div className="task-center-main-tabs" role="tablist" aria-label="任务状态">
           <button type="button" role="tab" aria-selected={tab === "active"} className={tab === "active" ? "active" : ""} onClick={() => { setTab("active"); setCategory("all"); }}>
-            进行中 <span>{activeCount}</span>
+            未完成 <span>{activeCount}</span>
           </button>
           <button type="button" role="tab" aria-selected={tab === "completed"} className={tab === "completed" ? "active" : ""} onClick={() => { setTab("completed"); setCategory("all"); }}>
             已完成 <span>{completedCount}</span>
@@ -517,27 +527,27 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
         {loading && entries.length === 0 && <div className="task-center-empty"><strong>正在读取后台任务</strong><span>稍候，正在连接本机任务队列。</span></div>}
         {!loading && groupedEntries.length === 0 && (
           <div className="task-center-empty">
-            <strong>{query ? "没有匹配的任务" : tab === "active" ? "当前没有进行中的任务" : "还没有完成记录"}</strong>
+            <strong>{query ? "没有匹配的任务" : tab === "active" ? "当前没有未完成的任务" : "还没有完成记录"}</strong>
             <span>{query ? "可尝试任务编号、剧集名称或任务类型。" : tab === "active" ? "新任务启动后会自动出现在这里。" : "任务完成、失败或取消后会保存在此页。"}</span>
           </div>
         )}
 
         <div className="task-center-groups">
           {groupedEntries.map((group) => (
-            <section key={group.id} className="task-center-group">
+            <section key={group.id} className={`task-center-group is-${group.id}`} aria-label={group.label}>
               <header className="task-center-group-head">
                 <div><span className={`task-center-category-mark ${group.id}`} /> <h2>{group.label}</h2></div>
                 <span>{group.entries.length} 项</span>
               </header>
               <div className="task-center-list">
                 {group.entries.map((entry) => (
-                  <article key={entry.key} className={`task-center-row is-${entry.status}`}>
+                  <article key={entry.key} data-task-id={entry.id} className={`task-center-row is-${entry.pipelineKind === "keyframe-gate" ? "keyframe-gate" : entry.status}`}>
                     <div className="task-center-status-rail" aria-hidden="true" />
                     <div className="task-center-row-main">
                       <div className="task-center-row-head">
                         <strong>{entry.title}</strong>
                         {entry.pinned && <span className="job-priority-badge">已置顶优先</span>}
-                        <span className={`task-center-status ${entry.status}`}>{taskCenterStatusLabel(entry.status)}</span>
+                        <span className={`task-center-status ${entry.pipelineKind === "keyframe-gate" ? "keyframe-gate" : entry.status}`}>{entry.statusLabel ?? taskCenterStatusLabel(entry.status)}</span>
                       </div>
                       <div className="task-center-target">{entry.target}</div>
                       <div className="task-center-row-meta">
