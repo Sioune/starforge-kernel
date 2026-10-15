@@ -142,6 +142,27 @@ test("补图后的续跑不丢弃仍在执行的原生图任务，不放行缺�
   assert.deepEqual(fingerprint("jobs"), jobs);
 });
 
+for (const mode of ["keyframe-gated", "end-to-end"] as const)
+test(`${mode}: 前镜更新导致优选图报告过期，自动接回原图复审而不等待人工续跑`, async () => {
+  const f=fixture("running",["running"]),shot=f.shots[0],child=children(f)[0];
+  const config=toJson({...f.p.config,executionMode:mode,autoReviewEnabled:true});
+  run("UPDATE episode_pipelines SET config_json=? WHERE id=?",config,f.p.id);
+  run("UPDATE episode_shot_pipelines SET config_json=? WHERE id=?",config,child.id);
+  const path=join(dir,`${shot.id}.png`);writeFileSync(path,"original-keyframe");
+  const asset=createShotAsset({dramaId:f.drama.id,shotId:shot.id,kind:"image",mime:"image/png",path,bytes:17,sha256:shot.id});
+  selectAsset(shot.id,asset.id);
+  run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,references_json,profile_id,created_at,updated_at)
+    VALUES(?,?,'passed',?,'[]','text-codex-local','2026-10-01','2026-10-01')`,asset.id,shot.id,
+    toJson({version:"keyframe-image-qc-v3",continuitySignature:"before-preceding-frame-change",findings:[]}));
+  const jobs=fingerprint("jobs"),state=JSON.parse(child.state_json);
+  await tickEpisodePipelines("http://fixture.invalid");const end=Date.now()+5000;
+  while(getPipelineExecutionSnapshot().lanes.some(l=>l.active)&&Date.now()<end)await new Promise(r=>setTimeout(r,5));
+  const updated=children(f)[0],next=JSON.parse(updated.state_json);
+  assert.deepEqual(next.resumedSelectedKeyframe,{assetId:asset.id});
+  assert.deepEqual(next.retryAttempts,state.retryAttempts);assert.deepEqual(next.keyframeRemediationAttempts,state.keyframeRemediationAttempts);
+  assert.equal(updated.status,"running");assert.deepEqual(fingerprint("jobs"),jobs);
+});
+
 test("优选图跨镜报告过期时接回原图重审，不重放旧资产发现也不假放行", () => {
   const f = fixture("running", ["attention"]), s = f.shots[0], c = children(f)[0];
   run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson({ ...JSON.parse(c.state_json),

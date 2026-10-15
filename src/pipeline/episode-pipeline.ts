@@ -4559,6 +4559,18 @@ async function tickGenerationStage(
   const shots = pipelineShots(row);
   const state = pipelineState(row);
   if (capability === "image" && await reviewCompletedKeyframeDependency(row, config)) return;
+  if (capability === "image" && row.scope_shot_id && !row.active_job_id && !state.resumedSelectedKeyframe
+    && !state.assetDiscovery && !state.keyframeRemediationJob && !state.manualShotHold && config.autoReviewEnabled !== false) {
+    const shot = shots.find(candidate => candidate.id === row.scope_shot_id);
+    const image = shot && selectedAssets(shot.id, "image"), qc = image && getKeyframeImageQc(image.id);
+    const relation = shot && sceneRelation(shot.id);
+    if (shot && image && existsSync(image.path) && qc?.status === "stale" && !keyframeQcAccepted(qc)
+      && !hasInFlightKeyframeWork(shot.id) && !(relation?.mode === "continuous" && !relation.ready)) {
+      updatePipeline(row, { state: { ...state, resumedSelectedKeyframe: { assetId: image.id } },
+        message: `${shot.code} 前序依据已更新，自动接回原优选图复审；保留原图与生图次数，不重新生成` });
+      return;
+    }
+  }
   // Reconcile recovered media BEFORE pre-submission checks. Lost pointers / late callbacks
   // must not turn a completed paid task into attention, another submission, or a skipped shot.
   if (capability === "image" && state.resumedSelectedKeyframe && !row.active_job_id) {
