@@ -244,14 +244,30 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
       // A model may quote a real beat's short name although First explicitly
       // shows the full name. Recover that exact visible source, not a fuzzy alias,
       // dialogue mention, rewritten story or a new asset. Preserve both citations.
-      let story: { narrative?: { firstFrame?: unknown; lastFrame?: unknown; beats?: unknown } } = {};
+      let story: { description?: unknown; narrative?: { firstFrame?: unknown; lastFrame?: unknown; beats?: unknown } } = {};
       try { story = JSON.parse(input.confirmed); } catch { /* no structured visual evidence */ }
       const beats = story.narrative?.beats;
       const visible = [story.narrative?.firstFrame, story.narrative?.lastFrame,
         ...(Array.isArray(beats) ? beats.map(beat => typeof beat === "object" && beat ? (beat as { action?: unknown }).action : undefined) : [])];
-      const replacement = visible.filter((text): text is string => typeof text === "string")
+      let replacement = visible.filter((text): text is string => typeof text === "string")
         .flatMap(text => text.split(/[；。]/u)).map(text => text.trim())
         .find(text => names.some(name => text.includes(name)) && input.confirmed.includes(text));
+      // A continuing, already-mounted location may be cited through its camera
+      // paragraph. Move that citation to the literal First frame only when the
+      // same local ID and a visual phrase are present. This proposes evidence;
+      // the independent mounted-identity audit below is still mandatory.
+      const localLocations = input.mounted?.filter(item => item.kind === "location" && names.includes(item.name)
+        && item.itemType === "location-master") ?? [];
+      const first = story.narrative?.firstFrame;
+      if (!replacement && proposeMountedEvidence && entity.kind === "location" && input.purpose === "inventory"
+        && ["covered", "mount"].includes(report.decision) && input.scene?.current === input.confirmed
+        && ["continuous", "same-location"].includes(input.scene.relation) && localLocations.length === 1
+        && input.scene.candidates.some(item => item.itemId === localLocations[0]!.itemId && item.kind === "location"
+          && names.includes(item.name) && item.itemType === "location-master" && !item.distinctFrom?.length)
+        && !input.library.some(item => item.kind === "location" && names.includes(item.name) && item.distinctFrom?.length)
+        && typeof first === "string" && first.trim().length >= 4 && input.confirmed.includes(first)
+        && typeof story.description === "string" && story.description.includes(`摄影：${entity.quote}`)
+        && [...entity.quote.matchAll(/(?=(\p{Script=Han}{4}))/gu)].some(match => first.includes(match[1]!))) replacement = first;
       if (!replacement) {
         // A canonical mounted name may be longer than the visible short mention.
         // This path only proposes a coverage audit; it never approves an identity,
