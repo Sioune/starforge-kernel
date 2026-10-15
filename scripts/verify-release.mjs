@@ -16,6 +16,11 @@ const systemPassivePages = process.argv.includes("--system-passive-pages");
 const systemPerformanceRecovery = process.argv.includes("--system-performance-recovery");
 const systemProductionStartupShadow = process.argv.includes("--system-production-startup-shadow");
 const systemProductionBackgroundShadow = process.argv.includes("--system-production-background-shadow");
+const backgroundIdleOption = "--system-production-background-shadow-wait-idle-minutes";
+const backgroundIdleMinutes = argument(backgroundIdleOption);
+if (process.argv.includes(backgroundIdleOption) && (!systemProductionBackgroundShadow
+  || !Number.isSafeInteger(Number(backgroundIdleMinutes)) || Number(backgroundIdleMinutes) < 1 || Number(backgroundIdleMinutes) > 1440))
+  throw new Error("Background natural idle admission requires the background shadow gate and 1–1440 minutes");
 if (systemProductionBackgroundShadow && ["--system-production-background-shadow-out", "--system-production-background-shadow-db", "--system-production-background-shadow-tasks"].some(name => !argument(name)))
   throw new Error("Production background shadow requires explicit private evidence, read-only source database and task-package directory");
 if (systemProductionStartupShadow && ["--system-production-startup-shadow-out", "--system-production-startup-shadow-db", "--system-production-startup-shadow-tasks"].some(name => !argument(name)))
@@ -202,6 +207,8 @@ run(process.execPath, [
   "src/assets/brief-writer.test.ts",
   "src/assets/asset-feedback.test.ts",
   "src/assets/asset-brief-gate.test.ts",
+  "src/pipeline/asset-brief-policy-handoff.test.ts",
+  "src/assets/location-evidence-normalization.test.ts",
   "src/assets/asset-review-contract.test.ts",
   "src/assets/continuity-contract.test.ts",
   "src/assets/asset-mounting.test.ts",
@@ -303,6 +310,7 @@ for (const script of [
   "scripts/verify-production-startup-shadow.mjs",
   "scripts/background-isolation.mjs",
   "scripts/benchmark-background.mjs",
+  "scripts/background-replay-protocol.mjs",
   "scripts/benchmark-task-discovery.mjs",
   "scripts/stage-performance-release.mjs",
   "scripts/performance-release-guard.mjs",
@@ -336,7 +344,8 @@ if (systemProductionBackgroundShadow) run(process.execPath, ["scripts/benchmark-
   "--rounds", "10", "--gap-ms", "750",
   "--out", resolve(argument("--system-production-background-shadow-out")),
   "--db", resolve(argument("--system-production-background-shadow-db")),
-  "--tasks", resolve(argument("--system-production-background-shadow-tasks"))]);
+  "--tasks", resolve(argument("--system-production-background-shadow-tasks")),
+  ...(backgroundIdleMinutes === undefined ? [] : ["--wait-idle-minutes", backgroundIdleMinutes])]);
 if (systemMediaSoak) run(process.execPath, ["--import", "./scripts/test-runtime-isolation.mjs", "--test",
   "--test-name-pattern=持续多剧后段交付", "src/pipeline/assembly-delivery-runtime.test.ts"], {
     STARFORGE_DELIVERY_SOAK_SECONDS: String(mediaSoakSeconds), STARFORGE_DELIVERY_SOAK_OUT: resolve(argument("--system-media-soak-out")),

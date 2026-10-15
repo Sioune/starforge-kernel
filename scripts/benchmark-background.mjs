@@ -11,6 +11,8 @@ import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import { installBackgroundIsolation, compareBackgroundBusiness as compareBusiness } from './background-isolation.mjs';
 import { releaseSourceFingerprint, assertReleaseSourceUnchanged } from './release-source-fingerprint.mjs';
+import { waitForFinalAuditPermission, observeReplayUntilDone, captureNaturallyIdleSnapshot } from './background-replay-protocol.mjs';
+import { readIdleState } from './performance-release-guard.mjs';
 
 const arg = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
 const delay = ms => new Promise(done => setTimeout(done, ms));
@@ -91,6 +93,9 @@ if (process.argv.includes('--child')) {
       times.push(+(performance.now() - started).toFixed(2)); await delay(gap);
     }
   } catch (error) { failure = error?.code === 'BACKGROUND_ISOLATION' ? 'BOUNDARY_REFUSAL' : 'PRIVATE_REPLAY_FAILED'; }
+  // This complete synchronous preservation audit can outlast a health request.
+  // Drain that read while responsive, then audit behind the same overall deadline.
+  await waitForFinalAuditPermission(process);
   const after = databaseRows(join(data, 'kernel.sqlite')), business = compareBusiness(before, after, process.pid, startedAt);
   const taskPackagesUnchanged = manifestHash(taskManifest(taskDirectory)) === manifestHash(originalTasks);
   if (!business.allBusinessRowsUnchanged || !taskPackagesUnchanged || unsafeCount(boundary.counts)) failure ??= 'BUSINESS_OR_BOUNDARY_CHANGED';
@@ -105,7 +110,7 @@ if (process.argv.includes('--child')) {
     process.on('message', receive); process.once('disconnect', disconnected);
   });
   // Reports contain hashes/counts/timings, never inputs, task payloads or errors.
-  process.send({ done: true, passed: !failure && times.length === rounds, rounds, times, runningPipelines, ...business, taskPackagesUnchanged,
+  process.send({ done: true, finalAuditAcknowledged: true, passed: !failure && times.length === rounds, rounds, times, runningPipelines, ...business, taskPackagesUnchanged,
     afterImportProof, afterImportTaskPackagesUnchanged,
     originalTaskFiles: Object.keys(originalTasks).length, originalTaskManifestSha256: manifestHash(originalTasks),
     guards: { ...boundary.counts, productionTouched: false, resourcesRedirected: true },
@@ -125,45 +130,83 @@ if (process.argv.includes('--child')) {
   const sourceFingerprint = releaseSourceFingerprint(candidate), baselineSourceFingerprint = baseline && releaseSourceFingerprint(baseline);
   const lanes = candidateOnly ? [['candidate', candidate]] : [['baseline', baseline], ['candidate', candidate]];
   const work = privateDirectory(fs.mkdtempSync(join(fs.realpathSync(tmpdir()), 'starforge-background-benchmark-'))), copiedTasks = join(work, 'source-tasks'); fs.mkdirSync(copiedTasks);
-  const live = new sqlite.DatabaseSync(database, { readOnly: true });
-  try { live.exec('PRAGMA query_only=ON'); await sqlite.backup(live, join(work, 'snapshot.sqlite')); } finally { live.close(); }
-  const sourceTasksBefore = taskManifest(tasks);
-  for (const name of Object.keys(sourceTasksBefore)) fs.copyFileSync(join(tasks, name), join(copiedTasks, name));
-  assert.equal(manifestHash(taskManifest(copiedTasks)), manifestHash(sourceTasksBefore), 'Task bytes changed during copy; retry a fresh snapshot');
-  assert.equal(manifestHash(taskManifest(tasks)), manifestHash(sourceTasksBefore), 'Source tasks changed during copy; retry a fresh snapshot');
+  const capture = async observation => {
+    // The first operation after a positive natural observation is the native
+    // read-only backup. No original row or task is ever changed for admission.
+    const live = new sqlite.DatabaseSync(database, { readOnly: true });
+    try { live.exec('PRAGMA query_only=ON'); await sqlite.backup(live, join(work, 'snapshot.sqlite')); } finally { live.close(); }
+    const manifest = taskManifest(tasks);
+    for (const name of Object.keys(manifest)) fs.copyFileSync(join(tasks, name), join(copiedTasks, name));
+    return { manifest, observedSource: observation?.observedSource,
+      valid: manifestHash(taskManifest(copiedTasks)) === manifestHash(manifest) && manifestHash(taskManifest(tasks)) === manifestHash(manifest) };
+  };
+  const discard = () => {
+    // Only exact, newly created files in this one private workspace are removed.
+    // Never recurse, follow a directory redirect, or touch a previous fixture.
+    assert.equal(privateDirectory(work), work);
+    assert.equal(fs.realpathSync(copiedTasks), join(work, 'source-tasks')); assert(!fs.lstatSync(copiedTasks).isSymbolicLink());
+    const files = [join(work, 'snapshot.sqlite'), ...['-wal', '-shm', '-journal'].map(suffix => join(work, 'snapshot.sqlite' + suffix)),
+      ...fs.readdirSync(copiedTasks).map(name => { assert(/\.json$/iu.test(name) && !/[\\/]/u.test(name)); return join(copiedTasks, name); })];
+    for (const file of files) {
+      let stat; try { stat = fs.lstatSync(file); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+      assert([work, copiedTasks].includes(dirname(resolve(file))), 'Discard stays in the exact private workspace');
+      assert(stat.isFile() && !stat.isSymbolicLink()); assert.equal(fs.realpathSync(file), resolve(file)); fs.unlinkSync(file);
+    }
+  };
+  const waitsForIdle = process.argv.includes('--wait-idle-minutes'), minutes = Number(arg('--wait-idle-minutes'));
+  if (waitsForIdle) assert(Number.isSafeInteger(minutes) && minutes > 0 && minutes <= 1440, 'Idle admission requires 1–1440 minutes');
+  let admission, captured;
+  if (waitsForIdle) {
+    admission = await captureNaturallyIdleSnapshot({ budgetMs: minutes * 60000, capture, discard,
+      readLive: () => {
+        const observedSource = fs.realpathSync('C:/Starforge/current');
+        return { ...readIdleState({ database, tasks, current: observedSource, previous: observedSource }), observedSource };
+      },
+      readCaptured: value => readIdleState({ database: join(work, 'snapshot.sqlite'), tasks: copiedTasks,
+        current: value.observedSource, previous: value.observedSource }),
+      observed: value => console.log(JSON.stringify({ phase: 'read-only-natural-idle-admission', ...value })) });
+    captured = admission.captured;
+  } else { captured = await capture(); assert(captured.valid, 'Task bytes changed during copy; retry a fresh snapshot'); }
+  const sourceTasksBefore = captured?.manifest;
   const cleanEnvironment = {};
   for (const name of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'COMSPEC', 'PATHEXT']) if (process.env[name]) cleanEnvironment[name] = process.env[name];
-  const measurements = []; let failure;
+  const measurements = []; let failure = admission && !admission.admitted ? 'NATURAL_IDLE_ADMISSION_TIMEOUT' : undefined;
   for (const [label, root] of lanes) {
+    if (failure) break;
     const data = join(work, label); fs.mkdirSync(join(data, 'assets/jimeng-browser/tasks'), { recursive: true }); fs.mkdirSync(join(data, 'tmp'));
     fs.copyFileSync(join(work, 'snapshot.sqlite'), join(data, 'kernel.sqlite'));
     for (const name of Object.keys(sourceTasksBefore)) fs.copyFileSync(join(copiedTasks, name), join(data, 'assets/jimeng-browser/tasks', name));
     const child = fork(import.meta.filename, ['--child', '--data', data, '--root', root, '--rounds', arg('--rounds') ?? '10', '--gap-ms', arg('--gap-ms') ?? '250'],
       { cwd: data, env: cleanEnvironment, execArgv: [], windowsHide: true, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-    let ready = false, done = false, port, stats, stderr = '', exitObserved = false, privateExitCode;
+    let port, stats, stderr = '', privateExitCode, privateExitSignal, observerFailure;
+    const state = { ready: false, done: false, auditReady: false, auditAcknowledged: false, exitObserved: false };
     child.stderr.on('data', bytes => { stderr = (stderr + bytes).slice(-20000); });
-    child.on('message', message => { if (message.ready) { ready = true; port = message.port; } if (message.done) { done = true; stats = message; } });
-    const exited = new Promise(done => child.once('exit', code => { exitObserved = true; privateExitCode = code; done(code); })); child.once('error', () => { failure = 'PRIVATE_CHILD_FAILED'; });
+    child.on('message', message => { if (message.ready) { state.ready = true; port = message.port; }
+      if (message.type === 'replay-audit-ready') state.auditReady = true;
+      if (message.done) { state.done = true; stats = message; } });
+    const exited = new Promise(done => child.once('exit', (code, signal) => { state.exitObserved = true; privateExitCode = code; privateExitSignal = signal; done(code); })); child.once('error', () => { failure = 'PRIVATE_CHILD_FAILED'; });
     const health = [];
     try {
       const deadline = Date.now() + 45000;
-      while (!ready) { assert(child.exitCode === null && !failure && Date.now() < deadline, 'Private child not ready'); await delay(50); }
+      while (!state.ready) { assert(!state.exitObserved && child.exitCode === null && !failure && Date.now() < deadline, 'Private child not ready'); await delay(50); }
       const replayDeadline = Date.now() + 180000;
-      while (!done) {
-        assert(child.exitCode === null && Date.now() < replayDeadline, 'Private replay did not finish');
-        const started = performance.now(); await (await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(10000) })).text(); health.push(performance.now() - started); await delay(100);
-      }
+      await observeReplayUntilDone({ state, deadline: replayDeadline,
+        acknowledgeAudit: () => child.send({ type: 'replay-audit-observed' }),
+        readHealth: async () => { const started = performance.now();
+          await (await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(10000) })).text(); health.push(performance.now() - started); } });
+      assert.equal(stats?.finalAuditAcknowledged, true, 'Private worker must finish its acknowledged preservation audit');
       child.send({ type: 'replay-observed' });
       assert.equal(await exited, 0, 'Private child failed');
-    } catch { failure ??= 'PRIVATE_REPLAY_FAILED'; }
+    } catch (error) { failure ??= 'PRIVATE_REPLAY_FAILED'; observerFailure = { phase: state.auditAcknowledged ? 'final-audit' : state.ready ? 'tick-replay' : 'startup', name: error.name, code: error.code }; }
     finally {
-      if (!exitObserved) { child.kill(); await Promise.race([exited, delay(10000).then(() => { throw new Error('Private child did not exit'); })]); }
+      if (!state.exitObserved) { child.kill(); await Promise.race([exited, delay(10000).then(() => { throw new Error('Private child did not exit'); })]); }
     }
     if (failure || !stats?.passed) fs.writeFileSync(join(data, 'private-replay-stderr.log'), stderr, { flag: 'wx' });
     health.sort((a,b) => a-b);
-    measurements.push({ label, root, ...stats, privateProcessExited: exitObserved, privateExitCode,
-      health: { samples: health.length, p95Ms: health[Math.max(0, Math.ceil(health.length * .95) - 1)] ?? null, maxMs: health.at(-1) ?? null } });
-    if (!stats?.passed || !exitObserved || privateExitCode !== 0) failure ??= 'PRIVATE_REPLAY_FAILED';
+    measurements.push({ label, root, ...stats, privateProcessExited: state.exitObserved, privateExitCode, privateExitSignal,
+      ...(observerFailure ? { observerFailure } : {}),
+      health: { scope: 'tick-replay-before-final-preservation-audit', samples: health.length, p95Ms: health[Math.max(0, Math.ceil(health.length * .95) - 1)] ?? null, maxMs: health.at(-1) ?? null } });
+    if (!stats?.passed || !state.exitObserved || privateExitCode !== 0) failure ??= 'PRIVATE_REPLAY_FAILED';
     if (failure) break;
   }
   let candidateSourceUnchanged = true, baselineSourceUnchanged = baseline ? true : undefined;
@@ -171,13 +214,14 @@ if (process.argv.includes('--child')) {
   if (baseline) try { assertReleaseSourceUnchanged(baseline, baselineSourceFingerprint); } catch { baselineSourceUnchanged = false; }
   if (!candidateSourceUnchanged || baselineSourceUnchanged === false) failure ??= 'SOURCE_CHANGED';
   // Only initial copy freshness is required; independent live work is recorded.
-  const sourceTaskSnapshotUnchanged = manifestHash(taskManifest(tasks)) === manifestHash(sourceTasksBefore);
+  const sourceTaskSnapshotUnchanged = sourceTasksBefore ? manifestHash(taskManifest(tasks)) === manifestHash(sourceTasksBefore) : null;
   const report = { at: new Date().toISOString(), mode: candidateOnly ? 'candidate-preservation' : 'baseline-candidate-comparison',
     source: candidate, candidateSource: candidate, sourceFingerprint,
     ...(baseline ? { baselineSource: baseline, baselineRevision: baselineSourceFingerprint.revision, baselineSourceFingerprint, baselineSourceUnchanged } : {}),
     candidateSourceUnchanged, passed: !failure && measurements.length === lanes.length && measurements.every(value => value.passed),
     productionTouched: false, sourceReadOnly: true, externalCallsDisabled: true, resourcesRedirected: true,
-    sourceTaskSnapshotUnchanged, sourceSnapshotChangesObserved: !sourceTaskSnapshotUnchanged,
+    sourceTaskSnapshotUnchanged, sourceSnapshotChangesObserved: sourceTaskSnapshotUnchanged === null ? null : !sourceTaskSnapshotUnchanged,
+    ...(admission ? { admission: { ...admission, captured: undefined, purpose: 'Read-only quiet snapshot admission; never host-stop permission' } } : {}),
     allBusinessRowsUnchanged: measurements.length === lanes.length && measurements.every(value => value.allBusinessRowsUnchanged),
     taskPackagesUnchanged: measurements.length === lanes.length && measurements.every(value => value.taskPackagesUnchanged), measurements,
     ...(failure ? { failure } : {}) };

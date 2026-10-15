@@ -5,9 +5,31 @@ import fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { fork } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import { createServer } from 'node:http';
 import { installBackgroundIsolation, compareBackgroundBusiness } from './background-isolation.mjs';
+import { waitForFinalAuditPermission, observeReplayUntilDone, captureNaturallyIdleSnapshot } from './background-replay-protocol.mjs';
 
-if (process.argv.includes('--fixture-child')) {
+if (process.argv.includes('--protocol-fixture-child')) {
+  let started = false;
+  const server = createServer((_request, response) => {
+    setTimeout(() => { response.end('ok'); }, 20);
+    if (!started) {
+      started = true;
+      void (async () => {
+        await waitForFinalAuditPermission(process);
+        // A real synchronous audit deliberately exceeds the test health limit.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1200);
+        const observed = new Promise(done => process.once('message', done));
+        process.send({ done: true, finalAuditAcknowledged: true, passed: false, changedTables: ['jobs'] });
+        assert.equal((await observed).type, 'replay-observed');
+        await new Promise(done => server.close(done)); process.disconnect();
+      })().catch(error => { console.error(error); process.exitCode = 1; server.close(); process.disconnect(); });
+    }
+  });
+  await new Promise(done => server.listen(0, '127.0.0.1', done));
+  process.send({ ready: true, port: server.address().port });
+} else if (process.argv.includes('--fixture-child')) {
   const directory = process.argv[process.argv.indexOf('--fixture-child') + 1], outside = join(directory, '..', 'outside');
   const boundary = installBackgroundIsolation(directory);
   const refused = fn => assert.throws(fn, error => error.code === 'BACKGROUND_ISOLATION');
@@ -51,6 +73,86 @@ if (process.argv.includes('--fixture-child')) {
   refused(() => process.kill(process.pid, 'SIGTERM')); process.kill(process.pid, 0);
   process.send?.({ passed: true, counts: boundary.counts }); process.disconnect?.();
 } else {
+  test('natural idle admission waits for real quiet and retries a captured race before accepting a separately rechecked snapshot', async () => {
+    let clock = 0, observations = 0, captures = 0; const order = [], discarded = [];
+    const result = await captureNaturallyIdleSnapshot({ budgetMs: 100, pollMs: 10, now: () => clock,
+      wait: async ms => { clock += ms; order.push('wait'); },
+      readLive: () => { order.push('live'); return { idle: ++observations > 1 }; },
+      capture: () => { order.push('backup'); return { id: ++captures, valid: true }; },
+      readCaptured: snapshot => { order.push('copy-check'); return { idle: snapshot.id === 2 }; },
+      discard: snapshot => { order.push('discard'); discarded.push(snapshot.id); } });
+    assert.equal(result.admitted, true); assert.equal(result.observations, 3); assert.equal(result.attempts, 2);
+    assert.equal(result.rejectedCaptures, 1); assert.deepEqual(discarded, [1]); assert.equal(result.captured.id, 2);
+    assert.deepEqual(order, ['live', 'wait', 'live', 'backup', 'copy-check', 'discard', 'wait', 'live', 'backup', 'copy-check']);
+  });
+  test('idle admission is bounded and cannot capture an unknown or continuously active source', async () => {
+    for (const value of [{ idle: false }, {}, null]) {
+      let clock = 0, captures = 0;
+      const result = await captureNaturallyIdleSnapshot({ budgetMs: 25, pollMs: 10, now: () => clock, wait: async ms => { clock += ms; },
+        readLive: () => value, capture: () => captures++, readCaptured: () => { throw Error('must not verify an absent capture'); },
+        discard: () => { throw Error('must not delete an absent capture'); } });
+      assert.equal(result.admitted, false); assert.equal(result.elapsedMs, 25); assert.equal(result.observations, 3); assert.equal(captures, 0);
+    }
+  });
+  test('a mixed task copy or an expired capture is discarded, never admitted or silently replayed', async () => {
+    let clock = 0, copies = 0, checks = 0, discarded = 0;
+    const result = await captureNaturallyIdleSnapshot({ budgetMs: 20, pollMs: 10, now: () => clock, wait: async ms => { clock += ms; },
+      readLive: () => ({ idle: true }), capture: () => { copies++; return { valid: false }; },
+      readCaptured: () => { checks++; return { idle: true }; }, discard: () => { discarded++; } });
+    assert.equal(result.admitted, false); assert.equal(copies, 2); assert.equal(discarded, 2); assert.equal(checks, 0);
+    clock = 0; discarded = 0;
+    const expired = await captureNaturallyIdleSnapshot({ budgetMs: 10, now: () => clock, readLive: () => ({ idle: true }),
+      capture: () => { clock = 11; return { valid: true }; }, readCaptured: () => { throw Error('expired capture must not qualify'); },
+      discard: () => { discarded++; } });
+    assert.equal(expired.admitted, false); assert.equal(discarded, 1);
+    await assert.rejects(captureNaturallyIdleSnapshot({ budgetMs: 100, readLive: () => { throw Error('unknown source read'); } }), /unknown source read/);
+  });
+  test('a real private child drains its in-flight health read before a long final audit and returns complete negative row proof', async () => {
+    const child = fork(import.meta.filename, ['--protocol-fixture-child'], { windowsHide: true, execArgv: [], stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+    const state = { done: false, auditReady: false, auditAcknowledged: false, exitObserved: false };
+    let ready, proof, inFlight = false, healthReads = 0, errors = '';
+    const readyPromise = new Promise((done, fail) => {
+      const timer = setTimeout(() => fail(new Error('Private protocol fixture did not become ready')), 5000);
+      ready = port => { clearTimeout(timer); done(port); };
+      child.once('error', error => { clearTimeout(timer); fail(error); });
+      child.once('exit', () => { clearTimeout(timer); fail(new Error('Private protocol fixture exited before readiness')); });
+    });
+    child.on('message', message => { if (message.ready) ready(message.port); if (message.type === 'replay-audit-ready') state.auditReady = true;
+      if (message.done) { state.done = true; proof = message; } });
+    child.stderr.on('data', bytes => { errors += bytes; });
+    const exited = new Promise((done, fail) => { child.once('error', fail); child.once('exit', code => { state.exitObserved = true; done(code); }); });
+    try {
+      const port = await readyPromise;
+      await observeReplayUntilDone({ state, deadline: Date.now() + 5000,
+        acknowledgeAudit: () => { assert.equal(inFlight, false, 'The health response must be consumed before audit permission'); child.send({ type: 'replay-audit-observed' }); },
+        readHealth: async () => { healthReads++; inFlight = true;
+          try { await (await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) })).text(); }
+          finally { inFlight = false; } } });
+      assert.equal(healthReads, 1, 'No request may be issued during the synchronous preservation audit');
+      assert.equal(proof.passed, false); assert.deepEqual(proof.changedTables, ['jobs'], 'The audit handshake must not turn business changes into success');
+      assert.equal(proof.finalAuditAcknowledged, true); child.send({ type: 'replay-observed' }); assert.equal(await exited, 0, errors);
+    } finally { if (!state.exitObserved) { child.kill(); await exited; } }
+  });
+  test('tick health failures remain fatal even when an audit-ready message arrives during the failed request', async () => {
+    const state = { done: false, auditReady: false, auditAcknowledged: false, exitObserved: false }; let acknowledgements = 0;
+    await assert.rejects(observeReplayUntilDone({ state, deadline: Date.now() + 1000, acknowledgeAudit: () => acknowledgements++,
+      readHealth: async () => { state.auditReady = true; throw new DOMException('private fixture', 'TimeoutError'); } }), { name: 'TimeoutError' });
+    assert.equal(acknowledgements, 0);
+  });
+  test('the unchanged replay deadline and explicit audit permission reject missing proofs, exits, missing ACKs and disconnects', async () => {
+    let clock = 0, healthReads = 0;
+    const state = { done: false, auditReady: true, auditAcknowledged: false, exitObserved: false };
+    await assert.rejects(observeReplayUntilDone({ state, deadline: 180000, now: () => clock, wait: async () => { clock += 60000; },
+      acknowledgeAudit: () => {}, readHealth: async () => healthReads++ }), /Private replay did not finish/);
+    assert.equal(clock, 180000); assert.equal(healthReads, 0);
+    await assert.rejects(observeReplayUntilDone({ state: { done: true }, deadline: Date.now() + 1000 }), /not acknowledged/);
+    await assert.rejects(observeReplayUntilDone({ state: { done: false, exitObserved: true }, deadline: Date.now() + 1000 }), /did not finish/);
+    const channel = new EventEmitter(); channel.send = () => {};
+    await assert.rejects(waitForFinalAuditPermission(channel, 5), /permission timed out/);
+    assert.equal(channel.listenerCount('message'), 0); assert.equal(channel.listenerCount('disconnect'), 0);
+    const disconnected = waitForFinalAuditPermission(channel); channel.emit('disconnect');
+    await assert.rejects(disconnected, /parent disconnected/); assert.equal(channel.listenerCount('message'), 0);
+  });
   test('private row proof preserves empty original tables, recycled owner rows, cache-named business and strict metadata boundaries', () => {
     const now = Date.now(), oldOwner = { process_id: 5001, process_token: 'original', registered_at: 1 };
     assert.equal(compareBackgroundBusiness({ provider_process_owners: [] }, {}, 5001, now).allBusinessRowsUnchanged, false);
