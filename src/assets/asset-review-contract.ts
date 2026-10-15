@@ -10,13 +10,16 @@ export type AssetReviewContext = {
 };
 
 export type AssetReviewContract = {
-  version: "asset-review-v2";
+  version: typeof ASSET_REVIEW_CONTRACT_VERSION;
   itemType: AssetItemType;
   generationRules: string;
   briefRubric: string;
   imageRubric: string;
   styleContext: string;
 };
+
+export const ASSET_REVIEW_CONTRACT_VERSION = "asset-review-v3" as const;
+export const ASSET_SOURCE_DETAIL_RULE = "来源只给出暗记、姓名缩写、日期或相对时间而未提供确切字样时，不得反向要求剧本不存在的姓名、逐字缩写、纪年日期或逐笔母版，也不得编造这些剧情事实。可确定稳定、可复用的刻痕轮廓、字组位置与排列，未指定的语义字样以不可辨的细小刻写表现，并在 warnings 说明来源边界；剧情已明确的相对时间与人物关系必须保留。不得使用空白占位、待确认或先让人工补剧本作为生图前置条件。来源已明确给出的文字、日期和人工造型约束仍须准确遵守。";
 
 const TYPE_RULES: Record<AssetItemType, string> = {
   "identity-face": "这是面部身份锚点，只展示头部至肩部，审核脸型、五官、发型、肤色、已确认的年龄段和性别身份是否清晰唯一。不得要求全身、腿脚、鞋履、腰带或完整服装；头肩裁切本身不是主体残缺。历史全身造型/服装展示要求属于 stage-outfit，不得挪到本条目的硬性要求。",
@@ -86,14 +89,14 @@ export function buildAssetReviewContract(
   ].filter(Boolean).join("\n");
   const common = [
     `资产类型：${item.itemType}。以下类型契约优先于历史通用展示要求。`,
-    TYPE_RULES[item.itemType], styleRule,
+    TYPE_RULES[item.itemType], styleRule, ASSET_SOURCE_DETAIL_RULE,
     "只依据给定且适用于本资产类型的明确视觉事实核验，不把操作说明、工作流待审状态或旧人工复核占位句当成造型标准。",
     "明确人工造型约束和最新撤下/驳回中的有效视觉问题必须落实；与本资产类型无关的历史审核要求不继承为硬要求。",
     "只有身份/形制/空间/项目风格的明确实质冲突、关键内容缺失或不可用图像才判 fail；措辞偏好、缺少未要求的细节和无法观察的比较只列 warnings，不能以低分单独阻断。",
   ];
   return {
-    version: "asset-review-v2", itemType: item.itemType, styleContext,
-    generationRules: [productionReviewRules("asset-brief"), TYPE_RULES[item.itemType], styleRule,
+    version: ASSET_REVIEW_CONTRACT_VERSION, itemType: item.itemType, styleContext,
+    generationRules: [productionReviewRules("asset-brief"), TYPE_RULES[item.itemType], styleRule, ASSET_SOURCE_DETAIL_RULE,
       "操作流程备注不属于画面内容；按当前工作流完成设计，不在提示词中要求等待人工审批。明确的人工造型约束仍必须遵守。"].join("\n"),
     briefRubric: [...common,
       "设计稿需有稳定身份、美术方向、材质配色与本类型展示方式；正负提示词不得矛盾，不能以待补充或自行发挥代替可执行设定。",

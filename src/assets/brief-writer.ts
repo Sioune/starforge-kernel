@@ -1,7 +1,7 @@
 import { invokeText } from "../engine/invoke.ts";
 import { getDrama, getEpisode, getShot } from "../domain.ts";
 import { getProfile } from "../providers/registry.ts";
-import { assetVisualNotes, buildAssetReviewContract, cleanAssetWorkflowBoilerplate, type AssetReviewContext } from "./asset-review-contract.ts";
+import { ASSET_SOURCE_DETAIL_RULE, assetVisualNotes, buildAssetReviewContract, cleanAssetWorkflowBoilerplate, type AssetReviewContext } from "./asset-review-contract.ts";
 import {
   assetBriefFeedbackIssue,
   composeAssetDesignFeedback,
@@ -77,6 +77,8 @@ export const ASSET_BRIEF_SYSTEM_PROMPT = `你是影视美术指导与 AI 资产�
 6. 不修改资产名称、分类和类型；必须遵守当前类型展示契约，面部身份锚点只写头肩而非全身造型。输出交给调用方审核与批准，不自行生图或写库，不新增必须先人工确认的流程前置条件；明确的人工造型约束仍须遵守。
 7. 道具的 consistencyRules 必须写出形体比例、持握/人体相对尺度、不可变部位和材质；来源无法确定绝对尺寸时不得编造厘米数，应在 warnings 提醒人工锁定尺寸。
 8. 必须吸收人工撤下和未解决驳回的具体造型反馈：将问题转成可执行的正向形体、比例、材质、配色和一致性约束，融入 prompt 与相关设定正文，并删除旧稿中冲突的描述；negativePrompt 排除明确错误，不得只把投诉附在 warnings 或末尾。历史要求冲突以最新反馈为准；仅操作性或含义不明的理由写入 warnings，不凭空改造型或剧情。
+
+9. ${ASSET_SOURCE_DETAIL_RULE}
 
 # 输出
 只输出 JSON，不要解释，不要 Markdown 代码围栏；顶层字段名与类型以用户消息里的「输出格式」为准。`;

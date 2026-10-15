@@ -34,7 +34,7 @@ import {
 } from "../assets/asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs, sameCharacter } from "../assets/shot-refs.ts";
 import { assetReviewContext } from "../assets/brief-writer.ts";
-import { assetVisualNotes, buildAssetReviewContract } from "../assets/asset-review-contract.ts";
+import { ASSET_REVIEW_CONTRACT_VERSION, ASSET_SOURCE_DETAIL_RULE, assetVisualNotes, buildAssetReviewContract } from "../assets/asset-review-contract.ts";
 import { hasVisibleCharacterMention } from "../assets/character-mentions.ts";
 import {
   autoTrimAssembly,
@@ -257,6 +257,7 @@ type PipelineState = {
   videoSelectionRetryAt?: string;
   assetPhases?: Record<string, AssetPhase>;
   assetBriefFeedback?: Record<string, string>;
+  assetBriefPolicyRecoveries?: Record<string, { version: string; originalJobId: string; recoveredAt: string }>;
   recoveryIssues?: Record<string, RecoveryIssue>;
   /** Existing reviewed media replaced a failed selection; no new paid attempt. */
   keyframeSelectionRecoveries?: Record<string, { previousAssetId: string; assetId: string; recoveredAt: string;
@@ -814,6 +815,28 @@ function changedBlockedCheckpointCanContinue(child: PipelineRow, parent: Pipelin
     || originalDiscoveryCheckpointCanContinue(child, parent, shot);
 }
 
+function assetBriefPolicyCheckpoint(child: PipelineRow, parent: PipelineRow) {
+  const state = pipelineState(child), config = pipelineConfig(parent);
+  if (child.status !== "attention" || child.stage !== "prepare-assets" || !child.scope_shot_id || !child.active_job_id
+    || state.activeAction !== "asset-brief" || !state.activeTargetId || config.runScope !== "production"
+    || config.autoReviewEnabled === false || state.manualShotHold || state.episodeCancellation || state.assetDiscovery
+    || pipelineLaneById.has(child.id) || fromJson<{code?:string}>(child.error_json, {}).code !== "ASSET_BRIEF_REVIEW_FAILED"
+    || state.assetBriefPolicyRecoveries?.[state.activeTargetId]?.version === ASSET_REVIEW_CONTRACT_VERSION) return;
+  const item = getAssetItem(state.activeTargetId), execution = getJobExecution(child.active_job_id);
+  const options = execution?.request.options;
+  const owner = options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string} | undefined;
+  if (!item || item.status === "archived" || approvedAssetItemReady(item)
+    || !listShotAssetRefs(child.scope_shot_id).some(ref => ref.itemId === item.id)
+    || !execution || execution.job.status !== "succeeded" || execution.job.capability !== "text"
+    || execution.job.targetType !== "asset-item" || execution.job.targetId !== item.id || options?.assetBriefTask !== true
+    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id
+    || String(options.codexSystemPrompt ?? "").includes(ASSET_SOURCE_DETAIL_RULE)
+    || assetBriefFeedbackIssue(item.id, options.assetBriefFeedbackSignature)
+    || get(`SELECT id FROM jobs WHERE target_type='asset-item' AND target_id=? AND status IN ('queued','running') LIMIT 1`, item.id)
+    || hasUnreviewedHumanRejection(item)) return;
+  return { itemId: item.id, originalJobId: execution.job.id };
+}
+
 function assetReviewPolicyCheckpoint(child: PipelineRow, parent: PipelineRow) {
   const state = pipelineState(child), config = pipelineConfig(parent);
   if (child.status !== "attention" || child.stage !== "prepare-assets" || !child.scope_shot_id || !state.activeTargetId
@@ -944,7 +967,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     if (!SHOT_WORK_STAGES.has(parent.stage) || pipelineLaneById.has(parent.id)) continue;
     const state = pipelineState(parent), config = pipelineConfig(parent), children = shotRows(parent);
     if (parent.status === "running" && !children.some(child => child.status === "attention" && (child.active_job_id
-      || child.stage === "prepare-assets" && ["ASSET_IMAGE_REVIEW_DECISION", "ASSET_IMAGE_REVIEW_FAILED", "ASSET_IMAGE_BUDGET_EXHAUSTED"]
+      || child.stage === "prepare-assets" && ["ASSET_BRIEF_REVIEW_FAILED", "ASSET_IMAGE_REVIEW_DECISION", "ASSET_IMAGE_REVIEW_FAILED", "ASSET_IMAGE_BUDGET_EXHAUSTED"]
         .includes(fromJson<{code?:string}>(child.error_json, {}).code ?? "")))) continue;
     const shots = listShots(parent.episode_id);
     const automatic = config.executionMode === "end-to-end" && config.runScope === "production";
@@ -958,10 +981,14 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       const proof = assetReviewPolicyCheckpoint(child, parent);
       return proof ? [[child.id, proof] as const] : [];
     }));
+    const briefPolicyHandoffs = new Map(permitted.flatMap(child => {
+      const proof = assetBriefPolicyCheckpoint(child, parent);
+      return proof ? [[child.id, proof] as const] : [];
+    }));
     const preparations = permitted.filter(child => recoveredOriginalVideoPreparation(child, parent));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!;
-      if (child.status === "attention") return Boolean(assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
         || changedBlockedCheckpointCanContinue(child, parent, shot));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -973,7 +1000,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
-    const returned = permitted.filter(child => assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
+    const returned = permitted.filter(child => briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
     if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
     if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
@@ -988,14 +1015,24 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       const preparation = preparations.some(child => child.id === repaired.id);
       const manualAssets = manualAssetHandoffs.get(repaired.id);
       const assetPolicy = assetPolicyHandoffs.get(repaired.id);
+      const briefPolicy = briefPolicyHandoffs.get(repaired.id);
+      if (briefPolicy) {
+        next.assetBriefPolicyRecoveries = { ...next.assetBriefPolicyRecoveries, [briefPolicy.itemId]: {
+          version: ASSET_REVIEW_CONTRACT_VERSION, originalJobId: briefPolicy.originalJobId, recoveredAt: nowIso() } };
+        next.assetPhases = { ...next.assetPhases, [briefPolicy.itemId]: "brief" };
+        next.assetBriefFeedback = { ...next.assetBriefFeedback, [briefPolicy.itemId]: ASSET_SOURCE_DETAIL_RULE };
+      }
       updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
-        message: assetPolicy ? "资产限次采纳规则已生效，接回原候选；最多重生三次，末次按规则批准，原次数与审核意见保留"
+        ...(briefPolicy ? { activeJobId: null } : {}),
+        message: briefPolicy ? "资产设定生成与审核规则已统一，按已给剧情补齐可执行视觉设定并重新审核；旧文字回执与生图预算保留"
+          : assetPolicy ? "资产限次采纳规则已生效，接回原候选；最多重生三次，末次按规则批准，原次数与审核意见保留"
           : manualAssets ? "人工特批与资产补全已核对，接回原镜头准备阶段；旧取消文字任务保留，不重投，继续原清点和质检"
           : preparation ? "参考图读取兼容修复已生效，接回原视频任务继续准备；原任务编号、工作位、预算与尝试记录保留"
           : variant ? "本镜唯一已挂载造型已核对，自动接回原清点回执验证并补齐其他资产；不替换原选择或增加预算"
           : "原文字任务已有新的成功回执，自动接回原检查点验证；未批准内容或补充生成预算" });
       recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
-        detail: { action: assetPolicy ? "asset-review-policy-handoff" : manualAssets ? "human-asset-completion-handoff" : preparation ? "original-video-preparation-handoff" : variant ? "mounted-variant-receipt-handoff" : "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
+        detail: { action: briefPolicy ? "asset-brief-policy-handoff" : assetPolicy ? "asset-review-policy-handoff" : manualAssets ? "human-asset-completion-handoff" : preparation ? "original-video-preparation-handoff" : variant ? "mounted-variant-receipt-handoff" : "original-text-receipt-handoff", checkpointId: repaired.id, originalJobId: repaired.active_job_id,
+          ...(briefPolicy ? { policy: ASSET_REVIEW_CONTRACT_VERSION, itemId: briefPolicy.itemId } : {}),
           ...(assetPolicy ? { policy: ASSET_FINAL_ACCEPTANCE_POLICY, candidate: assetPolicy } : {}),
           ...(manualAssets ? { manualAssetCompletion: manualAssets } : {}),
           previousError: fromJson(repaired.error_json, null), result: "validating", budget: "unchanged" } });
@@ -4522,6 +4559,18 @@ async function tickGenerationStage(
   const shots = pipelineShots(row);
   const state = pipelineState(row);
   if (capability === "image" && await reviewCompletedKeyframeDependency(row, config)) return;
+  if (capability === "image" && row.scope_shot_id && !row.active_job_id && !state.resumedSelectedKeyframe
+    && !state.assetDiscovery && !state.keyframeRemediationJob && !state.manualShotHold && config.autoReviewEnabled !== false) {
+    const shot = shots.find(candidate => candidate.id === row.scope_shot_id);
+    const image = shot && selectedAssets(shot.id, "image"), qc = image && getKeyframeImageQc(image.id);
+    const relation = shot && sceneRelation(shot.id);
+    if (shot && image && existsSync(image.path) && qc?.status === "stale" && !keyframeQcAccepted(qc)
+      && !hasInFlightKeyframeWork(shot.id) && !(relation?.mode === "continuous" && !relation.ready)) {
+      updatePipeline(row, { state: { ...state, resumedSelectedKeyframe: { assetId: image.id } },
+        message: `${shot.code} 前序依据已更新，自动接回原优选图复审；保留原图与生图次数，不重新生成` });
+      return;
+    }
+  }
   // Reconcile recovered media BEFORE pre-submission checks. Lost pointers / late callbacks
   // must not turn a completed paid task into attention, another submission, or a skipped shot.
   if (capability === "image" && state.resumedSelectedKeyframe && !row.active_job_id) {
@@ -7370,7 +7419,11 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     const targetId = state.activeTargetId;
     const action = state.activeAction ?? latest.stage;
     const label = pipelineTargetLabel(targetId);
-    const key = targetId ? retryKeyFor(latest.stage, action, targetId) : "";
+    // A changed text contract gets a bounded content ledger; paid image counts and the old ledger remain intact.
+    const retryAction = action === "asset-brief" && targetId
+      && state.assetBriefPolicyRecoveries?.[targetId]?.version === ASSET_REVIEW_CONTRACT_VERSION
+      ? `${action}:${ASSET_REVIEW_CONTRACT_VERSION}` : action;
+    const key = targetId ? retryKeyFor(latest.stage, retryAction, targetId) : "";
     const previousAttempts = key ? state.retryAttempts?.[key]?.attempts ?? 0 : 0;
     const nextAttempts = previousAttempts + 1;
 

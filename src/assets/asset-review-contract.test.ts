@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { assetVisualNotes, buildAssetReviewContract, cleanAssetWorkflowBoilerplate } from "./asset-review-contract.ts";
+import { ASSET_SOURCE_DETAIL_RULE, ASSET_REVIEW_CONTRACT_VERSION, assetVisualNotes, buildAssetReviewContract, cleanAssetWorkflowBoilerplate } from "./asset-review-contract.ts";
+
+test("来源未给姓名缩写和确切日期时，生成与审核共用可执行视觉规则，保留已确认事实", () => {
+  const contract = buildAssetReviewContract({ itemType: "prop-master" });
+  assert.equal(contract.version, ASSET_REVIEW_CONTRACT_VERSION);
+  for (const text of [contract.generationRules, contract.briefRubric, contract.imageRubric]) {
+    assert(text.includes(ASSET_SOURCE_DETAIL_RULE));
+    assert.match(text, /不得反向要求剧本不存在的姓名/);
+    assert.match(text, /不得编造这些剧情事实/);
+    assert.match(text, /不得使用空白占位/);
+    assert.match(text, /来源已明确给出的文字、日期和人工造型约束仍须准确遵守/);
+  }
+});
 
 test("identity-face 生成和审核共享头肩范围，不要求全身/腰带", () => {
   const contract = buildAssetReviewContract({ itemType: "identity-face" });

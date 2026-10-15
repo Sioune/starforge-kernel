@@ -14,6 +14,7 @@ import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 import { sceneBackgroundPrompt, stripSceneBackgroundPrompt } from "./scene-background.ts";
 import { videoStory } from "./video-prompt-contract.ts";
+import { getKeyframeImageQc, keyframeQcAccepted } from "./keyframe-image-qc.ts";
 
 /**
  * 关键帧「带历史驳回档案精修」。
@@ -118,18 +119,25 @@ function candidatesFor(shotId: string, rejections: Rejection[]): Candidate[] {
   return listAssets(shotId)
     .filter((asset) => asset.kind === "image" && Boolean(asset.path))
     .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt))
-    .map((asset) => ({
-      assetId: asset.id,
-      createdAt: asset.createdAt,
-      width: asset.width ?? undefined,
-      height: asset.height ?? undefined,
-      selected: asset.selected,
-      rejected: rejections.some((rejection) => rejection.assetId === asset.id),
-      reasons: rejections
-        .filter((rejection) => rejection.assetId === asset.id)
-        .map((rejection) => rejection.reason.trim())
-        .filter(Boolean),
-    }));
+    .map((asset) => {
+      const qc = getKeyframeImageQc(asset.id);
+      // Current visual evidence is also a repair request; a stale report or an
+      // accepted human decision must not silently become an automatic rejection.
+      const automaticReasons = qc?.status === "failed" && !keyframeQcAccepted(qc) && qc.report
+        ? [qc.report.feedback, ...qc.report.hardIssues].map(reason => reason.trim()).filter(Boolean) : [];
+      return {
+        assetId: asset.id,
+        createdAt: asset.createdAt,
+        width: asset.width ?? undefined,
+        height: asset.height ?? undefined,
+        selected: asset.selected,
+        rejected: rejections.some((rejection) => rejection.assetId === asset.id),
+        reasons: [...new Set([...rejections
+          .filter((rejection) => rejection.assetId === asset.id)
+          .map((rejection) => rejection.reason.trim())
+          .filter(Boolean), ...automaticReasons])],
+      };
+    });
 }
 
 /** 本分镜所有关键帧候选（可用于精修底图），最新的排前面。 */
@@ -181,7 +189,7 @@ export function planKeyframeRefine(input: {
     };
   }
 
-  const rejectedWithReasons = candidates.filter((candidate) => candidate.rejected && candidate.reasons.length > 0);
+  const rejectedWithReasons = candidates.filter((candidate) => candidate.reasons.length > 0);
   const baseAssetId = input.assetId?.trim()
     || rejectedWithReasons[rejectedWithReasons.length - 1]?.assetId
     || candidates[candidates.length - 1]!.assetId;
