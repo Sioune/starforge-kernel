@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, statSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -111,7 +111,8 @@ test('active job references require a terminal exactly owned job; unknown, runni
   assert.equal(dormantShotPipeline(historicalChild(), p, undefined, {}), false);
 });
 const attentionCheckpoint = () => {
-  const p = { ...historicalParent(), status: 'attention', stage: 'prepare-assets', finished_at: null, shot_scheduler_version: 1 };
+  const p = { ...historicalParent(), status: 'attention', stage: 'prepare-assets', finished_at: null, shot_scheduler_version: 1,
+    execution_mode: 'keyframe-gated', run_scope: 'production' };
   const j = { id: 'job_stopped', capability: 'text', status: 'cancelled', target_type: 'shot', target_id: 'shot_old', cost_micros: 0,
     remote_task_id: null, created_at: '2026-10-01T00:30:00Z', finished_at: '2026-10-01T01:00:00Z', output_json: 'null', error_json: 'null',
     input_json: JSON.stringify({ options: { pipelineOwner: { pipelineId: p.id, runId: p.run_id, shotNodeId: 'child_old' } } }) };
@@ -120,7 +121,8 @@ const attentionCheckpoint = () => {
     discovery_proposal_type: null, appearance_type: null, appearance_plan_type: null, appearance_proposal_job_id: null, mounted_audit_job_id: null,
     blocked_input_signature: 'a'.repeat(64), blocked_job_id: j.id, automatic_recovery_pending: 0, unresolved_issue_count: 1, sealed_decision_count: 1,
     blocked_receipt_signature: digest(JSON.stringify([j.status, j.finished_at, null, null])) };
-  return { c, p, j, e: { ...noShotExecution(), attentionReceipts: [] } };
+  return { c, p, j, e: { ...noShotExecution(), attentionReceipts: [], qualification: {
+    id: c.id, shotId: c.scope_shot_id, episodeId: c.episode_id, selectedVideo: false, signature: c.blocked_input_signature } } };
 };
 test('attention qualifies only the sealed original asset inventory decision with an unchanged terminal text receipt', () => {
   const { c, p, j, e } = attentionCheckpoint();
@@ -128,6 +130,12 @@ test('attention qualifies only the sealed original asset inventory decision with
   const success = { ...j, status: 'succeeded', output_json: JSON.stringify({ kind: 'text', text: 'fixture original story refusal' }) };
   const conflict = { ...c, discovery_proposal_type: 'object', error_code: 'ASSET_DISCOVERY_STORY_CONFLICT', blocked_receipt_signature: digest(JSON.stringify([success.status, success.finished_at, JSON.parse(success.output_json), null])) };
   assert.equal(dormantShotPipeline(conflict, p, success, e), 'parent_attention_same_run_no_execution');
+  for (const checkpoint of [c, conflict]) {
+    const receipt = checkpoint === c ? j : success;
+    assert.equal(dormantShotPipeline(checkpoint, p, receipt, { ...e, qualification: undefined }), false);
+    assert.equal(dormantShotPipeline(checkpoint, p, receipt, { ...e, qualification: { ...e.qualification, signature: 'e'.repeat(64) } }), false,
+      'a changed actual shot input cannot bypass qualification through the older sealed branch');
+  }
   for (const patch of [{ status: 'running' }, { stage: 'generate-keyframes' }, { error_code: 'ASSET_DISCOVERY_INVALID' },
     { error_code: 'ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED' }, { error_code: 'unknown' }, { active_action: null }, { discovery_purpose: 'mounted' },
     { blocked_input_signature: null }, { blocked_input_signature: 'deleted' }, { blocked_job_id: 'other' }, { blocked_receipt_signature: 'b'.repeat(64) },
@@ -139,7 +147,7 @@ test('attention qualifies only the sealed original asset inventory decision with
     { remote_task_id: 'paid-task' }, { target_id: 'other' }, { input_json: '{}' },
     { input_json: JSON.stringify({ options: { pipelineOwner: { pipelineId: p.id, runId: p.run_id, shotNodeId: 'other' } } }) },
     { finished_at: '2026-10-01T02:30:00Z' }, { output_json: JSON.stringify({ kind: 'text', text: 'new receipt' }) }]) assert.equal(dormantShotPipeline(c, p, { ...j, ...patch }, e), false);
-  for (const category of Object.keys(e)) assert.equal(dormantShotPipeline(c, p, j, { ...e, [category]: [{ id: 'live-or-uncollected' }] }), false);
+  for (const category of ['jobs', 'leases', 'browserOwners', 'taskPackages', 'attentionReceipts']) assert.equal(dormantShotPipeline(c, p, j, { ...e, [category]: [{ id: 'live-or-uncollected' }] }), false);
 });
 test('retained appearance plans and mounted audits need exactly owned settled ancestor receipts rather than object-presence assumptions', () => {
   const { c, p, j, e } = attentionCheckpoint(), prior = { ...j, id: 'proposal', status: 'succeeded', created_at: '2026-10-01T00:12:00Z',
@@ -160,38 +168,177 @@ test('retained appearance plans and mounted audits need exactly owned settled an
   assert.equal(dormantShotPipeline({ ...appearance, appearance_plan_type: null }, p, j, { ...e, attentionReceipts: [prior] }), false);
   assert.equal(dormantShotPipeline({ ...c, appearance_type: 'array' }, p, j, e), false);
 });
+function currentCheckpoint(kind = 'discovery') {
+  const { c, p, j, e } = attentionCheckpoint();
+  Object.assign(p, { execution_mode: 'keyframe-gated', run_scope: 'production' });
+  Object.assign(j, { status: 'succeeded', output_json: JSON.stringify({ kind: 'text', text: 'fixture settled response' }) });
+  c.error_code = kind === 'discovery' ? 'ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED' : 'ASSET_BRIEF_REVIEW_FAILED';
+  c.stage = p.stage = kind === 'discovery' ? 'generate-keyframes' : 'prepare-assets';
+  const issueKey = `${c.stage}:${c.scope_shot_id}:blocked`;
+  const state = { activeAction: kind === 'discovery' ? 'asset-discovery' : 'asset-brief', activeTargetId: kind === 'discovery' ? c.scope_shot_id : 'item_fixture',
+    blockedInputSignature: c.blocked_input_signature,
+    blockedJobReceipt: { jobId: j.id, signature: digest(JSON.stringify([j.status, j.finished_at, JSON.parse(j.output_json), null])) },
+    recoveryIssues: { [issueKey]: { key: issueKey, runId: c.run_id, code: c.error_code, status: 'needs_decision', inputVersion: c.blocked_input_signature, updatedAt: '2026-10-01T01:30:00Z' } } };
+  if (kind === 'discovery') {
+    state.assetDiscovery = { input: { shotId: c.scope_shot_id, purpose: 'inventory', inputSignature: 'b'.repeat(64) },
+      outputRepair: { attempt: 3, sourceJobId: j.id, inputSignature: 'b'.repeat(64) } };
+    const oldKey = `${c.stage}:asset-discovery:${c.scope_shot_id}`;
+    state.recoveryIssues[oldKey] = { key: oldKey, runId: c.run_id, code: 'ASSET_DISCOVERY_INVALID', status: 'waiting_provider',
+      inputVersion: 'b'.repeat(64), updatedAt: '2026-10-01T01:00:00Z', nextCheckAt: '2026-10-01T01:10:00Z' };
+  } else {
+    Object.assign(j, { target_type: 'asset-item', target_id: state.activeTargetId });
+    state.assetPreparationFailures = { old_image: { failedAt: '2026-10-01T00:20:00Z', recoveredAt: '2026-10-01T00:25:00Z', result: 'approved-asset-present' },
+      [state.activeTargetId]: { code: c.error_code, action: 'asset-brief', jobId: j.id, inputVersion: 'c'.repeat(64), failedAt: '2026-10-01T01:00:00Z' } };
+    state.retryAttempts = { [`prepare-assets:asset-brief:${state.activeTargetId}`]: { attempts: 3, code: c.error_code, targetId: state.activeTargetId } };
+  }
+  c.qualification_state_json = JSON.stringify(state);
+  e.qualification = { id: c.id, shotId: c.scope_shot_id, episodeId: c.episode_id, signature: c.blocked_input_signature, selectedVideo: false, ord: 2 };
+  return { c, p, j, e, state, issueKey };
+}
+const changeState = (value, edit) => { const next = structuredClone(value); edit(next.state, next); next.c.qualification_state_json = JSON.stringify(next.state); return next; };
+const qualifies = ({ c, p, j, e }) => dormantShotPipeline(c, p, j, e);
+test('exhausted inventory repair and brief review require fresh signatures, exact sealed receipts and finite exhausted retries', () => {
+  for (const kind of ['discovery', 'brief']) {
+    const f = currentCheckpoint(kind);
+    assert.equal(qualifies(f), 'parent_attention_same_run_no_execution');
+    for (const edit of [v => v.e.qualification.signature = 'f'.repeat(64), v => delete v.e.qualification,
+      v => v.e.qualification.selectedVideo = true, v => v.e.qualification.episodeId = 'foreign', v => v.c.run_id = 'foreign',
+      v => v.p.execution_mode = 'end-to-end', v => v.p.run_scope = 'preview', v => v.p.stage = 'director-review',
+      v => v.j.status = 'running', v => v.j.status = 'cancelled', v => v.j.cost_micros = 1, v => v.j.remote_task_id = 'paid',
+      v => v.j.input_json = '{}', v => v.j.output_json = '{"kind":"text","text":"new receipt"}',
+      v => v.j.finished_at = '2026-10-01T02:30:00Z']) {
+      const next = structuredClone(f); edit(next); assert.equal(qualifies(next), false, String(edit));
+    }
+    for (const edit of [s => s.activeRecoveryKey = 'old', s => s.assetRepair = {}, s => s.videoPromptTransportRetry = {},
+      s => s.recoveryIssues.pending = { status: 'waiting_provider' }, s => s.recoveryIssues.pending = null,
+      (s, v) => s.recoveryIssues[v.issueKey].nextCheckAt = '2099-01-01',
+      (s, v) => s.recoveryIssues[v.issueKey].inputVersion = 'e'.repeat(64),
+      s => s.blockedJobReceipt.signature = 'd'.repeat(64)]) assert.equal(qualifies(changeState(f, edit)), false, String(edit));
+    for (const category of ['jobs', 'leases', 'browserOwners', 'taskPackages']) {
+      const next = structuredClone(f); next.e[category] = [{ id: 'live-or-uncollected' }]; assert.equal(qualifies(next), false);
+    }
+  }
+  const discovery = currentCheckpoint();
+  for (const edit of [s => s.assetDiscovery.outputRepair.attempt = 2, s => s.assetDiscovery.outputRepair.sourceJobId = 'foreign',
+    s => s.assetDiscovery.outputRepair.inputSignature = 'd'.repeat(64), s => s.assetDiscovery.input.shotId = 'foreign',
+    s => s.assetDiscovery.proposal = {}, s => s.assetDiscovery.appearance = {}, s => s.assetDiscovery.reconciliation = {},
+    s => Object.values(s.recoveryIssues).find(v => v.status === 'waiting_provider').inputVersion = 'e'.repeat(64),
+    s => Object.values(s.recoveryIssues).find(v => v.status === 'waiting_provider').nextCheckAt = '2099-01-01']) {
+    assert.equal(qualifies(changeState(discovery, edit)), false, String(edit));
+  }
+  const brief = currentCheckpoint('brief');
+  for (const edit of [s => Object.values(s.retryAttempts)[0].attempts = 2, s => Object.values(s.retryAttempts)[0].targetId = 'foreign',
+    s => delete s.assetPreparationFailures.old_image.recoveredAt, s => s.assetPreparationFailures.old_image.result = 'retry_pending',
+    s => s.assetPreparationFailures.item_fixture.jobId = 'foreign', s => s.assetPreparationFailures.item_fixture.inputVersion = 'unknown',
+    s => s.assetPreparationFailures.item_fixture.code = 'ASSET_IMAGE_REVIEW_DECISION']) assert.equal(qualifies(changeState(brief, edit)), false, String(edit));
+});
+function dependencyCheckpoint() {
+  const { c, p, e } = currentCheckpoint('brief');
+  c.active_job_id = null; c.error_code = null; c.status = 'running'; c.stage = 'generate-keyframes';
+  c.id = 'child_waiter'; c.scope_shot_id = 'shot_waiter';
+  const state = { recoveryIssues: { old: { status: 'resolved' } }, assetPreparationFailures: {
+    old: { failedAt: '2026-10-01T00:20:00Z', recoveredAt: '2026-10-01T00:25:00Z', result: 'approved-asset-present' } } };
+  c.qualification_state_json = JSON.stringify(state);
+  e.qualification = { id: c.id, shotId: c.scope_shot_id, episodeId: c.episode_id, signature: 'd'.repeat(64), selectedVideo: false,
+    frontier: 'generate-keyframes', ord: 3, relation: { mode: 'continuous', ready: false, previousShotId: 'shot_leaf', previousAssetId: 'old-unapproved-image' } };
+  const leaf = { ...c, id: 'child_leaf', scope_shot_id: 'shot_leaf', status: 'attention', error_code: 'KEYFRAME_IMAGE_ROUND_EXHAUSTED' };
+  const key = `${leaf.stage}:${leaf.scope_shot_id}:blocked`, leafState = { blockedInputSignature: 'a'.repeat(64), recoveryIssues: {
+    [key]: { key, runId: leaf.run_id, code: leaf.error_code, status: 'needs_decision', inputVersion: 'a'.repeat(64), updatedAt: '2026-10-01T01:30:00Z' } } };
+  leaf.qualification_state_json = JSON.stringify(leafState);
+  const proof = { ...noShotExecution(), qualification: { id: leaf.id, shotId: leaf.scope_shot_id, episodeId: leaf.episode_id,
+    signature: 'a'.repeat(64), selectedVideo: false, savedImageLimit: 2, liveImageLimit: 2, ord: 2 } };
+  e.dependencyNodes = [{ child: leaf, parent: p, evidence: proof }];
+  return { c, p, e, state, leaf, proof };
+}
+test('a running keyframe child requires a fresh closed dependency in its exact original parent, episode and run', () => {
+  const f = dependencyCheckpoint();
+  assert.equal(qualifies(f), 'parent_attention_same_run_no_execution', 'actual relation can qualify when no old wait field was persisted');
+  assert(qualifies(changeState(f, s => s.dependencyWait = { shotId: 'shot_leaf' })));
+  for (const edit of [v => v.e.qualification.relation.ready = true, v => v.e.qualification.relation.mode = 'independent',
+    v => v.e.qualification.relation.previousShotId = 'missing', v => delete v.e.qualification.relation, v => v.e.qualification.selectedVideo = true,
+    v => v.e.qualification.frontier = 'keyframe-review', v => v.e.qualification.frontier = 'write-video-prompts',
+    v => v.e.qualification.frontier = 'generate-videos', v => delete v.e.qualification.frontier,
+    v => v.e.dependencyNodes = [], v => v.e.dependencyNodes.push(structuredClone(v.e.dependencyNodes[0])),
+    v => v.leaf.parent_pipeline_id = 'foreign', v => v.leaf.run_id = 'foreign', v => v.leaf.episode_id = 'foreign',
+    v => v.leaf.active_job_id = 'real-work', v => v.leaf.status = 'running', v => v.proof.qualification.ord = 3,
+    v => v.proof.qualification.signature = 'f'.repeat(64), v => v.proof.qualification.liveImageLimit = 3,
+    v => v.proof.jobs.push({ id: 'new-work' }), v => v.proof.taskPackages.push({ id: 'paid-uncollected' }),
+    v => v.proof.qualification.selectedVideo = true]) {
+    const next = structuredClone(f); edit(next); assert.equal(qualifies(next), false, String(edit));
+  }
+  for (const edit of [s => s.activeRecoveryKey = 'pending', s => s.assetDiscoveryScopeRepair = {}, s => s.activeAction = 'asset-image',
+    s => s.dependencyWait = { shotId: 'foreign' }, s => s.recoveryIssues.old.status = 'waiting_provider',
+    s => delete s.assetPreparationFailures.old.recoveredAt]) assert.equal(qualifies(changeState(f, edit)), false, String(edit));
+});
+test('dependency chains preserve scope and cannot qualify a cycle or a predecessor with an automatic retry', () => {
+  const f = dependencyCheckpoint(), middle = structuredClone(f.c), middleEvidence = structuredClone(f.e);
+  middle.id = 'child_middle'; middle.scope_shot_id = 'shot_middle';
+  middleEvidence.qualification = { ...middleEvidence.qualification, id: middle.id, shotId: middle.scope_shot_id, ord: 2.5 };
+  const node = { child: middle, parent: f.p, evidence: middleEvidence };
+  f.e.dependencyNodes.push(node); middleEvidence.dependencyNodes = f.e.dependencyNodes;
+  f.e.qualification.relation.previousShotId = 'shot_middle';
+  assert(qualifies(f));
+  middleEvidence.qualification.relation.previousShotId = f.c.scope_shot_id;
+  f.e.dependencyNodes.push({ child: f.c, parent: f.p, evidence: f.e });
+  assert.equal(qualifies(f), false, 'cycle never becomes a dormant proof');
+});
 test('isolated database attention classification retains global QC, media, execution and paid package blockers', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'starforge-attention-idle-fixture-')), tasks = join(directory, 'tasks'), database = join(directory, 'kernel.sqlite');
   mkdirSync(tasks); const fixture = new DatabaseSync(database);
   const { c, p, j } = attentionCheckpoint();
   try {
-    fixture.exec(`CREATE TABLE jobs(id TEXT PRIMARY KEY,status TEXT,capability TEXT,target_type TEXT,target_id TEXT,input_json TEXT,cost_micros INTEGER,
+    fixture.exec(`PRAGMA journal_mode=WAL; CREATE TABLE jobs(id TEXT PRIMARY KEY,status TEXT,capability TEXT,target_type TEXT,target_id TEXT,input_json TEXT,cost_micros INTEGER,
       output_json TEXT,error_json TEXT,remote_task_id TEXT,created_at TEXT,finished_at TEXT,attempt INTEGER DEFAULT 1);
-      CREATE TABLE episode_pipelines(id TEXT PRIMARY KEY,episode_id TEXT,run_id TEXT,status TEXT,stage TEXT,active_job_id TEXT,started_at TEXT,finished_at TEXT,updated_at TEXT,state_json TEXT);
+      CREATE TABLE episode_pipelines(id TEXT PRIMARY KEY,episode_id TEXT,run_id TEXT,status TEXT,stage TEXT,active_job_id TEXT,started_at TEXT,finished_at TEXT,updated_at TEXT,state_json TEXT,config_json TEXT);
       CREATE TABLE episode_shot_pipelines(id TEXT PRIMARY KEY,parent_pipeline_id TEXT,episode_id TEXT,run_id TEXT,scope_shot_id TEXT,status TEXT,stage TEXT,active_job_id TEXT,created_at TEXT,updated_at TEXT,state_json TEXT,error_json TEXT);
       CREATE TABLE durable_text_invocations(id TEXT,status TEXT,attempt INTEGER,owner_id TEXT,process_id INTEGER,process_token TEXT,lease_id TEXT,started_at INTEGER,heartbeat_at INTEGER,execution_deadline_at INTEGER,adapter_settled_at INTEGER,queue_deadline_at INTEGER,deadline_at INTEGER);
       CREATE TABLE provider_account_leases(id TEXT,task_id TEXT,process_id INTEGER); CREATE TABLE jimeng_takeover_attempts(task_id TEXT,slot INTEGER,status TEXT);
-      CREATE TABLE keyframe_image_qc(asset_id TEXT,status TEXT); CREATE TABLE media_work_runs(id TEXT,status TEXT);`);
+      CREATE TABLE keyframe_image_qc(asset_id TEXT,status TEXT); CREATE TABLE media_work_runs(id TEXT,status TEXT);
+      CREATE TABLE scheduling_input_revision(id INTEGER,version INTEGER); INSERT INTO scheduling_input_revision VALUES(1,0);
+      CREATE TABLE recovery_input_revision(id INTEGER,version INTEGER); INSERT INTO recovery_input_revision VALUES(1,0);
+      CREATE TABLE unrelated_observation(value INTEGER); INSERT INTO unrelated_observation VALUES(0);`);
     fixture.prepare('INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1)').run(j.id,j.status,j.capability,j.target_type,j.target_id,j.input_json,j.cost_micros,j.output_json,j.error_json,j.remote_task_id,j.created_at,j.finished_at);
-    fixture.prepare('INSERT INTO episode_pipelines VALUES(?,?,?,?,?,?,?,?,?,?)').run(p.id,p.episode_id,p.run_id,p.status,p.stage,p.active_job_id,p.started_at,p.finished_at,p.updated_at,JSON.stringify({ shotSchedulerVersion: 1 }));
+    fixture.prepare('INSERT INTO episode_pipelines VALUES(?,?,?,?,?,?,?,?,?,?,?)').run(p.id,p.episode_id,p.run_id,p.status,p.stage,p.active_job_id,p.started_at,p.finished_at,p.updated_at,JSON.stringify({ shotSchedulerVersion: 1 }),JSON.stringify({ executionMode: p.execution_mode, runScope: p.run_scope }));
     const state = { activeAction: c.active_action, assetDiscovery: { input: { purpose: c.discovery_purpose } }, blockedInputSignature: c.blocked_input_signature,
       blockedJobReceipt: { jobId: c.blocked_job_id, signature: c.blocked_receipt_signature },
       recoveryIssues: { original: { status: 'needs_decision', code: c.error_code, runId: c.run_id, inputVersion: c.blocked_input_signature } } };
     fixture.prepare('INSERT INTO episode_shot_pipelines VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(c.id,c.parent_pipeline_id,c.episode_id,c.run_id,c.scope_shot_id,c.status,c.stage,c.active_job_id,c.created_at,c.updated_at,JSON.stringify(state),JSON.stringify({ code: c.error_code }));
     const plan = { database, tasks, baseRevision, previous: 'fixture-only' };
-    const parked = readIdleState(plan); assert.equal(parked.idle, true); assert.equal(parked.dormantShotPipelines.length, 1);
+    let probeRevision = '[0,0]', onProbe, probeFiles = [];
+    const readIdle = () => readIdleState(plan, { readCheckpoints: () => { onProbe?.(); return { rows: [attentionCheckpoint().e.qualification], revision: probeRevision, files: probeFiles }; } });
+    const parked = readIdle(); assert.equal(parked.idle, true); assert.equal(parked.dormantShotPipelines.length, 1);
+    probeRevision = '[0,1]'; assert.equal(readIdle().idle, false, 'probe and main reader must share the same scheduling/recovery revision'); probeRevision = '[0,0]';
+    onProbe = () => fixture.exec('UPDATE unrelated_observation SET value=value+1');
+    const raced = readIdle(); assert.equal(raced.idle, false); assert.equal(raced.blocks.checkpointFactsChanged[0].reason, 'database_snapshot_changed'); onProbe = undefined;
     const activeFeed = await confirmIdleExecution(parked, async () => ({ ok: true, json: async () => ({ ok: true, lanes: [{ active: 1 }] }) })); assert.equal(activeFeed.idle, false);
     const emptyFeed = await confirmIdleExecution(parked, async () => ({ ok: true, json: async () => ({ ok: true, lanes: [{ active: 0 }] }) })); assert.equal(emptyFeed.idle, true);
-    fixture.prepare("INSERT INTO keyframe_image_qc VALUES('qc','queued')").run(); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM keyframe_image_qc');
-    fixture.prepare("INSERT INTO media_work_runs VALUES('media','running')").run(); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM media_work_runs');
-    fixture.prepare("INSERT INTO provider_account_leases VALUES('lease',?,?)").run(j.id,process.pid); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM provider_account_leases');
-    fixture.exec("INSERT INTO jimeng_takeover_attempts VALUES('unknown-task',1,'reserved')"); assert.equal(readIdleState(plan).idle, false); fixture.exec('DELETE FROM jimeng_takeover_attempts');
-    fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify({ ...state, recoveryIssues: { original: { ...state.recoveryIssues.original, nextCheckAt: '2099-01-01T00:00:00Z' } } })); assert.equal(readIdleState(plan).idle, false);
-    fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify({ ...state, videoPromptTransportRetry: { attempts: 1 } })); assert.equal(readIdleState(plan).idle, false);
+    fixture.prepare("INSERT INTO keyframe_image_qc VALUES('qc','queued')").run(); assert.equal(readIdle().idle, false); fixture.exec('DELETE FROM keyframe_image_qc');
+    fixture.prepare("INSERT INTO media_work_runs VALUES('media','running')").run(); assert.equal(readIdle().idle, false); fixture.exec('DELETE FROM media_work_runs');
+    fixture.prepare("INSERT INTO provider_account_leases VALUES('lease',?,?)").run(j.id,process.pid); assert.equal(readIdle().idle, false); fixture.exec('DELETE FROM provider_account_leases');
+    fixture.exec("INSERT INTO jimeng_takeover_attempts VALUES('unknown-task',1,'reserved')"); assert.equal(readIdle().idle, false); fixture.exec('DELETE FROM jimeng_takeover_attempts');
+    fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify({ ...state, recoveryIssues: { original: { ...state.recoveryIssues.original, nextCheckAt: '2099-01-01T00:00:00Z' } } })); assert.equal(readIdle().idle, false);
+    fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify({ ...state, videoPromptTransportRetry: { attempts: 1 } })); assert.equal(readIdle().idle, false);
     fixture.prepare('UPDATE episode_shot_pipelines SET state_json=?').run(JSON.stringify(state));
     fixture.prepare("INSERT INTO jobs VALUES('paid','failed','video','shot',?, '{}',100,'null','null','paid-task',?, ?,1)").run(c.scope_shot_id,j.created_at,j.finished_at);
     writeFileSync(join(tasks, 'paid.json'), JSON.stringify({ id: 'paid', jobId: 'paid', state: 'cancelled', submissionAttempt: { fixture: true } }));
-    const paid = readIdleState(plan); assert.equal(paid.idle, false); assert.equal(paid.blocks.shotPipelines.length, 1); assert.equal(paid.dormantShotPipelines.length, 0);
+    const paid = readIdle(); assert.equal(paid.idle, false); assert.equal(paid.blocks.shotPipelines.length, 1); assert.equal(paid.dormantShotPipelines.length, 0);
+    fixture.exec("DELETE FROM jobs WHERE id='paid'"); rmSync(join(tasks, 'paid.json'));
+    plan.backup = directory;
+    for (const missing of [false, true]) {
+      const asset = join(directory, `checkpoint-input-${missing}.txt`);
+      if (!missing) writeFileSync(asset, 'original-input');
+      const stat = missing ? null : statSync(asset);
+      probeFiles = [missing ? { path: asset, missing: true } : { path: asset, real: realpathSync(asset), size: stat.size, mtime: stat.mtimeMs,
+        ctime: stat.ctimeMs, ino: stat.ino, dev: stat.dev, mode: stat.mode, link: lstatSync(asset).isSymbolicLink(), sha256: digest(readFileSync(asset)) }];
+      const preflight = join(directory, `preflight-${missing}.json`); writeFileSync(preflight, JSON.stringify(snapshot(plan)));
+      let frozen, stopped = 0, resumed = 0;
+      await assert.rejects(withFinalStopFence(database, {
+        prepare: writer => { frozen = captureFencedBaseline(plan, preflight, writer, { readIdle });
+          writeFileSync(asset, missing ? 'newly-available-input' : 'modified-input'); },
+        check: writer => verifyFencedBaseline(plan, frozen, writer), stop: () => stopped++, exited: () => false, resume: () => resumed++,
+      }), /Checkpoint input files changed after qualification/);
+      assert.equal(stopped, 0); assert.equal(resumed, 1, 'a file-only input change must resume the original host');
+    }
   } finally {
     fixture.close(); assert.match(relative(resolve(tmpdir()), resolve(directory)), /^starforge-attention-idle-fixture-[^/\\]+$/u); rmSync(directory, { recursive: true, force: true });
   }

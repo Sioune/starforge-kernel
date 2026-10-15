@@ -5,6 +5,9 @@ import { DatabaseSync, backup } from 'node:sqlite';
 import { readFileSync, writeFileSync, readdirSync, existsSync, realpathSync, lstatSync, mkdirSync, copyFileSync } from 'node:fs';
 import { join, resolve, dirname, win32 } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { releaseSourceFingerprint } from './release-source-fingerprint.mjs';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
@@ -14,6 +17,168 @@ export function assertHelperHashes(plan, directory) {
 }
 const canonical = value => win32.normalize(value).replace(/[\\/]+$/u, '').toLowerCase();
 const activeFinalWriters = new WeakMap();
+const idleQualificationFiles = new WeakMap();
+function fileFact(path) {
+  const absolute = resolve(path);
+  try {
+    const link = fs.lstatSync(absolute), stat = fs.statSync(absolute);
+    assert(!stat.isFile() || stat.size <= 64 * 1024 * 1024, 'Qualification file is too large');
+    return { path: absolute, real: fs.realpathSync(absolute), size: stat.size, mtime: stat.mtimeMs, ctime: stat.ctimeMs,
+      ino: stat.ino, dev: stat.dev, mode: stat.mode, link: link.isSymbolicLink(), ...(stat.isFile() ? { sha256: digest(fs.readFileSync(absolute)) } : {}) };
+  } catch (error) {
+    if (error.code === 'ENOENT') return { path: absolute, missing: true };
+    throw error;
+  }
+}
+function sameFileFacts(facts) { return Array.isArray(facts) && facts.every(value => JSON.stringify(fileFact(value.path)) === JSON.stringify(value)); }
+function readerRevision(db) {
+  const names = db.prepare("SELECT name FROM sqlite_master WHERE name IN ('scheduling_input_revision','recovery_input_revision')").all();
+  if (names.length !== 2) return null;
+  return JSON.stringify([db.prepare('SELECT version FROM scheduling_input_revision WHERE id=1').get()?.version,
+    db.prepare('SELECT version FROM recovery_input_revision WHERE id=1').get()?.version]);
+}
+
+/** A cold probe imports the actual scheduling readers with a read-only db shim.
+ * Its only database transaction is BEGIN, never the application's initializer. */
+export async function checkpointReadOnlyProbe(database, source, ids) {
+  const started = Date.now(), directory = fs.mkdtempSync(join(tmpdir(), 'starforge-stop-reader-'));
+  const native = new DatabaseSync(database, { readOnly: true }); native.exec('PRAGMA query_only=ON; BEGIN');
+  let deniedOperations = 0;
+  const deny = () => { deniedOperations++; throw new Error('READ_ONLY_STOP_PROBE_REFUSED'); };
+  const statement = sql => {
+    try {
+    if (!/^\s*(?:SELECT|WITH)\b/iu.test(sql)) deny();
+    return new Proxy(native.prepare(sql), { get(target, key) {
+      if (key === 'run') return deny;
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? (...args) => {
+        try { return value.apply(target, args); } catch (error) { deniedOperations++; throw error; }
+      } : value;
+    } });
+    } catch (error) { deniedOperations++; throw error; }
+  };
+  const existingSchema = sql => {
+    const normalize = value => value.replace(/\bIF\s+NOT\s+EXISTS\s+/giu, '').replace(/\s+/gu, ' ').trim().replace(/;$/u, '');
+    const statements = sql.split(';').map(value => value.trim()).filter(Boolean);
+    assert(statements.length > 0);
+    for (const part of statements) {
+      const match = /^CREATE\s+(TABLE|INDEX)\s+IF\s+NOT\s+EXISTS\s+([A-Za-z0-9_]+)\b/iu.exec(part);
+      assert(match, 'No schema initialization or mutation in a stop probe');
+      const existing = native.prepare('SELECT sql FROM sqlite_master WHERE type=? AND name=?').get(match[1].toLowerCase(), match[2]);
+      assert(existing && normalize(existing.sql) === normalize(part), 'Only already identical schema declarations may be observed');
+    }
+  };
+  const readDb = new Proxy(native, { get(target, key) {
+    if (key === 'prepare') return statement;
+    if (key === 'exec') return sql => { try { return existingSchema(sql); } catch (error) { deniedOperations++; throw error; } };
+    if (['open', 'close', 'loadExtension', 'enableLoadExtension', 'createSession', 'applyChangeset'].includes(key)) return deny;
+    const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+  } });
+  const data = dirname(database), code = realpathSync(source), dbUrl = pathToFileURL(join(code, 'src/db.ts')).href;
+  const pipelineUrl = pathToFileURL(join(code, 'src/pipeline/episode-pipeline.ts')).href;
+  const { installBackgroundIsolation } = await import(pathToFileURL(join(code, 'scripts/background-isolation.mjs')).href);
+  const boundary = installBackgroundIsolation(directory);
+  const sqlite = globalThis[Symbol.for('starforge.background-isolation.sqlite')];
+  sqlite.DatabaseSync = class { constructor() { deny(); } }; sqlite.backup = deny;
+  // The production readers may read original asset files; no write, including
+  // a private write or writable descriptor, is permitted in this probe.
+  for (const name of ['writeFile', 'appendFile', 'mkdir', 'mkdtemp', 'rm', 'rmdir', 'unlink', 'rename', 'copyFile', 'cp', 'truncate',
+    'chmod', 'chown', 'utimes', 'lchmod', 'lchown', 'lutimes', 'link', 'symlink', 'createWriteStream', 'write', 'writev', 'ftruncate', 'fchmod', 'fchown', 'futimes']) {
+    if (typeof fs[name] === 'function') fs[name] = deny;
+    if (typeof fs[name + 'Sync'] === 'function') fs[name + 'Sync'] = deny;
+    if (typeof fs.promises[name] === 'function') fs.promises[name] = deny;
+  }
+  // Import-time directory declarations may only observe an existing directory.
+  // Never call the original mkdir, even for a recursive/no-op request.
+  fs.mkdirSync = (path, options) => { try { if (options?.recursive === true && fs.statSync(path).isDirectory()) return; deny(); }
+    catch (error) { deniedOperations++; throw error; } };
+  fs.promises.mkdir = async (path, options) => fs.mkdirSync(path, options);
+  for (const name of ['open', 'openSync']) {
+    const open = fs[name]; fs[name] = (path, flags, ...args) => { if (flags !== 'r' && flags !== 0) deny(); return open(path, flags, ...args); };
+  }
+  const open = fs.promises.open; fs.promises.open = async (path, flags, ...args) => {
+    if (flags !== 'r' && flags !== 0) deny(); const handle = await open(path, flags, ...args);
+    for (const name of ['appendFile', 'chmod', 'chown', 'truncate', 'utimes', 'write', 'writeFile', 'writev', 'createWriteStream']) handle[name] = deny;
+    return handle;
+  };
+  let collecting = false; const facts = new Map(), originalStat = fs.statSync,
+    originalLstat = fs.lstatSync, originalRealpath = fs.realpathSync, originalRead = fs.readFileSync;
+  const remember = path => {
+    if (!collecting || typeof path !== 'string') return;
+    const absolute = resolve(path); if (facts.has(absolute)) return;
+    try { const link = originalLstat(absolute), stat = originalStat(absolute);
+      if (stat.isFile() && stat.size > 64 * 1024 * 1024) deny();
+      facts.set(absolute, { path: absolute, real: originalRealpath(absolute), size: stat.size, mtime: stat.mtimeMs,
+        ctime: stat.ctimeMs, ino: stat.ino, dev: stat.dev, mode: stat.mode, link: link.isSymbolicLink(),
+        ...(stat.isFile() ? { sha256: digest(originalRead(absolute)) } : {}) });
+    } catch (error) { if (error.code !== 'ENOENT') throw error; facts.set(absolute, { path: absolute, missing: true }); }
+  };
+  for (const name of ['existsSync', 'statSync', 'lstatSync', 'realpathSync', 'readFileSync']) {
+    const read = fs[name]; fs[name] = (path, ...args) => {
+      try { remember(path); return read(path, ...args); } catch (error) { deniedOperations++; throw error; }
+    };
+  }
+  syncBuiltinESMExports();
+  const key = 'starforge.stop-reader.db'; globalThis[Symbol.for(key)] = readDb;
+  globalThis[Symbol.for('starforge.stop-reader.deny')] = deny;
+  const shim = `export const db=globalThis[Symbol.for(${JSON.stringify(key)})];
+    export const ROOT=${JSON.stringify(code)},DATA_DIR=${JSON.stringify(data)},ASSET_DIR=${JSON.stringify(join(data, 'assets'))},PROJECTS_DIR=${JSON.stringify(join(data, 'projects'))};
+    export const all=(sql,...params)=>db.prepare(sql).all(...params),get=(sql,...params)=>db.prepare(sql).get(...params);
+    export const toJson=JSON.stringify,fromJson=(text,fallback)=>{try{return text?JSON.parse(text):fallback}catch{return fallback}};
+    export const withReadContext=work=>work(),withRequestReads=work=>work(),requestMemo=(key,work)=>work();
+    export const databaseVersion=()=>"readonly",nowIso=()=>new Date().toISOString();
+    const deny=globalThis[Symbol.for("starforge.stop-reader.deny")];
+    export const run=deny,newId=deny,ensureProjectDirectories=deny,backfillProjectOwnership=deny,backfillJobsProjectOwnership=deny;
+    export const projectDataDir=id=>DATA_DIR+"/projects/"+id,projectAssetDir=id=>projectDataDir(id)+"/assets";`;
+  registerHooks({ load(url, context, next) {
+    if (url === dbUrl) return { format: 'module', source: shim, shortCircuit: true };
+    const loaded = next(url, context);
+    if (url === pipelineUrl) return { ...loaded, source: (typeof loaded.source === 'string' ? loaded.source : Buffer.from(loaded.source).toString('utf8')) + '\nexport { shotCheckpointSignature as __stopSignature,currentKeyframeRound as __stopRound,keyframeImageLimit as __stopLimit,shotFrontier as __stopFrontier };\n' };
+    return loaded;
+  } });
+  try {
+    const domain = await import(pathToFileURL(join(code, 'src/domain.ts')).href);
+    const pipeline = await import(pipelineUrl);
+    const { sceneRelation } = await import(pathToFileURL(join(code, 'src/shots/scene-continuity.ts')).href);
+    collecting = true;
+    const rows = [], pending = [...ids], seen = new Set();
+    for (const id of pending) {
+      if (seen.has(id)) continue; seen.add(id); assert(seen.size <= 64, 'Bounded dependency graph only');
+      const child = native.prepare('SELECT id,parent_pipeline_id,run_id,status,state_json,scope_shot_id FROM episode_shot_pipelines WHERE id=?').get(id);
+      const shot = child && domain.getShot(child.scope_shot_id);
+      if (!shot) { rows.push({ id, unknown: true }); continue; }
+      const relation = sceneRelation(shot.id);
+      const state = JSON.parse(child.state_json), saved = state.keyframeRounds?.[shot.id]?.at(-1), round = pipeline.__stopRound(state, shot.id);
+      const parent = native.prepare('SELECT * FROM episode_pipelines WHERE id=?').get(child.parent_pipeline_id);
+      rows.push({ id, signature: pipeline.__stopSignature(shot), shotId: shot.id, episodeId: shot.episodeId, ord: shot.ord,
+        ...(child.status === 'running' && parent ? { frontier: pipeline.__stopFrontier(parent, shot, state) } : {}),
+        selectedVideo: Boolean(domain.selectedAssets(shot.id, 'video')), relation: relation && {
+          mode: relation.mode, ready: relation.ready, previousShotId: relation.previousShotId, previousAssetId: relation.previousAssetId },
+        ...(saved && round ? { savedImageLimit: saved.imageLimit ?? 2, liveImageLimit: pipeline.__stopLimit(round) } : {}) });
+      if (child.status === 'running' && relation?.mode === 'continuous' && !relation.ready && relation.previousShotId) {
+        const prior = native.prepare('SELECT id FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND run_id=? AND scope_shot_id=?').get(child.parent_pipeline_id, child.run_id, relation.previousShotId);
+        if (prior) pending.push(prior.id);
+      }
+    }
+    collecting = false;
+    assert(Object.values(boundary.counts).every(value => value === 0), 'Read-only probe boundary must remain zero');
+    assert.equal(deniedOperations, 0, 'Caught read/write failures invalidate qualification');
+    return { rows, files: [...facts.values()], revision: readerRevision(native), elapsedMs: Date.now() - started, guards: { ...boundary.counts, deniedOperations } };
+  } finally { native.exec('ROLLBACK'); native.close(); }
+}
+
+function currentCheckpointFacts(plan, ids) {
+  if (!ids.length || !plan.previous) return undefined;
+  const environment = {};
+  for (const key of ['PATH', 'Path', 'SystemRoot', 'WINDIR', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP']) if (process.env[key]) environment[key] = process.env[key];
+  const observedSource = plan.current && existsSync(plan.current) ? realpathSync(plan.current) : plan.previous;
+  const result = spawnSync(process.execPath, [import.meta.filename, '--checkpoint-probe', plan.database, observedSource, JSON.stringify(ids)],
+    { encoding: 'utf8', windowsHide: true, timeout: 2500, maxBuffer: 1024 * 1024, env: environment });
+  if (result.status !== 0) return undefined;
+  const value = (() => { try { return JSON.parse(result.stdout); } catch { return null; } })();
+  return value && Array.isArray(value.rows) && value.rows.length <= 64 && ids.every(id => value.rows.filter(row => row.id === id && !row.unknown).length === 1)
+    && value.guards?.deniedOperations === 0 && Object.keys(value.guards).length >= 7
+    && Object.values(value.guards).every(count => count === 0) && sameFileFacts(value.files) ? value : undefined;
+}
 const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/u.test(value);
 export function validateBindings(plan) {
   assert.equal(plan.schema, 1); assert(sha(plan.revision) && sha(plan.baseRevision)); assert.notEqual(plan.revision, plan.baseRevision);
@@ -135,7 +300,11 @@ export function leaseOwnerAlive(pid, probe = value => process.kill(value, 0)) {
 function sealedAttentionShotStop(child, parent, job, evidence) {
   // These exact asset inventory outcomes await a decision. Other attention
   // codes can reopen automatically and need their own positive proof.
-  if (parent.stage !== 'prepare-assets' || parent.shot_scheduler_version !== 1
+  const proof = evidence.qualification;
+  if (!proof || proof.unknown || proof.id !== child.id || proof.shotId !== child.scope_shot_id || proof.episodeId !== child.episode_id
+    || proof.selectedVideo !== false || proof.signature !== child.blocked_input_signature
+    || parent.execution_mode !== 'keyframe-gated' || parent.run_scope !== 'production'
+    || parent.stage !== 'prepare-assets' || parent.shot_scheduler_version !== 1
     || child.status !== 'attention' || child.stage !== 'prepare-assets'
     || child.active_action !== 'asset-discovery' || child.discovery_purpose !== 'inventory'
     || !/^[a-f0-9]{64}$/u.test(child.blocked_input_signature ?? '')
@@ -177,7 +346,93 @@ function sealedAttentionShotStop(child, parent, job, evidence) {
       && created <= finished && finished <= Date.parse(job.created_at);
   });
 }
-export function dormantShotPipeline(child, parent, attachedJob, evidence) {
+function closedCheckpointDecision(child, parent, job, evidence) {
+  const state = parse(child.qualification_state_json), proof = evidence.qualification;
+  if (parent.execution_mode !== 'keyframe-gated' || parent.run_scope !== 'production' || parent.shot_scheduler_version !== 1
+    || child.status !== 'attention' || !state || !proof || proof.unknown || proof.selectedVideo !== false
+    || proof.id !== child.id || proof.shotId !== child.scope_shot_id || proof.episodeId !== child.episode_id
+    || proof.signature !== child.blocked_input_signature || !/^[a-f0-9]{64}$/u.test(proof.signature ?? '')
+    || state.activeRecoveryKey || state.independentAssetPreparation || state.assetRepair || state.keyframeRemediationJob
+    || state.videoPromptTransportRetry || state.assetDiscoveryScopeRepair || state.episodeCancellation || state.manualShotHold) return false;
+  const key = `${child.stage}:${child.scope_shot_id}:blocked`, issues = state.recoveryIssues;
+  const current = issues && !Array.isArray(issues) && issues[key];
+  const checkpointTimes = [parent.started_at, child.created_at, child.updated_at, parent.updated_at];
+  if (checkpointTimes.some(value => typeof value !== 'string' || !Number.isFinite(Date.parse(value)))
+    || checkpointTimes.some((value, index) => index > 0 && Date.parse(value) < Date.parse(checkpointTimes[index - 1]))) return false;
+  if (!current || current.key !== key || current.runId !== child.run_id || current.code !== child.error_code
+    || current.status !== 'needs_decision' || current.nextCheckAt != null || current.inputVersion !== proof.signature
+    || !Number.isFinite(Date.parse(current.updatedAt)) || Date.parse(current.updatedAt) > Date.parse(child.updated_at)) return false;
+  for (const [name, issue] of Object.entries(issues)) {
+    if (!issue || typeof issue !== 'object' || Array.isArray(issue)) return false;
+    if (name === key || issue.status === 'resolved') continue;
+    // This exact old malformed-inventory timer cannot dispatch: it is not the
+    // active recovery and its own finite output-repair chain is already exhausted.
+    const repair = state.assetDiscovery?.outputRepair;
+    if (child.error_code !== 'ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED' || name !== `${child.stage}:asset-discovery:${child.scope_shot_id}`
+      || issue.key !== name || issue.runId !== child.run_id || issue.code !== 'ASSET_DISCOVERY_INVALID' || issue.status !== 'waiting_provider'
+      || issue.inputVersion !== state.assetDiscovery?.input?.inputSignature || !Number.isFinite(Date.parse(issue.updatedAt))
+      || !Number.isFinite(Date.parse(issue.nextCheckAt)) || Date.parse(issue.nextCheckAt) > Date.parse(current.updatedAt)
+      || Date.parse(issue.updatedAt) >= Date.parse(current.updatedAt) || repair?.attempt !== 3) return false;
+  }
+  const failures = state.assetPreparationFailures ?? {};
+  if (Array.isArray(failures) || typeof failures !== 'object') return false;
+  for (const [id, failure] of Object.entries(failures)) {
+    if (!failure || typeof failure !== 'object' || Array.isArray(failure)) return false;
+    if (Number.isFinite(Date.parse(failure.recoveredAt)) && failure.result === 'approved-asset-present'
+      && Date.parse(failure.recoveredAt) >= Date.parse(failure.failedAt) && Date.parse(failure.recoveredAt) <= Date.parse(child.updated_at)) continue;
+    if (child.error_code !== 'ASSET_BRIEF_REVIEW_FAILED' || id !== state.activeTargetId || failure.code !== child.error_code
+      || failure.action !== 'asset-brief' || failure.jobId !== child.active_job_id
+      || !/^[a-f0-9]{64}$/u.test(failure.inputVersion ?? '') || !Number.isFinite(Date.parse(failure.failedAt))
+      || Date.parse(failure.failedAt) > Date.parse(child.updated_at)) return false;
+  }
+  if (child.error_code === 'KEYFRAME_IMAGE_ROUND_EXHAUSTED') return child.stage === 'generate-keyframes'
+    && !child.active_job_id && !state.activeAction && Number.isSafeInteger(proof.savedImageLimit)
+    && Number.isSafeInteger(proof.liveImageLimit) && proof.liveImageLimit > 0 && proof.savedImageLimit >= proof.liveImageLimit;
+  if (!job || job.id !== child.active_job_id || job.status !== 'succeeded' || job.capability !== 'text' || job.cost_micros !== 0
+    || ![null, ''].includes(job.remote_task_id) || parse(job.output_json)?.kind !== 'text') return false;
+  const owner = parse(job.input_json)?.options?.pipelineOwner;
+  if (owner?.pipelineId !== parent.id || owner.runId !== child.run_id || owner.shotNodeId !== child.id
+    || state.blockedJobReceipt?.jobId !== job.id
+    || state.blockedJobReceipt.signature !== digest(JSON.stringify([job.status, job.finished_at, parse(job.output_json), parse(job.error_json)]))) return false;
+  const times = [parent.started_at, child.created_at, job.created_at, job.finished_at, child.updated_at, parent.updated_at];
+  if (times.some(value => typeof value !== 'string' || !Number.isFinite(Date.parse(value)))
+    || times.some((value, index) => index > 0 && Date.parse(value) < Date.parse(times[index - 1]))) return false;
+  if (child.error_code === 'ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED') {
+    const pending = state.assetDiscovery, repair = pending?.outputRepair;
+    return child.stage === 'generate-keyframes' && parent.stage === child.stage && state.activeAction === 'asset-discovery'
+      && job.target_type === 'shot' && job.target_id === child.scope_shot_id && pending?.input?.shotId === child.scope_shot_id
+      && pending.input.purpose === 'inventory' && !pending.proposal && !pending.appearance && !pending.reconciliation && !pending.input.formal
+      && repair?.attempt === 3 && repair.inputSignature === pending.input.inputSignature && repair.sourceJobId === job.id;
+  }
+  if (child.error_code !== 'ASSET_BRIEF_REVIEW_FAILED' || child.stage !== 'prepare-assets' || parent.stage !== child.stage || state.activeAction !== 'asset-brief'
+    || state.assetDiscovery || job.target_type !== 'asset-item' || job.target_id !== state.activeTargetId || !failures[state.activeTargetId]) return false;
+  const attempt = state.retryAttempts?.[`prepare-assets:asset-brief:${state.activeTargetId}`];
+  return attempt?.attempts === 3 && attempt.code === child.error_code && attempt.targetId === state.activeTargetId;
+}
+function blockedCheckpointDependency(child, parent, evidence, visited) {
+  const state = parse(child.qualification_state_json), proof = evidence.qualification;
+  if (parent.execution_mode !== 'keyframe-gated' || parent.run_scope !== 'production' || parent.shot_scheduler_version !== 1
+    || child.status !== 'running' || child.stage !== 'generate-keyframes' || child.active_job_id || child.error_code
+    || !state || state.activeAction || state.activeRecoveryKey || state.assetDiscovery || state.independentAssetPreparation
+    || state.assetRepair || state.assetDiscoveryScopeRepair || state.keyframeRemediationJob || state.videoPromptTransportRetry || state.episodeCancellation || state.manualShotHold
+    || !proof || proof.id !== child.id || proof.shotId !== child.scope_shot_id || proof.episodeId !== child.episode_id
+    || proof.selectedVideo !== false || proof.frontier !== 'generate-keyframes' || proof.relation?.mode !== 'continuous' || proof.relation.ready !== false || !proof.relation.previousShotId
+    || state.dependencyWait && state.dependencyWait.shotId !== proof.relation.previousShotId
+    || typeof (state.recoveryIssues ?? {}) !== 'object' || Array.isArray(state.recoveryIssues)
+    || Object.values(state.recoveryIssues ?? {}).some(issue => !issue || issue.status !== 'resolved')
+    || typeof (state.assetPreparationFailures ?? {}) !== 'object' || Array.isArray(state.assetPreparationFailures)
+    || Object.values(state.assetPreparationFailures ?? {}).some(failure => !failure || failure.result !== 'approved-asset-present'
+      || !Number.isFinite(Date.parse(failure.recoveredAt)) || Date.parse(failure.recoveredAt) < Date.parse(failure.failedAt)
+      || Date.parse(failure.recoveredAt) > Date.parse(child.updated_at))) return false;
+  const entries = evidence.dependencyNodes?.filter(node => node.child.scope_shot_id === proof.relation.previousShotId);
+  if (entries?.length !== 1) return false;
+  const prior = entries[0], priorProof = prior.evidence.qualification;
+  if (prior.child.parent_pipeline_id !== parent.id || prior.child.run_id !== child.run_id || prior.child.episode_id !== child.episode_id
+    || !priorProof || !Number.isFinite(proof.ord) || !Number.isFinite(priorProof.ord) || priorProof.ord >= proof.ord) return false;
+  return Boolean(dormantShotPipeline(prior.child, prior.parent, prior.job, prior.evidence, visited));
+}
+export function dormantShotPipeline(child, parent, attachedJob, evidence, visited = new Set()) {
+  if (visited.has(child?.id)) return false; visited = new Set(visited).add(child?.id);
   const known = value => typeof value === 'string' && value.length > 0;
   const emptyJob = value => value === null || value === '';
   if (!child || !parent || ![child.id, child.parent_pipeline_id, child.episode_id, child.run_id, child.scope_shot_id, parent.id, parent.episode_id, parent.run_id].every(known)
@@ -192,7 +447,8 @@ export function dormantShotPipeline(child, parent, attachedJob, evidence) {
     if (!Number.isFinite(finished) || finished > parentUpdated || Number.isFinite(parentStarted) && finished < parentStarted) return false;
   }
   const sameRun = child.run_id === parent.run_id;
-  if (parent.status === 'attention' && (!sameRun || !sealedAttentionShotStop(child, parent, attachedJob, evidence))) return false;
+  if (parent.status === 'attention' && (!sameRun || !(sealedAttentionShotStop(child, parent, attachedJob, evidence)
+    || closedCheckpointDecision(child, parent, attachedJob, evidence) || blockedCheckpointDependency(child, parent, evidence, visited)))) return false;
   if (!sameRun && (!['completed', 'cancelled'].includes(parent.status) || !Number.isFinite(parentStarted) || childUpdated >= parentStarted || parentStarted > parentUpdated)) return false;
   if (parent.status === 'waiting-upload' && (!sameRun || parent.stage !== 'await-upscale')) return false;
   if (parent.status === 'completed' && parent.stage !== 'completed') return false;
@@ -286,8 +542,10 @@ function openRead(plan) {
   const db = new DatabaseSync(plan.database, { readOnly: true }); db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=2000; BEGIN'); return db;
 }
 const parse = value => { try { return JSON.parse(value); } catch { return null; } };
-export function readIdleState(plan) {
+export function readIdleState(plan, { readCheckpoints = currentCheckpointFacts } = {}) {
   const db = openRead(plan);
+  const dataVersion = db.prepare('PRAGMA data_version').get().data_version;
+  let qualifiedResult;
   try {
     const tables = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row => row.name));
     const statuses = (table, values) => tables.has(table) ? db.prepare(`SELECT id FROM "${table}" WHERE status IN (${values.map(() => '?').join(',')})`).all(...values).map(row => row.id) : [];
@@ -334,8 +592,13 @@ export function readIdleState(plan) {
     }
     const leases = db.prepare('SELECT id,task_id,process_id FROM provider_account_leases').all().filter(row => leaseOwnerAlive(row.process_id));
     const browserOwners = db.prepare("SELECT task_id,slot,status FROM jimeng_takeover_attempts WHERE status IN ('reserved','running')").all();
-    const parents = new Map(db.prepare("SELECT id,episode_id,run_id,status,stage,active_job_id,started_at,finished_at,updated_at,json_extract(state_json,'$.shotSchedulerVersion') shot_scheduler_version FROM episode_pipelines").all().map(row => [row.id, row]));
-    const childRows = db.prepare(`SELECT c.id,c.parent_pipeline_id,c.episode_id,c.run_id,c.scope_shot_id,c.status,c.stage,c.active_job_id,c.created_at,c.updated_at,
+    const parentColumns = new Set(db.prepare('PRAGMA table_info(episode_pipelines)').all().map(row => row.name));
+    const parents = new Map(db.prepare(`SELECT id,episode_id,run_id,status,stage,active_job_id,started_at,finished_at,updated_at,
+      json_extract(state_json,'$.shotSchedulerVersion') shot_scheduler_version,
+      ${parentColumns.has('config_json') ? "json_extract(config_json,'$.executionMode')" : 'NULL'} execution_mode,
+      ${parentColumns.has('config_json') ? "json_extract(config_json,'$.runScope')" : 'NULL'} run_scope FROM episode_pipelines`).all().map(row => [row.id, row]));
+    const childProjection = `SELECT c.id,c.parent_pipeline_id,c.episode_id,c.run_id,c.scope_shot_id,c.status,c.stage,c.active_job_id,c.created_at,c.updated_at,
+      c.state_json qualification_state_json,
       json_extract(c.error_json,'$.code') error_code,json_extract(c.state_json,'$.activeAction') active_action,
       json_extract(c.state_json,'$.assetDiscovery.input.purpose') discovery_purpose,
       json_type(c.state_json,'$.assetDiscovery.proposal') discovery_proposal_type,
@@ -355,21 +618,41 @@ export function readIdleState(plan) {
         WHERE json_extract(r.value,'$.status')='needs_decision' AND json_extract(r.value,'$.nextCheckAt') IS NULL
           AND json_extract(r.value,'$.runId')=c.run_id AND json_extract(r.value,'$.code')=json_extract(c.error_json,'$.code')
           AND json_extract(r.value,'$.inputVersion')=json_extract(c.state_json,'$.blockedInputSignature')) sealed_decision_count
-      FROM episode_shot_pipelines c WHERE c.status='running' OR (c.active_job_id IS NOT NULL AND c.active_job_id<>'')`).all();
+      FROM episode_shot_pipelines c`;
+    const childRows = db.prepare(childProjection + " WHERE c.status='running' OR (c.active_job_id IS NOT NULL AND c.active_job_id<>'')").all();
+    const needsQualification = childRows.filter(child => {
+      const parent = parents.get(child.parent_pipeline_id);
+      return parent?.status === 'attention' && parent.execution_mode === 'keyframe-gated' && parent.run_scope === 'production'
+        && (child.status === 'running' && child.stage === 'generate-keyframes' && !child.active_job_id
+          || ['ASSET_DISCOVERY_FAILED', 'ASSET_DISCOVERY_STORY_CONFLICT', 'ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED', 'ASSET_BRIEF_REVIEW_FAILED'].includes(child.error_code));
+    });
+    const probe = readCheckpoints(plan, needsQualification.map(child => child.id));
+    const current = probe?.revision && probe.revision === readerRevision(db) ? probe : undefined;
+    const graphRows = new Map(childRows.map(child => [child.id, child]));
+    for (const row of current?.rows ?? []) if (!graphRows.has(row.id)) {
+      const child = db.prepare(childProjection + ' WHERE c.id=?').get(row.id); if (child) graphRows.set(row.id, child);
+    }
     const shotPipelines = [], dormantShotPipelines = [];
-    for (const child of childRows) {
+    const dependencyNodes = [];
+    const evidenceFor = child => {
       const associated = job => { const owner = jobOwners.get(job.id);
         return job.id === child.active_job_id || job.target_type === 'shot' && job.target_id === child.scope_shot_id
           || owner?.shotNodeId === child.id;
       };
       const associatedJobs = [...allJobs.values()].filter(associated), relatedIds = new Set(associatedJobs.map(job => job.id));
-      const reason = dormantShotPipeline(child, parents.get(child.parent_pipeline_id), receiptFor(child.active_job_id), {
+      return {
         jobs: associatedJobs.filter(job => !['succeeded', 'failed', 'cancelled'].includes(job.status)),
         leases: leases.filter(row => relatedIds.has(row.task_id) || !allJobs.has(row.task_id)),
         browserOwners: browserOwners.filter(row => relatedIds.has(row.task_id) || !allJobs.has(row.task_id)),
         taskPackages: packageEvidence.filter(row => row.blocking && (!row.linked || relatedIds.has(row.linked.id))),
         attentionReceipts: [child.appearance_proposal_job_id, child.mounted_audit_job_id].filter(id => id !== null && id !== undefined).map(receiptFor),
-      });
+        qualification: current?.rows.find(row => row.id === child.id), dependencyNodes,
+      };
+    };
+    for (const child of graphRows.values()) dependencyNodes.push({ child, parent: parents.get(child.parent_pipeline_id),
+      job: receiptFor(child.active_job_id), evidence: evidenceFor(child) });
+    for (const child of childRows) {
+      const reason = dormantShotPipeline(child, parents.get(child.parent_pipeline_id), receiptFor(child.active_job_id), evidenceFor(child));
       if (reason) dormantShotPipelines.push({ id: child.id, parentPipelineId: child.parent_pipeline_id, runId: child.run_id, status: child.status,
         parentStatus: parents.get(child.parent_pipeline_id).status, reason, executionFeedConfirmed: false });
       else shotPipelines.push({ id: child.id });
@@ -384,10 +667,25 @@ export function readIdleState(plan) {
       shotPipelines,
       imageQc: tables.has('keyframe_image_qc') ? db.prepare("SELECT asset_id FROM keyframe_image_qc WHERE status IN ('queued','running')").all() : [],
     };
-    return { at: new Date().toISOString(), baseRevision: plan.baseRevision, previous: plan.previous,
+    qualifiedResult = { at: new Date().toISOString(), baseRevision: plan.baseRevision, previous: plan.previous,
       idle: Object.values(blocks).every(rows => rows.length === 0), blocks, dormantJobs, dormantShotPipelines,
       dormantText: textRows.filter(row => expiredUnownedText(row)).map(row => ({ id: row.id, reason: 'unowned original deadlines already expired; never executed or rewritten' })) };
-  } finally { db.exec('ROLLBACK'); db.close(); }
+    if (current) {
+      if (!sameFileFacts(current.files)) { qualifiedResult.idle = false; blocks.checkpointFactsChanged = [{ reason: 'checkpoint_files_changed' }]; }
+      else idleQualificationFiles.set(qualifiedResult, current.files);
+    }
+    return qualifiedResult;
+  } finally {
+    db.exec('ROLLBACK');
+    // data_version must be checked after releasing the read snapshot. A probe
+    // from another committed view must never qualify rows from this one.
+    if (qualifiedResult && idleQualificationFiles.has(qualifiedResult)
+      && db.prepare('PRAGMA data_version').get().data_version !== dataVersion) {
+      qualifiedResult.idle = false; qualifiedResult.blocks.checkpointFactsChanged = [{ reason: 'database_snapshot_changed' }];
+      idleQualificationFiles.delete(qualifiedResult);
+    }
+    db.close();
+  }
 }
 export async function confirmIdleExecution(state, readFeed) {
   const result = { ...state, blocks: { ...state.blocks }, idle: false };
@@ -553,6 +851,7 @@ export function verifyFencedBaseline(plan, baseline, writer) {
   // bytes and OS ownership fresh instead of rereading all historical payloads.
   for (const lease of Object.values(baseline.value.leases)) assert.equal(leaseOwnerAlive(lease.pid), false, 'Original lease now has a live or unknown owner');
   assert.deepEqual(taskHashes(plan), baseline.value.tasks, 'Original browser task bytes changed');
+  assert(sameFileFacts(context.qualificationFiles ?? []), 'Checkpoint input files changed after qualification');
   assert.equal(digest(readFileSync(baseline.file)), baseline.sha256, 'Fenced snapshot evidence changed');
 }
 export function captureFencedBaseline(plan, preflightFile, writer, { readIdle = readIdleState, takeSnapshot = snapshot, write = writeFileSync } = {}) {
@@ -565,7 +864,10 @@ export function captureFencedBaseline(plan, preflightFile, writer, { readIdle = 
   assert(!existsSync(file), 'Never replay a frozen snapshot');
   assert.equal(JSON.parse(original).integrity, 'ok', 'Original preflight integrity proof required');
   const initialTasks = taskHashes(plan);
-  assert.equal(readIdle(plan).idle, true, 'New work before fenced baseline');
+  const idle = readIdle(plan);
+  assert.equal(idle.idle, true, 'New work before fenced baseline');
+  context.qualificationFiles = idleQualificationFiles.get(idle) ?? [];
+  assert(sameFileFacts(context.qualificationFiles), 'Checkpoint input files changed before fenced baseline');
   context.dbIdle = true; context.dbIdleAt = Date.now();
   assert.deepEqual(taskHashes(plan), initialTasks, 'Original browser task bytes changed');
   const value = takeSnapshot(plan);
@@ -687,7 +989,15 @@ async function command(plan, mode, file) {
   } else throw new Error('Unknown release guard mode');
   return { passed: true, mode };
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href && process.argv[2] === '--checkpoint-probe') {
+  try {
+    const result = await checkpointReadOnlyProbe(process.argv[3], process.argv[4], JSON.parse(process.argv[5]));
+    process.stdout.write(JSON.stringify(result));
+  } catch (error) { process.stdout.write(JSON.stringify({ unknown: true, name: error.name, code: error.code,
+    missingExport: /does not provide an export named '([A-Za-z0-9_]+)'/u.exec(String(error.message))?.[1],
+    missingTable: /no such table: ([A-Za-z0-9_]+)/u.exec(String(error.message))?.[1],
+    frames: String(error.stack).split('\n').slice(1, 5).map(line => line.match(/(?:src|scripts)\/[^ )]+/u)?.[0]).filter(Boolean) })); process.exitCode = 1; }
+} else if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const [mode, planFile, file] = process.argv.slice(2); const plan = validateBindings(JSON.parse(readFileSync(planFile, 'utf8')));
   try { assertHelperHashes(plan, import.meta.dirname); console.log(JSON.stringify(await command(plan, mode, file))); } catch (error) {
     if (error.verifiedApiExit) console.log(JSON.stringify({ stopped: true, verifiedApiExited: true, receiptPersisted: false, needsSafeRecovery: true, ...error.verifiedApiExit }));

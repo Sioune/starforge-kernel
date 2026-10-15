@@ -79,6 +79,7 @@ run(process.execPath, [
   "scripts/service-supervisor.test.mjs",
   "scripts/background-launch.test.mjs",
   "scripts/performance-release-guard.test.mjs",
+  "scripts/checkpoint-stop-probe.test.mjs",
   "scripts/final-api-stop.test.mjs",
   "scripts/publish-performance-release.test.mjs",
   "scripts/background-isolation.test.mjs",
