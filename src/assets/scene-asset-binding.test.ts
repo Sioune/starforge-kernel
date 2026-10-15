@@ -65,8 +65,8 @@ function fixture(kind: "location" | "character" | "prop" = "location") {
   const report = { decision: "mount", reason: "复用邻镜已挂载实体", entities: [{ kind, name: mention, quote: current, visual: "沿用原资产", reason: "本镜明确可见" }], corrections: [], bindings };
   return { drama, episode, previous, shot, items, input, bindings, report, first, current, name, mention, kind };
 }
-function receipt(f: ReturnType<typeof fixture>, approved = true) {
-  const request = sceneBindingAuditRequest(f.input.scene!, f.bindings);
+function receipt(f: ReturnType<typeof fixture>, approved = true, version: 1 | 2 = 2) {
+  const request = sceneBindingAuditRequest(f.input.scene!, f.bindings, version);
   const created = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local", request });
   assert.ok(created.ok);
   const audit = { approved, reason: approved ? "两镜位置及关系一致" : "存在不同实体可能", checks: f.bindings.map(b => ({ kind: b.kind, mention: b.mention,
@@ -78,6 +78,20 @@ function plan(f: ReturnType<typeof fixture>, jobId: string) {
   const result = assetDiscoveryPlan(f.input, parseAssetDiscovery(toJson(f.report), f.input), jobId);
   assert.ok(result.ok, !result.ok ? result.message : ""); return result.plan;
 }
+
+test("复合固定陈设仅核验本镜可见部分，不要求整套同时入镜，仍保留实体/版本/剧情硬限制", () => {
+  const f=fixture("prop"),current=sceneBindingAuditRequest(f.input.scene!,f.bindings),legacy=sceneBindingAuditRequest(f.input.scene!,f.bindings,1);
+  assert.equal(current.options?.sceneBindingAuditVersion,2);assert.equal(legacy.options?.sceneBindingAuditVersion,undefined);
+  assert.match(current.prompt,/不要求整套参考资产全部组件同时入镜/);
+  assert.match(current.prompt,/未提及的其他组件不认定为本镜已出现/);
+  assert.match(current.prompt,/明确移除、交换、毁坏、不同版本或 distinctFrom 仍应否决/);
+  assert.doesNotMatch(legacy.prompt,/复合道具参考资产可以局部使用/);
+});
+test("新审核规则保留原 v1 成功绑定回执，不能因升级使历史同场景引用失效",()=>{
+  const f=fixture("prop"),jobId=receipt(f,true,1);
+  applyEpisodeMounting(plan(f,jobId));
+  assert(listShotAssetRefs(f.shot.id).some(ref=>ref.itemId===f.items[0]!.id));
+});
 
 test("同场景短称以逐字来源和稳定 ID 提案；两个严格 schema 都有效，未复核不挂载", () => {
   const f = fixture(); assert.deepEqual(codexOutputSchemaIssues(assetDiscoveryRequest(f.input).options?.codexOutputSchema), []);

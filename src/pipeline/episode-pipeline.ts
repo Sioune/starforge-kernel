@@ -16,6 +16,7 @@ import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../e
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
 import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resume-scope.ts";
 import { getProfile } from "../providers/registry.ts";
+import type { WorkerRequest } from "../providers/types.ts";
 import { getJimengBrowserTask, normalizeJimengBrowserModel, repairJimengUploadPreparation, repairJimengSubmissionPreparation } from "../providers/adapters/jimeng-browser.ts";
 import { JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION, canRepairJimengUploadPreparation, canRepairJimengSubmissionPreparation, isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { existingVideoJob as findExistingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
@@ -639,6 +640,16 @@ function checkpointJobReceipt(jobId: string | null) {
   ])).digest("hex") };
 }
 
+function legacyCompositeBindingRecheck(pending: PipelineState["assetDiscovery"], request: WorkerRequest, raw: string): boolean {
+  if (!pending?.proposal?.bindings?.some(binding => binding.kind === "prop" && /[与及和、]/u.test(binding.mention))
+    || !pending.input.scene || pending.reconciliation || pending.appearance
+    || request.options?.taskRole !== "scene-asset-binding-audit" || Number(request.options.sceneBindingAuditVersion ?? 1) >= 2) return false;
+  try {
+    return request.prompt === sceneBindingAuditRequest(pending.input.scene, pending.proposal.bindings, 1).prompt
+      && !parseSceneBindingAudit(raw, pending.input.scene, pending.proposal.bindings).approved;
+  } catch { return false; }
+}
+
 function returnedOwnedTextReceipt(child: PipelineRow, parent: PipelineRow): boolean {
   if (child.status !== "attention" || pipelineLaneById.has(child.id) || !child.scope_shot_id) return false;
   const code = fromJson<{ code?: string }>(child.error_json, {}).code;
@@ -649,9 +660,12 @@ function returnedOwnedTextReceipt(child: PipelineRow, parent: PipelineRow): bool
   if (!receipt || job?.status !== "succeeded" || job.capability !== "text" || job.output?.kind !== "text"
     || job.targetType !== "shot" || job.targetId !== child.scope_shot_id
     || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id) return false;
-  const changed = state.blockedJobReceipt ? state.blockedJobReceipt.jobId === receipt.jobId
+  const policyRecheck = code === "ASSET_DISCOVERY_DECISION" && !state.manualShotHold && !state.episodeCancellation
+    && pipelineConfig(parent).runScope === "production"
+    && legacyCompositeBindingRecheck(state.assetDiscovery, receipt.execution.request, job.output.text ?? "");
+  const changed = policyRecheck || (state.blockedJobReceipt ? state.blockedJobReceipt.jobId === receipt.jobId
     && state.blockedJobReceipt.signature !== receipt.signature
-    : Boolean(job.finishedAt && Date.parse(job.finishedAt) > Date.parse(child.updated_at));
+    : Boolean(job.finishedAt && Date.parse(job.finishedAt) > Date.parse(child.updated_at)));
   if (!changed) return false;
   if (state.assetDiscovery) {
     const input = state.assetDiscovery.input;
@@ -3119,7 +3133,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       ? formalCorrectionAuditRequest(pending.input.formal!, pending.proposal.corrections!)
       : needsMountedEvidenceAudit(pending.input, pending.proposal) && !pending.mountedAuditJobId
         ? mountedEvidenceAuditRequest(pending.input, pending.proposal)
-      : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!)
+      : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!, receiptRequest.options?.sceneBindingAuditVersion === 2 ? 2 : 1)
     : assetDiscoveryRequest(pending.input, receiptRequest.options?.assetDiscoveryPolicyVersion === 4 ? 4 : receiptRequest.options?.assetDiscoveryPolicyVersion === 3 ? 3
       : receiptRequest.options?.assetDiscoveryPolicyVersion === 2 ? 2 : 1);
   if (execution.job.capability !== "text" || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id
@@ -3129,6 +3143,18 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       : receiptRequest.prompt !== expectedRequest.prompt)
     || toJson(execution.request.referenceImages ?? []) !== toJson(expectedRequest.referenceImages ?? []))
     throw new PipelineApiError("ASSET_DISCOVERY_RECEIPT_MISMATCH", "资产分析回执与本镜原请求不匹配；保留检查点，不套用其他任务结果", false);
+  if (!state.manualShotHold && legacyCompositeBindingRecheck(pending, receiptRequest,
+    execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "")) {
+    const created = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: execution.job.profileId,
+      request: sceneBindingAuditRequest(pending.input.scene!, pending.proposal!.bindings!), retryOfJobId: execution.job.id,
+      idempotencyKey: `scene-binding-partial-reference-v2:${row.run_id}:${execution.job.id}` });
+    if (!created.ok) throw new PipelineApiError(created.error.code, created.error.message);
+    updatePipeline(row, { activeJobId: created.job.id, error: null, state: { ...state, activeRecoveryKey: undefined },
+      message: `${shot.code} 按固定陈设/复合参考的可见部分重新独立核验；旧否决保留，不批准资产、不重复生图` });
+    recordAutomationEvent({ episodeId: row.episode_id, runId: row.run_id, targetId: shot.id, kind: "recovery",
+      detail: {action:"scene-binding-partial-reference-review",originalJobId:execution.job.id,jobId:created.job.id,policyVersion:2,budget:"unchanged"} });
+    return;
+  }
   if (pending.proposal && expectedRequest.options?.taskRole === "mounted-asset-evidence-audit"
     && Number(execution.request.options?.mountedEvidenceAuditVersion ?? 1) < (pending.input.scene ? 3 : 2)) {
     let legacyApproved = false;
