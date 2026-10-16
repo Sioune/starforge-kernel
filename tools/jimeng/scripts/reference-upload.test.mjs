@@ -1,7 +1,49 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch } from './reference-upload.mjs';
+import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel } from './reference-upload.mjs';
+
+test('悬浮层拦截并引发布局移动时仍打开唯一素材面板，保留14张原图且不点击生成', { timeout: 30000 }, async () => {
+  const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  try {
+    const page = await browser.newPage();
+    await page.setContent(`<style>
+      #active { position:relative; width:420px; height:160px; }
+      .expand-entry-current { position:absolute; left:8px; top:8px; width:48px; height:64px; }
+      .reference-group-hover-trigger-current { position:absolute; inset:0; z-index:10; }
+      #active:hover .expand-entry-current { transform:translateX(40px); transition:transform .1s; }
+      </style>
+      <div hidden data-content-generator-references="true"><div class="expand-entry-history" onclick="historical++">旧入口</div></div>
+      <div data-content-generator-references="true" id="active">
+        <div class="expand-entry-current" onclick="openPanel()">展开素材</div>
+        <div class="reference-group-hover-trigger-current"></div>
+      </div><button onclick="payments++">生成</button>
+      <script>
+      window.payments=0; window.historical=0; window.expansions=0;
+      window.refs=Array.from({length:14},(_,i)=>'reference-'+i);
+      function openPanel(){
+        expansions++;
+        const root=document.querySelector('#active');
+        root.innerHTML='<button aria-label="收起素材面板">收起</button>';
+        for(const name of refs){
+          const card=document.createElement('div');card.className='reference-item-current';
+          const image=document.createElement('img');image.alt=name;
+          image.src='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>');
+          card.append(image);root.append(card);
+        }
+      }</script>`);
+    // Reproduce the original pointer interception, without spending five seconds.
+    await assert.rejects(page.locator('#active [class*="expand-entry-"]').click({ timeout: 300 }), /intercepts pointer events/);
+    await expandReferencePanel(page);
+    assert.deepEqual((await readVisibleReferenceSnapshot(page)).map(r => r.alt), Array.from({ length: 14 }, (_, i) => `reference-${i}`));
+    await expandReferencePanel(page);
+    assert.deepEqual(await page.evaluate(() => ({ payments, historical, expansions, count: refs.length })),
+      { payments: 0, historical: 0, expansions: 1, count: 14 });
+    await page.setContent('<div data-content-generator-references="true"><div class="expand-entry-one">1</div><div class="expand-entry-two">2</div></div>');
+    await assert.rejects(expandReferencePanel(page), /EXPAND_UNCERTAIN/);
+  } finally { await browser.close(); }
+});
 
 test('当前附件卡换CSS哈希仍读全数并清理；7张含重复卡不能误报0，也不读取其他编辑器与预览', {timeout:90000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');

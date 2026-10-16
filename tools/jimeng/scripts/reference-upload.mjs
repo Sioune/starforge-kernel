@@ -24,10 +24,24 @@ export async function expandReferencePanel(page, { isCurrent = async () => true 
     await trigger.click({ timeout: 5000 });
   }
   expand = scope.locator('[class*="expand-entry-"]');
+  if (await expand.count() > 1) throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 完整素材面板入口不唯一');
   await expand.waitFor({ state: 'visible', timeout: 5000 });
   if (await expand.count() !== 1) throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 完整素材面板入口不唯一');
   await check();
-  await expand.click({ timeout: 5000 });
+  // Moving the pointer to this card can collapse/reflow the stacked group.
+  // Its own hover trigger then intercepts the click, so actionability retries
+  // keep moving it again. Activate only this uniquely scoped, visible panel
+  // control through its ordinary DOM click; never force a pointer through an
+  // overlay or invoke private React callbacks. Verify the actual panel below.
+  const activated = await expand.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    if (!element.isConnected || !rect.width || !rect.height || style.visibility === 'hidden'
+      || style.display === 'none' || element.getAttribute('aria-disabled') === 'true') return false;
+    element.click();
+    return true;
+  });
+  if (!activated) throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 素材面板入口已变化，停止操作');
   await scope.getByRole('button', { name: '收起素材面板', exact: true }).waitFor({ state: 'visible', timeout: 5000 });
   await check();
 }
