@@ -1,5 +1,44 @@
 import { selectGenerationRecord } from './generation-identity.mjs';
 
+// Home retains the previous workspace query after a SPA navigation. That
+// parameter is not evidence that its fresh composer belongs to that workspace.
+function isFreshComposerUrl(value) {
+  const url = new URL(value);
+  return url.origin === 'https://jimeng.jianying.com' && (url.pathname === '/ai-tool/home'
+    || url.pathname === '/ai-tool/generate' && ['', '0'].includes(url.searchParams.get('workspace') ?? ''));
+}
+
+async function openSubmissionWorkspaceRow(page, name, isCurrent = async () => true) {
+  const row = () => page.locator('[class*="workspace-row-"]:visible')
+    .filter({ hasText: new RegExp(`^\\s*${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'u') });
+  const click = async () => {
+    if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+    if (await row().count() !== 1) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS');
+    const title = row().getByText(name, { exact: true });
+    await (await title.count() === 1 ? title : row()).click({ timeout: 8000, noWaitAfter: true });
+  };
+  const fromHome = new URL(page.url()).pathname === '/ai-tool/home';
+  await click();
+  if (fromHome) {
+    // On Home the first sidebar click can only mount /generate and discard the
+    // requested selection. Reacquire that same title once, only in the empty
+    // generator route; never retry a click in a different private workspace.
+    await page.waitForFunction(name => {
+      const active = [...document.querySelectorAll('[class*="workspace-row-active-"]')]
+        .some(row => row.textContent.trim() === name && row.getBoundingClientRect().width > 0);
+      const url = new URL(location.href), id = url.searchParams.get('workspace');
+      return active || url.origin === 'https://jimeng.jianying.com' && url.pathname === '/ai-tool/generate' && (!id || id === '0');
+    }, name, { timeout: 8000 });
+    if (!await row().and(page.locator('[class*="workspace-row-active-"]')).count()) {
+      if (!isFreshComposerUrl(page.url()) || new URL(page.url()).pathname !== '/ai-tool/generate')
+        throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+      await row().waitFor({ state: 'visible', timeout: 8000 });
+      await click();
+    }
+  }
+  await row().and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
+}
+
 // This function is serialized into the browser. Only read rendered records;
 // never treat a composer, a loading animation or same-prompt history as a result.
 export function readGenerationRecords({ expectedPrompt, boundRecordKey, expectedReferenceCount }) {
@@ -89,8 +128,7 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
   const handoffWindow = recovering && JSON.stringify(beforeNames) === JSON.stringify(task.submissionAttempt.workspaceNames) ? 600000 : 120000;
   const immediateHomeHandoff = witnessed && witness.reused === false && !task.boundRecord
     && Array.isArray(beforeNames) && beforeNames.every(name => typeof name === 'string')
-    && task.submissionAttempt.baselineRecordKeys.length === 0 && !originalUrl.searchParams.get('workspace')
-    && ['/ai-tool/home', '/ai-tool/generate'].includes(originalUrl.pathname)
+    && task.submissionAttempt.baselineRecordKeys.length === 0 && isFreshComposerUrl(originalUrl.href)
     && Number.isFinite(Date.parse(task.submittedAt)) && Date.now() - Date.parse(task.submittedAt) <= handoffWindow;
   do {
     if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED: 原提交归属或状态已改变');
@@ -103,7 +141,9 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
     const name = await readSubmissionWorkspaceName(page);
     const workspaceId = url.searchParams.get('workspace');
     const owned = task.automation?.conversationWorkspace;
-    const privateObserved = workspaceId && workspaceId !== '0' && name && name !== '默认创作'
+    const staleHomeWorkspace = url.pathname === '/ai-tool/home' && originalUrl.pathname === '/ai-tool/home'
+      && workspaceId === originalUrl.searchParams.get('workspace');
+    const privateObserved = !staleHomeWorkspace && workspaceId && workspaceId !== '0' && name && name !== '默认创作'
       && (owned?.pageUrl === url.href || (witnessed && (!witness.beforeNames.includes(name) || name === witness.desiredName)));
     let recordOwned = privateObserved;
     if (openedFreshName) {
@@ -133,7 +173,7 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
       await saveHandoff(task, patch, persist, isCurrent);
     }
     if (task.boundRecord && (!witnessed || observedUrl || (openedFreshName && recordOwned))) return { bound: true, pageUrl: observedUrl };
-    if (!openedFreshName && !observedUrl && !workspaceId && immediateHomeHandoff
+    if (!openedFreshName && !observedUrl && isFreshComposerUrl(url.href) && immediateHomeHandoff
       && Date.now() - Date.parse(task.submittedAt) <= handoffWindow) {
       const freshNames = [...new Set(await readSubmissionWorkspaceNames(page))]
         .filter(value => value !== '默认创作' && !beforeNames.includes(value) && !witness.beforeNames.includes(value));
@@ -151,9 +191,7 @@ export async function captureSubmittedConversation(page, task, { persist, isCurr
         if (recovering) { deferredLocator = newLocator;if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED'); }
         else await saveHandoff(task, { conversationLocator: newLocator }, persist, isCurrent);
         if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-        const title = row.getByText(freshName, { exact: true });
-        await (await title.count() === 1 ? title : row).click({ timeout: 8000, noWaitAfter: true });
-        await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
+        await openSubmissionWorkspaceRow(page, freshName, isCurrent);
         openedFreshName = freshName;
         continue;
       }
@@ -229,7 +267,7 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   if (!task.boundRecord && observedIndependentWorkspace
     && new URL(page.url()).origin === url.origin && new URL(page.url()).searchParams.get('workspace') === url.searchParams.get('workspace')) return true;
   if (!task.boundRecord && !locator && witnessedCreation && task.submissionAttempt.workspaceNames && persist && isCurrent
-    && !new URL(page.url()).searchParams.get('workspace')) {
+    && isFreshComposerUrl(page.url())) {
     const handoff = await captureSubmittedConversation(page, task, { persist, isCurrent,
       beforeNames: task.submissionAttempt.workspaceNames, recovering: true, timeoutMs: 45000 });
     if (handoff.bound || task.automation?.conversationLocator?.pageUrl) return true;
@@ -254,9 +292,7 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
     const beforeName = await readSubmissionWorkspaceName(page);
     // Never keep a list index across a render: the sidebar can reorder/shrink.
     if (isCurrent && !await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-    const title = row.getByText(name, { exact: true });
-    await (await title.count() === 1 ? title : row).click({ timeout: 8000, noWaitAfter: true });
-    await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
+    await openSubmissionWorkspaceRow(page, name, isCurrent);
     if (await readSubmissionWorkspaceName(page) !== name) throw new Error('JIMENG_WORKSPACE_SWITCH_FAILED: 原会话切换未确认');
     if (!task.boundRecord) {
       if (locator && name === locator.name) {
@@ -292,7 +328,7 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   const witness = task.automation?.conversationWitness;
   const witnessedName = task.boundRecord && witness?.jobId === task.id && witness.desiredName?.endsWith(` · ${task.id}`) ? witness.desiredName : undefined;
   const staleSharedName = !task.boundRecord && witnessedCreation && creationWitness.reused === false
-    && !new URL(task.submissionAttempt.pageUrl).searchParams.get('workspace');
+    && isFreshComposerUrl(task.submissionAttempt.pageUrl);
   const hints = [locator?.name, ownedWorkspace ? workspace.name : undefined, witnessedName,
     staleSharedName ? undefined : task.submissionAttempt.workspaceName, task.automation?.dedicatedSessionName].filter(Boolean);
   // An operator may narrow a recovery search to a visible conversation, but
@@ -376,7 +412,7 @@ export async function recoverRenamedSubmissionWorkspace(page, task, { persist, i
     || !witness.desiredName?.endsWith(` · ${task.id}`) || !Array.isArray(witness.beforeNames)
     || !Array.isArray(attempt.workspaceNames) || !Array.isArray(attempt.baselineRecordKeys) || attempt.baselineRecordKeys.length
     || witness.beforeNames.includes(locator.name) || attempt.workspaceNames.includes(locator.name)
-    || new URL(attempt.pageUrl).searchParams.get('workspace')
+    || !isFreshComposerUrl(attempt.pageUrl)
     || !Number.isFinite(Date.parse(locator.observedAt))
     || Date.parse(locator.observedAt) < Date.parse(task.submittedAt)
     || Date.parse(locator.observedAt) - Date.parse(task.submittedAt) > 120000) return false;
@@ -402,9 +438,7 @@ export async function recoverRenamedSubmissionWorkspace(page, task, { persist, i
     const row = page.locator('[class*="workspace-row-"]:visible').filter({ hasText: new RegExp(`^\\s*${escaped}\\s*$`, 'u') });
     if (await row.count() !== 1) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS');
     const priorKeys = await readSubmissionWorkspaceName(page) === name ? new Set() : new Set(await renderedGenerationKeys(page));
-    const title = row.getByText(name, { exact: true });
-    await (await title.count() === 1 ? title : row).click({ timeout: 8000, noWaitAfter: true });
-    await row.and(page.locator('[class*="workspace-row-active-"]')).waitFor({ state: 'visible', timeout: 8000 });
+    await openSubmissionWorkspaceRow(page, name, isCurrent);
     const deadline = Date.now() + 8000;
     do {
       await check();
