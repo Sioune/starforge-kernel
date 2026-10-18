@@ -19,6 +19,10 @@ import { fileURLToPath } from 'node:url';
 const rowsHash = rows => createHash('sha256').update(rows.map(row => JSON.stringify(row)).sort().join('\n')).digest('hex');
 const revisionTables = new Set(['scheduling_input_revision', 'scheduling_scope_revision', 'recovery_input_revision',
   'cost_summary_revision', 'asset_navigation_branch_revision', 'closed_wait_summary_revision']);
+export function knownEmptySchemaMigration(before, name, rows) {
+  return !Object.hasOwn(before, name) && name === 'shot_asset_ref_exclusions' && Array.isArray(rows) && rows.length === 0
+    ? { table: name, rows: 0, reason: 'known-empty-schema-migration' } : null;
+}
 export function compareBackgroundBusiness(before, after, pid, startedAt) {
   const changedTables = [], allowances = [], fingerprints = {};
   for (const [name, original] of Object.entries(before)) {
@@ -39,7 +43,9 @@ export function compareBackgroundBusiness(before, after, pid, startedAt) {
     if (owned.length) allowances.push({ table: name, rows: owned.length, reason: 'New exact private replay PID registration only; parent requires child exit' });
   }
   for (const [name, rows] of Object.entries(after)) if (!Object.hasOwn(before, name)) {
-    if (!revisionTables.has(name) || rows.length > 1 || rows.some(row => row.id !== 1 || row.version !== 0)) changedTables.push(name);
+    const migration = knownEmptySchemaMigration(before, name, rows);
+    if (migration) allowances.push(migration);
+    else if (!revisionTables.has(name) || rows.length > 1 || rows.some(row => row.id !== 1 || row.version !== 0)) changedTables.push(name);
     else allowances.push({ table: name, rows: rows.length, reason: 'New empty revision metadata or initial id=1/version=0 only' });
   }
   return { allBusinessRowsUnchanged: changedTables.length === 0, changedTables: [...new Set(changedTables)], allowances, fingerprints };

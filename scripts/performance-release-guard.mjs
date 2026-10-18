@@ -824,10 +824,15 @@ export function snapshot(plan) {
     return { at: new Date().toISOString(), fingerprints, tasks, leases, integrity: 'ok' };
   } finally { db.exec('ROLLBACK'); db.close(); }
 }
-export function verifySnapshot(before, after) {
+export function verifySnapshot(before, after, { allowances = [] } = {}) {
   assert.deepEqual(after.tasks, before.tasks, 'Original browser task bytes changed');
   const names = new Set([...Object.keys(before.fingerprints), ...Object.keys(after.fingerprints)]);
-  for (const name of names) if (name !== 'provider_account_leases') assert.deepEqual(after.fingerprints[name], before.fingerprints[name], `Business data changed: ${name}`);
+  for (const name of names) if (name !== 'provider_account_leases') {
+    if (name === 'shot_asset_ref_exclusions' && !Object.hasOwn(before.fingerprints, name)) {
+      assert.deepEqual(after.fingerprints[name], { count: 0, hash: digest('') }, `Business data changed: ${name}`);
+      allowances.push({ table: name, rows: 0, reason: 'known-empty-schema-migration' });
+    } else assert.deepEqual(after.fingerprints[name], before.fingerprints[name], `Business data changed: ${name}`);
+  }
   for (const [id, row] of Object.entries(after.leases)) assert.deepEqual(row, before.leases[id], 'Provider lease added or altered');
   for (const [id, row] of Object.entries(before.leases)) if (!after.leases[id]) {
     assert(Number.isSafeInteger(row.pid) && row.pid > 0, 'Only a valid original positive lease PID can prove exit');
@@ -900,7 +905,10 @@ async function command(plan, mode, file) {
   }
   else if (mode === 'idle') { const result = await observeIdle(plan); writeFileSync(file, JSON.stringify(result)); return result; }
   else if (mode === 'snapshot') { assert(!existsSync(file)); const result = snapshot(plan); writeFileSync(file, JSON.stringify(result)); return { tables: Object.keys(result.fingerprints).length, taskPackages: Object.keys(result.tasks).length, integrity: result.integrity }; }
-  else if (mode === 'verify') { verifySnapshot(JSON.parse(readFileSync(file, 'utf8')), snapshot(plan)); return { passed: true }; }
+  else if (mode === 'verify') {
+    const allowances = [];
+    verifySnapshot(JSON.parse(readFileSync(file, 'utf8')), snapshot(plan), { allowances }); return { passed: true, allowances };
+  }
   else if (mode === 'two-idle') { assertTwoIdle(JSON.parse(readFileSync(join(plan.backup, 'idle-1.json'), 'utf8')), JSON.parse(readFileSync(join(plan.backup, 'idle-2.json'), 'utf8'))); }
   else if (mode === 'disable-env') {
     disableEnvironmentFiles(plan.env, plan.backup);
@@ -984,8 +992,10 @@ async function command(plan, mode, file) {
       if (path === '/api/health') { assert.equal(value.processPriority?.normal, true); assert(Object.values(value.runtime).every(enabled => enabled === false)); }
       readings.push({ route: path.split('?')[0], elapsedMs });
     }
-    writeFileSync(join(plan.backup, 'readonly-acceptance.json'), JSON.stringify({ passed: true, at: new Date().toISOString(), readings, mutations: 0 }));
-    verifySnapshot(JSON.parse(readFileSync(file, 'utf8')), snapshot(plan)); return { passed: true, readings };
+    const allowances = [];
+    verifySnapshot(JSON.parse(readFileSync(file, 'utf8')), snapshot(plan), { allowances });
+    writeFileSync(join(plan.backup, 'readonly-acceptance.json'), JSON.stringify({ passed: true, at: new Date().toISOString(), readings, mutations: 0, allowances }));
+    return { passed: true, readings, allowances };
   } else throw new Error('Unknown release guard mode');
   return { passed: true, mode };
 }

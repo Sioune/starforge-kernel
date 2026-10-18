@@ -364,6 +364,19 @@ CREATE TABLE IF NOT EXISTS shot_asset_refs (
 );
 CREATE INDEX IF NOT EXISTS idx_shot_asset_refs_item ON shot_asset_refs (item_id, shot_id);
 
+-- Keep user unmount intent separate from generated prompts and library lifetime.
+-- No asset FK: deleting/recreating a library variant must not undo that choice.
+CREATE TABLE IF NOT EXISTS shot_asset_ref_exclusions (
+  shot_id TEXT NOT NULL REFERENCES shots(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  item_type TEXT NOT NULL,
+  entity_code TEXT NOT NULL,
+  entity_name TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (shot_id, item_id)
+);
+
 -- 数据库级项目边界：前端或 AI 即便传错 ID，也不能把另一部剧的资产挂到当前分镜。
 CREATE TRIGGER IF NOT EXISTS trg_shot_asset_refs_same_drama_insert
 BEFORE INSERT ON shot_asset_refs

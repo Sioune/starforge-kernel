@@ -11,7 +11,8 @@ const { createDrama, createEpisode, createShot, updateShot } = await import("../
 const { createAssetItem } = await import("./asset-items.ts");
 const { addShotAssetRef, removeShotAssetRef } = await import("./shot-refs.ts");
 const { planEpisodeMountingFromOutput, applyEpisodeMounting } = await import("./asset-mounting.ts");
-const { assetCoverageBasis, recordAssetCoverageBasis } = await import("./asset-coverage-basis.ts");
+const { assetCoverageBasis, recordAssetCoverageBasis, assetCoverageBasisSignature, manualAssetRefConflict } = await import("./asset-coverage-basis.ts");
+const { recordShotAssetRefExclusion } = await import("./asset-ref-exclusions.ts");
 const { assetDiscoveryInput, assetDiscoveryPlan } = await import("./runtime-asset-discovery.ts");
 const { writeAssetContinuity } = await import("./continuity-contract.ts");
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -77,4 +78,28 @@ test("清点回执与资产挂载同事务：回执落库失败时草稿和引�
   assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM asset_items WHERE drama_id=?", f.drama.id)!.n, 0);
   assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM shot_asset_refs WHERE shot_id=?", f.shot.id)!.n, 0);
   applyEpisodeMounting(plan); assert.equal(assetCoverageBasis(f.shot.id), "current");
+});
+
+test("人工排除使无引用的旧清点及在途分析失效，时间戳变化不伪造新输入", () => {
+  const f = fixture(), next = createShot({ episodeId: f.episode.id, code: "SH002", title: "另一镜", prompt: "空房" });
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "LAN", entityName: "林岚", itemType: "identity-face", title: "面部" });
+  recordAssetCoverageBasis(f.shot.id, "original");
+  const old = assetDiscoveryInput(f.shot.id, "完整清点", "inventory"), other = assetCoverageBasisSignature(next.id);
+  recordShotAssetRefExclusion(f.shot.id, item);
+  assert.equal(assetCoverageBasis(f.shot.id), "stale");
+  const current = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  assert.notEqual(current.inputSignature, old.inputSignature);
+  assert.deepEqual(current.excluded?.map(value => value.itemId), [item.id]);
+  assert.equal(assetCoverageBasisSignature(next.id), other);
+  run("UPDATE shot_asset_ref_exclusions SET created_at='2100-01-01T00:00:00.000Z' WHERE shot_id=?", f.shot.id);
+  assert.equal(assetDiscoveryInput(f.shot.id, "完整清点", "inventory").inputSignature, current.inputSignature);
+});
+
+test("已删人物只在旧focus或台词中提及不要求补挂，确认动作出场仍须人工解决", () => {
+  const f = fixture(), item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "LAN", entityName: "林岚", itemType: "identity-face", title: "面部" });
+  recordShotAssetRefExclusion(f.shot.id, item);
+  updateShot(f.shot.id, { focusCharacters: ["林岚"], specJson: JSON.stringify({ firstFrame: "无人空房。", lastFrame: "门关闭。", dialogue: [{ speaker: "旁白", text: "林岚已经离开" }] }) });
+  assert.equal(manualAssetRefConflict(f.shot.id), null);
+  updateShot(f.shot.id, { specJson: JSON.stringify({ firstFrame: "无人空房。", beats: [{ action: "林岚走入房间。" }] }) });
+  assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
 });

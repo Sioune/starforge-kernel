@@ -1,7 +1,8 @@
-import { all, get, newId, nowIso, run } from "../db.ts";
+import { all, db, get, newId, nowIso, run } from "../db.ts";
 import { getAssetItem, listAssetItems, listAssetsByItem, type AssetCategory, type AssetItem, type AssetItemType, type AssetStatus } from "./asset-items.ts";
 import { getEpisode, getShot, updateShot } from "../domain.ts";
 import { isPublicUrlFresh } from "../reference-host.ts";
+import { isShotAssetRefExcluded, recordShotAssetRefExclusion, clearShotAssetRefExclusions } from "./asset-ref-exclusions.ts";
 
 /**
  * 分镜引用资产。
@@ -201,11 +202,9 @@ export function repairCharacterAssetRefPairs(): number {
             const bSameVariant = b.variant === item.variant ? 0 : 1;
             return aSameVariant - bSameVariant || a.seq - b.seq;
           })[0];
-        if (!companion || existingIds.has(companion.id)) continue;
-        run(
-          "INSERT INTO shot_asset_refs (id, shot_id, item_id, role, created_at) VALUES (?, ?, ?, ?, ?)",
-          newId("sar"), shotId, companion.id, "character", nowIso(),
-        );
+        if (!companion || existingIds.has(companion.id) || isShotAssetRefExcluded(shotId, companion)) continue;
+        const result = addShotAssetRef({ shotId, itemId: companion.id });
+        if (!result.ok) continue;
         existingIds.add(companion.id);
         items.push(companion);
         added += 1;
@@ -219,6 +218,7 @@ export function addShotAssetRef(input: {
   shotId: string;
   itemId: string;
   role?: string;
+  source?: "manual" | "automatic";
 }): { ok: true; ref: ShotAssetRef } | { ok: false; error: { code: string; message: string } } {
   const shot = getShot(input.shotId);
   if (!shot) {
@@ -232,6 +232,9 @@ export function addShotAssetRef(input: {
   if (!episode || !item.dramaId || episode.dramaId !== item.dramaId) {
     return { ok: false, error: { code: "CROSS_DRAMA_ASSET_REFERENCE", message: "不能把其他漫剧的资产挂载到当前分镜" } };
   }
+  if (input.source !== "manual" && isShotAssetRefExcluded(input.shotId, item))
+    return { ok: false, error: { code: "REF_MANUALLY_REMOVED",
+      message: `「${item.title}」已由你手动移除，系统不会自动补回。若仍需使用，请手动重新引用该资产。` } };
   // 引用角色由资产自身种类决定。前端不再靠一个默认“人物”下拉框猜测，
   // 防止道具/场景被写成 character。
   const role = roleForAssetKind(item.kind);
@@ -246,21 +249,38 @@ export function addShotAssetRef(input: {
     return { ok: false, error: { code: "REF_EXISTS", message: "这个资产已经以相同角色引用过了" } };
   }
   const id = newId("sar");
-  run(
-    "INSERT INTO shot_asset_refs (id, shot_id, item_id, role, created_at) VALUES (?, ?, ?, ?, ?)",
-    id, input.shotId, input.itemId, role, nowIso(),
-  );
-  clearStaleImageReview(input.shotId);
+  db.exec("SAVEPOINT add_shot_asset_reference");
+  try {
+    if (input.source === "manual") clearShotAssetRefExclusions(input.shotId, item);
+    run("INSERT INTO shot_asset_refs (id, shot_id, item_id, role, created_at) VALUES (?, ?, ?, ?, ?)",
+      id, input.shotId, input.itemId, role, nowIso());
+    clearStaleImageReview(input.shotId);
+    db.exec("RELEASE SAVEPOINT add_shot_asset_reference");
+  } catch (error) {
+    db.exec("ROLLBACK TO SAVEPOINT add_shot_asset_reference");
+    db.exec("RELEASE SAVEPOINT add_shot_asset_reference");
+    throw error;
+  }
   return { ok: true, ref: toRef(get<Row>("SELECT * FROM shot_asset_refs WHERE id = ?", id)!) };
 }
 
-export function removeShotAssetRef(shotId: string, refId: string): boolean {
-  const row = get<{ id: string }>(
-    "SELECT id FROM shot_asset_refs WHERE id = ? AND shot_id = ?", refId, shotId,
+export function removeShotAssetRef(shotId: string, refId: string, options: { source?: "manual" } = {}): boolean {
+  const row = get<{ id: string; item_id: string }>(
+    "SELECT id,item_id FROM shot_asset_refs WHERE id = ? AND shot_id = ?", refId, shotId,
   );
   if (!row) return false;
-  run("DELETE FROM shot_asset_refs WHERE id = ?", refId);
-  clearStaleImageReview(shotId);
+  db.exec("SAVEPOINT remove_shot_asset_reference");
+  try {
+    const item = options.source === "manual" ? getAssetItem(row.item_id) : undefined;
+    if (item) recordShotAssetRefExclusion(shotId, item);
+    run("DELETE FROM shot_asset_refs WHERE id = ?", refId);
+    clearStaleImageReview(shotId);
+    db.exec("RELEASE SAVEPOINT remove_shot_asset_reference");
+  } catch (error) {
+    db.exec("ROLLBACK TO SAVEPOINT remove_shot_asset_reference");
+    db.exec("RELEASE SAVEPOINT remove_shot_asset_reference");
+    throw error;
+  }
   return true;
 }
 
@@ -296,6 +316,10 @@ export function resolveShotReferenceImages(shotId: string): {
 
   const addItem = (item: AssetItem): boolean => {
     if (seenItems.has(item.id)) return true;
+    if (isShotAssetRefExcluded(shotId, item)) {
+      addBlocked({ uid: item.uid, title: item.title, reason: "此参考已由你手动移除，不会自动恢复；请核对挂载后再生成" });
+      return false;
+    }
     const resolved = resolveApproved(item);
     if (!resolved) {
       addBlocked({
@@ -328,6 +352,7 @@ export function resolveShotReferenceImages(shotId: string): {
         candidate.id !== item.id &&
         candidate.itemType === desiredType &&
         sameCharacter(candidate, item) &&
+        !isShotAssetRefExcluded(shotId, candidate) &&
         candidate.status === "approved" &&
         Boolean(candidate.approvedAssetId),
       )
@@ -370,7 +395,9 @@ export function resolveShotReferenceImages(shotId: string): {
         addBlocked({
           uid: `${item.uid}-COMPANION`,
           title: `${item.entityName}${companionType === "stage-outfit" ? "全身造型" : "面部锚点"}`,
-          reason: "角色引用必须同时包含已批准的面部身份锚点和全身造型参考图",
+          reason: isShotAssetRefExcluded(shotId, { ...item, id: "", itemType: companionType })
+            ? "该角色的配套参考已由你手动移除，不会自动补回；请手动重新引用配套资产，或移除该角色其余引用"
+            : "角色引用必须同时包含已批准的面部身份锚点和全身造型参考图",
         });
       }
     }

@@ -71,7 +71,8 @@ import { autoReviewAllowsProgress, skippedAutoReview, runAutoReview, type AutoRe
 import { keyframeRepairEvidence, keyframeRequiresStrategyChange, requiresAssetCorrection, structuredRepairContext, type ReviewRepairEvidence } from "../workflow/review-repair.ts";
 import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
-import { assetCoverageBasis, recordAssetCoverageBasis } from "../assets/asset-coverage-basis.ts";
+import { assetCoverageBasis, recordAssetCoverageBasis, manualAssetRefConflict } from "../assets/asset-coverage-basis.ts";
+import { isShotAssetRefExcluded } from "../assets/asset-ref-exclusions.ts";
 import { recordMountedStoryEvidence, historicalMountedStoryAudit } from "../assets/mounted-story-evidence.ts";
 import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
   mountedReconciliationAuditRequest, parseMountedReconciliation, parseMountedReconciliationAudit,
@@ -2664,6 +2665,8 @@ function reviewedPrompt(base: string, review: AutoReviewResult, label = "自动�
 export function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof getShot>>): string | null {
   const episode = getEpisode(shot.episodeId);
   if (!episode) return "分镜所属剧集不存在";
+  const manualConflict = manualAssetRefConflict(shot.id);
+  if (manualConflict) return manualConflict;
   const refs = listShotAssetRefs(shot.id);
   const unready = refs.filter((ref) => !ref.ready);
   if (unready.length > 0) {
@@ -2682,7 +2685,8 @@ export function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof g
   const knownNames = [...new Set(
     characterItems
       .map((item) => item.entityName.trim())
-      .filter((name) => name.length >= 2 && hasVisibleCharacterMention(name, source)),
+      .filter((name) => name.length >= 2 && hasVisibleCharacterMention(name, source)
+        && !characterItems.some(item => item.entityName === name && isShotAssetRefExcluded(shot.id, item))),
   )];
   const readyApproved = (item: (typeof characterItems)[number]) => {
     if (item.status !== "approved" || !item.approvedAssetId) return false;
@@ -2717,7 +2721,7 @@ export function keyframeAssetCoverageIssue(shot: NonNullable<ReturnType<typeof g
     }).find((items) => items.every(Boolean));
     if (!pair) continue;
     for (const item of pair) {
-      if (!item || refs.some((ref) => ref.itemId === item.id)) continue;
+      if (!item || isShotAssetRefExcluded(shot.id, item) || refs.some((ref) => ref.itemId === item.id)) continue;
       const attached = addShotAssetRef({ shotId: shot.id, itemId: item.id });
       if (!attached.ok && attached.error.code !== "REF_EXISTS") return `人物「${name}」自动补挂失败：${attached.error.message}`;
       mountedCharacterItems.push(item);
@@ -2995,6 +2999,8 @@ function resolvedMountedScopeState(row: PipelineRow): PipelineState | undefined 
 }
 
 function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineConfig, shot: Shot, trigger: string, purpose: "repair" | "inventory" | "mounted" = "repair", candidateAssetId?: string, mountedTargetIds?:string[]): void {
+  const manualConflict = manualAssetRefConflict(shot.id);
+  if (manualConflict) throw new PipelineApiError("REF_MANUALLY_REMOVED", manualConflict, false);
   assertPipelineTextRoute(config);
   const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, getProfile(config.textProfileId)?.adapter === "codex-agent",
     purpose === "mounted" ? mountedTargetIds??mountedStoryTargets(shot) : undefined);
@@ -3059,6 +3065,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     if (row.active_job_id) cancelQueuedJob(row.active_job_id);
     clear("已有通过质检的优选图或分镜已删除；旧生图前分析不再阻挡现有成果，原报告保留，下游仍核验挂载资产"); return;
   }
+  const manualConflict = manualAssetRefConflict(shot.id);
+  if (manualConflict) throw new PipelineApiError("REF_MANUALLY_REMOVED", manualConflict, false);
   const currentInput = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
     pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
   if (currentInput.inputSignature !== pending.input.inputSignature
@@ -3210,6 +3218,8 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     } else report = parseAssetDiscovery(raw, currentInput, true);
   }
   catch (error) {
+    if ((error as { code?: string })?.code === "REF_MANUALLY_REMOVED")
+      throw new PipelineApiError("REF_MANUALLY_REMOVED", error instanceof Error ? error.message : "资产引用已被人工移除，请明确重新挂载", false);
     const message = error instanceof Error ? error.message : String(error);
     const diagnostic = assetOutputDiagnostic(execution.request, pending.input.inputSignature, execution.job.id,
       message, execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "");
@@ -4920,6 +4930,8 @@ async function tickGenerationStage(
       }
     }
     if (capability === "image") {
+      const manualConflict = manualAssetRefConflict(shot.id);
+      if (manualConflict) throw new PipelineApiError("REF_MANUALLY_REMOVED", manualConflict, false);
       if (startMountedIdentityInventory(row, config, [shot])) return;
       // Known mounted drafts already have a confirmed dependency. Prepare them
       // first; a full inventory receipt is still required before shot generation.

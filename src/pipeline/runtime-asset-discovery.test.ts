@@ -10,7 +10,7 @@ process.env.KERNEL_DATA_DIR = directory;
 const { db, get, all, run, toJson, newId } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot } = await import("../domain.ts");
 const { createAssetItem, listAssetItems, getAssetItem, approveAssetItem, approveAssetDesignBrief } = await import("../assets/asset-items.ts");
-const { listShotAssetRefs, addShotAssetRef } = await import("../assets/shot-refs.ts");
+const { listShotAssetRefs, addShotAssetRef, removeShotAssetRef } = await import("../assets/shot-refs.ts");
 const { assetDiscoveryInput, parseAssetDiscovery, assetDiscoveryPlan, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryRetryRequest } = await import("../assets/runtime-asset-discovery.ts");
 test("asset discovery request uses a Codex-valid strict output schema including corrections", () => {
   const request = assetDiscoveryRequest({ shotId: "schema-test", episodeId: "schema-test", inputSignature: "v1",
@@ -32,7 +32,7 @@ const { getProfile, upsertProfile } = await import("../providers/registry.ts");
 const { jobBusinessOwnerDisposition } = await import("../engine/job-business-owner.ts");
 (await import("../providers/seed.ts")).seedProfilesIfEmpty();
 const { startEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature, cancelEpisodePipeline,
-  pauseEpisodePipeline, resumeEpisodePipeline, reconcileAutomaticShotContinuations } = await import("./episode-pipeline.ts");
+  pauseEpisodePipeline, resumeEpisodePipeline, reconcileAutomaticShotContinuations, keyframeAssetCoverageIssue } = await import("./episode-pipeline.ts");
 afterEach(() => run("UPDATE episode_pipelines SET status='paused'"));
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
@@ -205,6 +205,76 @@ async function step() {
 }
 const report = (name: string, quote: string, kind = "character") => ({ decision: "mount", reason: "确认画面明确出场，需要稳定参考",
   entities: [{ name, kind, quote, reason: "本镜可见", visual: `${name}沿用确认造型，设计具体外形` }] });
+
+test("明确可见人物被人工移除后停在人工冲突，不按tick重复清点或新增付费任务", async () => {
+  const f = fixture("林岚", true), item = listAssetItems({ dramaId: f.drama.id }).find(item => item.itemType === "identity-face")!;
+  const ref = addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); assert.ok(ref.ok);
+  assert.ok(removeShotAssetRef(f.shot.id, ref.ref.id, { source: "manual" }));
+  const before = listAssetItems({ dramaId: f.drama.id }).map(item => item.id);
+  for (let i = 0; i < 3; i++) await step();
+  const row = checkpoint(f.episode.id), issue = Object.values(row.state.recoveryIssues ?? {}).find((issue: any) => issue.code === "REF_MANUALLY_REMOVED") as any;
+  assert.equal(row.status, "attention"); assert.equal(JSON.parse(row.error_json).code, "REF_MANUALLY_REMOVED");
+  assert.equal(issue?.status, "needs_decision"); assert.equal(issue?.nextCheckAt, undefined);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE drama_id=?", f.drama.id)!.n, 0);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  assert.deepEqual(listAssetItems({ dramaId: f.drama.id }).map(item => item.id), before);
+});
+
+test("旧focus中被人工删除的无关人物不会被coverage重新补挂，其他真正出场人物仍检查覆盖", () => {
+  const f = fixture("林岚", true), item = listAssetItems({ dramaId: f.drama.id }).find(item => item.itemType === "identity-face")!;
+  const ref = addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); assert.ok(ref.ok);
+  assert.ok(removeShotAssetRef(f.shot.id, ref.ref.id, { source: "manual" }));
+  run("UPDATE shots SET focus_characters_json=?,spec_json=? WHERE id=?", toJson(["林岚"]),
+    toJson({ firstFrame: "无人房间。", lastFrame: "门关闭。" }), f.shot.id);
+  assert.equal(keyframeAssetCoverageIssue(getShot(f.shot.id)!), null);
+  assert.equal(keyframeAssetCoverageIssue(getShot(f.shot.id)!), null);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "DOC", entityName: "陈医生", itemType: "identity-face", title: "医生面部" });
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", "陈医生走入房间。", toJson({ firstFrame: "陈医生走入房间。" }), f.shot.id);
+  assert.match(keyframeAssetCoverageIssue(getShot(f.shot.id)!)!, /陈医生/);
+});
+
+test("人物只在logline或台词提及：人工移除后完整清点一次，继续原生图且不误封人工决定", async () => {
+  const f = fixture("林岚", true), item = listAssetItems({ dramaId: f.drama.id }).find(item => item.itemType === "identity-face")!;
+  run("UPDATE shots SET focus_characters_json=?,spec_json=? WHERE id=?", toJson(["林岚"]), toJson({
+    firstFrame: "无人房间。", lastFrame: "门关闭。", logline: "林岚缺席后的房间", dialogue: [{ speaker: "旁白", text: "林岚已经离开" }] }), f.shot.id);
+  const ref = addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); assert.ok(ref.ok);
+  recordAssetCoverageBasis(f.shot.id, "original");
+  assert.ok(removeShotAssetRef(f.shot.id, ref.ref.id, { source: "manual" }));
+  await step(); const inventory = checkpoint(f.episode.id); assert.ok(inventory.active_job_id);
+  finish(inventory.active_job_id, { decision: "covered", reason: "当前首尾与动作均无人，仅梗概和台词提及不构成实际出场", entities: [] });
+  await step(); assert.equal(assetCoverageBasis(f.shot.id), "current");
+  const originalFetch = globalThis.fetch; let submits = 0;
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith("/generate")) {
+      submits++; assert.equal(JSON.parse(String(init?.body)).capability, "image");
+      const created = createJob({ capability: "image", targetType: "shot", targetId: f.shot.id, profileId: "image-codex-local", request: { prompt: "无人空房四格" } });
+      assert.ok(created.ok); return Response.json({ job: { id: created.job.id } });
+    }
+    const job = get<any>("SELECT id,status FROM jobs WHERE id=?", path.split("/").at(-1)!); assert.ok(job);
+    return Response.json({ job });
+  };
+  try { for (let i = 0; i < 4; i++) await step(); } finally { globalThis.fetch = originalFetch; }
+  assert.equal(count(f.shot.id), 1); assert.equal(submits, 1);
+  assert.equal(count(f.shot.id, "image"), 1); assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  assert.equal(checkpoint(f.episode.id).status, "running");
+  assert.equal(Object.values(checkpoint(f.episode.id).state.recoveryIssues ?? {}).some((issue: any) => issue.status === "needs_decision"), false);
+});
+
+test("人工删除使原资产报告失效，新报告也不能声明被删实体已覆盖或补回其他版本", () => {
+  const f = fixture("林岚", true), item = listAssetItems({ dramaId: f.drama.id }).find(item => item.itemType === "identity-face")!;
+  const input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  const ref = addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); assert.ok(ref.ok);
+  assert.ok(removeShotAssetRef(f.shot.id, ref.ref.id, { source: "manual" }));
+  const stale = assetDiscoveryPlan(input, report(f.name, f.prompt) as any);
+  assert.equal(stale.ok, false); if (!stale.ok) assert.equal(stale.code, "ASSET_DISCOVERY_STALE");
+  const current = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  for (const decision of ["mount", "covered"])
+    assert.throws(() => parseAssetDiscovery(toJson({ ...report(f.name, f.prompt), decision }), current), { code: "REF_MANUALLY_REMOVED" });
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
+  assert.equal(listAssetItems({ dramaId: f.drama.id }).length, 2);
+});
 function mixedInventoryFixture() {
   const f=fixture("空景"),first="文书库过道内，查档纸页平放在书案上。";
   run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?",first,toJson({firstFrame:first,lastFrame:first}),f.shot.id);

@@ -571,3 +571,21 @@ test('production verification preserves every original job, run, selection and p
   for (const table of ['jobs', 'assets', 'episode_pipelines']) { const after = structuredClone(before); after.fingerprints[table].hash = 'changed'; assert.throws(() => verifySnapshot(before, after)); }
   const changed = structuredClone(before); changed.tasks['job_original.json'] = 'changed'; assert.throws(() => verifySnapshot(before, changed));
 });
+test('production snapshot permits and records only a newly created empty manual-reference exclusion table', () => {
+  const name = 'shot_asset_ref_exclusions', empty = { count: 0, hash: digest('') }, populated = { count: 1, hash: digest('original exclusion row') };
+  const before = { fingerprints: { jobs: { count: 1, hash: digest('original job/payment') } }, tasks: { 'job_original.json': 'original bytes' }, leases: {}, integrity: 'ok' };
+  const after = { ...before, fingerprints: { ...before.fingerprints, [name]: empty } }, allowances = [];
+  assert.equal(verifySnapshot(before, after, { allowances }), true);
+  assert.deepEqual(allowances, [{ table: name, rows: 0, reason: 'known-empty-schema-migration' }]);
+  for (const [original, current, changed] of [
+    [before, { ...after, fingerprints: { ...before.fingerprints, [name]: populated } }, name],
+    [{ ...before, fingerprints: { ...before.fingerprints, [name]: populated } }, after, name],
+    [after, before, name],
+    [before, { ...before, fingerprints: { ...before.fingerprints, unknown_new_business: empty } }, 'unknown_new_business'],
+    [before, { ...after, fingerprints: { [name]: empty } }, 'jobs'],
+    [before, { ...after, fingerprints: { ...before.fingerprints, [name]: { count: 0, hash: digest('not empty') } } }, name],
+  ]) assert.throws(() => verifySnapshot(original, current), new RegExp(`Business data changed: ${changed}`));
+  const existing = { ...before, fingerprints: { ...before.fingerprints, [name]: populated } }, noMigration = [];
+  assert.equal(verifySnapshot(existing, structuredClone(existing), { allowances: noMigration }), true);
+  assert.deepEqual(noMigration, []);
+});

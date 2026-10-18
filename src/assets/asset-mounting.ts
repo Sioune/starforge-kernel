@@ -10,6 +10,7 @@ import { getEpisode, getShot, listShots, updateShot, type Shot } from "../domain
 import { assertSceneBindingApproval, type SceneBindingApproval } from "./scene-asset-binding.ts";
 import { readAssetContinuity, resolveRegisteredEntityName, unresolvedPossibleRoleAlias } from "./continuity-contract.ts";
 import { recordAssetCoverageBasis } from "./asset-coverage-basis.ts";
+import { isShotAssetRefExcluded, listShotAssetRefExclusions } from "./asset-ref-exclusions.ts";
 
 /**
  * 从分镜内容推导需要哪些资产，并挂载到分镜上。
@@ -241,7 +242,10 @@ export function episodeMountingInputSignature(episodeId: string): string {
   const shots = listShots(episodeId).map(shot => {
     let spec: Record<string, unknown> = {};
     try { spec = JSON.parse(shot.specJson || "{}"); } catch { /* legacy plain shot */ }
+    const exclusions = listShotAssetRefExclusions(shot.id).map(({ itemId, kind, itemType, entityCode, entityName }) =>
+      [itemId, kind, itemType, entityCode, entityName]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     return { id: shot.id, code: shot.code, title: shot.title, prompt: shot.prompt, focusCharacters: shot.focusCharacters,
+      ...(exclusions.length ? { manualRefExclusions: exclusions } : {}),
       narrative: ["logline", "beats", "dialogue", "narration", "firstFrame", "lastFrame", "focusCharacters"]
         .map(key => spec?.[key] ?? null) };
   });
@@ -656,7 +660,7 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
   }
   const currentLibrary = listAssetItems({ dramaId: episode.dramaId });
   const normalize = (value: string) => value.replace(/\s+/g, "").trim();
-  for (const entity of plan.shots.flatMap(shot => shot.entities)) {
+  for (const shotPlan of plan.shots) for (const entity of shotPlan.entities) {
     const canonical = resolveRegisteredEntityName(currentLibrary, entity.kind, entity.name) ?? entity.name;
     const itemType = entity.itemType ?? ITEM_TYPE_BY_KIND[entity.kind];
     const matches = currentLibrary.filter(item => item.kind === entity.kind && item.itemType === itemType
@@ -667,6 +671,9 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
     }
     // Newly created shared drafts are reusable; multiple costume variants are not interchangeable.
     const reusable = explicit ?? (matches.length === 1 ? matches[0] : undefined);
+    if (isShotAssetRefExcluded(shotPlan.shotId, reusable ?? { id: entity.matchedItemId ?? "", kind: entity.kind as AssetKind,
+      itemType, entityCode: "", entityName: canonical }))
+      mountingFailure("REF_MANUALLY_REMOVED", `「${canonical}」的引用已被人工移除，请明确重新挂载；旧分析不能恢复引用或新建替代草稿。`);
     if (!explicit && matches.length > 1) mountingFailure("MOUNTING_VARIANT_AMBIGUOUS", `「${entity.name}」存在多个造型，请明确选择后再挂载。`);
     if (reusable?.status === "archived") mountingFailure("MOUNTING_ASSET_ARCHIVED", `「${entity.name}」已作废，不自动恢复或创建替代资产。`);
     if (reusable) { entity.matchedItemId = reusable.id; entity.needsCreate = false; }

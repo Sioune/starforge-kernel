@@ -9,7 +9,7 @@ export function installInputRevision(db: DatabaseSync): void {
     id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL);
     INSERT OR IGNORE INTO scheduling_input_revision VALUES(1,0);`);
   for (const table of ["dramas", "episodes", "shots", "assets", "asset_items", "asset_dependencies",
-    "shot_asset_refs", "shot_references", "asset_rejections", "keyframe_image_qc", "keyframe_manual_reviews",
+    "shot_asset_refs", "shot_asset_ref_exclusions", "shot_references", "asset_rejections", "keyframe_image_qc", "keyframe_manual_reviews",
     "shot_prop_continuity_decisions"]) {
     for (const event of ["INSERT", "UPDATE", "DELETE"]) db.exec(`
       CREATE TRIGGER IF NOT EXISTS scheduling_revision_${table}_${event.toLowerCase()}

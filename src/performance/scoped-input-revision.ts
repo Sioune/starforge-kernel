@@ -14,14 +14,16 @@ export function installScopedInputRevision(db: DatabaseSync): void {
     `CASE WHEN ${alias}.entity_code<>'' THEN 'entity-code:' || COALESCE(${alias}.drama_id,'*') || ':' || ${alias}.entity_code END`,
   ];
   const tables = ["dramas", "episodes", "shots", "assets", "asset_items", "asset_dependencies",
-    "shot_asset_refs", "shot_references", "asset_rejections", "keyframe_image_qc", "keyframe_manual_reviews",
+    "shot_asset_refs", "shot_asset_ref_exclusions", "shot_references", "asset_rejections", "keyframe_image_qc", "keyframe_manual_reviews",
     "shot_prop_continuity_decisions", "jobs"];
   for (const table of tables) {
     for (const event of ["INSERT", "UPDATE", "DELETE"]) {
       const rows = event === "UPDATE" ? ["OLD", "NEW"] : [event === "DELETE" ? "OLD" : "NEW"];
       const selects: string[] = [];
       for (const row of rows) {
-        const keys = [`'row:${table}:' || ${row}.${table === "keyframe_image_qc" ? "asset_id" : "id"}`];
+        const rowId = table === "shot_asset_ref_exclusions" ? `${row}.shot_id || ':' || ${row}.item_id`
+          : `${row}.${table === "keyframe_image_qc" ? "asset_id" : "id"}`;
+        const keys = [`'row:${table}:' || ${rowId}`];
         if (table === "dramas") keys.push(project(`${row}.id`));
         else if (table === "episodes") keys.push(project(`${row}.drama_id`));
         else if (table === "shots") keys.push(`'shot:' || ${row}.id`, project(`(SELECT drama_id FROM episodes WHERE id=${row}.episode_id)`));

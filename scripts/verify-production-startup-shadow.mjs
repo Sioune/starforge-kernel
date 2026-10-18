@@ -18,6 +18,7 @@ import { dirname, join, relative, resolve, isAbsolute } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { releaseSourceFingerprint, assertReleaseSourceUnchanged } from './release-source-fingerprint.mjs';
+import { knownEmptySchemaMigration } from './background-isolation.mjs';
 
 const option = name => { const i = process.argv.indexOf(name); return i < 0 ? undefined : process.argv[i + 1]; };
 const source = fs.realpathSync(resolve(import.meta.dirname, '..'));
@@ -61,6 +62,31 @@ function databaseRows(path) {
   } finally { if (db.isTransaction) db.exec('ROLLBACK'); db.close(); }
 }
 const rowHash = rows => digest(rows.map(row => JSON.stringify(row)).sort().join('\n'));
+export function compareStartupBusiness(before, after, shadowPid, startedAt) {
+  const allowances = [], changedTables = [], tableCounts = {};
+  for (const [name, original] of Object.entries(before)) {
+    const current = after[name]; tableCounts[name] = { before: original.length, after: current?.length ?? null };
+    if (name !== 'provider_process_owners') { if (!current || rowHash(original) !== rowHash(current)) changedTables.push(name); continue; }
+    if (!current) { changedTables.push(name); continue; }
+    // Reusing an original PID must not hide replacement of its owner row.
+    if (original.some(row => row.process_id === shadowPid)) {
+      if (rowHash(original) !== rowHash(current)) changedTables.push(name);
+      continue;
+    }
+    const oldOther = original.filter(row => row.process_id !== shadowPid), newOther = current.filter(row => row.process_id !== shadowPid);
+    if (rowHash(oldOther) !== rowHash(newOther)) changedTables.push(name);
+    const owned = current.filter(row => row.process_id === shadowPid);
+    if (owned.length > 1 || owned.some(row => !Number.isFinite(row.registered_at) || row.registered_at < startedAt || row.registered_at > Date.now() || typeof row.process_token !== 'string' || !row.process_token)) changedTables.push(name);
+    if (owned.length) allowances.push({ table: name, rows: owned.length, reason: 'Exact private shadow PID registration only; child exit observed before comparison' });
+  }
+  for (const [name, rows] of Object.entries(after)) if (!Object.hasOwn(before, name)) {
+    const migration = knownEmptySchemaMigration(before, name, rows);
+    if (migration) allowances.push(migration);
+    else if (!revisionTables.has(name) || rows.length > 1 || rows.some(row => row.id !== 1 || row.version !== 0)) changedTables.push(name);
+    else allowances.push({ table: name, rows: rows.length, reason: 'New empty scope revision table or initial id=1/version=0 metadata only' });
+  }
+  return { allBusinessRowsUnchanged: changedTables.length === 0, allowances, changedTables, tableCounts };
+}
 function sourceFrames(error) {
   return [...String(error?.stack ?? '').matchAll(/(file:\/\/\/[^\s)]+):(\d+):(\d+)/gu)].flatMap(match => {
     try { const name = relative(source, fileURLToPath(match[1])); return /^(?:src|scripts)[/\\]/u.test(name)
@@ -210,7 +236,8 @@ function installShadowBoundaries(directory) {
   return counters;
 }
 
-if (process.argv.includes('--child')) {
+const invokedDirectly = process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+if (invokedDirectly && process.argv.includes('--child')) {
   const directory = privateDirectory(option('--data')), port = Number(option('--port'));
   assert(port > 1024 && port < 65536 && port !== 8788, 'Private random loopback port required');
   Object.assign(process.env, { NODE_ENV: 'production', KERNEL_DATA_DIR: directory, KERNEL_MEDIA_RESOURCE_DB: join(directory, 'resources.sqlite'),
@@ -231,7 +258,7 @@ if (process.argv.includes('--child')) {
     process.send?.({ failed: true, counters, pid: process.pid, failureCode: code, failureName: /^[A-Za-z]+$/u.test(String(error?.name)) ? error.name : 'Error',
       failureFrames: frames, privateDiagnostic: String(error?.stack ?? error) }); process.exitCode = 1; process.disconnect?.();
   }
-} else {
+} else if (invokedDirectly) {
   assert(option('--db') && option('--tasks') && option('--out'), 'Explicit --db, --tasks and --out required');
   const database = fs.realpathSync(resolve(option('--db'))), tasks = fs.realpathSync(resolve(option('--tasks'))), out = resolve(option('--out'));
   assert(fs.statSync(database).isFile() && fs.statSync(tasks).isDirectory());
@@ -263,7 +290,6 @@ if (process.argv.includes('--child')) {
     if (message.failureCode) childFailureCode = message.failureCode; if (message.failureName) childFailureName = message.failureName;
     if (message.failureFrames) failureFrames = message.failureFrames; if (message.privateDiagnostic) privateDiagnostic = message.privateDiagnostic; });
   const exited = new Promise(ok => child.once('exit', code => { exitObserved = true; ok(code); })); child.once('error', () => { failed = true; });
-  const allowances = [], changedTables = [], tableCounts = {};
   try {
     const deadline = Date.now() + 45000;
     while (!ready) { assert(!failed && child.exitCode === null && Date.now() < deadline, 'Private startup did not become ready'); await delay(100); }
@@ -280,25 +306,7 @@ if (process.argv.includes('--child')) {
   }
   const after = databaseRows(join(directory, 'kernel.sqlite'));
   if (failure) fs.writeFileSync(join(directory, 'private-startup-error.log'), stderr + '\n' + privateDiagnostic, { flag: 'wx' });
-  for (const [name, original] of Object.entries(before)) {
-    const current = after[name]; tableCounts[name] = { before: original.length, after: current?.length ?? null };
-    if (name !== 'provider_process_owners') { if (!current || rowHash(original) !== rowHash(current)) changedTables.push(name); continue; }
-    if (!current) { changedTables.push(name); continue; }
-    // Reusing an original PID must not hide replacement of its owner row.
-    if (original.some(row => row.process_id === shadowPid)) {
-      if (rowHash(original) !== rowHash(current)) changedTables.push(name);
-      continue;
-    }
-    const oldOther = original.filter(row => row.process_id !== shadowPid), newOther = (current ?? []).filter(row => row.process_id !== shadowPid);
-    if (rowHash(oldOther) !== rowHash(newOther)) changedTables.push(name);
-    const owned = current?.filter(row => row.process_id === shadowPid) ?? [];
-    if (owned.length > 1 || owned.some(row => !Number.isFinite(row.registered_at) || row.registered_at < startedAt || row.registered_at > Date.now() || typeof row.process_token !== 'string' || !row.process_token)) changedTables.push(name);
-    if (owned.length) allowances.push({ table: name, rows: owned.length, reason: 'Exact private shadow PID registration only; child exit observed before comparison' });
-  }
-  for (const [name, rows] of Object.entries(after)) if (!Object.hasOwn(before, name)) {
-    if (!revisionTables.has(name) || rows.length > 1 || rows.some(row => row.id !== 1 || row.version !== 0)) changedTables.push(name);
-    else allowances.push({ table: name, rows: rows.length, reason: 'New empty scope revision table or initial id=1/version=0 metadata only' });
-  }
+  const { allowances, changedTables, tableCounts } = compareStartupBusiness(before, after, shadowPid, startedAt);
   const taskPackagesUnchanged = taskManifestHash(taskFiles(copiedTasks)) === taskManifestHash(sourceTasksBefore);
   const sourceTasksAfter = taskFiles(tasks);
   const sourceTaskSnapshotUnchanged = taskManifestHash(sourceTasksAfter) === taskManifestHash(sourceTasksBefore);

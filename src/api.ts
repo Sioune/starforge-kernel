@@ -1,4 +1,5 @@
 import { Hono, type Context } from "hono";
+import { manualAssetRefConflict } from "./assets/asset-coverage-basis.ts";
 import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./engine/job-business-owner.ts";
 import { jimengPreparationIssue, installJimengKeyframeEligibility } from "./engine/jimeng-input-eligibility.ts";
 import { listDurableTextInvocations, cancelDurableTextInvocation, authorizeDurableTextRetry } from "./engine/durable-invoke.ts";
@@ -3245,13 +3246,14 @@ api.post("/shots/:id/asset-refs", async (c) => {
     shotId: c.req.param("id"),
     itemId: body.itemId,
     role: body.role ?? "character",
+    source: "manual",
   });
   if (!result.ok) return fail(c as never, 409, result.error.code, result.error.message);
   return c.json({ ok: true, ref: result.ref }, 201);
 });
 
 api.delete("/shots/:id/asset-refs/:refId", (c) => {
-  const ok = removeShotAssetRef(c.req.param("id"), c.req.param("refId"));
+  const ok = removeShotAssetRef(c.req.param("id"), c.req.param("refId"), { source: "manual" });
   if (!ok) return fail(c as never, 404, "REF_NOT_FOUND", "引用不存在");
   return c.json({ ok: true });
 });
@@ -4672,6 +4674,10 @@ api.post("/shots/:id/generate", async (c) => {
   const capability = body.capability ?? "image";
   if (!CAPABILITIES.includes(capability)) {
     return fail(c as never, 400, "INVALID_CAPABILITY", `能力域只能是 ${CAPABILITIES.join(" / ")}`);
+  }
+  if (capability === "image") {
+    const conflict = manualAssetRefConflict(shot.id);
+    if (conflict) return fail(c as never, 409, "REF_MANUALLY_REMOVED", conflict);
   }
   if (capability === "video") {
     const readiness = videoPromptReadiness(shot);

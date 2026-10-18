@@ -13,6 +13,7 @@ import { get, fromJson } from "../db.ts";
 import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "./mounted-evidence-audit.ts";
 import { mountedStoryHistory, type MountedStoryHistory } from "./mounted-story-evidence.ts";
 import { currentHumanEntityDecisions, type HumanEntityDecisionReceipt } from "./human-entity-decisions.ts";
+import { isShotAssetRefExcluded, listShotAssetRefExclusions } from "./asset-ref-exclusions.ts";
 import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, decodeSceneQuotePair, decodeVisibleStoryQuote, sceneVisibleQuote,
   SCENE_BINDINGS_SCHEMA, SCENE_BINDINGS_EVIDENCE_SCHEMA,
   assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
@@ -26,6 +27,7 @@ export type AssetDiscoveryInput = { shotId: string; episodeId: string; inputSign
   scene?: SceneAssetContext;
   mountedHistory?: MountedStoryHistory;
   humanIdentity?: HumanEntityDecisionReceipt;
+  excluded?: Array<{ itemId: string; kind: string; itemType: string; entityCode: string; entityName: string }>;
   mounted?: Array<{ itemId: string; name: string; kind: string; itemType: string; ready: boolean }>;
   confirmed: string; trigger: string; library: Array<{ kind: string; name: string; aliases: string[]; status: string; itemType: string; distinctFrom?: string[] }> };
 type DiscoveryEntity = { kind: "character" | "location" | "prop"; name: string; visual: string; quote: string; reason: string };
@@ -61,6 +63,8 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
   const episodeSignature = episodeMountingInputSignature(episode.id);
   const formal = purpose === "repair" ? formalCorrectionContext(shotId, candidateAssetId, visualAvailable) : undefined;
   const humanIdentity = currentHumanEntityDecisions(shotId);
+  const excluded = listShotAssetRefExclusions(shotId).map(({ itemId, kind, itemType, entityCode, entityName }) =>
+    ({ itemId, kind, itemType, entityCode, entityName }));
   // Full inventory concerns this shot's confirmed story and identity mounts.
   // Other shots and asset approval progress must not perpetually restart it.
   // A repair additionally binds the exact derived input that raised the issue.
@@ -73,6 +77,7 @@ export function assetDiscoveryInput(shotId: string, trigger: string, purpose: "r
   return { shotId, episodeId: episode.id, episodeSignature, inputSignature, confirmed, trigger, purpose, formal, scene,
     ...(mountedHistory ? { mountedHistory } : {}),
     ...(humanIdentity ? { humanIdentity } : {}),
+    ...(excluded.length ? { excluded } : {}),
     ...(purpose === "mounted" ? { mountedTargetIds } : {}),
     mounted: listShotAssetRefs(shot.id).map(ref => ({ itemId: ref.itemId, name: ref.item?.entityName ?? "",
       kind: ref.item?.kind ?? "", itemType: ref.item?.itemType ?? "", ready: ref.ready })),
@@ -103,6 +108,7 @@ export function assetDiscoveryRequest(input: AssetDiscoveryInput, policyVersion:
   return { referenceImages: formalCorrectionReferences(input.formal), prompt: [
     "运行中资产缺口复核。先判断剧情依据，再提出挂载/复用/补建建议；本步骤不生成图片、不改剧情。",
     "trigger 是待核验的问题，不是事实来源。只有 confirmed 的实际可见出场可以支持实体。台词提及、所有者名字、衍生提示词、审核建议不能创造人物或物件。",
+    ...(input.excluded?.length ? ["excluded 是用户明确移除的资产引用，不能重新补挂、改用其他版本或补建同一实体来绕过。若实际可见剧情仍确实需要该实体，返回 needs-decision 并说明人工选择与画面要求的冲突；不能静默 covered 略过必要实体。"] : []),
     policyVersion === 1
       ? "为每个必要实体逐字引用 confirmed 中包含该实体名称（或已登记别名）的原文 quote，并说明实际出场和剧情作用。优先复用库中主名/别名，同一人物须准备面部和全身，不能凭猜测合并两个身份。"
       : "为每个必要实体逐字引用 confirmed 的实际可见原文 quote，并说明出场和剧情作用。复用已挂载实体时，不要求资产主名逐字出现：可根据位置、用途、持用者及同一场景上下文提出本镜短称与已挂载主名的对应。entities.name 使用已挂载主名，quote 保留实际短称原文，不改引文或剧情。未挂载实体仍须引用包含名称或登记别名的原文。同一人物须准备面部和全身，不能凭猜测合并两个身份。",
@@ -235,6 +241,8 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
       || [entity.name, entity.visual, entity.quote, entity.reason].some(v => typeof v !== "string" || !v.trim())) return invalid("实体信息缺失");
     const names = [entity.name, ...input.library.filter(item => item.kind === entity.kind
       && (item.name === entity.name || item.aliases.includes(entity.name))).flatMap(item => [item.name, ...item.aliases])];
+    if (input.excluded?.some(exclusion => exclusion.kind === entity.kind && names.includes(exclusion.entityName)))
+      throw Object.assign(new Error(`「${entity.name}」的资产引用已被人工移除，请核对可见剧情或明确重新挂载；不能由分析回执自动恢复。`), { code: "REF_MANUALLY_REMOVED" });
     if (!input.confirmed.includes(entity.quote)) return invalid("没有确认剧情的逐字出场依据");
     const explicitBinding = report.bindings?.find(binding => binding.kind === entity.kind && binding.mention === entity.name
       && binding.currentQuote && sceneVisibleQuote(input.scene!.current, entity.quote));
@@ -326,7 +334,11 @@ export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDisc
     }
     parseAssetDiscovery(JSON.stringify(report), latest, Boolean(mountedAuditJobId));
   }
-  catch { return { ok: false, code: "ASSET_DISCOVERY_STALE", message: "实体来源或登记别名已变化，旧资产分析需重新核对" }; }
+  catch (error) {
+    if ((error as { code?: string })?.code === "REF_MANUALLY_REMOVED")
+      return { ok: false, code: "REF_MANUALLY_REMOVED", message: error instanceof Error ? error.message : "资产引用已被人工移除，请明确重新挂载" };
+    return { ok: false, code: "ASSET_DISCOVERY_STALE", message: "实体来源或登记别名已变化，旧资产分析需重新核对" };
+  }
   const approval = report.bindings?.length && latest.scene
     ? { context: latest.scene, bindings: report.bindings, auditJobId: bindingAuditJobId ?? "" } : undefined;
   if (approval) {
@@ -379,6 +391,11 @@ export function assetDiscoveryPlan(input: AssetDiscoveryInput, report: AssetDisc
       entity.matchedItemId = itemId; entity.needsCreate = false;
       entity.matchedUid = item.uid; entity.matchedTitle = item.title; entity.matchedStatus = item.status;
     }
+    const item = entity.matchedItemId ? library.find(candidate => candidate.id === entity.matchedItemId) : undefined;
+    if (isShotAssetRefExcluded(shot.id, item ?? { id: entity.matchedItemId ?? "", kind: entity.kind as "character" | "location" | "prop",
+      itemType: entity.itemType ?? (entity.kind === "character" ? "identity-face" : entity.kind === "location" ? "location-master" : "prop-master"),
+      entityCode: "", entityName: entity.name }))
+      return { ok: false, code: "REF_MANUALLY_REMOVED", message: `「${entity.name}」的资产引用已被人工移除，请明确重新挂载；没有应用分析或新建替代草稿。` };
   }
   const targetPlan = result.plan.shots.find(s => s.shotId === shot.id)!;
   const mountedIds = new Set(listShotAssetRefs(shot.id).map(ref => ref.itemId));

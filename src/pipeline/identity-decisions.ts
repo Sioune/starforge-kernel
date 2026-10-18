@@ -167,7 +167,7 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
       for (const ref of listShotAssetRefs(shotId).filter(ref => choice.originalItemIds.includes(ref.itemId) && !choice.itemIds.includes(ref.itemId)))
         removeShotAssetRef(shotId, ref.id);
       for (const id of choice.itemIds) if (!listShotAssetRefs(shotId).some(ref => ref.itemId === id)) {
-        const result = addShotAssetRef({ shotId, itemId: id });
+        const result = addShotAssetRef({ shotId, itemId: id, source: "manual" });
         if (!result.ok) conflict(result.error.message);
       }
     }

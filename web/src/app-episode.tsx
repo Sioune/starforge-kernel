@@ -1805,7 +1805,7 @@ export function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged
       </div>
       <p className="hint" style={{ marginTop: 6 }}>
         引用资产库里的<strong>条目</strong>（不是某一张图）。生成时自动取其<strong>已批准正式版</strong>当参考图；
-        以后换了正式版，本分镜下次生成自动跟随。<strong>双击资产卡片可打开详情。</strong>
+        以后换了正式版，本分镜下次生成自动跟随。手动移除后不会自动补回，需要时可重新引用。<strong>双击资产卡片可打开详情。</strong>
       </p>
 
       <ErrorLine text={error} />

@@ -8,6 +8,7 @@ import { fork } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
 import { installBackgroundIsolation, compareBackgroundBusiness } from './background-isolation.mjs';
+import { compareStartupBusiness } from './verify-production-startup-shadow.mjs';
 import { waitForFinalAuditPermission, observeReplayUntilDone, captureNaturallyIdleSnapshot } from './background-replay-protocol.mjs';
 
 if (process.argv.includes('--protocol-fixture-child')) {
@@ -165,6 +166,34 @@ if (process.argv.includes('--protocol-fixture-child')) {
     assert.equal(compareBackgroundBusiness({}, { scheduling_input_revision: [{ id: 1, version: 1 }] }, 5001, now).allBusinessRowsUnchanged, false);
     assert.equal(compareBackgroundBusiness({}, { unknown_new_business: [] }, 5001, now).allBusinessRowsUnchanged, false);
   });
+  for (const [phase, compare] of [['startup', compareStartupBusiness], ['background', compareBackgroundBusiness]]) {
+    test(`${phase} records only the new empty manual-reference exclusion schema and preserves every existing row/table`, () => {
+      const now = Date.now(), name = 'shot_asset_ref_exclusions';
+      const row = { shot_id: 'shot-original', item_id: 'item-original', kind: 'character', item_type: 'identity-face',
+        entity_code: 'entity-original', entity_name: 'original', created_at: '2026-10-18T00:00:00.000Z' };
+      const before = { jobs: [{ id: 'job-original', status: 'succeeded' }] };
+      const added = compare(before, { ...before, [name]: [] }, 5001, now);
+      assert.equal(added.allBusinessRowsUnchanged, true);
+      assert.deepEqual(added.changedTables, []);
+      assert.deepEqual(added.allowances, [{ table: name, rows: 0, reason: 'known-empty-schema-migration' }]);
+      for (const [original, after, changed] of [
+        [before, { ...before, [name]: [row] }, name],
+        [{ ...before, [name]: [row] }, { ...before, [name]: [] }, name],
+        [{ ...before, [name]: [] }, { ...before, [name]: [row] }, name],
+        [{ ...before, [name]: [] }, before, name],
+        [before, { ...before, unknown_new_business: [] }, 'unknown_new_business'],
+        [before, { [name]: [] }, 'jobs'],
+      ]) {
+        const rejected = compare(original, after, 5001, now);
+        assert.equal(rejected.allBusinessRowsUnchanged, false);
+        assert(rejected.changedTables.includes(changed));
+      }
+      const unchanged = compare({ ...before, [name]: [row] }, { ...before, [name]: [{ ...row }] }, 5001, now);
+      assert.equal(unchanged.allBusinessRowsUnchanged, true); assert.deepEqual(unchanged.allowances, []);
+      const altered = compare({ ...before, [name]: [row] }, { ...before, [name]: [{ ...row, entity_name: 'changed' }] }, 5001, now);
+      assert.equal(altered.allBusinessRowsUnchanged, false);
+    });
+  }
   test('private background replay fences real filesystem, redirected paths, SQLite exports, sockets, processes and workers', async () => {
     const root = fs.realpathSync(tmpdir()), directory = fs.mkdtempSync(join(root, 'starforge-background-isolation-fixture-'));
     const data = join(directory, 'private'), outside = join(directory, 'outside'), redirect = join(data, 'redirect'), dangling = join(data, 'dangling');

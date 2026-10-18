@@ -213,6 +213,7 @@ run(process.execPath, [
   "src/assets/continuity-contract.test.ts",
   "src/assets/asset-mounting.test.ts",
   "src/assets/shot-reference-choice.test.ts",
+  "src/assets/manual-asset-ref-removal.test.ts",
   "src/assets/formal-correction.test.ts",
   "src/assets/asset-coverage-basis.test.ts",
   "src/import/episode-import.test.ts",

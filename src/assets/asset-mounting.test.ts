@@ -10,6 +10,7 @@ const { db, run } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, updateShot } = await import("../domain.ts");
 const { createAssetItem, listAssetItems } = await import("./asset-items.ts");
 const { listShotAssetRefs } = await import("./shot-refs.ts");
+const { recordShotAssetRefExclusion } = await import("./asset-ref-exclusions.ts");
 const { writeAssetContinuity } = await import("./continuity-contract.ts");
 const { applyEpisodeMounting, planEpisodeMountingFromOutput, episodeMountingInputSignature } = await import("./asset-mounting.ts");
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
@@ -93,4 +94,15 @@ test("挂载中途失败时撤回本次全部草稿和依赖，不留下半份�
   assert.equal(listAssetItems({ dramaId: drama.id }).length, 0);
   assert.equal(listShotAssetRefs(shot.id).length, 0);
   assert.equal(applyEpisodeMounting(preview).createdItems, 2);
+});
+
+test("人工删除后旧整集挂载回执失效，重新分析也不能补回或创建替代草稿", () => {
+  const f = fixture(), item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "PAT", entityName: "患者", itemType: "identity-face", title: "面部" });
+  const original = plan(f.episode.id), before = listAssetItems({ dramaId: f.drama.id }).map(item => item.id);
+  recordShotAssetRefExclusion(f.shot.id, item);
+  assert.throws(() => applyEpisodeMounting(original), { code: "MOUNTING_INPUT_CHANGED" });
+  const fresh = plan(f.episode.id);
+  assert.throws(() => applyEpisodeMounting(fresh), { code: "REF_MANUALLY_REMOVED" });
+  assert.deepEqual(listAssetItems({ dramaId: f.drama.id }).map(item => item.id), before);
+  assert.equal(listShotAssetRefs(f.shot.id).length, 0);
 });

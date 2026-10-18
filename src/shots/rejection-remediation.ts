@@ -15,6 +15,8 @@ import {
   type Rejection,
 } from "../assets/asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs, roleForAssetKind } from "../assets/shot-refs.ts";
+import { isShotAssetRefExcluded } from "../assets/asset-ref-exclusions.ts";
+import { readAssetContinuity } from "../assets/continuity-contract.ts";
 import { getEpisode, getShot } from "../domain.ts";
 import { createJob, getJobExecution, type PublicJob } from "../engine/runner.ts";
 import { invokeText } from "../engine/invoke.ts";
@@ -648,6 +650,16 @@ export function applyRejectionAssetCooperation(shotId: string, gaps: RejectionAs
   for (const gap of gaps) {
     try {
       const matchedItem = gap.matchedItemId ? existingItems.find((item) => item.id === gap.matchedItemId || item.uid === gap.matchedItemId) : undefined;
+      const types = gap.kind === "character" ? ["identity-face", "stage-outfit"] as const : [GAP_ITEM_TYPE[gap.kind]];
+      const identities = matchedItem ? [matchedItem] : existingItems.filter(item => item.kind === gap.kind
+        && [item.entityName, ...readAssetContinuity(item.specJson).aliases].some(name => norm(name) === norm(gap.name)));
+      if ((identities.length ? identities : [{ id: "", entityCode: "", entityName: gap.name }]).some(identity =>
+        types.some(itemType => isShotAssetRefExcluded(shotId, {
+          id: identity.id, kind: gap.kind, itemType, entityCode: identity.entityCode, entityName: identity.entityName,
+        })))) {
+        skipped.push({ name: gap.name, reason: "该实体的参考已由你手动移除，不会通过审核修复重新补挂或补建，请明确重新引用后再继续" });
+        continue;
+      }
       if (gap.kind === "character") {
         ensureCharacterPair(gap.name, gap.visual, gap.reason ?? "", matchedItem);
         continue;

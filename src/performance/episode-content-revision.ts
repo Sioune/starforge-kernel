@@ -11,6 +11,8 @@ export function installEpisodeContentRevision(db: DatabaseSync): void {
     assets: { fields: ["drama_id", "job_id", "shot_id", "asset_item_id", "kind", "path", "selected", "sha256", "mime", "bytes", "width", "height", "duration_ms"],
       episode: row => `(SELECT episode_id FROM shots WHERE id=${row}.shot_id)` },
     shot_asset_refs: { fields: ["shot_id", "item_id", "role"], episode: row => `(SELECT episode_id FROM shots WHERE id=${row}.shot_id)` },
+    shot_asset_ref_exclusions: { fields: ["shot_id", "item_id", "kind", "item_type", "entity_code", "entity_name"],
+      episode: row => `(SELECT episode_id FROM shots WHERE id=${row}.shot_id)` },
     shot_references: { fields: ["shot_id", "asset_id", "path", "url", "title", "role", "ord"], episode: row => `(SELECT episode_id FROM shots WHERE id=${row}.shot_id)` },
     asset_items: { fields: ["drama_id", "kind", "category", "entity_name", "entity_code", "item_type", "variant", "seq", "title", "prompt", "negative_prompt", "spec_json", "status", "approved_asset_id"],
       select: row => `SELECT DISTINCT s.episode_id FROM shot_asset_refs r JOIN shots s ON s.id=r.shot_id WHERE r.item_id=${row}.id` },
