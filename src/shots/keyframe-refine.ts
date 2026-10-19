@@ -15,6 +15,7 @@ import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts"
 import { sceneBackgroundPrompt, stripSceneBackgroundPrompt } from "./scene-background.ts";
 import { videoStory } from "./video-prompt-contract.ts";
 import { getKeyframeImageQc, keyframeQcAccepted } from "./keyframe-image-qc.ts";
+import type { ManualKeyframeContinuationContext } from "../pipeline/manual-keyframe-request.ts";
 
 /**
  * 关键帧「带历史驳回档案精修」。
@@ -389,6 +390,7 @@ export function buildPanelRefinePrompt(input: {
 
 export async function createKeyframeRefineJob(input: {
   shotId: string;
+  manualKeyframeContinuation?: ManualKeyframeContinuationContext;
   assetId?: string;
   profileId?: string;
   historyLimit?: number;
@@ -523,12 +525,14 @@ export async function createKeyframeRefineJob(input: {
     targetType: "shot",
     targetId: shot.id,
     profileId,
+    manualKeyframeContinuation: input.manualKeyframeContinuation,
     request: {
       prompt,
       negativePrompt,
       referenceImages: references,
       options: {
         taskRole: "keyframe-image",
+        ...(input.manualKeyframeContinuation ? { keyframeSourceSignature: input.manualKeyframeContinuation.sourceSignature } : {}),
         aspectRatio: resolvedPanel !== "whole" && rect ? `${rect.width}:${rect.height}` : aspectRatio,
         refineMode: resolvedPanel === "whole" ? "edit-from-keyframe-history" : "edit-single-panel-from-history",
         refineFromAssetId: plan.baseAssetId,

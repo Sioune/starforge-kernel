@@ -36,6 +36,7 @@ import { recoverCodexImageOutput, inspectOriginalCodexImageState, codexImageUnsu
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
+import { manualKeyframeRequestSignature, type ManualKeyframeContinuationContext } from "../pipeline/manual-keyframe-request.ts";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -338,6 +339,8 @@ export type CreateJobInput = {
   activeTaskKey?: string;
   /** 记录自动修正与首轮任务的业务关系。 */
   retryOfJobId?: string;
+  /** Server-captured manual handoff; clients cannot inject this through options. */
+  manualKeyframeContinuation?: ManualKeyframeContinuationContext;
 };
 
 export type CreateJobResult =
@@ -429,6 +432,7 @@ function createOwnedJob(input: CreateJobInput): CreateJobResult {
       ...(currentJobBusinessOwner() ? { pipelineOwner: currentJobBusinessOwner() } : {}),
     },
   };
+  delete request.options!.manualKeyframeContinuation;
   const dramaId = (() => {
     if (input.targetType === "episode") return getEpisode(input.targetId)?.dramaId ?? null;
     if (input.targetType === "shot") {
@@ -452,6 +456,12 @@ function createOwnedJob(input: CreateJobInput): CreateJobResult {
   }
   const estimate = adapter?.estimate?.(profile, request);
   const id = newId("job");
+  if (input.capability === "image" && input.targetType === "shot" && !currentJobBusinessOwner()
+    && !request.options?.pipelineOwner && input.manualKeyframeContinuation?.shotId === input.targetId) {
+    request.options = { ...request.options, manualKeyframeContinuation: {
+      ...input.manualKeyframeContinuation, jobId: id, requestSignature: manualKeyframeRequestSignature(request),
+    } };
+  }
   const now = nowIso();
   run(
     `INSERT INTO jobs

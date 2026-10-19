@@ -196,7 +196,7 @@ import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
   episodePlanningRunId, recordEpisodePlanningCompletion,
-  keyframeInputSignature, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
@@ -4661,6 +4661,7 @@ api.get("/shots/:id/reference-packing", (c) => {
 api.post("/shots/:id/generate", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const manualContinuation = !currentJobBusinessOwner() ? manualKeyframeContinuationContext(shot.id) : undefined;
   const body = (await c.req.json().catch(() => ({}))) as {
     capability?: Capability;
     profileId?: string;
@@ -4893,7 +4894,8 @@ api.post("/shots/:id/generate", async (c) => {
 
   // 画面比例是剧级契约，不能被单次请求的 options 覆盖掉。
   // 生视频时长同样以分镜规划为准，避免调用方漏传后落到供应商默认值。
-  const requestedOptions = body.options ?? {};
+  const requestedOptions = { ...body.options };
+  delete requestedOptions.manualKeyframeContinuation;
   const generationOptions = capability === "image"
     ? { ...requestedOptions, taskRole: "keyframe-image", aspectRatio: dramaAspect,
         keyframePriorityUids: readiness?.priorityUids ?? [],
@@ -4928,6 +4930,7 @@ api.post("/shots/:id/generate", async (c) => {
     targetType: "shot",
     targetId: shot.id,
     profileId: body.profileId,
+    manualKeyframeContinuation: capability === "image" ? manualContinuation : undefined,
     idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined,
     transfer: {
       allowedDataClasses: body.allowedDataClasses as never,
@@ -4978,11 +4981,13 @@ api.get("/shots/:id/refine-keyframe", (c) => {
 api.post("/shots/:id/refine-keyframe", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
+  const manualContinuation = !currentJobBusinessOwner() ? manualKeyframeContinuationContext(shot.id) : undefined;
   const body = (await c.req.json().catch(() => ({}))) as {
     assetId?: string; profileId?: string; historyLimit?: number; panel?: KeyframePanelChoice;
   };
   const result = await createKeyframeRefineJob({
     shotId: shot.id,
+    manualKeyframeContinuation: manualContinuation,
     assetId: body.assetId,
     profileId: body.profileId,
     historyLimit: body.historyLimit,

@@ -97,6 +97,7 @@ import { acceptedBriefAfter, freshAssetCandidateAfter, assetGenerationJobs, asse
 import { imageAttemptLimitForShot } from "./image-attempt-limit.ts";
 import { ownedAssetReviewCandidate } from "./asset-review-acceptance.ts";
 import { automaticImageReplanLimit } from "../shared/automatic-image-limit.ts";
+import { manualKeyframeRequestSignature, type ManualKeyframeContinuationContext, type ManualKeyframeContinuationReceipt } from "./manual-keyframe-request.ts";
 import { recordAutomationEvent } from "./automation-observability.ts";
 import { planningCompletion, planningCompletionCurrent, legacyPlanningCompletion,
   type PlanningCompletion, type PlanningStage } from "./planning-completion.ts";
@@ -228,6 +229,10 @@ type PipelineState = {
   upscaleWait?: { featureId: string; runId: string; preparedAt: string };
   shotSchedulerVersion?: 1;
   resumedSelectedKeyframe?: { assetId: string };
+  /** A server-bound manual image reviews the original exhausted checkpoint, never a new paid round. */
+  manualKeyframeContinuation?: ManualKeyframeContinuationReceipt & {
+    assetId: string; status: "reviewing" | "passed" | "failed" | "invalidated"; adoptedAt: string; finishedAt?: string;
+  };
   /** Only an explicit episode resume may release this episode-owned cancellation. */
   episodeCancellation?: { version: 1; runId: string; cancelledAt: string; previousStatus: "running" | "attention";
     originalActiveJobId?: string | null };
@@ -823,6 +828,15 @@ function humanResolvedCancelledAppearance(child: PipelineRow, parent: PipelineRo
 function changedBlockedCheckpointCanContinue(child: PipelineRow, parent: PipelineRow, shot: Shot): boolean {
   if (child.status !== "attention" || pipelineLaneById.has(child.id)) return false;
   const state = pipelineState(child);
+  const qualityRound = currentKeyframeRound(state, shot.id);
+  const qualityCode = fromJson<{ code?: string }>(child.error_json, {}).code;
+  // A changed job receipt/prompt cannot replenish an exhausted image round.
+  // Only a usable human selection or a server-bound manual candidate can
+  // release this quality stop; the latter has its own fresh handoff below.
+  if (MANUAL_KEYFRAME_QUALITY_STOPS.has(qualityCode ?? "")
+    && (qualityCode === "KEYFRAME_IMAGE_ROUND_EXHAUSTED"
+      || qualityRound && qualityRound.generations.length >= keyframeImageLimit(qualityRound))
+    && !usableSelectedAsset(shot.id, "image")) return false;
   if (!state.blockedInputSignature || state.blockedInputSignature === shotCheckpointSignature(shot)) return false;
   if (!state.assetDiscovery) return true;
   const frontier = shotFrontier(parent, shot, state);
@@ -1553,6 +1567,202 @@ function currentKeyframeRound(state: PipelineState, shotId: string): KeyframeRou
   // A setting change adjusts the ceiling of this same ledger, never its paid count.
   return { ...round, imageLimit, replanLimit: round.replanLimit === 2 ? 2
     : Math.max(round.replanLimit ?? KEYFRAME_ROUND_REPLANS, automaticImageReplanLimit(imageLimit)) };
+}
+
+const MANUAL_KEYFRAME_QUALITY_STOPS = new Set(["KEYFRAME_REPAIR_REQUIRED", "KEYFRAME_IMAGE_ROUND_EXHAUSTED",
+  "KEYFRAME_REPEAT_HARD_GATE", "KEYFRAME_STRATEGY_CHANGE_REQUIRED", "KEYFRAME_REMEDIATION_REQUIRED"]);
+
+function manualKeyframeStopAt(row: PipelineRow, state: PipelineState): string {
+  const blockedAt = state.keyframeBlocks?.[row.scope_shot_id!]?.blockedAt;
+  if (blockedAt) return blockedAt;
+  const previous = state.manualKeyframeContinuation;
+  // A failed manual QC updates the checkpoint's audit timestamp, but it does
+  // not create a new automatic round/quality stop. Preserve that same stop
+  // when the user explicitly rechecks or approves this exact candidate.
+  if (previous?.status === "failed" && previous.runId === row.run_id && previous.checkpointId === row.id
+    && previous.roundId === currentKeyframeRound(state, row.scope_shot_id!)?.id
+    && previous.originalErrorCode === fromJson<{ code?: string }>(row.error_json, {}).code) return previous.blockedAt;
+  return row.updated_at;
+}
+
+function manualKeyframeCheckpointAvailable(row: PipelineRow, parent: PipelineRow, state: PipelineState): boolean {
+  const config = pipelineConfig(parent), parentState = pipelineState(parent);
+  const round = currentKeyframeRound(state, row.scope_shot_id!);
+  return Boolean(row.scope_shot_id && row.parent_pipeline_id === parent.id && row.run_id === parent.run_id
+    && row.episode_id === parent.episode_id && ["running", "attention"].includes(parent.status)
+    && config.runScope === "production" && config.autoReviewEnabled !== false && reviewProfileFor(config, true)
+    && parentState.shotSchedulerVersion === 1 && !parentState.episodeCancellation && !parentState.manualShotHold
+    && shotResumeScopeAllows(parentState, parent.run_id, row.id)
+    && row.stage === "generate-keyframes" && !row.active_job_id && !state.manualShotHold && !state.episodeCancellation
+    && !state.assetDiscovery && !state.assetRepair && !state.independentAssetPreparation && !state.keyframeRemediationJob
+    && !state.propContinuityBlocks?.[row.scope_shot_id]
+    && !requiresAssetCorrection(state.keyframeBlocks?.[row.scope_shot_id]?.repairEvidence)
+    && !requiresAssetCorrection(state.keyframeHardFailure?.repairEvidence)
+    && !Object.values(state.skippedTasks ?? {}).some(task => task.targetId === row.scope_shot_id)
+    && round && round.generations.length >= keyframeImageLimit(round));
+}
+
+/** Capture before the manual request awaits anything. This metadata is not a job owner,
+ * a quality approval, a resume command, or permission for another automatic image. */
+export function manualKeyframeContinuationContext(shotId: string): ManualKeyframeContinuationContext | undefined {
+  const shot = getShot(shotId), parent = shot && rowForEpisode(shot.episodeId);
+  if (!shot || !parent) return;
+  const row = get<PipelineRow>(`SELECT * FROM episode_shot_pipelines
+    WHERE parent_pipeline_id=? AND run_id=? AND scope_shot_id=?`, parent.id, parent.run_id, shotId);
+  if (!row || row.status !== "attention" || pipelineLaneById.has(row.id)) return;
+  const state = pipelineState(row), code = fromJson<{ code?: string }>(row.error_json, {}).code;
+  const issue = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
+  if (!MANUAL_KEYFRAME_QUALITY_STOPS.has(code ?? "") || !manualKeyframeCheckpointAvailable(row, parent, state)
+    || issue && issue.runId === row.run_id && issue.status !== "resolved" && !MANUAL_KEYFRAME_QUALITY_STOPS.has(issue.code)
+    || hasInFlightKeyframeWork(shotId) || usableSelectedAsset(shotId, "video")) return;
+  return { pipelineId: parent.id, runId: row.run_id, checkpointId: row.id, shotId,
+    roundId: currentKeyframeRound(state, shotId)!.id, sourceSignature: keyframeInputSignature(shot),
+    blockedAt: manualKeyframeStopAt(row, state), originalErrorCode: code!, preferredAssetId: selectedAssets(shotId, "image")?.id ?? null };
+}
+
+function manualKeyframeCandidateRejected(shotId: string, assetId: string): boolean {
+  return listRejections("shot", shotId).some(rejection => !rejection.resolved
+    && (rejection.assetId === assetId || !rejection.assetId))
+    || get<{ decision: string }>(`SELECT decision FROM keyframe_manual_reviews
+      WHERE asset_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1`, assetId)?.decision === "revoke";
+}
+
+function manualKeyframeReceiptCandidate(receipt: ManualKeyframeContinuationReceipt) {
+  const execution = getJobExecution(receipt.jobId), assetId = (execution?.job.output as { assetId?: string } | undefined)?.assetId;
+  const candidate = typeof assetId === "string" ? getAsset(assetId) : undefined;
+  if (!execution || execution.job.status !== "succeeded" || execution.job.capability !== "image"
+    || execution.job.targetType !== "shot" || execution.job.targetId !== receipt.shotId
+    || execution.request.options?.pipelineOwner || receipt.jobId !== execution.job.id
+    || manualKeyframeRequestSignature(execution.request) !== receipt.requestSignature
+    || !candidate || candidate.kind !== "image" || candidate.shotId !== receipt.shotId || candidate.jobId !== execution.job.id
+    || !candidate.path || !existsSync(candidate.path) || manualKeyframeCandidateRejected(receipt.shotId, candidate.id)
+    || get<{ id: string }>(`SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND capability='image'
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`, receipt.shotId)?.id !== execution.job.id) return;
+  const shot = getShot(receipt.shotId), refs = listShotAssetRefs(receipt.shotId);
+  if (!shot || keyframeInputSignature(shot) !== receipt.sourceSignature
+    || keyframeGenerationInputStale(execution.request, receipt.sourceSignature, refs.map(ref => ref.itemId))) return;
+  const plan = planShotReferences(shot.id, "image");
+  if (plan.blocked.length || plan.references.some(expected => !execution.request.referenceImages?.some(actual =>
+    actual.logicalId === expected.logicalId && actual.path === expected.path && actual.url === expected.url))) return;
+  // Refinement may add history/panel references, but it cannot omit the mounted
+  // formal references or use an obsolete predecessor's Last frame.
+  const relation = sceneRelation(shot.id);
+  if (relation?.mode === "continuous") {
+    const previous = relation.previousAssetId ? getAsset(relation.previousAssetId) : undefined;
+    const expected = previous ? `scene-handoff:${previous.id}:${previous.sha256}` : "";
+    if (!relation.ready || !execution.request.referenceImages?.some(ref => ref.role === "scene-handoff" && ref.logicalId === expected)) return;
+  }
+  return candidate;
+}
+
+/** Recheck business intent after every async review. QC's own input fence does not
+ * include a user's pipeline pause, cancellation, new run or preferred selection. */
+function currentManualKeyframeReview(snapshot: PipelineRow) {
+  const row = reloadPipeline(snapshot), state = row && pipelineState(row), receipt = state?.manualKeyframeContinuation;
+  const parent = row && get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id!);
+  const shot = receipt && getShot(receipt.shotId), candidate = receipt && manualKeyframeReceiptCandidate(receipt);
+  if (!row || row.status !== "running" || row.run_id !== snapshot.run_id || !state || !receipt || receipt.status !== "reviewing"
+    || !parent || parent.status !== "running" || !manualKeyframeCheckpointAvailable(row, parent, state)
+    || row.id !== receipt.checkpointId || row.run_id !== receipt.runId || parent.id !== receipt.pipelineId
+    || row.scope_shot_id !== receipt.shotId || currentKeyframeRound(state, receipt.shotId)?.id !== receipt.roundId
+    || !shot || shot.episodeId !== parent.episode_id || keyframeInputSignature(shot) !== receipt.sourceSignature
+    || (selectedAssets(shot.id, "image")?.id ?? null) !== receipt.preferredAssetId
+      && !(selectedAssets(shot.id, "image")?.id === receipt.assetId && keyframeQcAccepted(getKeyframeImageQc(receipt.assetId)))
+    || !candidate || candidate.id !== receipt.assetId || usableSelectedAsset(shot.id, "video")
+    || get(`SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND status IN ('queued','running') LIMIT 1`, shot.id)) return;
+  return { row, state, receipt, parent, shot, candidate };
+}
+
+function invalidateManualKeyframeReview(snapshot: PipelineRow): void {
+  const row = reloadPipeline(snapshot);
+  if (!row || row.status !== "running" || row.run_id !== snapshot.run_id) return;
+  const state = pipelineState(row), receipt = state.manualKeyframeContinuation;
+  if (!receipt || receipt.status !== "reviewing") return;
+  updatePipeline(row, { status: "attention", state: { ...state, manualKeyframeContinuation: {
+    ...receipt, status: "invalidated", finishedAt: nowIso() } },
+    message: "人工候选审核期间运行、输入或人工决定已变化；保留候选与原次数，不覆盖当前选择、不重新生图",
+    error: { code: receipt.originalErrorCode, message: "人工候选接续依据已变化，请核对当前检查点" } });
+}
+
+async function reviewManualKeyframeContinuation(row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
+  let current = currentManualKeyframeReview(row);
+  if (!current) { invalidateManualKeyframeReview(row); return; }
+  const profileId = reviewProfileFor(config, true);
+  if (!profileId) throw new PipelineApiError("KEYFRAME_IMAGE_QC_UNAVAILABLE", "人工候选保留；需配置图片审核通道，不重新生图", false);
+  const retry = current.state.activeRecoveryKey ? current.state.recoveryIssues?.[current.state.activeRecoveryKey] : undefined;
+  const configuredTimeout = Number(getProfile(profileId)?.config.timeoutMs) || 20 * 60_000;
+  const timeoutMs = keyframeQcTimeoutForRetry(configuredTimeout, retry?.attempts.technical ?? 0);
+  const qc = await runKeyframeImageQc(current.shot.id, current.candidate.id, { profileId, timeoutMs });
+  current = currentManualKeyframeReview(row);
+  if (!current) { invalidateManualKeyframeReview(row); return; }
+  const { state, receipt, shot, candidate } = current;
+  row = current.row;
+  if (qc.status === "running" || qc.status === "pending") return;
+  const freshQc = getKeyframeImageQc(candidate.id);
+  if (freshQc?.status === "error" && !keyframeQcAccepted(freshQc)) throw new PipelineApiError(
+    isTransientTechnicalFailure(freshQc.error?.code ?? "KEYFRAME_IMAGE_QC_ERROR", freshQc.error?.retryable)
+      ? "KEYFRAME_IMAGE_QC_ERROR" : freshQc.error?.code ?? "KEYFRAME_IMAGE_QC_ERROR",
+    freshQc.error?.message ?? "人工候选图片质检异常，保留原图重审", freshQc.error?.retryable);
+  if (!keyframeQcAccepted(freshQc)) {
+    updatePipeline(row, { status: "attention", state: { ...state, manualKeyframeContinuation: {
+      ...receipt, status: "failed", finishedAt: nowIso() } },
+      error: { code: receipt.originalErrorCode, message: freshQc?.report?.feedback || "人工候选未通过图片质检" },
+      message: `${shot.code} 人工候选未通过图片质检；保留本轮 ${currentKeyframeRound(state, shot.id)!.generations.length} 次生图记录，等待人工修改，不自动重画` });
+    return;
+  }
+  // No await between the last intent check, accepted QC and selection. This is
+  // the same domain selection used by the normal selection route, with its
+  // rejection/manual preference gates already checked above.
+  if (!selectAsset(shot.id, candidate.id)) { invalidateManualKeyframeReview(row); return; }
+  const blocks = { ...state.keyframeBlocks }; delete blocks[shot.id];
+  const candidates = { ...state.keyframeCandidates }; delete candidates[shot.id];
+  const issues = Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => [key,
+    issue.runId === row.run_id && (MANUAL_KEYFRAME_QUALITY_STOPS.has(issue.code)
+      || key === state.activeRecoveryKey && issue.category === "technical") ? { ...issue, status: "resolved" as const,
+      nextCheckAt: undefined, resolvedAt: nowIso(), resolutionEvidence: "original-review-passed" as const } : issue]));
+  const next: PipelineState = { ...state, keyframeBlocks: blocks, keyframeCandidates: candidates, recoveryIssues: issues,
+    manualKeyframeContinuation: { ...receipt, status: "passed", finishedAt: nowIso() } };
+  if (next.keyframeHardFailure?.shotId === shot.id) delete next.keyframeHardFailure;
+  delete next.activeRecoveryKey; delete next.blockedInputSignature; delete next.blockedJobReceipt;
+  delete next.activeAction; delete next.activeTargetId;
+  updatePipeline(row, { state: next, error: null, message: `${shot.code} 人工候选已自动质检通过并优选，继续原检查点；原生图次数和整集确认闸门保留` });
+}
+
+async function reconcileManualKeyframeContinuations(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
+  for (const snapshot of all<PipelineRow>(`SELECT c.* FROM episode_shot_pipelines c JOIN episode_pipelines p
+    ON p.id=c.parent_pipeline_id AND p.run_id=c.run_id
+    WHERE c.status='attention' AND c.stage='generate-keyframes' AND p.status IN ('running','attention')`)) {
+    await yieldIfBusy();
+    const context = manualKeyframeContinuationContext(snapshot.scope_shot_id!);
+    if (!context) continue;
+    const executionId = get<{ id: string }>(`SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND capability='image'
+      ORDER BY created_at DESC,rowid DESC LIMIT 1`, context.shotId)?.id;
+    const execution = executionId ? getJobExecution(executionId) : undefined;
+    const receipt = execution && execution.request.options?.manualKeyframeContinuation as ManualKeyframeContinuationReceipt | undefined;
+    const row = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", context.checkpointId)!;
+    const state = pipelineState(row);
+    const previous = state.manualKeyframeContinuation;
+    const candidate = receipt ? manualKeyframeReceiptCandidate(receipt) : undefined;
+    const beforeQc = candidate ? getKeyframeImageQc(candidate.id) : undefined;
+    const accepted = Boolean(beforeQc && keyframeQcAccepted(beforeQc));
+    if (!receipt || previous?.jobId === receipt.jobId && !(previous.status === "failed" && accepted)
+      || receipt.pipelineId !== context.pipelineId || receipt.runId !== context.runId || receipt.checkpointId !== context.checkpointId
+      || receipt.shotId !== context.shotId || receipt.roundId !== context.roundId || receipt.sourceSignature !== context.sourceSignature
+      || receipt.blockedAt !== context.blockedAt || receipt.originalErrorCode !== context.originalErrorCode
+      || receipt.preferredAssetId !== context.preferredAssetId && !(candidate?.id === context.preferredAssetId && accepted)
+      || typeof receipt.requestSignature !== "string") continue;
+    // An old failed verdict is an actual content decision, not a transport retry.
+    if (!candidate || beforeQc?.status === "failed" && !accepted || beforeQc?.manualReview?.decision === "revoke") continue;
+    const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", context.pipelineId)!;
+    if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
+      message: "人工新候选已落盘，接回原检查点审核；其他镜头阻断与生图预算保留" }, "attention");
+    const freshParent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", context.pipelineId);
+    if (freshParent?.status !== "running" || freshParent.run_id !== context.runId) continue;
+    updatePipeline(row, { status: "running", error: null, finishedAt: null, state: { ...state, activeRecoveryKey: undefined,
+      activeAction: "manual-keyframe-qc", activeTargetId: context.shotId,
+      manualKeyframeContinuation: { ...receipt, assetId: candidate.id, status: "reviewing", adoptedAt: nowIso() } },
+      message: "人工新候选已保存，正在自动质检原图；不重置次数、不另行生图" });
+  }
 }
 function withKeyframeRound(state: PipelineState, shotId: string, round: KeyframeRound): PipelineState {
   const rounds = state.keyframeRounds?.[shotId] ?? [];
@@ -4594,6 +4804,9 @@ async function tickGenerationStage(
 ): Promise<void> {
   const shots = pipelineShots(row);
   const state = pipelineState(row);
+  if (capability === "image" && state.manualKeyframeContinuation?.status === "reviewing") {
+    await reviewManualKeyframeContinuation(row, config); return;
+  }
   if (capability === "image" && await reviewCompletedKeyframeDependency(row, config)) return;
   if (capability === "image" && row.scope_shot_id && !row.active_job_id && !state.resumedSelectedKeyframe
     && !state.assetDiscovery && !state.keyframeRemediationJob && !state.manualShotHold && config.autoReviewEnabled !== false) {
@@ -8003,6 +8216,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
    await measureBackground("pipeline-phase:asset-preparation", () => reconnectAssetPreparationBranches(yieldIfBusy));
    await measureBackground("pipeline-phase:failed-video-keyframes", () => reconnectFailedVideoKeyframes(yieldIfBusy));
    await measureBackground("pipeline-phase:scoped-dependencies", () => reconcileScopedDependencyResolutions(yieldIfBusy));
+   await measureBackground("pipeline-phase:manual-keyframe-candidates", () => reconcileManualKeyframeContinuations(yieldIfBusy));
    await measureBackground("pipeline-phase:passed-keyframes", () => reconcilePassedKeyframeSelections(yieldIfBusy));
    await measureBackground("pipeline-phase:continuations", () => reconcileAutomaticShotContinuationsBatch(yieldIfBusy));
   recoverySweep.settled("passive-recovery", recoveryVersion, recoveryInputVersion(db));
