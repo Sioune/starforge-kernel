@@ -36,7 +36,7 @@ import { recoverCodexImageOutput, inspectOriginalCodexImageState, codexImageUnsu
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
-import { manualKeyframeRequestSignature, type ManualKeyframeContinuationContext } from "../pipeline/manual-keyframe-request.ts";
+import { manualKeyframeRequestSignature, noteManualKeyframeQcReceiptInserted, type ManualKeyframeContinuationContext, type ManualKeyframeQcContext } from "../pipeline/manual-keyframe-request.ts";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
 
@@ -341,6 +341,7 @@ export type CreateJobInput = {
   retryOfJobId?: string;
   /** Server-captured manual handoff; clients cannot inject this through options. */
   manualKeyframeContinuation?: ManualKeyframeContinuationContext;
+  manualKeyframeQc?: ManualKeyframeQcContext;
 };
 
 export type CreateJobResult =
@@ -433,6 +434,7 @@ function createOwnedJob(input: CreateJobInput): CreateJobResult {
     },
   };
   delete request.options!.manualKeyframeContinuation;
+  delete request.options!.manualKeyframeQc;
   const dramaId = (() => {
     if (input.targetType === "episode") return getEpisode(input.targetId)?.dramaId ?? null;
     if (input.targetType === "shot") {
@@ -456,6 +458,12 @@ function createOwnedJob(input: CreateJobInput): CreateJobResult {
   }
   const estimate = adapter?.estimate?.(profile, request);
   const id = newId("job");
+  if (input.capability === "image" && input.targetType === "shot" && !currentJobBusinessOwner()
+    && !request.options?.pipelineOwner && input.manualKeyframeQc?.shotId === input.targetId) {
+    request.options = { ...request.options, manualKeyframeQc: {
+      ...input.manualKeyframeQc, jobId: id, requestSignature: manualKeyframeRequestSignature(request),
+    } };
+  }
   if (input.capability === "image" && input.targetType === "shot" && !currentJobBusinessOwner()
     && !request.options?.pipelineOwner && input.manualKeyframeContinuation?.shotId === input.targetId) {
     request.options = { ...request.options, manualKeyframeContinuation: {
@@ -481,6 +489,7 @@ function createOwnedJob(input: CreateJobInput): CreateJobResult {
     now,
   );
   const row = get<JobRecord>("SELECT * FROM jobs WHERE id = ?", id)!;
+  if (request.options?.manualKeyframeQc) noteManualKeyframeQcReceiptInserted();
   return { ok: true, job: publicJob(row), referencePacking };
 }
 

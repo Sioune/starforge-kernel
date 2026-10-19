@@ -15,11 +15,13 @@ const { firstFramePlan, firstFrameSnapshot, setFirstFrameMode, validateFirstFram
 const { composeKeyframeHandoff } = await import("./keyframe-refine.ts");
 const { getKeyframeImageQc, keyframeContinuitySignature, reviewKeyframeManually, runKeyframeImageQc } = await import("./keyframe-image-qc.ts");
 const { sceneRelation, setSceneRelation } = await import("./scene-continuity.ts");
-const { createJob, getJob, tick } = await import("../engine/runner.ts");
+const { createJob, getJob, getJobExecution, tick } = await import("../engine/runner.ts");
 const { getAdapter } = await import("../providers/adapters/index.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { api } = await import("../api.ts");
 const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, pauseEpisodePipeline } = await import("../pipeline/episode-pipeline.ts");
+const { dispatchManualKeyframeQc, manualKeyframeQcDispatchSnapshot, manualKeyframeQcPending } = await import("../pipeline/manual-keyframe-qc.ts");
+const { manualKeyframeRequestSignature } = await import("../pipeline/manual-keyframe-request.ts");
 import type { Shot, Asset } from "../domain.ts";
 
 after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -96,6 +98,41 @@ test("本地替换：首格像素与来源末格完全相等，其余像素不�
   assert.equal(raw.keyframeFirstFrameReuse.sourcePanelSha256, raw.keyframeFirstFrameReuse.copiedPanelSha256);
   const repeat = await (await post(`/shots/${f.current.id}/assets/${f.base.id}/copy-first-frame`, { expectedSignature: plan.signature })).json() as any;
   assert.equal(repeat.asset.id, saved.id); assert.equal(repeat.reused, true);
+});
+
+test("免费首格替换新候选带真实服务端回执并自动QC，原像素、优选与零生图费用保持", async () => {
+  upsertProfile({ id: "text-codex-local", label: "私有首格质检", capability: "text", adapter: "codex-agent", config: {} });
+  const f = fixture(), adapter = getAdapter("codex-agent")!, original = adapter.run;
+  let calls = 0;
+  adapter.run = async (_context, request) => {
+    assert.equal(request.options?.taskRole, "keyframe-image-qc"); calls++;
+    return { ok: true, output: { kind: "text", text: toJson({ overall: "pass", hardIssues: [], warnings: [],
+      score: 99, summary: "本地合成四格成立", feedback: "", findings: [], propStates: [] }) } };
+  };
+  try {
+    const result = await (await post(`/shots/${f.current.id}/assets/${f.base.id}/copy-first-frame`, {
+      expectedSignature: firstFramePlan(f.current.id)!.signature })).json() as any;
+    assert.equal(result.ok, true);
+    const execution = getJobExecution(result.asset.jobId)!;
+    assert.equal((execution.job.output as any).assetId, result.asset.id);
+    assert.equal(execution.job.costMicros, 0);
+    const receipt = execution.request.options!.manualKeyframeQc as any;
+    assert.equal(receipt.jobId, execution.job.id);
+    assert.equal(receipt.requestSignature, manualKeyframeRequestSignature(execution.request));
+    assert(execution.request.referenceImages!.some(ref => ref.role === "scene-handoff"
+      && ref.logicalId === `scene-handoff:${f.source.id}:${f.source.sha256}`));
+    assert.equal(manualKeyframeQcPending(f.current.id), true);
+    assert(dispatchManualKeyframeQc().started > 0);
+    const deadline = Date.now() + 30000;
+    while (manualKeyframeQcDispatchSnapshot().active.length && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(manualKeyframeQcDispatchSnapshot().active.length, 0);
+    assert.equal(calls, 1);
+    assert.equal(getKeyframeImageQc(result.asset.id)?.status, "passed");
+    assert.equal(manualKeyframeQcPending(f.current.id), false);
+    assert.equal(selectedAssets(f.current.id, "image")?.id, f.base.id);
+    assert.equal(getJob(result.asset.jobId)!.costMicros, 0);
+  } finally { adapter.run = original; }
 });
 
 test("明确新场景、跨集、跨项目、失效计划及单图版式拒绝强贴", async () => {

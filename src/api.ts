@@ -201,6 +201,7 @@ import {
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
 import { getProjectDashboard } from "./projects/project-dashboard.ts";
+import { manualKeyframeQcContext, manualKeyframeQcPending } from "./pipeline/manual-keyframe-qc.ts";
 import {
   createDistributionTask, DISTRIBUTION_PLATFORMS, getDistributionTask, listDistributionCandidates,
   listDistributionChannels, listDistributionTasks, listDistributionTaskSummaries, transitionDistributionTask,
@@ -2292,6 +2293,7 @@ api.get("/shots/:id", (c) => {
     videoPromptReadiness: videoPromptReadiness(shot),
     remediations: listRejectionRemediationCycles(shot.id),
     jobs: listJobs(20, shot.id),
+    manualKeyframeQcPending: manualKeyframeQcPending(shot.id),
   });
 });
 
@@ -2388,10 +2390,13 @@ api.patch("/shots/:id/first-frame", async (c) => {
 });
 
 api.post("/shots/:id/assets/:assetId/copy-first-frame", async (c) => {
+  const manualQc = !currentJobBusinessOwner() ? manualKeyframeQcContext(c.req.param("id")) : undefined;
   const body = await c.req.json().catch(() => ({})) as { expectedSignature?: string };
   if (!body.expectedSignature) return fail(c as never, 400, "FIRST_FRAME_SIGNATURE_REQUIRED", "请刷新并确认当前承接来源");
-  try { return c.json({ ok: true, ...await applyFirstFrameToCandidate(c.req.param("id"), c.req.param("assetId"), body.expectedSignature),
-    note: "已生成新候选：上一镜右下替换本镜左上，其余三格原像素保留。原图与当前优选未改动，请自检或人工复核后优选。" }); }
+  try { return c.json({ ok: true, ...await applyFirstFrameToCandidate(c.req.param("id"), c.req.param("assetId"), body.expectedSignature, manualQc),
+    note: manualQc
+      ? "已生成新候选：上一镜右下替换本镜左上，其余三格原像素保留。已接入自动质检，结果会自动更新；原图与当前优选保留。"
+      : "已生成新候选：上一镜右下替换本镜左上，其余三格原像素保留。原图与当前优选未改动，请自检或人工复核后优选。" }); }
   catch (error) { return fail(c as never, 409, "FIRST_FRAME_COMPOSE_BLOCKED", error instanceof Error ? error.message : String(error)); }
 });
 
@@ -4662,6 +4667,7 @@ api.post("/shots/:id/generate", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const manualContinuation = !currentJobBusinessOwner() ? manualKeyframeContinuationContext(shot.id) : undefined;
+  const manualQc = !currentJobBusinessOwner() ? manualKeyframeQcContext(shot.id) : undefined;
   const body = (await c.req.json().catch(() => ({}))) as {
     capability?: Capability;
     profileId?: string;
@@ -4896,6 +4902,7 @@ api.post("/shots/:id/generate", async (c) => {
   // 生视频时长同样以分镜规划为准，避免调用方漏传后落到供应商默认值。
   const requestedOptions = { ...body.options };
   delete requestedOptions.manualKeyframeContinuation;
+  delete requestedOptions.manualKeyframeQc;
   const generationOptions = capability === "image"
     ? { ...requestedOptions, taskRole: "keyframe-image", aspectRatio: dramaAspect,
         keyframePriorityUids: readiness?.priorityUids ?? [],
@@ -4931,6 +4938,7 @@ api.post("/shots/:id/generate", async (c) => {
     targetId: shot.id,
     profileId: body.profileId,
     manualKeyframeContinuation: capability === "image" ? manualContinuation : undefined,
+    manualKeyframeQc: capability === "image" ? manualQc : undefined,
     idempotencyKey: typeof body.idempotencyKey === "string" ? body.idempotencyKey : undefined,
     transfer: {
       allowedDataClasses: body.allowedDataClasses as never,
@@ -4982,12 +4990,14 @@ api.post("/shots/:id/refine-keyframe", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const manualContinuation = !currentJobBusinessOwner() ? manualKeyframeContinuationContext(shot.id) : undefined;
+  const manualQc = !currentJobBusinessOwner() ? manualKeyframeQcContext(shot.id) : undefined;
   const body = (await c.req.json().catch(() => ({}))) as {
     assetId?: string; profileId?: string; historyLimit?: number; panel?: KeyframePanelChoice;
   };
   const result = await createKeyframeRefineJob({
     shotId: shot.id,
     manualKeyframeContinuation: manualContinuation,
+    manualKeyframeQc: manualQc,
     assetId: body.assetId,
     profileId: body.profileId,
     historyLimit: body.historyLimit,

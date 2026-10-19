@@ -18,6 +18,23 @@ export type ManualKeyframeContinuationReceipt = ManualKeyframeContinuationContex
   requestSignature: string;
 };
 
+/** A manual image authorizes its own review, independently of pipeline resume scope. */
+export type ManualKeyframeQcContext = {
+  shotId: string;
+  sourceSignature: string;
+  profileId: string;
+  pipelineId?: string;
+  runId?: string;
+  preferredAssetId: string | null;
+};
+export type ManualKeyframeQcReceipt = ManualKeyframeQcContext & { jobId: string; requestSignature: string };
+
+// A successful new receipt insertion invalidates search bounds only. This is
+// process-local bookkeeping, never cached business/QC authorization.
+let receiptInsertionRevision = 0;
+export function noteManualKeyframeQcReceiptInserted(): void { receiptInsertionRevision++; }
+export function manualKeyframeQcReceiptRevision(): number { return receiptInsertionRevision; }
+
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object") return Object.fromEntries(Object.entries(value)
@@ -30,5 +47,6 @@ function canonical(value: unknown): unknown {
 export function manualKeyframeRequestSignature(request: WorkerRequest): string {
   const options = { ...request.options };
   delete options.manualKeyframeContinuation;
+  delete options.manualKeyframeQc;
   return createHash("sha256").update(JSON.stringify(canonical({ ...request, options }))).digest("hex");
 }

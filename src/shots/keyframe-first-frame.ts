@@ -7,10 +7,12 @@ import { createShotAsset, getAsset, getEpisode, getShot, updateShot, type Shot }
 import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
 import { getDrama } from "../domain.ts";
 import type { WorkerRequest } from "../providers/types.ts";
+import { manualKeyframeRequestSignature, noteManualKeyframeQcReceiptInserted, type ManualKeyframeQcContext } from "../pipeline/manual-keyframe-request.ts";
 import { composeKeyframeHandoff } from "./keyframe-refine.ts";
 import { sceneRelation } from "./scene-continuity.ts";
 import { panelsFromKeyframePrompt } from "./keyframe-panels.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
+import { planShotReferences } from "./reference-plan.ts";
 
 export type FirstFrameMode = "auto" | "reference-only" | "copy-last";
 export type FirstFramePlan = {
@@ -154,7 +156,8 @@ export function prepareFirstFrameRequest(shotId: string, request: WorkerRequest)
 }
 
 /** Local manual repair produces a NEW, unselected candidate; never pretends a new image has passed QC. */
-export async function applyFirstFrameToCandidate(shotId: string, baseAssetId: string, expectedSignature: string) {
+export async function applyFirstFrameToCandidate(shotId: string, baseAssetId: string, expectedSignature: string,
+  manualQc?: ManualKeyframeQcContext) {
   const shot = getShot(shotId);
   const base = getAsset(baseAssetId);
   if (!shot || !base || base.shotId !== shotId || base.kind !== "image" || !existsSync(base.path)) throw new Error("本镜底图不存在或不属于本镜");
@@ -183,19 +186,31 @@ export async function applyFirstFrameToCandidate(shotId: string, baseAssetId: st
     rmSync(path, { force: true }); throw new Error("KEYFRAME_INPUT_CHANGED：合成期间分镜/底图已改变或自动化已启动，不写入旧候选");
   }
   const evidence = { ...snapshot, baseAssetId: base.id, ...composed.handoff };
+  const request: WorkerRequest = {
+    prompt: "上一镜 Last → 本镜 First 本地像素替换",
+    options: { taskRole: "keyframe-image", keyframeFirstFrameReuse: snapshot, firstFrameComposeKey: key,
+      ...(manualQc ? { keyframeSourceSignature: manualQc.sourceSignature } : {}) },
+    referenceImages: [{ role: "scene-handoff", path: snapshot.sourcePath,
+      logicalId: `scene-handoff:${snapshot.sourceAssetId}:${snapshot.sourceSha256}`,
+      title: "上一镜优选总图（右下 Last）" }, { role: "keyframe-base", path: base.path,
+      logicalId: base.id, title: "本镜原总图（保留其余三格）" }, ...planShotReferences(shotId, "image").references],
+  };
+  if (manualQc?.shotId === shotId) request.options!.manualKeyframeQc = {
+    ...manualQc, jobId, requestSignature: manualKeyframeRequestSignature(request),
+  };
   try {
     db.exec("BEGIN IMMEDIATE");
     run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,cost_micros,output_json,created_at,started_at,finished_at)
       VALUES (?,?,'image','local-keyframe-handoff',?,'shot',?,?,'succeeded',0,?,?,?,?)`, jobId, drama.id,
       toJson({ id: "local-keyframe-handoff", label: "本地首帧承接（免费）", adapter: "local-keyframe-compose", capability: "image" }), shotId,
-      toJson({ prompt: "上一镜 Last → 本镜 First 本地像素替换", options: { taskRole: "keyframe-image", keyframeFirstFrameReuse: snapshot, firstFrameComposeKey: key },
-        referenceImages: [{ role: "scene-handoff", path: snapshot.sourcePath, title: "上一镜优选总图（右下 Last）" }, { role: "keyframe-base", path: base.path, title: "本镜原总图（保留其余三格）" }] }),
-      toJson({ kind: "file", path, mime: "image/png", width: composed.width, height: composed.height, raw: { keyframeFirstFrameReuse: evidence } }), at, at, at);
+      toJson(request),
+      toJson({ kind: "file", assetId, path, mime: "image/png", width: composed.width, height: composed.height, raw: { keyframeFirstFrameReuse: evidence } }), at, at, at);
     assertMediaWorkCurrent();
     const asset = createShotAsset({ id: assetId, dramaId: drama.id, shotId, kind: "image", mime: "image/png", path, bytes: bytes.length,
       width: composed.width, height: composed.height, sha256 });
     run("UPDATE assets SET job_id=? WHERE id=?", jobId, assetId);
     db.exec("COMMIT");
+    if (request.options?.manualKeyframeQc) noteManualKeyframeQcReceiptInserted();
     return { asset: { ...asset, jobId }, reused: false };
   } catch (error) { db.exec("ROLLBACK"); rmSync(path, { force: true }); throw error; }
   });

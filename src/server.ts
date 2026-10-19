@@ -43,6 +43,7 @@ import { getReferenceHostConfig } from "./reference-host.ts";
 import { repairCharacterAssetRefPairs, repairShotAssetRefRoles } from "./assets/shot-refs.ts";
 import { repairApprovedAssetSelections, repairStageOutfitFaceDependencies } from "./assets/asset-items.ts";
 import { tickEpisodePipelines } from "./pipeline/episode-pipeline.ts";
+import { dispatchManualKeyframeQc } from "./pipeline/manual-keyframe-qc.ts";
 import { reconcileSavedRemediations } from "./shots/remediation-reconciliation.ts";
 import {
   assignJimengWorkerSlot,
@@ -574,6 +575,10 @@ if (backgroundAutomationEnabled) setInterval(async () => {
 // 剧集流水线只负责推进持久化检查点；具体 AI / 生图 / 生视频仍进入上面的专属任务池。
 // 页面关闭不会影响它，服务重启后也会从 episode_pipelines 的检查点继续。
 let episodePipelineBusy = false;
+if (backgroundAutomationEnabled) setInterval(() => {
+  try { dispatchManualKeyframeQc(); }
+  catch (error) { console.error("[人工关键帧] 自动质检派发失败，下轮继续", error); }
+}, tickMs);
 if (backgroundAutomationEnabled) setInterval(async () => {
   if (episodePipelineBusy) return;
   episodePipelineBusy = true;

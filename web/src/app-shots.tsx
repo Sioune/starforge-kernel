@@ -295,7 +295,9 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   }, [reviewJobId, data?.shot.id, shotId, draftFence, acceptPromptResult]);
 
   // 有任务在跑时轮询刷新
-  const hasActive = data?.jobs.some((j) => j.status === "queued" || j.status === "running") ?? false;
+  const hasActive = Boolean(data?.manualKeyframeQcPending
+    || data?.jobs.some((j) => j.status === "queued" || j.status === "running")
+    || data?.assets.some((asset) => asset.keyframeQc?.status === "running" || asset.keyframeQc?.status === "pending"));
   useEffect(() => {
     if (!hasActive) return;
     return startPolling(reload, 1500, false);
@@ -320,7 +322,9 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     } else if (latestKeyframeImageJob.status === "running") {
       setKeyframeWriteNote(`关键帧提示词写作已经结束；${engine} 正在生成关键帧总图。任务编号：${latestKeyframeImageJob.id}。`);
     } else if (latestKeyframeImageJob.status === "succeeded") {
-      setKeyframeWriteNote(`关键帧总图已生成完成。任务编号：${latestKeyframeImageJob.id}；请在下方候选图中审核和优选。`);
+      setKeyframeWriteNote(data?.manualKeyframeQcPending
+        ? "关键帧总图已生成，正在等待或进行自动质检；结果会自动更新。"
+        : "关键帧总图已生成，可在下方候选图中查看质检结果和优选状态。");
     } else if (latestKeyframeImageJob.status === "failed") {
       setKeyframeWriteNote(`关键帧总图生成失败。任务编号：${latestKeyframeImageJob.id}；提示词写作完成不代表图片已完成。`);
     } else if (latestKeyframeImageJob.status === "cancelled") {
@@ -332,6 +336,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     latestKeyframeImageJob?.progress,
     latestKeyframePromptJob?.id,
     latestKeyframePromptJob?.status,
+    data?.manualKeyframeQcPending,
   ]);
 
   // 即梦网页任务是独立于生成 Job 的浏览器状态机。页面重开后也要从任务包恢复，

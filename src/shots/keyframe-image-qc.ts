@@ -22,6 +22,7 @@ import { isProviderOwnerAlive, providerProcessToken } from "../engine/provider-a
 import { confirmedPropObservations, PROP_PANELS, PROP_STATES, type PropVisualEvidence } from "./prop-state-evidence.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
+import { technicalRecoveryDelayMs } from "../pipeline/recovery-policy.ts";
 import { REVIEW_CONTRACT_VERSION, reviewFindingsSchema, reviewOutputCorrectionContext, parseReviewFindings, reviewFindingSummary,
   assertEvidenceResolved, ReviewEvidenceRequired, needsEvidenceReview, evidenceReviewContext, REVIEW_EVIDENCE_REQUIRED,
   structuredReviewInstructions, type ReviewFinding } from "../workflow/review-rules.ts";
@@ -448,10 +449,23 @@ function generationEvidence(assetId: string): {
   return { references, manifest, prompt: request.prompt || "" };
 }
 
-type QcOptions = { profileId?: string; force?: boolean; timeoutMs?: number };
+type ManualAutoQc = { jobId: string; attempts: number };
+type QcOptions = { profileId?: string; force?: boolean; timeoutMs?: number;
+  /** Server-only dispatcher accounting; never accepted from an HTTP body. */
+  manualAutoQc?: ManualAutoQc };
 type QcExecution = { owner: string; inputSignature: string; expiresAt: string; processId?: number; processToken?: string;
-  evidenceFollowup?: ReviewFinding[]; outputCorrection?: string };
+  evidenceFollowup?: ReviewFinding[]; outputCorrection?: string; manualAutoQc?: ManualAutoQc };
 const qcInFlight = new Map<string, Promise<KeyframeImageQc>>();
+
+function validManualAutoQc(value: ManualAutoQc | undefined, jobId: string | null | undefined): ManualAutoQc | undefined {
+  return value && value.jobId === jobId && typeof jobId === "string" && Number.isSafeInteger(value.attempts) && value.attempts > 0
+    ? { jobId, attempts: value.attempts } : undefined;
+}
+
+function manualAutoQcError(value: ManualAutoQc | undefined) {
+  return value ? { manualAutoQc: { ...value, ...(value.attempts < 3
+    ? { nextCheckAt: new Date(Date.now() + technicalRecoveryDelayMs(value.attempts)).toISOString() } : {}) } } : {};
+}
 
 function hasLiveForeignOwner(execution: QcExecution | undefined): boolean {
   if (!execution || execution.processId === process.pid) return false; // Live local work is joined via qcInFlight.
@@ -472,7 +486,8 @@ export function recoverInterruptedKeyframeImageQcs(): number {
     const at = nowIso();
     const result = run(`UPDATE keyframe_image_qc SET status='error',error_json=?,updated_at=?,finished_at=?
       WHERE asset_id=? AND status='running' AND report_json=?`,
-    toJson({ code: "KEYFRAME_IMAGE_QC_INTERRUPTED", message: "图片审核被服务中断；原候选已保留，继续时只重审原图。" }),
+    toJson({ code: "KEYFRAME_IMAGE_QC_INTERRUPTED", message: "图片审核被服务中断；原候选已保留，继续时只重审原图。",
+      ...(execution?.manualAutoQc ? { retryable: true, ...manualAutoQcError(validManualAutoQc(execution.manualAutoQc, getAsset(row.asset_id)?.jobId)) } : {}) }),
     at, at, row.asset_id, row.report_json);
     count += Number(result.changes);
   }
@@ -495,9 +510,12 @@ export function runKeyframeImageQc(
   const promise = Promise.resolve().then(() => executeKeyframeImageQc(shotId, assetId, options, owner))
     .catch((error) => {
       const at = nowIso();
+      const execution = fromJson<{ _execution?: QcExecution }>(get<{ report_json: string }>(
+        "SELECT report_json FROM keyframe_image_qc WHERE asset_id=?", assetId)?.report_json, {})._execution;
       run(`UPDATE keyframe_image_qc SET status='error',error_json=?,updated_at=?,finished_at=?
         WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
-      toJson({ code: "KEYFRAME_IMAGE_QC_ERROR", message: error instanceof Error ? error.message : String(error) }), at, at, assetId, owner);
+      toJson({ code: "KEYFRAME_IMAGE_QC_ERROR", message: error instanceof Error ? error.message : String(error),
+        ...manualAutoQcError(validManualAutoQc(execution?.manualAutoQc, asset.jobId)) }), at, at, assetId, owner);
       const result = getKeyframeImageQc(assetId);
       if (result) return result;
       throw error;
@@ -538,8 +556,16 @@ async function executeKeyframeImageQc(
     : existing?.error?.outputCorrection ?? previousExecution?.outputCorrection : undefined;
   const startedAt = nowIso();
   const timeoutMs = options.timeoutMs ?? (Number(getProfile(profileId)?.config.timeoutMs) || 20 * 60_000);
+  const previousManualAutoQc = [validManualAutoQc(previousExecution?.manualAutoQc, asset.jobId),
+    validManualAutoQc(fromJson<{ manualAutoQc?: ManualAutoQc }>(previousRow?.error_json, {}).manualAutoQc, asset.jobId)]
+    .filter((value): value is ManualAutoQc => Boolean(value)).sort((a, b) => b.attempts - a.attempts)[0];
+  const requestedManualAutoQc = validManualAutoQc(options.manualAutoQc, asset.jobId);
+  // Explicit user rechecks remain allowed, but cannot erase the durable count
+  // of earlier automatic attempts when they replace the running/error row.
+  const manualAutoQc = requestedManualAutoQc && (!previousManualAutoQc || requestedManualAutoQc.attempts >= previousManualAutoQc.attempts)
+    ? requestedManualAutoQc : previousManualAutoQc;
   const execution: QcExecution = { owner, inputSignature: continuity.signature, processId: process.pid, processToken: providerProcessToken(),
-    evidenceFollowup, outputCorrection,
+    evidenceFollowup, outputCorrection, ...(manualAutoQc ? { manualAutoQc } : {}),
     expiresAt: new Date(Date.now() + timeoutMs + 60_000).toISOString() };
   const claim = run(
     `INSERT INTO keyframe_image_qc (asset_id,shot_id,status,report_json,error_json,references_json,profile_id,created_at,updated_at,finished_at)
@@ -556,6 +582,7 @@ async function executeKeyframeImageQc(
     run(`UPDATE keyframe_image_qc SET status='error', error_json=?, updated_at=?, finished_at=?
       WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
     toJson({ code, message, retryable, inputSignature: continuity.signature, ...(findings ? { findings } : {}),
+      ...manualAutoQcError(execution.manualAutoQc),
       ...(code === "KEYFRAME_IMAGE_QC_INVALID" || outputCorrection
         ? { outputCorrection: (code === "KEYFRAME_IMAGE_QC_INVALID" ? message : outputCorrection)!.slice(0, 2000) } : {}) }), at, at, asset.id, owner);
     return getKeyframeImageQc(asset.id)!;

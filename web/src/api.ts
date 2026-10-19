@@ -1151,6 +1151,7 @@ export const api = {
     assetRefs: ShotAssetRef[]; rejections: Rejection[]; remediations: RejectionRemediationCycle[]; jobs: Job[];
     dramaAspect: string; dramaTitle: string; dramaFaceGridEnabled: boolean;
     videoPromptReadiness?: { ready: boolean; legacy: boolean; reason: string };
+    manualKeyframeQcPending?: boolean;
   }>("GET", `/api/shots/${id}`, undefined, { cacheMs: 3_000 }),
   propContinuity: (shotId: string) => call<{ findings: PropContinuityFinding[]; warnings: PropContinuityFinding[];
     approval: PropContinuityApproval; introductionIssues: { itemId: string; propName: string; reason: string }[];

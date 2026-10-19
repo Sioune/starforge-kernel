@@ -825,18 +825,22 @@ function humanResolvedCancelledAppearance(child: PipelineRow, parent: PipelineRo
     inputSignature: pending.input.inputSignature, approvedAssetIds: refs.map(ref => ref.resolvedAssetId).sort() };
 }
 
-function changedBlockedCheckpointCanContinue(child: PipelineRow, parent: PipelineRow, shot: Shot): boolean {
-  if (child.status !== "attention" || pipelineLaneById.has(child.id)) return false;
-  const state = pipelineState(child);
+function exhaustedKeyframeQualityStop(child: PipelineRow, state: PipelineState, shot: Shot): boolean {
   const qualityRound = currentKeyframeRound(state, shot.id);
   const qualityCode = fromJson<{ code?: string }>(child.error_json, {}).code;
   // A changed job receipt/prompt cannot replenish an exhausted image round.
   // Only a usable human selection or a server-bound manual candidate can
   // release this quality stop; the latter has its own fresh handoff below.
-  if (MANUAL_KEYFRAME_QUALITY_STOPS.has(qualityCode ?? "")
+  return MANUAL_KEYFRAME_QUALITY_STOPS.has(qualityCode ?? "")
     && (qualityCode === "KEYFRAME_IMAGE_ROUND_EXHAUSTED"
-      || qualityRound && qualityRound.generations.length >= keyframeImageLimit(qualityRound))
-    && !usableSelectedAsset(shot.id, "image")) return false;
+      || Boolean(qualityRound && qualityRound.generations.length >= keyframeImageLimit(qualityRound)))
+    && !usableSelectedAsset(shot.id, "image");
+}
+
+function changedBlockedCheckpointCanContinue(child: PipelineRow, parent: PipelineRow, shot: Shot): boolean {
+  if (child.status !== "attention" || pipelineLaneById.has(child.id)) return false;
+  const state = pipelineState(child);
+  if (exhaustedKeyframeQualityStop(child, state, shot)) return false;
   if (!state.blockedInputSignature || state.blockedInputSignature === shotCheckpointSignature(shot)) return false;
   if (!state.assetDiscovery) return true;
   const frontier = shotFrontier(parent, shot, state);
@@ -926,7 +930,8 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     const frontier = shotFrontier(parent, shot, childState);
     const signature = current.status === "attention" ? shotCheckpointSignature(shot) : undefined;
     const changedDiscoveryInput = changedOwnedDiscoveryInput(current,parent);
-    const changedBlockedInput = current.status === "attention" && (Boolean(childState.blockedInputSignature)
+    const changedBlockedInput = current.status === "attention" && !exhaustedKeyframeQualityStop(current, childState, shot)
+      && (Boolean(childState.blockedInputSignature)
       && childState.blockedInputSignature !== signature || Boolean(changedDiscoveryInput));
     const actualVideo = frontier === "create-assembly";
     const gateReleased = current.stage === "keyframe-review" && frontier !== "keyframe-review";
