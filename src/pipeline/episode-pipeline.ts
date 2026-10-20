@@ -6269,7 +6269,11 @@ export function startEpisodePipeline(
   if (current) {
     if (input.resplitPolicy === "rebuild") throw new PipelineApiError("PIPELINE_RESET_REQUIRED",
       "已有流水线不能通过普通启动隐式换代重拆；请使用明确的重置入口确认保留归档后再执行");
-    if (current.status === "running" || current.status === "completed") return getEpisodePipeline(episodeId);
+    const stalledOriginalAudit = current.status === "running" && shotRows(current).some(child => {
+      const state = pipelineState(child);
+      return child.status === "running" && canResumeOriginalAssetBriefAudit(child, state);
+    });
+    if (current.status === "completed" || current.status === "running" && !stalledOriginalAudit) return getEpisodePipeline(episodeId);
     // A repeated Start means continue the durable checkpoint, not erase its run,
     // retry budgets and already-paid task ownership. Only explicit reset is fresh.
     return resumeEpisodePipeline(episodeId, input);
@@ -6764,6 +6768,54 @@ function resumeCancelledPrompt(row: PipelineRow, state: PipelineState, jobId: st
   } };
 }
 
+/** An explicit handoff may re-audit one unchanged successful asset brief.
+ * Retain every counter and original job: another technical failure immediately
+ * reaches the existing exhausted stop again, rather than starting a retry loop. */
+function resumeOriginalAssetBriefAudit(row: PipelineRow, state: PipelineState): PipelineState {
+  const key = state.activeRecoveryKey, issue = key ? state.recoveryIssues?.[key] : undefined;
+  const item = state.activeTargetId ? getAssetItem(state.activeTargetId) : undefined;
+  const failure = item ? state.assetPreparationFailures?.[item.id] : undefined;
+  // Older explicit-terminal handling updated the row error but left a technical
+  // retry issue active. Preserve that refusal before resume adjusts its due date.
+  if (row.stage === "prepare-assets" && state.activeAction === "asset-brief" && key && issue?.runId === row.run_id
+    && issue.status !== "resolved" && (failure?.retryable === false || fromJson<{ retryable?: boolean }>(row.error_json, {}).retryable === false))
+    return { ...state, recoveryIssues: { ...state.recoveryIssues,
+      [key]: { ...issue, retryable: false, category: "decision", action: "request-decision", status: "needs_decision", nextCheckAt: undefined } } };
+  const restoredByOldResume = row.status === "running" && (state.episodeCancellationResume?.runId === row.run_id
+    || state.shotCheckpointResume?.runId === row.run_id && state.shotCheckpointResume.checkpointId === row.id);
+  if (!["attention", "cancelled"].includes(row.status) && !restoredByOldResume || row.stage !== "prepare-assets" || !row.active_job_id
+    || state.activeAction !== "asset-brief" || state.manualShotHold || state.assetDiscovery || state.independentAssetPreparation
+    || !key || !issue || issue.runId !== row.run_id || issue.category !== "technical" || issue.status !== "needs_decision"
+    || issue.retryable === false || !isTransientTechnicalFailure(issue.code) || issue.inputVersion !== row.active_job_id
+    || !Number.isSafeInteger(issue.attempts.technical) || issue.attempts.technical < 3
+    || !item || item.status === "archived" || item.dramaId !== getEpisode(row.episode_id)?.dramaId
+    || !failure || failure.jobId !== row.active_job_id || failure.action !== "asset-brief" || failure.recoveryKey !== key
+    || failure.retryable === false || fromJson<{ retryable?: boolean }>(row.error_json, {}).retryable === false
+    || failure.code !== issue.code || failure.inputVersion !== assetPreparationInputVersion(item)) return state;
+  const roots = uniqueReferencedItems(row.episode_id, row.scope_shot_id ? new Set([row.scope_shot_id]) : undefined);
+  const dependencies = assetPreparationOrder(roots);
+  if (dependencies.errors.length || !dependencies.items.some(target => target.id === item.id)) return state;
+  const execution = getJobExecution(row.active_job_id);
+  const options = execution?.request.options;
+  const owner = options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  const receipt = checkpointJobReceipt(row.active_job_id);
+  if (!execution || execution.job.status !== "succeeded" || execution.job.capability !== "text"
+    || execution.job.targetType !== "asset-item" || execution.job.targetId !== item.id || execution.job.output?.kind !== "text"
+    || options?.assetBriefTask !== true || options.assetBriefDeferredApproval !== true
+    || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
+    || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)
+    || !receipt || !state.blockedJobReceipt || state.blockedJobReceipt.jobId !== receipt.jobId
+    || state.blockedJobReceipt.signature !== receipt.signature
+    || assetBriefFeedbackIssue(item.id, options.assetBriefFeedbackSignature, execution.request.prompt)) return state;
+  return { ...state, recoveryIssues: { ...state.recoveryIssues,
+    [key]: { ...issue, status: "retry_at", nextCheckAt: nowIso() } } };
+}
+
+function canResumeOriginalAssetBriefAudit(row: PipelineRow, state: PipelineState): boolean {
+  const next = resumeOriginalAssetBriefAudit(row, state);
+  return next !== state && Boolean(next.activeRecoveryKey && next.recoveryIssues?.[next.activeRecoveryKey]?.status === "retry_at");
+}
+
 /** Explicitly resume one current attention checkpoint. No episode rescan,
  * configuration replacement, budget reset, selection or task creation. */
 export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions, automaticHandoff = false) {
@@ -6782,11 +6834,12 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
   if (!shot || shot.episodeId !== episodeId || !child)
     throw new PipelineApiError("SHOT_CHECKPOINT_NOT_FOUND", "该镜头不属于当前剧集的这一轮检查点");
   const state = pipelineState(child), previous = state.shotCheckpointResume;
+  const stalledOriginalAudit = child.status === "running" && canResumeOriginalAssetBriefAudit(child, state);
   if (child.status === "running" && previous?.runId === options.runId && previous.checkpointId === options.checkpointId
-    && previous.checkpointUpdatedAt === options.checkpointUpdatedAt) return getEpisodePipeline(episodeId);
+    && previous.checkpointUpdatedAt === options.checkpointUpdatedAt && !stalledOriginalAudit) return getEpisodePipeline(episodeId);
   if (child.updated_at !== options.checkpointUpdatedAt)
     throw new PipelineApiError("SHOT_CHECKPOINT_CHANGED", "本镜检查点已更新，请重新加载后再确认继续");
-  if (child.status !== "attention" || !SHOT_WORK_STAGES.has(child.stage) || child.stage === "keyframe-review")
+  if (child.status !== "attention" && !stalledOriginalAudit || !SHOT_WORK_STAGES.has(child.stage) || child.stage === "keyframe-review")
     throw new PipelineApiError("SHOT_CHECKPOINT_RESUME_UNAVAILABLE", "仅可恢复待处理镜头；人工暂停、关键帧验收、取消及完成状态保持不变");
   if (pipelineLaneById.has(parent.id) || pipelineLaneById.has(child.id))
     throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY", "本镜检查点正在更新，请稍后再继续；其他镜头不受影响");
@@ -6810,8 +6863,9 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
         : { ...parentState, shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [...allowed].sort() } } });
     const resumedState = automaticHandoff ? state : keyframeRoundForHumanResume(child, state, shot.id);
     const freshRound = resumedState !== state;
+    const discoveryResume = restoreAssetDiscoveryConfigurationForResume(child, resumedState, pipelineConfig(parent));
     const promptResume = resumeCancelledPrompt(child,
-      restoreAssetDiscoveryConfigurationForResume(child, resumedState, pipelineConfig(parent)), child.active_job_id);
+      automaticHandoff ? discoveryResume : resumeOriginalAssetBriefAudit(child, discoveryResume), child.active_job_id);
     updatePipeline(child, { status: "running", finishedAt: null, error: null, activeJobId: promptResume.jobId,
       state: { ...promptResume.state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
         previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
@@ -6971,6 +7025,7 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
         childState = promptResume.state;
         jobId = promptResume.jobId;
       }
+      childState = resumeOriginalAssetBriefAudit(child, childState);
       run("UPDATE episode_shot_pipelines SET config_json=? WHERE id=? AND run_id=?", toJson(nextConfig), child.id, child.run_id);
       if (restoreCancellation) {
         childState = { ...childState, episodeCancellation: undefined,
@@ -7706,7 +7761,12 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     // Explicit terminal provider/transport failures must not fall through to
     // generic retry/skip. Content gates retain their dedicated repair routing.
     if (retryable === false && !NON_RETRYABLE_TARGET_ERRORS.has(code)) {
-      updatePipeline(latest, { status: "attention", error: { code, message,retryable:false },
+      const originalAudit = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
+      const terminalState = latest.stage === "prepare-assets" && state.activeAction === "asset-brief"
+        && originalAudit?.runId === latest.run_id ? { ...state, recoveryIssues: { ...state.recoveryIssues,
+          [originalAudit.key]: { ...originalAudit, code, message, retryable: false, category: "decision" as const,
+            action: "request-decision" as const, status: "needs_decision" as const, nextCheckAt: undefined } } } : state;
+      updatePipeline(latest, { status: "attention", state: terminalState, error: { code, message,retryable:false },
         message: `${label} 当前错误明确不可重试；原任务、候选和检查点保留，不循环重试或跳过：${message}` });
       return { did: true, pipelineId: latest.id, detail: `explicit non-retryable: ${code}` };
     }
