@@ -5,6 +5,7 @@ import { keyframeSelectionState } from "./keyframe-selection-state.ts";
 import { startPolling } from "./polling.ts";
 import { IdentityDecisionCard } from "./identity-decision-card.tsx";
 import { nativeImageRetryPresentation } from "./native-image-retry.ts";
+import { keyframeQcRetryPresentation } from "./keyframe-qc-retry.ts";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -312,6 +313,8 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const latestKeyframePromptJob = data?.jobs
     .filter((job) => job.reviewKind === "keyframe-prompt")
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
+  const latestKeyframeQcRetry = keyframeQcRetryPresentation(data?.assets
+    .find(asset => asset.kind === "image" && asset.jobId === latestKeyframeImageJob?.id)?.keyframeQc);
   useEffect(() => {
     if (!latestKeyframeImageJob) return;
     if (latestKeyframePromptJob && Date.parse(latestKeyframePromptJob.createdAt) > Date.parse(latestKeyframeImageJob.createdAt)) return;
@@ -326,9 +329,9 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     } else if (latestKeyframeImageJob.status === "running") {
       setKeyframeWriteNote(`关键帧提示词写作已经结束；${engine} 正在生成关键帧总图。任务编号：${latestKeyframeImageJob.id}。`);
     } else if (latestKeyframeImageJob.status === "succeeded") {
-      setKeyframeWriteNote(data?.manualKeyframeQcPending
+      setKeyframeWriteNote(latestKeyframeQcRetry?.message || (data?.manualKeyframeQcPending
         ? "关键帧总图已生成，正在等待或进行自动质检；结果会自动更新。"
-        : "关键帧总图已生成，可在下方候选图中查看质检结果和优选状态。");
+        : "关键帧总图已生成，可在下方候选图中查看质检结果和优选状态。"));
     } else if (latestKeyframeImageJob.status === "failed") {
       setKeyframeWriteNote(`关键帧总图生成失败。任务编号：${latestKeyframeImageJob.id}；提示词写作完成不代表图片已完成。`);
     } else if (latestKeyframeImageJob.status === "cancelled") {
@@ -344,6 +347,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     latestKeyframeImageJob?.error?.rateLimit?.nextCheckAt,
     latestKeyframePromptJob?.id,
     latestKeyframePromptJob?.status,
+    latestKeyframeQcRetry?.message,
     data?.manualKeyframeQcPending,
   ]);
 
@@ -745,7 +749,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     try {
       const { qc } = await api.runKeyframeImageQc(shotId, asset.id, true);
       if (!qc.manualReview?.valid && (qc.status === "failed" || qc.status === "error")) {
-        setKeyframeAssetError(qc.report?.summary || qc.error?.message || "关键帧自动质检未通过，请查看硬门禁问题。");
+        setKeyframeAssetError(keyframeQcRetryPresentation(qc)?.message || qc.report?.summary || qc.error?.message || "关键帧自动质检未通过，请查看硬门禁问题。");
       }
       reload();
     } catch (e) {
@@ -1573,7 +1577,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
             ? "当前优选图尚未通过有效质检，视频提交被拦截。其他候选通过后，仍需设为优选才能用于视频。"
             : "下游使用此优选图；其他候选的质检结论不会替代这张图。"}</p>
           <p className="hint">{preferredKeyframe.keyframeQc?.manualReview?.valid ? "人工复核已采纳；" : ""}
-            {preferredKeyframe.keyframeQc?.error?.message || preferredKeyframe.keyframeQc?.report?.summary || "此图暂无自动质检记录"}</p>
+            {keyframeQcRetryPresentation(preferredKeyframe.keyframeQc)?.message || preferredKeyframe.keyframeQc?.error?.message || preferredKeyframe.keyframeQc?.report?.summary || "此图暂无自动质检记录"}</p>
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <button className="ghost" onClick={() => document.getElementById(`keyframe-asset-${preferredKeyframe.id}`)?.scrollIntoView({ behavior: "smooth", block: "center" })}>查看当前图和质检</button>
             {keyframeSelection.blocked && <>

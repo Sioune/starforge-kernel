@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
-import { codexOutputSchemaIssues, codexRunError } from "./codex-output-schema.ts";
+import { codexOutputSchemaIssues, codexRunError, isCodexRateLimitError } from "./codex-output-schema.ts";
 import { codexTextRuntimeOptions, codexImageRuntimeOptions } from "./codex-text-runtime.ts";
 import { Codex } from "@openai/codex-sdk";
 import type { AdapterContext } from "./types.ts";
@@ -73,6 +73,29 @@ test("model/runtime incompatibility is configuration failure, not a content or t
   assert.equal(failure.retryable, false);
   assert.match(failure.message, /不消耗内容修复次数/);
   assert.equal(codexRunError('HTTP 503 service unavailable', false).retryable, true);
+});
+
+test("current 429 has a bounded persisted deadline and Chinese diagnosis; old reconnects do not override terminal authentication/configuration", () => {
+  const started = Date.now();
+  for (const message of ["HTTP 429 Too Many Requests", "TooManyRequests: quota temporarily exhausted"]) {
+    const failure = codexRunError(new Error(message), false);
+    assert.equal(failure.code, "CODEX_RATE_LIMITED"); assert.equal(failure.retryable, true);
+    assert.match(failure.message, /上游限流/);
+    assert("rateLimit" in failure && failure.rateLimit);
+    assert(Date.parse(failure.rateLimit.nextCheckAt) >= started + 60_000);
+    assert(Date.parse(failure.rateLimit.nextCheckAt) <= Date.now() + 60_000);
+    assert(isCodexRateLimitError(failure));
+    assert(isCodexRateLimitError({ code: "CODEX_RUN_FAILED", message }));
+  }
+  for (const terminal of ["Unauthorized: login required", "HTTP 403 forbidden", "model_not_found", "invalid_json_schema"]) {
+    const message = `Reconnecting... 1/5 (429 Too Many Requests)\n${terminal}`;
+    assert.equal(isCodexRateLimitError({ code: "CODEX_RUN_FAILED", message }), false);
+    assert.notEqual(codexRunError(message, false).code, "CODEX_RATE_LIMITED");
+  }
+  assert.equal(isCodexRateLimitError(undefined), false);
+  assert.equal(isCodexRateLimitError({ code: "INVOKE_FAILED", message: "429" }), false);
+  assert.equal(isCodexRateLimitError({ code: "CODEX_RUN_FAILED", message: "Unknown error 1429" }), false);
+  assert.equal(codexRunError("prior 429 Too Many Requests; signal aborted", true).code, "CODEX_TIMEOUT");
 });
 
 test("runtime path is explicit and cannot silently fall back when invalid", () => {

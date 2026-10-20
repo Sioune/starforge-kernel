@@ -9,7 +9,8 @@ import { modeAllowsAdapter } from "../shared/automation-mode.ts";
 import { automationModeForShotId } from "../workflow/automation-mode.ts";
 import { getKeyframeImageQc, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { keyframeInputSignature } from "./episode-pipeline.ts";
-import { isTransientTechnicalFailure, technicalRecoveryDelayMs } from "./recovery-policy.ts";
+import { isTransientTechnicalFailure } from "./recovery-policy.ts";
+import { keyframeQcRetryNextAt, type KeyframeQcRetryError } from "../shots/keyframe-qc-retry.ts";
 import { manualKeyframeRequestSignature, manualKeyframeQcReceiptRevision,
   type ManualKeyframeQcContext, type ManualKeyframeQcReceipt } from "./manual-keyframe-request.ts";
 
@@ -118,7 +119,7 @@ function markRetry(assetId: string, jobId: string, previousAttempts: number): vo
   const retry: Retry = { jobId, attempts,
     ...(attempts < MAX_ATTEMPTS && isTransientTechnicalFailure(String(error.code ?? "KEYFRAME_IMAGE_QC_ERROR"),
       typeof error.retryable === "boolean" ? error.retryable : undefined)
-      ? { nextCheckAt: new Date(Date.now() + technicalRecoveryDelayMs(attempts)).toISOString() } : {}) };
+      ? { nextCheckAt: keyframeQcRetryNextAt(attempts, error as KeyframeQcRetryError) } : {}) };
   // A simultaneous explicit recheck or another process's owner must retain its
   // newer row. Only append bookkeeping to the exact error just observed.
   run(`UPDATE keyframe_image_qc SET error_json=? WHERE asset_id=? AND status='error'

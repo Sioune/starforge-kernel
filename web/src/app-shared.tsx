@@ -5,6 +5,7 @@ import { api, type Asset, type AssetCategory, type AssetItem, type Job, type Pro
 import { APP_ENVIRONMENT_LABEL } from "./environment.ts";
 import { ReviewEvidence } from "./review-evidence.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
+import { keyframeQcRetryPresentation } from "./keyframe-qc-retry.ts";
 
 export type Route =
   | { name: "dramas" }
@@ -691,6 +692,7 @@ export function AssetCard({
   const url = `/api/assets/${asset.id}/file`;
   const rejected = Boolean(rejectedReason);
   const manual = asset.keyframeQc?.manualReview;
+  const qcRetry = keyframeQcRetryPresentation(asset.keyframeQc);
   const keyframeBlocked = asset.kind === "image" && !manual?.valid && ["failed", "error", "stale"].includes(asset.keyframeQc?.status ?? "");
   const beginManual = (decision: "approve" | "revoke") => {
     setManualDecision(decision); setManualReason(""); setManualConfirmed(false); setManualError("");
@@ -746,7 +748,7 @@ export function AssetCard({
             {asset.kind === "image" && asset.keyframeQc?.status === "failed" && <span className="tag err">自动质检未通过</span>}
             {asset.kind === "image" && manual?.valid && <span className="tag ok">人工复核采纳</span>}
             {asset.kind === "image" && manual?.decision === "approve" && !manual.valid && <span className="tag warn">人工复核已失效</span>}
-            {asset.kind === "image" && asset.keyframeQc?.status === "error" && <span className="tag err">自动质检异常</span>}
+            {asset.kind === "image" && asset.keyframeQc?.status === "error" && <span className={`tag ${qcRetry ? "warn" : "err"}`}>{qcRetry?.label ?? "自动质检异常"}</span>}
             {asset.kind === "image" && asset.keyframeQc?.status === "stale" && <span className="tag warn">跨镜质检待更新</span>}
             {asset.kind === "image" && ["pending", "running"].includes(asset.keyframeQc?.status ?? "") && <span className="tag warn">自动质检中</span>}
             {rejected
@@ -802,7 +804,7 @@ export function AssetCard({
         )}
         {asset.kind === "image" && asset.keyframeQc && (
           <div className="hint" style={{ padding: "0 9px 9px", color: ["passed", "warning"].includes(asset.keyframeQc.status) ? "#79d6a3" : "#e5b567", lineHeight: 1.6 }}>
-            {asset.keyframeQc.report?.summary || asset.keyframeQc.error?.message || "正在使用本次生成的真实参考图核对关键帧候选。"}
+            {qcRetry?.message || asset.keyframeQc.report?.summary || asset.keyframeQc.error?.message || "正在使用本次生成的真实参考图核对关键帧候选。"}
             {asset.keyframeQc.report?.hardIssues?.length ? ` 硬门禁：${asset.keyframeQc.report.hardIssues.join("；")}` : ""}
             <ReviewEvidence report={asset.keyframeQc.report} assetId={asset.id}
               stale={asset.keyframeQc.status === "stale"} references={asset.keyframeQc.references} />
@@ -814,7 +816,7 @@ export function AssetCard({
             {manual.decision === "revoke" ? "人工采纳已撤销" : manual.valid ? "人工决定生效" : "上下文或驳回状态已变化，需重新复核"}
             ：{manual.reason} · {new Date(manual.createdAt).toLocaleString()}
             <details><summary>复核时保留的自动结论</summary>
-              {manual.reviewedQc.report?.summary || manual.reviewedQc.error?.message || manual.reviewedQc.status}
+              {keyframeQcRetryPresentation(manual.reviewedQc)?.message || manual.reviewedQc.report?.summary || manual.reviewedQc.error?.message || manual.reviewedQc.status}
               {manual.reviewedQc.report?.hardIssues?.length ? `；${manual.reviewedQc.report.hardIssues.join("；")}` : ""}
               <ReviewEvidence report={manual.reviewedQc.report} assetId={asset.id} />
             </details>
@@ -836,7 +838,7 @@ export function AssetCard({
             <p>{manualDecision === "approve"
               ? "请先查看全图并核对当前剧情、资产和前后镜连续性。确认后此图将作为优选供下游使用，AI 原报告仍保留；输入变化后需重新复核，不会自动替您续跑已暂停的流水线。"
               : "将取消此图的人工放行及优选。若流水线正在运行，会暂停并保留检查点，不自动补图。"}</p>
-            <p className="hint">自动结论：{asset.keyframeQc?.report?.summary || asset.keyframeQc?.error?.message}
+            <p className="hint">自动结论：{qcRetry?.message || asset.keyframeQc?.report?.summary || asset.keyframeQc?.error?.message}
               {asset.keyframeQc?.report?.hardIssues?.length ? `；${asset.keyframeQc.report.hardIssues.join("；")}` : ""}</p>
             <button type="button" className="ghost" onClick={() => setViewing(true)}>查看全图</button>
             <label><span>复核理由（必填）</span>

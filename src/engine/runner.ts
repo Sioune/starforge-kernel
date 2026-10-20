@@ -1080,20 +1080,6 @@ export async function retryRateLimitedCodexImageJob(jobId: string, options: { pr
   return queueCodexImageRateLimitRetry(job, context, request, options.probe);
 }
 
-function codexAccountCooling(profile: ProviderProfile): boolean {
-  if (!["codex-agent", "codex-image-agent"].includes(profile.adapter)) return false;
-  const now = Date.now(), account = providerAccountKey(profile);
-  for (const row of admissionRows(`SELECT * FROM jobs WHERE
-    json_extract(CASE WHEN json_valid(error_json) THEN error_json ELSE '{}' END,'$.code')
-      IN ('CODEX_IMAGE_RATE_LIMITED','CODEX_IMAGE_RATE_LIMIT_EXHAUSTED')`)) {
-    const error = fromJson<Partial<RateLimitedError>>(row.error_json, {});
-    if (!error.rateLimit || Date.parse(error.rateLimit.nextCheckAt) <= now || !Number.isFinite(Date.parse(error.rateLimit.nextCheckAt))) continue;
-    const owner = fromJson<ProviderProfile | null>(row.profile_snapshot_json, null);
-    if (owner && providerAccountKey(owner) === account) return true;
-  }
-  return false;
-}
-
 export type CodexImageReconcileResult = { status: "recovered" | "requeued" | "pending" | "blocked" | "stale"; jobId: string;
   code?: string; message?: string };
 /** Default is collection-only: no generation adapter or requeue. The running
@@ -1230,7 +1216,6 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
     // could refill its own lane every time and starve another drama's text/image work.
     for (const candidate of fairScheduler.heads(candidates)) {
       if (lane && candidate.workerLane !== lane) continue;
-      if (candidate.profile && codexAccountCooling(candidate.profile)) continue;
       const lease = candidate.needsLease
         ? tryAcquireProviderLease(candidate.profile!, { ownerId: `worker:${process.pid}`, taskId: candidate.id, taskKind: "job" }) : undefined;
       if (candidate.needsLease && !lease) continue;

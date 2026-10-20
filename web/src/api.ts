@@ -393,7 +393,10 @@ export type KeyframeImageQc = {
     continuitySignature?: string;
     previousShot?: string | null;
   };
-  error: { code: string; message: string } | null;
+  error: { code: string; message: string;
+    manualAutoQc?: { jobId: string; attempts: number; nextCheckAt?: string };
+    rateLimit?: { nextCheckAt: string };
+  } | null;
   references: Array<{ index: number; title: string; role: string; path: string }>;
   profileId: string;
   createdAt: string;

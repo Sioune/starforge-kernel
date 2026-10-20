@@ -52,6 +52,20 @@ export function codexConfigurationError(error: unknown): { code: string; retryab
   return undefined;
 }
 
+/** Current provider errors only. An old reconnect's 429 cannot override a
+ * concrete authentication/configuration failure in the final diagnostic. */
+export function isCodexRateLimitError(error: { code?: unknown; message?: unknown } | undefined): boolean {
+  if (!error) return false;
+  const code = typeof error.code === "string" ? error.code : "";
+  const message = typeof error.message === "string" ? error.message : "";
+  if (["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE", "CODEX_INVALID_OUTPUT_SCHEMA"].includes(code)
+    || codexConfigurationError(message) || /invalid_json_schema/iu.test(message)
+    || /\b(?:401|403)\b|unauthorized|forbidden|authentication[ _-]*(?:failed|required)|login required|expired (?:session|token)|invalid (?:api[ _-]*key|authentication)/iu.test(message)) return false;
+  if (code === "CODEX_RATE_LIMITED") return true;
+  if (code && code !== "CODEX_RUN_FAILED") return false;
+  return /\b429\b|\btoo[\s_-]*many[\s_-]*requests\b/iu.test(message);
+}
+
 export function codexRunError(error: unknown, timedOut: boolean) {
   const message = String(error);
   const configuration = codexConfigurationError(error);
@@ -59,6 +73,11 @@ export function codexRunError(error: unknown, timedOut: boolean) {
   if (/invalid_json_schema/iu.test(message)) return {
     code: "CODEX_INVALID_OUTPUT_SCHEMA", retryable: false,
     message: `Codex 输出格式定义无效（程序配置错误），重复执行不会修复；请修正 schema 后再续跑：${message}`,
+  };
+  if (!timedOut && isCodexRateLimitError({ code: (error as { code?: unknown } | null)?.code, message })) return {
+    code: "CODEX_RATE_LIMITED", retryable: true,
+    message: "Codex 上游限流，暂时无法完成此次核验或文本任务；原输入和候选保留，账号冷却后只重试原步骤，不据此重新生图。",
+    rateLimit: { nextCheckAt: new Date(Date.now() + 60_000).toISOString() },
   };
   return { code: timedOut ? "CODEX_TIMEOUT" : "CODEX_RUN_FAILED", retryable: true,
     message: timedOut ? "Codex 任务超过本机等待时限，已停止。可在供应商组合中调大等待超时。"

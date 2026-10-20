@@ -20,7 +20,7 @@ const { createDrama, createEpisode, createShot, createShotAsset, getShot, update
 const { upsertProfile } = await import("../providers/registry.ts");
 const { getAdapter, listAdapters } = await import("../providers/adapters/index.ts");
 const { createJob, getJob, tick, retryRateLimitedCodexImageJob, prioritizeQueuedJob, cancelQueuedJob } = await import("./runner.ts");
-const { listProviderLeases } = await import("./provider-account-lease.ts");
+const { listProviderLeases, providerAccountCooldownUntil } = await import("./provider-account-lease.ts");
 const { runCodexImageAgent } = await import("../providers/adapters/codex-image-agent.ts");
 const { startEpisodePipeline } = await import("../pipeline/episode-pipeline.ts");
 const { manualKeyframeQcContext, dispatchManualKeyframeQc, manualKeyframeQcDispatchSnapshot } = await import("../pipeline/manual-keyframe-qc.ts");
@@ -64,11 +64,14 @@ function receiptIdentity(row: Record<string, unknown>) {
 }
 function assets(jobId: string) { return all<{ id: string; selected: number }>("SELECT id,selected FROM assets WHERE job_id=? ORDER BY id", jobId); }
 function due(jobId: string) {
-  const row = get<{ error_json: string }>("SELECT error_json FROM jobs WHERE id=?", jobId)!;
+  const row = get<{ error_json: string; profile_snapshot_json: string }>("SELECT error_json,profile_snapshot_json FROM jobs WHERE id=?", jobId)!;
   const error = JSON.parse(row.error_json); assert.equal(error.code, "CODEX_IMAGE_RATE_LIMITED");
   // Only this private fixture's durable permit date moves; counters/deadlines in code do not.
   error.rateLimit.nextCheckAt = "1970-01-01T00:00:00.000Z";
   run("UPDATE jobs SET error_json=? WHERE id=?", toJson(error), jobId);
+  // Observe the private time jump fresh, rather than retaining the bounded refusal
+  // cache for a deadline which this fixture deliberately moved behind the clock.
+  assert.equal(providerAccountCooldownUntil(JSON.parse(row.profile_snapshot_json) as ProviderProfile), null);
 }
 const imageTick = () => tick(undefined, "codex-keyframe-image", { originalImageThreadProbe: probe });
 

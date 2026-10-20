@@ -2479,7 +2479,9 @@ api.post("/shots/:id/assets/:assetId/keyframe-qc", async (c) => {
   }
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string; force?: boolean };
   const qc = await runKeyframeImageQc(shot.id, asset.id, { profileId: body.profileId, force: body.force });
-  return c.json({ ok: qc.status !== "error", qc }, qc.status === "error" ? 502 : 200);
+  // A saved QC error is a complete business receipt. Network/unknown write
+  // handling must not hide it as an ambiguous upstream HTTP failure.
+  return c.json({ ok: true, qc });
 });
 
 api.post("/shots/:id/assets/:assetId/identity-qc", async (c) => {
