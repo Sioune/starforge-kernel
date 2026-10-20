@@ -1,8 +1,10 @@
 import { Codex, type ModelReasoningEffort, type UserInput } from "@openai/codex-sdk";
-import { ROOT } from "../../db.ts";
+import { createHash } from "node:crypto";
+import { ROOT, get } from "../../db.ts";
 import { codexOutputSchemaIssues, codexRunError } from "../codex-output-schema.ts";
 import { codexTextRuntimeOptions } from "../codex-text-runtime.ts";
 import { codexRuntimeEnv } from "../codex-runtime-env.ts";
+import { collectCodexTextExecution, codexTextExecutionIdentity, type CodexTextAttempt } from "../codex-text-execution.ts";
 import type {
   AdapterContext,
   AdapterResult,
@@ -60,41 +62,80 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
       ]
     : textInput;
 
+  const attempts: CodexTextAttempt[] = [];
+  const diagnostics = () => ({ codexTextExecution: { version: 1, attemptCount: attempts.length, attempts } });
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   try {
-    const runtime = codexTextRuntimeOptions(ctx.profile.config);
-    const codex = new Codex({ ...runtime, env: codexRuntimeEnv() });
-    const thread = codex.startThread({
-      ...(model ? { model } : {}),
-      ...(effort ? { modelReasoningEffort: effort } : {}),
-      workingDirectory: ROOT,
-      // 拆镜只需要读取项目规则与剧本，禁止智能体直接修改项目文件或调用网络。
-      sandboxMode: "read-only",
-      approvalPolicy: "never",
-      networkAccessEnabled: false,
-      webSearchMode: "disabled",
-      skipGitRepoCheck: true,
-    });
-    const turn = await thread.run(input, {
-      ...(options.codexOutputSchema ? { outputSchema: options.codexOutputSchema } : {}),
-      signal: ctx.signal,
-    });
-    if (!turn.finalResponse.trim()) {
-      return { ok: false, error: { code: "CODEX_EMPTY_RESPONSE", message: "Codex 没有返回可用内容" } };
+    const runtime = codexTextRuntimeOptions(ctx.profile.config), env = codexRuntimeEnv();
+    const environmentKey = () => digest(Object.entries(codexRuntimeEnv() ?? process.env).sort(([a], [b]) => a.localeCompare(b)));
+    const original = { profile: digest(ctx.profile), request: digest(request), environment: environmentKey() };
+    type JobFence = { status: string; attempt: number; capability: string; profile_id: string; target_type: string;
+      target_id: string; input_json: string; profile_snapshot_json: string; remote_task_id: string | null; error_json: string | null };
+    const currentJob = () => ctx.jobId ? get<JobFence>(`SELECT status,attempt,capability,profile_id,target_type,target_id,
+      input_json,profile_snapshot_json,remote_task_id,error_json FROM jobs WHERE id=?`, ctx.jobId) : undefined;
+    const job = currentJob();
+    const standalone = (() => {
+      if (!job || job.status !== "running" || job.capability !== "text" || job.profile_id !== ctx.profile.id
+        || job.attempt !== 1 || job.attempt !== ctx.jobAttempt || job.remote_task_id || !/^[\w.:/-]{1,200}$/u.test(model)) return false;
+      const stored = JSON.parse(job.input_json) as WorkerRequest;
+      return digest(stored) === original.request && digest(JSON.parse(job.profile_snapshot_json)) === original.profile
+        && !("pipelineOwner" in (request.options ?? {})) && !("retryOfJobId" in (request.options ?? {}))
+        && !("pipelineOwner" in (stored.options ?? {})) && !("retryOfJobId" in (stored.options ?? {}))
+        && !("retryOfJobId" in stored);
+    })();
+    const maximum = standalone ? 3 : 1;
+    const identity = { model: /^[\w.:/-]{1,200}$/u.test(model) ? model : null,
+      executableMode: runtime.codexPathOverride ? "explicit" as const : "bundled" as const,
+      executableKey: digest(runtime.codexPathOverride ?? "sdk-bundled") };
+    const unchanged = () => digest(ctx.profile) === original.profile && digest(request) === original.request
+      && environmentKey() === original.environment && JSON.stringify(currentJob()) === JSON.stringify(job);
+    let originalIdentity: string | null = null, lastFailure: AdapterResult<SyncOutput> | null = null;
+    for (let attempt = 1; attempt <= maximum; attempt++) {
+      if (ctx.signal.aborted) return { ok: false, error: { ...codexRunError("aborted", true), raw: diagnostics() } };
+      const codex = new Codex({ ...runtime, env });
+      // The pinned SDK's resolved executable covers explicit and bundled modes.
+      // If a future SDK hides/changes this field, only the additional reconnect
+      // is disabled. The original call still follows the normal SDK contract.
+      const executable = (codex as unknown as { exec?: { executablePath?: unknown } }).exec?.executablePath;
+      const currentIdentity = standalone ? codexTextExecutionIdentity(executable, process.env, undefined, localImages) : null;
+      if (attempt === 1) originalIdentity = currentIdentity;
+      else if (!currentIdentity || currentIdentity !== originalIdentity || !unchanged()) return lastFailure!;
+      // A fresh thread per execution avoids appending the same prompt to a failed
+      // thread. The previous native generator must settle before this loop repeats.
+      const events = async function* () {
+        const thread = codex.startThread({
+          ...(model ? { model } : {}), ...(effort ? { modelReasoningEffort: effort } : {}),
+          workingDirectory: ROOT, sandboxMode: "read-only", approvalPolicy: "never",
+          networkAccessEnabled: false, webSearchMode: "disabled", skipGitRepoCheck: true,
+        });
+        const streamed = await thread.runStreamed(input, {
+          ...(options.codexOutputSchema ? { outputSchema: options.codexOutputSchema } : {}), signal: ctx.signal,
+        });
+        yield* streamed.events;
+      };
+      const turn = await collectCodexTextExecution(events(), { attempt, ...identity }, ctx.signal);
+      attempts.push(turn.diagnostic);
+      if (turn.diagnostic.status === "succeeded" && turn.response.trim()) return {
+        ok: true, output: { kind: "text", text: turn.response }, meta: {
+          codexThreadId: turn.diagnostic.threadId,
+          ...(runtime.codexPathOverride ? { codexExecutable: runtime.codexPathOverride } : {}),
+          usage: turn.usage, ...diagnostics(),
+        },
+      };
+      const failure = codexRunError(turn.error ?? "Codex 流结束但没有完整完成回执", ctx.signal.aborted);
+      lastFailure = { ok: false, error: { ...failure, raw: diagnostics(),
+        ...(maximum === 3 && attempt === maximum && turn.diagnostic.retryEligible ? {
+          message: `Codex 本次任务执行已达 ${attempt} 次，服务仍返回 429；原任务和已有成果已保留，未取得有效响应。`,
+        } : {}) } };
+      if (attempt < maximum && turn.diagnostic.retryEligible && !ctx.signal.aborted && originalIdentity && unchanged()) continue;
+      if (turn.diagnostic.status === "succeeded") return { ok: false, error: {
+        code: "CODEX_EMPTY_RESPONSE", message: "Codex 没有返回可用内容", raw: diagnostics(),
+      } };
+      return lastFailure;
     }
-    return {
-      ok: true,
-      output: { kind: "text", text: turn.finalResponse },
-      meta: {
-        codexThreadId: thread.id,
-        ...(runtime.codexPathOverride ? { codexExecutable: runtime.codexPathOverride } : {}),
-        usage: turn.usage,
-      },
-    };
+    throw new Error("Codex execution budget exhausted");
   } catch (error) {
-    return {
-      ok: false,
-      error: codexRunError(error, ctx.signal.aborted),
-    };
+    return { ok: false, error: { ...codexRunError(error, ctx.signal.aborted), raw: diagnostics() } };
   }
 }
 

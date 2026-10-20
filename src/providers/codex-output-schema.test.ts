@@ -15,9 +15,13 @@ test("adapter rejects invalid schema before starting Codex and preserves valid s
   const { codexAgentAdapter } = await import("./adapters/codex-agent.ts");
   t.after(async () => { (await import("../db.ts")).db.close(); rmSync(directory, { recursive: true, force: true }); });
   let sentSchema: unknown;
-  const start = t.mock.method(Codex.prototype, "startThread", () => ({ id: "test-thread", run: async (_input: unknown, options: { outputSchema?: unknown }) => {
+  const start = t.mock.method(Codex.prototype, "startThread", () => ({ id: "test-thread", runStreamed: async (_input: unknown, options: { outputSchema?: unknown }) => {
     sentSchema = options.outputSchema;
-    return { finalResponse: '{"corrections":[]}', usage: null };
+    return { events: (async function* () {
+      yield { type: "thread.started", thread_id: "test-thread" };
+      yield { type: "item.completed", item: { id: "response", type: "agent_message", text: '{"corrections":[]}' } };
+      yield { type: "turn.completed", usage: null };
+    })() };
   } }));
   const context: AdapterContext = { profile: { id: "test", label: "test", capability: "text", adapter: "codex-agent",
     enabled: true, priority: 1, config: {}, transfer: { dataClasses: ["prompt"], payloadShape: "json-inline" }, features: {} },

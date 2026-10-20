@@ -968,7 +968,7 @@ async function command(plan, mode, file) {
         prepare: writer => {
           assert(Date.now() - Date.parse(idle.at) <= 5000, 'Natural idle evidence expired before final writer fence');
           frozenBaseline = captureFencedBaseline(plan, file, writer);
-          assert(Date.now() - assertFinalWriter(plan, writer).dbIdleAt <= 5000, 'Locked idle evidence expired while capturing latest original data');
+          assert(Date.now() - assertFinalWriter(plan, writer).dbIdleAt <= 15000, 'Locked idle evidence expired while capturing latest original data');
           return handle.freeze();
         },
         check: writer => verifyFencedBaseline(plan, frozenBaseline, writer),

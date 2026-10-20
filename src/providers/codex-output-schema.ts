@@ -1,3 +1,5 @@
+import { codexTextDiagnostic } from "./codex-text-execution.ts";
+
 /** Check the strict object contract before starting a local Codex process.
  * Do not silently rewrite optional fields: null/empty values must be designed
  * by the owning workflow, not invented by the transport adapter.
@@ -59,6 +61,14 @@ export function codexRunError(error: unknown, timedOut: boolean) {
   if (/invalid_json_schema/iu.test(message)) return {
     code: "CODEX_INVALID_OUTPUT_SCHEMA", retryable: false,
     message: `Codex 输出格式定义无效（程序配置错误），重复执行不会修复；请修正 schema 后再续跑：${message}`,
+  };
+  if (!timedOut && ["AUTHENTICATION", "QUOTA"].includes(codexTextDiagnostic(error))) return {
+    code: "CODEX_RUN_FAILED", retryable: false,
+    message: `Codex 当前账号或额度明确拒绝本次请求；保留原任务，不自动重复执行：${message}`,
+  };
+  if (!timedOut && codexTextDiagnostic(error) === "HTTP_429") return {
+    code: "CODEX_RUN_FAILED", retryable: true,
+    message: "Codex 请求未获得有效响应（服务返回 429），原任务和已有成果已保留。",
   };
   return { code: timedOut ? "CODEX_TIMEOUT" : "CODEX_RUN_FAILED", retryable: true,
     message: timedOut ? "Codex 任务超过本机等待时限，已停止。可在供应商组合中调大等待超时。"

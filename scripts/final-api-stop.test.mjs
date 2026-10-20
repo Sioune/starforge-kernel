@@ -75,6 +75,21 @@ test('Windows native API handle identity, bounded freeze and failure recovery us
       assert.equal(counter(f.apiCounter), api); assert(counter(f.peerCounter) > peer);
       await handle.resume(); await increased(f.apiCounter, api); assert(!handle.exited());
     });
+    await t.test('unfrozen snapshot preparation may exceed fifteen seconds before the bounded first command', async () => {
+      const source = readFileSync(helper, 'utf8');
+      assert.match(source, /\$command=Command 60000\r?\n\s*if\(\$command -eq 'FREEZE'\)/u);
+      assert.match(source, /\[int\]\$MaxHoldMs=5000/u);
+      const handle = await f.handle(), api = counter(f.apiCounter), peer = counter(f.peerCounter);
+      await delay(16000);
+      assert(counter(f.apiCounter) > api, 'API must keep running throughout pre-freeze preparation');
+      assert(counter(f.peerCounter) > peer, 'Browser peer must keep running throughout preparation');
+      assert(!handle.released()); assert(!handle.exited());
+      await handle.freeze();
+      const frozenApi = counter(f.apiCounter), runningPeer = counter(f.peerCounter); await delay(150);
+      assert.equal(counter(f.apiCounter), frozenApi); assert(counter(f.peerCounter) > runningPeer);
+      await handle.resume(); await increased(f.apiCounter, frozenApi);
+      assert(handle.released()); assert(!handle.exited());
+    });
     await t.test('parent stdin EOF restores a frozen API without touching its browser peer', async () => {
       const handle = await f.handle(); await handle.freeze(); const before = counter(f.apiCounter); handle.closeInput();
       await increased(f.apiCounter, before); await handle.resume(); assert(handle.released());

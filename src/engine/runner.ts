@@ -9,12 +9,14 @@ import { publishReferenceImage } from "../reference-host.ts";
 import { automationModeForDramaId, profileAllowedForMode } from "../workflow/automation-mode.ts";
 import type {
   AdapterContext,
+  AdapterError,
   Capability,
   ProviderProfile,
   SyncOutput,
   TransferRequirement,
   WorkerRequest,
 } from "../providers/types.ts";
+import type { CodexTextAttempt } from "../providers/codex-text-execution.ts";
 import { mimeForPath, sha256Hex } from "../providers/adapters/shared.ts";
 import { getAsset, getDrama, getEpisode, getShot } from "../domain.ts";
 import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
@@ -143,7 +145,9 @@ export type PublicJob = {
   attempt: number;
   progress: number | null;
   output: SyncOutput | null;
-  error: { code: string; message: string; retryable?: boolean; rateLimit?: {
+  error: { code: string; message: string; retryable?: boolean; raw?: { codexTextExecution: {
+    version: 1; attemptCount: number; attempts: CodexTextAttempt[];
+  } }; rateLimit?: {
     receiptAttempt: number; attempts: number; maxAttempts: number; model: string; nextCheckAt: string;
   } } | null;
   costMicros: number;
@@ -754,11 +758,59 @@ function finishCurrentSuccess(job: JobRecord, output: SyncOutput, bytes: Buffer,
   );
 }
 
-function failJob(job: JobRecord, code: string, message: string) {
+/** Persist only the bounded, text-free Codex execution receipt, never arbitrary adapter raw data. */
+function safeCodexTextFailureRaw(raw: unknown): NonNullable<PublicJob["error"]>["raw"] {
+  if (!raw || typeof raw !== "object") return;
+  const value = (raw as { codexTextExecution?: unknown }).codexTextExecution;
+  if (!value || typeof value !== "object") return;
+  const record = value as Record<string, unknown>;
+  if (record.version !== 1 || !Array.isArray(record.attempts) || record.attempts.length > 3
+    || record.attemptCount !== record.attempts.length) return;
+  const codes = new Set(["AUTHENTICATION", "QUOTA", "CONFIGURATION", "INTERRUPTED", "HTTP_429", "UPSTREAM_UNAVAILABLE", "NATIVE_EXIT_FAILED", "UNKNOWN"]);
+  const code = (value: unknown): value is string | null => value === null || typeof value === "string" && codes.has(value);
+  const attempts: CodexTextAttempt[] = [];
+  for (const [index, item] of record.attempts.entries()) {
+    if (!item || typeof item !== "object") return;
+    const attempt = item as Record<string, unknown>;
+    if (attempt.attempt !== index + 1
+      || !(attempt.threadId === null || typeof attempt.threadId === "string" && /^[\w-]{1,200}$/u.test(attempt.threadId))
+      || !(attempt.model === null || typeof attempt.model === "string" && /^[\w.:/-]{1,200}$/u.test(attempt.model))
+      || typeof attempt.executableMode !== "string" || !["explicit", "bundled"].includes(attempt.executableMode)
+      || typeof attempt.executableKey !== "string" || !/^[a-f\d]{64}$/u.test(attempt.executableKey)
+      || typeof attempt.status !== "string" || !["succeeded", "failed", "aborted", "incomplete"].includes(attempt.status)
+      || !code(attempt.terminalCode) || !code(attempt.executionCode)
+      || !Array.isArray(attempt.reconnectCodes) || attempt.reconnectCodes.length > codes.size
+      || !attempt.reconnectCodes.every((value) => typeof value === "string" && codes.has(value))
+      || new Set(attempt.reconnectCodes).size !== attempt.reconnectCodes.length
+      || !["rateLimited", "noOutput", "streamSettled", "retryEligible"].every((key) => typeof attempt[key] === "boolean")
+      || !["assistantItems", "reasoningItems", "toolItems", "otherItems", "unknownEvents"].every((key) =>
+        typeof attempt[key] === "number" && Number.isSafeInteger(attempt[key]) && attempt[key] >= 0)) return;
+    // Rebuild every field so headers, prompts, tokens, native errors and future unknown fields cannot leak.
+    attempts.push({ attempt: index + 1, threadId: attempt.threadId as string | null, model: attempt.model as string | null,
+      executableMode: attempt.executableMode as CodexTextAttempt["executableMode"], executableKey: attempt.executableKey,
+      status: attempt.status as CodexTextAttempt["status"], terminalCode: attempt.terminalCode as string | null,
+      executionCode: attempt.executionCode as string | null, reconnectCodes: [...attempt.reconnectCodes] as string[],
+      rateLimited: attempt.rateLimited as boolean, noOutput: attempt.noOutput as boolean,
+      assistantItems: attempt.assistantItems as number, reasoningItems: attempt.reasoningItems as number,
+      toolItems: attempt.toolItems as number, otherItems: attempt.otherItems as number, unknownEvents: attempt.unknownEvents as number,
+      streamSettled: attempt.streamSettled as boolean, retryEligible: attempt.retryEligible as boolean });
+  }
+  return { codexTextExecution: { version: 1, attemptCount: attempts.length, attempts } };
+}
+
+function failJob(job: JobRecord, failure: AdapterError): boolean;
+function failJob(job: JobRecord, code: string, message: string): boolean;
+function failJob(job: JobRecord, failure: string | AdapterError, detail?: string) {
+  const { code, message } = typeof failure === "string" ? { code: failure, message: detail! } : failure;
+  const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
+  const raw = typeof failure !== "string" && profile?.adapter === "codex-agent" && job.capability === "text"
+    ? safeCodexTextFailureRaw(failure.raw) : undefined;
+  const error = { code, message, ...(typeof failure !== "string" && typeof failure.retryable === "boolean"
+    ? { retryable: failure.retryable } : {}), ...(raw ? { raw } : {}) };
   const now = nowIso();
   const changed = run(
     "UPDATE jobs SET status='failed', error_json=?, finished_at=? WHERE id=? AND status='running' AND attempt=?",
-    toJson({ code, message }),
+    toJson(error),
     now,
     job.id,
     job.attempt,
@@ -1452,17 +1504,17 @@ export async function tick(
           && ["CODEX_IMAGE_RATE_LIMITED", "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED"].includes(result.error.code)) {
           const retry = await queueCodexImageRateLimitRetry(job, ctx, request, options.originalImageThreadProbe);
           if (retry.status !== "requeued" && retry.code !== "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED")
-            failJob(job, retry.code ?? result.error.code, retry.message ?? result.error.message);
+            failJob(job, { ...result.error, code: retry.code ?? result.error.code, message: retry.message ?? result.error.message });
           return tickStatus(job, retry.message);
         }
-        failJob(job, result.error.code, result.error.message);
+        failJob(job, result.error);
         return tickStatus(job, result.error.message);
       }
 
       if (adapter.execution === "async-poll" && adapter.submit) {
         const submitted = await (lease ? withProviderLeaseContext(lease, () => adapter.submit!(ctx, request)) : adapter.submit(ctx, request));
         if (!submitted.ok) {
-          failJob(job, submitted.error.code, submitted.error.message);
+          failJob(job, submitted.error);
           return tickStatus(job, submitted.error.message);
         }
         // A submit accepted just before cancellation must retain its receipt, without
@@ -1484,7 +1536,7 @@ export async function tick(
     if (adapter.execution === "async-poll" && adapter.poll && job.remote_task_id) {
       const polled = await (lease ? withProviderLeaseContext(lease, () => adapter.poll!(ctx, job.remote_task_id!)) : adapter.poll(ctx, job.remote_task_id));
       if (!polled.ok) {
-        failJob(job, polled.error.code, polled.error.message);
+        failJob(job, polled.error);
         return tickStatus(job, polled.error.message);
       }
       if (!polled.output.done) {

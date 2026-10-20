@@ -226,7 +226,7 @@ test("wrapper先等READY，Chrome与控制器Job隔离；submitted分支不调�
   const collectionBranch = wrapper.split("# Submitted means collection only")[1]!;
   assert.doesNotMatch(collectionBranch, /& \$OriginalScript/u);
   assert.match(collectionBranch, /& \$Node \$WatchScript watch --jobId/u);
-  assert.match(collectionBranch, /Do not call any tools/u);
+  assert.doesNotMatch(collectionBranch, /Start-NoConsoleProcess|\$CodexArgs|collect-\$AttemptId/u);
 });
 
 test("外部提交守卫补丁幂等、锚点不匹配拒绝；提交前两次重新读取原task", () => {

@@ -109,32 +109,8 @@ if ($DeterministicScript) {
   $WatchScript = (Resolve-Path -LiteralPath $DeterministicScript -ErrorAction Stop).Path
   $env:STARFORGE_JIMENG_BROWSER_ROOT = $ProjectRoot
 }
-if ($ControllerMode -eq 'Codex') {
-  $PinnedCodex = Join-Path (Split-Path -Parent $PSScriptRoot) 'node_modules\@openai\codex-win32-x64\vendor\x86_64-pc-windows-msvc\bin\codex.exe'
-  $Codex = if ($env:KERNEL_JIMENG_CODEX_PATH) { $env:KERNEL_JIMENG_CODEX_PATH } else { $PinnedCodex }
-  if (-not (Test-Path -LiteralPath $Codex -PathType Leaf)) { throw "Codex CLI missing: $Codex" }
-  $WorkDir = Join-Path $ProjectRoot 'work'
-  $OutputDir = Join-Path $ProjectRoot 'outputs'
-  New-Item -ItemType Directory -Force -Path $WorkDir, $OutputDir | Out-Null
-  $PromptPath = Join-Path $WorkDir "collect-$AttemptId.txt"
-  $Prompt = @"
-This is the Codex collection-only controller for Starforge Jimeng task $JobId, worker $WorkerSlot.
-The kernel checkpoint is state=$($Task.state), checkpoint=$($Task.automation.checkpoint), submittedAt=$($Task.submittedAt).
-The existing browser model is $($Task.browserModel). Preserve this task and its account/profile; do not reconfigure it.
-Review this checkpoint and reply with a short acknowledgement that only the existing submitted result may be watched/collected.
-Do not call any tools, run shell commands, open a browser, create conversations, upload, prepare, submit, click generation or spend credits.
-After your acknowledgement, the deterministic wrapper alone executes the appropriate verified checkpoint. Never edit its code or invent a submission from an older same-prompt record.
-If details are insufficient, report the uncertainty; do not propose or execute a fresh submission.
-"@
-  Set-Content -LiteralPath $PromptPath -Value $Prompt -Encoding utf8
-  $OutPath = Join-Path $OutputDir "collect-$AttemptId.out.log"
-  $ErrPath = Join-Path $OutputDir "collect-$AttemptId.err.log"
-  $CodexArgs = @('exec', '--skip-git-repo-check', '-C', $ProjectRoot, '-m', $Model, '-s', 'read-only', '-')
-  $ControllerProcess = Start-NoConsoleProcess -FilePath $Codex -Arguments $CodexArgs -WorkingDirectory $ProjectRoot `
-    -InputPath $PromptPath -OutputPath $OutPath -ErrorPath $ErrPath
-  Wait-NoConsoleProcess -Child $ControllerProcess
-  if ($ControllerProcess.ExitCode -ne 0) { exit $ControllerProcess.ExitCode }
-}
+# This checkpoint is already governed by the bound task and deterministic driver.
+# A model acknowledgement adds no authority and must not block it on inference.
 
 # Re-read immediately before collection. A user cancellation is never overridden by a stale launch.
 $LatestResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10

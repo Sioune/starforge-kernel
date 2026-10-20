@@ -57,7 +57,7 @@ try {
   if($ExitReceipt -and (![IO.Path]::IsPathRooted($ExitReceipt) -or [IO.File]::Exists($ExitReceipt))){throw 'Exit receipt must be a new absolute file'}
   CheckIdentity
   Output 'HANDLE_READY'
-  $command=Command 15000
+  $command=Command 60000
   if($command -eq 'FREEZE'){
     CheckIdentity
     if([StarforgeApiHandle]::NtSuspendProcess($handle) -ne 0){throw 'Cannot freeze verified API host'}

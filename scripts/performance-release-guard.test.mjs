@@ -464,6 +464,50 @@ function frozenDatabaseFixture() {
   writeFileSync(preflight, JSON.stringify(snapshot(plan)), { flag: 'wx' });
   return { ...f, connection, plan, preflight, cleanup: () => { connection.close(); f.cleanup(); } };
 }
+test('the actual final prepare branch allows fifteen seconds only inside its continuous original-data writer fence', async t => {
+  const source = readFileSync(join(import.meta.dirname, 'performance-release-guard.mjs'), 'utf8');
+  const match = source.match(/prepare: (writer => \{\s*assert\(Date\.now\(\) - Date\.parse\(idle\.at\)[\s\S]*?return handle\.freeze\(\);\s*\})/u);
+  assert(match, 'Exercise the actual production prepare branch rather than a copied timeout predicate');
+  for (const [name, captureMs, idleAgeMs, accepted] of [
+    ['snapshot exceeds the former five-second limit while SQL claims stay fenced', 6000, 0, true],
+    ['exact fifteen-second locked snapshot boundary is accepted', 15000, 0, true],
+    ['locked snapshot older than fifteen seconds resumes without freezing', 15001, 0, false],
+    ['the preceding natural idle proof still expires after five seconds', 0, 5001, false],
+  ]) await t.test(name, async () => {
+    const f = frozenDatabaseFixture(), competing = new DatabaseSync(f.plan.database);
+    competing.exec('PRAGMA busy_timeout=1');
+    let clock = Date.now(), dbIdleAt, capturedWriter, frozen = 0, stopped = 0, resumed = 0, captures = 0;
+    const locked = () => assert.throws(() => competing.exec("UPDATE manual_choices SET selected='new claim'"), /locked/);
+    const capture = (plan, file, writer) => {
+      capturedWriter = writer; dbIdleAt = clock; captures++; locked();
+      return captureFencedBaseline(plan, file, writer, { takeSnapshot: plan => {
+        const value = snapshot(plan); clock += captureMs; locked(); return value;
+      } });
+    };
+    // Only elapsed time is simulated. The actual capture, kernel writer fence,
+    // task hashes and final verification use real private SQLite/files below.
+    const branch = new Function('assert', 'Date', 'captureFencedBaseline', 'assertFinalWriter', 'handle', 'plan', 'file', 'idle',
+      `let frozenBaseline; return { prepare: ${match[1]}, baseline: () => frozenBaseline };`)(
+      assert, { now: () => clock, parse: Date.parse }, capture,
+      (plan, writer) => { assert.equal(plan, f.plan); assert.equal(writer, capturedWriter); assert(writer.isTransaction); locked(); return { dbIdleAt }; },
+      { freeze: () => { locked(); frozen++; } }, f.plan, f.preflight, { at: new Date(clock - idleAgeMs).toISOString() });
+    try {
+      const operation = withFinalStopFence(f.plan.database, {
+        prepare: branch.prepare,
+        check: writer => { locked(); verifyFencedBaseline(f.plan, branch.baseline(), writer); },
+        stop: () => { locked(); stopped++; }, exited: () => stopped > 0,
+        resume: () => { locked(); resumed++; },
+      });
+      if (accepted) await operation;
+      else await assert.rejects(operation, idleAgeMs ? /Natural idle evidence expired before final writer fence/ : /Locked idle evidence expired/);
+      assert.equal(frozen, accepted ? 1 : 0); assert.equal(stopped, accepted ? 1 : 0);
+      assert.equal(resumed, accepted ? 0 : 1); assert.equal(captures, idleAgeMs ? 0 : 1);
+      assert.equal(f.connection.prepare('SELECT selected FROM manual_choices').get().selected, 'first');
+      competing.exec("UPDATE manual_choices SET selected='after fence released'");
+    } finally { competing.close(); f.cleanup(); }
+  });
+});
+
 test('the frozen complete baseline preserves latest finished human choices and observations without overwriting the earlier evidence', async () => {
   const f = frozenDatabaseFixture(); let frozen, stopped = false;
   try {
