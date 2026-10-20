@@ -14,7 +14,7 @@ import { installRecoveryRevision } from "../performance/recovery-recheck.ts";
 export type DurableInvokeScope = { dramaId?: string; targetType?: string; targetId?: string; taskRole?: string; idempotencyKey?: string };
 export type DurableInvokeResult =
   | { ok: true; text: string; profileLabel: string; callId?: string }
-  | { ok: false; error: { code: string; message: string; retryable?: boolean; rateLimit?: { nextCheckAt: string } }; callId?: string };
+  | { ok: false; error: { code: string; message: string; retryable?: boolean }; callId?: string };
 type Status = "queued" | "running" | "interrupted" | "succeeded" | "failed" | "cancelled";
 type CallRow = {
   id: string; request_key: string; account_key: string; idempotency_key: string | null; scope_json: string;

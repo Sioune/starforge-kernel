@@ -315,6 +315,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))[0];
   const latestKeyframeQcRetry = keyframeQcRetryPresentation(data?.assets
     .find(asset => asset.kind === "image" && asset.jobId === latestKeyframeImageJob?.id)?.keyframeQc);
+  const latestKeyframeQcNote = latestKeyframeQcRetry ? `${latestKeyframeQcRetry.label}：${latestKeyframeQcRetry.message}` : undefined;
   useEffect(() => {
     if (!latestKeyframeImageJob) return;
     if (latestKeyframePromptJob && Date.parse(latestKeyframePromptJob.createdAt) > Date.parse(latestKeyframeImageJob.createdAt)) return;
@@ -329,8 +330,8 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     } else if (latestKeyframeImageJob.status === "running") {
       setKeyframeWriteNote(`关键帧提示词写作已经结束；${engine} 正在生成关键帧总图。任务编号：${latestKeyframeImageJob.id}。`);
     } else if (latestKeyframeImageJob.status === "succeeded") {
-      setKeyframeWriteNote(latestKeyframeQcRetry?.message || (data?.manualKeyframeQcPending
-        ? "关键帧总图已生成，正在等待或进行自动质检；结果会自动更新。"
+      setKeyframeWriteNote(latestKeyframeQcNote || (data?.manualKeyframeQcPending
+        ? "关键帧总图已生成，正在自动质检；结果会自动更新。"
         : "关键帧总图已生成，可在下方候选图中查看质检结果和优选状态。"));
     } else if (latestKeyframeImageJob.status === "failed") {
       setKeyframeWriteNote(`关键帧总图生成失败。任务编号：${latestKeyframeImageJob.id}；提示词写作完成不代表图片已完成。`);
@@ -347,7 +348,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     latestKeyframeImageJob?.error?.rateLimit?.nextCheckAt,
     latestKeyframePromptJob?.id,
     latestKeyframePromptJob?.status,
-    latestKeyframeQcRetry?.message,
+    latestKeyframeQcNote,
     data?.manualKeyframeQcPending,
   ]);
 

@@ -18,7 +18,7 @@ const { createDrama, createEpisode, createShot, createShotAsset, getShot } = awa
 const { upsertProfile } = await import("../providers/registry.ts");
 const { getAdapter, listAdapters } = await import("../providers/adapters/index.ts");
 const { createJob } = await import("../engine/runner.ts");
-const { providerAccountCooldownUntil, listProviderLeases } = await import("../engine/provider-account-lease.ts");
+const { listProviderLeases } = await import("../engine/provider-account-lease.ts");
 const { cancelDurableTextInvocation } = await import("../engine/durable-invoke.ts");
 const { startEpisodePipeline, getEpisodePipeline, keyframeInputSignature } = await import("./episode-pipeline.ts");
 const { manualKeyframeQcContext, manualKeyframeQcPending, dispatchManualKeyframeQc,
@@ -30,7 +30,7 @@ const originalAdapters = listAdapters().map(adapter => ({ adapter, run: adapter.
 const originalFetch = globalThis.fetch, originalStart = Codex.prototype.startThread, originalResume = Codex.prototype.resumeThread;
 const text = getAdapter("codex-agent")!;
 const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
-type Answer = "legacy429" | "rate-limit" | "pass" | "content-failed" | "timeout";
+type Answer = "provider-error" | "pass" | "content-failed" | "timeout";
 let serial = 0, calls = 0, unexpectedNetwork = 0;
 let answers: Answer[] = [], modelWait: Promise<void> | undefined, modelEntered: (() => void) | undefined;
 
@@ -63,10 +63,8 @@ beforeEach(() => {
     assert.equal(request.options?.pipelineOwner, undefined, "An audit must not inherit permission to resume the blocked pipeline");
     const next = answers[calls++] ?? "pass";
     modelEntered?.(); if (modelWait) await modelWait;
-    if (next === "legacy429") return { ok: false, error: { code: "CODEX_RUN_FAILED", retryable: true,
+    if (next === "provider-error") return { ok: false, error: { code: "CODEX_RUN_FAILED", retryable: true,
       message: "Codex invocation failed: exceeded retry limit, last status: 429 Too Many Requests" } };
-    if (next === "rate-limit") return { ok: false, error: { code: "CODEX_RATE_LIMITED", retryable: true,
-      message: "Upstream 429 Too Many Requests", rateLimit: { nextCheckAt: new Date(Date.now() + 60_000).toISOString() } } };
     if (next === "timeout") return { ok: false, error: { code: "CODEX_TIMEOUT", retryable: true, message: "Private technical timeout" } };
     return { ok: true, output: { kind: "text", text: toJson(answer(next === "content-failed")) } };
   };
@@ -152,15 +150,7 @@ function due(f: Fixture) {
   const q = get<{ error_json: string }>("SELECT error_json FROM keyframe_image_qc WHERE asset_id=?", f.asset.id)!;
   const error = JSON.parse(q.error_json);
   if (error.manualAutoQc?.nextCheckAt) error.manualAutoQc.nextCheckAt = "1970-01-01T00:00:00.000Z";
-  if (error.rateLimit?.nextCheckAt) error.rateLimit.nextCheckAt = "1970-01-01T00:00:00.000Z";
   run("UPDATE keyframe_image_qc SET error_json=? WHERE asset_id=?", toJson(error), f.asset.id);
-  for (const row of invocations(f).filter(row => row.status === "failed")) {
-    const result = JSON.parse(row.result_json);
-    if (result.error?.rateLimit?.nextCheckAt) result.error.rateLimit.nextCheckAt = "1970-01-01T00:00:00.000Z";
-    // Advance only private cooldown evidence, never counters, costs or the real clock.
-    run("UPDATE durable_text_invocations SET result_json=?,finished_at=? WHERE id=?", toJson(result), Date.now() - 180_000, row.id);
-  }
-  assert.equal(providerAccountCooldownUntil(f.review), null);
 }
 async function dispatchOne(f: Fixture) {
   let started = 0;
@@ -171,23 +161,34 @@ async function dispatchOne(f: Fixture) {
   assert(invocations(f).every(row => row.status !== "queued" && row.status !== "running"));
 }
 
-for (const first of ["legacy429", "rate-limit"] as const) test(`${first}经过真实durable调用持久冷却60秒；重复dispatch零调用，到期新invocation只复审原图通过`, async () => {
-  const f = fixture(), original = f.snapshot(); answers = [first, "pass"];
+test("同账号历史错误及原自动生图预算耗尽均不拦人工成功图立即进入质检", async () => {
+  const f = fixture(); answers = ["pass"];
+  const old = all<{ id: string }>("SELECT id FROM jobs WHERE target_id=? AND id<>? AND capability='image' ORDER BY rowid", f.shot.id, f.jobId)[0];
+  run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_IMAGE_RATE_LIMITED",
+    rateLimit: { nextCheckAt: new Date(Date.now() + 60_000).toISOString() } }), old.id);
+  const original = f.snapshot();
+  await dispatchOne(f);
+  assert.equal(calls, 1); assert.equal(getKeyframeImageQc(f.asset.id)?.status, "passed");
+  assert.equal(invocations(f).length, 1); assert.equal(manualKeyframeQcPending(f.shot.id), false);
+  assert.deepEqual(f.snapshot(), original);
+});
+
+test("真实质检服务错误保留原回执；没有新增账号冷却，显式重审原图立即进入adapter", async () => {
+  const f = fixture(), original = f.snapshot(); answers = ["provider-error", "pass"];
   assert.equal(manualKeyframeQcPending(f.shot.id), true);
   await dispatchOne(f);
   assert.equal(calls, 1); assert.equal(getKeyframeImageQc(f.asset.id)?.status, "error");
   const error = qcError(f); assert.equal(error.manualAutoQc?.attempts, 1);
-  assert(Date.parse(error.manualAutoQc!.nextCheckAt!) >= Date.now() + 55_000);
-  if (first === "rate-limit") assert(Date.parse(error.rateLimit!.nextCheckAt) >= Date.now() + 55_000);
-  assert((providerAccountCooldownUntil(f.review) ?? 0) >= Date.now() + 55_000);
-  assert.equal(providerAccountCooldownUntil(f.review), providerAccountCooldownUntil(f.image), "Visual text and image jobs share the same account cooldown");
+  assert.equal(error.code, "CODEX_RUN_FAILED");
+  assert.match(error.message, /429 Too Many Requests/u);
   const firstCall = invocations(f)[0]; assert.equal(firstCall.status, "failed"); assert.equal(firstCall.attempt, 1);
   for (let i = 0; i < 4; i++) assert.equal(dispatchManualKeyframeQc().started, 0);
   assert.equal(calls, 1); assert.equal(manualKeyframeQcPending(f.shot.id), true);
   const response = await api.request(`/shots/${f.shot.id}`); assert.equal(response.status, 200);
   assert.equal((await response.json()).manualKeyframeQcPending, true);
   assert.deepEqual(f.snapshot(), original);
-  due(f); await dispatchOne(f);
+  const rechecked = await runKeyframeImageQc(f.shot.id, f.asset.id, { profileId: f.review.id, force: true });
+  assert.equal(rechecked.status, "passed");
   assert.equal(calls, 2); assert.equal(getKeyframeImageQc(f.asset.id)?.status, "passed");
   assert.equal(manualKeyframeQcPending(f.shot.id), false);
   const records = invocations(f); assert.equal(records.length, 2); assert.notEqual(records[0].id, records[1].id);
@@ -195,14 +196,13 @@ for (const first of ["legacy429", "rate-limit"] as const) test(`${first}经过�
   assert.deepEqual(f.snapshot(), original, "QC cannot draw, select, resume or replenish the original four paid attempts");
 });
 
-test("三次真实429保持原图/全部图像任务及4次预算；60/120退避到3后停止，人工force重审仍保留auto3", async () => {
-  const f = fixture(), original = f.snapshot(); answers = ["rate-limit", "legacy429", "rate-limit", "timeout"];
+test("原三次技术重试预算不变；满额后人工重审直接调用，保持原图及全部生图预算", async () => {
+  const f = fixture(), original = f.snapshot(); answers = ["provider-error", "provider-error", "provider-error", "timeout"];
   for (let attempt = 1; attempt <= 3; attempt++) {
     await dispatchOne(f); assert.equal(calls, attempt); assert.equal(invocations(f).length, attempt);
     const error = qcError(f); assert.equal(error.manualAutoQc?.attempts, attempt); assert.equal(error.manualAutoQc?.jobId, f.jobId);
     assert.equal(getKeyframeImageQc(f.asset.id)?.status, "error"); assert.deepEqual(f.snapshot(), original);
     if (attempt < 3) {
-      assert(Date.parse(error.manualAutoQc!.nextCheckAt!) >= Date.now() + (attempt === 1 ? 55_000 : 115_000));
       assert.equal(manualKeyframeQcPending(f.shot.id), true); assert.equal(dispatchManualKeyframeQc().started, 0); due(f);
     }
   }

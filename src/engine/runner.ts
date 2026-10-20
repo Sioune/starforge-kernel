@@ -1080,6 +1080,39 @@ export async function retryRateLimitedCodexImageJob(jobId: string, options: { pr
   return queueCodexImageRateLimitRetry(job, context, request, options.probe);
 }
 
+function codexAccountCooling(profile: ProviderProfile): boolean {
+  if (!["codex-agent", "codex-image-agent"].includes(profile.adapter)) return false;
+  const now = Date.now(), account = providerAccountKey(profile);
+  for (const row of admissionRows(`SELECT * FROM jobs WHERE
+    json_extract(CASE WHEN json_valid(error_json) THEN error_json ELSE '{}' END,'$.code')
+      IN ('CODEX_IMAGE_RATE_LIMITED','CODEX_IMAGE_RATE_LIMIT_EXHAUSTED')`)) {
+    const error = fromJson<Partial<RateLimitedError>>(row.error_json, {});
+    if (!error.rateLimit || Date.parse(error.rateLimit.nextCheckAt) <= now || !Number.isFinite(Date.parse(error.rateLimit.nextCheckAt))) continue;
+    const owner = fromJson<ProviderProfile | null>(row.profile_snapshot_json, null);
+    if (owner && providerAccountKey(owner) === account) return true;
+  }
+  return false;
+}
+
+/** Only a new, server-bound manual image bypasses an older account failure.
+ * Its own later execution attempts keep the original receipt/cooldown fences. */
+function firstManualKeyframeImage(job: JobRecord): boolean {
+  if (job.capability !== "image" || job.target_type !== "shot" || job.attempt !== 0
+    || job.remote_task_id || job.error_json) return false;
+  if (fromJson<ProviderProfile | null>(job.profile_snapshot_json, null)?.adapter !== "codex-image-agent") return false;
+  const request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+  const receipt = request.options?.manualKeyframeQc as
+    (ManualKeyframeQcContext & { jobId?: string; requestSignature?: string }) | undefined;
+  return !!receipt && !request.options?.pipelineOwner && receipt.shotId === job.target_id && receipt.jobId === job.id
+    && typeof receipt.sourceSignature === "string" && !!receipt.sourceSignature
+    && typeof receipt.profileId === "string" && !!receipt.profileId
+    && typeof receipt.requestSignature === "string" && manualKeyframeRequestSignature(request) === receipt.requestSignature;
+}
+
+function waitsForCodexAccount(job: JobRecord, profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null)): boolean {
+  return !!profile && !firstManualKeyframeImage(job) && codexAccountCooling(profile);
+}
+
 export type CodexImageReconcileResult = { status: "recovered" | "requeued" | "pending" | "blocked" | "stale"; jobId: string;
   code?: string; message?: string };
 /** Default is collection-only: no generation adapter or requeue. The running
@@ -1199,7 +1232,8 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
   for (const request of requests) {
     if (request.task_kind !== "job" || request.process_id !== process.pid) continue;
     const waitingJob = get<JobRecord>("SELECT * FROM jobs WHERE id=?", request.task_id);
-    if (waitingJob && !laneHasCapacity(workerLaneForJob(waitingJob))) cancelProviderLeaseRequest(request.task_id);
+    if (waitingJob && (!laneHasCapacity(workerLaneForJob(waitingJob))
+      || waitingJob.status === "queued" && waitsForCodexAccount(waitingJob))) cancelProviderLeaseRequest(request.task_id);
   }
   const leaseSequence = new Map(admissionLeaseRequests().map((request) => [request.task_id, request.sequence]));
   const reserveQueued = (): ReservedJob | undefined => {
@@ -1211,7 +1245,7 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
         return { id: job.id, group: needsLease ? providerAccountKey(profile!) : `lane:${workerLane}`,
           dramaId: job.drama_id, priority: job.priority ?? 0, prioritizedAt: job.prioritized_at,
           createdAt: job.created_at, leaseSequence: leaseSequence.get(job.id), job, profile, needsLease, workerLane };
-      });
+      }).filter(candidate => !waitsForCodexAccount(candidate.job, candidate.profile));
     // Compare ALL queued lanes within a shared account. Otherwise the first server timer
     // could refill its own lane every time and starve another drama's text/image work.
     for (const candidate of fairScheduler.heads(candidates)) {

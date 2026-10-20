@@ -22,7 +22,7 @@ import { isProviderOwnerAlive, providerProcessToken } from "../engine/provider-a
 import { confirmedPropObservations, PROP_PANELS, PROP_STATES, type PropVisualEvidence } from "./prop-state-evidence.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
-import { keyframeQcRetryNextAt, type KeyframeQcRetryError } from "./keyframe-qc-retry.ts";
+import { technicalRecoveryDelayMs } from "../pipeline/recovery-policy.ts";
 import { REVIEW_CONTRACT_VERSION, reviewFindingsSchema, reviewOutputCorrectionContext, parseReviewFindings, reviewFindingSummary,
   assertEvidenceResolved, ReviewEvidenceRequired, needsEvidenceReview, evidenceReviewContext, REVIEW_EVIDENCE_REQUIRED,
   structuredReviewInstructions, type ReviewFinding } from "../workflow/review-rules.ts";
@@ -51,7 +51,7 @@ export type KeyframeImageQc = {
   status: "pending" | "running" | "passed" | "warning" | "failed" | "error" | "stale";
   report: KeyframeImageQcReport | null;
   error: { code: string; message: string; retryable?: boolean; findings?: ReviewFinding[]; inputSignature?: string; outputCorrection?: string;
-    rateLimit?: { nextCheckAt: string }; manualAutoQc?: { jobId: string; attempts: number; nextCheckAt?: string } } | null;
+    manualAutoQc?: { jobId: string; attempts: number; nextCheckAt?: string } } | null;
   references: Array<{ index: number; title: string; role: string; path: string }>;
   profileId: string;
   createdAt: string;
@@ -463,9 +463,9 @@ function validManualAutoQc(value: ManualAutoQc | undefined, jobId: string | null
     ? { jobId, attempts: value.attempts } : undefined;
 }
 
-function manualAutoQcError(value: ManualAutoQc | undefined, error?: KeyframeQcRetryError) {
-  const nextCheckAt = value && keyframeQcRetryNextAt(value.attempts, error);
-  return value ? { manualAutoQc: { ...value, ...(nextCheckAt ? { nextCheckAt } : {}) } } : {};
+function manualAutoQcError(value: ManualAutoQc | undefined) {
+  return value ? { manualAutoQc: { ...value, ...(value.attempts < 3
+    ? { nextCheckAt: new Date(Date.now() + technicalRecoveryDelayMs(value.attempts)).toISOString() } : {}) } } : {};
 }
 
 function hasLiveForeignOwner(execution: QcExecution | undefined): boolean {
@@ -578,13 +578,12 @@ async function executeKeyframeImageQc(
     previousRow?.status === "running" ? previousRow.report_json : "",
   );
   if (!Number(claim.changes)) return getKeyframeImageQc(assetId)!;
-  const fail = (code: string, message: string, retryable?: boolean, findings = evidenceFollowup,
-    rateLimit?: { nextCheckAt: string }) => {
+  const fail = (code: string, message: string, retryable?: boolean, findings = evidenceFollowup) => {
     const at = nowIso();
     run(`UPDATE keyframe_image_qc SET status='error', error_json=?, updated_at=?, finished_at=?
       WHERE asset_id=? AND status='running' AND json_extract(report_json,'$._execution.owner')=?`,
     toJson({ code, message, retryable, inputSignature: continuity.signature, ...(findings ? { findings } : {}),
-      ...(rateLimit ? { rateLimit } : {}), ...manualAutoQcError(execution.manualAutoQc, { code, message, rateLimit }),
+      ...manualAutoQcError(execution.manualAutoQc),
       ...(code === "KEYFRAME_IMAGE_QC_INVALID" || outputCorrection
         ? { outputCorrection: (code === "KEYFRAME_IMAGE_QC_INVALID" ? message : outputCorrection)!.slice(0, 2000) } : {}) }), at, at, asset.id, owner);
     return getKeyframeImageQc(asset.id)!;
@@ -661,7 +660,7 @@ async function executeKeyframeImageQc(
     scope: { dramaId: getEpisode(shot.episodeId)?.dramaId, targetType: "shot", targetId: shot.id, taskRole: "keyframe-image-qc" },
     ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}),
   });
-  if (!invoked.ok) return fail(invoked.error.code, invoked.error.message, invoked.error.retryable, evidenceFollowup, invoked.error.rateLimit);
+  if (!invoked.ok) return fail(invoked.error.code, invoked.error.message, invoked.error.retryable);
   const current = get<QcRow>("SELECT * FROM keyframe_image_qc WHERE asset_id=?", assetId);
   if (current?.status !== "running" || fromJson<{ _execution?: QcExecution }>(current?.report_json, {})._execution?.owner !== owner) {
     if (current) return publicQc(current);

@@ -137,7 +137,6 @@ export type AdapterError = {
   code: string;
   message: string;
   retryable?: boolean;
-  rateLimit?: { nextCheckAt: string };
   raw?: unknown;
 };
 
