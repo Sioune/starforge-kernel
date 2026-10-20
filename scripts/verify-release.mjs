@@ -115,6 +115,7 @@ run(process.execPath, [
   "src/engine/process-identity.test.ts",
   "src/engine/provider-process-owner.test.ts",
   "src/engine/codex-image-receipt.test.ts",
+  "src/engine/codex-image-rate-limit.test.ts",
   "src/providers/codex-thread-read.test.ts",
   "src/providers/codex-runtime-env.test.ts",
   "src/engine/result-receipts.test.ts",

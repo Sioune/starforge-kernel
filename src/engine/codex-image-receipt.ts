@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
-import { db, get, run, toJson } from "../db.ts";
+import { all, db, get, run, toJson } from "../db.ts";
 import type { AdapterContext, AdapterResult, SyncOutput, WorkerRequest } from "../providers/types.ts";
 import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
 import { codexConfigurationError } from "../providers/codex-output-schema.ts";
@@ -23,6 +23,9 @@ type Receipt = {
 };
 export type CodexImageReceiptHandle = { jobId: string; attempt: number };
 export type CodexThreadProbe = typeof probeOriginalCodexThread;
+export type CodexImageRateLimitRetryProof = { receiptAttempt: number; attempts: number; model: string };
+type RateJobSnapshot = { status: string; attempt: number; input_json: string; profile_snapshot_json: string;
+  error_json: string | null; remote_task_id: string | null };
 let initialized = false;
 export function ensureCodexImageReceiptSchema(): void {
   if (initialized) return;
@@ -158,16 +161,23 @@ export async function recoverCodexImageOutput(ctx: AdapterContext, request: Work
   catch (error) { return unresolved("CODEX_IMAGE_RECOVERY_IO_FAILED", `原生图产物读取失败；保留回执且不重新生图：${String(error)}`); }
 }
 
-function recordThreadProbe(row: Receipt, evidence: OriginalThreadEvidence): void {
-  if (evidence.threadId !== row.thread_id) return;
-  run(`UPDATE codex_image_receipts SET tool_started=MAX(tool_started,?),tool_completed=MAX(tool_completed,?),
+function recordThreadProbe(row: Receipt, evidence: OriginalThreadEvidence, jobFence?: RateJobSnapshot, latestAttemptFence = row.attempt): boolean {
+  if (evidence.threadId !== row.thread_id) return false;
+  const fenceSql = jobFence ? ` AND NOT EXISTS(SELECT 1 FROM codex_image_receipts newer WHERE newer.job_id=? AND newer.attempt>?)
+    AND EXISTS(SELECT 1 FROM jobs j WHERE j.id=? AND j.status=? AND j.attempt=? AND j.input_json=?
+      AND j.profile_snapshot_json=? AND j.error_json IS ? AND j.remote_task_id IS ?)` : "";
+  const fenceParams = jobFence ? [row.job_id, latestAttemptFence, row.job_id, jobFence.status, jobFence.attempt,
+    jobFence.input_json, jobFence.profile_snapshot_json, jobFence.error_json, jobFence.remote_task_id] : [];
+  const changed = run(`UPDATE codex_image_receipts SET tool_started=MAX(tool_started,?),tool_completed=MAX(tool_completed,?),
     turn_completed=MAX(turn_completed,?),turn_status=?,terminal_error=?,probe_at=?,updated_at=?
-    WHERE job_id=? AND attempt=? AND thread_id=? AND input_key=?`,
+    WHERE job_id=? AND attempt=? AND thread_id=? AND input_key=?${fenceSql}`,
     Number(evidence.toolStarted), Number(evidence.imageToolCompleted), Number(evidence.status === "completed"),
-    evidence.status, evidence.error ?? null, Date.now(), Date.now(), row.job_id, row.attempt, row.thread_id, row.input_key);
+    evidence.status, evidence.error ?? null, Date.now(), Date.now(), row.job_id, row.attempt, row.thread_id, row.input_key, ...fenceParams);
+  if (Number(changed.changes) !== 1) return false;
   if (evidence.blockedReason) run(`UPDATE codex_image_receipts SET blocked_reason=?,updated_at=?
-    WHERE job_id=? AND attempt=? AND thread_id=? AND input_key=?`,
-    evidence.blockedReason, Date.now(), row.job_id, row.attempt, row.thread_id, row.input_key);
+    WHERE job_id=? AND attempt=? AND thread_id=? AND input_key=?${fenceSql}`,
+    evidence.blockedReason, Date.now(), row.job_id, row.attempt, row.thread_id, row.input_key, ...fenceParams);
+  return true;
 }
 
 /** Proof is re-read immediately before a retry, not inferred from a timeout or
@@ -196,6 +206,80 @@ export async function codexImageUnsubmittedRetry(ctx: AdapterContext, request: W
   // through an unrelated new default. Explicit profiles must match the receipt.
   if (!model || (configuredModel && configuredModel !== model) || (evidence.model && evidence.model !== model)) return null;
   return { receiptAttempt: row.attempt, model };
+}
+
+const hasRateLimitDiagnostic = (row: Receipt) => {
+  // A concrete terminal/exit error wins over an earlier reconnect notice. An
+  // initial 429 must not hide a later authentication or configuration failure.
+  const diagnostic = [row.terminal_error, row.execution_error, row.last_stream_error]
+    .find(message => typeof message === "string" && message.trim());
+  return typeof diagnostic === "string" && /\b429\b|\btoo[\s_-]*many[\s_-]*requests\b/iu.test(diagnostic);
+};
+
+/** A rate limit is not proof that an image was submitted. The original full
+ * one-turn thread must freshly prove that NO tool ran before another execution
+ * can be considered. Returning this proof never grants a dispatch/cooldown permit. */
+export async function codexImageRateLimitRetry(ctx: AdapterContext, request: WorkerRequest,
+  probe: CodexThreadProbe = probeOriginalCodexThread): Promise<CodexImageRateLimitRetryProof | null> {
+  const handle = scope(ctx); if (!handle || ctx.signal.aborted) return null;
+  const row = latest(handle.jobId);
+  if (!row?.thread_id || !hasRateLimitDiagnostic(row) || row.input_key !== inputKey(ctx, request)
+    || row.blocked_reason || row.output_json || row.tool_started || row.tool_completed || row.turn_completed) return null;
+  const job = get<RateJobSnapshot>(
+    "SELECT status,attempt,input_json,profile_snapshot_json,error_json,remote_task_id FROM jobs WHERE id=?", handle.jobId);
+  if (!job || !["running", "failed"].includes(job.status) || job.attempt !== handle.attempt || job.remote_task_id) return null;
+  try { if (stable(JSON.parse(job.profile_snapshot_json)) !== stable(ctx.profile)) return null; } catch { return null; }
+  const currentRuntime = runtimeKey(ctx);
+  // null means the unchanged bundled/default mode, not permission to switch to
+  // an explicit executable. The immutable profile is also part of input_key.
+  if (currentRuntime !== row.runtime_key) return null;
+  const count = get<{ n: number }>("SELECT COUNT(*) n FROM codex_image_receipts WHERE job_id=?", handle.jobId)?.n ?? 0;
+  // Only the finite three-execution chain can prove an unsubmitted retry. An
+  // unexpected legacy chain longer than that needs human inspection, not scans
+  // or a claim that every old execution is known to be unsubmitted.
+  if (!Number.isSafeInteger(count) || count < 1 || count > 3) return null;
+  const history = all<Receipt>("SELECT * FROM codex_image_receipts WHERE job_id=? ORDER BY attempt", handle.jobId);
+  const configured = typeof ctx.profile.config.model === "string" ? ctx.profile.config.model.trim() : "";
+  let model: string | undefined;
+  const stillCurrent = () => {
+    const currentJob = get<RateJobSnapshot>(
+      "SELECT status,attempt,input_json,profile_snapshot_json,error_json,remote_task_id FROM jobs WHERE id=?", handle.jobId);
+    const current = latest(handle.jobId);
+    return !ctx.signal.aborted && stable(currentJob) === stable(job) && current?.attempt === row.attempt
+      && current.thread_id === row.thread_id && current.input_key === row.input_key
+      && current.input_key === inputKey(ctx, request) && runtimeKey(ctx) === currentRuntime;
+  };
+  if (history.length !== count || new Set(history.map(prior => prior.thread_id)).size !== count) return null;
+  for (const prior of history) {
+    if (!prior.thread_id || !/^[\w-]+$/u.test(prior.thread_id) || prior.input_key !== row.input_key || prior.runtime_key !== currentRuntime
+      || prior.tool_started || prior.tool_completed || prior.turn_completed || prior.blocked_reason || prior.output_json) return null;
+    const evidence = await probe(ctx, prior.thread_id);
+    if (!evidence || evidence.threadId !== prior.thread_id || !stillCurrent()) return null;
+    // Every prior execution needs fresh proof, not its zero-valued stream flags:
+    // a lost event in an older thread must not authorize another paid draw.
+    if (!recordThreadProbe(prior, { ...evidence, error: evidence.error ?? prior.terminal_error ?? undefined }, job, row.attempt)) return null;
+    const observed = get<Receipt>("SELECT * FROM codex_image_receipts WHERE job_id=? AND attempt=?", handle.jobId, prior.attempt);
+    if (!["failed", "interrupted"].includes(evidence.status) || evidence.toolStarted !== false || evidence.imageToolCompleted !== false
+      || evidence.blockedReason || !observed || observed.tool_started || observed.tool_completed || observed.turn_completed
+      || observed.blocked_reason || observed.output_json || !hasRateLimitDiagnostic(observed)) return null;
+    const originalModel = observed.requested_model || evidence.model;
+    if (!originalModel || !/^[\w.:/-]{1,200}$/u.test(originalModel) || configured && configured !== originalModel
+      || evidence.model && evidence.model !== originalModel || model && model !== originalModel) return null;
+    model = originalModel;
+  }
+  if (!model || !stillCurrent()) return null;
+  const observed = latest(handle.jobId)!;
+  const finalHistory = get<{ attempts: number; unsafe: number }>(`SELECT COUNT(*) AS attempts,
+    MAX(CASE WHEN input_key<>? OR runtime_key IS NOT ? OR tool_started<>0 OR tool_completed<>0
+      OR turn_completed<>0 OR blocked_reason IS NOT NULL OR output_json IS NOT NULL
+      OR (requested_model IS NOT NULL AND requested_model<>?) THEN 1 ELSE 0 END) AS unsafe
+    FROM codex_image_receipts WHERE job_id=?`, observed.input_key, currentRuntime, model, handle.jobId);
+  if (!finalHistory || finalHistory.unsafe || finalHistory.attempts !== count) return null;
+  const finalRows = all<Receipt>("SELECT * FROM codex_image_receipts WHERE job_id=? ORDER BY attempt", handle.jobId);
+  if (finalRows.length !== history.length || finalRows.some((final, index) => final.attempt !== history[index]!.attempt
+    || final.thread_id !== history[index]!.thread_id || final.input_key !== row.input_key || final.runtime_key !== currentRuntime
+    || !["failed", "interrupted"].includes(final.turn_status ?? ""))) return null;
+  return { receiptAttempt: observed.attempt, attempts: count, model };
 }
 
 /** Inspect the linked original call BEFORE packing references. This cannot claim
@@ -239,6 +323,14 @@ async function recoverExactOutput(ctx: AdapterContext, request: WorkerRequest, p
     ? unresolved("CODEX_IMAGE_RECOVERY_UNCERTAIN", "该生图任务中断前没有可核验的 job→线程回执；已阻止自动重新付费，请核对原生成记录。") : null;
   if (row.input_key !== inputKey(ctx, request)) return unresolved("CODEX_IMAGE_RECOVERY_INPUT_CHANGED", "原生图回执与当前任务输入/参考版本不一致；不串用旧图，也不自动重新付费。");
   if (row.blocked_reason) return unresolved(isSelfHarmExecutionImageRefusal(row.blocked_reason) ? "IMAGE_SAFETY_REFUSED" : "CODEX_IMAGE_RECOVERY_REFUSED", row.blocked_reason);
+  if (hasRateLimitDiagnostic(row)) {
+    const retry = await codexImageRateLimitRetry(ctx, request, probe);
+    if (retry) return { ok: false, error: { code: retry.attempts >= 3 ? "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED" : "CODEX_IMAGE_RATE_LIMITED",
+      message: retry.attempts >= 3
+        ? "原生图连续限流，3 次执行的技术恢复上限已到；原任务、原线程回执和生图预算保留，请稍后人工确认是否继续。未取得图片，也不推断扣费情况。"
+        : "原生图遇到 429 限流；刚核对原线程，本次尚无工具调用或图片完成证据。保留原任务，等待持久冷却许可后有界重试；未取得图片，也不推断扣费情况。",
+      retryable: retry.attempts < 3, raw: retry } };
+  }
   if (row.output_json) {
     const saved = JSON.parse(row.output_json) as { output: SyncOutput; meta: Record<string, unknown>; sha256: string };
     if (saved.output.path && existsSync(saved.output.path)) {

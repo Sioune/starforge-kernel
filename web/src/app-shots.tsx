@@ -4,6 +4,7 @@ import { resumePromptResult } from "./prompt-result-tracking.ts";
 import { keyframeSelectionState } from "./keyframe-selection-state.ts";
 import { startPolling } from "./polling.ts";
 import { IdentityDecisionCard } from "./identity-decision-card.tsx";
+import { nativeImageRetryPresentation } from "./native-image-retry.ts";
 import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, type ShotAssetRef, type Rejection } from "./api.ts";
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
@@ -317,7 +318,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     const engine = latestKeyframeImageJob.adapter === "codex-image-agent"
       ? "Codex"
       : (latestKeyframeImageJob.profileLabel || "生图引擎");
-    if (latestKeyframeImageJob.status === "queued") {
+    const imageRetry = nativeImageRetryPresentation(latestKeyframeImageJob);
+    if (imageRetry) {
+      setKeyframeWriteNote(`${imageRetry.label}。${imageRetry.message} 任务编号：${latestKeyframeImageJob.id}。`);
+    } else if (latestKeyframeImageJob.status === "queued") {
       setKeyframeWriteNote(`关键帧提示词写作已经结束；${engine} 关键帧总图任务 ${latestKeyframeImageJob.id} 正在排队。`);
     } else if (latestKeyframeImageJob.status === "running") {
       setKeyframeWriteNote(`关键帧提示词写作已经结束；${engine} 正在生成关键帧总图。任务编号：${latestKeyframeImageJob.id}。`);
@@ -334,6 +338,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     latestKeyframeImageJob?.id,
     latestKeyframeImageJob?.status,
     latestKeyframeImageJob?.progress,
+    latestKeyframeImageJob?.error?.code,
+    latestKeyframeImageJob?.error?.rateLimit?.attempts,
+    latestKeyframeImageJob?.error?.rateLimit?.maxAttempts,
+    latestKeyframeImageJob?.error?.rateLimit?.nextCheckAt,
     latestKeyframePromptJob?.id,
     latestKeyframePromptJob?.status,
     data?.manualKeyframeQcPending,
@@ -1602,7 +1610,17 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       <div className="card">
         <h2>任务</h2>
         {!data?.jobs.length && <div className="empty">还没有任务。</div>}
-        {data?.jobs.map((job) => <JobRow key={job.id} job={job} />)}
+        {data?.jobs.map((job) => {
+          const imageRetry = nativeImageRetryPresentation(job);
+          return imageRetry ? <div className="job" key={job.id} data-task-id={job.id}>
+            <span className="job-row-identity">
+              <span><span className="tag">{job.capability}</span> {job.profileLabel}</span>
+              <span className="job-task-id" title={job.id}>任务编号 {job.id}</span>
+            </span>
+            <span className="tag warn">{imageRetry.label}</span>
+            <span className="meta" role="status">{imageRetry.message}</span>
+          </div> : <JobRow key={job.id} job={job} />;
+        })}
       </div>
 
       <h2>关键帧图</h2>

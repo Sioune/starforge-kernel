@@ -10,7 +10,7 @@ import { readFile, rename, rm } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
-import { ROOT } from "../../db.ts";
+import { ROOT, get } from "../../db.ts";
 import { assetPath, imageSize, mimeForPath, saveBytes, sha256Hex } from "./shared.ts";
 import type {
   AdapterContext,
@@ -25,7 +25,8 @@ import { withMediaWork } from "../../runtime/media-work.ts";
 import { beginCodexImageReceipt, recoverCodexImageOutput, recordCodexImageEvent,
   recordCodexImageRefusal, recordCodexImageOutput, codexImageReceiptBlock, codexImageUnsubmittedRetry,
   recordCodexImageExecutionError,
-  type CodexImageReceiptHandle, type CodexThreadProbe } from "../../engine/codex-image-receipt.ts";
+  codexImageRateLimitRetry,
+  type CodexImageRateLimitRetryProof, type CodexImageReceiptHandle, type CodexThreadProbe } from "../../engine/codex-image-receipt.ts";
 
 const EFFORTS = new Set<ModelReasoningEffort>([
   "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent",
@@ -36,6 +37,24 @@ const MAX_CODEX_IMAGE_ATTACHMENTS = 5;
 function configText(ctx: AdapterContext, key: string): string {
   const value = ctx.profile.config[key];
   return typeof value === "string" ? value.trim() : "";
+}
+
+/** Only the server's persisted, due permit can authorize another execution.
+ * A caller merely incrementing jobAttempt may collect an old result, not draw. */
+function rateLimitPermit(ctx: AdapterContext, proof: CodexImageRateLimitRetryProof): string | null {
+  if (!ctx.jobId || !ctx.jobAttempt || ctx.jobAttempt <= proof.receiptAttempt || proof.attempts >= 3 || ctx.signal.aborted) return null;
+  const job = get<{ status: string; attempt: number; remote_task_id: string | null; error_json: string | null;
+    input_json: string; profile_snapshot_json: string }>(
+    "SELECT status,attempt,remote_task_id,error_json,input_json,profile_snapshot_json FROM jobs WHERE id=?", ctx.jobId);
+  if (!job || job.status !== "running" || job.attempt !== ctx.jobAttempt || job.remote_task_id !== null || !job.error_json) return null;
+  try {
+    const error = JSON.parse(job.error_json) as { code?: string; rateLimit?: Partial<CodexImageRateLimitRetryProof> & { nextCheckAt?: string } };
+    const permit = error.rateLimit;
+    if (error.code !== "CODEX_IMAGE_RATE_LIMITED" || permit?.receiptAttempt !== proof.receiptAttempt
+      || permit.attempts !== proof.attempts || permit.model !== proof.model || typeof permit.nextCheckAt !== "string"
+      || !Number.isFinite(Date.parse(permit.nextCheckAt)) || Date.parse(permit.nextCheckAt) > Date.now()) return null;
+    return JSON.stringify(job);
+  } catch { return null; }
 }
 
 function codexHome(): string {
@@ -223,16 +242,23 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
   if (ctx.signal.aborted) return { ok: false, error: { code: "CODEX_IMAGE_CANCELLED", message: "生图任务已取消，不继续准备或提交", retryable: false } };
   const recovered = await recoverCodexImageOutput(ctx, request, probe);
   let retry: Awaited<ReturnType<typeof codexImageUnsubmittedRetry>> = null;
+  let rateRetry: CodexImageRateLimitRetryProof | null = null, ratePermit: string | null = null;
   let runtime: ReturnType<typeof codexImageRuntimeOptions>;
   try {
     if (recovered) {
-      if (recovered.ok || !["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(recovered.error.code)) return recovered;
-      retry = await codexImageUnsubmittedRetry(ctx, request, probe);
-      if (!retry || !ctx.jobAttempt || ctx.jobAttempt <= retry.receiptAttempt) return recovered;
+      if (!recovered.ok && recovered.error.code === "CODEX_IMAGE_RATE_LIMITED") {
+        rateRetry = await codexImageRateLimitRetry(ctx, request, probe);
+        ratePermit = rateRetry && rateLimitPermit(ctx, rateRetry);
+        if (!rateRetry || !ratePermit) return recovered;
+      } else {
+        if (recovered.ok || !["CODEX_MODEL_UNAVAILABLE", "CODEX_RUNTIME_UNAVAILABLE"].includes(recovered.error.code)) return recovered;
+        retry = await codexImageUnsubmittedRetry(ctx, request, probe);
+        if (!retry || !ctx.jobAttempt || ctx.jobAttempt <= retry.receiptAttempt) return recovered;
+      }
     }
     runtime = codexImageRuntimeOptions(ctx.profile.config);
   } catch (error) { return { ok: false, error: codexRunError(error, false) }; }
-  const model = retry?.model || configText(ctx, "model");
+  const model = rateRetry?.model || retry?.model || configText(ctx, "model");
   const rawEffort = configText(ctx, "reasoningEffort");
   const effort = EFFORTS.has(rawEffort as ModelReasoningEffort)
     ? rawEffort as ModelReasoningEffort
@@ -293,6 +319,17 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
 
   let receipt: CodexImageReceiptHandle | null = null;
   try {
+    if (rateRetry) {
+      // Reference preparation may await media work. Cancellation, changed input,
+      // a newer receipt or a consumed/replaced permit must win before submission.
+      const fresh = await codexImageRateLimitRetry(ctx, request, probe);
+      if (!fresh || fresh.receiptAttempt !== rateRetry.receiptAttempt || fresh.attempts !== rateRetry.attempts
+        || fresh.model !== rateRetry.model || rateLimitPermit(ctx, fresh) !== ratePermit) return recovered!;
+      const { codexImageRateLimitSourceCurrent } = await import("../../engine/runner.ts");
+      if (!await codexImageRateLimitSourceCurrent(ctx, request)) return { ok: false, error: {
+        code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message: "等待限流恢复期间任务、人工输入或原引用已变化；保留原回执，没有再次提交生图。", retryable: false } };
+      if (ctx.signal.aborted || rateLimitPermit(ctx, fresh) !== ratePermit) return recovered!;
+    }
     receipt = beginCodexImageReceipt(ctx, request, model);
     const codex = new Codex({ ...runtime, env: codexRuntimeEnv(), config: {
       features: { image_generation: true, shell_tool: false, skill_mcp_dependency_install: false },
@@ -364,6 +401,7 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
         codexThreadId: threadId,
         ...(runtime.codexPathOverride ? { codexExecutable: runtime.codexPathOverride } : {}),
         ...(retry ? { unsubmittedRetryOfAttempt: retry.receiptAttempt, preservedModel: model } : {}),
+        ...(rateRetry ? { rateLimitRetryOfAttempt: rateRetry.receiptAttempt, preservedModel: model } : {}),
         usage,
         generatedBy: "codex-built-in-image-gen",
         referenceCount: localReferences.length,

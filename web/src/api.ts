@@ -442,7 +442,10 @@ export type Job = {
   reviewKind: "keyframe-prompt" | "video-prompt" | "asset-brief" | "episode-resplit" | "asset-mount" | null;
   retryOfJobId: string | null;
   output: { kind: string; text?: string; path?: string; assetId?: string; raw?: unknown } | null;
-  error: { code: string; message: string } | null; costMicros: number;
+  error: { code: string; message: string; rateLimit?: {
+    receiptAttempt: number; attempts: number; maxAttempts: 3;
+    nextCheckAt?: string | null; model: string;
+  } } | null; costMicros: number;
   pinned: boolean; prioritizedAt: string | null;
   /** 即梦任务包已创建但网页尚未接管；此时数据库层可能已经显示 running。 */
   queuePending?: boolean; queueLabel?: string | null;

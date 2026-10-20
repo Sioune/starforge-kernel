@@ -39,7 +39,7 @@ import { thumbnail } from "./media/thumbnails.ts";
 import { measureApi, performanceSnapshot } from "./performance/metrics.ts";
 import { captureObservedProcess } from "./runtime/process-watchdog.ts";
 import { FFPROBE_EXECUTABLE, inspectSystemTools } from "./system-tools.ts";
-import { reconcileJimengPlatformFailure, cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, tick } from "./engine/runner.ts";
+import { reconcileJimengPlatformFailure, cancelQueuedJob, cancelReservedJimengJob, completeJimengJobWithExistingAsset, createJob, getJob, getJobExecution, listJobs, prioritizeQueuedJob, retryRateLimitedCodexImageJob, tick } from "./engine/runner.ts";
 import {
   isBackgroundAutomationEnabled,
   isDistributionAutomationEnabled,
@@ -3984,6 +3984,15 @@ api.get("/jobs/:id", (c) => {
   const job = getJob(c.req.param("id"));
   if (!job) return fail(c as never, 404, "JOB_NOT_FOUND", "任务不存在");
   return c.json({ ok: true, job: withBrowserQueueState(job) });
+});
+
+/** Retry only a freshly proven pre-tool rate limit, keeping the original job. */
+api.post("/jobs/:id/retry-unsubmitted-image", async (c) => {
+  const result = await retryRateLimitedCodexImageJob(c.req.param("id"));
+  if (result.status === "blocked" || result.status === "stale")
+    return fail(c as never, result.code === "JOB_NOT_FOUND" ? 404 : 409,
+      result.code ?? "CODEX_IMAGE_RETRY_BLOCKED", result.message ?? "原任务不满足安全重试条件，未重新提交。");
+  return c.json({ ok: true, result, job: getJob(c.req.param("id")) }, 202);
 });
 
 api.post("/jobs/:id/cancel", (c) => {

@@ -7,6 +7,7 @@ import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages
 import { mergeTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { createProgressiveFeed, feedTask } from "./progressive-feed.ts";
 import { RuntimeWorkPanel } from "./runtime-work.tsx";
+import { nativeImageRetryPresentation } from "./native-image-retry.ts";
 import { collapseLogicalJobs, jobResultLabel, jobTargetHref, completedJobAction, queuePriorityCompare, Crumbs } from "./app-shared.tsx";
 
 export type TaskCenterCategory = "planning" | "assets" | "prompts" | "keyframes" | "video" | "assembly" | "distribution" | "other";
@@ -27,6 +28,7 @@ export type TaskCenterEntry = {
   href: string | null;
   action: string;
   error: string | null;
+  errorLabel?: string;
   messageInfo?:CheckpointMessageInfo;
   pinned: boolean;
   prioritizedAt: string | null;
@@ -207,7 +209,9 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
     const logicalJobs = collapseLogicalJobs(loadedJobs);
     const activeJobs = collapseLogicalJobs(logicalJobs.filter((job) => job.status === "queued" || job.status === "running"), true);
     const completedJobs = collapseLogicalJobs(logicalJobs.filter((job) => job.status === "succeeded" || job.status === "failed" || job.status === "cancelled"));
-    const normalizedJobs = [...activeJobs, ...completedJobs].map((job): TaskCenterEntry => ({
+    const normalizedJobs = [...activeJobs, ...completedJobs].map((job): TaskCenterEntry => {
+      const imageRetry = nativeImageRetryPresentation(job);
+      return ({
       key: `job:${job.id}`,
       id: job.id,
       title: jobResultLabel(job),
@@ -216,18 +220,21 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
       status: ['queued','running'].includes(job.status)
         ? job.browserAttention ? "attention" : job.queuePending ? "queued" : job.status
         : job.status,
-      progress: job.progress,
+      statusLabel: imageRetry?.label,
+      progress: imageRetry?.waiting ? null : job.progress,
       createdAt: job.createdAt,
       finishedAt: job.finishedAt,
       meta: [job.workerLaneLabel, job.profileLabel || job.adapter, job.queuePending ? (job.queueLabel ?? "等待接管") : ""].filter(Boolean),
       href: jobTargetHref(job),
       action: job.status === "succeeded" || job.status === "failed" ? completedJobAction(job) : "查看任务",
-      error: job.browserError ?? job.error?.message ?? null,
+      error: imageRetry?.message ?? job.browserError ?? job.error?.message ?? null,
+      errorLabel: imageRetry?.waiting ? "等待说明" : imageRetry ? "处理说明" : undefined,
       pinned: job.pinned,
       prioritizedAt: job.prioritizedAt,
       priorityKind: "job",
       job,
-    }));
+      });
+    });
     const jobIds = new Set(loadedJobs.filter(job => ["queued", "running"].includes(job.status)).map((job) => job.id));
     const normalizedPipelines = pipelineTaskEntries(pipelines, jobIds)
       .map((pipeline): TaskCenterEntry => {
@@ -378,7 +385,10 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
 
   const cancelJob = useCallback(async (job: Job) => {
     if (job.status !== "queued" && !job.queuePending) return;
-    if (!window.confirm(`取消排队任务 ${job.id}？\n任务尚未执行，取消后不会调用供应商或消耗积分。`)) return;
+    const note = nativeImageRetryPresentation(job)?.waiting
+      ? "取消后不再自动重试，已发生的执行记录会保留。"
+      : "任务尚未执行，取消后不会调用供应商或消耗积分。";
+    if (!window.confirm(`取消排队任务 ${job.id}？\n${note}`)) return;
     setCancellingIds((current) => new Set(current).add(job.id));
     try {
       await api.cancelJob(job.id);
@@ -561,7 +571,7 @@ export function TaskCenterView({ dramaId }: { dramaId?: string }) {
                         <div className="task-center-progress"><span style={{ width: `${Math.max(2, Math.min(100, Math.round(entry.progress * 100)))}%` }} /><small>{Math.round(entry.progress * 100)}%</small></div>
                       )}
                       {entry.messageInfo&&<PipelineMessage text={entry.messageInfo.summary} info={entry.messageInfo}/>}
-                      {!entry.messageInfo&&entry.error&&<div className="task-center-row-error"><strong>失败原因</strong><PipelineMessage text={entry.error}/></div>}
+                      {!entry.messageInfo&&entry.error&&<div className="task-center-row-error"><strong>{entry.errorLabel ?? "失败原因"}</strong><PipelineMessage text={entry.error}/></div>}
                     </div>
                     <div className="task-center-row-actions">
                       {entry.status === "queued" && entry.priorityKind && (

@@ -14,10 +14,12 @@ const { db, get, all, run, projectAssetDir } = await import("../db.ts");
 const { createDrama, createEpisode, createShot } = await import("../domain.ts");
 const { createAssetItem, approveAssetDesignBrief } = await import("../assets/asset-items.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
-const { createJob, getJob, tick, recoverInterruptedLocalJobs, reconcileOriginalCodexImageJob } = await import("./runner.ts");
-const { beginCodexImageReceipt, recordCodexImageEvent, recordCodexImageRefusal, recoverCodexImageOutput, codexImageUnsubmittedRetry } = await import("./codex-image-receipt.ts");
+const { createJob, getJob, getJobExecution, tick, recoverInterruptedLocalJobs, reconcileOriginalCodexImageJob } = await import("./runner.ts");
+const { beginCodexImageReceipt, recordCodexImageEvent, recordCodexImageRefusal, recordCodexImageExecutionError,
+  recoverCodexImageOutput, codexImageUnsubmittedRetry, codexImageRateLimitRetry } = await import("./codex-image-receipt.ts");
+const { originalThreadEvidence } = await import("../providers/codex-thread-read.ts");
 const { codexImageAgentAdapter, runCodexImageAgent } = await import("../providers/adapters/codex-image-agent.ts");
-const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot } = await import("../pipeline/episode-pipeline.ts");
+const { startEpisodePipeline, getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot, keyframeInputSignature } = await import("../pipeline/episode-pipeline.ts");
 const { planRecoveryIssue } = await import("../pipeline/recovery-policy.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
 const previousImageRuntime = process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
@@ -500,4 +502,253 @@ test("原线程终态及未知等待不依赖重新拼版；缺失的旧引用�
     assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM media_work_runs")!.n, before);
     assert.equal(getJob(f.id)?.attempt, 1); assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
   }
+});
+
+function limitedExecution<T extends Pick<ReturnType<typeof fixture>, "context" | "request" | "thread" | "id">>(
+  f: T, attempts = 1, requestedModel: string | null = "gpt-5.6-sol") {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    const context = { ...f.context, jobAttempt: attempt }, handle = beginCodexImageReceipt(context, f.request, requestedModel ?? undefined)!;
+    recordCodexImageEvent(handle, { type: "thread.started", thread_id: `${f.thread}-rate-${attempt}` });
+    recordCodexImageExecutionError(handle, "response stream failed after retries: HTTP 429 Too Many Requests");
+    run("UPDATE codex_image_receipts SET turn_status='interrupted' WHERE job_id=? AND attempt=?", f.id, attempt);
+  }
+  run("UPDATE jobs SET status='failed',attempt=? WHERE id=?", attempts, f.id);
+  return { ...f, context: { ...f.context, jobAttempt: attempts }, thread: `${f.thread}-rate-${attempts}` };
+}
+function limitedFixture(attempts = 1, requestedModel: string | null = "gpt-5.6-sol") {
+  return limitedExecution(fixture(), attempts, requestedModel);
+}
+function manualShotFixture() {
+  const drama = createDrama({ title: `分镜429回执${++serial}`, enginePreferences: { automationMode: "codex" } });
+  const episode = createEpisode({ dramaId: drama.id, code: "E01", title: "实际人工分镜" });
+  const shot = createShot({ episodeId: episode.id, code: "SH001", title: "空景", prompt: "无人空房，窗户关闭。",
+    keyframePrompt: "左上：空房窗户关闭。右上：机位靠近。左下：窗户关闭。右下：窗户关闭。" });
+  const sourceSignature = keyframeInputSignature(shot);
+  const created = createJob({ capability: "image", profileId: profile.id, targetType: "shot", targetId: shot.id,
+    manualKeyframeQc: { shotId: shot.id, sourceSignature, profileId: "text-codex-local", preferredAssetId: null },
+    request: { prompt: shot.keyframePrompt, options: { taskRole: "keyframe-image", keyframeSourceSignature: sourceSignature } } });
+  assert(created.ok);
+  const context: AdapterContext = { profile, jobId: created.job.id, jobAttempt: 1, dataDir: projectAssetDir(drama.id),
+    signal: new AbortController().signal, fetch: async () => { throw new Error("No paid API"); }, log: () => {} };
+  const request = getJobExecution(created.job.id)!.request;
+  assert.equal((request.options?.manualKeyframeQc as { shotId?: string })?.shotId, shot.id);
+  return { drama, episode, shot, context, request, id: created.job.id, thread: `thread-shot-${serial}` };
+}
+const rateProbe = async (_ctx: AdapterContext, threadId: string) => ({ threadId, status: "interrupted" as const,
+  toolStarted: false, imageToolCompleted: false, model: "gpt-5.6-sol" });
+function ratePermit(f: { context: AdapterContext }, patch: Record<string, unknown> = {}) {
+  return { code: "CODEX_IMAGE_RATE_LIMITED", rateLimit: { receiptAttempt: f.context.jobAttempt,
+    attempts: f.context.jobAttempt, model: "gpt-5.6-sol", nextCheckAt: "2000-01-01T00:00:00.000Z", ...patch } };
+}
+
+test("真实SDK纯429流失败由fresh原线程无工具证据分类为冷却，保留原回执而不假完成", async () => {
+  const f = fixture(); run("UPDATE jobs SET status='running',attempt=1 WHERE id=?", f.id); let submissions = 0;
+  Codex.prototype.startThread = () => { submissions++; return { id: f.thread, runStreamed: async () => ({ events: (async function* () {
+    yield { type: "thread.started", thread_id: f.thread } as ThreadEvent;
+    yield { type: "error", message: "Reconnecting... 5/5 (HTTP 429 Too Many Requests)" } as ThreadEvent;
+    throw new Error("response stream failed after retries: HTTP 429 Too Many Requests");
+  })() }) } as unknown as ReturnType<typeof originalStart>; };
+  const result = await runCodexImageAgent(f.context, f.request, rateProbe);
+  assert.equal(result.ok, false); if (!result.ok) {
+    assert.equal(result.error.code, "CODEX_IMAGE_RATE_LIMITED"); assert.equal(result.error.retryable, true);
+    assert.deepEqual(result.error.raw, { receiptAttempt: 1, attempts: 1, model: "gpt-5.6-sol" });
+    assert.doesNotMatch(result.error.message, /未扣费|没有扣费|恢复成功/);
+  }
+  const row = get<any>("SELECT * FROM codex_image_receipts WHERE job_id=?", f.id)!;
+  assert.equal(row.thread_id, f.thread); assert.equal(row.tool_started, 0); assert.equal(row.output_json, null);
+  assert.equal(submissions, 1); assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+});
+
+test("纯429恢复仅接受due持久许可，同job新attempt新线程保留原模型和历史回执", async () => {
+  const f = limitedExecution(manualShotFixture()), permit = ratePermit(f);
+  run("UPDATE jobs SET status='running',attempt=2,error_json=? WHERE id=?", JSON.stringify(permit), f.id);
+  let submissions = 0; const thread = `${f.thread}-next`;
+  Codex.prototype.startThread = options => { submissions++; assert.equal(options?.model, "gpt-5.6-sol");
+    return { id: thread, runStreamed: async () => ({ events: (async function* () {
+      yield { type: "thread.started", thread_id: thread } as ThreadEvent;
+      generated(thread); yield completedTool();
+      yield { type: "turn.completed", usage: { input_tokens: 1, cached_input_tokens: 0, output_tokens: 1 } } as ThreadEvent;
+    })() }) } as unknown as ReturnType<typeof originalStart>; };
+  const result = await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request, rateProbe);
+  assert.ok(result.ok); assert.equal(result.meta?.rateLimitRetryOfAttempt, 1); assert.equal(result.meta?.preservedModel, "gpt-5.6-sol");
+  assert.equal(submissions, 1);
+  const receipts = all<any>("SELECT * FROM codex_image_receipts WHERE job_id=? ORDER BY attempt", f.id);
+  assert.equal(receipts.length, 2); assert.equal(receipts[0].thread_id, f.thread); assert.equal(receipts[0].tool_started, 0);
+  assert.equal(receipts[0].output_json, null); assert.equal(receipts[1].thread_id, thread);
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=?", f.shot.id).length, 1);
+  forbidGeneration(); assert.ok((await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request, rateProbe)).ok);
+});
+
+for (const invalid of ["missing", "future", "receipt", "attempts", "model", "failed", "cancelled", "remote", "stale-attempt"] as const)
+test(`仅增加adapter attempt不能绕过纯429冷却持久许可：${invalid}`, async () => {
+  const f = limitedFixture(); let error: unknown = ratePermit(f);
+  if (invalid === "missing") error = null;
+  else if (["future", "receipt", "attempts", "model"].includes(invalid)) error = ratePermit(f, {
+    ...(invalid === "future" ? { nextCheckAt: new Date(Date.now() + 60_000).toISOString() } : {}),
+    ...(invalid === "receipt" ? { receiptAttempt: 99 } : {}), ...(invalid === "attempts" ? { attempts: 99 } : {}),
+    ...(invalid === "model" ? { model: "another-model" } : {}),
+  });
+  run("UPDATE jobs SET status=?,attempt=?,remote_task_id=?,error_json=? WHERE id=?",
+    invalid === "failed" ? "failed" : invalid === "cancelled" ? "cancelled" : "running", invalid === "stale-attempt" ? 3 : 2,
+    invalid === "remote" ? "unknown-submitted-call" : null, error ? JSON.stringify(error) : null, f.id);
+  let submissions = 0; Codex.prototype.startThread = () => { submissions++; throw new Error("NO_RATE_LIMIT_REPLAY"); };
+  const result = await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request, rateProbe);
+  assert.equal(result.ok, false); assert.equal(submissions, 0); assert.equal(all("SELECT * FROM codex_image_receipts WHERE job_id=?", f.id).length, 1);
+});
+
+test("3次执行的429上限按全部历史回执累计，仍返回诊断proof但任何permit都不再提交", async () => {
+  const f = limitedFixture(3), proof = await codexImageRateLimitRetry(f.context, f.request, rateProbe);
+  assert.deepEqual(proof, { receiptAttempt: 3, attempts: 3, model: "gpt-5.6-sol" });
+  const classified = await recoverCodexImageOutput(f.context, f.request, rateProbe);
+  assert.equal(classified?.ok, false); if (classified && !classified.ok) {
+    assert.equal(classified.error.code, "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED"); assert.equal(classified.error.retryable, false);
+  }
+  run("UPDATE jobs SET status='running',attempt=4,error_json=? WHERE id=?", JSON.stringify(ratePermit(f)), f.id);
+  let submissions = 0; Codex.prototype.startThread = () => { submissions++; throw new Error("EXHAUSTED_MUST_NOT_SUBMIT"); };
+  assert.equal((await runCodexImageAgent({ ...f.context, jobAttempt: 4 }, f.request, rateProbe)).ok, false); assert.equal(submissions, 0);
+  assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0); assert.equal(all("SELECT attempt FROM codex_image_receipts WHERE job_id=?", f.id).length, 3);
+});
+
+for (const invalid of ["tool", "completed", "refused", "output", "unknown", "active", "wrong-thread", "partial", "multiple-turns", "request", "runtime", "model", "missing-model", "abort", "abort-during-probe", "cancel-during-probe", "input-during-probe"] as const)
+test(`纯429也须fresh无工具及不可变执行依据，不符合就零重投：${invalid}`, async () => {
+  const f = limitedFixture(1, invalid === "missing-model" ? null : "gpt-5.6-sol");
+  if (invalid === "tool") run("UPDATE codex_image_receipts SET tool_started=1 WHERE job_id=?", f.id);
+  if (invalid === "completed") run("UPDATE codex_image_receipts SET tool_completed=1 WHERE job_id=?", f.id);
+  if (invalid === "refused") recordCodexImageRefusal({ jobId: f.id, attempt: 1 }, "原工具明确拒绝");
+  if (invalid === "output") run("UPDATE codex_image_receipts SET output_json='{}' WHERE job_id=?", f.id);
+  if (invalid === "runtime") process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+  const controller = new AbortController(); if (invalid === "abort") controller.abort();
+  const context = { ...f.context, signal: controller.signal };
+  const proof = await codexImageRateLimitRetry(context, invalid === "request" ? { ...f.request, prompt: "人工已改稿" } : f.request, async (ctx, threadId) => {
+    if (invalid === "unknown") return null;
+    if (invalid === "partial") return originalThreadEvidence({ thread: { id: threadId, turns: [{ status: "interrupted", itemsView: "summary", items: [] }] } }, threadId);
+    if (invalid === "multiple-turns") return originalThreadEvidence({ thread: { id: threadId, turns: [
+      { status: "interrupted", itemsView: "full", items: [] }, { status: "interrupted", itemsView: "full", items: [] }] } }, threadId);
+    if (invalid === "abort-during-probe") controller.abort();
+    if (invalid === "cancel-during-probe") run("UPDATE jobs SET status='cancelled' WHERE id=?", f.id);
+    if (invalid === "input-during-probe") run("UPDATE jobs SET input_json=? WHERE id=?", JSON.stringify({ ...f.request, prompt: "探测期间人工改稿" }), f.id);
+    return { ...await rateProbe(ctx, threadId), ...(invalid === "active" ? { status: "active" as const } : {}),
+      ...(invalid === "wrong-thread" ? { threadId: "other-thread" } : {}), ...(invalid === "model" ? { model: "another-model" } : {}),
+      ...(invalid === "missing-model" ? { model: undefined } : {}) };
+  });
+  assert.equal(proof, null); assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+});
+
+test("明确TooManyRequests可按原线程默认模型固定，但非429的interrupted仍不获得自动重投证明", async () => {
+  for (const diagnostic of ["TooManyRequests: rate limited", "HTTP status 1429", "request timed out"] as const) {
+    const f = limitedFixture(1, null);
+    run("UPDATE codex_image_receipts SET execution_error=? WHERE job_id=?", diagnostic, f.id);
+    const proof = await codexImageRateLimitRetry(f.context, f.request, rateProbe);
+    assert.deepEqual(proof, diagnostic.startsWith("TooManyRequests") ? { receiptAttempt: 1, attempts: 1, model: "gpt-5.6-sol" } : null);
+  }
+});
+
+test("429可来自原execution/stream/terminal诊断；fresh interrupted不抹掉唯一terminal429", async () => {
+  for (const source of ["execution_error", "last_stream_error", "terminal_error"] as const) {
+    const f = limitedFixture();
+    run("UPDATE codex_image_receipts SET execution_error=NULL,last_stream_error=NULL,terminal_error=NULL WHERE job_id=?", f.id);
+    run(`UPDATE codex_image_receipts SET ${source}=? WHERE job_id=?`, "HTTP 429 Too Many Requests", f.id);
+    assert(await codexImageRateLimitRetry(f.context, f.request, rateProbe));
+    assert(await codexImageRateLimitRetry(f.context, f.request, rateProbe), "Repeated observation must retain the same proven failure cause");
+  }
+});
+
+test("早先429重连不能遮蔽后续认证或模型终错，真实SDK只返回最终原因且不重投", async () => {
+  for (const terminal of ["Unauthorized: login required", modelError]) {
+    const f = fixture(); run("UPDATE jobs SET status='running',attempt=1 WHERE id=?", f.id); let submissions = 0;
+    Codex.prototype.startThread = () => { submissions++; return { id: f.thread, runStreamed: async () => ({ events: (async function* () {
+      yield { type: "thread.started", thread_id: f.thread } as ThreadEvent;
+      yield { type: "error", message: "Reconnecting... 1/5 (429 Too Many Requests)" } as ThreadEvent;
+      yield { type: "turn.failed", error: { message: terminal } } as ThreadEvent;
+    })() }) } as unknown as ReturnType<typeof originalStart>; };
+    const probe = async (ctx: AdapterContext, threadId: string) => ({ ...await rateProbe(ctx, threadId), status: "failed" as const, error: terminal });
+    const result = await runCodexImageAgent(f.context, f.request, probe);
+    assert.equal(result.ok, false); if (!result.ok) {
+      assert.equal(result.error.code, terminal === modelError ? "CODEX_MODEL_UNAVAILABLE" : "CODEX_IMAGE_ORIGINAL_FAILED");
+      assert.match(result.error.message, terminal === modelError ? /模型|配置/ : /Unauthorized/);
+    }
+    assert.equal(await codexImageRateLimitRetry(f.context, f.request, probe), null);
+    assert.equal(submissions, 1); assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+  }
+});
+
+test("明确terminal错误优先于execution，execution优先于旧stream提示，生产terminal空+execution429仍可证明", async () => {
+  for (const source of ["terminal-denied", "execution-denied", "execution-429"] as const) {
+    const f = limitedFixture();
+    run("UPDATE codex_image_receipts SET terminal_error=?,execution_error=?,last_stream_error=? WHERE job_id=?",
+      source === "terminal-denied" ? "Unauthorized: expired session" : null,
+      source === "execution-429" ? "HTTP 429 Too Many Requests" : "model_not_found",
+      "Reconnecting... 1/5 (429 Too Many Requests)", f.id);
+    assert.equal(Boolean(await codexImageRateLimitRetry(f.context, f.request, rateProbe)), source === "execution-429");
+  }
+});
+
+test("完整due许可也不能使无完整source快照的asset-item自动重投", async () => {
+  const f = limitedFixture();
+  run("UPDATE jobs SET status='running',attempt=2,error_json=? WHERE id=?", JSON.stringify(ratePermit(f)), f.id);
+  let submissions = 0; Codex.prototype.startThread = () => { submissions++; throw new Error("NON_SHOT_MUST_NOT_REPLAY"); };
+  const result = await runCodexImageAgent({ ...f.context, jobAttempt: 2 }, f.request, rateProbe);
+  assert.equal(result.ok, false); if (!result.ok) assert.equal(result.error.code, "CODEX_IMAGE_RETRY_SOURCE_CHANGED");
+  assert.equal(submissions, 0); assert.equal(all("SELECT attempt FROM codex_image_receipts WHERE job_id=?", f.id).length, 1);
+});
+
+test("fresh探针发现工具启动即单调保留证据；即便旧stream只有429也不能重新生图", async () => {
+  const f = limitedFixture();
+  const proof = await codexImageRateLimitRetry(f.context, f.request, async (ctx, threadId) => ({ ...await rateProbe(ctx, threadId), toolStarted: true }));
+  assert.equal(proof, null); assert.equal(get<{ tool_started: number }>("SELECT tool_started FROM codex_image_receipts WHERE job_id=?", f.id)!.tool_started, 1);
+  assert.equal(await codexImageRateLimitRetry(f.context, f.request, rateProbe), null, "A later sparse view cannot erase the positive tool-started receipt");
+});
+
+test("显式运行时指纹原样可证明429，默认/显式模式或不可变profile改变均不能串用", async () => {
+  process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+  const f = limitedFixture(); assert(await codexImageRateLimitRetry(f.context, f.request, rateProbe));
+  delete process.env.KERNEL_CODEX_IMAGE_EXECUTABLE;
+  assert.equal(await codexImageRateLimitRetry(f.context, f.request, rateProbe), null);
+  process.env.KERNEL_CODEX_IMAGE_EXECUTABLE = process.execPath;
+  run("UPDATE jobs SET profile_snapshot_json=? WHERE id=?", JSON.stringify({ ...profile, label: "已改成别的snapshot" }), f.id);
+  assert.equal(await codexImageRateLimitRetry(f.context, f.request, rateProbe), null);
+});
+
+test("429证据在fresh检查后permit被撤销，或旧历史存在工具调用时，提交前再次围栏阻断", async () => {
+  for (const mode of ["permit-revoked", "unsafe-history"] as const) {
+    const f = limitedFixture(mode === "unsafe-history" ? 2 : 1);
+    if (mode === "unsafe-history") run("UPDATE codex_image_receipts SET tool_started=1 WHERE job_id=? AND attempt=1", f.id);
+    run("UPDATE jobs SET status='running',attempt=?,error_json=? WHERE id=?", f.context.jobAttempt + 1, JSON.stringify(ratePermit(f)), f.id);
+    let probes = 0, submissions = 0;
+    Codex.prototype.startThread = () => { submissions++; throw new Error("STALE_PERMIT_MUST_NOT_SUBMIT"); };
+    const result = await runCodexImageAgent({ ...f.context, jobAttempt: f.context.jobAttempt + 1 }, f.request, async (ctx, threadId) => {
+      if (++probes === 3 && mode === "permit-revoked") run("UPDATE jobs SET error_json=NULL WHERE id=?", f.id);
+      return rateProbe(ctx, threadId);
+    });
+    assert.equal(result.ok, false); assert.equal(submissions, 0);
+  }
+});
+
+for (const priorState of ["unknown", "partial", "active", "tool", "model"] as const)
+test(`最新pure429不能掩盖较早execution的不确定证据：${priorState}`, async () => {
+  const f = limitedFixture(2);
+  const probe = async (ctx: AdapterContext, threadId: string) => {
+    const ordinary = await rateProbe(ctx, threadId);
+    if (!threadId.endsWith("-rate-1")) return ordinary;
+    if (priorState === "unknown") return null;
+    if (priorState === "partial") return originalThreadEvidence({ thread: { id: threadId,
+      turns: [{ status: "interrupted", itemsView: "summary", items: [] }] } }, threadId);
+    return { ...ordinary, ...(priorState === "active" ? { status: "active" as const } : {}),
+      ...(priorState === "tool" ? { toolStarted: true } : {}), ...(priorState === "model" ? { model: "other-model" } : {}) };
+  };
+  assert.equal(await codexImageRateLimitRetry(f.context, f.request, probe), null);
+  run("UPDATE jobs SET status='running',attempt=3,error_json=? WHERE id=?", JSON.stringify(ratePermit(f)), f.id);
+  let submissions = 0; Codex.prototype.startThread = () => { submissions++; throw new Error("PRIOR_UNKNOWN_MUST_NOT_SUBMIT"); };
+  assert.equal((await runCodexImageAgent({ ...f.context, jobAttempt: 3 }, f.request, probe)).ok, false);
+  assert.equal(submissions, 0); assert.equal(all("SELECT id FROM assets WHERE job_id=?", f.id).length, 0);
+  assert.equal(all("SELECT attempt FROM codex_image_receipts WHERE job_id=?", f.id).length, 2);
+  if (priorState === "tool") assert.equal(get<{ tool_started: number }>("SELECT tool_started FROM codex_image_receipts WHERE job_id=? AND attempt=1", f.id)!.tool_started, 1);
+});
+
+test("较早线程fresh读取期间job取消，不能更新为可重投证明或跳过最新receipt围栏", async () => {
+  const f = limitedFixture(2);
+  assert.equal(await codexImageRateLimitRetry(f.context, f.request, async (ctx, threadId) => {
+    run("UPDATE jobs SET status='cancelled' WHERE id=?", f.id); return rateProbe(ctx, threadId);
+  }), null);
+  assert.equal(get<{ probe_at: number | null }>("SELECT probe_at FROM codex_image_receipts WHERE job_id=? AND attempt=1", f.id)!.probe_at, null);
 });

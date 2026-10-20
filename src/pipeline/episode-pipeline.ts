@@ -7697,7 +7697,8 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     }
     if (failedJob?.job.capability === "image" && ["CODEX_IMAGE_ORIGINAL_FAILED", "CODEX_IMAGE_ORIGINAL_INTERRUPTED",
       "CODEX_IMAGE_RECOVERY_UNCERTAIN", "CODEX_IMAGE_RECOVERY_AMBIGUOUS", "CODEX_IMAGE_RECOVERY_REFUSED",
-      "CODEX_IMAGE_RECOVERY_INPUT_CHANGED"].includes(code)) {
+      "CODEX_IMAGE_RECOVERY_INPUT_CHANGED", "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED", "CODEX_IMAGE_RETRY_SOURCE_CHANGED",
+      "CODEX_IMAGE_RETRY_UNPROVEN"].includes(code)) {
       updatePipeline(latest, { status: "attention", error: { code, message },
         message: `${label} 原图像调用不能自动认领；保留原任务和检查点，不进入通用重画或跳过：${message}` });
       return { did: true, pipelineId: latest.id, detail: `original image needs evidence: ${code}` };
