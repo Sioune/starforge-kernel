@@ -22,7 +22,7 @@ const { getAdapter, listAdapters } = await import("../providers/adapters/index.t
 const { createJob, getJob, tick, retryRateLimitedCodexImageJob, prioritizeQueuedJob, cancelQueuedJob } = await import("./runner.ts");
 const { listProviderLeases } = await import("./provider-account-lease.ts");
 const { runCodexImageAgent } = await import("../providers/adapters/codex-image-agent.ts");
-const { startEpisodePipeline, getEpisodePipeline, keyframeInputSignature } = await import("../pipeline/episode-pipeline.ts");
+const { startEpisodePipeline, getEpisodePipeline, keyframeInputSignature, tickEpisodePipelines } = await import("../pipeline/episode-pipeline.ts");
 const { withJobBusinessOwner } = await import("./job-business-owner.ts");
 const { manualKeyframeQcContext, dispatchManualKeyframeQc, manualKeyframeQcDispatchSnapshot } = await import("../pipeline/manual-keyframe-qc.ts");
 const { getKeyframeImageQc } = await import("../shots/keyframe-image-qc.ts");
@@ -161,7 +161,8 @@ function fixture() {
     shotResumeFence: { runId: parent.runId, allowedCheckpointIds: ["another-shot-only"] },
     keyframeRemediationAttempts: { [shot.id]: { attempts: 4 } },
     keyframeRounds: { [shot.id]: [{ id: newId("round"), imageLimit: 4, generations: [1, 2, 3, 4].map(n => ({ jobId: `old-${n}`, qc: "failed" })) }] } }), parent.id);
-  const pipeline = () => get("SELECT status,stage,run_id,state_json,error_json,config_json,active_job_id FROM episode_pipelines WHERE id=?", parent.id);
+  const pipeline = () => get<{ status: string; stage: string; run_id: string; state_json: string; error_json: string | null;
+    config_json: string; active_job_id: string | null }>("SELECT status,stage,run_id,state_json,error_json,config_json,active_job_id FROM episode_pipelines WHERE id=?", parent.id);
   const beforePipeline = pipeline();
   function queue(target = shot, profile: ProviderProfile = image) {
     const manual = manualKeyframeQcContext(target.id); assert(manual);
@@ -199,7 +200,7 @@ function automaticFixture() {
     activeAction: "keyframe-image", activeTargetId: f.shot.id,
     keyframeRounds: { [f.shot.id]: [round] }, keyframeRemediationAttempts: { [f.shot.id]: { attempts: 2 } },
   }), childId);
-  const checkpoint = () => get("SELECT * FROM episode_shot_pipelines WHERE id=?", childId);
+  const checkpoint = () => get<Record<string, unknown> & { status: string; updated_at: string; state_json: string }>("SELECT * FROM episode_shot_pipelines WHERE id=?", childId);
   const input = JSON.parse(get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", id)!.input_json);
   assert.equal(input.options.manualKeyframeQc, undefined); assert.equal(input.options.manualKeyframeContinuation, undefined);
   assert.deepEqual(input.options.pipelineOwner, owner);
@@ -293,6 +294,104 @@ test("既有自动failed原任务可显式核对原线程后仅恢复同job，�
   assert.equal(callsFor(f.id).length, 2); assert.equal(receipts(f.id).length, 2); assert.equal(assets(f.id).length, 1);
   assert.equal(all("SELECT id FROM jobs WHERE target_id=? AND capability='image'", f.shot.id).length, count);
   assert.deepEqual(f.checkpoint(), f.beforeCheckpoint); assert.deepEqual(f.pipeline(), f.beforeParent);
+});
+
+async function stoppedAutomaticFixture() {
+  const f = automaticFixture(); await imageTick(); oldFailed(f.id);
+  const error = toJson({ code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message: "Private original automatic job was misclassified", retryable: true });
+  run("UPDATE jobs SET error_json=? WHERE id=?", error, f.id);
+  run("UPDATE episode_shot_pipelines SET status='attention',error_json=? WHERE id=?", error, f.childId);
+  run("UPDATE episode_pipelines SET status='attention' WHERE id=?", f.parent.id);
+  return { ...f, checkpointToken: { runId: f.parent.runId, checkpointId: f.childId,
+    checkpointUpdatedAt: f.checkpoint()!.updated_at as string } };
+}
+
+test("精确检查点恢复先核原线程：proof期间仍attention，事务内恢复同job排队，正常tick不再读到旧failed", async () => {
+  const f = await stoppedAutomaticFixture();
+  run("UPDATE episode_pipelines SET status='paused' WHERE id<>?", f.parent.id);
+  const original = get("SELECT input_json,profile_snapshot_json,attempt,cost_micros FROM jobs WHERE id=?", f.id);
+  const priorRound = JSON.parse(f.checkpoint()!.state_json as string).keyframeRounds;
+  const beforeParent = f.pipeline(), beforeChild = f.checkpoint();
+  const entered = deferred(), release = deferred(); probeHook = async () => { entered.resolve(); await release.promise; };
+  const pending = retryRateLimitedCodexImageJob(f.id, { probe, checkpoint: f.checkpointToken });
+  try {
+    await Promise.race([entered.promise, pending.then(result => { throw new Error(`Proof ended early: ${toJson(result)}`); })]);
+    await tickEpisodePipelines("http://private.invalid", { originalImageThreadProbe: probe });
+    assert.deepEqual(f.pipeline(), beforeParent); assert.deepEqual(f.checkpoint(), beforeChild);
+    assert.equal(getJob(f.id)?.status, "failed");
+  } finally { release.resolve(); }
+  assert.equal((await pending).status, "requeued");
+  assert.equal(f.pipeline()!.status, "running"); assert.equal(f.checkpoint()!.status, "running");
+  assert.equal(getJob(f.id)?.status, "queued");
+  assert.deepEqual(JSON.parse(f.checkpoint()!.state_json as string).keyframeRounds, priorRound);
+  assert.deepEqual(get("SELECT input_json,profile_snapshot_json,attempt,cost_micros FROM jobs WHERE id=?", f.id), original);
+  await tickEpisodePipelines("http://private.invalid", { originalImageThreadProbe: probe });
+  assert.equal(f.checkpoint()!.status, "running"); assert.equal(getJob(f.id)?.status, "queued");
+  assert.equal(callsFor(f.id).length, 1); assert.equal(receipts(f.id).length, 1); assert.equal(assets(f.id).length, 0);
+});
+
+test("无精确token仍不能解除attention；精确恢复遇输入改变时回滚已写入的父子resume", async () => {
+  const f = await stoppedAutomaticFixture(), beforeParent = f.pipeline(), beforeChild = f.checkpoint();
+  assert.equal((await retryRateLimitedCodexImageJob(f.id, { probe })).status, "blocked");
+  assert.deepEqual(f.pipeline(), beforeParent); assert.deepEqual(f.checkpoint(), beforeChild);
+  updateShot(f.shot.id, { keyframePrompt: f.shot.keyframePrompt + " 用户已换当前机位" });
+  const beforeJob = get("SELECT * FROM jobs WHERE id=?", f.id);
+  const result = await retryRateLimitedCodexImageJob(f.id, { probe, checkpoint: f.checkpointToken });
+  assert.equal(result.status, "blocked"); assert.equal(result.code, "CODEX_IMAGE_RETRY_SOURCE_CHANGED");
+  assert.deepEqual(f.pipeline(), beforeParent); assert.deepEqual(f.checkpoint(), beforeChild);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.id), beforeJob);
+  assert(getShot(f.shot.id)!.keyframePrompt.endsWith("用户已换当前机位"), "Do not roll back a user's earlier input change");
+  assert.equal(callsFor(f.id).length, 1); assert.equal(receipts(f.id).length, 1);
+});
+
+for (const change of ["checkpoint-token", "parent-pause", "child-cancel", "manual-hold"] as const) {
+  test(`精确原任务proof等待期间${change}必须保留新状态，不能顺带resume`, async () => {
+    const f = await stoppedAutomaticFixture();
+    let observedParent: unknown, observedChild: unknown;
+    probeHook = () => {
+      if (change === "checkpoint-token") run("UPDATE episode_shot_pipelines SET updated_at='2099-01-01T00:00:00.000Z' WHERE id=?", f.childId);
+      else if (change === "parent-pause") run("UPDATE episode_pipelines SET status='paused' WHERE id=?", f.parent.id);
+      else if (change === "child-cancel") run("UPDATE episode_shot_pipelines SET status='cancelled' WHERE id=?", f.childId);
+      else run("UPDATE episode_shot_pipelines SET state_json=json_set(state_json,'$.manualShotHold',json('true')) WHERE id=?", f.childId);
+      observedParent = f.pipeline(); observedChild = f.checkpoint();
+    };
+    const result = await retryRateLimitedCodexImageJob(f.id, { probe, checkpoint: f.checkpointToken });
+    assert.equal(result.status, "blocked"); assert.equal(getJob(f.id)?.status, "failed");
+    assert.deepEqual(f.pipeline(), observedParent); assert.deepEqual(f.checkpoint(), observedChild);
+    assert.equal(callsFor(f.id).length, 1); assert.equal(receipts(f.id).length, 1); assert.equal(assets(f.id).length, 0);
+  });
+}
+
+test("两份相同精确token并发核原线程只提交一份同jobpermit，第二份不重放resume", async () => {
+  const f = await stoppedAutomaticFixture(); let seen = 0;
+  const entered = deferred(), release = deferred();
+  probeHook = async () => { if (++seen === 1) { entered.resolve(); await release.promise; } };
+  const first = retryRateLimitedCodexImageJob(f.id, { probe, checkpoint: f.checkpointToken });
+  await entered.promise;
+  const second = retryRateLimitedCodexImageJob(f.id, { probe, checkpoint: f.checkpointToken });
+  release.resolve();
+  const results = await Promise.all([first, second]);
+  assert.equal(results.filter(result => result.status === "requeued").length, 1);
+  const resumed = JSON.parse(f.checkpoint()!.state_json as string).shotCheckpointResume;
+  assert.equal(resumed.checkpointUpdatedAt, f.checkpointToken.checkpointUpdatedAt);
+  assert.equal(getJob(f.id)?.status, "queued"); assert.equal(callsFor(f.id).length, 1); assert.equal(receipts(f.id).length, 1);
+});
+
+test("精确resume后发现原native3次已耗尽必须回滚父子及scope，不能解除人工停点或改写原费用", async () => {
+  const f = automaticFixture();
+  for (let attempt = 1; attempt <= 3; attempt++) { await imageTick(); if (attempt < 3) due(f.id); }
+  assert.equal(getJob(f.id)?.attempt, 3); assert.equal(getJob(f.id)?.status, "failed");
+  const error = toJson(getJob(f.id)!.error);
+  run("UPDATE episode_pipelines SET status='attention' WHERE id=?", f.parent.id);
+  run("UPDATE episode_shot_pipelines SET status='attention',error_json=? WHERE id=?", error, f.childId);
+  run("UPDATE jobs SET cost_micros=123456 WHERE id=?", f.id);
+  const beforeParent = f.pipeline(), beforeChild = f.checkpoint(), beforeJob = get("SELECT * FROM jobs WHERE id=?", f.id);
+  const result = await retryRateLimitedCodexImageJob(f.id, { probe, checkpoint: { runId: f.parent.runId,
+    checkpointId: f.childId, checkpointUpdatedAt: beforeChild!.updated_at as string } });
+  assert.equal(result.status, "blocked"); assert.equal(result.code, "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED");
+  assert.deepEqual(f.pipeline(), beforeParent); assert.deepEqual(f.checkpoint(), beforeChild);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.id), beforeJob);
+  assert.equal(callsFor(f.id).length, 3); assert.equal(receipts(f.id).length, 3); assert.equal(assets(f.id).length, 0);
 });
 
 for (const kind of ["owner", "run", "checkpoint", "checkpoint-shot", "checkpoint-episode", "checkpoint-stage",

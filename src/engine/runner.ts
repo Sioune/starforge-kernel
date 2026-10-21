@@ -1024,6 +1024,9 @@ type CodexImageRateLimitState = {
   receiptAttempt: number; attempts: number; maxAttempts: number; model: string; nextCheckAt: string;
 };
 type RateLimitedError = { code: string; message: string; retryable: boolean; rateLimit: CodexImageRateLimitState };
+type EpisodePipelineModule = typeof import("../pipeline/episode-pipeline.ts");
+type CodexImageRateLimitProof = NonNullable<Awaited<ReturnType<typeof codexImageRateLimitRetry>>>;
+export type CodexImageRetryCheckpoint = { runId: string; checkpointId: string; checkpointUpdatedAt: string };
 
 /** A retry is still the user's original image request. Edits, a replacement
  * request or a different preferred image end that permission. No pipeline is
@@ -1032,6 +1035,10 @@ async function codexImageRetrySourceIssue(job: JobRecord, request: WorkerRequest
   // Resolve the cyclic module before reading any mutable business facts.
   // All following source/newest/preference reads share one synchronous turn.
   const pipeline = job.target_type === "shot" ? await import("../pipeline/episode-pipeline.ts") : undefined;
+  return codexImageRetrySourceIssueCurrent(job, request, pipeline);
+}
+
+function codexImageRetrySourceIssueCurrent(job: JobRecord, request: WorkerRequest, pipeline: EpisodePipelineModule | undefined): string | undefined {
   const snapshot = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
   const profile = snapshot && getProfile(snapshot.id);
   if (!snapshot || !profile?.enabled || profile.adapter !== snapshot.adapter || profile.capability !== "image"
@@ -1086,6 +1093,11 @@ async function queueCodexImageRateLimitRetry(job: JobRecord, ctx: AdapterContext
   if (issue || ctx.signal.aborted || !sameRateLimitJob(job) || businessOwnerDisposition(job) !== "runnable")
     return { status: "blocked", jobId: job.id, code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED",
       message: `${issue ?? "原任务已暂停、取消或改变"}；未重新提交生图。` };
+  return commitCodexImageRateLimitRetry(job, proof);
+}
+
+/** Caller has synchronously rechecked source, owner and original-job identity. */
+function commitCodexImageRateLimitRetry(job: JobRecord, proof: CodexImageRateLimitProof): CodexImageReconcileResult {
   const previousError = fromJson<Partial<RateLimitedError>>(job.error_json, {}), previous = previousError.rateLimit;
   if (proof.attempts >= CODEX_IMAGE_RATE_LIMIT_MAX_ATTEMPTS && job.status === "failed"
     && previousError.code === "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED" && previous?.receiptAttempt === proof.receiptAttempt
@@ -1110,7 +1122,9 @@ async function queueCodexImageRateLimitRetry(job: JobRecord, ctx: AdapterContext
 
 /** Explicit repair of one failed original request; startup and GET never revive
  * historical jobs. A fresh original-thread proof precedes the durable permit. */
-export async function retryRateLimitedCodexImageJob(jobId: string, options: { probe?: CodexThreadProbe } = {}): Promise<CodexImageReconcileResult> {
+export async function retryRateLimitedCodexImageJob(jobId: string, options: {
+  probe?: CodexThreadProbe; checkpoint?: CodexImageRetryCheckpoint;
+} = {}): Promise<CodexImageReconcileResult> {
   const job = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
   if (!job) return { status: "blocked", jobId, code: "JOB_NOT_FOUND" };
   const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
@@ -1131,7 +1145,61 @@ export async function retryRateLimitedCodexImageJob(jobId: string, options: { pr
     if (!packed.ok) return { status: "blocked", jobId, ...packed.error };
     request = packed.request;
   }
-  return queueCodexImageRateLimitRetry(job, context, request, options.probe);
+  if (!options.checkpoint) return queueCodexImageRateLimitRetry(job, context, request, options.probe);
+
+  const checkpoint = options.checkpoint, owner = request.options?.pipelineOwner as {
+    pipelineId?: unknown; runId?: unknown; shotNodeId?: unknown;
+  } | undefined;
+  if (job.target_type !== "shot" || !owner || typeof owner.pipelineId !== "string" || !owner.pipelineId
+    || [checkpoint.runId, checkpoint.checkpointId, checkpoint.checkpointUpdatedAt].some(value => typeof value !== "string" || !value.trim() || value.length > 100)
+    || owner.runId !== checkpoint.runId || owner.shotNodeId !== checkpoint.checkpointId)
+    return { status: "blocked", jobId, code: "SHOT_CHECKPOINT_RESUME_INVALID", message: "原生图任务与当前逐镜检查点不匹配，未恢复或重新提交。" };
+
+  // Original-thread inspection and module loading can wait. Keep the checkpoint
+  // stopped throughout them, then commit resume + the SAME job's permit without
+  // an asynchronous gap in which the scheduler could consume the old failure.
+  const pipeline = await import("../pipeline/episode-pipeline.ts");
+  const proof = await codexImageRateLimitRetry(context, request, options.probe);
+  if (!proof || context.signal.aborted || !sameRateLimitJob(job)) return { status: "blocked", jobId,
+    code: "CODEX_IMAGE_RETRY_UNPROVEN", message: "未能核实原线程尚未调用工具；保留原任务，不重复生图。" };
+
+  const blocked = (code: string, message: string): CodexImageReconcileResult => ({ status: "blocked", jobId, code, message });
+  db.exec("SAVEPOINT original_image_checkpoint_retry");
+  try {
+    const parent = get<{ episode_id: string; run_id: string; status: string; state_json: string }>(
+      "SELECT episode_id,run_id,status,state_json FROM episode_pipelines WHERE id=?", owner.pipelineId);
+    const child = get<{ episode_id: string; state_json: string; status: string; updated_at: string }>(`SELECT episode_id,state_json,status,updated_at
+      FROM episode_shot_pipelines WHERE id=? AND parent_pipeline_id=? AND run_id=? AND scope_shot_id=?`,
+    checkpoint.checkpointId, owner.pipelineId, checkpoint.runId, job.target_id);
+    const shot = getShot(job.target_id);
+    let result: CodexImageReconcileResult;
+    if (!sameRateLimitJob(job) || inFlightJobIds.has(jobId) || listProviderLeases().some(lease => lease.task_id === jobId))
+      result = blocked("JOB_CHANGED_DURING_RETRY", "原任务在核对期间已改变，未恢复或重新提交。");
+    else if (!parent || !child || !shot || parent.run_id !== checkpoint.runId || parent.episode_id !== shot.episodeId
+      || child.episode_id !== shot.episodeId || child.updated_at !== checkpoint.checkpointUpdatedAt)
+      result = blocked("SHOT_CHECKPOINT_CHANGED", "本镜检查点或运行轮次已更新，请重新加载后确认继续。");
+    else if (!['running', 'attention'].includes(parent.status) || child.status !== "attention"
+      || fromJson<{ manualShotHold?: unknown }>(parent.state_json, {}).manualShotHold
+      || fromJson<{ manualShotHold?: unknown }>(child.state_json, {}).manualShotHold)
+      result = blocked("SHOT_CHECKPOINT_RESUME_UNAVAILABLE", "人工暂停、取消或保留检查点不会被原任务重试解除。");
+    else {
+      pipeline.resumeEpisodeShotPipeline(shot.episodeId, shot.id, checkpoint);
+      const issue = codexImageRetrySourceIssueCurrent(job, request, pipeline);
+      result = issue || context.signal.aborted || !sameRateLimitJob(job) || businessOwnerDisposition(job) !== "runnable"
+        ? blocked("CODEX_IMAGE_RETRY_SOURCE_CHANGED", `${issue ?? "原任务已暂停、取消或改变"}；未重新提交生图。`)
+        : commitCodexImageRateLimitRetry(job, proof);
+    }
+    if (result.status !== "requeued") db.exec("ROLLBACK TO original_image_checkpoint_retry");
+    db.exec("RELEASE original_image_checkpoint_retry");
+    return result;
+  } catch (error) {
+    db.exec("ROLLBACK TO original_image_checkpoint_retry; RELEASE original_image_checkpoint_retry");
+    const code = (error as { code?: unknown })?.code;
+    if (error instanceof Error && typeof code === "string" && ["SHOT_CHECKPOINT_RESUME_INVALID", "PIPELINE_NOT_FOUND", "SHOT_CHECKPOINT_CHANGED",
+      "SHOT_CHECKPOINT_RESUME_UNAVAILABLE", "SHOT_CHECKPOINT_NOT_FOUND", "PIPELINE_CHECKPOINT_BUSY"].includes(code))
+      return blocked(code, error.message);
+    throw error;
+  }
 }
 
 function codexAccountCooling(profile: ProviderProfile): boolean {

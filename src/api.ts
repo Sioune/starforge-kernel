@@ -3988,9 +3988,23 @@ api.get("/jobs/:id", (c) => {
   return c.json({ ok: true, job: withBrowserQueueState(job) });
 });
 
-/** Retry only a freshly proven pre-tool rate limit, keeping the original job. */
+/** Retry a freshly proven pre-tool rate limit. An exact checkpoint receipt
+ * commits its resume and the original job's queue permit together. */
 api.post("/jobs/:id/retry-unsubmitted-image", async (c) => {
-  const result = await retryRateLimitedCodexImageJob(c.req.param("id"));
+  const body = await c.req.json().catch(() => ({})) as Record<string, unknown> | null;
+  const checkpoint = body?.checkpoint;
+  if (!body || typeof body !== "object" || Array.isArray(body)
+    || Object.keys(body).some(key => key !== "checkpoint")
+    || checkpoint !== undefined && (!checkpoint || typeof checkpoint !== "object" || Array.isArray(checkpoint)
+      || Object.keys(checkpoint).some(key => !["runId", "checkpointId", "checkpointUpdatedAt"].includes(key))
+      || ["runId", "checkpointId", "checkpointUpdatedAt"].some(key => {
+        const value = (checkpoint as Record<string, unknown>)[key];
+        return typeof value !== "string" || !value.trim() || value.length > 100;
+      })))
+    return fail(c as never, 400, "SHOT_CHECKPOINT_RESUME_INVALID", "原任务重试仅可携带当前单镜检查点，不能修改输入或运行配置");
+  const result = await retryRateLimitedCodexImageJob(c.req.param("id"), {
+    checkpoint: checkpoint as { runId: string; checkpointId: string; checkpointUpdatedAt: string } | undefined,
+  });
   if (result.status === "blocked" || result.status === "stale")
     return fail(c as never, result.code === "JOB_NOT_FOUND" ? 404 : 409,
       result.code ?? "CODEX_IMAGE_RETRY_BLOCKED", result.message ?? "原任务不满足安全重试条件，未重新提交。");

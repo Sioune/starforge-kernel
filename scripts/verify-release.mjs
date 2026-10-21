@@ -118,6 +118,7 @@ run(process.execPath, [
   "src/engine/provider-process-owner.test.ts",
   "src/engine/codex-image-receipt.test.ts",
   "src/engine/codex-image-rate-limit.test.ts",
+  "src/engine/codex-image-retry-api.test.ts",
   "src/engine/provider-rate-limit.test.ts",
   "src/providers/codex-thread-read.test.ts",
   "src/providers/codex-runtime-env.test.ts",
