@@ -145,7 +145,7 @@ export type PublicJob = {
   attempt: number;
   progress: number | null;
   output: SyncOutput | null;
-  error: { code: string; message: string; retryable?: boolean; raw?: { codexTextExecution: {
+  error: { code: string; message: string; retryable?: boolean; raw?: { codexServiceTier?: "default"; codexTextExecution: {
     version: 1; attemptCount: number; attempts: CodexTextAttempt[];
   } }; rateLimit?: {
     receiptAttempt: number; attempts: number; maxAttempts: number; model: string; nextCheckAt: string;
@@ -795,7 +795,8 @@ function safeCodexTextFailureRaw(raw: unknown): NonNullable<PublicJob["error"]>[
       toolItems: attempt.toolItems as number, otherItems: attempt.otherItems as number, unknownEvents: attempt.unknownEvents as number,
       streamSettled: attempt.streamSettled as boolean, retryEligible: attempt.retryEligible as boolean });
   }
-  return { codexTextExecution: { version: 1, attemptCount: attempts.length, attempts } };
+  return { ...((raw as { codexServiceTier?: unknown }).codexServiceTier === "default" ? { codexServiceTier: "default" as const } : {}),
+    codexTextExecution: { version: 1, attemptCount: attempts.length, attempts } };
 }
 
 function failJob(job: JobRecord, failure: AdapterError): boolean;
@@ -1004,6 +1005,10 @@ function tickStatus(job: JobRecord, detail?: string): TickResult {
 
 const inFlightJobIds = new Set<string>();
 const inFlightLanes = new Map<string, WorkerLane>();
+/** Read-only admission fence for an explicit recovery of a settled execution. */
+export function hasActiveJobExecution(jobId: string): boolean {
+  return inFlightJobIds.has(jobId) || listProviderLeases().some(lease => lease.task_id === jobId);
+}
 let configuredLaneCapacity: Partial<Record<WorkerLane, number>> = {};
 /** Server supplies its actual lane limits so a busy fair head doesn't leave other lanes idle. */
 export function configureWorkerLaneCapacity(limits: Partial<Record<WorkerLane, number>>): void {

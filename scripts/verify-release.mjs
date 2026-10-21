@@ -216,6 +216,7 @@ run(process.execPath, [
   "src/providers/adapters/deepseek-chat.test.ts",
   "src/providers/codex-output-schema.test.ts",
   "src/providers/codex-text-execution.test.ts",
+  "src/providers/codex-text-quiescence.test.ts",
   "src/distribution/douyin-reconcile-window.test.ts",
   "src/assets/brief-writer.test.ts",
   "src/assets/asset-feedback.test.ts",

@@ -12,7 +12,7 @@ import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDep
 import { measureBackground, measureSyncWork } from "../performance/metrics.ts";
 import { getAsset, getDrama, getEpisode, getShot, listShots, preferredKeyframeShotIds, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
-import { cancelQueuedJob } from "../engine/runner.ts";
+import { cancelQueuedJob, hasActiveJobExecution } from "../engine/runner.ts";
 import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../engine/runner.ts";
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
 import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resume-scope.ts";
@@ -62,6 +62,8 @@ import { panelsFromKeyframePrompt } from "../shots/keyframe-panels.ts";
 import { buildCompositeKeyframePrompt, keyframeSubtitleInstructionIssue, KEYFRAME_PROMPT_OUTPUT_SCHEMA, parseShotPromptOutput, prepareShotPromptRequest } from "../shots/prompt-writer.ts";
 import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
 import { codexConfigurationError } from "../providers/codex-output-schema.ts";
+import { codexTextTimeoutQuiescenceEligible, codexTextQuiescenceProofMatches, probeCodexTextQuiescence,
+  verifyCodexTextQuiescenceProof, type CodexTextQuiescenceProof } from "../providers/codex-text-quiescence.ts";
 import { hasInFlightKeyframeWork, legacyKeyframeReplanReceipt } from "./legacy-keyframe-replan.ts";
 import type { CodexThreadProbe } from "../engine/codex-image-receipt.ts";
 import { currentSafetyAdaptation, directHarmPresentationIssue, IMAGE_SAFETY_CATEGORY, MAX_IMAGE_SAFETY_ADAPTATIONS,
@@ -75,7 +77,7 @@ import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis, manualAssetRefConflict } from "../assets/asset-coverage-basis.ts";
 import { isShotAssetRefExcluded } from "../assets/asset-ref-exclusions.ts";
 import { recordMountedStoryEvidence, historicalMountedStoryAudit } from "../assets/mounted-story-evidence.ts";
-import { prepareAssetBriefRequest, ASSET_BRIEF_SYSTEM_PROMPT, ASSET_BRIEF_OUTPUT_SCHEMA } from "../assets/brief-writer.ts";
+import { prepareAssetBriefRequest, parseAssetBriefOutput, ASSET_BRIEF_SYSTEM_PROMPT, ASSET_BRIEF_OUTPUT_SCHEMA } from "../assets/brief-writer.ts";
 import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
   mountedReconciliationAuditRequest, parseMountedReconciliation, parseMountedReconciliationAudit,
   applyMountedReconciliation, type MountedReconciliationContext, type MountedReconciliationReport } from "../assets/mounted-asset-reconciliation.ts";
@@ -348,7 +350,8 @@ type PipelineState = {
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
   ownedTechnicalTextResumes?: Record<string, { version: 1; runId: string; issueKey: string; inputVersion: string;
     sourceSeal: string; technicalAttempts: number; resumedAt: string; previousRetryJobId?: string;
-    dispatchedJobId?: string; refusedAt?: string }>;
+    dispatchedJobId?: string; refusedAt?: string; timeoutQuiescence?: CodexTextQuiescenceProof }>;
+  originalAssetBriefAuditResumes?: Record<string, { sourceSeal: string; resumedAt: string }>;
   /** 付费前冲突或硬门禁失败的逐镜隔离项；不代表该镜通过或阶段完成。 */
   keyframeBlocks?: Record<string, { shotId: string; shotCode: string; category: string; reason: string;
     inputSignature: string; blockedAt: string; candidateAssetId?: string; sourceJobId?: string; repairEvidence?: ReviewRepairEvidence }>;
@@ -4342,6 +4345,9 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
     ? (phases[target.id] === "done" ? "image" : phases[target.id] ?? "image")
     : "brief";
   const finishBrief = async (result: any, feedbackSignature?: string) => {
+    const permit = row.active_job_id ? state.originalAssetBriefAuditResumes?.[row.active_job_id] : undefined;
+    if (permit && originalAssetBriefAuditProof(row, state)?.sourceSeal !== permit.sourceSeal)
+      throw new PipelineApiError("ASSET_BRIEF_AUDIT_RESUME_SOURCE_CHANGED", "原资产设定审核的请求、结果或重试链已变化；保留原稿，没有重新审核或生成", false);
     const review = await auditAssetBrief(config, target, result);
     const current = reloadPipeline(row);
     if (!current || current.run_id !== row.run_id || current.status !== "running") return;
@@ -6737,7 +6743,14 @@ function restoreLegacyReplanForResume(row: PipelineRow, state: PipelineState, pr
 
 /** Read-only proof of one failed owned TEXT step, including its current model input.
  * The same proof is repeated immediately before the normal tick dispatches it. */
-function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, config: EpisodePipelineConfig) {
+function timeoutTextBinding(execution: NonNullable<ReturnType<typeof getJobExecution>>) {
+  if (!codexTextTimeoutQuiescenceEligible(execution.job.error)) return;
+  const raw = execution.job.error!.raw as { codexTextExecution: { attempts: Array<{ executableKey: string }> } };
+  return { jobId: execution.job.id, attempt: execution.job.attempt, executableKey: raw.codexTextExecution.attempts[0]!.executableKey };
+}
+
+function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, config: EpisodePipelineConfig,
+  serverTimeoutProof?: CodexTextQuiescenceProof, preflightTimeout = false) {
   const key = state.activeRecoveryKey, issue = key ? state.recoveryIssues?.[key] : undefined;
   const parent = row.parent_pipeline_id ? get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id) : undefined;
   if (!row.scope_shot_id || !parent || parent.episode_id !== row.episode_id || parent.run_id !== row.run_id || !["running", "attention"].includes(parent.status)
@@ -6753,9 +6766,18 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
     const owner = request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
     return owner?.pipelineId === parent.id && owner.runId === row.run_id && owner.shotNodeId === row.id;
   };
+  const allowedFailure = (candidate: NonNullable<ReturnType<typeof getJobExecution>>) => {
+    if (candidate.job.error?.code === "CODEX_RUN_FAILED") return true;
+    const binding = timeoutTextBinding(candidate);
+    if (!binding) return false;
+    const saved = candidate.job.id === row.active_job_id && serverTimeoutProof
+      ? serverTimeoutProof : state.ownedTechnicalTextResumes?.[candidate.job.id]?.timeoutQuiescence;
+    return Boolean(saved && codexTextQuiescenceProofMatches(saved, binding)
+      || preflightTimeout && candidate.job.id === row.active_job_id);
+  };
   if (!shot || shot.episodeId !== row.episode_id || !execution || execution.job.status !== "failed"
-    || execution.job.capability !== "text" || execution.job.error?.code !== "CODEX_RUN_FAILED"
-    || execution.job.error.retryable === false || issue.code !== execution.job.error.code
+    || execution.job.capability !== "text" || !execution.job.error || !allowedFailure(execution)
+    || execution.job.error.retryable === false || issue.code !== execution.job.error.code || hasActiveJobExecution(execution.job.id)
     || fromJson<{ retryable?: boolean }>(row.error_json, {}).retryable === false
     || !record || record.remote_task_id || record.output_json !== null && !["", "null"].includes(record.output_json.trim())
     || !sameOwner(execution.request) || ![config.textProfileId, reviewProfileFor(config, true)].includes(execution.job.profileId)
@@ -6763,7 +6785,8 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
     || get("SELECT id FROM jobs WHERE status IN ('queued','running') AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=? AND json_extract(input_json,'$.options.pipelineOwner.runId')=? AND json_extract(input_json,'$.options.pipelineOwner.shotNodeId')=? LIMIT 1", parent.id, row.run_id, row.id)
     || get("SELECT id FROM durable_text_invocations WHERE status IN ('queued','running') AND json_extract(scope_json,'$.targetId') IN (?,?) LIMIT 1", shot.id, state.activeTargetId ?? shot.id)) return;
   const profile = getProfile(execution.job.profileId);
-  if (!profile?.enabled || !isDeepStrictEqual(fromJson(record.profile_snapshot_json, null), fromJson(toJson(profile), null))) return;
+  if (!profile?.enabled || execution.job.error.code === "CODEX_TIMEOUT" && profile.adapter !== "codex-agent"
+    || !isDeepStrictEqual(fromJson(record.profile_snapshot_json, null), fromJson(toJson(profile), null))) return;
   const normalized = (request: WorkerRequest) => {
     const options = { ...request.options };
     for (const key of ["pipelineOwner", "idempotencyKey", "activeTaskKey", "retryOfJobId"]) delete options[key];
@@ -6853,7 +6876,7 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
         if (seen.has(link.job.id) || seen.size >= Math.min(32, issue.attempts.technical)
           || link.job.status !== "failed" || link.job.capability !== "text" || link.job.targetType !== "asset-item"
           || link.job.targetId !== item.id || link.job.profileId !== execution.job.profileId || !sameOwner(link.request)
-          || link.job.error?.code !== "CODEX_RUN_FAILED" || link.job.error.retryable === false || !saved || saved.remote_task_id
+          || !link.job.error || !allowedFailure(link) || link.job.error.retryable === false || !saved || saved.remote_task_id
           || saved.output_json !== null && !["", "null"].includes(saved.output_json.trim())
           || !isDeepStrictEqual(fromJson(saved.profile_snapshot_json, null), fromJson(toJson(profile), null))
           || !matches(link.request, expected)) return;
@@ -6869,19 +6892,23 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
       sourceVersion = failure.inputVersion;
     } else return;
     if (!expected || !matches(base, expected)) return;
-    return { key, issue, sourceSeal: createHash("sha256").update(toJson({ runId: row.run_id, jobId: execution.job.id,
-      sourceVersion, request: execution.request, lineageSeals, profile })).digest("hex") };
+    return { key, issue, timeoutQuiescence: execution.job.error.code === "CODEX_TIMEOUT"
+      ? serverTimeoutProof ?? state.ownedTechnicalTextResumes?.[execution.job.id]?.timeoutQuiescence : undefined,
+      sourceSeal: createHash("sha256").update(toJson({ runId: row.run_id, jobId: execution.job.id,
+        attempt: execution.job.attempt, error: execution.job.error, sourceVersion, request: execution.request, lineageSeals, profile })).digest("hex") };
   } catch { return; }
 }
 
-function resumeFailedOwnedTechnicalText(row: PipelineRow, state: PipelineState, config: EpisodePipelineConfig): PipelineState {
-  const proof = failedOwnedTechnicalTextProof(row, state, config);
+function resumeFailedOwnedTechnicalText(row: PipelineRow, state: PipelineState, config: EpisodePipelineConfig,
+  serverTimeoutProof?: CodexTextQuiescenceProof): PipelineState {
+  const proof = failedOwnedTechnicalTextProof(row, state, config, serverTimeoutProof);
   if (!proof || proof.issue.status !== "needs_decision" || !row.active_job_id || state.ownedTechnicalTextResumes?.[row.active_job_id]) return state;
   return { ...state, recoveryIssues: { ...state.recoveryIssues, [proof.key]: { ...proof.issue, status: "retry_at",
     nextCheckAt: nowIso(), retryJobId: undefined } }, ownedTechnicalTextResumes: { ...state.ownedTechnicalTextResumes,
       [row.active_job_id]: { version: 1, runId: row.run_id, issueKey: proof.key, inputVersion: proof.issue.inputVersion,
         sourceSeal: proof.sourceSeal, technicalAttempts: proof.issue.attempts.technical, resumedAt: nowIso(),
-        previousRetryJobId: proof.issue.retryJobId } } };
+        previousRetryJobId: proof.issue.retryJobId,
+        ...(proof.timeoutQuiescence ? { timeoutQuiescence: proof.timeoutQuiescence } : {}) } } };
 }
 
 /** A proved configuration failure has no text result to collect. An explicit
@@ -6948,13 +6975,81 @@ function resumeCancelledPrompt(row: PipelineRow, state: PipelineState, jobId: st
   } };
 }
 
-/** An explicit handoff may re-audit one unchanged successful asset brief.
- * Retain every counter and original job: another technical failure immediately
- * reaches the existing exhausted stop again, rather than starting a retry loop. */
-function resumeOriginalAssetBriefAudit(row: PipelineRow, state: PipelineState): PipelineState {
+/** Prove the current successful proposal and every bounded technical ancestor.
+ * The issue keeps its original job version after later retries succeed. */
+function originalAssetBriefAuditProof(row: PipelineRow, state: PipelineState) {
   const key = state.activeRecoveryKey, issue = key ? state.recoveryIssues?.[key] : undefined;
   const item = state.activeTargetId ? getAssetItem(state.activeTargetId) : undefined;
   const failure = item ? state.assetPreparationFailures?.[item.id] : undefined;
+  const parent = row.parent_pipeline_id ? get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id) : row;
+  if (!parent || parent.episode_id !== row.episode_id || parent.run_id !== row.run_id
+    || row.stage !== "prepare-assets" || !row.active_job_id || state.activeAction !== "asset-brief"
+    || state.manualShotHold || state.assetDiscovery || state.independentAssetPreparation || state.keyframeRemediationJob
+    || !key || !issue || issue.runId !== row.run_id || issue.category !== "technical" || issue.action !== "poll-original"
+    || !["needs_decision", "retry_at"].includes(issue.status) || issue.retryable === false || !isTransientTechnicalFailure(issue.code)
+    || !Number.isSafeInteger(issue.attempts.technical) || issue.attempts.technical < 3
+    || !item || item.status === "archived" || item.dramaId !== getEpisode(row.episode_id)?.dramaId
+    || !failure || failure.jobId !== row.active_job_id || failure.action !== "asset-brief" || failure.recoveryKey !== key
+    || failure.retryable === false || fromJson<{ retryable?: boolean }>(row.error_json, {}).retryable === false
+    || failure.code !== issue.code || failure.inputVersion !== assetPreparationInputVersion(item)) return;
+  if (row.scope_shot_id && getShot(row.scope_shot_id)?.episodeId !== row.episode_id) return;
+  const roots = uniqueReferencedItems(row.episode_id, row.scope_shot_id ? new Set([row.scope_shot_id]) : undefined);
+  const dependencies = assetPreparationOrder(roots), execution = getJobExecution(row.active_job_id);
+  const receipt = checkpointJobReceipt(row.active_job_id), profile = execution ? getProfile(execution.job.profileId) : undefined;
+  if (dependencies.errors.length || !dependencies.items.some(target => target.id === item.id)
+    || !execution || execution.job.status !== "succeeded" || execution.job.output?.kind !== "text"
+    || !parseAssetBriefOutput(execution.job.output.text ?? "", execution.job.profileLabel).ok
+    || !profile?.enabled || execution.job.profileId !== pipelineConfig(parent).textProfileId
+    || !receipt || !state.blockedJobReceipt || state.blockedJobReceipt.jobId !== receipt.jobId
+    || state.blockedJobReceipt.signature !== receipt.signature
+    || get(`SELECT id FROM jobs WHERE target_type='asset-item' AND target_id=? AND capability='text'
+      AND json_extract(input_json,'$.options.assetBriefTask')=1 AND rowid>(SELECT rowid FROM jobs WHERE id=?) LIMIT 1`, item.id, row.active_job_id)
+    || get("SELECT id FROM jobs WHERE target_type='asset-item' AND target_id=? AND status IN ('queued','running') LIMIT 1", item.id)
+    || get("SELECT id FROM durable_text_invocations WHERE status IN ('queued','running') AND json_extract(scope_json,'$.targetId')=? LIMIT 1", item.id)) return;
+  const prepared = prepareAssetBriefRequest(item.id);
+  if (!prepared.ok) return;
+  const feedback = state.assetBriefFeedback?.[item.id]?.trim();
+  const expected: WorkerRequest = { prompt: prepared.request.prompt + (feedback
+    ? `\n\n# 本轮设计稿修复（不是新增画面要求）\n${feedback}\n按资产类型契约修正原稿并删除冲突描述；不要把审核投诉原样附在正向或负向提示词后。` : ""),
+    options: { taskRole: "asset-brief", codexSystemPrompt: ASSET_BRIEF_SYSTEM_PROMPT, codexOutputSchema: ASSET_BRIEF_OUTPUT_SCHEMA,
+      assetBriefTask: true, assetBriefAttempt: 0, assetBriefFeedbackSignature: prepared.request.feedbackSignature, assetBriefDeferredApproval: true } };
+  const normalized = (request: WorkerRequest) => {
+    const options = { ...request.options };
+    for (const transport of ["pipelineOwner", "idempotencyKey", "activeTaskKey", "retryOfJobId"]) delete options[transport];
+    return { ...request, referenceImages: request.referenceImages ?? [], options };
+  };
+  let link: ReturnType<typeof getJobExecution> = execution;
+  const seen = new Set<string>(), seals: string[] = [];
+  while (link) {
+    const saved = get<{ output_json: string | null; remote_task_id: string | null; profile_snapshot_json: string }>(
+      "SELECT output_json,remote_task_id,profile_snapshot_json FROM jobs WHERE id=?", link.job.id);
+    const owner = link.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+    if (seen.has(link.job.id) || seen.size >= Math.min(32, issue.attempts.technical)
+      || link.job.capability !== "text" || link.job.targetType !== "asset-item" || link.job.targetId !== item.id
+      || link.job.profileId !== execution.job.profileId || !saved || saved.remote_task_id
+      || owner?.pipelineId !== parent.id || owner.runId !== row.run_id || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)
+      || !isDeepStrictEqual(fromJson(saved.profile_snapshot_json, null), fromJson(toJson(profile), null))
+      || !isDeepStrictEqual(normalized(link.request), normalized(expected))
+      || assetBriefFeedbackIssue(item.id, link.request.options?.assetBriefFeedbackSignature, link.request.prompt)
+      || link.job.id !== execution.job.id && (link.job.status !== "failed" || link.job.error?.code !== "CODEX_RUN_FAILED"
+        || link.job.error.retryable === false || saved.output_json !== null && !["", "null"].includes(saved.output_json.trim()))) return;
+    seen.add(link.job.id);
+    seals.push(createHash("sha256").update(toJson({ jobId: link.job.id, request: link.request,
+      profile: saved.profile_snapshot_json, output: saved.output_json, status: link.job.status,
+      error: link.job.error, finishedAt: link.job.finishedAt })).digest("hex"));
+    if (link.job.id === issue.inputVersion) return { key, issue, sourceSeal: createHash("sha256")
+      .update(toJson({ runId: row.run_id, inputVersion: failure.inputVersion, seals })).digest("hex") };
+    const previous = link.request.options?.retryOfJobId;
+    if (typeof previous !== "string" || !previous) return;
+    link = getJobExecution(previous);
+  }
+}
+
+/** An explicit handoff re-audits only the unchanged successful proposal.
+ * Another technical failure retains its counters and exhausted stop. */
+function resumeOriginalAssetBriefAudit(row: PipelineRow, state: PipelineState): PipelineState {
+  const key = state.activeRecoveryKey, issue = key ? state.recoveryIssues?.[key] : undefined;
+  const failure = state.activeTargetId ? state.assetPreparationFailures?.[state.activeTargetId] : undefined;
   // Older explicit-terminal handling updated the row error but left a technical
   // retry issue active. Preserve that refusal before resume adjusts its due date.
   if (row.stage === "prepare-assets" && state.activeAction === "asset-brief" && key && issue?.runId === row.run_id
@@ -6963,32 +7058,13 @@ function resumeOriginalAssetBriefAudit(row: PipelineRow, state: PipelineState): 
       [key]: { ...issue, retryable: false, category: "decision", action: "request-decision", status: "needs_decision", nextCheckAt: undefined } } };
   const restoredByOldResume = row.status === "running" && (state.episodeCancellationResume?.runId === row.run_id
     || state.shotCheckpointResume?.runId === row.run_id && state.shotCheckpointResume.checkpointId === row.id);
-  if (!["attention", "cancelled"].includes(row.status) && !restoredByOldResume || row.stage !== "prepare-assets" || !row.active_job_id
-    || state.activeAction !== "asset-brief" || state.manualShotHold || state.assetDiscovery || state.independentAssetPreparation
-    || !key || !issue || issue.runId !== row.run_id || issue.category !== "technical" || issue.status !== "needs_decision"
-    || issue.retryable === false || !isTransientTechnicalFailure(issue.code) || issue.inputVersion !== row.active_job_id
-    || !Number.isSafeInteger(issue.attempts.technical) || issue.attempts.technical < 3
-    || !item || item.status === "archived" || item.dramaId !== getEpisode(row.episode_id)?.dramaId
-    || !failure || failure.jobId !== row.active_job_id || failure.action !== "asset-brief" || failure.recoveryKey !== key
-    || failure.retryable === false || fromJson<{ retryable?: boolean }>(row.error_json, {}).retryable === false
-    || failure.code !== issue.code || failure.inputVersion !== assetPreparationInputVersion(item)) return state;
-  const roots = uniqueReferencedItems(row.episode_id, row.scope_shot_id ? new Set([row.scope_shot_id]) : undefined);
-  const dependencies = assetPreparationOrder(roots);
-  if (dependencies.errors.length || !dependencies.items.some(target => target.id === item.id)) return state;
-  const execution = getJobExecution(row.active_job_id);
-  const options = execution?.request.options;
-  const owner = options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
-  const receipt = checkpointJobReceipt(row.active_job_id);
-  if (!execution || execution.job.status !== "succeeded" || execution.job.capability !== "text"
-    || execution.job.targetType !== "asset-item" || execution.job.targetId !== item.id || execution.job.output?.kind !== "text"
-    || options?.assetBriefTask !== true || options.assetBriefDeferredApproval !== true
-    || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
-    || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)
-    || !receipt || !state.blockedJobReceipt || state.blockedJobReceipt.jobId !== receipt.jobId
-    || state.blockedJobReceipt.signature !== receipt.signature
-    || assetBriefFeedbackIssue(item.id, options.assetBriefFeedbackSignature, execution.request.prompt)) return state;
+  if (!["attention", "cancelled"].includes(row.status) && !restoredByOldResume || issue?.status !== "needs_decision") return state;
+  const proof = originalAssetBriefAuditProof(row, state);
+  if (!proof || !row.active_job_id) return state;
   return { ...state, recoveryIssues: { ...state.recoveryIssues,
-    [key]: { ...issue, status: "retry_at", nextCheckAt: nowIso() } } };
+    [proof.key]: { ...proof.issue, status: "retry_at", nextCheckAt: nowIso() } },
+    originalAssetBriefAuditResumes: { ...state.originalAssetBriefAuditResumes,
+      [row.active_job_id]: { sourceSeal: proof.sourceSeal, resumedAt: nowIso() } } };
 }
 
 function canResumeOriginalAssetBriefAudit(row: PipelineRow, state: PipelineState): boolean {
@@ -6998,7 +7074,8 @@ function canResumeOriginalAssetBriefAudit(row: PipelineRow, state: PipelineState
 
 /** Explicitly resume one current attention checkpoint. No episode rescan,
  * configuration replacement, budget reset, selection or task creation. */
-export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions, automaticHandoff = false) {
+export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions,
+  automaticHandoff = false, serverTimeoutProof?: CodexTextQuiescenceProof) {
   if (!options || [options.runId, options.checkpointId, options.checkpointUpdatedAt].some(value =>
     typeof value !== "string" || !value.trim() || value.length > 100))
     throw new PipelineApiError("SHOT_CHECKPOINT_RESUME_INVALID", "请重新加载逐镜进度后，仅继续当前镜头");
@@ -7013,9 +7090,15 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
   const child = shotRows(parent).find(item => item.scope_shot_id === shotId && item.id === options.checkpointId);
   if (!shot || shot.episodeId !== episodeId || !child)
     throw new PipelineApiError("SHOT_CHECKPOINT_NOT_FOUND", "该镜头不属于当前剧集的这一轮检查点");
+  if (serverTimeoutProof) {
+    const execution = child.active_job_id ? getJobExecution(child.active_job_id) : undefined;
+    const binding = execution ? timeoutTextBinding(execution) : undefined;
+    if (automaticHandoff || !binding || !verifyCodexTextQuiescenceProof(serverTimeoutProof, binding, { maxAgeMs: 30_000 }))
+      throw new PipelineApiError("CODEX_TEXT_RESUME_EXIT_UNPROVEN", "原文字执行的结束状态尚未核实，请重新加载后继续；未重新提交", false);
+  }
   const state = pipelineState(child), previous = state.shotCheckpointResume;
   const stalledOriginalAudit = child.status === "running" && canResumeOriginalAssetBriefAudit(child, state);
-  const failedTextResume = automaticHandoff ? state : resumeFailedOwnedTechnicalText(child, state, pipelineConfig(parent));
+  const failedTextResume = automaticHandoff ? state : resumeFailedOwnedTechnicalText(child, state, pipelineConfig(parent), serverTimeoutProof);
   const stalledOriginalText = child.status === "running" && failedTextResume !== state;
   if (child.status === "running" && previous?.runId === options.runId && previous.checkpointId === options.checkpointId
     && previous.checkpointUpdatedAt === options.checkpointUpdatedAt && !stalledOriginalAudit && !stalledOriginalText) return getEpisodePipeline(episodeId);
@@ -7025,8 +7108,15 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
   const stoppedText = child.stage === "prepare-assets" && stoppedTextIssue?.category === "technical"
     && stoppedTextIssue.status === "needs_decision" && child.active_job_id ? getJobExecution(child.active_job_id) : undefined;
   if (!automaticHandoff && stoppedText?.job.status === "failed" && stoppedText.job.capability === "text"
-    && failedTextResume === state && restoreAssetDiscoveryConfigurationForResume(child, state, pipelineConfig(parent)) === state)
+    && failedTextResume === state && restoreAssetDiscoveryConfigurationForResume(child, state, pipelineConfig(parent)) === state) {
+    if (stoppedText.job.error?.code === "CODEX_TIMEOUT" && !serverTimeoutProof
+      && failedOwnedTechnicalTextProof(child, state, pipelineConfig(parent), undefined, true))
+      throw new PipelineApiError("CODEX_TEXT_RESUME_EXIT_UNPROVEN", "原文字执行的结束状态尚未核实，请重新加载后继续；未重新提交", false);
     throw new PipelineApiError("CODEX_TEXT_RESUME_SOURCE_CHANGED", "原文字技术检查点的当前来源、运行或请求无法精确核对；保留原任务和人工状态，未重新提交", false);
+  }
+  if (!automaticHandoff && stoppedText?.job.status === "succeeded" && stoppedText.job.capability === "text"
+    && state.activeAction === "asset-brief" && !canResumeOriginalAssetBriefAudit(child, state))
+    throw new PipelineApiError("ASSET_BRIEF_AUDIT_RESUME_UNAVAILABLE", "原资产设定审核的当前来源、结果或重试链无法精确核对；保留原稿和检查点，未恢复或重新提交", false);
   if (child.status !== "attention" && !stalledOriginalAudit && !stalledOriginalText || !SHOT_WORK_STAGES.has(child.stage) || child.stage === "keyframe-review")
     throw new PipelineApiError("SHOT_CHECKPOINT_RESUME_UNAVAILABLE", "仅可恢复待处理镜头；人工暂停、关键帧验收、取消及完成状态保持不变");
   if (pipelineLaneById.has(parent.id) || pipelineLaneById.has(child.id))
@@ -7052,7 +7142,7 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
     const resumedState = automaticHandoff ? state : keyframeRoundForHumanResume(child, state, shot.id);
     const freshRound = resumedState !== state;
     const discoveryResume = restoreAssetDiscoveryConfigurationForResume(child, resumedState, pipelineConfig(parent));
-    const technicalResume = automaticHandoff ? discoveryResume : resumeFailedOwnedTechnicalText(child, discoveryResume, pipelineConfig(parent));
+    const technicalResume = automaticHandoff ? discoveryResume : resumeFailedOwnedTechnicalText(child, discoveryResume, pipelineConfig(parent), serverTimeoutProof);
     if (stalledOriginalText && technicalResume === discoveryResume)
       throw new PipelineApiError("CODEX_TEXT_RESUME_SOURCE_CHANGED", "原文字检查点在恢复期间已变化；未恢复或重新提交", false);
     const promptResume = resumeCancelledPrompt(child,
@@ -7070,6 +7160,36 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
     db.exec("RELEASE single_shot_resume");
   } catch (error) { db.exec("ROLLBACK TO single_shot_resume; RELEASE single_shot_resume"); throw error; }
   return getEpisodePipeline(episodeId);
+}
+
+/** Only the explicit HTTP handoff checks OS quiescence for a legacy timeout.
+ * The client supplies no exit flag. No database write happens while awaiting
+ * the read-only inventory, and the complete checkpoint/source is rechecked. */
+export async function resumeEpisodeShotPipelineWithQuiescence(episodeId: string, shotId: string, options: ShotCheckpointResumeOptions) {
+  const parent = rowForEpisode(episodeId);
+  const child = parent && options && parent.run_id === options.runId
+    ? shotRows(parent).find(row => row.id === options.checkpointId && row.scope_shot_id === shotId
+      && row.updated_at === options.checkpointUpdatedAt) : undefined;
+  const state = child ? pipelineState(child) : undefined;
+  const execution = child?.active_job_id ? getJobExecution(child.active_job_id) : undefined;
+  const binding = execution ? timeoutTextBinding(execution) : undefined;
+  if (!parent || !child || !state || !binding || state.ownedTechnicalTextResumes?.[binding.jobId]
+    || state.recoveryIssues?.[state.activeRecoveryKey ?? ""]?.status !== "needs_decision")
+    return resumeEpisodeShotPipeline(episodeId, shotId, options);
+  const before = failedOwnedTechnicalTextProof(child, state, pipelineConfig(parent), undefined, true);
+  if (!before) return resumeEpisodeShotPipeline(episodeId, shotId, options);
+  const result = await probeCodexTextQuiescence(binding);
+  if (!result.ok) throw new PipelineApiError("CODEX_TEXT_RESUME_EXIT_UNPROVEN",
+    result.code === "NATIVE_EXECUTION_PRESENT" ? "仍有原生文字执行在运行；结束后可继续本镜，未重复提交"
+      : "暂时无法核实原文字执行是否结束，请重新加载后继续；未重复提交", true);
+  const currentParent = rowForEpisode(episodeId);
+  const current = currentParent ? shotRows(currentParent).find(row => row.id === child.id) : undefined;
+  const after = currentParent && current && current.active_job_id === binding.jobId
+    && current.updated_at === options.checkpointUpdatedAt
+    ? failedOwnedTechnicalTextProof(current, pipelineState(current), pipelineConfig(currentParent), undefined, true) : undefined;
+  if (!after || before.sourceSeal !== after.sourceSeal)
+    throw new PipelineApiError("CODEX_TEXT_RESUME_SOURCE_CHANGED", "本镜输入或执行记录在核验期间已变化，请重新加载后继续；未重新提交", false);
+  return resumeEpisodeShotPipeline(episodeId, shotId, options, false, result.proof);
 }
 
 export function resumeEpisodePipeline(

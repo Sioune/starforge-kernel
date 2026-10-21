@@ -63,7 +63,9 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
     : textInput;
 
   const attempts: CodexTextAttempt[] = [];
-  const diagnostics = () => ({ codexTextExecution: { version: 1, attemptCount: attempts.length, attempts } });
+  // This records our requested tier, not a claim about the upstream tier used.
+  const diagnostics = () => ({ codexServiceTier: "default" as const,
+    codexTextExecution: { version: 1, attemptCount: attempts.length, attempts } });
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   try {
     const runtime = codexTextRuntimeOptions(ctx.profile.config), env = codexRuntimeEnv();
@@ -92,7 +94,9 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
     let originalIdentity: string | null = null, lastFailure: AdapterResult<SyncOutput> | null = null;
     for (let attempt = 1; attempt <= maximum; attempt++) {
       if (ctx.signal.aborted) return { ok: false, error: { ...codexRunError("aborted", true), raw: diagnostics() } };
-      const codex = new Codex({ ...runtime, env });
+      // Background text work must not inherit desktop Fast/priority preferences.
+      // CLI --config overrides leave the user's global configuration untouched.
+      const codex = new Codex({ ...runtime, env, config: { service_tier: "default" } });
       // The pinned SDK's resolved executable covers explicit and bundled modes.
       // If a future SDK hides/changes this field, only the additional reconnect
       // is disabled. The original call still follows the normal SDK contract.

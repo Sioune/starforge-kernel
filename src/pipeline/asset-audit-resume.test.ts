@@ -83,9 +83,11 @@ async function exhausted() {
   const childId = newId("spipe"), at = nowIso();
   run(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,progress,message,created_at,updated_at)
     VALUES(?,?,?,?,?,'running','prepare-assets',?,'{}',18,'原设定审核',?,?)`, childId, pipeline.id, shot.id, episode.id, pipeline.runId, toJson(pipeline.config), at, at);
+  const prepared = prepareAssetBriefRequest(item.id); assert(prepared.ok);
   const made = createJob({ capability: "text", profileId: "text-codex-local", targetType: "asset-item", targetId: item.id,
-    request: { prompt: "用户原资产设定", options: { taskRole: "asset-brief", assetBriefTask: true, assetBriefDeferredApproval: true,
-      assetBriefFeedbackSignature: composeAssetDesignFeedback(item.id).signature,
+    request: { prompt: prepared.request.prompt, options: { taskRole: "asset-brief", assetBriefTask: true, assetBriefDeferredApproval: true,
+      codexSystemPrompt: ASSET_BRIEF_SYSTEM_PROMPT, codexOutputSchema: ASSET_BRIEF_OUTPUT_SCHEMA, assetBriefAttempt: 0,
+      assetBriefFeedbackSignature: prepared.request.feedbackSignature,
       pipelineOwner: { pipelineId: pipeline.id, runId: pipeline.runId, shotNodeId: childId } } } }); assert(made.ok);
   run("UPDATE episode_shot_pipelines SET active_job_id=?,state_json=? WHERE id=?", made.job.id,
     toJson({ activeAction: "asset-brief", activeTargetId: item.id, assetPhases: { [item.id]: "brief" },
@@ -399,6 +401,202 @@ test("获准后同源retryOf链被替换也拒绝，sourceSeal绑定原关系而
   run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", toJson({ code: "CODEX_RUN_FAILED", retryable: true, message: "429" }), alternate.job.id);
   resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options());
   run("UPDATE jobs SET input_json=json_set(input_json,'$.options.retryOfJobId',?) WHERE id=?", alternate.job.id, f.jobId);
+  const jobs = all("SELECT * FROM jobs ORDER BY id"); await step();
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs); assert.equal(f.child().status, "attention");
+  assert(f.state().ownedTechnicalTextResumes[f.jobId].refusedAt);
+});
+
+async function successfulBriefChain() {
+  const f = failedBriefChain(4);
+  run("UPDATE jobs SET status='succeeded',error_json=NULL,output_json=?,finished_at=? WHERE id=?", toJson({ kind: "text", text: toJson(brief) }), nowIso(), f.jobId);
+  const state = f.state();
+  Object.assign(state.recoveryIssues[f.key], { status: "retry_at", nextCheckAt: "2000-01-01T00:00:00Z" });
+  run("UPDATE episode_shot_pipelines SET status='running',state_json=? WHERE id=?", toJson(state), f.childId);
+  textAdapter.run = async (_context, request) => {
+    assert.equal(request.options?.taskRole, "workflow-auto-review"); audits++;
+    if (!approveReview) return { ok: false, error: { code: "CODEX_TIMEOUT", retryable: true, message: "Private original audit timed out" } };
+    return { ok: true, output: { kind: "text", text: toJson({ status: "pass", score: 98, issues: [], warnings: [], feedback: "", findings: [] }) } };
+  };
+  await step();
+  assert.equal(audits, 1); assert.equal(f.child().status, "attention");
+  assert.equal(f.state().recoveryIssues[f.key].code, "CODEX_TIMEOUT");
+  assert.equal(f.state().recoveryIssues[f.key].status, "needs_decision");
+  assert.equal(f.state().recoveryIssues[f.key].inputVersion, f.ids[0]);
+  assert.notEqual(f.jobId, f.ids[0]);
+  return f;
+}
+
+test("成功brief跨原failed技术链后仅重审原结果，旧job/其他镜头/全部预算保持", async () => {
+  const f = await successfulBriefChain(), jobs = all("SELECT * FROM jobs ORDER BY id"), original = f.state();
+  const other = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId);
+  approveReview = true;
+  const response = await api.request(`/episodes/${f.episode.id}/pipeline/shots/${f.shot.id}/resume`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: toJson(f.options()),
+  });
+  assert.equal(response.status, 202);
+  assert.equal(f.state().recoveryIssues[f.key].status, "retry_at");
+  assert(f.state().originalAssetBriefAuditResumes[f.jobId].sourceSeal);
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, original.recoveryIssues[f.key].attempts);
+  await step();
+  assert.equal(audits, 2); assert.equal(generations, 0);
+  assert.equal(f.state().recoveryIssues[f.key].status, "resolved");
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId), other);
+  assert.deepEqual(f.state().retryAttempts, original.retryAttempts);
+  assert.deepEqual(f.state().keyframeRounds, original.keyframeRounds);
+});
+
+test("成功brief重审再次技术失败只加原计数并停止，不重生成proposal或循环", async () => {
+  const f = await successfulBriefChain(), jobs = all("SELECT * FROM jobs ORDER BY id"), attempts = f.state().recoveryIssues[f.key].attempts;
+  const token = f.options(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token);
+  resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token);
+  await step();
+  assert.equal(audits, 2); assert.equal(generations, 0);
+  assert.equal(f.state().recoveryIssues[f.key].status, "needs_decision");
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, { ...attempts, technical: attempts.technical + 1 });
+  for (let i = 0; i < 3; i++) await step();
+  assert.equal(audits, 2); assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+});
+
+for (const scenario of ["cycle", "missing", "too-long", "middle-source", "middle-owner", "middle-profile", "middle-output",
+  "current-profile", "current-source", "manual-hold", "superseded", "foreign-parent", "current-output"])
+test(`成功brief审核链无法证明时明确409且原行不变：${scenario}`, async () => {
+  const f = await successfulBriefChain(), middle = f.ids[1];
+  const state = f.state();
+  if (scenario === "cycle") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.retryOfJobId',?) WHERE id=?", f.jobId, middle);
+  if (scenario === "missing") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.retryOfJobId','missing') WHERE id=?", middle);
+  if (scenario === "too-long") state.recoveryIssues[f.key].attempts.technical = 3;
+  if (scenario === "middle-source") run("UPDATE jobs SET input_json=json_set(input_json,'$.prompt','changed') WHERE id=?", middle);
+  if (scenario === "middle-owner") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.pipelineOwner.shotNodeId','foreign') WHERE id=?", middle);
+  if (scenario === "middle-profile") run("UPDATE jobs SET profile_snapshot_json=json_set(profile_snapshot_json,'$.config.model','changed') WHERE id=?", middle);
+  if (scenario === "middle-output") run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson(brief) }), middle);
+  if (scenario === "current-profile") upsertProfile({ id: "text-codex-local", label: "Changed review profile", capability: "text", adapter: "codex-agent", config: { timeoutMs: 2345 } });
+  if (scenario === "current-source") run("UPDATE shots SET prompt='人工当前画面改变' WHERE id=?", f.shot.id);
+  if (scenario === "manual-hold") state.manualShotHold = { reason: "人工保留" };
+  if (scenario === "foreign-parent") run("UPDATE episode_pipelines SET episode_id=? WHERE id=?", createEpisode({ dramaId: f.drama.id, code: "E20", title: "外集" }).id, f.parent.id);
+  if (scenario === "current-output") run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ kind: "text", text: toJson({ ...brief, visualIdentity: "已替换原结果" }) }), f.jobId);
+  if (scenario === "superseded") {
+    const newer = createJob({ capability: "text", targetType: "asset-item", targetId: f.item.id, profileId: "text-codex-local", request: f.request });
+    assert(newer.ok); run("UPDATE jobs SET status='failed',error_json=? WHERE id=?", toJson({ code: "CODEX_RUN_FAILED", retryable: true, message: "newer proposal" }), newer.job.id);
+  }
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(state), f.childId);
+  const before = f.child(), jobs = all("SELECT * FROM jobs ORDER BY id");
+  const response = await api.request(`/episodes/${f.episode.id}/pipeline/shots/${f.shot.id}/resume`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: toJson(f.options()),
+  });
+  assert.equal(response.status, scenario === "foreign-parent" ? 404 : 409);
+  const body = await response.json();
+  assert(["ASSET_BRIEF_AUDIT_RESUME_UNAVAILABLE", "SHOT_CHECKPOINT_NOT_FOUND", "PIPELINE_NOT_FOUND"].includes(body.error.code));
+  assert.deepEqual(f.child(), before); assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+  assert.equal(audits, 1); assert.equal(generations, 0);
+});
+
+test("原审核获准后链或结果变化在真正审核前拒绝，零新审核和proposal", async () => {
+  const f = await successfulBriefChain();
+  resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options());
+  run("UPDATE jobs SET input_json=json_set(input_json,'$.options.retryOfJobId',?) WHERE id=?", f.ids[0], f.jobId);
+  const jobs = all("SELECT * FROM jobs ORDER BY id");
+  await step();
+  assert.equal(audits, 1); assert.equal(generations, 0); assert.equal(f.child().status, "attention");
+  assert.equal(get<{ error_json: string }>("SELECT error_json FROM episode_shot_pipelines WHERE id=?", f.childId)?.error_json.includes("ASSET_BRIEF_AUDIT_RESUME_SOURCE_CHANGED"), true);
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+});
+
+const { CODEX_TEXT_QUIESCENCE_EXECUTABLE_SHA256 } = await import("../providers/codex-text-quiescence.ts");
+function failedOwnedTimeout() {
+  const f = failedOwnedText("attention"), executableKey = "a".repeat(64);
+  const error = { code: "CODEX_TIMEOUT", retryable: true, message: "Private actual execution deadline expired",
+    raw: { codexTextExecution: { version: 1, attemptCount: 1, attempts: [{ attempt: 1, threadId: "private-original-timeout-thread",
+      status: "aborted", terminalCode: null, executionCode: "UNKNOWN", reconnectCodes: ["UNKNOWN"],
+      noOutput: true, streamSettled: true, assistantItems: 0, reasoningItems: 0, toolItems: 0, otherItems: 2,
+      unknownEvents: 0, executableMode: "explicit", executableKey }] } } };
+  run("UPDATE jobs SET error_json=? WHERE id=?", toJson(error), f.jobId);
+  const state = f.state(); Object.assign(state.recoveryIssues[f.key], { code: error.code, message: error.message });
+  state.recoveryIssues[f.key].attempts.technical = 5;
+  run("UPDATE episode_shot_pipelines SET state_json=?,error_json=? WHERE id=?", toJson(state), toJson(error), f.childId);
+  // This is a trusted internal test fixture, never client-supplied OS evidence.
+  const proof = { version: 1 as const, jobId: f.jobId, attempt: 1, executableKey,
+    executableSha256: CODEX_TEXT_QUIESCENCE_EXECUTABLE_SHA256, runtimeEnvironmentUnchanged: true as const,
+    observedAt: nowIso(), inventoryDigest: "b".repeat(64) };
+  return { ...f, proof, error };
+}
+
+test("可信内部timeout结束证明仅派发一个retryOf，technical5与原行/预算完整保留并真实推进", async () => {
+  const f = failedOwnedTimeout(), originalJob = get("SELECT * FROM jobs WHERE id=?", f.jobId), before = f.state();
+  const other = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId); let executions = 0;
+  textAdapter.run = async (_ctx, request) => {
+    assert.equal(request.options?.taskRole, "runtime-asset-discovery"); executions++;
+    return { ok: true, output: { kind: "text", text: toJson({ decision: "covered", reason: "原确认空室没有可见实体", entities: [] }) } };
+  };
+  const token = f.options(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token, false, f.proof);
+  const accepted = f.child(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token); assert.deepEqual(f.child(), accepted);
+  const permit = f.state().ownedTechnicalTextResumes[f.jobId];
+  assert.equal(permit.technicalAttempts, 5); assert.deepEqual(permit.timeoutQuiescence, f.proof);
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, before.recoveryIssues[f.key].attempts);
+  await step(); const retry = f.child().active_job_id!; assert.notEqual(retry, f.jobId);
+  assert.equal(get<{ retry: string }>("SELECT json_extract(input_json,'$.options.retryOfJobId') retry FROM jobs WHERE id=?", retry)?.retry, f.jobId);
+  await tick(undefined, "codex-analysis"); await step(); assert.equal(executions, 1);
+  assert.equal(f.state().recoveryIssues[f.key].status, "resolved");
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.jobId), originalJob);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId), other);
+  assert.deepEqual(f.state().retryAttempts, before.retryAttempts); assert.deepEqual(f.state().keyframeRounds, before.keyframeRounds);
+});
+
+test("timeout明确恢复后再失败technical6立即停，旧结束证明不自动续跑或重消费", async () => {
+  const f = failedOwnedTimeout(), original = get("SELECT * FROM jobs WHERE id=?", f.jobId); let executions = 0;
+  textAdapter.run = async () => { executions++; return { ok: false, error: { code: "CODEX_RUN_FAILED", retryable: true, message: "Private routing discovery failed" } }; };
+  const token = f.options(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token, false, f.proof);
+  await step(); await tick(undefined, "codex-analysis"); await step();
+  assert.equal(executions, 1); assert.equal(f.child().status, "attention");
+  assert.equal(f.state().recoveryIssues[f.key].status, "needs_decision");
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, { technical: 6, content: 0, paid: 0 });
+  const jobs = all("SELECT * FROM jobs ORDER BY id");
+  for (let i = 0; i < 3; i++) await step(); assert.equal(executions, 1);
+  assert.throws(() => resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token, false, f.proof));
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.jobId), original);
+});
+
+for (const scenario of ["missing", "stale", "wrong-job", "wrong-key", "wrong-attempt", "wrong-binary", "runtime-changed",
+  "partial-output", "assistant-work", "reasoning-work", "tool-work", "unknown-event", "native-unsettled", "source", "hold"])
+test(`timeout结束证明或当前来源不足时拒绝且零新任务：${scenario}`, () => {
+  const f = failedOwnedTimeout(), proof = { ...f.proof }, error = structuredClone(f.error), state = f.state();
+  if (scenario === "stale") proof.observedAt = new Date(Date.now() - 60_000).toISOString();
+  if (scenario === "wrong-job") proof.jobId = "other-original-job";
+  if (scenario === "wrong-key") proof.executableKey = "c".repeat(64);
+  if (scenario === "wrong-attempt") proof.attempt = 2;
+  if (scenario === "wrong-binary") proof.executableSha256 = "c".repeat(64);
+  if (scenario === "runtime-changed") Object.assign(proof, { runtimeEnvironmentUnchanged: false });
+  if (scenario === "partial-output") run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ kind: "text", text: "partial actual output" }), f.jobId);
+  if (scenario === "assistant-work") error.raw.codexTextExecution.attempts[0].assistantItems = 1;
+  if (scenario === "reasoning-work") error.raw.codexTextExecution.attempts[0].reasoningItems = 1;
+  if (scenario === "tool-work") error.raw.codexTextExecution.attempts[0].toolItems = 1;
+  if (scenario === "unknown-event") error.raw.codexTextExecution.attempts[0].unknownEvents = 1;
+  if (scenario === "native-unsettled") error.raw.codexTextExecution.attempts[0].streamSettled = false;
+  if (scenario === "source") run("UPDATE shots SET prompt='人工已改变原输入' WHERE id=?", f.shot.id);
+  if (scenario === "hold") state.manualShotHold = { reason: "人工明确保留" };
+  run("UPDATE jobs SET error_json=? WHERE id=?", toJson(error), f.jobId);
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(state), f.childId);
+  const before = f.child(), jobs = all("SELECT * FROM jobs ORDER BY id");
+  assert.throws(() => resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options(), false,
+    scenario === "missing" ? undefined : proof), (error: unknown) => {
+      assert(["CODEX_TEXT_RESUME_EXIT_UNPROVEN", "CODEX_TEXT_RESUME_SOURCE_CHANGED"].includes((error as { code: string }).code)); return true;
+    });
+  assert.deepEqual(f.child(), before); assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+});
+
+test("HTTP客户端不能传入可信timeout OSproof，即使内容完全匹配也400且无状态写入", async () => {
+  const f = failedOwnedTimeout(), before = f.child(), jobs = all("SELECT * FROM jobs ORDER BY id");
+  const response = await api.request(`/episodes/${f.episode.id}/pipeline/shots/${f.shot.id}/resume`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: toJson({ ...f.options(), serverTimeoutProof: f.proof }),
+  });
+  assert.equal(response.status, 400); assert.equal((await response.json()).error.code, "SHOT_CHECKPOINT_RESUME_INVALID");
+  assert.deepEqual(f.child(), before); assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+});
+
+test("timeout许可保存后派发前来源再变仍零新任务，不能把旧OSproof当新来源授权", async () => {
+  const f = failedOwnedTimeout(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options(), false, f.proof);
+  run("UPDATE shots SET prompt='许可后人工改变当前来源' WHERE id=?", f.shot.id);
   const jobs = all("SELECT * FROM jobs ORDER BY id"); await step();
   assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs); assert.equal(f.child().status, "attention");
   assert(f.state().ownedTechnicalTextResumes[f.jobId].refusedAt);

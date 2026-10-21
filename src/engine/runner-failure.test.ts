@@ -90,6 +90,18 @@ test("legacy adapter errors retain their old shape and true/false remain boolean
   }
 });
 
+test("text failure records only the fixed requested standard tier, never arbitrary tier or billing data", async () => {
+  const f = fixture(), diagnostic = receipt();
+  for (const tier of ["default", "priority", { token: "SECRET_TIER_TOKEN" }]) {
+    codex.run = async () => ({ ok: false, error: failure({ codexTextExecution: diagnostic,
+      codexServiceTier: tier, billing: { authorization: "SECRET_BILLING" } }) });
+    const id = queue(f.text, f.episode.id); await tick(undefined, "codex-analysis");
+    assert.deepEqual(getJob(id)?.error?.raw, { ...(tier === "default" ? { codexServiceTier: "default" } : {}),
+      codexTextExecution: diagnostic });
+    assert(!get<{ error_json: string }>("SELECT error_json FROM jobs WHERE id=?", id)!.error_json.includes("SECRET"));
+  }
+});
+
 test("bounded three-attempt history remains complete in the terminal failure receipt", async () => {
   const f = fixture(), first = receipt().attempts[0];
   const diagnostic = { version: 1, attemptCount: 3, attempts: Array.from({ length: 3 }, (_, index) => ({ ...first,

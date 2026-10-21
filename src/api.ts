@@ -196,7 +196,7 @@ import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
   episodePlanningRunId, recordEpisodePlanningCompletion,
-  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
@@ -986,7 +986,7 @@ api.post("/episodes/:id/pipeline/shots/:shotId/resume", async (c) => {
     || Object.keys(body).some(key => !["runId", "checkpointId", "checkpointUpdatedAt"].includes(key)))
     return fail(c as never, 400, "SHOT_CHECKPOINT_RESUME_INVALID", "单镜续跑须携带当前检查点，不支持修改全剧配置或人工特批");
   try {
-    return c.json({ ok: true, pipeline: resumeEpisodeShotPipeline(episode.id, c.req.param("shotId"), {
+    return c.json({ ok: true, pipeline: await resumeEpisodeShotPipelineWithQuiescence(episode.id, c.req.param("shotId"), {
       runId: body.runId as string, checkpointId: body.checkpointId as string, checkpointUpdatedAt: body.checkpointUpdatedAt as string,
     }) }, 202);
   } catch (error) {

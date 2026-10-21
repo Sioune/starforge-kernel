@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import childProcess from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { after, afterEach, test } from "node:test";
@@ -45,16 +47,17 @@ function execute(ctx: AdapterContext, input: WorkerRequest) {
 }
 type Step = (attempt: number) => AsyncGenerator<ThreadEvent>;
 function sdk(step: Step) {
-  let calls = 0; const models: unknown[] = [], inputs: unknown[] = [], signals: AbortSignal[] = [];
+  let calls = 0; const models: unknown[] = [], inputs: unknown[] = [], signals: AbortSignal[] = [], configurations: unknown[] = [];
   globalThis.fetch = async () => assert.fail("Never contact a model in text execution regression");
   Codex.prototype.resumeThread = () => assert.fail("Never append the same task to an old thread");
-  Codex.prototype.startThread = options => {
+  Codex.prototype.startThread = function(options) {
+    configurations.push((this as unknown as { options: { config?: unknown } }).options.config);
     const attempt = ++calls; models.push(options?.model);
     return { runStreamed: async (input: unknown, options: { signal: AbortSignal }) => {
       inputs.push(input); signals.push(options.signal); return { events: step(attempt) };
     } } as ReturnType<typeof originalStart>;
   };
-  return { calls: () => calls, models, inputs, signals };
+  return { calls: () => calls, models, inputs, signals, configurations };
 }
 async function* start(n: number): AsyncGenerator<ThreadEvent> {
   yield { type: "thread.started", thread_id: `private-thread-${n}` }; yield { type: "turn.started" };
@@ -83,6 +86,8 @@ test("ordinary job reconnects only a settled, output-free 429 on a fresh thread 
   const attempts = history(result); assert.deepEqual(attempts.map(item => item.threadId), ["private-thread-1", "private-thread-2"]);
   assert.equal(attempts[0]!.retryEligible, true); assert.equal(attempts[0]!.executionCode, "NATIVE_EXIT_FAILED");
   assert.equal(attempts[1]!.status, "succeeded"); assert(attempts.every(item => item.streamSettled));
+  assert.deepEqual(mock.configurations, [{ service_tier: "default" }, { service_tier: "default" }]);
+  assert.equal(result.meta?.codexServiceTier, "default");
   const raw = JSON.stringify(result.meta?.codexTextExecution); assert(!raw.includes(input.prompt)); assert(!raw.includes("private.png")); assert(!raw.includes(RATE));
 });
 
@@ -90,6 +95,8 @@ test("three native executions are a hard bound and the final failure retains saf
   const mock = sdk(limited), result = await execute(context(), request());
   assert(!result.ok); assert.equal(result.error.code, "CODEX_RUN_FAILED"); assert.equal(mock.calls(), 3);
   assert.equal(history(result).length, 3); assert(history(result).every(item => item.noOutput && item.rateLimited));
+  assert.deepEqual(mock.configurations, Array.from({ length: 3 }, () => ({ service_tier: "default" })));
+  assert.equal((result.error.raw as { codexServiceTier?: string }).codexServiceTier, "default");
   assert.match(result.error.message, /已达 3 次.*429/u);
 });
 
@@ -104,6 +111,52 @@ for (const owner of ["durable", "pipeline", "technical-retry", "top-level-techni
     else input.options!.retryOfJobId = undefined;
     const mock = sdk(limited), result = await execute(ctx, input); assert(!result.ok);
     assert.equal(mock.calls(), 1); assert.equal(history(result).length, 1);
+    assert.deepEqual(mock.configurations, [{ service_tier: "default" }]);
+  });
+}
+
+for (const outcome of ["success", "failure"] as const) {
+  test(`real SDK CLI arguments force Standard over private priority configuration and preserve the ${outcome} receipt`, { timeout: 10_000 }, async t => {
+    const ctx = context(), input = request(), originalProfile = JSON.stringify(ctx.profile), originalInput = JSON.stringify(input);
+    // One owned execution also exercises the durable/pipeline text entry without
+    // multiplying its existing outer recovery allowance.
+    if (outcome === "failure") input.options!.pipelineOwner = { pipelineId: "private", runId: "private-run" };
+    const submittedInput = JSON.stringify(input), privateHome = join(directory, `standard-tier-${++serial}`);
+    mkdirSync(privateHome); const config = join(privateHome, "config.toml"), configBytes = 'service_tier="priority"\n';
+    writeFileSync(config, configBytes); const oldHome = process.env.CODEX_HOME; process.env.CODEX_HOME = privateHome;
+    const originalSpawn = childProcess.spawn, launches: Array<{ command: string; args: string[]; home: unknown }> = [];
+    globalThis.fetch = async () => assert.fail("No model or provider network in service-tier regression");
+    const fakeNative = `let input='';process.stdin.on('data',chunk=>input+=chunk);process.stdin.once('end',()=>{`
+      + `const events=[{type:'thread.started',thread_id:'private-standard-tier'},{type:'turn.started'},`
+      + (outcome === "success" ? `{type:'item.completed',item:{id:'private-answer',type:'agent_message',text:input}},{type:'turn.completed',usage:${JSON.stringify(usage)}}`
+        : `{type:'turn.failed',error:{message:${JSON.stringify(RATE)}}}`)
+      + `];process.stdout.write(events.map(JSON.stringify).join('\\n')+'\\n');process.exitCode=${outcome === "success" ? 0 : 1};});`;
+    const mocked = t.mock.method(childProcess, "spawn", ((command: string, args: readonly string[], options: childProcess.SpawnOptions) => {
+      assert.equal(command, fixtureExecutable, "Only the private fake SDK executable is intercepted");
+      launches.push({ command, args: [...args], home: options.env?.CODEX_HOME });
+      return originalSpawn(process.execPath, ["--input-type=module", "-e", fakeNative], options);
+    }) as typeof childProcess.spawn);
+    syncBuiltinESMExports();
+    try {
+      const result = await execute(ctx, input); assert.equal(launches.length, 1);
+      const args = launches[0]!.args;
+      assert.equal(args[0], "exec"); assert.equal(args[1], "--experimental-json");
+      const overrides = args.flatMap((arg, index) => arg === "--config" ? [args[index + 1]] : []);
+      assert.deepEqual(overrides.filter(value => value?.startsWith("service_tier=")), ['service_tier="default"']);
+      assert(!overrides.includes('service_tier="priority"'));
+      assert.equal(args[args.indexOf("--model") + 1], "gpt-5.6-sol"); assert(overrides.includes('model_reasoning_effort="high"'));
+      assert(overrides.includes('approval_policy="never"')); assert(overrides.includes('web_search="disabled"'));
+      assert.equal(args[args.indexOf("--sandbox") + 1], "read-only"); assert.equal(launches[0]!.home, privateHome);
+      if (outcome === "success") { assert(result.ok); assert.equal(result.output.text, input.prompt); assert.equal(result.meta?.codexServiceTier, "default"); }
+      else { assert(!result.ok); assert.equal(result.error.code, "CODEX_RUN_FAILED");
+        assert.equal((result.error.raw as { codexServiceTier?: string }).codexServiceTier, "default"); }
+      assert.equal(history(result).length, 1); assert.equal(readFileSync(config, "utf8"), configBytes);
+      assert.equal(JSON.stringify(ctx.profile), originalProfile); assert.equal(JSON.stringify(input), submittedInput);
+      assert.equal(JSON.parse(originalInput).prompt, input.prompt);
+    } finally {
+      mocked.mock.restore(); syncBuiltinESMExports();
+      if (oldHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldHome;
+    }
   });
 }
 
