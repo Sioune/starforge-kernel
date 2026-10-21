@@ -19,6 +19,9 @@ const { createJob, tick } = await import("../engine/runner.ts");
 const { startEpisodePipeline, cancelEpisodePipeline, resumeEpisodePipeline, resumeEpisodeShotPipeline,
   getEpisodePipeline, tickEpisodePipelines, getPipelineExecutionSnapshot } = await import("./episode-pipeline.ts");
 const { api } = await import("../api.ts");
+const { assetDiscoveryInput, assetDiscoveryRequest } = await import("../assets/runtime-asset-discovery.ts");
+const { prepareAssetBriefRequest, ASSET_BRIEF_SYSTEM_PROMPT, ASSET_BRIEF_OUTPUT_SCHEMA } = await import("../assets/brief-writer.ts");
+const { assetPreparationInputVersion } = await import("./asset-preparation-policy.ts");
 const originals = listAdapters().map(adapter => ({ adapter, run: adapter.run, submit: adapter.submit, poll: adapter.poll }));
 const originalFetch = globalThis.fetch, textAdapter = getAdapter("codex-agent")!;
 let audits = 0, generations = 0, approveReview = false, terminalFailure = false;
@@ -206,4 +209,197 @@ test("获准重审后明确retryable:false成为终态，再续跑也不重审�
   assert.equal(f.state().recoveryIssues[f.key].retryable, false);
   assert.equal(f.state().recoveryIssues[f.key].status, "needs_decision");
   assert.deepEqual(f.state().recoveryIssues[f.key].attempts, technicalAttempts);
+});
+
+function failedOwnedText(status: "running" | "attention" = "running") {
+  upsertProfile({ id: "text-codex-local", label: "Private owned text", capability: "text", adapter: "codex-agent",
+    config: { accountConcurrencyKey: "private-failed-owned-text", timeoutMs: 1000 } });
+  const drama = createDrama({ title: "只恢复原文字技术检查点", enginePreferences: { automationMode: "codex" } });
+  const episode = createEpisode({ dramaId: drama.id, code: "E19", title: "原清点" });
+  const shot = createShot({ episodeId: episode.id, code: "SH001", title: "空室", prompt: "空无一人的空室，没有人物或道具。" });
+  const other = createShot({ episodeId: episode.id, code: "SH002", title: "人工确认保持", prompt: "另一个空室。" });
+  const parent = startEpisodePipeline(episode.id, { executionMode: "keyframe-gated", autoReviewEnabled: true })!;
+  run("UPDATE episode_pipelines SET status='running',stage='prepare-assets',state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), parent.id);
+  getEpisodePipeline(episode.id);
+  const childId = newId("spipe"), otherId = newId("spipe"), at = nowIso();
+  for (const [id, target, childStatus, stage, state] of [[childId, shot.id, status, "prepare-assets", {}],
+    [otherId, other.id, "paused", "keyframe-review", { manualShotHold: { kind: "image", reason: "人工确认" }, retryAttempts: { paid: 4 } }]] as const)
+    run(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,progress,message,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,18,'原检查点',?,?)`, id, parent.id, target, episode.id, parent.runId, childStatus, stage, toJson(parent.config), toJson(state), at, at);
+  const input = assetDiscoveryInput(shot.id, "明确清点原确认画面", "inventory"), request = assetDiscoveryRequest(input);
+  const made = createJob({ capability: "text", targetType: "shot", targetId: shot.id, profileId: "text-codex-local",
+    request: { ...request, options: { ...request.options, pipelineOwner: { pipelineId: parent.id, runId: parent.runId, shotNodeId: childId } } } });
+  assert(made.ok);
+  const error = { code: "CODEX_RUN_FAILED", retryable: true, message: "exceeded retry limit, last status: 429 Too Many Requests" };
+  run("UPDATE jobs SET status='failed',attempt=1,started_at=?,finished_at=?,cost_micros=137000,error_json=? WHERE id=?", at, at, toJson(error), made.job.id);
+  const key = `prepare-assets:asset-discovery:${shot.id}`;
+  const issue = { key, runId: parent.runId, inputVersion: input.inputSignature, code: error.code, message: error.message,
+    category: "technical", action: "poll-original", status: "needs_decision", attempts: { technical: 3, content: 0, paid: 0 },
+    retryJobId: made.job.id, firstSeenAt: at, updatedAt: at, nextCheckAt: "2000-01-01T00:00:00Z" };
+  run("UPDATE episode_shot_pipelines SET active_job_id=?,state_json=?,error_json=? WHERE id=?", made.job.id,
+    toJson({ activeAction: "asset-discovery", activeTargetId: shot.id, assetDiscovery: { input }, activeRecoveryKey: key,
+      recoveryIssues: { [key]: issue }, retryAttempts: { preserved: { attempts: 2 } },
+      keyframeRounds: { preserved: [{ imageLimit: 8, generations: ["paid-original-1", "paid-original-2"] }] } }),
+    status === "attention" ? toJson(error) : null, childId);
+  const child = () => get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", childId)!;
+  const state = () => JSON.parse(child().state_json);
+  const options = () => ({ runId: parent.runId, checkpointId: childId, checkpointUpdatedAt: child().updated_at });
+  return { drama, episode, shot, parent, childId, otherId, jobId: made.job.id, key, child, state, options };
+}
+
+for (const status of ["running", "attention"] as const)
+test(`原failed文字${status}+needs_decision明确恢复真实推进，原任务/其他镜头/付费预算不变`, async () => {
+  const f = failedOwnedText(status), originalJob = get("SELECT * FROM jobs WHERE id=?", f.jobId), before = f.state();
+  const other = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId);
+  let executions = 0;
+  textAdapter.run = async (_ctx, request) => {
+    assert.equal(request.options?.taskRole, "runtime-asset-discovery"); executions++;
+    return { ok: true, output: { kind: "text", text: toJson({ decision: "covered", reason: "原确认画面没有需要稳定参考的可见实体", entities: [] }) } };
+  };
+  const token = f.options(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token);
+  const accepted = f.child(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token); assert.deepEqual(f.child(), accepted);
+  const permit = f.state().ownedTechnicalTextResumes[f.jobId];
+  assert.equal(permit.previousRetryJobId, f.jobId); assert.equal(permit.technicalAttempts, 3);
+  assert.equal(f.state().recoveryIssues[f.key].status, "retry_at");
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, before.recoveryIssues[f.key].attempts);
+  await step(); const retriedId = f.child().active_job_id!; assert.notEqual(retriedId, f.jobId);
+  assert.equal(f.state().ownedTechnicalTextResumes[f.jobId].dispatchedJobId, retriedId);
+  await tick(undefined, "codex-analysis"); assert.equal(executions, 1); await step();
+  assert.equal(f.state().recoveryIssues[f.key].status, "resolved");
+  assert.equal(get<{ status: string }>("SELECT status FROM jobs WHERE id=?", retriedId)?.status, "succeeded");
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.jobId), originalJob);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId), other);
+  assert.deepEqual(f.state().retryAttempts, before.retryAttempts); assert.deepEqual(f.state().keyframeRounds, before.keyframeRounds);
+  assert.equal(all("SELECT id FROM assets WHERE shot_id=?", f.shot.id).length, 0);
+});
+
+test("明确原文字恢复后第4次429立刻停止，重复tick不循环，重复旧token不再消费", async () => {
+  const f = failedOwnedText(), original = get("SELECT * FROM jobs WHERE id=?", f.jobId), before = f.state(); let executions = 0;
+  textAdapter.run = async () => { executions++; return { ok: false, error: { code: "CODEX_RUN_FAILED", retryable: true, message: "429 Too Many Requests" } }; };
+  const token = f.options(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token); await step();
+  await tick(undefined, "codex-analysis"); await step();
+  assert.equal(executions, 1); assert.equal(f.child().status, "attention");
+  assert.equal(f.state().recoveryIssues[f.key].status, "needs_decision");
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, { technical: 4, content: 0, paid: 0 });
+  const jobs = all("SELECT * FROM jobs ORDER BY id");
+  for (let i = 0; i < 4; i++) await step();
+  assert.equal(executions, 1); assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+  assert.throws(() => resumeEpisodeShotPipeline(f.episode.id, f.shot.id, token));
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.jobId), original);
+  assert.deepEqual(f.state().keyframeRounds, before.keyframeRounds);
+});
+
+for (const scenario of ["source", "profile", "owner", "run", "foreign-parent-episode", "request", "succeeded", "cancelled", "manual-hold", "paused", "keyframe-review", "nonretryable", "inflight"])
+test(`原文字恢复来源失败明确拒绝且不改原行：${scenario}`, () => {
+  const f = failedOwnedText(scenario === "source" ? "attention" : "running"), state = f.state();
+  if (scenario === "source") run("UPDATE shots SET prompt='人工已改为另一个确认画面' WHERE id=?", f.shot.id);
+  if (scenario === "profile") run("UPDATE provider_profiles SET config_json=json_set(config_json,'$.model','another-model') WHERE id='text-codex-local'");
+  if (scenario === "owner") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.pipelineOwner.shotNodeId','foreign-child') WHERE id=?", f.jobId);
+  if (scenario === "run") state.recoveryIssues[f.key].runId = "old-run";
+  if (scenario === "foreign-parent-episode") run("UPDATE episode_shot_pipelines SET episode_id='foreign-episode' WHERE id=?", f.childId);
+  if (scenario === "request") run("UPDATE jobs SET input_json=json_set(input_json,'$.prompt','unsealed different request') WHERE id=?", f.jobId);
+  if (scenario === "succeeded") run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: "original success" }), f.jobId);
+  if (scenario === "cancelled") run("UPDATE jobs SET status='cancelled' WHERE id=?", f.jobId);
+  if (scenario === "manual-hold") state.manualShotHold = { reason: "人工保留" };
+  if (scenario === "nonretryable") state.recoveryIssues[f.key].retryable = false;
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(state), f.childId);
+  if (scenario === "paused") run("UPDATE episode_shot_pipelines SET status='paused' WHERE id=?", f.childId);
+  if (scenario === "keyframe-review") run("UPDATE episode_shot_pipelines SET stage='keyframe-review' WHERE id=?", f.childId);
+  if (scenario === "inflight") {
+    const made = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local",
+      request: { prompt: "existing in-flight text", options: { pipelineOwner: { pipelineId: f.parent.id, runId: f.parent.runId, shotNodeId: f.childId } } } });
+    assert(made.ok);
+  }
+  const old = f.child(), jobs = all("SELECT * FROM jobs ORDER BY id");
+  assert.throws(() => resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options()));
+  assert.deepEqual(f.child(), old); assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+});
+
+test("单镜恢复到派发之间改变来源，许可明确拒绝而非重放旧文本", async () => {
+  const f = failedOwnedText(); resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options());
+  const jobs = all("SELECT * FROM jobs ORDER BY id"), attempts = f.state().recoveryIssues[f.key].attempts;
+  run("UPDATE shots SET prompt='恢复之后人工改变确认剧情' WHERE id=?", f.shot.id); await step();
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs); assert.equal(f.child().status, "attention");
+  assert(f.state().ownedTechnicalTextResumes[f.jobId].refusedAt);
+  assert.equal(f.state().recoveryIssues[f.key].status, "needs_decision");
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, attempts);
+});
+
+for (const entry of ["resume", "cancel-and-start"] as const)
+test(`整集${entry}只按原来源恢复失败文本，保持原次数`, async () => {
+  const f = failedOwnedText(), before = f.state();
+  if (entry === "cancel-and-start") { cancelEpisodePipeline(f.episode.id); startEpisodePipeline(f.episode.id); }
+  else resumeEpisodePipeline(f.episode.id);
+  assert.equal(f.state().recoveryIssues[f.key].status, "retry_at");
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, before.recoveryIssues[f.key].attempts);
+  assert(f.state().ownedTechnicalTextResumes[f.jobId]); await step();
+  assert.notEqual(f.child().active_job_id, f.jobId);
+});
+
+function failedBriefChain(count = 3) {
+  const f = failedOwnedText("attention"), item = createAssetItem({ dramaId: f.drama.id, kind: "prop", entityCode: "PRIVATE_RECORDS",
+    entityName: "八份记录", itemType: "prop-master", title: "原记录形制" });
+  addShotAssetRef({ shotId: f.shot.id, itemId: item.id });
+  const prepared = prepareAssetBriefRequest(item.id); assert(prepared.ok);
+  const request = { prompt: prepared.request.prompt, options: { taskRole: "asset-brief", codexSystemPrompt: ASSET_BRIEF_SYSTEM_PROMPT,
+    codexOutputSchema: ASSET_BRIEF_OUTPUT_SCHEMA, assetBriefTask: true, assetBriefAttempt: 0,
+    assetBriefFeedbackSignature: prepared.request.feedbackSignature, assetBriefDeferredApproval: true,
+    pipelineOwner: { pipelineId: f.parent.id, runId: f.parent.runId, shotNodeId: f.childId } } };
+  const error = { code: "CODEX_RUN_FAILED", retryable: true, message: "429 Too Many Requests" }, ids: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const made = createJob({ capability: "text", targetType: "asset-item", targetId: item.id, profileId: "text-codex-local",
+      request, retryOfJobId: ids.at(-1) }); assert(made.ok); ids.push(made.job.id);
+    run("UPDATE jobs SET status='failed',attempt=1,started_at=?,finished_at=?,error_json=?,cost_micros=? WHERE id=?",
+      nowIso(), nowIso(), toJson(error), 1000 + i, made.job.id);
+  }
+  const state = f.state(), key = `prepare-assets:asset-brief:${item.id}`, version = assetPreparationInputVersion(getAssetItem(item.id)!);
+  delete state.assetDiscovery;
+  Object.assign(state, { activeAction: "asset-brief", activeTargetId: item.id, activeRecoveryKey: key,
+    recoveryIssues: { [key]: { key, runId: f.parent.runId, inputVersion: ids[0], code: error.code, message: error.message,
+      category: "technical", action: "poll-original", status: "needs_decision", attempts: { technical: 3, content: 0, paid: 0 },
+      firstSeenAt: nowIso(), updatedAt: nowIso(), retryJobId: ids.at(-1) } },
+    assetPreparationFailures: { [item.id]: { jobId: ids.at(-1), action: "asset-brief", recoveryKey: key,
+      code: error.code, failedAt: nowIso(), inputVersion: version } } });
+  run("UPDATE episode_shot_pipelines SET active_job_id=?,state_json=? WHERE id=?", ids.at(-1)!, toJson(state), f.childId);
+  return { ...f, key, jobId: ids.at(-1)!, ids, request, item };
+}
+
+test("原brief有限同源retryOf链承接原issue版号，第4次失败保留原链和全部计数", async () => {
+  const f = failedBriefChain(), jobs = f.ids.map(id => get("SELECT * FROM jobs WHERE id=?", id)); let executions = 0;
+  textAdapter.run = async () => { executions++; return { ok: false, error: { code: "CODEX_RUN_FAILED", retryable: true, message: "429 Too Many Requests" } }; };
+  resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options());
+  assert.equal(f.state().recoveryIssues[f.key].inputVersion, f.ids[0]);
+  await step(); const retry = f.child().active_job_id!; assert.notEqual(retry, f.jobId);
+  await tick(undefined, "codex-asset-brief"); await step();
+  assert.equal(executions, 1); assert.equal(f.state().recoveryIssues[f.key].status, "needs_decision");
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, { technical: 4, content: 0, paid: 0 });
+  assert.equal(f.state().recoveryIssues[f.key].inputVersion, f.ids[0]);
+  for (let i = 0; i < 3; i++) await step(); assert.equal(executions, 1);
+  assert.deepEqual(f.ids.map(id => get("SELECT * FROM jobs WHERE id=?", id)), jobs);
+});
+
+for (const scenario of ["cycle", "missing", "too-long", "middle-source", "middle-owner", "middle-profile", "middle-output"])
+test(`原brief重试链逐节点严格拒绝：${scenario}`, () => {
+  const f = failedBriefChain(scenario === "too-long" ? 4 : 3), middle = f.ids[1];
+  if (scenario === "cycle") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.retryOfJobId',?) WHERE id=?", f.jobId, middle);
+  if (scenario === "missing") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.retryOfJobId','missing-original') WHERE id=?", middle);
+  if (scenario === "middle-source") run("UPDATE jobs SET input_json=json_set(input_json,'$.prompt','different-source') WHERE id=?", middle);
+  if (scenario === "middle-owner") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.pipelineOwner.shotNodeId','foreign') WHERE id=?", middle);
+  if (scenario === "middle-profile") run("UPDATE jobs SET profile_snapshot_json=json_set(profile_snapshot_json,'$.config.model','foreign') WHERE id=?", middle);
+  if (scenario === "middle-output") run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: "already completed" }), middle);
+  const before = f.child(), jobs = all("SELECT * FROM jobs ORDER BY id");
+  assert.throws(() => resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options()), { code: "CODEX_TEXT_RESUME_SOURCE_CHANGED" });
+  assert.deepEqual(f.child(), before); assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+});
+
+test("获准后同源retryOf链被替换也拒绝，sourceSeal绑定原关系而非只绑定归一化prompt", async () => {
+  const f = failedBriefChain();
+  const alternate = createJob({ capability: "text", targetType: "asset-item", targetId: f.item.id,
+    profileId: "text-codex-local", request: f.request, retryOfJobId: f.ids[0], idempotencyKey: "private-alternate-link" }); assert(alternate.ok);
+  run("UPDATE jobs SET status='failed',attempt=1,error_json=? WHERE id=?", toJson({ code: "CODEX_RUN_FAILED", retryable: true, message: "429" }), alternate.job.id);
+  resumeEpisodeShotPipeline(f.episode.id, f.shot.id, f.options());
+  run("UPDATE jobs SET input_json=json_set(input_json,'$.options.retryOfJobId',?) WHERE id=?", alternate.job.id, f.jobId);
+  const jobs = all("SELECT * FROM jobs ORDER BY id"); await step();
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs); assert.equal(f.child().status, "attention");
+  assert(f.state().ownedTechnicalTextResumes[f.jobId].refusedAt);
 });
