@@ -327,7 +327,7 @@ export async function runCodexImageAgent(ctx: AdapterContext, request: WorkerReq
         || fresh.model !== rateRetry.model || rateLimitPermit(ctx, fresh) !== ratePermit) return recovered!;
       const { codexImageRateLimitSourceCurrent } = await import("../../engine/runner.ts");
       if (!await codexImageRateLimitSourceCurrent(ctx, request)) return { ok: false, error: {
-        code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message: "等待限流恢复期间任务、人工输入或原引用已变化；保留原回执，没有再次提交生图。", retryable: false } };
+        code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message: "恢复期间原任务的输入、优选或所属检查点已变化；保留原回执，没有再次提交生图。", retryable: false } };
       if (ctx.signal.aborted || rateLimitPermit(ctx, fresh) !== ratePermit) return recovered!;
     }
     receipt = beginCodexImageReceipt(ctx, request, model);

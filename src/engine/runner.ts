@@ -1044,6 +1044,8 @@ async function codexImageRetrySourceIssue(job: JobRecord, request: WorkerRequest
   if (job.target_type !== "shot") return "该类资产请求没有完整的输入版本围栏，请按当前设定手动重新生成";
   const shot = getShot(job.target_id);
   if (!shot) return "原分镜已被移除";
+  if (request.options?.pipelineOwner !== undefined && request.options.pipelineOwner !== null)
+    return pipeline!.automaticKeyframeRetrySourceIssue(job.id, shot.id, request);
   const manual = (request.options?.manualKeyframeQc ?? request.options?.manualKeyframeContinuation) as
     ManualKeyframeQcContext | ManualKeyframeContinuationContext | undefined;
   if (!manual) return "原请求缺少完整的人工输入、优选与运行版本记录，请按当前输入重新生成";
@@ -1106,7 +1108,7 @@ async function queueCodexImageRateLimitRetry(job: JobRecord, ctx: AdapterContext
   return { status: exhausted ? "blocked" : "requeued", jobId: job.id, code: error.code, message: error.message };
 }
 
-/** Explicit repair of one failed manual request; startup and GET never revive
+/** Explicit repair of one failed original request; startup and GET never revive
  * historical jobs. A fresh original-thread proof precedes the durable permit. */
 export async function retryRateLimitedCodexImageJob(jobId: string, options: { probe?: CodexThreadProbe } = {}): Promise<CodexImageReconcileResult> {
   const job = get<JobRecord>("SELECT * FROM jobs WHERE id=?", jobId);
@@ -1489,7 +1491,7 @@ export async function tick(
       if (!canSubmitForBusinessOwner(job)) return tickStatus(job);
       if (profile.adapter === "codex-image-agent" && fromJson<{code?:string}>(job.error_json, {}).code === "CODEX_IMAGE_RATE_LIMITED"
         && !await codexImageRateLimitSourceCurrent(ctx, request)) {
-        failJob(job, "CODEX_IMAGE_RETRY_SOURCE_CHANGED", "原输入、优选或人工任务已改变；已停止旧任务的限流重试。");
+        failJob(job, "CODEX_IMAGE_RETRY_SOURCE_CHANGED", "原任务的输入、优选或所属检查点已改变；已停止旧任务的重试。");
         return tickStatus(job);
       }
       if (adapter.execution === "sync" && adapter.run) {

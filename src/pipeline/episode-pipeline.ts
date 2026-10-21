@@ -1851,6 +1851,32 @@ export function keyframeInputSignature(shot: Shot): string {
   })).digest("hex");
 }
 
+/** A pre-tool retry of an automatic image belongs to its original checkpoint
+ * and paid-image ledger. It does not require, or grant, a manual QC handoff. */
+export function automaticKeyframeRetrySourceIssue(jobId: string, shotId: string, request: WorkerRequest): string | undefined {
+  const owner = request.options?.pipelineOwner as { pipelineId?: unknown; runId?: unknown; shotNodeId?: unknown } | undefined;
+  if (!owner || typeof owner.pipelineId !== "string" || !owner.pipelineId || typeof owner.runId !== "string" || !owner.runId
+    || owner.shotNodeId !== undefined && (typeof owner.shotNodeId !== "string" || !owner.shotNodeId))
+    return "原自动生图任务的检查点记录不完整";
+  const shot = getShot(shotId), parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", owner.pipelineId);
+  if (!shot || !parent || parent.episode_id !== shot.episodeId || parent.run_id !== owner.runId)
+    return "剧集或分镜已切换到新的运行轮次";
+  const row = owner.shotNodeId ? get<PipelineRow>(`SELECT * FROM episode_shot_pipelines
+    WHERE id=? AND parent_pipeline_id=? AND run_id=? AND scope_shot_id=?`, owner.shotNodeId, parent.id, owner.runId, shotId) : parent;
+  if (!row || row.episode_id !== shot.episodeId || parent.status !== "running" || row.status !== "running" || row.stage !== "generate-keyframes"
+    || !shotResumeScopeAllows(pipelineState(parent), owner.runId, typeof owner.shotNodeId === "string" ? owner.shotNodeId : undefined))
+    return "原自动生图检查点已暂停、取消或不在当前续跑范围内";
+  const state = pipelineState(row), generation = currentKeyframeRound(state, shotId)?.generations.at(-1);
+  if (row.active_job_id !== jobId || state.activeAction !== "keyframe-image" || state.activeTargetId !== shotId
+    || generation?.jobId !== jobId || generation.assetId || generation.qc)
+    return "原自动生图任务已不属于当前检查点的在途生成记录";
+  const saved = request.options?.keyframeSourceSignature;
+  if (typeof saved !== "string" || !saved || generation.inputSignature !== saved || keyframeInputSignature(shot) !== saved)
+    return "分镜、提示词或参考资产已改变";
+  if (selectedAssets(shotId, "image") || selectedAssets(shotId, "video")) return "本分镜已有人工优选结果，停止旧任务的自动重试";
+  return undefined;
+}
+
 /** 同一生成输入的硬失败累计不因质检问题分类变化而归零；真正改动方案后才重新计数。 */
 export function keyframeConsecutiveHardFailures(
   previous: PipelineState["keyframeHardFailure"], shotId: string, inputSignature: string,
