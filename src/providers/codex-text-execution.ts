@@ -49,15 +49,10 @@ export type CodexTextAttempt = {
   retryEligible: boolean;
 };
 
-/** Deliberately returns only fixed diagnostic codes, never native stderr or prompt text. */
-export function codexTextDiagnostic(error: unknown): string {
-  const nativeMessage = String(error ?? "");
+function textDiagnostic(nativeMessage: string): string {
   if (/^(?:Error:\s*)?Failed to parse item:/u.test(nativeMessage)) return "UNKNOWN";
   if (/^(?:Error:\s*)?Codex Exec exited with signal\b/u.test(nativeMessage)) return "INTERRUPTED";
-  const record = error && typeof error === "object" ? error as { code?: unknown; message?: unknown; status?: unknown; statusCode?: unknown } : {};
-  const message = [nativeMessage, record.code, record.message,
-    ...[record.status, record.statusCode].filter(value => typeof value === "number").map(value => `HTTP ${value}`)]
-    .filter(value => typeof value === "string").join(" ");
+  const message = nativeMessage;
   if (/\b(?:HTTP|status(?:[ _-]?code)?)\s*[:=]?\s*(?:401|403)\b|unauthori[sz]ed|forbidden|authentication[ _-]?(?:failed|required)|not_authenticated|invalid[ _-]?(?:api[ _-]?)?key|invalid[ _-]?(?:auth[ _-]?)?token|access[ _-]?denied/iu.test(message)) return "AUTHENTICATION";
   if (/insufficient[ _-]?quota|quota[ _-]?(?:exceeded|exhausted)|usage_limit_reached|(?:usage|weekly|monthly)[ _-]?limit[ _-]?(?:reached|exceeded)|(?:hit|reached|exceeded)[^\n]{0,40}(?:usage|weekly|monthly)[ _-]?limit|billing[ _-]?(?:hard[ _-]?)?limit|credits?[ _-]?exhausted|account[ _-]?deactivated/iu.test(message)) return "QUOTA";
   if (/invalid_json_schema|unsupported_model|model_not_found|not supported when using Codex|CONFIGURATION_INVALID|CODEX_RUNTIME_UNAVAILABLE|context[ _-]?length|\b400\b/iu.test(message)) return "CONFIGURATION";
@@ -65,8 +60,79 @@ export function codexTextDiagnostic(error: unknown): string {
   if (/^(?:Error:\s*)?Codex Exec exited with code (?!1:)[+-]?\d+:/u.test(nativeMessage)) return "UNKNOWN";
   if (/\b429\b|\btoo[\s_-]*many[\s_-]*requests\b/iu.test(message)) return "HTTP_429";
   if (/\b(?:500|502|503|504)\b/iu.test(message)) return "UPSTREAM_UNAVAILABLE";
-  if (/^(?:Error:\s*)?Codex Exec exited with code 1:\s*$/iu.test(String(error ?? "").trim())) return "NATIVE_EXIT_FAILED";
+  if (/^(?:Error:\s*)?Codex Exec exited with code 1:\s*$/iu.test(nativeMessage.trim())) return "NATIVE_EXIT_FAILED";
   return "UNKNOWN";
+}
+
+const structuredCodes: Readonly<Record<string, string>> = {
+  authentication: "AUTHENTICATION", invalid_api_key: "AUTHENTICATION", invalid_auth_token: "AUTHENTICATION",
+  invalid_token: "AUTHENTICATION", not_authenticated: "AUTHENTICATION", authentication_failed: "AUTHENTICATION",
+  authentication_required: "AUTHENTICATION", unauthorized: "AUTHENTICATION", forbidden: "AUTHENTICATION", access_denied: "AUTHENTICATION",
+  quota: "QUOTA", insufficient_quota: "QUOTA", quota_exceeded: "QUOTA", quota_exhausted: "QUOTA",
+  usage_limit_reached: "QUOTA", usage_limit_exceeded: "QUOTA", weekly_limit_reached: "QUOTA", monthly_limit_reached: "QUOTA",
+  billing_hard_limit_reached: "QUOTA", credits_exhausted: "QUOTA", account_deactivated: "QUOTA",
+  configuration: "CONFIGURATION", configuration_invalid: "CONFIGURATION", codex_runtime_unavailable: "CONFIGURATION",
+  invalid_json_schema: "CONFIGURATION", unsupported_model: "CONFIGURATION", model_not_found: "CONFIGURATION", context_length_exceeded: "CONFIGURATION",
+  interrupted: "INTERRUPTED", aborted: "INTERRUPTED", cancelled: "INTERRUPTED", canceled: "INTERRUPTED", timeout: "INTERRUPTED",
+  http_429: "HTTP_429", rate_limit_exceeded: "HTTP_429", too_many_requests: "HTTP_429",
+  upstream_unavailable: "UPSTREAM_UNAVAILABLE", service_unavailable: "UPSTREAM_UNAVAILABLE", server_error: "UPSTREAM_UNAVAILABLE",
+  native_exit_failed: "NATIVE_EXIT_FAILED", unknown: "UNKNOWN",
+};
+const objectRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+/** Keep the complete native error until classification. Only explicitly known
+ * code/status shapes may establish 429; unknown structured evidence blocks it.
+ * Never stringify arbitrary objects (headers/request/auth may be attached). */
+export function codexTextDiagnostic(error: unknown): string {
+  const record = objectRecord(error), codes: string[] = [];
+  const message = record ? typeof record.message === "string" ? record.message : "" : String(error ?? "");
+  const native = textDiagnostic(message);
+  if (/^(?:Error:\s*)?(?:Failed to parse item:|Codex Exec exited with signal\b)/u.test(message)) return native;
+  if (record) {
+    const code = (value: unknown) => typeof value === "string" && Object.hasOwn(structuredCodes, value.toLowerCase())
+      ? structuredCodes[value.toLowerCase()]! : "UNKNOWN";
+    const status = (value: unknown) => typeof value === "number" && Number.isInteger(value) && value >= 100 && value <= 599
+      ? textDiagnostic(`HTTP ${value}`) : "UNKNOWN";
+    if ("code" in record) codes.push(code(record.code));
+    if (typeof record.message !== "string") codes.push("UNKNOWN");
+    for (const key of ["status", "statusCode"]) if (key in record) codes.push(status(record[key]));
+    if ("codex_error_info" in record) {
+      const info = objectRecord(record.codex_error_info), response = objectRecord(info?.response_too_many_failed_attempts);
+      if (info && Object.keys(info).length === 1 && response && Object.keys(response).length === 1 && "http_status_code" in response)
+        codes.push(status(response.http_status_code));
+      else codes.push(typeof record.codex_error_info === "string" ? code(record.codex_error_info) : "UNKNOWN");
+    }
+    if (Object.keys(record).some(key => !["message", "code", "status", "statusCode", "codex_error_info", "id", "type"].includes(key))) codes.push("UNKNOWN");
+  }
+  for (const rejection of ["AUTHENTICATION", "QUOTA", "CONFIGURATION"]) if (native === rejection || codes.includes(rejection)) return rejection;
+  if (codes.includes("UNKNOWN")) return "UNKNOWN";
+  for (const blocker of ["INTERRUPTED", "UPSTREAM_UNAVAILABLE"]) if (native === blocker || codes.includes(blocker)) return blocker;
+  if (codes.includes("HTTP_429")) return "HTTP_429";
+  return native;
+}
+
+/** The adapter needs legacy message semantics, not the original native object.
+ * Carry only a fixed classification (and recognized configuration token) into
+ * its public error mapper; never propagate unknown native fields. */
+function safeFailure(error: unknown): unknown {
+  const record = objectRecord(error);
+  if (!record) return error;
+  const code = codexTextDiagnostic(error), message = typeof record.message === "string" ? record.message : "Codex 返回未识别的错误";
+  const configuration = typeof record.code === "string" && ["invalid_json_schema", "model_not_found", "unsupported_model", "codex_runtime_unavailable"]
+    .includes(record.code.toLowerCase()) ? record.code.toLowerCase() : undefined;
+  const detail = configuration && !message.toLowerCase().includes(configuration) ? ` [${configuration}]` : "";
+  return Object.assign(new Error(message + detail), { code: configuration === "codex_runtime_unavailable" ? "CODEX_RUNTIME_UNAVAILABLE" : code });
+}
+
+function knownNonfatalHostWarning(item: Record<string, unknown>): boolean {
+  if (Object.keys(item).some(key => !["id", "type", "message"].includes(key)) || typeof item.message !== "string"
+    || typeof item.id !== "string" || !/^[\w-]{1,200}$/u.test(item.id)) return false;
+  const prefix = "Code Mode is unavailable because failed to spawn code-mode host ";
+  const suffix = ": host executable was not found. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.";
+  if (!item.message.startsWith(prefix) || !item.message.endsWith(suffix)) return false;
+  const executable = item.message.slice(prefix.length, -suffix.length);
+  return executable.length <= 1024 && /^[A-Za-z]:[\\/](?:[^<>:"|?*\u0000-\u001f\\/]+[\\/])*codex-code-mode-host\.exe$/iu.test(executable);
 }
 
 export const codexTextReconnectNotice = (message: string): boolean =>
@@ -82,7 +148,7 @@ export async function collectCodexTextExecution(events: AsyncIterable<ThreadEven
   const seenItems = new Set<string>(), blockingDiagnostics = new Set<string>();
   let response = "", usage: Usage | null = null, completed = false, failed = false, startedTurns = 0, nativeExitObserved = false;
   let nativeFailedWithRateLimit = false;
-  let terminalError: unknown, streamError: unknown, executionError: unknown;
+  let terminalError: unknown, streamError: unknown, executionError: unknown, itemRejection: unknown;
   const observeError = (error: unknown) => {
     const code = codexTextDiagnostic(error);
     if (!["HTTP_429", "NATIVE_EXIT_FAILED"].includes(code)) blockingDiagnostics.add(code);
@@ -98,7 +164,7 @@ export async function collectCodexTextExecution(events: AsyncIterable<ThreadEven
       } else if (event.type === "turn.completed") {
         completed = true; usage = event.usage;
       } else if (event.type === "turn.failed") {
-        failed = true; terminalError = event.error.message; diagnostic.terminalCode = observeError(terminalError);
+        failed = true; terminalError = event.error; diagnostic.terminalCode = observeError(terminalError);
       } else if (event.type === "error") {
         const code = observeError(event.message);
         if (codexTextReconnectNotice(event.message)) {
@@ -106,6 +172,17 @@ export async function collectCodexTextExecution(events: AsyncIterable<ThreadEven
         } else { streamError = event.message; }
       } else if (["item.started", "item.updated", "item.completed"].includes(event.type) && "item" in event) {
         const item = event.item, key = `${item.type}:${item.id}`;
+        // SDK ErrorItem is explicitly nonfatal. Count it for diagnosis, but it
+        // is not assistant output, reasoning or a tool execution. Unknown error
+        // items still forbid replay; only this exact local warning is exempt.
+        if (item.type === "error") {
+          if (!seenItems.has(key)) { seenItems.add(key); diagnostic.otherItems++; }
+          if (!knownNonfatalHostWarning(item)) {
+            blockingDiagnostics.add("ERROR_ITEM");
+            if (["AUTHENTICATION", "QUOTA", "CONFIGURATION"].includes(observeError(item))) itemRejection = item;
+          }
+          continue;
+        }
         diagnostic.noOutput = false;
         if (!seenItems.has(key)) {
           seenItems.add(key);
@@ -132,7 +209,8 @@ export async function collectCodexTextExecution(events: AsyncIterable<ThreadEven
   diagnostic.streamSettled = true;
   // An explicit final authentication/configuration rejection cannot be hidden
   // by an earlier turn/reconnect 429 (including a later nonzero CLI exit).
-  const rejection = [terminalError, streamError, executionError].filter(value => value !== undefined
+  const rejection = [completed && !failed && streamError === undefined && executionError === undefined ? undefined : itemRejection,
+    terminalError, streamError, executionError].filter(value => value !== undefined
     && ["AUTHENTICATION", "QUOTA", "CONFIGURATION"].includes(codexTextDiagnostic(value))).at(-1);
   const error = rejection ?? terminalError ?? streamError ?? executionError;
   const finalCode = error === undefined ? null : codexTextDiagnostic(error);
@@ -142,5 +220,5 @@ export async function collectCodexTextExecution(events: AsyncIterable<ThreadEven
   diagnostic.retryEligible = diagnostic.status === "failed" && !!diagnostic.threadId && !completed
     && nativeExitObserved && (failed || nativeFailedWithRateLimit) && startedTurns === 1
     && diagnostic.noOutput && diagnostic.unknownEvents === 0 && diagnostic.rateLimited;
-  return { diagnostic, response, usage, error };
+  return { diagnostic, response, usage, error: safeFailure(error) };
 }

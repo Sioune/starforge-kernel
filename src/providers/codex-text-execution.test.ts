@@ -110,13 +110,112 @@ for (const owner of ["durable", "pipeline", "technical-retry", "top-level-techni
 for (const item of [
   { id: "item", type: "agent_message", text: "" }, { id: "item", type: "reasoning", text: "" },
   { id: "item", type: "mcp_tool_call", server: "private", tool: "private", arguments: {}, status: "in_progress" },
-  { id: "item", type: "todo_list", items: [] }, { id: "item", type: "error", message: RATE },
+  { id: "item", type: "todo_list", items: [] },
 ] as const) {
   test(`even an empty ${item.type} item forbids replay after a later 429`, async () => {
     const mock = sdk(async function* (n) { yield* start(n); yield { type: "item.started", item } as ThreadEvent;
       yield { type: "turn.failed", error: { message: RATE } }; });
     const result = await execute(context(), request()); assert(!result.ok); assert.equal(mock.calls(), 1);
     assert.equal(history(result)[0]!.noOutput, false); assert.equal(history(result)[0]!.retryEligible, false);
+  });
+}
+
+const HOST_WARNING = "Code Mode is unavailable because failed to spawn code-mode host C:\\Starforge\\shared\\runtimes\\codex-0.159.2\\codex-code-mode-host.exe: host executable was not found. Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`.";
+const warningItem = (message = HOST_WARNING) => ({ id: "private-warning", type: "error", message } as const);
+
+for (const [code, expected] of [["invalid_api_key", "AUTHENTICATION"], ["insufficient_quota", "QUOTA"],
+  ["usage_limit_reached", "QUOTA"], ["account_deactivated", "QUOTA"]] as const) {
+  test(`structured ${code} survives turn.failed and cannot become a generic 429 retry`, async () => {
+    const mock = sdk(async function* (n) { yield* start(n);
+      yield { type: "item.completed", item: warningItem() };
+      yield { type: "turn.failed", error: { message: RATE, code, headers: { authorization: "private-auth-never-copy" },
+        request: { prompt: "private-prompt-never-copy" } } } as ThreadEvent;
+    });
+    const result = await execute(context(), request()); assert(!result.ok); assert.equal(mock.calls(), 1);
+    assert.equal(result.error.retryable, false); assert.equal(history(result)[0]!.terminalCode, expected);
+    assert.equal(history(result)[0]!.retryEligible, false);
+    assert(!JSON.stringify(result).includes("private-auth-never-copy"));
+    assert(!JSON.stringify(result).includes("private-prompt-never-copy"));
+  });
+}
+
+test("structured model/schema codes preserve the existing nonretryable configuration contract", async () => {
+  for (const [code, expected] of [["model_not_found", "CODEX_MODEL_UNAVAILABLE"], ["invalid_json_schema", "CODEX_INVALID_OUTPUT_SCHEMA"]]) {
+    const mock = sdk(async function* (n) { yield* start(n);
+      yield { type: "turn.failed", error: { message: "Request rejected", code } } as ThreadEvent;
+    });
+    const result = await execute(context(), request()); assert(!result.ok); assert.equal(mock.calls(), 1);
+    assert.equal(result.error.code, expected); assert.equal(result.error.retryable, false);
+    assert.equal(history(result)[0]!.terminalCode, "CONFIGURATION");
+  }
+});
+
+test("real SDK JSONL preserves the exact structured HTTP 429 while retaining the same settled retry proof", async t => {
+  const codex = new Codex({ codexPathOverride: fixtureExecutable }) as unknown as { exec: { run: () => AsyncGenerator<string> } };
+  const transport = Object.getPrototypeOf(codex.exec) as { run: () => AsyncGenerator<string> };
+  let calls = 0, cleaned = false;
+  t.mock.method(transport, "run", async function* () {
+    if (calls) assert(cleaned);
+    const n = ++calls;
+    try {
+      for await (const event of n === 1 ? start(n) : success(n)) yield JSON.stringify(event);
+      if (n === 1) { yield JSON.stringify({ type: "turn.failed", error: { message: "Request rejected",
+        codex_error_info: { response_too_many_failed_attempts: { http_status_code: 429 } } } });
+        throw new Error("Codex Exec exited with code 1: "); }
+    } finally { cleaned = true; }
+  });
+  const result = await execute(context(), request()); assert(result.ok); assert.equal(calls, 2);
+  assert.equal(history(result)[0]!.terminalCode, "HTTP_429"); assert.equal(history(result)[0]!.retryEligible, true);
+});
+
+for (const structure of [{ code: "unknown_private_code" }, { code: "constructor" }, { code: "__proto__" }, { status: "429" }, { status: 200 },
+  { codex_error_info: { unknown: { http_status_code: 429 } } },
+  { codex_error_info: { response_too_many_failed_attempts: { http_status_code: "429" } } }]) {
+  test(`unknown structured rejection ${JSON.stringify(structure)} never borrows a message's 429 permission`, async () => {
+    const mock = sdk(async function* (n) { yield* start(n);
+      yield { type: "turn.failed", error: { message: RATE, ...structure } } as ThreadEvent;
+    });
+    const result = await execute(context(), request()); assert(!result.ok); assert.equal(mock.calls(), 1);
+    assert.equal(history(result)[0]!.terminalCode, "UNKNOWN"); assert.equal(history(result)[0]!.retryEligible, false);
+  });
+}
+
+for (const message of [HOST_WARNING, "An unknown nonfatal SDK warning"]) {
+  test(`an SDK error item remains nonfatal when the same turn completes: ${message === HOST_WARNING ? "known host warning" : "unknown warning"}`, async () => {
+    const mock = sdk(async function* (n) { yield* start(n); yield { type: "item.completed", item: warningItem(message) };
+      yield { type: "item.completed", item: { id: "answer", type: "agent_message", text: "private result" } };
+      yield { type: "turn.completed", usage };
+    });
+    const result = await execute(context(), request()); assert(result.ok); assert.equal(mock.calls(), 1);
+    assert.equal(history(result)[0]!.status, "succeeded"); assert.equal(history(result)[0]!.toolItems, 0);
+    assert(!JSON.stringify(result.meta).includes("codex-code-mode-host.exe"));
+  });
+}
+
+test("only the exact nonfatal missing-host warning is not work before a later settled output-free 429", async () => {
+  const mock = sdk(async function* (n) {
+    if (n > 1) { yield* success(n); return; }
+    yield* start(n); yield { type: "item.started", item: warningItem() };
+    yield { type: "item.completed", item: warningItem() };
+    yield { type: "turn.failed", error: { message: RATE } }; throw new Error("Codex Exec exited with code 1: ");
+  });
+  const result = await execute(context(), request()); assert(result.ok); assert.equal(mock.calls(), 2);
+  const first = history(result)[0]!; assert.equal(first.noOutput, true); assert.equal(first.otherItems, 1);
+  assert.equal(first.toolItems, 0); assert.equal(first.retryEligible, true);
+});
+
+for (const item of [warningItem(RATE), warningItem("An unknown nonfatal warning"),
+  warningItem(HOST_WARNING.replace("C:\\Starforge\\shared\\runtimes\\codex-0.159.2\\", "relative/")),
+  warningItem(HOST_WARNING.replace("codex-code-mode-host.exe", "another-host.exe")), warningItem(`${HOST_WARNING} HTTP 429`),
+  { ...warningItem(), code: "insufficient_quota" }, { ...warningItem(), id: 123 }]) {
+  test(`an unknown or altered error item never authorizes replay: ${JSON.stringify(item)}`, async () => {
+    const mock = sdk(async function* (n) { yield* start(n); yield { type: "item.completed", item } as ThreadEvent;
+      yield { type: "turn.failed", error: { message: RATE } };
+    });
+    const result = await execute(context(), request()); assert(!result.ok); assert.equal(mock.calls(), 1);
+    assert.equal(history(result)[0]!.noOutput, true); assert.equal(history(result)[0]!.toolItems, 0);
+    assert.equal(history(result)[0]!.retryEligible, false);
+    if ("code" in item) assert.equal(result.error.retryable, false);
   });
 }
 
@@ -343,5 +442,28 @@ test("real queued text job retains its job identity and single runner attempt ac
   const mock = sdk(n => n === 1 ? limited(n) : success(n)); const result = await tick();
   assert(result.did); assert.equal(result.jobId, made.job.id); assert.equal(result.status, "succeeded"); assert.equal(mock.calls(), 2);
   const actual = getJobExecution(made.job.id)!; assert.equal(actual.job.attempt, 1); assert.equal(actual.request.prompt, request().prompt);
+  assert.equal(listProviderLeases().length, 0);
+});
+
+test("a real runner persists structured quota refusal as retryable=false with only the bounded diagnostic receipt", async () => {
+  const { createDrama, createEpisode } = await import("../domain.ts"), { upsertProfile } = await import("./registry.ts");
+  const { createJob, getJobExecution, tick } = await import("../engine/runner.ts");
+  const { listProviderLeases } = await import("../engine/provider-account-lease.ts");
+  const drama = createDrama({ title: "private explicit quota refusal", enginePreferences: { automationMode: "codex" } });
+  const episode = createEpisode({ dramaId: drama.id, title: "private episode" });
+  const profile = upsertProfile({ id: "private-quota-text", label: "private", capability: "text", adapter: "codex-agent",
+    config: { model: "gpt-5.6-sol", codexExecutable: fixtureExecutable, accountConcurrencyKey: "private-quota-refusal", accountConcurrency: 1 } });
+  const made = createJob({ targetType: "episode", targetId: episode.id, capability: "text", profileId: profile.id, request: request() }); assert(made.ok);
+  const mock = sdk(async function* (n) { yield* start(n);
+    yield { type: "turn.failed", error: { message: RATE, code: "insufficient_quota",
+      headers: { authorization: "private-runner-auth-never-copy" }, request: { prompt: "private-runner-prompt-never-copy" } } } as ThreadEvent;
+  });
+  const result = await tick(); assert(result.did); assert.equal(result.jobId, made.job.id); assert.equal(result.status, "failed");
+  assert.equal(mock.calls(), 1);
+  const actual = getJobExecution(made.job.id)!;
+  assert.equal(actual.job.attempt, 1); assert.equal(actual.job.error?.retryable, false);
+  assert.equal(actual.job.error?.raw?.codexTextExecution.attempts[0]?.terminalCode, "QUOTA");
+  assert(!JSON.stringify(actual.job.error).includes("private-runner-auth-never-copy"));
+  assert(!JSON.stringify(actual.job.error).includes("private-runner-prompt-never-copy"));
   assert.equal(listProviderLeases().length, 0);
 });
