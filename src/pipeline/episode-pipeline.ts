@@ -12,7 +12,7 @@ import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDep
 import { measureBackground, measureSyncWork } from "../performance/metrics.ts";
 import { getAsset, getDrama, getEpisode, getShot, listShots, preferredKeyframeShotIds, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
-import { cancelQueuedJob, hasActiveJobExecution } from "../engine/runner.ts";
+import { cancelQueuedJob, hasActiveJobExecution, LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE } from "../engine/runner.ts";
 import { createJob, getJobExecution, reconcileOriginalCodexImageJob } from "../engine/runner.ts";
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
 import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resume-scope.ts";
@@ -7573,6 +7573,28 @@ export function resolveDirectorAdvice(episodeId: string, adviceId: string,
   return getEpisodePipeline(episodeId);
 }
 
+/** Display-only correction for one historical unsupported-asset diagnosis.
+ * Never use this row clone for scheduling, recovery or persistence. */
+function pipelineFailureView(row: PipelineRow): PipelineRow {
+  const stored = fromJson<{ code?: string; message?: string } | null>(row.error_json, null);
+  if (!row.active_job_id || stored?.code !== "CODEX_IMAGE_RETRY_SOURCE_CHANGED"
+    || stored.message !== LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE) return row;
+  const execution = getJobExecution(row.active_job_id), job = execution?.job, error = job?.error;
+  const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (!job || job.id !== row.active_job_id || job.status !== "failed" || job.targetType !== "asset-item"
+    || error?.code !== "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN" || error.retryable !== false
+    || error.recovery?.code !== "SOURCE_UNPROVEN" || error.recovery.automaticRetryAllowed !== false
+    || error.recovery.storedCode !== "CODEX_IMAGE_RETRY_SOURCE_CHANGED" || error.recovery.upstreamCode !== "HTTP_429"
+    || owner?.pipelineId !== (row.parent_pipeline_id ?? row.id) || owner.runId !== row.run_id
+    || owner.shotNodeId !== (row.scope_shot_id ? row.id : undefined)) return row;
+  const state = pipelineState(row);
+  const failures = Object.fromEntries(Object.entries(state.assetPreparationFailures ?? {}).map(([id, failure]) => [id,
+    failure.jobId === job.id && failure.code === stored.code && failure.message === stored.message
+      ? { ...failure, code: error.code, message: error.message, retryable: false } : failure]));
+  return { ...row, error_json: toJson(error), message: error.message,
+    state_json: toJson({ ...state, assetPreparationFailures: failures }) };
+}
+
 export function getEpisodePipeline(episodeId: string, summary = false) {
   const row = rowForEpisode(episodeId);
   if (!row) return null;
@@ -7606,6 +7628,7 @@ export function getEpisodePipeline(episodeId: string, summary = false) {
   const reportedProgress = legacyVideoCompletion
     ? progressFor("generate-videos", videos, shots.length)
     : row.progress;
+  const displayRow = pipelineFailureView(row);
   return {
     view: summary ? "summary" : "detail",
     countsBasis: summary ? "registered-selections-not-qc" : "fresh-qc",
@@ -7624,19 +7647,22 @@ export function getEpisodePipeline(episodeId: string, summary = false) {
       ? allVideosReady
         ? `已确认 ${videos}/${shots.length} 个分镜均有优选视频；继续后进入安全总装与字幕成片`
         : `历史流水线记录与当前素材不一致：仅找到 ${videos}/${shots.length} 个优选视频；继续后会先补齐缺失视频，不会直接进入总装`
-      : row.message,
-    error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
-    messageInfo:checkpointMessageInfo(row),
+      : displayRow.message,
+    error: fromJson<{ code: string; message: string } | null>(displayRow.error_json, null),
+    messageInfo:checkpointMessageInfo(displayRow),
     activeJobId: row.active_job_id ?? (activeChildren.length === 1 ? activeChildren[0].active_job_id : null),
-    shotCheckpoints: children.map((child) => ({ id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)?.code ?? "",
-      status: child.status, stage: child.stage, stageLabel: STAGE_LABELS[child.stage], activeJobId: child.active_job_id,
-      ...checkpointMessageFields(child), progress: child.progress, updatedAt: child.updated_at,
-      error: fromJson<{ code: string; message: string } | null>(child.error_json, null),
-      dependencyWait: pipelineState(child).dependencyWait ?? null,
-      identityDecisionPending: fromJson<{code?:string}>(child.error_json,{}).code==="ASSET_DISCOVERY_DECISION"
-        || pipelineState(child).independentAssetPreparation?.suspended.error.code==="ASSET_DISCOVERY_DECISION",
-      recoveryIssues: Object.values(pipelineState(child).recoveryIssues ?? {}).filter((issue) => issue.status !== "resolved"),
-    })),
+    shotCheckpoints: children.map((child) => {
+      const display = pipelineFailureView(child);
+      return { id: child.id, shotId: child.scope_shot_id!, shotCode: getShot(child.scope_shot_id!)?.code ?? "",
+        status: child.status, stage: child.stage, stageLabel: STAGE_LABELS[child.stage], activeJobId: child.active_job_id,
+        ...checkpointMessageFields(display), progress: child.progress, updatedAt: child.updated_at,
+        error: fromJson<{ code: string; message: string } | null>(display.error_json, null),
+        dependencyWait: pipelineState(child).dependencyWait ?? null,
+        identityDecisionPending: fromJson<{code?:string}>(child.error_json,{}).code==="ASSET_DISCOVERY_DECISION"
+          || pipelineState(child).independentAssetPreparation?.suspended.error.code==="ASSET_DISCOVERY_DECISION",
+        recoveryIssues: Object.values(pipelineState(child).recoveryIssues ?? {}).filter((issue) => issue.status !== "resolved"),
+      };
+    }),
     skippedTasks: Object.values(state.skippedTasks ?? {}).sort((a, b) => a.skippedAt.localeCompare(b.skippedAt)),
     keyframeBlocks,
     propContinuityBlocks: Object.values(state.propContinuityBlocks ?? {}).sort((a, b) => a.shotCode.localeCompare(b.shotCode)),
@@ -7778,6 +7804,7 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
     const episode = getEpisode(row.episode_id);
     const drama = episode ? getDrama(episode.dramaId) : undefined;
     const state = pipelineState(row);
+    const displayRow = pipelineFailureView(row);
     const lane = pipelineLaneForStage(row.stage);
     const validShotIds = new Set(state.shotSchedulerVersion && SHOT_WORK_STAGES.has(row.stage)
       ? listShots(row.episode_id).map(shot => shot.id) : []);
@@ -7792,8 +7819,9 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
     const selectedKeyframeShots = waitingAtEpisodeGate && children.some(child => child.status === "paused"
       && child.stage === "keyframe-review" && !child.active_job_id) ? preferredKeyframeShotIds(row.episode_id) : new Set<string>();
     const checkpoints = children.map(child => {
-      const messages = checkpointMessageFields({ ...child, status: row.status === "paused" ? "paused" : child.status });
-      const error = fromJson<{ code: string; message: string } | null>(child.error_json, null);
+      const display = pipelineFailureView(child);
+      const messages = checkpointMessageFields({ ...display, status: row.status === "paused" ? "paused" : child.status });
+      const error = fromJson<{ code: string; message: string } | null>(display.error_json, null);
       const keyframeGateWaiting = waitingAtEpisodeGate && child.status === "paused" && child.stage === "keyframe-review"
         && !child.active_job_id && !error && selectedKeyframeShots.has(child.scope_shot_id!)
         && !messages.messageInfo.blockers.some(blocker => blocker.mode === "manual");
@@ -7828,11 +7856,11 @@ export function getPipelineExecutionSnapshot(dramaId?: string): {
       lane,
       laneLabel: PIPELINE_LANE_LABELS[lane],
       progress: row.progress,
-      ...checkpointMessageFields(row),
+      ...checkpointMessageFields(displayRow),
       activeJobId: row.active_job_id,
       retryCount,
       skippedCount: Object.keys(state.skippedTasks ?? {}).length,
-      error: fromJson<{ code: string; message: string } | null>(row.error_json, null),
+      error: fromJson<{ code: string; message: string } | null>(displayRow.error_json, null),
       updatedAt: row.updated_at,
       checkpoints,
     };

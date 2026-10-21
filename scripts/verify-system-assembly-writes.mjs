@@ -484,6 +484,9 @@ if (arg("--child")) {
       for (const value of ["-19", "-18", "-17", "-16"]) await c.page.locator('.assembly-recap-bgm input[type="range"]').fill(value);
       assert.equal(c.caseCommands.length, 1); await c.release("patch");
       await c.wait(async () => (await c.read("/recaps")).bgmVolumeDb === -16, "Coalesced latest volume persisted");
+      // The independent GET can see the commit before route.fetch() has
+      // delivered and recorded the second real PATCH response.
+      await c.wait(async () => c.caseCommands.length >= 2, "Second real coalesced PATCH response recorded");
       assert.equal(c.caseCommands.length, 2); assert.equal(await bgm.isChecked(), true);
     });
     await runCase("recap-failure-leave", async c => {

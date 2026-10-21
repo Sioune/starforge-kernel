@@ -13,11 +13,19 @@ export function nativeImageRetryPresentation(job: Pick<Job, "capability" | "stat
   };
   const waiting = job.status === "queued" && code === "CODEX_IMAGE_RATE_LIMITED";
   const exhausted = job.status === "failed" && code === "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED";
-  if (!waiting && !exhausted) return null;
+  const sourceUnproven = job.status === "failed" && job.error?.retryable === false
+    && job.error.recovery?.code === "SOURCE_UNPROVEN" && job.error.recovery.automaticRetryAllowed === false;
+  if (!waiting && !exhausted && !sourceUnproven) return null;
   const rateLimit = job.error?.rateLimit;
   const counts = rateLimit && Number.isSafeInteger(rateLimit.attempts) && rateLimit.attempts >= 0
     && Number.isSafeInteger(rateLimit.maxAttempts) && rateLimit.maxAttempts > 0
     ? `（${rateLimit.attempts}/${rateLimit.maxAttempts}）` : "";
+  if (sourceUnproven) return {
+    label: "原任务需核对",
+    message: `${code === "CODEX_IMAGE_RATE_LIMITED" || exhausted || job.error?.recovery?.upstreamCode === "HTTP_429"
+      ? "原生图请求返回 HTTP 429。" : "原生图调用的原错误已保留。"}${exhausted ? `原执行次数已到上限${counts}。` : ""}此任务未保存可核验的原始来源记录，原任务和回执已保留；未再次提交生图。`,
+    waiting: false,
+  };
   if (exhausted) return {
     label: "限流重试已到上限",
     message: `限流重试次数已到上限${counts}，需要人工核对；不会继续自动重试。`,

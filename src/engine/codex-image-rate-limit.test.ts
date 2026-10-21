@@ -19,13 +19,16 @@ const { db, all, get, run, toJson, newId, nowIso } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset, getShot, updateShot } = await import("../domain.ts");
 const { upsertProfile } = await import("../providers/registry.ts");
 const { getAdapter, listAdapters } = await import("../providers/adapters/index.ts");
-const { createJob, getJob, tick, retryRateLimitedCodexImageJob, prioritizeQueuedJob, cancelQueuedJob } = await import("./runner.ts");
+const { createJob, getJob, getJobExecution, tick, retryRateLimitedCodexImageJob, prioritizeQueuedJob, cancelQueuedJob,
+  LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE } = await import("./runner.ts");
 const { listProviderLeases } = await import("./provider-account-lease.ts");
 const { runCodexImageAgent } = await import("../providers/adapters/codex-image-agent.ts");
 const { startEpisodePipeline, getEpisodePipeline, keyframeInputSignature, tickEpisodePipelines } = await import("../pipeline/episode-pipeline.ts");
 const { withJobBusinessOwner } = await import("./job-business-owner.ts");
+const { createAssetItem, approveAssetDesignBrief, getAssetItem } = await import("../assets/asset-items.ts");
 const { manualKeyframeQcContext, dispatchManualKeyframeQc, manualKeyframeQcDispatchSnapshot } = await import("../pipeline/manual-keyframe-qc.ts");
 const { getKeyframeImageQc } = await import("../shots/keyframe-image-qc.ts");
+const { nativeImageRetryPresentation } = await import("../../web/src/native-image-retry.ts");
 
 const originals = listAdapters().map(adapter => ({ adapter, run: adapter.run, submit: adapter.submit, poll: adapter.poll }));
 const originalStart = Codex.prototype.startThread, originalResume = Codex.prototype.resumeThread, originalFetch = globalThis.fetch;
@@ -72,6 +75,7 @@ function due(jobId: string) {
   run("UPDATE jobs SET error_json=? WHERE id=?", toJson(error), jobId);
 }
 const imageTick = () => tick(undefined, "codex-keyframe-image", { originalImageThreadProbe: probe });
+const assetTick = () => tick(undefined, "codex-asset-image", { originalImageThreadProbe: probe });
 
 beforeEach(() => {
   nativeCalls = []; textCalls = []; qcCalls = 0; outcomes.clear(); nativeOwners.clear(); probeHook = undefined;
@@ -171,7 +175,7 @@ function fixture() {
     assert(result.ok); return result.job.id;
   }
   const id = queue();
-  return { group, image, text, other, drama, episode, shot, id, queue, parent, pipeline, beforePipeline };
+  return { group, image, text, other, review, drama, episode, shot, id, queue, parent, pipeline, beforePipeline };
 }
 
 /** The ordinary automated checkpoint has its own paid ledger. It deliberately
@@ -207,6 +211,235 @@ function automaticFixture() {
   assert.equal(all("SELECT id FROM assets WHERE shot_id=? AND selected=1 AND kind IN ('image','video')", f.shot.id).length, 0);
   return { ...f, id, childId, owner, round, signature, checkpoint, beforeCheckpoint: checkpoint(), beforeParent: f.pipeline() };
 }
+
+async function assetFixture(parentOwner = false) {
+  const f = automaticFixture(); assert(cancelQueuedJob(f.id).ok);
+  const item = createAssetItem({ dramaId: f.drama.id, kind: "visual-system", itemType: "style-master", entityCode: `STYLE${++serial}`,
+    entityName: "私有视觉母版", title: "私有已批准设定", prompt: "私有素色母版", aspectRatio: "1:1" });
+  assert(approveAssetDesignBrief(item.id, { prompt: item.prompt, negativePrompt: "无人物", profileLabel: f.text.label }, { approvedBy: "episode-automation" }));
+  const owner = { pipelineId: f.parent.id, runId: f.parent.runId, ...(!parentOwner ? { shotNodeId: f.childId } : {}) };
+  run("UPDATE episode_pipelines SET stage='prepare-assets' WHERE id=?", f.parent.id);
+  const state = { ...JSON.parse(f.checkpoint()!.state_json), activeAction: "asset-image", activeTargetId: item.id,
+    privateBudget: { content: 2, paid: 3, limit: 8 } };
+  run("UPDATE episode_shot_pipelines SET stage='prepare-assets',active_job_id=NULL,state_json=? WHERE id=?", toJson(state), f.childId);
+  const { api } = await import("../api.ts");
+  const response = await withJobBusinessOwner(owner, () => api.request(`/asset-items/${item.id}/generate`, {
+    method: "POST", headers: { "content-type": "application/json" }, body: toJson({ profileId: f.image.id, autoApprove: false }),
+  }));
+  assert.equal(response.status, 202); const made = await response.json() as { job: { id: string } };
+  const id = made.job.id;
+  run("UPDATE episode_shot_pipelines SET active_job_id=? WHERE id=?", id, f.childId);
+  if (parentOwner) run("UPDATE episode_pipelines SET active_job_id=? WHERE id=?", id, f.parent.id);
+  return { ...f, id, item, api, beforeAssetCheckpoint: f.checkpoint(), beforeAssetParent: f.pipeline() };
+}
+
+test("真实资产API/自动owner首次纯429保留原分类，缺来源证明独立阻断且GET/再次tick零重投", async () => {
+  const f = await assetFixture();
+  const original = get("SELECT input_json,profile_snapshot_json,created_at,cost_micros FROM jobs WHERE id=?", f.id);
+  const total = all("SELECT id FROM jobs").length;
+  await assetTick(); const failed = getJob(f.id)!;
+  assert.equal(failed.status, "failed"); assert.equal(failed.attempt, 1);
+  assert.equal(failed.error?.code, "CODEX_IMAGE_RATE_LIMITED"); assert.match(failed.error!.message, /429/u);
+  assert.equal(failed.error?.retryable, false);
+  assert.deepEqual(failed.error?.recovery, { code: "SOURCE_UNPROVEN", automaticRetryAllowed: false });
+  assert.equal(failed.error?.rateLimit, undefined, "No cooldown/dispatch permit may be invented");
+  assert.equal(receipts(f.id).length, 1); assert.equal(receipts(f.id)[0]!.runtime_key, null, "Bundled runtime is not a source change");
+  assert.equal(receipts(f.id)[0]!.tool_started, 0); assert.equal(receipts(f.id)[0]!.output_json, null);
+  assert.equal(callsFor(f.id).length, 1); assert.equal(assets(f.id).length, 0);
+  assert.equal(getAssetItem(f.item.id)?.status, "draft");
+  assert.equal(JSON.parse(getAssetItem(f.item.id)!.specJson).assetPreparationWorkflow.status, "brief-approved");
+  const row = get("SELECT * FROM jobs WHERE id=?", f.id), priorReceipts = receipts(f.id);
+  for (let i = 0; i < 3; i++) {
+    const response = await f.api.request(`/jobs/${f.id}`); assert.equal(response.status, 200);
+    const data = await response.json() as { job: { error: { code: string; recovery: unknown }; status: string } };
+    assert.equal(data.job.status, "failed"); assert.equal(data.job.error.code, "CODEX_IMAGE_RATE_LIMITED");
+    assert.deepEqual(data.job.error.recovery, failed.error!.recovery); assert.equal((await assetTick()).did, false);
+  }
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.id), row); assert.deepEqual(receipts(f.id), priorReceipts);
+  assert.deepEqual(get("SELECT input_json,profile_snapshot_json,created_at,cost_micros FROM jobs WHERE id=?", f.id), original);
+  assert.equal(all("SELECT id FROM jobs").length, total); assert.equal(callsFor(f.id).length, 1);
+  assert.deepEqual(f.checkpoint(), f.beforeAssetCheckpoint); assert.deepEqual(f.pipeline(), f.beforeAssetParent);
+  assert.equal(JSON.stringify(failed.error).includes("SOURCE_CHANGED"), false);
+});
+
+for (const drift of ["profile-model", "owner-pause"] as const) test(`资产来源有明确${drift}变化仍保留SOURCE_CHANGED，不伪装成缺记录`, async () => {
+  const f = await assetFixture();
+  probeHook = () => {
+    if (drift === "profile-model") upsertProfile({ ...f.image, config: { ...f.image.config, model: "other-model" } });
+    else run("UPDATE episode_pipelines SET status='paused' WHERE id=?", f.parent.id);
+  };
+  await assetTick(); assert.equal(getJob(f.id)?.status, "failed");
+  assert.equal(getJob(f.id)?.error?.code, "CODEX_IMAGE_RETRY_SOURCE_CHANGED");
+  assert.equal(getJob(f.id)?.error?.recovery, undefined); assert.equal(callsFor(f.id).length, 1);
+  assert.equal(receipts(f.id).length, 1); assert.equal(assets(f.id).length, 0);
+});
+
+for (const native of ["unknown", "tool", "upper-bound"] as const) test(`旧资产${native}回执缺来源证明时仅拒绝，保留原错误/全部回执和预算`, async () => {
+  const f = await assetFixture(); await assetTick();
+  if (native === "tool") {
+    run("UPDATE codex_image_receipts SET tool_started=1 WHERE job_id=?", f.id);
+    run("UPDATE jobs SET error_json=? WHERE id=?", toJson({ code: "CODEX_IMAGE_RECOVERY_PENDING", message: "原工具已开始，产物尚未确定", retryable: false }), f.id);
+  } else if (native === "unknown") {
+    run("UPDATE codex_image_receipts SET turn_status=NULL,execution_error=NULL,last_stream_error=NULL,probe_at=NULL WHERE job_id=?", f.id);
+    run("UPDATE jobs SET error_json=? WHERE id=?", toJson({ code: "CODEX_IMAGE_ORIGINAL_INTERRUPTED", message: "原执行终态未知", retryable: false }), f.id);
+  } else {
+    const receipt = receipts(f.id)[0]!;
+    for (const attempt of [2, 3]) {
+      const copy: Record<string, unknown> = { ...receipt, attempt, thread_id: `private-past-asset-${attempt}` };
+      const keys = Object.keys(copy); run(`INSERT INTO codex_image_receipts(${keys.join(",")}) VALUES(${keys.map(() => "?").join(",")})`, ...keys.map(key => copy[key]));
+    }
+    run("UPDATE jobs SET attempt=3,error_json=? WHERE id=?", toJson({ code: "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED", message: "原生图429已到3次上限", retryable: false,
+      rateLimit: { receiptAttempt: 3, attempts: 3, maxAttempts: 3, model: MODEL, nextCheckAt: "1970-01-01T00:00:00.000Z" } }), f.id);
+  }
+  const before = get("SELECT * FROM jobs WHERE id=?", f.id), beforeReceipts = receipts(f.id), beforeParent = f.pipeline(), beforeChild = f.checkpoint();
+  const result = await retryRateLimitedCodexImageJob(f.id, { probe: async () => assert.fail("No source authority: do not inspect/replay any thread") });
+  assert.equal(result.status, "blocked"); assert.equal(result.code, "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN");
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.id), before); assert.deepEqual(receipts(f.id), beforeReceipts);
+  assert.deepEqual(f.pipeline(), beforeParent); assert.deepEqual(f.checkpoint(), beforeChild);
+  assert.equal(callsFor(f.id).length, 1); assert.equal(assets(f.id).length, 0); assert.equal((await assetTick()).did, false);
+});
+
+function databaseContents() {
+  return Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+    .all().map(table => [table.name, db.prepare(`SELECT * FROM "${String(table.name).replaceAll('"', '""')}"`).all()
+      .map(row => JSON.stringify(row)).sort()]));
+}
+
+async function legacyAssetFixture() {
+  const f = await assetFixture(); await assetTick();
+  const error = { code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message: LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE, retryable: true };
+  run("UPDATE jobs SET error_json=? WHERE id=?", toJson(error), f.id);
+  const state = JSON.parse(f.checkpoint()!.state_json);
+  run("UPDATE episode_shot_pipelines SET status='attention',message=?,error_json=?,state_json=? WHERE id=?",
+    error.message, toJson(error), toJson({ ...state, assetPreparationFailures: { [f.item.id]: {
+      ...error, jobId: f.id, failedAt: nowIso(), inputVersion: "original-private-input", attempts: 3,
+    } } }), f.childId);
+  run("UPDATE episode_pipelines SET status='attention',message='私有父汇总：原资产需要处理' WHERE id=?", f.parent.id);
+  return f;
+}
+
+test("旧Uq形状的任务/分镜/任务中心GET纯投影真实429，原全表/预算/attention/回执不变且不获重投许可", async () => {
+  const f = await legacyAssetFixture();
+  assert.equal(receipts(f.id)[0]!.runtime_key, null);
+  const before = databaseContents(), changes = db.prepare("SELECT total_changes() n").get()!.n;
+  probeHook = () => assert.fail("GET display cannot probe a native thread");
+  const jobResponse = await f.api.request(`/jobs/${f.id}`); assert.equal(jobResponse.status, 200);
+  const { job } = await jobResponse.json() as { job: NonNullable<ReturnType<typeof getJob>> };
+  assert.equal(job.status, "failed"); assert.equal(job.error?.code, "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN");
+  assert.equal(job.error?.retryable, false); assert.match(job.error!.message, /HTTP 429/u);
+  assert.doesNotMatch(job.error!.message, /限流|输入.*改变/u);
+  assert.deepEqual(job.error?.recovery, { code: "SOURCE_UNPROVEN", automaticRetryAllowed: false,
+    upstreamCode: "HTTP_429", storedCode: "CODEX_IMAGE_RETRY_SOURCE_CHANGED" });
+  assert.equal(getJobExecution(f.id)?.job.error?.code, "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN", "Internal consumers receive a blocked, never RATE_LIMITED, diagnosis");
+  for (const path of [`/episodes/${f.episode.id}/pipeline?view=summary`, `/episodes/${f.episode.id}/pipeline`, `/pipeline-feed?dramaId=${f.drama.id}`]) {
+    const response = await f.api.request(path); assert.equal(response.status, 200);
+    const body = await response.json() as { pipeline?: { shotCheckpoints: Array<Record<string, unknown>> };
+      pipelines?: Array<{ id: string; checkpoints: Array<Record<string, unknown>> }> };
+    const child = body.pipeline?.shotCheckpoints.find(row => row.id === f.childId)
+      ?? body.pipelines?.find(row => row.id === f.parent.id)?.checkpoints.find(row => row.id === f.childId);
+    assert(child, path); assert.equal(child.status, "attention");
+    assert.equal((child.error as { code: string }).code, "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN");
+    assert.match(String(child.message), /HTTP 429/u);
+    const info = child.messageInfo as { blockers: Array<{ message: string; mode: string }> };
+    assert(info.blockers.length >= 2); assert(info.blockers.every(blocker => blocker.mode === "manual"));
+    assert(info.blockers.every(blocker => blocker.message.includes("HTTP 429")));
+    assert.equal(JSON.stringify(child).includes(LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE), false);
+  }
+  assert.deepEqual(databaseContents(), before); assert.equal(db.prepare("SELECT total_changes() n").get()!.n, changes);
+  assert.equal((await assetTick()).did, false); assert.equal(callsFor(f.id).length, 1); assert.equal(assets(f.id).length, 0);
+  const blocked = await retryRateLimitedCodexImageJob(f.id, { probe: async () => assert.fail("Projected diagnosis is not replay authority") });
+  assert.equal(blocked.code, "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN");
+  assert.deepEqual(databaseContents(), before);
+});
+
+for (const invalid of ["reference", "input", "model", "unobserved", "tool", "completed", "output", "terminal-auth", "terminal-unknown", "attempt", "real-source-change"] as const) {
+  test(`旧误报GET诊断在${invalid}证据不完整/不匹配时保持原样，不扫描文件/线程或猜429`, async () => {
+    const f = await legacyAssetFixture();
+    if (invalid === "reference") run("UPDATE jobs SET input_json=json_set(input_json,'$.referenceImages',json('[\"unread-private-reference.png\"]')) WHERE id=?", f.id);
+    if (invalid === "input") run("UPDATE codex_image_receipts SET input_key='another-input' WHERE job_id=?", f.id);
+    if (invalid === "model") run("UPDATE codex_image_receipts SET requested_model='another-model' WHERE job_id=?", f.id);
+    if (invalid === "unobserved") run("UPDATE codex_image_receipts SET probe_at=NULL WHERE job_id=?", f.id);
+    if (invalid === "tool") run("UPDATE codex_image_receipts SET tool_started=1 WHERE job_id=?", f.id);
+    if (invalid === "completed") run("UPDATE codex_image_receipts SET turn_completed=1 WHERE job_id=?", f.id);
+    if (invalid === "output") run("UPDATE codex_image_receipts SET output_json='{}' WHERE job_id=?", f.id);
+    if (invalid === "terminal-auth") run("UPDATE codex_image_receipts SET terminal_error='401 Unauthorized after reconnect 429' WHERE job_id=?", f.id);
+    if (invalid === "terminal-unknown") run("UPDATE codex_image_receipts SET terminal_error='unknown final error' WHERE job_id=?", f.id);
+    if (invalid === "attempt") run("UPDATE jobs SET attempt=2 WHERE id=?", f.id);
+    if (invalid === "real-source-change") run("UPDATE jobs SET error_json=json_set(error_json,'$.message','实际优选已经改变；未重新提交') WHERE id=?", f.id);
+    const before = databaseContents(), changes = db.prepare("SELECT total_changes() n").get()!.n;
+    probeHook = () => assert.fail("Stored diagnosis may not inspect the native process");
+    const response = await f.api.request(`/jobs/${f.id}`); assert.equal(response.status, 200);
+    const body = await response.json() as { job: NonNullable<ReturnType<typeof getJob>> };
+    assert.equal(body.job.error?.code, "CODEX_IMAGE_RETRY_SOURCE_CHANGED"); assert.equal(body.job.error?.recovery, undefined);
+    const view = getEpisodePipeline(f.episode.id, true)!;
+    assert.equal(view.shotCheckpoints.find(row => row.id === f.childId)?.error?.code, "CODEX_IMAGE_RETRY_SOURCE_CHANGED");
+    assert.deepEqual(databaseContents(), before); assert.equal(db.prepare("SELECT total_changes() n").get()!.n, changes);
+    assert.equal(callsFor(f.id).length, 1);
+  });
+}
+
+test("只修正与原job及owner精确绑定的检查点，别的activejob/旧run仍保留原记录", async () => {
+  const f = await legacyAssetFixture();
+  for (const mismatch of ["active-job", "owner-run"] as const) {
+    if (mismatch === "active-job") run("UPDATE episode_shot_pipelines SET active_job_id=? WHERE id=?", f.id + "-not-current", f.childId);
+    else run("UPDATE episode_shot_pipelines SET active_job_id=?,run_id='different-run' WHERE id=?", f.id, f.childId);
+    const before = databaseContents();
+    assert.equal(getJob(f.id)?.error?.code, "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN");
+    const child = getEpisodePipeline(f.episode.id, true)?.shotCheckpoints.find(row => row.id === f.childId);
+    if (mismatch === "active-job") assert.equal(child?.error?.code, "CODEX_IMAGE_RETRY_SOURCE_CHANGED");
+    else assert.equal(child, undefined, "A checkpoint from another run is not part of the current view");
+    assert.deepEqual(databaseContents(), before);
+  }
+});
+
+test("父级自身activejob精确绑定才投影旧429，原父子所有行保持不变", async () => {
+  const f = await assetFixture(true); await assetTick();
+  const error = { code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message: LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE, retryable: true };
+  run("UPDATE jobs SET error_json=? WHERE id=?", toJson(error), f.id);
+  run("UPDATE episode_pipelines SET status='attention',message=?,error_json=? WHERE id=?", error.message, toJson(error), f.parent.id);
+  const before = databaseContents(), changes = db.prepare("SELECT total_changes() n").get()!.n;
+  for (const path of [`/episodes/${f.episode.id}/pipeline?view=summary`, `/pipeline-feed?dramaId=${f.drama.id}`]) {
+    const response = await f.api.request(path); assert.equal(response.status, 200);
+    const body = await response.json() as { pipeline?: { error: { code: string }; message: string };
+      pipelines?: Array<{ id: string; error: { code: string }; message: string }> };
+    const parent = body.pipeline ?? body.pipelines?.find(row => row.id === f.parent.id);
+    assert.equal(parent?.error.code, "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN"); assert.match(parent!.message, /HTTP 429/u);
+  }
+  assert.deepEqual(databaseContents(), before); assert.equal(db.prepare("SELECT total_changes() n").get()!.n, changes);
+  assert.equal(callsFor(f.id).length, 1);
+});
+
+test("旧资产queued限流许可缺来源证明时保留原429/计数但转failed，不执行第二次native", async () => {
+  const f = await assetFixture(); await assetTick();
+  const input = get("SELECT input_json,profile_snapshot_json,cost_micros FROM jobs WHERE id=?", f.id);
+  const originalError = { code: "CODEX_IMAGE_RATE_LIMITED", message: "原调用返回 HTTP 429", retryable: true,
+    rateLimit: { receiptAttempt: 1, attempts: 1, maxAttempts: 3, model: MODEL, nextCheckAt: "1970-01-01T00:00:00.000Z" } };
+  run("UPDATE jobs SET status='queued',error_json=?,finished_at=NULL WHERE id=?", toJson(originalError), f.id);
+  const beforeReceipts = receipts(f.id), beforeChild = f.checkpoint(), beforeParent = f.pipeline();
+  await assetTick(); const result = getJob(f.id)!;
+  assert.equal(result.status, "failed"); assert.equal(result.attempt, 2);
+  assert.equal(result.error?.code, originalError.code); assert.equal(result.error?.message, originalError.message);
+  assert.equal(result.error?.retryable, false); assert.deepEqual(result.error?.rateLimit, originalError.rateLimit);
+  assert.deepEqual(result.error?.recovery, { code: "SOURCE_UNPROVEN", automaticRetryAllowed: false });
+  assert.deepEqual(receipts(f.id), beforeReceipts); assert.equal(callsFor(f.id).length, 1);
+  assert.deepEqual(get("SELECT input_json,profile_snapshot_json,cost_micros FROM jobs WHERE id=?", f.id), input);
+  assert.deepEqual(f.checkpoint(), beforeChild); assert.deepEqual(f.pipeline(), beforeParent);
+  assert.equal((await assetTick()).did, false); assert.equal(assets(f.id).length, 0);
+});
+
+test("来源未证明展示不创造倒计时，不把UNKNOWN称429，并保留原3/3上限", () => {
+  const recovery = { code: "SOURCE_UNPROVEN" as const, automaticRetryAllowed: false as const };
+  const view = (code: string, extra = {}) => nativeImageRetryPresentation({ capability: "image", status: "failed",
+    error: { code, message: "原错误", retryable: false, recovery, ...extra } });
+  const rate = view("CODEX_IMAGE_RATE_LIMITED")!;
+  assert.equal(rate.label, "原任务需核对"); assert.equal(rate.waiting, false); assert.match(rate.message, /HTTP 429/u);
+  assert.doesNotMatch(rate.message, /限流|计划于|等待后端/u);
+  const unknown = view("CODEX_IMAGE_ORIGINAL_UNKNOWN")!; assert.doesNotMatch(unknown.message, /429/u);
+  assert.equal(unknown.waiting, false);
+  const exhausted = view("CODEX_IMAGE_RATE_LIMIT_EXHAUSTED", { rateLimit: { receiptAttempt: 3, attempts: 3, maxAttempts: 3, model: MODEL, nextCheckAt: nowIso() } })!;
+  assert.match(exhausted.message, /3\/3/u); assert.equal(exhausted.waiting, false);
+  assert.equal(nativeImageRetryPresentation({ capability: "image", status: "failed", error: { code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message: "实际输入变更" } }), null);
+});
 
 function mutateAutomatic(f: ReturnType<typeof automaticFixture>, kind: string) {
   if (kind === "owner") {
@@ -442,7 +675,7 @@ function mutate(f: ReturnType<typeof fixture>, kind: string) {
   run("UPDATE jobs SET status='cancelled',finished_at=? WHERE id=?", nowIso(), f.id);
 }
 
-test("真实runner首次429释放lease并持久冷却；同账号跨text/image等待，置顶不绕过，其他账号继续；到期同job第2次成功并独立QC", async () => {
+test("真实429仅延后原job且置顶不绕过，同账号新text/image正常执行；到期原job第2次成功并独立QC", async () => {
   const f = fixture(); outcomes.set(f.id, ["rate-limit", "success"]);
   const original = get<{ input_json: string; profile_snapshot_json: string; created_at: string }>("SELECT input_json,profile_snapshot_json,created_at FROM jobs WHERE id=?", f.id)!;
   await imageTick();
@@ -454,21 +687,21 @@ test("真实runner首次429释放lease并持久冷却；同账号跨text/image�
   const firstReceipt = receipts(f.id)[0];
   assert(prioritizeQueuedJob(f.id, true).ok);
   const otherShot = createShot({ episodeId: f.episode.id, code: "SH005", title: "同账号排队", prompt: "空房" });
-  // This is ordinary automatic work. A separately authorized new manual image
-  // has its own regression and must not inherit an older job's account delay.
+  // An unrelated image shares the normal account lease, never this job's date.
   const automaticImage = createJob({ capability: "image", targetType: "shot", targetId: otherShot.id,
     profileId: f.image.id, request: { prompt: "私有普通自动生图", options: { taskRole: "keyframe-image" } } });
   assert(automaticImage.ok); const sameImage = automaticImage.job.id;
+  outcomes.set(sameImage, ["success"]);
   const queueText = (profile: ProviderProfile) => {
     const result = createJob({ capability: "text", profileId: profile.id, targetType: "episode", targetId: f.episode.id, request: { prompt: "私有普通文字任务" } });
     assert(result.ok); return result.job.id;
   };
   const sameText = queueText(f.text), otherText = queueText(f.other);
-  for (let i = 0; i < 3; i++) { assert.equal((await imageTick()).did, false); await tick(undefined, "codex-analysis"); }
-  assert.equal(getJob(sameText)?.status, "queued"); assert.equal(getJob(sameImage)?.status, "queued");
-  assert.equal(getJob(otherText)?.status, "succeeded"); assert.deepEqual(textCalls, [otherText]);
-  assert.equal(callsFor(f.id).length, 1); assert.equal(nativeCalls.length, 1); assert.equal(listProviderLeases().length, 0);
-  assert(cancelQueuedJob(sameText).ok); assert(cancelQueuedJob(sameImage).ok);
+  for (let i = 0; i < 3; i++) { await imageTick(); await tick(undefined, "codex-analysis"); }
+  assert.equal(getJob(sameText)?.status, "succeeded"); assert.equal(getJob(sameImage)?.status, "succeeded");
+  assert.equal(getJob(otherText)?.status, "succeeded"); assert.deepEqual(new Set(textCalls), new Set([sameText, otherText]));
+  assert.equal(getJob(f.id)?.status, "queued"); assert.equal(getJob(f.id)?.attempt, 1);
+  assert.equal(callsFor(f.id).length, 1); assert.equal(nativeCalls.length, 2); assert.equal(listProviderLeases().length, 0);
   due(f.id); await imageTick();
   assert.equal(getJob(f.id)?.status, "succeeded"); assert.equal(getJob(f.id)?.attempt, 2);
   assert.equal(callsFor(f.id).length, 2); assert.equal(new Set(callsFor(f.id).map(call => call.threadId)).size, 2);
@@ -482,6 +715,30 @@ test("真实runner首次429释放lease并持久冷却；同账号跨text/image�
   await until(() => manualKeyframeQcDispatchSnapshot().active.length === 0, "Independent QC completes");
   assert.equal(qcCalls, 1); assert.equal(getKeyframeImageQc(assets(f.id)[0].id)?.status, "passed");
   assert.equal(dispatchManualKeyframeQc().started, 0); assert.deepEqual(f.pipeline(), f.beforePipeline);
+});
+
+test("failed来源未证明的未来日期不挡同账号新资产/人工图和实际durable QC，原失败回执保持不变", async () => {
+  const f = await assetFixture(); await assetTick();
+  const error = getJob(f.id)!.error!;
+  run("UPDATE jobs SET error_json=? WHERE id=?", toJson({ ...error,
+    rateLimit: { receiptAttempt: 1, attempts: 1, maxAttempts: 3, model: MODEL, nextCheckAt: new Date(Date.now() + 120_000).toISOString() } }), f.id);
+  const before = get("SELECT * FROM jobs WHERE id=?", f.id), originalReceipts = receipts(f.id), parent = f.pipeline(), child = f.checkpoint();
+  const next = await f.api.request(`/asset-items/${f.item.id}/generate`, { method: "POST", headers: { "content-type": "application/json" },
+    body: toJson({ profileId: f.image.id, autoApprove: false }) });
+  assert.equal(next.status, 202); const nextAsset = (await next.json() as { job: { id: string } }).job.id;
+  outcomes.set(nextAsset, ["success"]);
+  await assetTick(); assert.equal(getJob(nextAsset)?.status, "succeeded"); assert.equal(callsFor(nextAsset).length, 1);
+  const manualShot = createShot({ episodeId: f.episode.id, code: "SH006", title: "新人工图", prompt: "私有空房",
+    keyframePrompt: f.shot.keyframePrompt, specJson: f.shot.specJson, keyframePanels: f.shot.keyframePanels });
+  upsertProfile({ ...f.review, config: { ...f.review.config, accountConcurrencyKey: f.group, accountConcurrency: 1 } });
+  const manual = f.queue(manualShot); outcomes.set(manual, ["success"]);
+  await imageTick(); assert.equal(getJob(manual)?.status, "succeeded"); assert.equal(callsFor(manual).length, 1);
+  assert.equal(dispatchManualKeyframeQc().started, 1);
+  await until(() => manualKeyframeQcDispatchSnapshot().active.length === 0, "Same-account QC enters durable adapter immediately");
+  assert.equal(qcCalls, 1); assert.equal(getKeyframeImageQc(assets(manual)[0]!.id)?.status, "passed");
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.id), before); assert.deepEqual(receipts(f.id), originalReceipts);
+  assert.deepEqual(f.pipeline(), parent); assert.deepEqual(f.checkpoint(), child);
+  assert.equal(callsFor(f.id).length, 1); assert.equal(listProviderLeases().length, 0);
 });
 
 test("连续3次纯429使用同job的3份原线程回执；60/120秒持久冷却，到上限终态不清计数或增内容轮次", async () => {

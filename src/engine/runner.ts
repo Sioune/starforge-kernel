@@ -35,13 +35,17 @@ import { tryAcquireProviderLease, releaseProviderLease, renewProviderLease, with
   recoverDeadProviderLeases, listProviderLeases, listProviderLeaseRequests, cancelProviderLeaseRequest, providerAccountKey, type ProviderLease } from "./provider-account-lease.ts";
 import { FairScheduler } from "./fair-scheduler.ts";
 import { recoverCodexImageOutput, inspectOriginalCodexImageState, codexImageUnsubmittedRetry, codexImageRateLimitRetry,
-  type CodexThreadProbe } from "./codex-image-receipt.ts";
+  storedCodexImageRateLimitDiagnostic, type CodexThreadProbe } from "./codex-image-receipt.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
 import { manualKeyframeRequestSignature, noteManualKeyframeQcReceiptInserted, type ManualKeyframeContinuationContext, type ManualKeyframeQcContext } from "../pipeline/manual-keyframe-request.ts";
 
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+type CodexImageRecoveryBlock = { code: "SOURCE_UNPROVEN"; automaticRetryAllowed: false;
+  upstreamCode?: "HTTP_429"; storedCode?: "CODEX_IMAGE_RETRY_SOURCE_CHANGED" };
+export const LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE = "该类资产请求没有完整的输入版本围栏，请按当前设定手动重新生成；未重新提交生图。";
+type JobFailure = AdapterError & { recovery?: CodexImageRecoveryBlock; rateLimit?: CodexImageRateLimitState };
 
 /**
  * 任务按用途进入独立的执行通道。每条 Codex 通道都会由适配器创建自己的 Thread，
@@ -145,7 +149,7 @@ export type PublicJob = {
   attempt: number;
   progress: number | null;
   output: SyncOutput | null;
-  error: { code: string; message: string; retryable?: boolean; raw?: { codexServiceTier?: "default"; codexTextExecution: {
+  error: { code: string; message: string; retryable?: boolean; recovery?: CodexImageRecoveryBlock; raw?: { codexServiceTier?: "default"; codexTextExecution: {
     version: 1; attemptCount: number; attempts: CodexTextAttempt[];
   } }; rateLimit?: {
     receiptAttempt: number; attempts: number; maxAttempts: number; model: string; nextCheckAt: string;
@@ -276,6 +280,19 @@ export function publicJob(row: JobRecord, context?: PublicJobListContext): Publi
         ? "video-prompt"
         : null
     : null;
+  const storedError = fromJson<PublicJob["error"]>(row.error_json, null);
+  // The old unsupported-target branch overwrote a positively recorded 429 with
+  // SOURCE_CHANGED. Correct only its display; the original row and every
+  // receipt remain untouched, and the projected error cannot authorize replay.
+  const error = row.status === "failed" && row.capability === "image" && row.target_type === "asset-item"
+    && profile?.adapter === "codex-image-agent" && !row.output_json && !row.remote_task_id
+    && storedError?.code === "CODEX_IMAGE_RETRY_SOURCE_CHANGED" && storedError.message === LEGACY_UNPROVEN_CODEX_ASSET_MESSAGE
+    && storedCodexImageRateLimitDiagnostic({ profile, jobId: row.id, jobAttempt: row.attempt }, request) === "HTTP_429"
+    ? { code: "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN", retryable: false,
+      message: "原生图请求返回 HTTP 429。此任务未保存可核验的原始来源记录，原任务和回执已保留；未再次提交生图。",
+      recovery: { code: "SOURCE_UNPROVEN" as const, automaticRetryAllowed: false as const,
+        upstreamCode: "HTTP_429" as const, storedCode: "CODEX_IMAGE_RETRY_SOURCE_CHANGED" as const } }
+    : storedError;
   return {
     id: row.id,
     dramaId: row.drama_id,
@@ -297,7 +314,7 @@ export function publicJob(row: JobRecord, context?: PublicJobListContext): Publi
     attempt: row.attempt,
     progress: row.progress,
     output: fromJson<SyncOutput | null>(row.output_json, null),
-    error: fromJson<PublicJob["error"]>(row.error_json, null),
+    error,
     costMicros: row.cost_micros,
     pinned: row.status === "queued" && row.priority > 0,
     prioritizedAt: row.prioritized_at,
@@ -799,15 +816,24 @@ function safeCodexTextFailureRaw(raw: unknown): NonNullable<PublicJob["error"]>[
     codexTextExecution: { version: 1, attemptCount: attempts.length, attempts } };
 }
 
-function failJob(job: JobRecord, failure: AdapterError): boolean;
+function failJob(job: JobRecord, failure: JobFailure): boolean;
 function failJob(job: JobRecord, code: string, message: string): boolean;
-function failJob(job: JobRecord, failure: string | AdapterError, detail?: string) {
+function failJob(job: JobRecord, failure: string | JobFailure, detail?: string) {
   const { code, message } = typeof failure === "string" ? { code: failure, message: detail! } : failure;
   const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
   const raw = typeof failure !== "string" && profile?.adapter === "codex-agent" && job.capability === "text"
     ? safeCodexTextFailureRaw(failure.raw) : undefined;
+  const recovery = typeof failure !== "string" && profile?.adapter === "codex-image-agent" && job.capability === "image"
+    && failure.recovery?.code === "SOURCE_UNPROVEN" && failure.recovery.automaticRetryAllowed === false
+    ? { code: "SOURCE_UNPROVEN" as const, automaticRetryAllowed: false as const } : undefined;
+  const rate = typeof failure !== "string" ? failure.rateLimit : undefined;
+  const rateLimit = recovery && rate && Number.isSafeInteger(rate.receiptAttempt) && rate.receiptAttempt > 0
+    && Number.isSafeInteger(rate.attempts) && rate.attempts > 0 && rate.attempts <= 3 && rate.maxAttempts === 3
+    && typeof rate.model === "string" && /^[\w.:/-]{1,200}$/u.test(rate.model) && Number.isFinite(Date.parse(rate.nextCheckAt))
+    ? { receiptAttempt: rate.receiptAttempt, attempts: rate.attempts, maxAttempts: rate.maxAttempts,
+      model: rate.model, nextCheckAt: rate.nextCheckAt } : undefined;
   const error = { code, message, ...(typeof failure !== "string" && typeof failure.retryable === "boolean"
-    ? { retryable: failure.retryable } : {}), ...(raw ? { raw } : {}) };
+    ? { retryable: failure.retryable } : {}), ...(raw ? { raw } : {}), ...(recovery ? { recovery } : {}), ...(rateLimit ? { rateLimit } : {}) };
   const now = nowIso();
   const changed = run(
     "UPDATE jobs SET status='failed', error_json=?, finished_at=? WHERE id=? AND status='running' AND attempt=?",
@@ -1032,43 +1058,49 @@ type RateLimitedError = { code: string; message: string; retryable: boolean; rat
 type EpisodePipelineModule = typeof import("../pipeline/episode-pipeline.ts");
 type CodexImageRateLimitProof = NonNullable<Awaited<ReturnType<typeof codexImageRateLimitRetry>>>;
 export type CodexImageRetryCheckpoint = { runId: string; checkpointId: string; checkpointUpdatedAt: string };
+type CodexImageSourceIssue = { code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED" | "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN"; message: string };
+const sourceUnproven = (): CodexImageRecoveryBlock => ({ code: "SOURCE_UNPROVEN", automaticRetryAllowed: false });
+const sourceChanged = (message: string): CodexImageSourceIssue => ({ code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED", message });
+const sourceMissing = (message: string): CodexImageSourceIssue => ({ code: "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN", message });
 
 /** A retry is still the user's original image request. Edits, a replacement
  * request or a different preferred image end that permission. No pipeline is
  * resumed here, and no new image job or image-round entry is created. */
-async function codexImageRetrySourceIssue(job: JobRecord, request: WorkerRequest): Promise<string | undefined> {
+async function codexImageRetrySourceIssue(job: JobRecord, request: WorkerRequest): Promise<CodexImageSourceIssue | undefined> {
   // Resolve the cyclic module before reading any mutable business facts.
   // All following source/newest/preference reads share one synchronous turn.
   const pipeline = job.target_type === "shot" ? await import("../pipeline/episode-pipeline.ts") : undefined;
   return codexImageRetrySourceIssueCurrent(job, request, pipeline);
 }
 
-function codexImageRetrySourceIssueCurrent(job: JobRecord, request: WorkerRequest, pipeline: EpisodePipelineModule | undefined): string | undefined {
+function codexImageRetrySourceIssueCurrent(job: JobRecord, request: WorkerRequest, pipeline: EpisodePipelineModule | undefined): CodexImageSourceIssue | undefined {
   const snapshot = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
   const profile = snapshot && getProfile(snapshot.id);
   if (!snapshot || !profile?.enabled || profile.adapter !== snapshot.adapter || profile.capability !== "image"
-    || !profileAllowedForMode(automationModeForDramaId(job.drama_id), "image", snapshot)) return "生成通道已停用或运行模式已改变";
+    || !profileAllowedForMode(automationModeForDramaId(job.drama_id), "image", snapshot)) return sourceChanged("生成通道已停用或运行模式已改变");
   if (["model", "codexExecutable"].some(key => String(profile.config[key] ?? "").trim() !== String(snapshot.config[key] ?? "").trim()))
-    return "生成组合的模型或运行时已改变";
+    return sourceChanged("生成组合的模型或运行时已改变");
   const newest = get<{ id: string }>(`SELECT id FROM jobs WHERE target_type=? AND target_id=? AND capability='image'
     ORDER BY created_at DESC,rowid DESC LIMIT 1`, job.target_type, job.target_id);
-  if (newest?.id !== job.id) return "已有更新的生图任务，旧任务不再自动提交";
-  if (job.target_type !== "shot") return "该类资产请求没有完整的输入版本围栏，请按当前设定手动重新生成";
+  if (newest?.id !== job.id) return sourceChanged("已有更新的生图任务，旧任务不再自动提交");
+  if (job.target_type !== "shot") return sourceMissing("该类请求缺少可核验的原始来源记录；保留原错误和回执，没有自动重新提交生图");
   const shot = getShot(job.target_id);
-  if (!shot) return "原分镜已被移除";
-  if (request.options?.pipelineOwner !== undefined && request.options.pipelineOwner !== null)
-    return pipeline!.automaticKeyframeRetrySourceIssue(job.id, shot.id, request);
+  if (!shot) return sourceChanged("原分镜已被移除");
+  if (request.options?.pipelineOwner !== undefined && request.options.pipelineOwner !== null) {
+    const issue = pipeline!.automaticKeyframeRetrySourceIssue(job.id, shot.id, request);
+    return issue ? sourceChanged(issue) : undefined;
+  }
   const manual = (request.options?.manualKeyframeQc ?? request.options?.manualKeyframeContinuation) as
     ManualKeyframeQcContext | ManualKeyframeContinuationContext | undefined;
-  if (!manual) return "原请求缺少完整的人工输入、优选与运行版本记录，请按当前输入重新生成";
+  if (!manual) return sourceMissing("原请求缺少完整的人工输入、优选与运行版本记录；没有自动重新提交生图");
   const saved = manual.sourceSignature;
-  if (typeof saved !== "string" || !saved) return "原请求没有可核验的分镜版本，请按当前输入重新生成";
-  if (pipeline!.keyframeInputSignature(shot) !== saved) return "分镜、提示词或参考资产已改变";
+  if (typeof saved !== "string" || !saved) return sourceMissing("原请求没有可核验的分镜版本；没有自动重新提交生图");
+  if (pipeline!.keyframeInputSignature(shot) !== saved) return sourceChanged("分镜、提示词或参考资产已改变");
   if (manual) {
     const selected = get<{ id: string }>("SELECT id FROM assets WHERE shot_id=? AND kind='image' AND selected=1", shot.id)?.id ?? null;
-    if (selected !== manual.preferredAssetId) return "人工优选图片已改变";
+    if (selected !== manual.preferredAssetId) return sourceChanged("人工优选图片已改变");
     if (manual.pipelineId && get<{ run_id: string }>("SELECT run_id FROM episode_pipelines WHERE id=?", manual.pipelineId)?.run_id !== manual.runId)
-      return "剧集已切换到新的运行轮次";
+      return sourceChanged("剧集已切换到新的运行轮次");
   }
   return undefined;
 }
@@ -1095,9 +1127,11 @@ async function queueCodexImageRateLimitRetry(job: JobRecord, ctx: AdapterContext
   if (!proof || ctx.signal.aborted || !sameRateLimitJob(job)) return { status: "blocked", jobId: job.id,
     code: "CODEX_IMAGE_RETRY_UNPROVEN", message: "未能核实原线程尚未调用工具；保留原任务，不重复生图。" };
   const issue = await codexImageRetrySourceIssue(job, request);
-  if (issue || ctx.signal.aborted || !sameRateLimitJob(job) || businessOwnerDisposition(job) !== "runnable")
+  if (ctx.signal.aborted || !sameRateLimitJob(job) || businessOwnerDisposition(job) !== "runnable")
     return { status: "blocked", jobId: job.id, code: "CODEX_IMAGE_RETRY_SOURCE_CHANGED",
-      message: `${issue ?? "原任务已暂停、取消或改变"}；未重新提交生图。` };
+      message: "原任务已暂停、取消或改变；未重新提交生图。" };
+  if (issue) return { status: "blocked", jobId: job.id, code: issue.code, message: `${issue.message}；未重新提交生图。`,
+    ...(issue.code === "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN" ? { recovery: sourceUnproven() } : {}) };
   return commitCodexImageRateLimitRetry(job, proof);
 }
 
@@ -1143,6 +1177,14 @@ export async function retryRateLimitedCodexImageJob(jobId: string, options: {
   const context: AdapterContext = { profile, jobId, jobAttempt: job.attempt, dataDir: projectAssetDir(job.drama_id),
     signal: new AbortController().signal, fetch: async () => { throw new Error("Retry proof cannot make network requests"); }, log: () => {} };
   let request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+  // Unsupported old asset requests cannot gain source authority from another
+  // thread read. This is a refusal only: retain the stored native failure and
+  // every receipt; do not initialize a retry permit or reclassify it as drift.
+  if (job.target_type !== "shot") {
+    const issue = codexImageRetrySourceIssueCurrent(job, request, undefined);
+    if (issue) return { status: "blocked", jobId, code: issue.code, message: issue.message,
+      ...(issue.code === "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN" ? { recovery: sourceUnproven() } : {}) };
+  }
   // Match the original worker's preparation exactly. An empty reference list
   // must not gain a packing manifest during recovery and change input_key.
   if (request.referenceImages?.length) {
@@ -1191,7 +1233,7 @@ export async function retryRateLimitedCodexImageJob(jobId: string, options: {
       pipeline.resumeEpisodeShotPipeline(shot.episodeId, shot.id, checkpoint);
       const issue = codexImageRetrySourceIssueCurrent(job, request, pipeline);
       result = issue || context.signal.aborted || !sameRateLimitJob(job) || businessOwnerDisposition(job) !== "runnable"
-        ? blocked("CODEX_IMAGE_RETRY_SOURCE_CHANGED", `${issue ?? "原任务已暂停、取消或改变"}；未重新提交生图。`)
+        ? blocked(issue?.code ?? "CODEX_IMAGE_RETRY_SOURCE_CHANGED", `${issue?.message ?? "原任务已暂停、取消或改变"}；未重新提交生图。`)
         : commitCodexImageRateLimitRetry(job, proof);
     }
     if (result.status !== "requeued") db.exec("ROLLBACK TO original_image_checkpoint_retry");
@@ -1207,41 +1249,23 @@ export async function retryRateLimitedCodexImageJob(jobId: string, options: {
   }
 }
 
-function codexAccountCooling(profile: ProviderProfile): boolean {
-  if (!["codex-agent", "codex-image-agent"].includes(profile.adapter)) return false;
-  const now = Date.now(), account = providerAccountKey(profile);
-  for (const row of admissionRows(`SELECT * FROM jobs WHERE
-    json_extract(CASE WHEN json_valid(error_json) THEN error_json ELSE '{}' END,'$.code')
-      IN ('CODEX_IMAGE_RATE_LIMITED','CODEX_IMAGE_RATE_LIMIT_EXHAUSTED')`)) {
-    const error = fromJson<Partial<RateLimitedError>>(row.error_json, {});
-    if (!error.rateLimit || Date.parse(error.rateLimit.nextCheckAt) <= now || !Number.isFinite(Date.parse(error.rateLimit.nextCheckAt))) continue;
-    const owner = fromJson<ProviderProfile | null>(row.profile_snapshot_json, null);
-    if (owner && providerAccountKey(owner) === account) return true;
-  }
-  return false;
-}
-
-/** Only a new, server-bound manual image bypasses an older account failure.
- * Its own later execution attempts keep the original receipt/cooldown fences. */
-function firstManualKeyframeImage(job: JobRecord): boolean {
-  if (job.capability !== "image" || job.target_type !== "shot" || job.attempt !== 0
-    || job.remote_task_id || job.error_json) return false;
-  if (fromJson<ProviderProfile | null>(job.profile_snapshot_json, null)?.adapter !== "codex-image-agent") return false;
-  const request = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
-  const receipt = request.options?.manualKeyframeQc as
-    (ManualKeyframeQcContext & { jobId?: string; requestSignature?: string }) | undefined;
-  return !!receipt && !request.options?.pipelineOwner && receipt.shotId === job.target_id && receipt.jobId === job.id
-    && typeof receipt.sourceSignature === "string" && !!receipt.sourceSignature
-    && typeof receipt.profileId === "string" && !!receipt.profileId
-    && typeof receipt.requestSignature === "string" && manualKeyframeRequestSignature(request) === receipt.requestSignature;
-}
-
-function waitsForCodexAccount(job: JobRecord, profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null)): boolean {
-  return !!profile && !firstManualKeyframeImage(job) && codexAccountCooling(profile);
+/** A retry date belongs to its original image job, never the whole account.
+ * Other requests and QC use the ordinary provider lease/concurrency rules. */
+function waitsForOriginalCodexImageRetry(job: JobRecord): boolean {
+  if (job.status !== "queued" || job.capability !== "image" || job.attempt < 1
+    || fromJson<ProviderProfile | null>(job.profile_snapshot_json, null)?.adapter !== "codex-image-agent") return false;
+  const error = fromJson<Partial<RateLimitedError> & { recovery?: CodexImageRecoveryBlock }>(job.error_json, {});
+  const permit = error.rateLimit;
+  if (error.code !== "CODEX_IMAGE_RATE_LIMITED" || error.recovery?.automaticRetryAllowed === false
+    || !permit || permit.receiptAttempt !== job.attempt || !Number.isSafeInteger(permit.attempts)
+    || permit.attempts < 1 || permit.attempts >= CODEX_IMAGE_RATE_LIMIT_MAX_ATTEMPTS
+    || permit.maxAttempts !== CODEX_IMAGE_RATE_LIMIT_MAX_ATTEMPTS) return false;
+  const until = Date.parse(permit.nextCheckAt);
+  return Number.isFinite(until) && until > Date.now();
 }
 
 export type CodexImageReconcileResult = { status: "recovered" | "requeued" | "pending" | "blocked" | "stale"; jobId: string;
-  code?: string; message?: string };
+  code?: string; message?: string; recovery?: CodexImageRecoveryBlock };
 /** Default is collection-only: no generation adapter or requeue. The running
  * pipeline may explicitly allow a proven pre-tool failure through a corrected
  * runtime, preserving the same job/model/input and its normal worker ownership. */
@@ -1360,7 +1384,7 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
     if (request.task_kind !== "job" || request.process_id !== process.pid) continue;
     const waitingJob = get<JobRecord>("SELECT * FROM jobs WHERE id=?", request.task_id);
     if (waitingJob && (!laneHasCapacity(workerLaneForJob(waitingJob))
-      || waitingJob.status === "queued" && waitsForCodexAccount(waitingJob))) cancelProviderLeaseRequest(request.task_id);
+      || waitsForOriginalCodexImageRetry(waitingJob))) cancelProviderLeaseRequest(request.task_id);
   }
   const leaseSequence = new Map(admissionLeaseRequests().map((request) => [request.task_id, request.sequence]));
   const reserveQueued = (): ReservedJob | undefined => {
@@ -1372,7 +1396,7 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
         return { id: job.id, group: needsLease ? providerAccountKey(profile!) : `lane:${workerLane}`,
           dramaId: job.drama_id, priority: job.priority ?? 0, prioritizedAt: job.prioritized_at,
           createdAt: job.created_at, leaseSequence: leaseSequence.get(job.id), job, profile, needsLease, workerLane };
-      }).filter(candidate => !waitsForCodexAccount(candidate.job, candidate.profile));
+      }).filter(candidate => !waitsForOriginalCodexImageRetry(candidate.job));
     // Compare ALL queued lanes within a shared account. Otherwise the first server timer
     // could refill its own lane every time and starve another drama's text/image work.
     for (const candidate of fairScheduler.heads(candidates)) {
@@ -1562,10 +1586,16 @@ export async function tick(
 
     if (startedNow) {
       if (!canSubmitForBusinessOwner(job)) return tickStatus(job);
-      if (profile.adapter === "codex-image-agent" && fromJson<{code?:string}>(job.error_json, {}).code === "CODEX_IMAGE_RATE_LIMITED"
-        && !await codexImageRateLimitSourceCurrent(ctx, request)) {
-        failJob(job, "CODEX_IMAGE_RETRY_SOURCE_CHANGED", "原任务的输入、优选或所属检查点已改变；已停止旧任务的重试。");
-        return tickStatus(job);
+      if (profile.adapter === "codex-image-agent" && fromJson<{code?:string}>(job.error_json, {}).code === "CODEX_IMAGE_RATE_LIMITED") {
+        const issue = await codexImageRetrySourceIssue(job, request);
+        if (issue || ctx.signal.aborted || !sameRateLimitJob(job) || businessOwnerDisposition(job) !== "runnable") {
+          if (issue?.code === "CODEX_IMAGE_RETRY_SOURCE_UNPROVEN" && !ctx.signal.aborted && sameRateLimitJob(job)
+            && businessOwnerDisposition(job) === "runnable") {
+            const original = fromJson<JobFailure>(job.error_json, { code: "CODEX_IMAGE_RATE_LIMITED", message: "" });
+            failJob(job, { ...original, retryable: false, recovery: sourceUnproven() });
+          } else failJob(job, "CODEX_IMAGE_RETRY_SOURCE_CHANGED", "原任务的输入、优选或所属检查点已改变；已停止旧任务的重试。");
+          return tickStatus(job);
+        }
       }
       if (adapter.execution === "sync" && adapter.run) {
         const result = await (lease ? withProviderLeaseContext(lease, () => adapter.run!(ctx, request)) : adapter.run(ctx, request));
@@ -1579,7 +1609,9 @@ export async function tick(
           && ["CODEX_IMAGE_RATE_LIMITED", "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED"].includes(result.error.code)) {
           const retry = await queueCodexImageRateLimitRetry(job, ctx, request, options.originalImageThreadProbe);
           if (retry.status !== "requeued" && retry.code !== "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED")
-            failJob(job, { ...result.error, code: retry.code ?? result.error.code, message: retry.message ?? result.error.message });
+            failJob(job, retry.recovery?.code === "SOURCE_UNPROVEN"
+              ? { ...result.error, retryable: false, recovery: sourceUnproven() }
+              : { ...result.error, code: retry.code ?? result.error.code, message: retry.message ?? result.error.message });
           return tickStatus(job, retry.message);
         }
         failJob(job, result.error);

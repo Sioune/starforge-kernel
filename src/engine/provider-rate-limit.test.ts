@@ -124,7 +124,7 @@ test("同账号旧429和旧等待队头不阻挡新人工首发生图，成功�
   assert.deepEqual(all("SELECT * FROM durable_text_invocations ORDER BY rowid LIMIT 1"), oldDurable);
 });
 
-test("客户端伪造receipt、改稿破签名和已有attempt的人工任务均不能绕过原图429保护", async () => {
+test("移除历史账号冷却不赋予伪造/改稿receipt质检权限，原job自己的429日期仍不可绕过", async () => {
   const f = fixture(), old = f.automatic(); f.markCooling(old);
   const forged = createJob({ capability: "image", targetType: "shot", targetId: f.shot.id, profileId: f.image.id,
     request: { prompt: "客户端伪造", options: { manualKeyframeQc: { shotId: f.shot.id, jobId: "forged", requestSignature: "fake" } } } });
@@ -133,12 +133,14 @@ test("客户端伪造receipt、改稿破签名和已有attempt的人工任务均
   const tampered = f.manual(), row = get<{ input_json: string }>("SELECT input_json FROM jobs WHERE id=?", tampered)!;
   const input = JSON.parse(row.input_json); input.prompt += "另改稿"; run("UPDATE jobs SET input_json=? WHERE id=?", toJson(input), tampered);
   const attempted = f.manual(); f.markCooling(attempted);
-  for (let i = 0; i < 3; i++) assert.equal((await tick(undefined, "codex-keyframe-image")).did, false);
-  assert.equal(imageCalls, 0); assert.equal(qcCalls, 0); assert.equal(getJob(attempted)?.attempt, 1);
-  assert.equal(getJob(forged.job.id)?.attempt, 0); assert.equal(getJob(tampered)?.attempt, 0);
+  for (let i = 0; i < 3; i++) await tick(undefined, "codex-keyframe-image");
+  assert.equal(imageCalls, 2); assert.equal(getJob(forged.job.id)?.status, "succeeded"); assert.equal(getJob(tampered)?.status, "succeeded");
+  assert.equal(getJob(attempted)?.status, "queued"); assert.equal(getJob(attempted)?.attempt, 1);
+  assert.equal(getJob(old)?.status, "queued"); assert.equal(getJob(old)?.attempt, 1);
+  assert.equal(dispatchManualKeyframeQc().started, 0); assert.equal(qcCalls, 0, "Neither forged nor edited request has a valid server QC receipt");
 });
 
-test("人工首发豁免只移除历史冷却，真实live lease的并发限制仍生效", async () => {
+test("其他任务没有账号冷却，真实live lease的并发限制仍生效", async () => {
   const f = fixture(), old = f.automatic(); f.markCooling(old);
   const id = f.manual(), live = tryAcquireProviderLease(f.image, { ownerId: "private-live", taskId: "active-original" }); assert(live);
   assert.equal((await tick(undefined, "codex-keyframe-image")).did, false); assert.equal(imageCalls, 0);

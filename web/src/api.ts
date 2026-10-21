@@ -445,7 +445,9 @@ export type Job = {
   reviewKind: "keyframe-prompt" | "video-prompt" | "asset-brief" | "episode-resplit" | "asset-mount" | null;
   retryOfJobId: string | null;
   output: { kind: string; text?: string; path?: string; assetId?: string; raw?: unknown } | null;
-  error: { code: string; message: string; rateLimit?: {
+  error: { code: string; message: string; retryable?: boolean;
+    recovery?: { code: "SOURCE_UNPROVEN"; automaticRetryAllowed: false; upstreamCode?: "HTTP_429"; storedCode?: "CODEX_IMAGE_RETRY_SOURCE_CHANGED" };
+    rateLimit?: {
     receiptAttempt: number; attempts: number; maxAttempts: 3;
     nextCheckAt?: string | null; model: string;
   } } | null; costMicros: number;

@@ -50,7 +50,7 @@ function stable(value: unknown): string {
     .sort(([a], [b]) => a.localeCompare(b)).map(([key, part]) => `${JSON.stringify(key)}:${stable(part)}`).join(",")}}`;
   return JSON.stringify(value) ?? "null";
 }
-function inputKey(ctx: AdapterContext, request: WorkerRequest): string {
+function inputKey(ctx: Pick<AdapterContext, "profile">, request: WorkerRequest): string {
   const evidence = (request.referenceImages ?? []).map((ref) => {
     if (!ref.path) return ref.url ?? null;
     try { const stat = statSync(ref.path); return [ref.path, stat.size, stat.mtimeMs]; } catch { return [ref.path, "missing"]; }
@@ -215,6 +215,29 @@ const hasRateLimitDiagnostic = (row: Receipt) => {
     .find(message => typeof message === "string" && message.trim());
   return typeof diagnostic === "string" && /\b429\b|\btoo[\s_-]*many[\s_-]*requests\b/iu.test(diagnostic);
 };
+
+/** Historical diagnosis only, never retry authorization. Restricted to the old
+ * no-reference asset shape so a GET cannot pack files, inspect a live thread,
+ * initialize schema or silently substitute a different prepared request. */
+export function storedCodexImageRateLimitDiagnostic(
+  context: Pick<AdapterContext, "profile" | "jobId" | "jobAttempt">, request: WorkerRequest,
+): "HTTP_429" | null {
+  if (!context.jobId || !Number.isSafeInteger(context.jobAttempt) || context.jobAttempt! < 1
+    || context.profile.adapter !== "codex-image-agent"
+    || request.referenceImages !== undefined && !Array.isArray(request.referenceImages) || request.referenceImages?.length
+    || !get("SELECT name FROM sqlite_master WHERE type='table' AND name='codex_image_receipts'")) return null;
+  const row = get<Receipt>("SELECT * FROM codex_image_receipts WHERE job_id=? ORDER BY attempt DESC LIMIT 1", context.jobId);
+  const configured = typeof context.profile.config.model === "string" ? context.profile.config.model.trim() : "";
+  if (!row || row.attempt !== context.jobAttempt || !row.thread_id || !/^[\w-]+$/u.test(row.thread_id)
+    || !["failed", "interrupted"].includes(row.turn_status ?? "") || !Number.isFinite(row.probe_at) || row.probe_at! <= 0
+    || row.tool_started !== 0 || row.tool_completed !== 0 || row.turn_completed !== 0 || row.blocked_reason || row.output_json
+    || !configured || row.requested_model !== configured || row.input_key !== inputKey(context, request) || !hasRateLimitDiagnostic(row)) return null;
+  const diagnostic = [row.terminal_error, row.execution_error, row.last_stream_error]
+    .find(message => typeof message === "string" && message.trim())!;
+  if (/unauthori[sz]ed|forbidden|invalid[_ -]?(?:api[_ -]?)?key|insufficient[_ -]?quota|usage[_ -]?limit|billing|account[_ -]?deactivated/iu.test(diagnostic)
+    || codexConfigurationError(diagnostic)) return null;
+  return "HTTP_429";
+}
 
 /** A rate limit is not proof that an image was submitted. The original full
  * one-turn thread must freshly prove that NO tool ran before another execution
