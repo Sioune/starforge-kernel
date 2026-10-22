@@ -3,6 +3,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { releaseSourceFingerprint, assertReleaseSourceUnchanged } from "./release-source-fingerprint.mjs";
+import { PYTHON_EXECUTABLE } from "../src/system-tools.ts";
 
 const root = resolve(import.meta.dirname, "..");
 const argument = name => { const index = process.argv.indexOf(name); return index < 0 ? undefined : process.argv[index + 1]; };
@@ -287,6 +288,7 @@ run(process.execPath, [
   "src/assembly/recap-bgm.test.ts",
   "src/assembly/recap-template.test.ts",
 ]);
+run(PYTHON_EXECUTABLE, ["-B", "scripts/subtitle-speech.test.py", "-v"]);
 run(process.execPath, ["scripts/audit-environment-boundaries.mjs"]);
 run(process.execPath, ["scripts/audit-api-contract.mjs"]);
 run(process.execPath, ["scripts/audit-distribution-platforms.mjs", "--check-runtime"]);

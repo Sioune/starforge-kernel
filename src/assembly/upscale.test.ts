@@ -440,6 +440,26 @@ async function codedPictureHashes(path:string,codec="h264") {
     "-f","framehash","-"],{timeoutMs:30_000});
   return r.stdout.split(/\r?\n/).filter(x=>x&&!x.startsWith("#")).map(x=>x.split(",").at(-1)!.trim());
 }
+async function packagingFrameSsim(output:string,source:string,bodyFrames:number,width:number,height:number) {
+  // Compare frame ordinals: different container time bases can round equal display times apart.
+  const result=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",output,"-i",source,
+    "-filter_complex_threads","1","-filter_complex",
+    `[0:v:0]trim=start_frame=${bodyFrames},settb=1/1000,setpts=N,format=yuv420p[actual];`+
+    `[1:v:0]scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p,settb=1/1000,setpts=N[expected];`+
+    "[actual][expected]ssim=stats_file=-:shortest=1[checked]","-map","[checked]","-an","-fps_mode","passthrough","-f","null",
+    process.platform==="win32"?"NUL":"/dev/null"],{timeoutMs:30_000});
+  return result.stdout.split(/\r?\n/).flatMap(line=>{const match=/\bAll:([\d.]+)/.exec(line);return match?[Number(match[1])]:[];});
+}
+async function highProfilePackagingFixture(name:string) {
+  const body=join(dir,`${name}-body.mp4`),preview=join(dir,`${name}-preview.mp4`),output=join(dir,`${name}-final.mp4`);
+  await ff(["-f","lavfi","-i","testsrc2=s=720x960:r=60:d=1","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=1",
+    "-vf","select='eq(mod(n,5),0)+eq(mod(n,5),2)'","-fps_mode","vfr","-c:v","libx264","-profile:v","high","-level:v","3.2",
+    "-crf","22","-pix_fmt","yuv420p","-video_track_timescale","1000000","-c:a","aac","-t","1",body]);
+  await ff(["-f","lavfi","-i","testsrc2=s=480x640:r=24:d=0.625","-f","lavfi","-i","sine=frequency=220:sample_rate=48000:duration=0.625",
+    "-c:v","libx264","-qp","0","-c:a","aac","-t","0.625",preview]);
+  await renderUpscaledFinal({uploadPath:body,featureAudioPath:body,lead:null,tail:{path:preview,durationMs:625},outputPath:output});
+  return {body,preview,output};
+}
 
 test("720P正式总装：兼容片头/正片/片尾的视频与原配音编码包直接复制",{timeout:180_000},async()=>{
   const body=join(dir,"copy-720.mp4"),out=join(dir,"copy-720-final.mp4");
@@ -479,7 +499,7 @@ test("720P正式总装：更大片头和不同编码头只处理片头，VFR回�
   assert.ok(await spectrum(out,1.1,880)>await spectrum(out,1.1,220)*5,"returned soundtrack is authoritative when present");
 });
 
-test("E01式720x968非标准时间基准：480P预告单独适配，正片编码包不动且不膨胀",{timeout:180_000},async()=>{
+test("E01式720x968非标准时间基准：480P预告高保真适配，正片编码包与时钟不动",{timeout:180_000},async()=>{
   const body=join(dir,"e01-rational-clock.mp4"),preview=join(dir,"e01-small-preview.mp4"),out=join(dir,"e01-hard-final.mp4");
   await ff(["-f","lavfi","-i","testsrc2=s=720x968:r=903623/33093:d=2","-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=2",
     "-c:v","libx264","-crf","22","-video_track_timescale","903623","-c:a","aac","-t","2",body]);
@@ -489,11 +509,12 @@ test("E01式720x968非标准时间基准：480P预告单独适配，正片编码
   assert.equal(result.videoCopied,true);assert.equal(result.audioCopied,true);
   const info=await mediaInfo(out);assert.equal(info.streams[0].width,720);assert.equal(info.streams[0].height,968);
   const coded=await codedPictureHashes(body);assert.deepEqual((await codedPictureHashes(out)).slice(0,coded.length),coded);
-  const bodyFrames=await decodedFrames(body),previewFrames=await decodedFrames(preview,"yuv420p",
-    "scale=720:968:force_original_aspect_ratio=decrease,pad=720:968:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p");
-  assert.deepEqual(await decodedFrames(out),[...bodyFrames,...previewFrames],"both the body AND every preview frame must remain correct");
-  const bytes=readFileSync(out),avcc=bytes.indexOf(Buffer.from("avcC"));assert.ok(avcc>0);
-  assert.equal(bytes[avcc+5],244,"declare the lossless preview profile before a player chooses its decoder; the first body's High profile is insufficient");
+  const bodyFrames=await decodedFrames(body),previewFrames=await decodedFrames(preview),actualFrames=await decodedFrames(out);
+  assert.deepEqual(actualFrames.slice(0,bodyFrames.length),bodyFrames,"every returned body pixel remains unchanged");
+  assert.equal(actualFrames.length,bodyFrames.length+previewFrames.length,"every preview frame, including the last, must decode");
+  const scores=await packagingFrameSsim(out,preview,bodyFrames.length,720,968);
+  assert.equal(scores.length,previewFrames.length,"quality is checked across every preview frame");
+  assert.ok(scores.every(score=>score>=.999),`preview adaptation stays high fidelity: minimum SSIM ${Math.min(...scores)}`);
   const audio=await packetHashes(body,"a:0");assert.deepEqual((await packetHashes(out,"a:0")).slice(0,audio.length),audio);
   for(const stream of ["v:0","a:0"]) {
     const original=await packetTimestamps(body,stream);
@@ -502,7 +523,37 @@ test("E01式720x968非标准时间基准：480P预告单独适配，正片编码
   }
   const times=await presentationTimes(body),actual=await presentationTimes(out);
   for(let i=0;i<times.length;i++)assert.ok(Math.abs(actual[i]-times[i])<0.000003,"body timing keeps its original clock");
-  assert.ok(statSync(out).size<statSync(body).size*3,"a short preview must not cause lossless re-encoding of the body");
+  const rawPreviewBytes=previewFrames.length*720*968*3/2;
+  assert.ok(statSync(out).size<statSync(body).size+rawPreviewBytes/2,"packaging remains compressed; exact picture hashes above protect the body from re-encoding");
+});
+
+test("E15式High 720x960 VFR回传追加High444预告：主体码流与时钟不变且尾片逐帧高保真",{timeout:180_000},async()=>{
+  const {body,preview,output}=await highProfilePackagingFixture("high-vfr-packaging");
+  const inputInfo=await mediaInfo(body),previewInfo=await mediaInfo(preview);
+  assert.equal(inputInfo.streams[0].profile,"High");assert.equal(inputInfo.streams[0].level,32);
+  assert.equal(previewInfo.streams[0].profile,"High 4:4:4 Predictive");
+  const bodyFrames=await decodedFrames(body),previewFrames=await decodedFrames(preview),actualFrames=await decodedFrames(output);
+  assert.equal(actualFrames.length,bodyFrames.length+previewFrames.length);
+  assert.deepEqual(actualFrames.slice(0,bodyFrames.length),bodyFrames);
+  const pictures=await codedPictureHashes(body);assert.deepEqual((await codedPictureHashes(output)).slice(0,pictures.length),pictures);
+  assert.deepEqual((await packetTimestamps(output)).slice(0,bodyFrames.length),await packetTimestamps(body),"body PTS and DTS retain the returned VFR clock");
+  const audio=await packetHashes(body,"a:0");assert.deepEqual((await packetHashes(output,"a:0")).slice(0,audio.length),audio);
+  const scores=await packagingFrameSsim(output,preview,bodyFrames.length,720,960);
+  assert.equal(scores.length,previewFrames.length);
+  assert.ok(scores.every(score=>score>=.999),`all preview frames including the final frame remain high fidelity: ${Math.min(...scores)}`);
+});
+
+// Hardware availability is explicit: ordinary CI runs the portable media checks above.
+if(process.env.KERNEL_TEST_HARDWARE_DECODE==="1")test("Windows D3D11：High正片与追加预告连续硬解至最后一帧",{timeout:180_000},async()=>{
+  assert.equal(process.platform,"win32","the opt-in regression requires Windows D3D11");
+  const {body,preview,output}=await highProfilePackagingFixture("d3d11-packaging");
+  const expected=(await decodedFrames(body)).length+(await decodedFrames(preview)).length;
+  const result=await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-hwaccel","d3d11va","-hwaccel_output_format","d3d11",
+    "-i",output,"-map","0:v:0","-an","-fps_mode","passthrough","-progress","pipe:1","-nostats","-f","null","NUL"],{timeoutMs:60_000});
+  const counts=[...result.stdout.matchAll(/^frame=(\d+)\s*$/gm)].map(match=>Number(match[1]));
+  assert.ok(counts.length>0,"the real hardware decoder must report completed frames");
+  assert.equal(counts.at(-1),expected,"D3D11 must decode the entire preview, rather than freezing at the body boundary");
+  assert.doesNotMatch(result.stderr,/Failed setup|Error reinitializing|Error while decoding|hwaccel initialisation/i);
 });
 
 test("没有包装时原超分视频/音频编码包原样复制，不读取或替换其已有声音",{timeout:180_000},async()=>{

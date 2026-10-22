@@ -7,9 +7,9 @@ import { losslessVideoArgs, sourcePreservingPixelFormat } from "./video-quality.
 import { declareAvcTrackRequirements } from "./avc-track-config.ts";
 
 /** Final packaging changes must not invalidate a frozen external-upscale feature. */
-export const UPSCALE_FINAL_POLICY = "returned-feature-bitstream-copy-v3";
+export const UPSCALE_FINAL_POLICY = "returned-feature-bitstream-copy-v4-compatible-packaging";
 type Segment = { path: string; durationMs: number };
-type VideoStream = { codec_name?: string; profile?: string; width: number; height: number; pix_fmt?: string;
+type VideoStream = { codec_name?: string; profile?: string; level?: number; width: number; height: number; pix_fmt?: string;
   sample_aspect_ratio?: string; time_base?: string; extradata_hash?: string;
   color_range?: string; color_space?: string; color_transfer?: string; color_primaries?: string;
   side_data_list?: { rotation?: number }[] };
@@ -35,6 +35,19 @@ function trackTimescale(v: VideoStream) {
   if (!parts || parts.length !== 2 || !parts.every(n => Number.isInteger(n) && n > 0) || parts[1] > 2_147_483_647)
     throw new Error("回传正片时间基准无法直接封装，不会通过重新编码正片来兜底");
   return parts[1];
+}
+function packagingH264Args(v: VideoStream, pixel: string): string[] {
+  if (v.profile === "High 4:4:4 Predictive") return losslessVideoArgs(pixel);
+  const profile = ({ "Constrained Baseline": "baseline", Baseline: "baseline", Main: "main", High: "high",
+    "High 10": "high10", "High 4:2:2": "high422" } as Record<string, string>)[v.profile ?? ""];
+  if (!profile) throw new Error(`回传正片 H.264 档位 ${v.profile ?? "未知"} 暂无法适配片头片尾`);
+  // QP0 forces High444, even for 8-bit 4:2:0. Switching a High-only hardware
+  // decoder to High444 at the seam freezes video while the audio keeps playing.
+  // Encode only packaging at QP1 in the returned body's supported profile.
+  // This is near-lossless packaging; the returned body remains bitstream copied.
+  return ["-c:v", "libx264", "-preset", "medium", "-qp", "1", "-profile:v", profile,
+    ...(Number.isInteger(v.level) && v.level! >= 10 && v.level! <= 62 ? ["-level:v", (v.level! / 10).toFixed(1)] : []),
+    "-refs", "1", "-bf", "0", "-pix_fmt", pixel, "-enc_time_base", "filter", "-fps_mode", "vfr"];
 }
 /** Only packaging audio may be encoded to the returned feature's format. */
 function packagingAudioArgs(target: AudioStream): string[] | null {
@@ -83,23 +96,19 @@ export async function renderUpscaledFinal(input: {
       const media = await probe(segment.path);
       let normalized = media;
       if (videoSignature(media.video) !== videoSignature(v)) {
-        // Encode only intro/outro. Different parameter sets travel in-band during concatenation.
+        // Encode only intro/outro. Keep its decoder profile and coded canvas
+        // compatible with the returned body; parameter sets travel in-band.
         const nativePixel = sourcePreservingPixelFormat([v.pix_fmt]);
         const pixel = nativePixel;
-        // Give packaging a different coded macroblock height, then crop its
-        // extra padding in SPS. Visible dimensions and pixels remain unchanged.
-        // This resets decoder reference storage at High/High444 QP0 boundaries.
-        // The final avcC must also declare High444 before decoder selection.
-        const paddedH264 = v.codec_name === "h264" && v.profile !== "High 4:4:4 Predictive";
         const sar = v.sample_aspect_ratio && v.sample_aspect_ratio !== "N/A" ? v.sample_aspect_ratio : "1:1";
-        const videoArgs = v.codec_name === "h264" ? losslessVideoArgs(pixel)
+        const videoArgs = v.codec_name === "h264" ? packagingH264Args(v, pixel)
           : v.codec_name === "hevc" ? ["-c:v", "libx265", "-preset", "medium", "-x265-params", "lossless=1:pools=1:frame-threads=1",
             "-pix_fmt", pixel, "-enc_time_base", "filter", "-fps_mode", "vfr"] : null;
         if (!videoArgs) throw new Error(`回传正片编码 ${v.codec_name ?? "未知"} 暂无法追加不同格式的预告；正片不会重新编码`);
         const path = join(workDir, `${label}.mp4`);
         await execute(["-i", segment.path, "-map", "0:v:0", "-an", "-vf",
-          `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=${sar},format=${pixel}${paddedH264 ? `,pad=${width}:${height + 16}:0:0` : ""}`,
-          ...videoArgs, ...(paddedH264 ? ["-bsf:v", `h264_metadata=crop_bottom=${Math.ceil((height + 16) / 16) * 16 - height}`] : []), ...colorArgs(v), "-video_track_timescale", String(timescale), "-movflags", "+faststart", path]);
+          `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=${sar},format=${pixel}`,
+          ...videoArgs, ...colorArgs(v), "-video_track_timescale", String(timescale), "-movflags", "+faststart", path]);
         normalized = await probe(path);
       }
       videos.push(normalized);
