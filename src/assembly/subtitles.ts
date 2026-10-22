@@ -542,15 +542,15 @@ export function assemblyFeatureExportVersion(assemblyId: string): string | undef
   });
 }
 
-export function assemblySubtitleRenderInputVersion(assemblyId: string): string | undefined {
-  return assemblyStatusMemo(`subtitle-render:${assemblyId}`, () => {
+export function assemblySubtitleRenderInputVersion(assemblyId: string, policy = UPSCALE_FINAL_POLICY): string | undefined {
+  return assemblyStatusMemo(`subtitle-render:${assemblyId}:${policy}`, () => {
   const upload = acceptedUpscaleUpload(assemblyId);
   if (!upload) return assemblySubtitleFeatureInputVersion(assemblyId);
   const assembly = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId)!;
   const merge = resolveMergeInputs(assemblyId, assembly.episode_id, getEpisode(assembly.episode_id)?.ord ?? 1, "packaging");
   const feature = upscaleUploadFeature(assemblyId);
   const edit=upscaleSoundtrackPlan(assemblyId);
-  return createHash("sha256").update(toJson({ phase: "upscaled-final", policy: UPSCALE_FINAL_POLICY, assemblyId, upload,
+  return createHash("sha256").update(toJson({ phase: "upscaled-final", policy, assemblyId, upload,
     soundtrack: edit ?? (upload.hasAudio === true ? null : { feature, file: mediaInputFileVersion(feature?.path) }),
     merge: {lead:merge.lead,tail:merge.tail},
     files: [mediaInputFileVersion(merge.lead?.path), mediaInputFileVersion(merge.tail?.path)] })).digest("hex");
@@ -561,14 +561,15 @@ export function assemblySubtitleRenderInputVersion(assemblyId: string): string |
 function subtitleRenderInputCurrent(row: SubtitleRow): boolean {
   if (!row.source_input_version) return false;
   if (row.source_input_version === assemblySubtitleRenderInputVersion(row.assembly_id)) return true;
+  const priorPolicy="returned-feature-bitstream-copy-v3";
+  if (row.status==="succeeded" && row.source_input_version===assemblySubtitleRenderInputVersion(row.assembly_id,priorPolicy)) return true;
   const upload=acceptedUpscaleUpload(row.assembly_id),feature=upscaleUploadFeature(row.assembly_id);
   const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",row.assembly_id);
   if (!upload || !feature || !assembly || row.status!=="succeeded" || upscaleSoundtrackPlan(row.assembly_id)) return false;
   const merge=resolveMergeInputs(assembly.id,assembly.episode_id,getEpisode(assembly.episode_id)?.ord ?? 1,"packaging");
-  const legacy=createHash("sha256").update(toJson({phase:"upscaled-final",policy:UPSCALE_FINAL_POLICY,
+  return [priorPolicy,UPSCALE_FINAL_POLICY].some(policy=>row.source_input_version===createHash("sha256").update(toJson({phase:"upscaled-final",policy,
     featureVersion:feature.inputVersion,upload,feature,merge,
-    files:[mediaInputFileVersion(merge.lead?.path),mediaInputFileVersion(merge.tail?.path)]})).digest("hex");
-  return row.source_input_version===legacy;
+    files:[mediaInputFileVersion(merge.lead?.path),mediaInputFileVersion(merge.tail?.path)]})).digest("hex"));
 }
 
 function subtitleMergeInputs(assemblyId: string, episodeId: string, ord: number) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { after, test } from "node:test";
@@ -745,18 +745,50 @@ test("回传最终总装与上游版本解耦：不重烧字幕、不重做母�
   assert.notEqual(assemblySubtitleRenderInputVersion(f.id),version);assert.equal(getAssemblySubtitleTrack(f.id)?.renderStale,true,"actual packaging changes still invalidate the export");
 });
 
-test("旧v3正式成片可证明有效时继续交付，不因新增版本策略重做已完成视频",{timeout:180_000},async()=>{
+test("真实v3当前及legacy回执继续交付，包装输入变化仍失效且显式重封装签发v4",{timeout:180_000},async()=>{
   const f=await fixture();assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
   const feature=readUpscaleState(f.id).feature!,returned=join(dir,"legacy-final.mp4");
   await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-c:a","aac",returned]);
   await uploadAssemblyUpscale(f.id,feature.id,new File([readFileSync(returned)],"legacy-final.mp4"));
   assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
-  const {resolveMergeInputs}=await import("./recap.ts"),{mediaInputFileVersion}=await import("./render-input-version.ts"),{UPSCALE_FINAL_POLICY}=await import("./upscale-final-render.ts");
+  const {resolveMergeInputs}=await import("./recap.ts"),{mediaInputFileVersion}=await import("./render-input-version.ts");
+  const {withAssemblyStatusReads}=await import("./status-read-context.ts");
   const upload=readUpscaleState(f.id).upload!,merge=resolveMergeInputs(f.id,f.episode.id,2,"packaging");
-  const version=createHash("sha256").update(toJson({phase:"upscaled-final",policy:UPSCALE_FINAL_POLICY,featureVersion:feature.inputVersion,upload,feature,merge,
-    files:[mediaInputFileVersion(merge.lead?.path),mediaInputFileVersion(merge.tail?.path)]})).digest("hex");
-  run("UPDATE assembly_subtitle_tracks SET source_input_version=? WHERE id=?",version,f.trackId);
+  const files=[mediaInputFileVersion(merge.lead?.path),mediaInputFileVersion(merge.tail?.path)];
+  assert.equal(upload.hasAudio,true);
+  const v3Current=createHash("sha256").update(toJson({phase:"upscaled-final",policy:"returned-feature-bitstream-copy-v3",assemblyId:f.id,upload,
+    soundtrack:null,merge:{lead:merge.lead,tail:merge.tail},files})).digest("hex");
+  const legacy=(policy:string)=>createHash("sha256").update(toJson({phase:"upscaled-final",policy,featureVersion:feature.inputVersion,upload,feature,merge,files})).digest("hex");
+  const currentVersion=assemblySubtitleRenderInputVersion(f.id);
+  assert.notEqual(currentVersion,v3Current,"the regression seals literal v3, not the current policy under a historical name");
+  withAssemblyStatusReads(()=>{
+    assert.equal(assemblySubtitleRenderInputVersion(f.id),currentVersion);
+    assert.equal(assemblySubtitleRenderInputVersion(f.id,"returned-feature-bitstream-copy-v3"),v3Current,"policy-specific versions cannot share a memo entry");
+    assert.equal(assemblySubtitleRenderInputVersion(f.id),currentVersion);
+  });
+  const next=createEpisode({dramaId:f.drama.id,code:"E03",title:"包装输入变化"}),preview=join(dir,"legacy-input-preview.mp4");
+  copyFileSync(returned,preview);
+  run("INSERT INTO assembly_recaps(id,drama_id,episode_id,kind,source_episode_id,status,duration_ms,output_path,created_at,updated_at) VALUES(?,?,?,'preview',?,'succeeded',3000,?,?,?)",
+    `rcp_legacy_${serial}`,f.drama.id,f.episode.id,next.id,preview,nowIso(),nowIso());
   run("UPDATE assemblies SET fps=30,edl_json=? WHERE id=?",toJson({version:1,clips:[]}),f.id);
-  assert.equal(getAssemblySubtitleTrack(f.id)?.renderStale,false);assert.equal(assemblyFormalDeliveryReady(f.id),true);
-  assert.equal(get<{source_input_version:string}>("SELECT source_input_version FROM assembly_subtitle_tracks WHERE id=?",f.trackId)?.source_input_version,version,"GET does not rewrite the historical receipt");
+  const versions=[v3Current,legacy("returned-feature-bitstream-copy-v3"),legacy("returned-feature-bitstream-copy-v4-compatible-packaging")];
+  const originalOutput=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.output_path;
+  for(const version of versions) {
+    run("UPDATE assembly_subtitle_tracks SET source_input_version=? WHERE id=?",version,f.trackId);
+    assert.equal(getAssemblySubtitleTrack(f.id)?.renderStale,false);assert.equal(assemblyFormalDeliveryReady(f.id),true);
+    assert.equal(getAssemblySubtitleTrack(f.id)?.files.video,true);
+    const response=await api.request(`/assembly-subtitles/${f.trackId}/file?kind=video&download=1`,{headers:{range:"bytes=0-127"}});
+    assert.equal(response.status,206);assert.deepEqual(Buffer.from(await response.arrayBuffer()),readFileSync(originalOutput).subarray(0,128));
+    assert.equal(get<{source_input_version:string}>("SELECT source_input_version FROM assembly_subtitle_tracks WHERE id=?",f.trackId)?.source_input_version,version,"GET does not rewrite the historical receipt");
+    run("UPDATE assemblies SET include_preview=1 WHERE id=?",f.id);
+    assert.notEqual(assemblySubtitleRenderInputVersion(f.id,"returned-feature-bitstream-copy-v3"),v3Current);
+    assert.equal(getAssemblySubtitleTrack(f.id)?.renderStale,true);assert.equal(getAssemblySubtitleTrack(f.id)?.files.video,false);
+    assert.equal(assemblyFormalDeliveryReady(f.id),false,"compatibility cannot authorize changed packaging inputs");
+    run("UPDATE assemblies SET include_preview=0 WHERE id=?",f.id);
+  }
+  assert.ok(queueAssemblySubtitleRender(f.id).ok,"an explicit packaging request must not short-circuit on a valid historical result");
+  assert.equal(get<{source_input_version:string}>("SELECT source_input_version FROM assembly_subtitle_tracks WHERE id=?",f.trackId)?.source_input_version,currentVersion);
+  assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
+  assert.notEqual(get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)?.output_path,originalOutput);
+  assert.equal(assemblyFormalDeliveryReady(f.id),true);
 });
