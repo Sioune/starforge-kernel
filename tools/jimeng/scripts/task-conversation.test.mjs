@@ -25,7 +25,7 @@ test('对话名称保留剧集镜号和完整任务编号；同镜重生和多�
 
 test('隔离 DOM 命名：从创作进入，仅改新独立对话；共享默认/历史/已付费拒绝', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const task = { id: 'job_A1234567', conversationTitle: '凤阙九死 E05 SH003 供出茶楼' };
     const page = await browser.newPage();
@@ -95,7 +95,7 @@ test('改版重命名入口不可用只延后列表整理；原会话回收仍�
  const {nameTaskConversationIfAvailable}=await import('./task-conversation.mjs');
  const {restoreGenerationWorkspace}=await import('./result-collection.mjs');
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage();const current={id:'job_optional',conversationTitle:'凤阙 E01SH001',referenceImages:[],prompt:'text',promptSha256:'a'.repeat(64)};
   const witness={version:1,jobId:current.id,beforeNames:['默认创作'],desiredName:`🤖 凤阙 E01SH001 · ${current.id}`};
@@ -125,7 +125,7 @@ test('生产控制器命名贯穿新建、提交与原任务回收；预付费�
 
 test('首页正文的创作文字不冒充按钮；延迟加载、重复按钮、取消均有界处理', {timeout:90000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage();
   await page.route('https://jimeng.jianying.com/**',r=>r.fulfill({contentType:'text/html; charset=utf-8',body:`
@@ -156,7 +156,7 @@ test('付费边界与新建检查统一当前画面；同提示词隐藏旧片�
  const matcherSource=source.slice(source.indexOf('async function hasSubmittedRecord('),source.indexOf('async function releaseLease('));
  const match=Function(`return (${matcherSource.trim()})`)();
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage(),prompt='The identical original video prompt must never bind cached old video';
   await page.setContent(`<section style="display:none"><div class="video-record-test" data-generated-record-key="cached-old"><p>${prompt}</p><video></video></div></section><div class="video-record-test" data-generated-record-key="composer"><div class="ProseMirror">${prompt}</div></div>`);
@@ -177,7 +177,7 @@ test('付费边界与新建检查统一当前画面；同提示词隐藏旧片�
 
 test('复用编辑器的异步清空不误报历史污染；真正历史、取消和已提交仍拦截', {timeout:90000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage();
   const task={id:'job_async_fresh',conversationTitle:'凤阙 E06SH005'};

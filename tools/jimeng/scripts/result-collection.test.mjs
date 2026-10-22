@@ -13,7 +13,7 @@ const task = () => ({ id: 'job_current', prompt: '完整且很长的视频提示
 
 test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；不取同文旧片、编辑器或加载动画副本', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
     await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<html></html>' }));
@@ -93,7 +93,7 @@ test('真实 DOM 回收：绑定 UUID 无需提示词全文或全部缩略图；
 
 test('真实分组恢复：默认创作慢加载、列表重排与历史查找失败均不滞留旧分组', { timeout: 120000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
     let mode = 'slow';
@@ -148,7 +148,7 @@ test('生产控制器回收及原任务恢复共用身份读取/会话定位；�
 test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟到原UUID并命名；不再点击生成', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const { renameFreshTaskConversation } = await import('./task-conversation.mjs');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
     const original = task(); delete original.boundRecord;
@@ -219,7 +219,7 @@ test('提交后的异步会话/结果交接：先保存独立URL，再绑定迟�
 
 test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到记录核对提示词与参考图；旧片、歧义和丢租约不得绑定', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
     await page.route('https://jimeng.jianying.com/**', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<html></html>' }));
@@ -306,7 +306,7 @@ test('首页提交停留原URL：仅接回付费后唯一新增会话，迟到�
 
 test('持久交接跨进程恢复：先存新标题及URL，慢记录不丢失；原UUID回收不依赖重命名，取消后不再切会话', { timeout: 90000 }, async () => {
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage();const original=task();delete original.boundRecord;
   original.submittedAt=new Date().toISOString();original.submissionAttempt.baselineRecordKeys=[];
@@ -339,7 +339,7 @@ test('持久交接跨进程恢复：先存新标题及URL，慢记录不丢失�
 
 test('重试进程只用原付费前列表恢复新会话；旧标题/错提示词不得绑定，付费回执保持不变', {timeout:90000},async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage();
   for(const matching of [false,true]){
@@ -360,7 +360,7 @@ test('重试进程只用原付费前列表恢复新会话；旧标题/错提示�
 test('原记录明确拒绝立即终止；错记录、未完成副本、真实视频和提示词引述仍等待', { timeout: 90000 }, async () => {
   const { readBoundResultRefusal } = await import('./platform-failure.mjs');
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage(); await page.route('**/*', route => route.abort());
     const text = '你上传的图片不符合平台规则，请修改后重试';

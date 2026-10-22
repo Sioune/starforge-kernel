@@ -5,7 +5,7 @@ import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleRef
 
 test('悬浮层拦截并引发布局移动时仍打开唯一素材面板，保留14张原图且不点击生成', { timeout: 30000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
     await page.setContent(`<style>
@@ -47,7 +47,7 @@ test('悬浮层拦截并引发布局移动时仍打开唯一素材面板，保�
 
 test('当前附件卡换CSS哈希仍读全数并清理；7张含重复卡不能误报0，也不读取其他编辑器与预览', {timeout:90000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   for(const hash of ['ZXWZpE','New_hash42']){
    const page=await browser.newPage();
@@ -67,7 +67,7 @@ test('当前附件卡换CSS哈希仍读全数并清理；7张含重复卡不能�
 
 test('未知附件结构有预览时明确中止，不能把读取失败当成0张并反复补传',async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{const page=await browser.newPage();await page.setContent('<div data-content-generator-references="true"><div class="unknown-card"><img class="image-new" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII="></div></div>');
   await assert.rejects(readVisibleReferenceSnapshot(page),/JIMENG_REFERENCE_LAYOUT_UNSUPPORTED/);
   await assert.rejects(clearOwnedReferenceImages(page),/JIMENG_REFERENCE_LAYOUT_UNSUPPORTED/);
@@ -77,7 +77,7 @@ test('未知附件结构有预览时明确中止，不能把读取失败当成0�
 
 test('新版附件卡真实多选上传13/20张，首批6张被读取后接续，不触发重复逐张补传', {timeout:90000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   for(const total of [13,20]){
    const page=await browser.newPage();
@@ -95,7 +95,7 @@ test('新版附件卡真实多选上传13/20张，首批6张被读取后接续�
 
 test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/10 张，正确删除内层按钮', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     for (const total of [5, 7, 10]) {
       const page = await browser.newPage();
@@ -146,7 +146,7 @@ test('真实折叠附件结构：两张预览不是总数；展开后核验 5/7/
 
 test('真实标准文件选择器：忽略隐藏旧编辑器；A/B 独立上传 7/10 张，不触发付费', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const fixture = `<div hidden data-content-generator-references="true"><button id="old-reference-upload-0">旧上传</button><input type="file" multiple></div>
       <div data-content-generator-references="true" id="active"><button id="new-reference-upload-0" onclick="document.querySelector('#files').click()">上传</button><input id="files" hidden type="file" multiple onchange="for(const file of this.files){const item=document.createElement('div');item.className='reference-item-test';const image=document.createElement('img');const reader=new FileReader();reader.onload=()=>image.src=reader.result;reader.readAsDataURL(file);image.alt=file.name;item.append(image);document.querySelector('#active').append(item);}this.value=''"/></div>
@@ -275,7 +275,7 @@ test('提交前技术失败写回有界恢复；支付意图、人工预算与�
 
 test('12 张参考图首批 6 张成功、后批失败且只有临时 chooser 时，逐张补齐保留原前缀', {timeout:90000}, async()=>{
   const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+  const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
   try{
     const page=await browser.newPage();
     await page.setContent('<div hidden data-content-generator-references="true"><input type="file" multiple></div><div data-content-generator-references="true" id="active"><button id="active-reference-upload-0">上传</button></div><button onclick="payments++">生成</button><script>window.payments=0;window.picks=[];document.querySelector("#active-reference-upload-0").onclick=()=>{const f=document.createElement("input");f.type="file";f.multiple=true;f.hidden=true;document.body.append(f);f.onchange=()=>{picks.push([...f.files].map(x=>x.name));for(const file of f.files){const img=document.createElement("img");img.alt=file.name;document.querySelector("#active").append(img)}f.remove()};f.click()};</script>');

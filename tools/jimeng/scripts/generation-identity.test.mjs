@@ -52,7 +52,7 @@ test('浏览器控制器无同文旧片恢复、force伪造和下载目录捡片
 
 test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打开本次结果；详情错片拒绝下载', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
     await page.route('**/*', route => route.abort());
@@ -86,7 +86,7 @@ test('真实浏览器 DOM：即使上一片的下载已显示，先关闭再打�
 
 test('改版卡片含隐藏播放器及同UUID副本：点击匹配原视频的可见卡片，下载超时仅重试该原结果',{timeout:90000},async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- const browser=await playwright.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
  try{
   const page=await browser.newPage({acceptDownloads:true});const src='http://127.0.0.1:18999/preview-original.mp4';
   const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error')errors.push(m.text());});

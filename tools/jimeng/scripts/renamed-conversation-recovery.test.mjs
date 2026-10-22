@@ -4,7 +4,7 @@ import { recoverRenamedSubmissionWorkspace, restoreGenerationWorkspace } from '.
 
 test('已付费临时标题改名：全提示词及全部附件核验后绑定原UUID；错图、旧对话、歧义及租约变化不绑定', { timeout: 90000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage();
     await page.route('https://example.invalid/**', r => r.abort());
@@ -55,7 +55,7 @@ test('已付费临时标题改名：全提示词及全部附件核验后绑定�
 
 test('核验后返回原会话：慢挂载及残留旧卡不误报会话变化；改地址或丢租约仍不保存', { timeout: 60000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     for (const scenario of ['delayed-feed', 'address-changed', 'lost-lease', 'never-mounted']) {
       const page = await browser.newPage(), now = Date.now();
@@ -97,7 +97,7 @@ test('核验后返回原会话：慢挂载及残留旧卡不误报会话变化�
 
 test('原视频已显示但临时标题丢失：先核验当前结果，不重置页面或点击历史', { timeout: 30000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage(), now = Date.now();
     const task = { id: 'job_rendered', prompt: '原视频完整提示词', promptSha256: 'a'.repeat(64), referenceImages: [{}], submittedAt: new Date(now - 10000).toISOString(),
@@ -119,7 +119,7 @@ test('原视频已显示但临时标题丢失：先核验当前结果，不重�
 
 test('折叠侧栏已有改名的原会话：先验证原结果，不被历史入口拖住', { timeout: 30000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage(), now = Date.now();
     const task = { id: 'job_sidebar', prompt: '原视频完整提示词', promptSha256: 'a'.repeat(64), referenceImages: [{}], submittedAt: new Date(now - 10000).toISOString(),
@@ -141,7 +141,7 @@ test('折叠侧栏已有改名的原会话：先验证原结果，不被历史�
 
 test('切换会话时残留的同文旧卡不绑定；只认新会话实际加载的原结果', { timeout: 30000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
-  const browser = await playwright.chromium.launch({ executablePath: 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
+  const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
   try {
     const page = await browser.newPage(), now = Date.now();
     const task = { id: 'job_delayed', prompt: '完整原提示词', promptSha256: 'a'.repeat(64), referenceImages: [{}], submittedAt: new Date(now - 10000).toISOString(),

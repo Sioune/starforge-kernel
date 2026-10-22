@@ -7,7 +7,7 @@ const editor='<div data-content-generator-references="true"><img alt="原参考"
 let browser;
 before(async()=>{
  const {default:pw}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
- browser=await pw.chromium.launch({executablePath:'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
+ browser=await pw.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true,args:['--disable-gpu']});
 });
 after(async()=>{await browser?.close();});
 async function fixture(run){
