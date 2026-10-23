@@ -1268,7 +1268,8 @@ export function handBackManualIntervention(requestId: string | undefined) {
       reconcileAutomaticPlanningContinuations(parent.episode_id, `human:${requestId}`);
       reconcileAutomaticShotContinuations(parent.episode_id, `human:${requestId}`);
       const current = rowForEpisode(parent.episode_id);
-      if (current?.run_id === receipt.run_id && current.status === "running" && receipt.target_type === "shot")
+      if (current?.run_id === receipt.run_id && current.status === "running" && receipt.target_type === "shot"
+        && SHOT_WORK_STAGES.has(current.stage) && pipelineState(current).shotSchedulerVersion === 1)
         synchronizeShotPipelines(current, new Set([receipt.target_id]));
     }
   }
