@@ -250,6 +250,55 @@ function failedOwnedText(status: "running" | "attention" = "running") {
 }
 
 for (const status of ["running", "attention"] as const)
+test(`已变更输入的旧空文字技术失败自动交接：${status}`, async () => {
+  const f = failedOwnedText(status), original = get("SELECT * FROM jobs WHERE id=?", f.jobId), before = f.state();
+  const other = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId);
+  run("UPDATE shots SET prompt='新的确认画面：空室的门已关闭，室内无人。' WHERE id=?", f.shot.id);
+  if (status === "attention") run("UPDATE episode_pipelines SET status='attention' WHERE id=?", f.parent.id);
+  await step();
+  assert(f.state().assetDiscoveryTechnicalHandoffs[f.jobId]);
+  assert.notEqual(f.child().active_job_id, f.jobId);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.jobId), original);
+  assert.deepEqual(f.state().keyframeRounds, before.keyframeRounds);
+  assert.deepEqual(f.state().retryAttempts, before.retryAttempts);
+  assert.deepEqual(f.state().recoveryIssues[f.key].attempts, before.recoveryIssues[f.key].attempts);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId), other);
+  assert.equal(all("SELECT id FROM jobs WHERE target_id=? AND capability IN ('image','video')", f.shot.id).length, 0);
+  const count = all("SELECT id FROM jobs WHERE target_id=?", f.shot.id).length;
+  await step(); assert.equal(all("SELECT id FROM jobs WHERE target_id=?", f.shot.id).length, count, "Repeated ticks retain the new original request");
+});
+
+for (const scenario of ["unchanged", "manual-hold", "paused-parent", "cancelled-child", "owner", "run", "output", "remote", "nonretryable", "profile", "inflight"])
+test(`输入变化自动交接保护：${scenario}`, async () => {
+  const f = failedOwnedText(), state = f.state();
+  if (scenario !== "unchanged") run("UPDATE shots SET prompt='当前新确认画面：空室门已关闭。' WHERE id=?", f.shot.id);
+  if (scenario === "manual-hold") state.manualShotHold = { reason: "人工保留" };
+  if (scenario === "paused-parent") run("UPDATE episode_pipelines SET status='paused' WHERE id=?", f.parent.id);
+  if (scenario === "cancelled-child") run("UPDATE episode_shot_pipelines SET status='cancelled' WHERE id=?", f.childId);
+  if (scenario === "owner") run("UPDATE jobs SET input_json=json_set(input_json,'$.options.pipelineOwner.shotNodeId','foreign') WHERE id=?", f.jobId);
+  if (scenario === "run") state.recoveryIssues[f.key].runId = "old-run";
+  if (scenario === "output") run("UPDATE jobs SET output_json=? WHERE id=?", toJson({ kind: "text", text: "negative evidence must remain" }), f.jobId);
+  if (scenario === "remote") run("UPDATE jobs SET remote_task_id='uncollected-original' WHERE id=?", f.jobId);
+  if (scenario === "nonretryable") state.recoveryIssues[f.key].retryable = false;
+  if (scenario === "profile") run("UPDATE provider_profiles SET config_json=json_set(config_json,'$.model','changed-model') WHERE id='text-codex-local'");
+  if (scenario === "inflight") {
+    const made = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id, profileId: "text-codex-local",
+      request: { prompt: "Existing execution", options: { pipelineOwner: { pipelineId: f.parent.id, runId: f.parent.runId, shotNodeId: f.childId } } } });
+    assert(made.ok);
+  }
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson(state), f.childId);
+  const jobs = all("SELECT * FROM jobs WHERE target_id=? ORDER BY id", f.shot.id);
+  await step();
+  assert.equal(f.state().assetDiscoveryTechnicalHandoffs, undefined);
+  assert.equal(f.child().active_job_id, f.jobId);
+  assert.deepEqual(all("SELECT * FROM jobs WHERE target_id=? ORDER BY id", f.shot.id), jobs);
+  if (scenario === "unchanged") {
+    const parent = get<{ status: string; message: string }>("SELECT status,message FROM episode_pipelines WHERE id=?", f.parent.id)!;
+    assert.equal(parent.status, "attention"); assert.match(parent.message, /0 镜独立推进/);
+  }
+});
+
+for (const status of ["running", "attention"] as const)
 test(`原failed文字${status}+needs_decision明确恢复真实推进，原任务/其他镜头/付费预算不变`, async () => {
   const f = failedOwnedText(status), originalJob = get("SELECT * FROM jobs WHERE id=?", f.jobId), before = f.state();
   const other = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId);

@@ -346,6 +346,7 @@ type PipelineState = {
   mountedEvidenceHistoryRecovery?: { fromJobId: string; toJobId: string; inputSignature: string;
     historySignature: string; upgradedAt: string; previousError: { code?: string; message?: string }; resolvedAt?: string };
   assetDiscoveryScopeRepair?: { fromJobId: string; fromInputSignature: string; inputSignature: string; upgradedAt: string };
+  assetDiscoveryTechnicalHandoffs?: Record<string, { inputSignature: string; previousInputSignature: string; reconnectedAt: string }>;
   assetDiscoveryInventoryRecovery?: { fromJobId: string; latestJobId?: string; inputSignature: string; blockedInputSignature?: string; reconnectedAt: string };
   assetDiscoveryReports?: Record<string, { inputSignature: string; jobId: string; report: AssetDiscoveryReport }>;
   ownedTechnicalTextResumes?: Record<string, { version: 1; runId: string; issueKey: string; inputVersion: string;
@@ -942,7 +943,8 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
       && (Boolean(childState.blockedInputSignature)
       && childState.blockedInputSignature !== signature || Boolean(changedDiscoveryInput));
     const actualVideo = frontier === "create-assembly";
-    const gateReleased = current.stage === "keyframe-review" && frontier !== "keyframe-review";
+    const gateReleased = current.stage === "keyframe-review" && frontier !== "keyframe-review"
+      && (!childState.manualShotHold || holdReleased);
     // A human hold must not detach an in-flight prompt or paid generation.
     // Let its original stage collect/validate the original receipt first.
     if (holdReleased && current.active_job_id && getJobExecution(current.active_job_id)
@@ -1234,8 +1236,14 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
     return rowForEpisode(parent.episode_id);
   }
   const gateWaiting = incomplete.filter((child) => child.stage === "keyframe-review" && child.status === "paused");
-  const blocked = incomplete.filter((child) => child.status === "attention");
-  const active = incomplete.filter((child) => child.status === "running" && shotResumeScopeAllows(state, parent.run_id, child.id));
+  const stoppedRecovery = (child: PipelineRow) => {
+    const childState = pipelineState(child);
+    const issue = childState.activeRecoveryKey ? childState.recoveryIssues?.[childState.activeRecoveryKey] : undefined;
+    return child.status === "running" && issue?.runId === parent.run_id && issue.status === "needs_decision" ? issue : undefined;
+  };
+  const blocked = incomplete.filter((child) => child.status === "attention" || stoppedRecovery(child));
+  const active = incomplete.filter((child) => child.status === "running" && !stoppedRecovery(child)
+    && shotResumeScopeAllows(state, parent.run_id, child.id));
   const held = incomplete.filter((child) => child.status === "paused" && pipelineState(child).manualShotHold);
   const cancelled = incomplete.filter((child) => child.status === "cancelled");
   const gated = shouldStopAtKeyframeGate(pipelineConfig(parent).executionMode!, pipelineConfig(parent).runScope!);
@@ -1250,7 +1258,9 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
     const dependencyWaiting = active.length - independent.length;
     const allBlocked = (blocked.length > 0 || cancelled.length > 0 || held.length > 0) && !independent.length;
     const stage = incomplete.map((child) => child.stage).sort((a, b) => BASE_PROGRESS[a] - BASE_PROGRESS[b])[0];
-    const firstError = blocked[0] ? fromJson<{ code: string; message: string } | null>(blocked[0].error_json, null) : null;
+    const stopped = blocked[0] && stoppedRecovery(blocked[0]);
+    const firstError = blocked[0] ? fromJson<{ code: string; message: string } | null>(blocked[0].error_json, null)
+      ?? (stopped ? { code: stopped.code, message: stopped.message } : null) : null;
     const progress = children.reduce((sum, child) => sum + (child.status === "completed" ? BASE_PROGRESS["create-assembly"] : child.progress), 0) / children.length;
     updatePipeline(parent, { status: allBlocked ? "attention" : "running", stage, state, activeJobId: null, progress,
       error: allBlocked ? firstError ?? (cancelled.length ? { code: "PIPELINE_CANCELLED_CHECKPOINTS", message: `${cancelled.length} 个有效分镜仍已取消；需明确恢复本集取消检查点，尚未派发生成任务` }
@@ -6750,7 +6760,7 @@ function timeoutTextBinding(execution: NonNullable<ReturnType<typeof getJobExecu
 }
 
 function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, config: EpisodePipelineConfig,
-  serverTimeoutProof?: CodexTextQuiescenceProof, preflightTimeout = false) {
+  serverTimeoutProof?: CodexTextQuiescenceProof, preflightTimeout = false, changedDiscoverySource = false) {
   const key = state.activeRecoveryKey, issue = key ? state.recoveryIssues?.[key] : undefined;
   const parent = row.parent_pipeline_id ? get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id) : undefined;
   if (!row.scope_shot_id || !parent || parent.episode_id !== row.episode_id || parent.run_id !== row.run_id || !["running", "attention"].includes(parent.status)
@@ -6810,11 +6820,15 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
       const pending = state.assetDiscovery;
       const current = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
         pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
-      if (manualAssetRefConflict(shot.id) || current.inputSignature !== pending.input.inputSignature
+      if (manualAssetRefConflict(shot.id) || !changedDiscoverySource && current.inputSignature !== pending.input.inputSignature
         || issue.inputVersion !== pending.input.inputSignature || pending.invalidJobId || pending.outputRepair
         || pending.reconciliation && !mountedReconciliationCurrent(pending.reconciliation.context)
         || pending.appearance && (!propAppearanceCurrent(pending.appearance.context) || propContinuityApproval(shot.id).approved)) return;
       sourceVersion = current.inputSignature;
+      // Replacing an obsolete failed analysis is distinct from replaying it.
+      // Prove its immutable request against its ORIGINAL input; the fresh input
+      // will be inventoried and independently audited by the normal stage.
+      const original = changedDiscoverySource ? pending.input : current;
       if (pending.appearance) {
         const appearance = pending.appearance;
         if (appearance.plan) {
@@ -6834,8 +6848,8 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
         const prior = pending.proposalJobId ? getJobExecution(pending.proposalJobId) : undefined;
         if (prior?.job.status !== "succeeded" || prior.job.capability !== "text" || prior.job.targetType !== "shot"
           || prior.job.targetId !== shot.id || prior.job.output?.kind !== "text" || !sameOwner(prior.request)
-          || !assetDiscoveryReceiptInput(prior.request, current)
-          || !isDeepStrictEqual(parseAssetDiscovery(prior.job.output.text ?? "", current, true), pending.proposal)) return;
+          || !assetDiscoveryReceiptInput(prior.request, original)
+          || !isDeepStrictEqual(parseAssetDiscovery(prior.job.output.text ?? "", original, true), pending.proposal)) return;
         const version = base.options?.mountedEvidenceAuditVersion ?? 1;
         if (![1, 2, 3, 4, 5].includes(Number(version))) return;
         expected = pending.proposal.decision === "correct-asset"
@@ -6844,7 +6858,7 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
             ? mountedEvidenceAuditRequest(pending.input, pending.proposal, Number(version) as 1 | 2 | 3 | 4 | 5)
             : sceneBindingAuditRequest(pending.input.scene!, pending.proposal.bindings!, base.options?.sceneBindingAuditVersion === 2 ? 2 : 1);
       } else {
-        const sealed = assetDiscoveryReceiptInput(execution.request, current);
+        const sealed = assetDiscoveryReceiptInput(execution.request, original);
         if (!sealed || sealed.inputSignature !== pending.input.inputSignature) return;
         const version = base.options?.assetDiscoveryPolicyVersion ?? 1;
         if (![1, 2, 3, 4].includes(Number(version))) return;
@@ -6909,6 +6923,51 @@ function resumeFailedOwnedTechnicalText(row: PipelineRow, state: PipelineState, 
         sourceSeal: proof.sourceSeal, technicalAttempts: proof.issue.attempts.technical, resumedAt: nowIso(),
         previousRetryJobId: proof.issue.retryJobId,
         ...(proof.timeoutQuiescence ? { timeoutQuiescence: proof.timeoutQuiescence } : {}) } } };
+}
+
+/** A settled, empty technical failure must not pin an obsolete inventory forever.
+ * This retires only its checkpoint pointer, not its failure/history or budgets.
+ * Unchanged input keeps the finite technical stop; actual negative reports,
+ * deliberate holds, cancellations and uncertain native executions stay stopped. */
+async function reconnectChangedTechnicalDiscoveries(yieldIfBusy: () => Promise<void> | undefined): Promise<void> {
+  for (const snapshot of all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status IN ('running','attention')")) {
+    if (pipelineConfig(snapshot).runScope !== "production") continue;
+    for (const saved of shotRows(snapshot)) {
+      await yieldIfBusy();
+      const parent = rowForEpisode(snapshot.episode_id);
+      const row = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", saved.id);
+      if (!parent || parent.run_id !== snapshot.run_id || !["running", "attention"].includes(parent.status)
+        || !row || row.run_id !== parent.run_id || row.episode_id !== parent.episode_id
+        || !["running", "attention"].includes(row.status) || row.stage !== "prepare-assets"
+        || pipelineLaneById.has(parent.id) || pipelineLaneById.has(row.id)
+        || !shotResumeScopeAllows(pipelineState(parent), parent.run_id, row.id)) continue;
+      const state = pipelineState(row), pending = state.assetDiscovery;
+      const issue = state.activeRecoveryKey ? state.recoveryIssues?.[state.activeRecoveryKey] : undefined;
+      if (!pending || !["inventory", "mounted"].includes(pending.input.purpose ?? "")
+        || pending.reconciliation || pending.appearance || pending.input.formal || state.episodeCancellation
+        || issue?.status !== "needs_decision" || issue.code !== "CODEX_RUN_FAILED"
+        || !row.active_job_id || state.assetDiscoveryTechnicalHandoffs?.[row.active_job_id]) continue;
+      const current = assetDiscoveryInput(row.scope_shot_id!, pending.input.trigger, pending.input.purpose,
+        undefined, false, pending.input.mountedTargetIds);
+      if (current.inputSignature === pending.input.inputSignature
+        || !failedOwnedTechnicalTextProof(row, state, pipelineConfig(parent), undefined, false, true)) continue;
+      const jobId = row.active_job_id;
+      const next = { ...state, activeRecoveryKey: undefined, activeAction: undefined, activeTargetId: undefined,
+        assetDiscovery: undefined, blockedInputSignature: undefined, blockedJobReceipt: undefined,
+        assetDiscoveryTechnicalHandoffs: { ...state.assetDiscoveryTechnicalHandoffs, [jobId]: {
+          inputSignature: current.inputSignature, previousInputSignature: pending.input.inputSignature, reconnectedAt: nowIso() } } };
+      // No await between proof and guarded writes. The stage starts fresh TEXT
+      // validation on its next ordinary tick; this path cannot create media.
+      updatePipeline(row, { status: "running", activeJobId: null, state: next, error: null, finishedAt: null,
+        message: "旧文字核验未返回结果且依据已更新，自动按当前输入重新核验；原失败、成果和生图次数保留" }, parent.status);
+      if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
+        message: "已接回输入更新后的文字核验，其他质量卡点和人工确认保持" });
+      recordAutomationEvent({ episodeId: row.episode_id, runId: row.run_id, targetId: row.scope_shot_id, kind: "recovery",
+        detail: { action: "changed-technical-discovery-handoff", checkpointId: row.id, originalJobId: jobId,
+          previousInputSignature: pending.input.inputSignature, inputSignature: current.inputSignature,
+          result: "revalidating-current-input", budget: "unchanged" } });
+    }
+  }
 }
 
 /** A proved configuration failure has no text result to collect. An explicit
@@ -8644,6 +8703,7 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
    await measureBackground("pipeline-phase:scoped-dependencies", () => reconcileScopedDependencyResolutions(yieldIfBusy));
    await measureBackground("pipeline-phase:manual-keyframe-candidates", () => reconcileManualKeyframeContinuations(yieldIfBusy));
    await measureBackground("pipeline-phase:passed-keyframes", () => reconcilePassedKeyframeSelections(yieldIfBusy));
+   await measureBackground("pipeline-phase:changed-technical-discoveries", () => reconnectChangedTechnicalDiscoveries(yieldIfBusy));
    await measureBackground("pipeline-phase:continuations", () => reconcileAutomaticShotContinuationsBatch(yieldIfBusy));
   recoverySweep.settled("passive-recovery", recoveryVersion, recoveryInputVersion(db));
   }
