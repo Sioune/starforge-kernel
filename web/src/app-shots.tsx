@@ -1,6 +1,6 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
-import { resumePromptResult } from "./prompt-result-tracking.ts";
+import { restorablePromptJob } from "./prompt-result-tracking.ts";
 import { keyframeSelectionState } from "./keyframe-selection-state.ts";
 import { startPolling } from "./polling.ts";
 import { IdentityDecisionCard } from "./identity-decision-card.tsx";
@@ -105,7 +105,6 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   );
   type PromptTracking = { id: string; target: "keyframe" | "video"; videoModel?: string; draftRead?: DraftReadToken<ShotDraftField>; readOnly?: boolean };
   const [codexPromptJob, setCodexPromptJob] = useState<PromptTracking | null>(null);
-  const [pendingPromptResult, setPendingPromptResult] = useState<PromptTracking | null>(null);
   const [remediationAssetBusy, setRemediationAssetBusy] = useState(false);
   const [remediationAssetsPending, setRemediationAssetsPending] = useState(false);
   const [keyframeWriteNote, setKeyframeWriteNote] = useState("");
@@ -212,9 +211,8 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       // 运行中 → 继续跟踪；已完成但没落库 → 把结果恢复到编辑框并提示复核。
       const promptJobs = (data.jobs ?? []).filter((job) =>
         job.reviewKind === "keyframe-prompt" || job.reviewKind === "video-prompt");
-      const runningPromptJob = promptJobs.find((job) => job.status === "queued" || job.status === "running");
-      const completedPromptJob = promptJobs.find((job) => job.status === "succeeded");
-      const restoredJob = runningPromptJob ?? completedPromptJob;
+      const restoredJob = restorablePromptJob(promptJobs);
+      const runningPromptJob = restoredJob && ["queued", "running"].includes(restoredJob.status);
       if (restoredJob && !reviewJobId && !codexPromptJob && !writePromptInFlight.current) {
         const jobTarget = restoredJob.reviewKind === "video-prompt" ? "video" : "keyframe";
         const setCurrentNote = jobTarget === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
@@ -247,11 +245,15 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         setActiveReviewTarget(target);
         const setCurrentError = target === "keyframe" ? setKeyframeError : setVideoError;
         const setCurrentNote = target === "keyframe" ? setKeyframeWriteNote : setVideoWriteNote;
+        if (task.status === "stale") {
+          setBusyKind(""); setCodexPromptJob(null);
+          setCurrentNote(task.note ?? "历史提示词结果无需继续处理。");
+          return;
+        }
         if (task.status === "pending") {
           setBusyKind("");
-          setPendingPromptResult({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
           setCodexPromptJob({ id: task.job.id, target, readOnly: true, draftRead: reads[target] });
-          setCurrentNote("原任务结果尚未完成交接。可在下方继续处理已有结果，不必重新写作；卡点解决后原自动化会接管后续，主动暂停或取消仍保持停止。");
+          setCurrentNote("原任务结果正在后台自动交接，无需点击继续；完成后将自动更新。");
           return;
         }
         const focusResult = () => window.requestAnimationFrame(() => {
@@ -452,7 +454,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     setCurrentError("");
     setCurrentNote("");
     setCodexPromptJob(null);
-    setPendingPromptResult(null);
+
     try {
       if (usesCodex) {
         const videoModel = target === "video" ? currentVideoModel : undefined;
@@ -509,14 +511,19 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       try {
         const task = await api.codexPromptTask(shotId, codexPromptJob.id, codexPromptJob.readOnly === true);
         if (!active) return;
+        if (task.status === "stale") {
+          setBusyKind(""); setCodexPromptJob(null);
+          setCurrentNote(task.note ?? "历史提示词结果无需继续处理。");
+          return;
+        }
         if (task.status === "pending") {
           // Continue observing GET receipts: the background owner may finish
           // without any user action. Pending is not a terminal/manual stop.
-          setBusyKind(""); setPendingPromptResult(codexPromptJob);
-          setCurrentNote("原任务结果尚未完成交接。可继续处理已有结果，不必重新写作；卡点解决后原自动化会接管后续，主动暂停或取消仍保持停止。");
+          setBusyKind("");
+          setCurrentNote("原任务结果正在后台自动交接，无需点击继续；完成后将自动更新。");
           return;
         }
-        setPendingPromptResult(null);
+
         if (task.status === "queued" || task.status === "running") {
           setCurrentError("");
           setCurrentNote(task.note ?? (task.status === "queued"
@@ -958,10 +965,13 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     api.codexPromptTask(shotId, jobId, true)
       .then((task) => {
         if (!active) return;
+        if (task.status === "stale") {
+          setKeyframeWriteNote(task.note ?? "旧审计记录已保留，当前输入已更新，无需手动交接。");
+          return;
+        }
         if (task.status === "pending") {
-          setPendingPromptResult({ id: jobId, target: "keyframe", readOnly: true, draftRead: read });
           setCodexPromptJob(current => current ?? { id: jobId, target: "keyframe", readOnly: true, draftRead: read });
-          setKeyframeWriteNote("原审计记录已保留；当前版本的结果尚未处理。查看不会自动重审，可继续处理原任务结果。");
+          setKeyframeWriteNote("原审计记录已保留，后台正在自动交接结果。");
           return;
         }
         if (!active || task.status !== "succeeded" || !task.result) {
@@ -1315,10 +1325,6 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           <span className="hint">画幅 {data?.dramaAspect ?? "3:4"} · 2×2 四宫格 · 与成片同比例</span>
         </div>
         {keyframeWriteNote && <div className="prompt-write-note">{keyframeWriteNote}</div>}
-        {pendingPromptResult?.target === "keyframe" && <button disabled={Boolean(busyKind)} onClick={() => {
-          setCodexPromptJob(resumePromptResult(pendingPromptResult, draftFence));
-          setPendingPromptResult(null); setBusyKind("write-kf");
-        }}>继续处理原任务结果</button>}
         <ErrorLine text={keyframeError} />
       </div>
 
@@ -1592,10 +1598,6 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           {keyframeSelection.blocked && keyframeSelection.alternatives.length > 0 && <p className="hint">已有 {keyframeSelection.alternatives.length} 张通过候选，无需重新生图。换图后视频文字须按新图复审，自动模式会继续原检查点。</p>}
         </div>}
         <ErrorLine text={videoError} />
-        {pendingPromptResult?.target === "video" && <button disabled={Boolean(busyKind)} onClick={() => {
-          setCodexPromptJob(resumePromptResult(pendingPromptResult, draftFence));
-          setPendingPromptResult(null); setBusyKind("write-video");
-        }}>继续处理原任务结果</button>}
         {videoAuditRetryJobId && <button disabled={Boolean(busyKind)} onClick={async () => {
           const draftRead = draftFence.capture("video", true);
           setBusyKind("write-video");

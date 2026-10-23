@@ -411,7 +411,7 @@ test("已完成复审的手动候选切页恢复：父子 GET 都返回正文，
   updateShot(f.shot.id, { prompt: "人工已经修改剧情依据" });
   for (const path of [f.path, childPath]) {
     const stale = await (await api.request(path)).json() as any;
-    assert.equal(stale.status, "pending");
+    assert.equal(stale.status, "stale", "changed inputs are historical, not a manual handoff wait");
     assert.equal(stale.result, undefined);
   }
 });

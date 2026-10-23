@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createDraftReadFence } from "./draft-read-fence.ts";
-import { resumePromptResult } from "./prompt-result-tracking.ts";
+import { restorablePromptJob, resumePromptResult } from "./prompt-result-tracking.ts";
+
+test("后来的失败或取消不会恢复同类旧成功；其他类型仍可独立跟踪", () => {
+  for (const status of ["failed", "cancelled"]) {
+    const jobs = [{ id: "new", status, reviewKind: "keyframe-prompt" },
+      { id: "old", status: "succeeded", reviewKind: "keyframe-prompt" }];
+    assert.equal(restorablePromptJob(jobs), undefined);
+    const video = { id: "video", status: "running", reviewKind: "video-prompt" };
+    assert.equal(restorablePromptJob([...jobs, video]), video);
+  }
+});
 
 for (const target of ["video", "keyframe"] as const) {
   test(`${target} 继续原结果显式授权已有编辑/清空的草稿；等待期间的新编辑仍受保护`, () => {

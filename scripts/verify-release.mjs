@@ -124,6 +124,7 @@ run(process.execPath, [
   "src/providers/codex-thread-read.test.ts",
   "src/providers/codex-runtime-env.test.ts",
   "src/engine/result-receipts.test.ts",
+  "src/engine/prompt-result-handoff.test.ts",
   "src/runtime/process-watchdog.test.ts",
   "src/runtime/media-work.test.ts",
   "src/runtime/media-process-metrics.test.ts",

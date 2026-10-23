@@ -214,7 +214,9 @@ if (arg("--child")) {
         assert.equal(await page.getByText("当前页面加载失败，系统没有退出", { exact: true }).count(), 0);
         assert.deepEqual(snapshot(), beforeCase, `${name}: passive page modified business tables`);
         const continueButton = page.getByRole("button", { name: "继续处理原任务结果", exact: true });
-        if (name.startsWith("review-") || name.startsWith("resume-") || name === "shot" || state === "stale" || state?.startsWith("background")) await continueButton.waitFor();
+        const promptPage = routePath.startsWith("shot/");
+        if (promptPage) assert.equal(await continueButton.count(), 0, "Prompt handoff must not require a manual continue button");
+        else if (name.startsWith("review-") || name.startsWith("resume-") || state === "stale" || state?.startsWith("background")) await continueButton.waitFor();
         const finishedResult = () => kind === "prompt" ? page.getByRole("textbox", { name: "关键帧生图提示词", exact: true })
           : kind === "brief" ? page.getByRole("textbox", { name: "正向生图提示词", exact: true }) : null;
         const expectedResult = kind === "prompt" ? "后台完成的当前关键帧提示词" : "后台完成的当前资产设定";
@@ -255,7 +257,14 @@ if (arg("--child")) {
           assert.equal(await page.getByRole("textbox", { name: "关键帧生图提示词", exact: true }).count(), 0);
           assert.deepEqual(snapshot(), beforeCase);
         }
-        if (name.startsWith("resume-")) {
+        if (name === "resume-review-prompt") {
+          await transition("prompt", "receipt");
+          const afterBackground = snapshot();
+          await page.waitForFunction(() => document.querySelector('textarea[aria-label="关键帧生图提示词"]')?.value === "后台完成的当前关键帧提示词");
+          assert.equal(await continueButton.count(), 0);
+          assert.deepEqual(snapshot(), afterBackground, "Reading the background handoff must not write business data");
+          assert.equal(commands.filter(command => command.name === name).length, 0, "Prompt page must not POST to continue");
+        } else if (name.startsWith("resume-")) {
           allowAdvance = true;
           await page.getByRole("button", { name: "继续处理原任务结果", exact: true }).click();
           const started = Date.now();

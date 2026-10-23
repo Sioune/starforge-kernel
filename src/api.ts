@@ -4,6 +4,7 @@ import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposit
 import { jimengPreparationIssue, installJimengKeyframeEligibility } from "./engine/jimeng-input-eligibility.ts";
 import { listDurableTextInvocations, cancelDurableTextInvocation, authorizeDurableTextRetry } from "./engine/durable-invoke.ts";
 import { readResultReceipt, reconcileResultOnce, resultReceiptVersion } from "./engine/result-receipts.ts";
+import { currentPromptResult } from "./engine/prompt-result-handoff.ts";
 import { listMediaWork } from "./runtime/media-work.ts";
 import { mediaResourceSnapshot, mediaResourceDiagnostics } from "./runtime/media-resource-budget.ts";
 import { listJimengTakeoverOwners } from "./providers/takeover-owner.ts";
@@ -317,6 +318,20 @@ for (const path of ["/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/de
     let receipt = readResultReceipt(job.id);
     if (promptResult) {
       const options = getJobExecution(job.id)?.request.options as CodexPromptJobOptions | undefined;
+      if (!receipt && options?.remediationCycleId) {
+        const cycle = getRejectionRemediationCycle(options.remediationCycleId), shot = getShot(job.targetId);
+        if (cycle && ["ready", "applied"].includes(cycle.status)) {
+          const parsed = job.output?.kind === "text" ? parseShotPromptOutput(job.targetId, "keyframe", job.output.text ?? "", job.profileLabel,
+            undefined, undefined, options.keyframeQcFeedbackBlock) : undefined;
+          if (cycle.jobId === job.id && !rejectionRemediationSuperseded(cycle) && parsed?.ok
+            && (shot?.keyframePrompt === parsed.result.prompt || (shot && cycle.audit.checkedAt && shot.updatedAt <= cycle.audit.checkedAt
+              && cycle.audit.promptSha256 === sha256Hex(parsed.result.prompt))))
+            return c.json({ ok: true, status: "succeeded", target: "keyframe", job, result: parsed.result, remediation: cycle });
+          return c.json({ ok: true, status: "stale", job, note: "原审计已完成并保留，当前输入或成果已更新，无需手动重新交接旧结果。" });
+        }
+      }
+      if (!receipt && options?.promptRevision && !options.remediationCycleId && !currentPromptResult(job.id))
+        return c.json({ ok: true, status: "stale", job, note: "这是历史提示词结果，当前输入或任务已更新；无需处理或重新交接。" });
       // A passed manual candidate is a read result, not permission to save or
       // generate. Recover it even when the last command receipt said running.
       if (options?.promptTarget === "video" && options.videoFeedbackAudit && job.output?.kind === "text") {
@@ -3447,6 +3462,7 @@ api.post("/shots/:id/write-prompt", async (c) => {
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
         videoSourceSignature: target === "video" ? request.videoSourceSignature : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
+        videoProfileId: target === "video" ? body.videoProfileId ?? "" : undefined,
         keyframeQcFeedbackBlock: target === "keyframe" ? request.keyframeQcFeedbackBlock : undefined,
       },
     },
@@ -3467,6 +3483,7 @@ type CodexPromptJobOptions = {
   videoPromptAuditParentJobId?: string;
   videoAuditAttempt?: number;
   videoPromptModel?: string;
+  videoProfileId?: string;
   keyframeQcFeedbackBlock?: string;
   remediationCycleId?: string;
   remediationAttempt?: number;
@@ -3549,6 +3566,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
         videoReferenceManifest: target === "video" ? request.videoReferenceManifest : undefined,
         videoSourceSignature: target === "video" ? request.videoSourceSignature : undefined,
         videoPromptModel: target === "video" ? request.videoModel : undefined,
+        videoProfileId: target === "video" ? body.videoProfileId ?? "" : undefined,
         keyframeQcFeedbackBlock: target === "keyframe" ? request.keyframeQcFeedbackBlock : undefined,
       },
     },
@@ -3573,6 +3591,8 @@ api.post("/shots/:id/write-prompt/codex/:jobId/retry-audit", (c) => {
 
 /** 读取 Codex 提示词任务；未通过四格/台词/时间校验时自动修正一次。 */
 api.post("/shots/:id/write-prompt/codex/:jobId", async (c) => {
+  if (c.req.header("x-kernel-prompt-handoff") === "1" && !currentPromptResult(c.req.param("jobId")))
+    return fail(c as never, 409, "PROMPT_HANDOFF_SUPERSEDED", "原输入或任务已更新，不自动处理历史结果");
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const stored = promptResultExecution(c.req.param("jobId"), shot.id);

@@ -8,6 +8,7 @@ import { join, resolve } from "node:path";
 import { DATA_DIR, ROOT } from "./db.ts";
 import { selfHostedReferenceResponse, cleanupSelfHostedRefs } from "./reference-host.ts";
 import { api } from "./api.ts";
+import { createPromptResultHandoff } from "./engine/prompt-result-handoff.ts";
 import {
   getJob,
   configureWorkerLaneCapacity,
@@ -540,6 +541,17 @@ if (distributionAutomationEnabled) {
   setInterval(pumpBilibiliPublisher, Math.max(3_000, tickMs));
   pumpBilibiliPublisher();
 }
+
+// Ordinary writers also hand off their original result with the page closed.
+const promptResults = createPromptResultHandoff(async (shotId, jobId) => {
+  const response = await fetch(`${internalApiBaseUrl}/api/shots/${encodeURIComponent(shotId)}/write-prompt/codex/${encodeURIComponent(jobId)}`,
+    { method: "POST", headers: { "x-kernel-prompt-handoff": "1" }, signal: AbortSignal.timeout(30 * 60_000) });
+  if (!response.ok && response.status !== 409) throw new Error(`提示词结果交接失败 ${response.status}`);
+});
+if (backgroundAutomationEnabled) setInterval(() => {
+  void measureBackground("prompt-result-handoff", () => promptResults.tick())
+    .catch(error => console.error("[提示词结果交接]", error));
+}, tickMs);
 
 // 提示词写作任务完成后，即使页面已关闭也要自动执行驳回吸收审计与一次定向返工。
 const remediationReviews = createFairWorkPump<ReturnType<typeof listPendingRejectionRemediationReviews>[number]>({

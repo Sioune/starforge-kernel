@@ -647,7 +647,7 @@ export type WrittenPrompt = {
   referenceManifest?: string;
 };
 export type CodexPromptTask = {
-  status: "queued" | "running" | "retrying" | "assets_pending" | "succeeded" | "failed" | "cancelled" | "pending";
+  status: "queued" | "running" | "retrying" | "assets_pending" | "succeeded" | "failed" | "cancelled" | "pending" | "stale";
   target?: "keyframe" | "video";
   job: Job;
   result?: WrittenPrompt;
