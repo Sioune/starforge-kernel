@@ -31,7 +31,10 @@ export function checkpointMessageInfo(row:Row):CheckpointMessageInfo{
   const eligible=["running","attention"].includes(row.status);
   const gateImage=row.status==="paused"&&row.stage==="keyframe-review"&&!state.manualShotHold&&row.scope_shot_id
     ?selectedAssets(row.scope_shot_id,"image"):undefined;
-  const gateQc=gateImage?getKeyframeImageQc(gateImage.id):null;
+  // Most gate selections already passed. Avoid rebuilding their full continuity
+  // contexts on every task-center poll; only a stored failure can need this card.
+  const storedFailure=gateImage&&get("SELECT asset_id FROM keyframe_image_qc WHERE asset_id=? AND status IN ('failed','error')",gateImage.id);
+  const gateQc=storedFailure?getKeyframeImageQc(gateImage!.id):null;
   const gateFailure=gateQc&&!gateQc.manualReview?.valid&&(gateQc.status==="failed"
     ||gateQc.status==="error"&&gateQc.error?.retryable===false);
   if(gateFailure)blockers.push({key:`keyframe-quality:${gateImage!.id}`,label:"前镜关键帧需要处理",
