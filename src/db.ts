@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { measuredSql, memoHit } from "./performance/metrics.ts";
 import { installInputRevision, installPendingAuditIndex } from "./performance/input-revision.ts";
+import { installPromptHandoffIndex } from "./performance/prompt-handoff-index.ts";
 import { installRecoveryRevision } from "./performance/recovery-recheck.ts";
 import { installCostRevision } from "./performance/cost-revision.ts";
 import { installAssetNavigationRevision } from "./performance/asset-navigation-revision.ts";
@@ -283,6 +284,7 @@ db.exec(`CREATE INDEX IF NOT EXISTS idx_jobs_recent ON jobs (created_at DESC, id
     WHERE status IN ('succeeded','failed','cancelled');
   CREATE INDEX IF NOT EXISTS idx_jobs_drama_completed_recent ON jobs (drama_id, COALESCE(finished_at, created_at) DESC, id DESC)
     WHERE status IN ('succeeded','failed','cancelled');`);
+installPromptHandoffIndex(db);
 
 // 很早期的任务可能指向后来被“重拆分镜”替换掉的旧 target，无法再通过 JOIN 反查。
 // 若升级时库里明确只有一部漫剧，这些历史记录仍属于该项目；只补所有权，不改任务结果。

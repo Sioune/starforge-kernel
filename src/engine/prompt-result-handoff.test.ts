@@ -47,6 +47,23 @@ test("页面不打开也完成原结果交接；重复调度及服务重启不�
   assert.equal((await (await api.request(f.path)).json() as any).status, "succeeded");
   await worker().tick(); assert.equal(readResultReceipt(f.jobId)?.status, "succeeded");
   assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs); assert.deepEqual(getShot(f.shot.id), before);
+  updateShot(f.shot.id,{specJson:toJson({unrelatedMetadata:true})});
+  assert.equal(readResultReceipt(f.jobId),undefined);
+  assert.equal((await(await api.request(f.path)).json() as any).status,"succeeded","Unrelated metadata does not undo the completed handoff");
+  await createPromptResultHandoff(async()=>assert.fail("Completed result must not be processed again")).tick();
+});
+
+test("旧人工任务只接回仍在运行的原集，已完结历史不自动处理",async()=>{
+  const f=await fixture();complete(f.jobId);
+  const input=JSON.parse(get<{input_json:string}>("SELECT input_json FROM jobs WHERE id=?",f.jobId)!.input_json);
+  delete input.options.autoResultHandoff;run("UPDATE jobs SET input_json=? WHERE id=?",toJson(input),f.jobId);
+  assert.equal(currentPromptResult(f.jobId),false);
+  const {startEpisodePipeline}=await import("../pipeline/episode-pipeline.ts");
+  const p=startEpisodePipeline(f.episode.id)!;run("UPDATE episode_pipelines SET started_at='2020-01-01' WHERE id=?",p.id);
+  assert.equal(currentPromptResult(f.jobId),true);
+  run("UPDATE episode_pipelines SET status='completed' WHERE id=?",p.id);
+  assert.equal(currentPromptResult(f.jobId),false);
+  await worker().tick();assert.equal(readResultReceipt(f.jobId),undefined);
 });
 test("结果结构修正沿原请求自动交接至通过，只有一次文字修正、无媒体生成", async () => {
   const f = await fixture(); complete(f.jobId, "无效输出");
@@ -122,7 +139,26 @@ test("历史分批扫描期间新结果仍在下一轮交接；分页无遗漏",
   const entries = [];
   for (let i=0;i<52;i++) { const f=await fixture(); complete(f.jobId); entries.push(f); }
   const pump=worker(); await pump.tick();
-  const fresh=await fixture(); complete(fresh.jobId);
+  const fresh=await fixture();
+  run("UPDATE jobs SET created_at='2020-01-01' WHERE id=?",fresh.jobId);
+  complete(fresh.jobId); // An old request can finish after many newer requests.
   await pump.tick(); assert.equal(readResultReceipt(fresh.jobId)?.status,"succeeded");
+  for(let i=0;i<6;i++)await pump.tick();
   for (const f of entries) assert.equal(readResultReceipt(f.jobId)?.status,"succeeded");
+});
+
+test("专用索引只包含明确交接任务，大量旧记录不会进入后台扫描",async()=>{
+  const {PROMPT_HANDOFF_PREDICATE}=await import("../performance/prompt-handoff-index.ts");
+  const before=get<{n:number}>(`SELECT count(*) n FROM jobs WHERE ${PROMPT_HANDOFF_PREDICATE}`)!.n;
+  db.exec('BEGIN');
+  try {
+    for(let i=0;i<1500;i++)run(`INSERT INTO jobs(id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+      VALUES(?,'text','text-codex-local','{}','shot','archival-target',?,'succeeded','2020-01-01')`,"historical_"+i,toJson({options:{promptTarget:"keyframe"}}));
+    db.exec('COMMIT');
+  }catch(error){db.exec('ROLLBACK');throw error;}
+  const sql=`SELECT id FROM jobs INDEXED BY idx_jobs_auto_prompt_handoff WHERE ${PROMPT_HANDOFF_PREDICATE}
+    ORDER BY COALESCE(finished_at,created_at) DESC,id DESC LIMIT 10`;
+  const plan=toJson(db.prepare('EXPLAIN QUERY PLAN '+sql).all());
+  assert.match(plan,/idx_jobs_auto_prompt_handoff/);assert.doesNotMatch(plan,/TEMP B-TREE/);
+  assert.equal(get<{n:number}>(`SELECT count(*) n FROM jobs WHERE ${PROMPT_HANDOFF_PREDICATE}`)!.n,before);
 });

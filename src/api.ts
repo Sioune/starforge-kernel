@@ -332,6 +332,18 @@ for (const path of ["/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/de
       }
       if (!receipt && options?.promptRevision && !options.remediationCycleId && !currentPromptResult(job.id))
         return c.json({ ok: true, status: "stale", job, note: "这是历史提示词结果，当前输入或任务已更新；无需处理或重新交接。" });
+      if (!receipt && options?.promptRevision && options.promptTarget === "keyframe" && !options.remediationCycleId) {
+        const raw = get<{ response_json: string }>("SELECT response_json FROM job_result_receipts WHERE job_id=?", job.id);
+        const completed = fromJson<{ status?: string; job?: { output?: unknown }; error?: unknown }>(raw?.response_json, {});
+        if (JSON.stringify(completed.job?.output) === JSON.stringify(job.output)) {
+          if (completed.status === "failed") return c.json({ ok: true, status: "failed", target: "keyframe", job, error: completed.error });
+          if (completed.status === "succeeded" && job.output?.kind === "text") {
+            const parsed = parseShotPromptOutput(job.targetId, "keyframe", job.output.text ?? "", job.profileLabel,
+              undefined, undefined, options.keyframeQcFeedbackBlock);
+            if (parsed.ok) return c.json({ ok: true, status: "succeeded", target: "keyframe", job, result: parsed.result });
+          }
+        }
+      }
       // A passed manual candidate is a read result, not permission to save or
       // generate. Recover it even when the last command receipt said running.
       if (options?.promptTarget === "video" && options.videoFeedbackAudit && job.output?.kind === "text") {
@@ -3455,6 +3467,7 @@ api.post("/shots/:id/write-prompt", async (c) => {
         codexOutputSchema: target === "keyframe" ? KEYFRAME_PROMPT_OUTPUT_SCHEMA : VIDEO_PROMPT_OUTPUT_SCHEMA,
         promptTarget: target,
         promptRevision,
+        autoResultHandoff: true,
         autoApplyPrompt: target === "keyframe",
         videoFeedbackAudit: target === "video" && !body.pipelineTextReview,
         videoPromptWorkflowId: target === "video" && body.pipelineTextReview ? body.videoPromptWorkflowId : undefined,
@@ -3559,6 +3572,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
         codexOutputSchema: target === "keyframe" ? KEYFRAME_PROMPT_OUTPUT_SCHEMA : VIDEO_PROMPT_OUTPUT_SCHEMA,
         promptTarget: target,
         promptRevision,
+        autoResultHandoff: true,
         promptAttempt: 0,
         videoFeedbackAudit: target === "video" && !body.pipelineTextReview,
         videoPromptWorkflowId: target === "video" && body.pipelineTextReview ? body.videoPromptWorkflowId : undefined,
