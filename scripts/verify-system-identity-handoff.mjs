@@ -30,13 +30,16 @@ if(process.argv.includes('--child')){
     for(const pending of [false,true]){
       const drama=createDrama({title:`身份保存浏览器隔离 ${pending}`,enginePreferences:{automationMode:'codex'}});
       const episode=createEpisode({dramaId:drama.id,code:'TEST',title:'确认后自动接续'});
-      const story='旧纸平放在桌上，四角完整可见。';
+      const story=pending?'旧纸平放在桌上，四角完整可见。':'旧纸平放在桌上，四角完整可见；旧账册放在桌案右侧。';
       const shot=createShot({episodeId:episode.id,code:'SH007',title:'实体对应',prompt:story,specJson:toJson({firstFrame:story,lastFrame:story})});
       const item=createAssetItem({dramaId:drama.id,kind:'prop',entityCode:'PAPER',entityName:'八世记录',itemType:'prop-master',title:'八世记录形制锚点'});
       addShotAssetRef({shotId:shot.id,itemId:item.id});
+      const targets=[item.id],names=[item.entityName];
+      if(!pending){const second=createAssetItem({dramaId:drama.id,kind:'prop',entityCode:'BOOK',entityName:'旧账册',itemType:'prop-master',title:'旧账册形制锚点'});
+        addShotAssetRef({shotId:shot.id,itemId:second.id});targets.push(second.id);names.push(second.entityName);}
       const parent=startEpisodePipeline(episode.id,{executionMode:'keyframe-gated',autoReviewEnabled:false,textProfileId:'text-codex-local'});
       getEpisodePipeline(episode.id,true);const nodeId=newId('spipe'),at=new Date().toISOString();
-      const input=assetDiscoveryInput(shot.id,'已挂载道具名称待核','mounted',undefined,false,[item.id]),request=assetDiscoveryRequest(input);
+      const input=assetDiscoveryInput(shot.id,'已挂载道具名称待核','mounted',undefined,false,targets),request=assetDiscoveryRequest(input);
       const made=createJob({capability:'text',targetType:'shot',targetId:shot.id,profileId:'text-codex-local',request:{...request,options:{...request.options,
         pipelineOwner:{pipelineId:parent.id,runId:parent.runId,shotNodeId:nodeId}}}});assert(made.ok);
       db.prepare("UPDATE jobs SET status='succeeded',output_json=?,finished_at=? WHERE id=?").run(toJson({kind:'text',text:toJson({decision:'needs-decision',reason:'待人工确认旧纸对应记录资产',entities:[],corrections:[]})}),at,made.job.id);
@@ -52,7 +55,7 @@ if(process.argv.includes('--child')){
       getEpisodePipeline(episode.id,true);
       db.prepare(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,active_job_id,progress,message,error_json,created_at,updated_at)
         VALUES(?,?,?,?,?,?,'prepare-assets',?,?,?,?,?,?,?,?)`).run(nodeId,parent.id,shot.id,episode.id,parent.runId,pending?'running':'attention',toJson(parent.config),toJson(state),jobId,.2,'原身份待决定',pending?null:toJson(error),at,at);
-      fixtures.push({pending,dramaId:drama.id,episodeId:episode.id,shotId:shot.id,nodeId,originalJobId:made.job.id,activeJobId:jobId});
+      fixtures.push({pending,names,story,dramaId:drama.id,episodeId:episode.id,shotId:shot.id,nodeId,originalJobId:made.job.id,activeJobId:jobId});
     }
     writeFileSync(join(directory,'fixtures.json'),JSON.stringify(fixtures));db.close();process.disconnect?.();
   }else await import('../src/server.ts');
@@ -77,9 +80,26 @@ if(process.argv.includes('--child')){
         await route.continue();});page.on('pageerror',e=>errors.push(e.message));
       const original=db.prepare('SELECT * FROM jobs WHERE id=?').get(fixture.originalJobId);
       await page.goto(`${origin}/#/shot/${fixture.shotId}`);const card=page.locator('.identity-decision-card');await card.waitFor();
+      const expandedTasks=page.locator('button[aria-controls="global-task-center"][aria-expanded="true"]');
+      if(await expandedTasks.count())await expandedTasks.click();
       const save=card.getByRole('button',{name:'保存选择并自动继续本镜',exact:true});assert(await save.isDisabled());
-      await card.getByLabel('八世记录 对应画面原文',{exact:true}).selectOption({index:1});
-      await card.getByRole('button',{name:'确认是同一实体',exact:true}).click();
+      assert.equal(await card.locator('select[aria-label="八世记录 对应画面原文"]').count(),0,'Passage must be readable without opening a dropdown');
+      assert(await card.getByText('待人工确认旧纸对应记录资产',{exact:true}).isVisible(),'Actual refusal must be visible without expanding details');
+      for(const name of fixture.names){
+        const field=card.getByRole('group',{name:`${name} 对应画面原文`,exact:true});
+        assert(await field.getByText(fixture.story,{exact:true}).isVisible(),'Full authored passage is visible');
+        assert.equal(await field.locator('input:checked').count(),0,'Never infer an answer');
+      }
+      if(!fixture.pending){assert.equal(await card.getByLabel('本次核验的具体原因',{exact:true}).count(),1,'Batch refusal shown once');
+        await page.setViewportSize({width:760,height:1100});assert(await card.getByRole('group',{name:'八世记录 对应画面原文',exact:true}).isVisible());
+        assert(await card.evaluate(el=>el.scrollWidth<=el.clientWidth+1),'Narrow card must wrap full passages');
+        await card.screenshot({path:join(output,'readable-narrow-card.png')});await page.setViewportSize({width:1440,height:1100});}
+      await card.screenshot({path:join(output,`before-${fixture.pending?'pending':'continued'}.png`)});
+      for(const name of fixture.names){
+        const question=card.locator('.identity-question').filter({has:page.getByRole('group',{name:`${name} 对应画面原文`,exact:true})});
+        const confirm=question.getByRole('button',{name:'确认是同一实体',exact:true});assert(await confirm.isDisabled());
+        await question.getByLabel(`${name} 原文 1`,{exact:true}).check();await confirm.click();
+      }
       const response=page.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/identity-decision'));
       await save.click();assert.equal((await response).status(),202);
       await page.getByRole('status').filter({hasText:'选择已保存'}).first().waitFor();

@@ -2013,9 +2013,20 @@ h2 { font-size: 18px; letter-spacing: -.025em; }
 .identity-question blockquote { margin: 10px 0; padding: 10px 14px; border-left: 3px solid var(--accent); line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; }
 .identity-assets { display: flex; gap: 12px; flex-wrap: wrap; margin: 10px 0; }
 .identity-assets a { display: flex; gap: 10px; align-items: center; max-width: 100%; }
-.identity-assets img { width: 72px; height: 84px; object-fit: contain; border-radius: 6px; background: #101318; }
+.identity-assets img { width: 112px; height: 140px; object-fit: contain; border-radius: 6px; background: #101318; }
 .identity-assets small { display: block; color: var(--muted); }
 .identity-select { display: grid; gap: 6px; margin: 12px 0; }
 .identity-question details { margin-top: 12px; color: var(--muted); }
 .identity-question details p { overflow-wrap: anywhere; }
+.identity-reason { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: rgba(255, 159, 74, .06); }
+.identity-reason p { margin: 8px 0 0; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.identity-passages { min-width: 0; margin: 14px 0; padding: 0; border: 0; }
+.identity-passages legend { margin-bottom: 10px; font-weight: 600; }
+.identity-passage { display: flex; gap: 10px; align-items: flex-start; margin: 8px 0; padding: 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; }
+.identity-passage.selected { border-color: var(--accent); background: rgba(255, 159, 74, .06); }
+.identity-passage input { flex: 0 0 auto; width: auto; margin-top: 5px; accent-color: var(--accent); }
+.identity-passage > span { min-width: 0; }
+.identity-passage small { display: block; margin-bottom: 5px; color: var(--muted); }
+.identity-passage > span > span { display: block; line-height: 1.75; white-space: pre-wrap; overflow-wrap: anywhere; }
+.identity-asset-label { margin: 14px 0 6px; font-weight: 600; }
 .job-toast-target { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
