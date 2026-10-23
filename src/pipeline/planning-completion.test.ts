@@ -72,8 +72,10 @@ test("真实完整挂载应用直接建立独立镜头队列，未批准资产�
   const before = f.countJobs();
   const response = await api.request(`/episodes/${f.episode.id}/mount-assets/apply`, { method: "POST", headers: { "content-type": "application/json" }, body: toJson({ plan: mount.plan }) });
   assert.equal(response.status, 200, await response.clone().text());
-  // A running pre-shot parent is reconciled by the next background sweep.
-  assert.equal(reconcileAutomaticPlanningContinuations(f.episode.id), 1);
+  // Successful saves now hand back running parents immediately too. The next
+  // sweep must observe that completed handoff rather than repeat it.
+  assert.equal(f.row().status, "running");
+  assert.equal(reconcileAutomaticPlanningContinuations(f.episode.id), 0);
   assert.equal(f.row().stage, "prepare-assets"); getEpisodePipeline(f.episode.id);
   const children = all<any>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=?", f.row().id);
   assert.equal(children.length, 1); assert.equal(children[0].stage, "prepare-assets");
