@@ -95,6 +95,30 @@ test("后台进度、图片就绪及新增无关资产不使已选对应卡片�
   assert.equal(resolveShotIdentityDecision(f.episode.id,f.shot.id,body).resumed,true);
 });
 
+test("关键帧门槛模式旧否决的上下文过期后自动重新清点，保留原否决与次数，不留下消失的确认入口", async () => {
+  const f = fixture(), oldJob = get("SELECT * FROM jobs WHERE id=?", f.auditId);
+  const config = JSON.parse(get<any>("SELECT config_json FROM episode_pipelines WHERE id=?", f.parent.id)!.config_json);
+  run("UPDATE episode_pipelines SET config_json=? WHERE id=?", toJson({ ...config, executionMode: "keyframe-gated" }), f.parent.id);
+  const prior = createShot({ episodeId: f.episode.id, code: "SH002", title: "前镜更新", prompt: f.shot.prompt, specJson: f.shot.specJson });
+  run("UPDATE shots SET ord=1 WHERE id=?", prior.id);
+  run("UPDATE shots SET ord=2 WHERE id=?", f.shot.id);
+  run("UPDATE shots SET ord=3 WHERE id=?", f.sibling.id);
+  addShotAssetRef({ shotId: prior.id, itemId: f.room.id });
+  updateShot(f.shot.id, { specJson: toJson({ ...JSON.parse(f.shot.specJson), sceneContinuity: { mode: "continuous", previousShotId: prior.id } }) });
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1,
+    shotResumeFence: { runId: f.parent.runId, allowedCheckpointIds: [f.nodeId] } }), f.parent.id);
+  assert.equal(getShotIdentityDecision(f.episode.id, f.shot.id), null, "旧否决不能认证变化后的上下文");
+  await step(); await step();
+  const current = child(f), state = JSON.parse(current.state_json);
+  assert.equal(current.status, "running"); assert.ok(current.active_job_id);
+  assert.notEqual(current.active_job_id, f.auditId, "已衔接新的独立清点，未要求用户手动重启");
+  assert.equal(state.assetDiscovery.input.confirmed, f.state.assetDiscovery.input.confirmed);
+  assert.notEqual(state.assetDiscovery.input.inputSignature, f.state.assetDiscovery.input.inputSignature);
+  assert.deepEqual(state.retryAttempts, f.state.retryAttempts);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.auditId), oldJob);
+  const count = rows("jobs").length; await step(); assert.equal(rows("jobs").length, count);
+});
+
 test("替换菜单的所选实体身份改变仍拒绝旧选择，不受无关资产进度影响", () => {
   const f=fixture();
   const alt=createAssetItem({dramaId:f.drama.id,kind:"prop",entityCode:"ALT_SIG",entityName:"旧证包布",itemType:"prop-master",title:"替换旧布"});

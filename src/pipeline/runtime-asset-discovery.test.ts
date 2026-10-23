@@ -140,7 +140,7 @@ test(`旧来源报告耗尽后仅新的本镜历史证据唤醒原自动化，�
   const before = checkpoint(f.episode.id), jobs = all("SELECT * FROM jobs ORDER BY id");
   reconcileAutomaticShotContinuations(f.episode.id);reconcileAutomaticShotContinuations(f.episode.id);
   const status = get<any>("SELECT status FROM episode_pipelines WHERE id=?", parentId)!.status;
-  assert.equal(status, scenario === "changed-history" ? "running" : scenario === "paused" || scenario === "cancelled" ? scenario : "attention");
+  assert.equal(status, ["changed-history", "keyframe-gated"].includes(scenario) ? "running" : scenario === "paused" || scenario === "cancelled" ? scenario : "attention");
   assert.deepEqual(checkpoint(f.episode.id), before, "唤醒父级不篡改原子节点或假装清点已经通过");
   assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs, "接续识别本身不发起生成或代替独立审核");
 });

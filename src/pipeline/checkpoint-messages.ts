@@ -1,7 +1,8 @@
 import {createHash} from "node:crypto";
 import {fromJson,get} from "../db.ts";
 import {getAssetItem} from "../assets/asset-items.ts";
-import {getShot,getEpisode} from "../domain.ts";
+import {getShot,getEpisode,selectedAssets} from "../domain.ts";
+import {getKeyframeImageQc} from "../shots/keyframe-image-qc.ts";
 import type {RecoveryIssue} from "./recovery-policy.ts";
 import {currentHumanEntityDecisions} from "../assets/human-entity-decisions.ts";
 
@@ -10,8 +11,9 @@ export type CheckpointMessageInfo={summary:string;rawLength:number;detailsUrl:st
 type ErrorInfo={code:string;message:string};
 type State={independentAssetPreparation?:{suspended:{error:ErrorInfo;activeJobId?:string|null}};recoveryIssues?:Record<string,RecoveryIssue>;
   humanIdentityPending?:{receiptId:string};
+  manualShotHold?:unknown;
   assetPreparationFailures?:Record<string,{code:string;message:string;jobId:string|null;recoveryKey?:string;recoveredAt?:string;failedAt:string;retryable?:boolean}>};
-type Row={id:string;episode_id:string;scope_shot_id?:string|null;run_id:string;status:string;message:string;error_json:string|null;state_json:string;active_job_id?:string|null};
+type Row={id:string;episode_id:string;scope_shot_id?:string|null;run_id:string;status:string;stage?:string;message:string;error_json:string|null;state_json:string;active_job_id?:string|null};
 export const shortMessage=(text:string,max=220)=>{
   const value=String(text??"").trim();return value.length>max?Array.from(value.slice(0,max*2)).slice(0,max-1).join("")+"…":value;
 };
@@ -27,6 +29,14 @@ export function checkpointMessageInfo(row:Row):CheckpointMessageInfo{
   const href=row.scope_shot_id?`#/shot/${row.scope_shot_id}`:`#/episode/${row.episode_id}`;
   const blockers:CheckpointMessageInfo["blockers"]=[];
   const eligible=["running","attention"].includes(row.status);
+  const gateImage=row.status==="paused"&&row.stage==="keyframe-review"&&!state.manualShotHold&&row.scope_shot_id
+    ?selectedAssets(row.scope_shot_id,"image"):undefined;
+  const gateQc=gateImage?getKeyframeImageQc(gateImage.id):null;
+  const gateFailure=gateQc&&!gateQc.manualReview?.valid&&(gateQc.status==="failed"
+    ||gateQc.status==="error"&&gateQc.error?.retryable===false);
+  if(gateFailure)blockers.push({key:`keyframe-quality:${gateImage!.id}`,label:"前镜关键帧需要处理",
+    message:shortMessage(gateQc.report?.summary??gateQc.error?.message??"当前优选图核验未通过，请处理候选图。"),
+    mode:"manual",actionLabel:"处理关键帧",href});
   const receipt=eligible&&row.scope_shot_id&&state.humanIdentityPending?currentHumanEntityDecisions(row.scope_shot_id):undefined;
   const savedIdentity=Boolean(receipt&&receipt.id===state.humanIdentityPending?.receiptId&&receipt.runId===row.run_id
     &&receipt.checkpointId===row.id&&receipt.auditJobId===(state.independentAssetPreparation?.suspended.activeJobId??row.active_job_id)
@@ -54,12 +64,12 @@ export function checkpointMessageInfo(row:Row):CheckpointMessageInfo{
       ...(failure.jobId?{jobId:failure.jobId}:{}),...(issue?.code===code?{attempts:issue.attempts?.technical}: {})});
   }
   const assetManual=blockers.filter(b=>b.key.startsWith("asset:")&&b.mode==="manual").length;
-  const primary=savedIdentity?"身份选择已保存，等待自动复核；无需重复处理。":error?.code==="ASSET_DISCOVERY_DECISION"?"需确认本镜原文与资产的对应关系。"
+  const primary=gateFailure?`优选图核验未通过：${blockers[0].message}`:savedIdentity?"身份选择已保存，等待自动复核；无需重复处理。":error?.code==="ASSET_DISCOVERY_DECISION"?"需确认本镜原文与资产的对应关系。"
     :error?.code==="ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED"?"资产来源报告已修复三次，仍未通过核验，请核对分镜来源。"
     :error?shortMessage(error.message,200):shortMessage(row.message,220);
   const summary=shortMessage(primary+(assetManual?`另有 ${assetManual} 项独立资产需要处理。`:""),260);
   return {summary,rawLength:fullMessage(row).length,detailsUrl:`/api/episodes/${row.episode_id}/pipeline/checkpoints/${row.id}/messages`,
-    attention:eligible&&blockers.some(b=>b.mode==="manual"),
+    attention:(eligible||Boolean(gateFailure))&&blockers.some(b=>b.mode==="manual"),
     fingerprint:createHash("sha256").update(JSON.stringify([row.run_id,state.independentAssetPreparation?.suspended.activeJobId??row.active_job_id,
       blockers.map(b=>[b.key,b.message,b.mode,b.jobId])])).digest("hex"),blockers};
 }

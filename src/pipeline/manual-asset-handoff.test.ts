@@ -106,6 +106,28 @@ test(`${mode}: 实际人工特批接回取消且未执行的原造型核验；�
   assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
 });
 
+for (const parentStatus of ["running", "attention"])
+test(`真实保存后自动接回范围外原检查点：整集${parentStatus}，不恢复其他镜头`, async () => {
+  const f = fixture("keyframe-gated"), beforeJobs = all("SELECT * FROM jobs ORDER BY id");
+  run("UPDATE episode_pipelines SET status=?,state_json=? WHERE id=?", parentStatus,
+    toJson({ shotSchedulerVersion: 1, shotResumeFence: { runId: f.parent.run_id, allowedCheckpointIds: [f.siblingId] } }), f.parent.id);
+  const sibling = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.siblingId);
+  const response = await api.request(`/shots/${f.shot.id}/prop-continuity/approval`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: toJson({ approved: true }) });
+  assert.equal(response.status, 200);
+  const resumed = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.childId)!;
+  assert.equal(resumed.status, "running", "HTTP保存成功后立即交接，无需人工继续或等下一次点击");
+  assert.equal(resumed.active_job_id, f.jobId);
+  assert.deepEqual(JSON.parse(resumed.state_json).keyframeRounds, f.state.keyframeRounds);
+  assert.deepEqual(JSON.parse(resumed.state_json).retryAttempts, f.state.retryAttempts);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.siblingId), sibling);
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), beforeJobs);
+  const savedParent = get<any>("SELECT * FROM episode_pipelines WHERE id=?", f.parent.id)!;
+  assert.deepEqual(JSON.parse(savedParent.state_json).shotResumeFence.allowedCheckpointIds.sort(), [f.siblingId, f.childId].sort());
+  for (let i = 0; i < 4; i++) reconcileAutomaticShotContinuations(f.episode.id);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.childId), resumed);
+});
+
 test('先特批后补资产：文件批准到齐才自动交回，既有特批无需再次点击', () => {
   const f = fixture("keyframe-gated", true); setPropContinuityApproval(f.shot.id, true);
   reconcileAutomaticShotContinuations(f.episode.id); assert.equal(get<any>("SELECT status FROM episode_shot_pipelines WHERE id=?", f.childId)!.status, "attention");
@@ -113,10 +135,35 @@ test('先特批后补资产：文件批准到齐才自动交回，既有特批�
   reconcileAutomaticShotContinuations(f.episode.id); assert.equal(get<any>("SELECT status FROM episode_shot_pipelines WHERE id=?", f.childId)!.status, "running");
 });
 
+test("真实修改提示词保存后立即接回范围外旧检查点，拒绝的保存不产生接续授权", async () => {
+  const f = fixture("keyframe-gated");
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: "原独立核验否决" }), f.jobId);
+  run("UPDATE episode_pipelines SET status='running',state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1,
+    shotResumeFence: { runId: f.parent.run_id, allowedCheckpointIds: [f.siblingId] } }), f.parent.id);
+  const original = get("SELECT * FROM jobs WHERE id=?", f.jobId), sibling = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.siblingId);
+  const response = await api.request(`/shots/${f.shot.id}`, { method: "PATCH", headers: { "content-type": "application/json" },
+    body: toJson({ keyframePrompt: "已按人工核对保留桌案和纸页，修正原提示词。" }) });
+  assert.equal(response.status, 200);
+  const child = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.childId)!;
+  assert.equal(child.status, "running"); assert.equal(child.active_job_id, f.jobId);
+  assert.deepEqual(JSON.parse(child.state_json).keyframeRounds, f.state.keyframeRounds);
+  assert.deepEqual(get("SELECT * FROM jobs WHERE id=?", f.jobId), original);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.siblingId), sibling);
+
+  const other = fixture("keyframe-gated");
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1,
+    shotResumeFence: { runId: other.parent.run_id, allowedCheckpointIds: [other.siblingId] } }), other.parent.id);
+  const before = get("SELECT * FROM episode_shot_pipelines WHERE id=?", other.childId);
+  const rejected = await api.request(`/shots/${other.shot.id}/prop-continuity/approval`, { method: "POST",
+    headers: { "content-type": "application/json" }, body: toJson({ approved: "yes" }) });
+  assert.equal(rejected.status, 400); reconcileAutomaticShotContinuations(other.episode.id);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", other.childId), before);
+});
+
 for (const scenario of ["no-approval", "revoked", "stale-approval", "not-ready", "missing-file", "started", "attempted", "remote", "output", "invalid-cancellation-date",
   "foreign-run", "foreign-child", "altered-prompt", "not-appearance", "paused-child", "cancelled-child", "paused-parent", "cancelled-parent", "run-changed", "scope-fence", "manual-hold", "other-media"])
 test(`不越过真实人工边界或错误回执：${scenario}`, () => {
-  const f = fixture("keyframe-gated"); if (scenario !== "no-approval") setPropContinuityApproval(f.shot.id, true);
+  const f = fixture("keyframe-gated"); if (!["no-approval", "scope-fence"].includes(scenario)) setPropContinuityApproval(f.shot.id, true);
   if (scenario === "revoked") setPropContinuityApproval(f.shot.id, false);
   if (scenario === "stale-approval") run("UPDATE shot_prop_continuity_decisions SET created_at=? WHERE shot_id=?", new Date(Date.parse(f.blockedAt) - 1000).toISOString(), f.shot.id);
   if (scenario === "not-ready") run("UPDATE asset_items SET status='draft' WHERE id=?", f.location.id);

@@ -3,6 +3,7 @@ import type { CharacterLabelStyleId } from "../../src/shared/character-label-sty
 export type { CharacterLabelStyleId };
 import { SharedReadPool } from "./shared-read-pool.ts";
 import { ApiReadDependencies } from "./api-invalidation.ts";
+import { notifyPipelineSave } from "./pipeline-save-events.ts";
 import type { PropState } from "../../src/shots/prop-state-evidence.ts";
 import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
 const base = "";
@@ -68,7 +69,12 @@ async function call<T>(method: string, path: string, body?: unknown, options: Ca
   // its existing lifecycle; only explicitly bounded saves add a new deadline.
   const timeout = options.timeoutMs === undefined ? undefined : AbortSignal.timeout(options.timeoutMs);
   const signal = options.signal && timeout ? AbortSignal.any([options.signal, timeout]) : options.signal ?? timeout;
-  try { return await request<T>(method, path, body, signal); }
+  try {
+    const result = await request<T>(method, path, body, signal);
+    reads.invalidate(affected);
+    notifyPipelineSave(method, path);
+    return result;
+  }
   catch (error) {
     if ((error as { definiteRejection?: boolean }).definiteRejection) throw error;
     throw new WriteResultUnknownError(error);

@@ -696,23 +696,30 @@ function returnedOwnedTextReceipt(child: PipelineRow, parent: PipelineRow): bool
  * current inputs and independently audits them, retaining all generation budgets. */
 function changedOwnedDiscoveryInput(child: PipelineRow, parent: PipelineRow): string | undefined {
   const config = pipelineConfig(parent), state = pipelineState(child), pending = state.assetDiscovery;
+  const code = fromJson<{code?:string}>(child.error_json,{}).code;
   if (child.status !== "attention" || !child.scope_shot_id || pipelineLaneById.has(child.id)
-    || config.executionMode !== "end-to-end" || config.runScope !== "production"
-    || !["ASSET_DISCOVERY_INVALID", "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED"].includes(fromJson<{code?:string}>(child.error_json,{}).code??"")
+    || config.runScope !== "production" || state.manualShotHold || state.episodeCancellation
+    || !["ASSET_DISCOVERY_INVALID", "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED", "ASSET_DISCOVERY_DECISION"].includes(fromJson<{code?:string}>(child.error_json,{}).code??"")
     || !pending || !["inventory", "mounted"].includes(pending.input.purpose??"")
-    || pending.proposal || pending.reconciliation || pending.appearance || pending.input.formal || state.independentAssetPreparation) return;
+    || pending.reconciliation || pending.appearance || pending.input.formal || state.independentAssetPreparation) return;
+  if (pending.proposal && code !== "ASSET_DISCOVERY_DECISION") return;
   const execution = child.active_job_id ? getJobExecution(child.active_job_id) : undefined;
   const owner = execution?.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
   if (execution?.job.status !== "succeeded" || execution.job.capability !== "text" || execution.job.output?.kind !== "text"
     || execution.job.targetType !== "shot" || execution.job.targetId !== child.scope_shot_id
     || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id
-    || !assetDiscoveryReceiptInput(execution.request,pending.input)) return;
+    || !(pending.proposal ? mountedEvidenceAuditReceiptMatches(execution.request,pending.input,pending.proposal)
+      : assetDiscoveryReceiptInput(execution.request,pending.input))) return;
   if(get<{n:number}>(`SELECT COUNT(*) n FROM jobs WHERE target_type='shot' AND target_id=? AND capability='text'
     AND status IN ('queued','running') AND json_extract(input_json,'$.options.pipelineOwner.pipelineId')=?
     AND json_extract(input_json,'$.options.pipelineOwner.runId')=? AND json_extract(input_json,'$.options.pipelineOwner.shotNodeId')=?`,
     child.scope_shot_id,parent.id,parent.run_id,child.id)?.n)return;
   const current = assetDiscoveryInput(child.scope_shot_id,pending.input.trigger,pending.input.purpose,
     undefined,false,pending.input.mountedTargetIds);
+  // A changed authored story has its own inventory workflow. This recovery is
+  // for a still-owned refusal whose contextual evidence changed, not a way to
+  // certify old findings or proposals against a different story.
+  if (code === "ASSET_DISCOVERY_DECISION" && current.confirmed !== pending.input.confirmed) return;
   return current.inputSignature !== pending.input.inputSignature ? current.inputSignature : undefined;
 }
 
@@ -849,6 +856,7 @@ function exhaustedKeyframeQualityStop(child: PipelineRow, state: PipelineState, 
 function changedBlockedCheckpointCanContinue(child: PipelineRow, parent: PipelineRow, shot: Shot): boolean {
   if (child.status !== "attention" || pipelineLaneById.has(child.id)) return false;
   const state = pipelineState(child);
+  if (state.manualShotHold || state.episodeCancellation) return false;
   if (exhaustedKeyframeQualityStop(child, state, shot)) return false;
   if (!state.blockedInputSignature || state.blockedInputSignature === shotCheckpointSignature(shot)) return false;
   if (!state.assetDiscovery) return true;
@@ -897,13 +905,14 @@ function assetReviewPolicyCheckpoint(child: PipelineRow, parent: PipelineRow) {
   return proof && { itemId: item.id, jobId: proof.jobId, assetId: proof.asset.id, paidAttempts: proof.paidAttempts, limit: proof.limit, final: proof.final };
 }
 
-function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
+function synchronizeShotPipelines(parent: PipelineRow, onlyShotIds?: Set<string>): PipelineRow[] {
   ensureShotPipelineTable();
   const shots = listShots(parent.episode_id);
   const old = new Map(shotRows(parent).map((child) => [child.scope_shot_id!, child]));
   const state = pipelineState(parent);
   let legacyActiveClaimed = false;
   for (const shot of shots) {
+    if (onlyShotIds && !onlyShotIds.has(shot.id)) continue;
     const current = old.get(shot.id);
     if (!shotResumeScopeAllows(state, parent.run_id, current?.id)) continue;
     if (!current) {
@@ -934,6 +943,7 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     // Explicit single-shot pauses remain stopped. The separate, configured
     // keyframe-review gate may still be released by its confirmed approval.
     const childState = pipelineState(current);
+    if (childState.episodeCancellation || current.status === "attention" && childState.manualShotHold) continue;
     const holdReleased = current.status === "paused" && manualHeldResultReady(current, shot);
     if (current.status === "paused" && current.stage !== "keyframe-review" && !holdReleased) continue;
     const frontier = shotFrontier(parent, shot, childState);
@@ -995,24 +1005,67 @@ function synchronizeShotPipelines(parent: PipelineRow): PipelineRow[] {
     }
   }
   // Replaced/deleted shots are tombstones, never eligible for callbacks or dispatch.
-  for (const child of old.values()) if (!shots.some((shot) => shot.id === child.scope_shot_id) && child.status !== "cancelled") {
+  for (const child of old.values()) if ((!onlyShotIds || onlyShotIds.has(child.scope_shot_id!))
+    && !shots.some((shot) => shot.id === child.scope_shot_id) && child.status !== "cancelled") {
     updatePipeline(child, { status: "cancelled", message: "分镜已被替换，旧检查点保留但不再推进", finishedAt: nowIso() });
   }
   return shotRows(parent).filter((child) => shots.some((shot) => shot.id === child.scope_shot_id));
+}
+
+/** A later saved human edit authorizes its own blocked checkpoint, including
+ * outside an earlier single-shot fence. Never retire the fence or include a
+ * sibling merely because shared library progress changed its signature. */
+function reconcileSavedShotScope(parent: PipelineRow): PipelineRow {
+  const state = pipelineState(parent), fence = state.shotResumeFence;
+  if (!fence || fence.runId !== parent.run_id || !Array.isArray(fence.allowedCheckpointIds)
+    || !fence.allowedCheckpointIds.every(id => typeof id === "string" && id.length > 0)
+    || pipelineConfig(parent).runScope !== "production" || state.episodeCancellation || state.manualShotHold) return parent;
+  const allowed = new Set(fence.allowedCheckpointIds);
+  for (const child of shotRows(parent)) {
+    const childState = pipelineState(child), shot = child.scope_shot_id && getShot(child.scope_shot_id);
+    if (allowed.has(child.id) || child.status !== "attention" || !shot || pipelineLaneById.has(child.id)
+      || childState.manualShotHold || childState.episodeCancellation || childState.independentAssetPreparation
+      || hasInFlightKeyframeWork(shot.id)) continue;
+    const active = child.active_job_id ? getJobExecution(child.active_job_id)?.job : undefined;
+    if (active && ["queued", "running"].includes(active.status)) continue;
+    const approval = propContinuityApproval(shot.id);
+    const saved = approval.approved && approval.decidedAt && Date.parse(approval.decidedAt) > Date.parse(child.updated_at)
+      || get(`SELECT request_id FROM automation_manual_interventions WHERE run_id=? AND (target_type='shot' AND target_id=?
+        OR target_type='asset-item' AND target_id IN (WITH RECURSIVE affected(id) AS (
+          SELECT item_id FROM shot_asset_refs WHERE shot_id=? UNION SELECT d.depends_on_id FROM asset_dependencies d JOIN affected a ON d.item_id=a.id
+        ) SELECT id FROM affected))
+        AND outcome='accepted' AND created_at>? AND action NOT LIKE '%:pause' AND action NOT LIKE '%:cancel'
+        AND action NOT LIKE '%:reset' AND action NOT LIKE '%:resume' LIMIT 1`, parent.run_id, shot.id, shot.id, child.updated_at);
+    if (!saved || !(humanResolvedCancelledAppearance(child, parent)
+      || changedBlockedCheckpointCanContinue(child, parent, shot) || changedOwnedDiscoveryInput(child, parent))) continue;
+    allowed.add(child.id);
+    recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: shot.id, kind: "recovery",
+      detail: { action: "saved-human-checkpoint-scope", checkpointId: child.id, result: "validating", budget: "unchanged" } });
+  }
+  if (allowed.size === fence.allowedCheckpointIds.length) return parent;
+  updatePipeline(parent, { state: { ...state, shotResumeFence: { ...fence, allowedCheckpointIds: [...allowed].sort() } } });
+  return get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", parent.id)!;
+}
+
+function resolvedKeyframeDependency(child: PipelineRow): boolean {
+  const state = pipelineState(child);
+  return child.status === "attention" && child.stage === "generate-keyframes" && !child.active_job_id
+    && !state.manualShotHold && !state.episodeCancellation && !pipelineLaneById.has(child.id)
+    && fromJson<{code?:string}>(child.error_json,{}).code === "KEYFRAME_DEPENDENCY_REVIEW_BLOCKED"
+    && Boolean(child.scope_shot_id && sceneRelation(child.scope_shot_id)?.ready);
 }
 
 /** Attention is an aggregate display, not a user pause. Recompute schedulability
  * from the original run after a real resolution, a returned result, or a newly
  * added independent shot. No child error, retry ledger or payment ceiling resets. */
 export function reconcileAutomaticShotContinuations(episodeId?: string, source = "scheduler") {
-  for (const parent of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status IN ('running','attention')
+  for (let parent of all<PipelineRow>(`SELECT * FROM episode_pipelines WHERE status IN ('running','attention')
     AND json_extract(state_json,'$.shotSchedulerVersion')=1${episodeId ? " AND episode_id=?" : ""}`,
     ...(episodeId ? [episodeId] : []))) {
     if (!SHOT_WORK_STAGES.has(parent.stage) || pipelineLaneById.has(parent.id)) continue;
+    parent = reconcileSavedShotScope(parent);
     const state = pipelineState(parent), config = pipelineConfig(parent), children = shotRows(parent);
-    if (parent.status === "running" && !children.some(child => child.status === "attention" && (child.active_job_id
-      || child.stage === "prepare-assets" && ["ASSET_BRIEF_REVIEW_FAILED", "ASSET_IMAGE_REVIEW_DECISION", "ASSET_IMAGE_REVIEW_FAILED", "ASSET_IMAGE_BUDGET_EXHAUSTED"]
-        .includes(fromJson<{code?:string}>(child.error_json, {}).code ?? "")))) continue;
+    if (parent.status === "running" && !children.some(child => child.status === "attention")) continue;
     const shots = listShots(parent.episode_id);
     const automatic = config.executionMode === "end-to-end" && config.runScope === "production";
     const permitted = children.filter(child => shotResumeScopeAllows(state, parent.run_id, child.id)
@@ -1032,7 +1085,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     const preparations = permitted.filter(child => recoveredOriginalVideoPreparation(child, parent));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!;
-      if (child.status === "attention") return Boolean(briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
         || changedBlockedCheckpointCanContinue(child, parent, shot));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -1044,12 +1097,21 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
-    const returned = permitted.filter(child => briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
+    const returned = permitted.filter(child => resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
     if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
     if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
       message: "检测到已解决的卡点或可独立推进工作，原自动化接管后续；其余卡点、人工暂停和生成预算保留" });
     for (const repaired of returned) {
+      if (resolvedKeyframeDependency(repaired)) {
+        const next = clearActiveState(repaired, pipelineState(repaired));
+        delete next.dependencyWait; delete next.blockedInputSignature;
+        updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
+          message: "前镜已有当前有效的质检或人工复核，自动接续本镜 Last 承接；原次数保留" });
+        recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
+          detail: { action: "accepted-keyframe-dependency-handoff", checkpointId: repaired.id, result: "resumed", budget: "unchanged" } });
+        continue;
+      }
       const next = { ...pipelineState(repaired) }, key = next.activeRecoveryKey ?? `${repaired.stage}:${repaired.scope_shot_id}:blocked`;
       if (next.recoveryIssues?.[key]) {
         next.recoveryIssues = { ...next.recoveryIssues, [key]: { ...next.recoveryIssues[key], status: "retry_at", nextCheckAt: nowIso() } };
@@ -1197,14 +1259,17 @@ export function reconcileAutomaticPlanningContinuations(episodeId?: string, sour
 
 export function handBackManualIntervention(requestId: string | undefined) {
   if (!requestId) return;
-  const receipts = all<{ run_id: string; action: string }>(
-    "SELECT run_id,action FROM automation_manual_interventions WHERE request_id=? AND outcome='accepted'", requestId);
+  const receipts = all<{ run_id: string; action: string; target_type: string; target_id: string }>(
+    "SELECT run_id,action,target_type,target_id FROM automation_manual_interventions WHERE request_id=? AND outcome='accepted'", requestId);
   for (const receipt of receipts) {
     if (/:(pause|cancel|reset|resume)$/u.test(receipt.action)) continue;
-    const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE run_id=? AND status='attention'", receipt.run_id);
+    const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE run_id=? AND status IN ('running','attention')", receipt.run_id);
     if (parent) {
       reconcileAutomaticPlanningContinuations(parent.episode_id, `human:${requestId}`);
       reconcileAutomaticShotContinuations(parent.episode_id, `human:${requestId}`);
+      const current = rowForEpisode(parent.episode_id);
+      if (current?.run_id === receipt.run_id && current.status === "running" && receipt.target_type === "shot")
+        synchronizeShotPipelines(current, new Set([receipt.target_id]));
     }
   }
 }
@@ -4737,20 +4802,27 @@ async function tickPromptStage(
   });
 }
 
-/** A completed video does not retire its Last-frame quality dependency. Review
- * under the waiting child's lane/owner, without reopening or regenerating the
- * completed source. Only the original, authorized production run may do this. */
+/** A source at its natural keyframe gate also needs current Last evidence.
+ * The authorized waiting child owns this read-only review, even if an earlier
+ * single-shot resume excluded the source from generation. It cannot release
+ * the gate, a deliberate hold, or authorize source regeneration. */
 function completedKeyframeDependency(row: PipelineRow, allowAttention = false) {
   if (!row.scope_shot_id || row.stage !== "generate-keyframes" || row.active_job_id) return;
+  if (pipelineState(row).manualShotHold || pipelineState(row).episodeCancellation) return;
   const relation = sceneRelation(row.scope_shot_id);
   if (relation?.mode !== "continuous" || relation.ready || !relation.previousShotId) return;
   const source = get<PipelineRow>(`SELECT * FROM episode_shot_pipelines
     WHERE parent_pipeline_id=? AND run_id=? AND scope_shot_id=?`, row.parent_pipeline_id!, row.run_id, relation.previousShotId);
   const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", row.parent_pipeline_id!);
   if (!parent || !(parent.status === "running" || allowAttention && parent.status === "attention") || parent.run_id !== row.run_id
-    || pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production"
-    || !source || source.status !== "completed" || source.active_job_id || pipelineLaneById.has(source.id)
-    || !shotResumeScopeAllows(pipelineState(parent), row.run_id, source.id)) return;
+    || pipelineConfig(parent).runScope !== "production"
+    || !shotResumeScopeAllows(pipelineState(parent), row.run_id, row.id)
+    || !source || source.active_job_id || pipelineLaneById.has(source.id)
+    || pipelineState(source).manualShotHold || pipelineState(source).episodeCancellation
+    || !(source.status === "completed" && pipelineConfig(parent).executionMode === "end-to-end"
+      && shotResumeScopeAllows(pipelineState(parent), row.run_id, source.id)
+      || source.status === "paused" && source.stage === "keyframe-review"
+      && shouldStopAtKeyframeGate(pipelineConfig(parent).executionMode!, pipelineConfig(parent).runScope!))) return;
   const image = selectedAssets(source.scope_shot_id!, "image");
   return { shotId: source.scope_shot_id!, source, parent, image, qc: image ? getKeyframeImageQc(image.id) : null, reason: relation.reason };
 }
@@ -4760,6 +4832,10 @@ function completedKeyframeDependency(row: PipelineRow, allowAttention = false) {
  * the source checkpoint. No new round, counter reset, or replay of the old video. */
 function repairCompletedKeyframeDependency(row: PipelineRow, dependency: NonNullable<ReturnType<typeof completedKeyframeDependency>>): boolean {
   const { source, parent, image, qc, shotId } = dependency;
+  // A gate authorizes review of its existing selection, never generation or
+  // video replacement outside the saved scope.
+  if (source.status !== "completed" || pipelineConfig(parent).executionMode !== "end-to-end"
+    || !shotResumeScopeAllows(pipelineState(parent), row.run_id, source.id)) return false;
   const state = pipelineState(source), shot = getShot(shotId), video = selectedAssets(shotId, "video");
   let round = currentKeyframeRound(state, shotId);
   const lifetime = state.keyframeRemediationAttempts?.[shotId]?.attempts ?? 0;
@@ -4810,7 +4886,7 @@ async function reviewCompletedKeyframeDependency(row: PipelineRow, config: Episo
   const { shotId, image, qc } = dependency;
   const source = getShot(shotId)!;
   const block = (message: string) => new PipelineApiError("KEYFRAME_DEPENDENCY_REVIEW_BLOCKED",
-    `${source.code} 已完成视频，但后镜所需原关键帧仍不可用：${message}；原视频与本镜检查点保留`, false);
+    `${source.code} 后镜所需原关键帧仍不可用：${message}；请处理前镜候选，本镜随后自动接续，原成果与检查点保留`, false);
   if (!image || !existsSync(image.path)) throw block(dependency.reason);
   if (qc?.manualReview?.decision === "revoke" && qc.manualReview.signature === qc.reviewSignature
     || listRejections("shot", shotId).some(rejection => !rejection.resolved)) throw block("存在未解除的人工驳回，请在前镜候选中处理");
@@ -4825,7 +4901,7 @@ async function reviewCompletedKeyframeDependency(row: PipelineRow, config: Episo
   const state = pipelineState(row);
   updatePipeline(row, { state: { ...state, activeAction: "dependency-keyframe-review", activeTargetId: shotId,
     dependencyReviews: { ...state.dependencyReviews, [image.id]: record } },
-    message: `正在自动复审前镜 ${source.code} 原优选图，解除 Last 承接等待；保留已完成视频，不重复生图` });
+    message: `正在自动复审前镜 ${source.code} 原优选图，解除 Last 承接等待；原成果及整集确认门槛保留，不重复生图` });
   const reviewed = await runKeyframeImageQc(shotId, image.id, { profileId,
     force: Boolean(qc?.report && qc.report.version !== "keyframe-image-qc-v3") });
   const current = reloadPipeline(row);

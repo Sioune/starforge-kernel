@@ -89,6 +89,62 @@ test(`已完成前镜的${mode}质检由等待镜复审，原运行及视频保�
   noPaidDuplication(f);
 });
 
+async function gatedSource() {
+  const f = await fixture(); adapter.run = async () => answer(); await step();
+  updateShot(f.shots[0].id, { keyframePrompt: `${boundary} 灯光重新校准。` });
+  run("UPDATE assets SET selected=0 WHERE id=?", f.video.id);
+  const source = child(f.shots[0].id), waiter = child(f.shots[1].id);
+  const config = { ...getEpisodePipeline(f.episode.id)!.config, executionMode: "keyframe-gated" };
+  run("UPDATE episode_pipelines SET status='running',config_json=?,state_json=? WHERE id=?", toJson(config),
+    toJson({ shotSchedulerVersion: 1, shotResumeFence: { runId: f.parent.runId, allowedCheckpointIds: [waiter.id] } }), f.parent.id);
+  run("UPDATE episode_shot_pipelines SET status='paused',stage='keyframe-review' WHERE id=?", source.id);
+  return { ...f, source, waiter };
+}
+
+test("等待整集确认且在续跑范围外的前镜自动复审；通过后后镜继续，前镜门槛及次数不变", async () => {
+  const f = await gatedSource(), originalSource = child(f.shots[0].id); let calls = 0;
+  adapter.run = async () => { calls++; return answer(); };
+  await step(); assert.equal(calls, 1); assert.equal(getKeyframeImageQc(f.image.id)?.status, "passed");
+  assert.deepEqual(child(f.shots[0].id), originalSource);
+  assert.equal(sceneRelation(f.shots[1].id)?.ready, true);
+  await step(); assert.equal(calls, 1);
+  assert.equal(child(f.shots[1].id).state.dependencyWait, undefined);
+  assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE capability IN ('image','video')")!.n, 0);
+});
+
+test("自然确认门槛前镜复审失败：任务中心明确定位前镜，不能反复复审成通过", async () => {
+  const f = await gatedSource(); let calls = 0;
+  adapter.run = async () => { calls++; return { ok: true, output: { kind: "text", text: toJson({ overall: "fail", score: 20,
+    summary: "案面缺少三份独立记录", hardIssues: ["记录缺份"], warnings: [], feedback: "补齐八份", propStates: [], findings: [{
+      ruleId: "CONTINUITY", applicability: "applicable", condition: "八份独立记录", severity: "error", message: "记录缺份",
+      evidence: [{ sourceId: "image:1", location: "右下 Last", observation: "只见五份，缺三份" }],
+      expected: "八份独立记录", repair: { action: "correct-asset", instruction: "补齐八份独立记录" },
+    }] }) } }; };
+  await step(); assert.equal(calls, 1); assert.equal(child(f.shots[0].id).status, "paused");
+  const feed = getPipelineExecutionSnapshot().pipelines.find(p => p.id === f.parent.id)!;
+  const sourceEntry = feed.checkpoints!.find(c => c.id === f.source.id)!;
+  assert.equal(sourceEntry.messageInfo?.attention, true);
+  assert.match(sourceEntry.messageInfo!.summary, /缺少三份/);
+  assert.equal(sourceEntry.messageInfo!.blockers[0].href, `#/shot/${f.shots[0].id}`);
+  assert.equal(child(f.shots[1].id).status, "attention");
+  await step(); assert.equal(calls, 1);
+  reviewKeyframeManually(f.shots[0].id, f.image.id, { decision: "approve", reason: "人工已核对画面数量",
+    confirmed: true, expectedSignature: getKeyframeImageQc(f.image.id)!.reviewSignature! });
+  await step();
+  assert.equal(child(f.shots[1].id).status, "running", "人工复核保存后后镜自动接回，不留旧失败卡点");
+  assert.equal(child(f.shots[1].id).error_json, null);
+  assert.equal(child(f.shots[0].id).status, "paused", "整集确认仍保留");
+});
+
+test("自然确认门槛上的主动人工暂停仍禁止后镜启动复审", async () => {
+  const f = await gatedSource(), source = child(f.shots[0].id);
+  run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=?", toJson({ ...source.state,
+    manualShotHold: { kind: "image", note: "人工主动暂停" } }), source.id);
+  adapter.run = async () => assert.fail("主动暂停不能被依赖复审越过");
+  await step(); assert.equal(getKeyframeImageQc(f.image.id)?.status, "stale");
+  assert.equal(child(f.shots[0].id).status, "paused");
+});
+
 test("前镜复审超时按等待镜原检查点退避；复审成功清理恢复记录且不补充付费预算", async () => {
   const f = await fixture(); let calls = 0;
   adapter.run = async () => { calls++; return { ok: false, error: { code: "CODEX_TIMEOUT", message: "临时超时", retryable: true } }; };
