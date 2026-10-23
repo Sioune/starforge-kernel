@@ -120,7 +120,7 @@ import {
   VIDEO_CHARACTER_DUPLICATION_NEGATIVE,
 } from "./shots/reference-plan.ts";
 import { getVideoIdentityQc, runVideoIdentityQc } from "./shots/video-identity-qc.ts";
-import { getShotIdentityDecision, resolveShotIdentityDecision } from "./pipeline/identity-decisions.ts";
+import { getShotIdentityDecision, getShotIdentityHandoff, resolveShotIdentityDecision } from "./pipeline/identity-decisions.ts";
 import {checkpointMessagePage} from "./pipeline/checkpoint-messages.ts";
 import type { IdentityDecisionSubmission } from "./assets/human-entity-decisions.ts";
 import { getKeyframeImageQc, keyframeContinuityPreview, keyframeQcAccepted, KeyframeManualReviewError,
@@ -993,7 +993,8 @@ api.post("/episodes/:id/pipeline/resume", async (c) => {
 });
 
 api.get("/episodes/:id/pipeline/shots/:shotId/identity-decision", (c) => {
-  return c.json({ ok: true, decision: getShotIdentityDecision(c.req.param("id"), c.req.param("shotId")) });
+  return c.json({ ok: true, decision: getShotIdentityDecision(c.req.param("id"), c.req.param("shotId")),
+    handoff: getShotIdentityHandoff(c.req.param("id"), c.req.param("shotId")) });
 });
 api.post("/episodes/:id/pipeline/shots/:shotId/identity-decision", async (c) => {
   const body = await c.req.json().catch(() => null);

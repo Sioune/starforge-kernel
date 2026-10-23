@@ -346,6 +346,7 @@ if (!existsSync(indexPath)) throw new Error(`Missing production frontend: ${inde
 // Omitting these flags is not evidence that system acceptance has happened.
 if (systemBrowser) run(process.execPath, ["scripts/verify-system-assembly-writes.mjs", "--out", resolve(argument("--system-browser-out"))]);
 if (systemWorkbench) run(process.execPath, ["scripts/verify-system-workbench-writes.mjs", "--out", resolve(argument("--system-workbench-out"))]);
+if (systemWorkbench) run(process.execPath, ["scripts/verify-system-identity-handoff.mjs", "--out", resolve(argument("--system-workbench-out"), "identity-handoff")]);
 if (systemEpisodeActions) run(process.execPath, ["scripts/verify-system-episode-actions.mjs", "--out", resolve(argument("--system-episode-actions-out"))]);
 if (systemPressure) run(process.execPath, ["scripts/benchmark-scoped-write-pressure.mjs", "--out", resolve(argument("--system-pressure-out")),
   "--seconds", argument("--system-pressure-seconds") ?? "30"]);

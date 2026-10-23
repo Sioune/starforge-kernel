@@ -374,6 +374,14 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
       }
     };
 
+    const refreshPipeline = () => {
+      void api.pipelineFeed(undefined, { signal: readController.signal }).then(result => {
+        if (stopped) return;
+        pipelineFeedKeyRef.current = JSON.stringify(result.pipelines);
+        setPipelineWork(result.pipelines);
+      }).catch(() => {});
+    };
+    window.addEventListener("starforge:pipeline-changed", refreshPipeline);
     void poll();
     return () => {
       stopped = true;
@@ -382,6 +390,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
       window.removeEventListener("starforge:job-created", onJobCreated);
       window.removeEventListener("starforge:assembly-render-created", onAssemblyRenderCreated);
       window.removeEventListener("starforge:assembly-subtitle-created", onSubtitleCreated);
+      window.removeEventListener("starforge:pipeline-changed", refreshPipeline);
     };
   }, [pushNotice, pushAssemblyNotice, pushSubtitleNotice]);
 

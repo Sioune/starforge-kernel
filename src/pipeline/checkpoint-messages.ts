@@ -3,11 +3,13 @@ import {fromJson,get} from "../db.ts";
 import {getAssetItem} from "../assets/asset-items.ts";
 import {getShot,getEpisode} from "../domain.ts";
 import type {RecoveryIssue} from "./recovery-policy.ts";
+import {currentHumanEntityDecisions} from "../assets/human-entity-decisions.ts";
 
 export type CheckpointMessageInfo={summary:string;rawLength:number;detailsUrl:string;attention:boolean;fingerprint:string;
   blockers:Array<{key:string;label:string;message:string;mode:"manual"|"automatic";actionLabel:string;href:string;jobId?:string;attempts?:number}>};
 type ErrorInfo={code:string;message:string};
 type State={independentAssetPreparation?:{suspended:{error:ErrorInfo;activeJobId?:string|null}};recoveryIssues?:Record<string,RecoveryIssue>;
+  humanIdentityPending?:{receiptId:string};
   assetPreparationFailures?:Record<string,{code:string;message:string;jobId:string|null;recoveryKey?:string;recoveredAt?:string;failedAt:string;retryable?:boolean}>};
 type Row={id:string;episode_id:string;scope_shot_id?:string|null;run_id:string;status:string;message:string;error_json:string|null;state_json:string;active_job_id?:string|null};
 export const shortMessage=(text:string,max=220)=>{
@@ -25,9 +27,14 @@ export function checkpointMessageInfo(row:Row):CheckpointMessageInfo{
   const href=row.scope_shot_id?`#/shot/${row.scope_shot_id}`:`#/episode/${row.episode_id}`;
   const blockers:CheckpointMessageInfo["blockers"]=[];
   const eligible=["running","attention"].includes(row.status);
+  const receipt=eligible&&row.scope_shot_id&&state.humanIdentityPending?currentHumanEntityDecisions(row.scope_shot_id):undefined;
+  const savedIdentity=Boolean(receipt&&receipt.id===state.humanIdentityPending?.receiptId&&receipt.runId===row.run_id
+    &&receipt.checkpointId===row.id&&receipt.auditJobId===(state.independentAssetPreparation?.suspended.activeJobId??row.active_job_id)
+    &&error?.code==="ASSET_DISCOVERY_DECISION");
   if(error&&eligible){
     const identity=error.code==="ASSET_DISCOVERY_DECISION",source=error.code==="ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED";
-    blockers.push({key:`checkpoint:${error.code}`,label:identity?"资产对应关系待确认":source?"资产来源修复未通过":"当前节点需要处理",
+    blockers.push(savedIdentity?{key:`identity-saved:${receipt!.id}`,label:"身份选择已保存",message:"等待原检查点收尾后自动复核，无需再次提交。",
+      mode:"automatic",actionLabel:"查看复核进展",href}:{key:`checkpoint:${error.code}`,label:identity?"资产对应关系待确认":source?"资产来源修复未通过":"当前节点需要处理",
       message:shortMessage(error.message.replace(/\bconfirmed\b/g,"确认剧情")),mode:"manual",actionLabel:identity?"处理实体对应":source?"核对分镜来源":"查看当前卡点",href});
   }
   const failures=Object.entries(state.assetPreparationFailures??{});
@@ -47,7 +54,7 @@ export function checkpointMessageInfo(row:Row):CheckpointMessageInfo{
       ...(failure.jobId?{jobId:failure.jobId}:{}),...(issue?.code===code?{attempts:issue.attempts?.technical}: {})});
   }
   const assetManual=blockers.filter(b=>b.key.startsWith("asset:")&&b.mode==="manual").length;
-  const primary=error?.code==="ASSET_DISCOVERY_DECISION"?"需确认本镜原文与资产的对应关系。"
+  const primary=savedIdentity?"身份选择已保存，等待自动复核；无需重复处理。":error?.code==="ASSET_DISCOVERY_DECISION"?"需确认本镜原文与资产的对应关系。"
     :error?.code==="ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED"?"资产来源报告已修复三次，仍未通过核验，请核对分镜来源。"
     :error?shortMessage(error.message,200):shortMessage(row.message,220);
   const summary=shortMessage(primary+(assetManual?`另有 ${assetManual} 项独立资产需要处理。`:""),260);

@@ -6,7 +6,7 @@ import { listAssetItems } from "../assets/asset-items.ts";
 import { addShotAssetRef, listShotAssetRefs, removeShotAssetRef } from "../assets/shot-refs.ts";
 import { confirmedAssetStory } from "../assets/confirmed-asset-story.ts";
 import { sceneVisibleQuote } from "../assets/scene-asset-binding.ts";
-import { assetDiscoveryInput, assetDiscoveryRequest, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
+import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, parseAssetDiscovery, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from "../assets/mounted-evidence-audit.ts";
 import { currentHumanEntityDecisions, entityIdentitySignature, type HumanEntityDecisionReceipt,
   type IdentityDecisionCard, type IdentityDecisionSubmission } from "../assets/human-entity-decisions.ts";
@@ -22,10 +22,37 @@ type Node = { id: string; parent_pipeline_id: string; run_id: string; status: st
   updated_at: string; active_job_id: string | null; state_json: string; error_json: string | null };
 type Discovery = { input: AssetDiscoveryInput; proposal?: AssetDiscoveryReport;
   mountedAuditJobId?: string; reconciliation?: unknown; appearance?: unknown };
-type DecisionState = { assetDiscovery?: Discovery; blockedInputSignature?: string;
+type DecisionState = { assetDiscovery?: Discovery; blockedInputSignature?: string; humanIdentityPending?: { receiptId: string };
   independentAssetPreparation?: { suspended: { stage: string; activeJobId: string | null;
     assetDiscovery?: Discovery; error: { code: string; message: string } } };
   humanIdentityRecovery?: { receiptId: string } };
+
+/** The first scoped inventory can itself ask for a decision, before an audit
+ * proposal exists. Use only its sealed target IDs, never names parsed from its
+ * explanation. The human supplies the exact visible passage for each choice. */
+function identityRefusal(pending: Discovery, execution: NonNullable<ReturnType<typeof getJobExecution>>) {
+  if (pending.reconciliation || pending.appearance || pending.mountedAuditJobId || execution.job.output?.kind !== "text") return;
+  if (pending.proposal) {
+    if (!mountedEvidenceAuditReceiptMatches(execution.request, pending.input, pending.proposal)) return;
+    try {
+      const audit = parseMountedEvidenceAudit(execution.job.output.text ?? "", pending.input, pending.proposal);
+      if (!audit.approved) return { checks: audit.checks.filter(check => !check.valid).map(check => ({ ...check,
+        quote: pending.proposal!.entities.find(entity => entity.kind === check.kind && entity.name === check.name)?.quote })), refusal: audit, direct: false };
+    } catch { return; }
+  } else if (pending.input.purpose === "mounted" && pending.input.mountedTargetIds?.length
+    && assetDiscoveryReceiptInput(execution.request, pending.input)) {
+    try {
+      const report = parseAssetDiscovery(execution.job.output.text ?? "", pending.input, true);
+      if (report.decision !== "needs-decision") return;
+      const targets = pending.input.mounted?.filter(item => pending.input.mountedTargetIds!.includes(item.itemId)) ?? [];
+      if (targets.length !== new Set(pending.input.mountedTargetIds).size) return;
+      const unique = [...new Map(targets.map(item => [`${item.kind}:${item.name}`, item])).values()];
+      if (unique.some(item => !["character", "location", "prop"].includes(item.kind))) return;
+      return { checks: unique.map(item => ({ kind: item.kind, name: item.name, quote: undefined as string | undefined,
+        evidence: report.reason })), refusal: report, direct: true };
+    } catch { return; }
+  }
+}
 
 /** Independent asset work lends the execution slot, not ownership of the original
  * refusal. Its progress must not hide or invalidate the human decision. */
@@ -53,27 +80,30 @@ export function getShotIdentityDecision(episodeId: string, shotId: string): Iden
   if (!node) return null;
   const pending = fromJson<{ assetDiscovery?: { input: AssetDiscoveryInput; proposal?: AssetDiscoveryReport;
     mountedAuditJobId?: string; reconciliation?: unknown; appearance?: unknown } }>(node.state_json, {}).assetDiscovery;
-  if (!pending?.proposal || pending.reconciliation || pending.appearance || pending.mountedAuditJobId || !node.active_job_id) return null;
+  if (!pending || !node.active_job_id) return null;
   const execution = getJobExecution(node.active_job_id);
   const owner = execution?.request.options?.pipelineOwner as { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
   if (!execution || execution.job.status !== "succeeded" || execution.job.capability !== "text"
     || execution.job.targetType !== "shot" || execution.job.targetId !== shot.id || execution.job.output?.kind !== "text"
-    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== node.id
-    || !mountedEvidenceAuditReceiptMatches(execution.request, pending.input, pending.proposal)) return null;
+    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== node.id) return null;
+  const refusal = identityRefusal(pending, execution);
+  if (!refusal) return null;
   const current = assetDiscoveryInput(shot.id, pending.input.trigger, pending.input.purpose,
     pending.input.formal?.candidate.id, pending.input.formal?.visualAvailable, pending.input.mountedTargetIds);
-  if (current.inputSignature !== pending.input.inputSignature) return null;
-  let audit: ReturnType<typeof parseMountedEvidenceAudit>;
-  try { audit = parseMountedEvidenceAudit(execution.job.output.text ?? "", pending.input, pending.proposal); }
-  catch { return null; }
-  if (audit.approved) return null;
+  if (current.inputSignature !== pending.input.inputSignature && (!refusal.direct
+    || current.confirmed !== pending.input.confirmed || !isDeepStrictEqual(current.mountedTargetIds, pending.input.mountedTargetIds)
+    || !pending.input.mountedTargetIds!.every(id => current.mounted?.some(item => item.itemId === id)))) return null;
   const library = listAssetItems({ dramaId: episode.dramaId }).filter(item => item.status !== "archived");
   const mounted = listShotAssetRefs(shot.id);
   const humanIdentity = currentHumanEntityDecisions(shot.id);
+  if (humanIdentity?.auditJobId === execution.job.id) return null; // already saved; the durable handoff owns this refusal
+  const narrative = fromJson<{ narrative?: { firstFrame?: string; lastFrame?: string; beats?: Array<{ action?: string }> } }>(current.confirmed, {}).narrative;
+  const quoteOptions = [...new Set([narrative?.firstFrame, ...(Array.isArray(narrative?.beats) ? narrative.beats : []).map(beat => beat?.action), narrative?.lastFrame]
+    .filter((quote): quote is string => typeof quote === "string" && sceneVisibleQuote(current.confirmed, quote)))];
   const questions: IdentityDecisionCard["questions"] = [];
-  for (const check of audit.checks.filter(check => !check.valid)) {
-    const entity = pending.proposal.entities.find(entity => entity.kind === check.kind && entity.name === check.name);
-    if (!entity || !sceneVisibleQuote(current.confirmed, entity.quote)) return null;
+  for (const check of refusal.checks) {
+    const entity = { kind: check.kind as "character" | "location" | "prop", name: check.name, quote: check.quote ?? "" };
+    if (refusal.direct ? !quoteOptions.length : !sceneVisibleQuote(current.confirmed, entity.quote)) return null;
     const requiredTypes = typesFor(entity.kind);
     const currentItemIds = [...new Set(mounted.filter(ref => ref.item?.kind === entity.kind && ref.item.entityName === entity.name
       && requiredTypes.includes(ref.item.itemType)).map(ref => ref.itemId))].sort();
@@ -84,19 +114,20 @@ export function getShotIdentityDecision(episodeId: string, shotId: string): Iden
       ...(item.approvedAssetId ? { previewUrl: `/api/assets/${item.approvedAssetId}/file` } : {}),
     }));
     const previouslyConfirmed = Boolean(humanIdentity?.decisions.some(choice => choice.kind === entity.kind && choice.name === entity.name
-      && choice.quote === entity.quote && isDeepStrictEqual([...choice.itemIds].sort(), currentItemIds)));
+      && (refusal.direct || choice.quote === entity.quote) && isDeepStrictEqual([...choice.itemIds].sort(), currentItemIds)));
     questions.push({ key: `${entity.kind}:${entity.name}`, kind: entity.kind, name: entity.name, quote: entity.quote, previouslyConfirmed,
       reason: check.evidence, currentItemIds, requiredTypes, assets,
+      ...(refusal.direct ? { quoteOptions } : {}),
       canConfirm: !previouslyConfirmed && currentItemIds.length === requiredTypes.length && requiredTypes.every(type =>
         assets.filter(item => currentItemIds.includes(item.id) && item.itemType === type).length === 1) });
   }
   if (!questions.length) return null;
   const basis = { runId: parent.run_id, checkpointId: node.id,
     auditJobId: execution.job.id, inputSignature: current.inputSignature,
-    refusal: { proposal: pending.proposal, audit },
+    refusal: { proposal: pending.proposal, report: refusal.refusal },
     questions: questions.map(question => ({ key: question.key, quote: question.quote, currentItemIds: question.currentItemIds,
       canConfirm: question.canConfirm, previouslyConfirmed: question.previouslyConfirmed,
-      identity: entityIdentitySignature(question.currentItemIds) })) };
+      identity: entityIdentitySignature(question.currentItemIds), ...(question.quoteOptions ? { quoteOptions: question.quoteOptions } : {}) })) };
   return { token: createHash("sha256").update(JSON.stringify(basis)).digest("hex"), runId: parent.run_id,
     checkpointId: node.id, checkpointUpdatedAt: node.updated_at, auditJobId: execution.job.id,
     shotId: shot.id, shotCode: shot.code, title: shot.title, questions };
@@ -113,7 +144,8 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
     || !Array.isArray(choice.itemIds) || choice.itemIds.some(id => typeof id !== "string")
     || (choice.identitySignatures !== undefined && (!Array.isArray(choice.identitySignatures)
       || choice.identitySignatures.some(signature => typeof signature !== "string" || !/^[a-f0-9]{64}$/u.test(signature))))
-    || Object.keys(choice).some(key => !["key", "action", "itemIds", "identitySignatures"].includes(key))) conflict("对应关系选择不完整");
+    || (choice.quote !== undefined && typeof choice.quote !== "string")
+    || Object.keys(choice).some(key => !["key", "action", "itemIds", "identitySignatures", "quote"].includes(key))) conflict("对应关系选择不完整");
   const prior = currentHumanEntityDecisions(shotId);
   if (prior?.token === body.token) {
     const node = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", prior.checkpointId);
@@ -131,6 +163,9 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
     const choice = body.choices.find(choice => choice.key === question.key);
     if (!choice || new Set(choice.itemIds).size !== choice.itemIds.length || choice.itemIds.length !== question.requiredTypes.length)
       conflict("请选择完整且不重复的实体版本");
+    const quote = question.quoteOptions ? choice.quote : question.quote;
+    if (!quote || (question.quoteOptions ? !question.quoteOptions.includes(quote) : choice.quote !== undefined && choice.quote !== question.quote))
+      conflict("请选择这份资产在本镜对应的画面原文");
     if (choice.action === "confirm" && (!question.canConfirm || !isDeepStrictEqual([...choice.itemIds].sort(), question.currentItemIds)))
       conflict("原挂载版本不唯一，请选择正确资产");
     const items = choice.itemIds.map(id => question.assets.find(item => item.id === id));
@@ -144,7 +179,7 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
       && (choice.identitySignatures?.length !== items.length
         || items.some((item, index) => item!.identitySignature !== choice.identitySignatures![index])))
       conflict("所选资产身份已变化，请刷新卡片后重新选择");
-    return { kind: question.kind, name: items[0]!.name, quote: question.quote, itemIds: [...choice.itemIds],
+    return { kind: question.kind, name: items[0]!.name, quote, itemIds: [...choice.itemIds],
       originalName: question.name, originalItemIds: question.currentItemIds, action: choice.action,
       identitySignature: entityIdentitySignature(choice.itemIds) };
   });
@@ -187,6 +222,9 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
     updateShot(shotId, { specJson: JSON.stringify({ ...currentSpec, humanEntityDecision: receipt,
       humanEntityDecisionHistory: [...history, ...(oldSpec.humanEntityDecision ? [oldSpec.humanEntityDecision] : [])] }) });
     if (!currentHumanEntityDecisions(shotId)) conflict("身份决定与当前原文或挂载不匹配，未接续任务");
+    const pendingNode = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", card.checkpointId)!;
+    run("UPDATE episode_shot_pipelines SET state_json=? WHERE id=? AND run_id=?", JSON.stringify({
+      ...fromJson<Record<string, unknown>>(pendingNode.state_json, {}), humanIdentityPending: { receiptId: receipt.id } }), card.checkpointId, card.runId);
     const resumed = reconnectSavedShotIdentityDecision(episodeId, shotId);
     db.exec("RELEASE human_identity_decision");
     return { pipeline: getEpisodePipeline(episodeId), receiptId: receipt.id, resumed, pending: !resumed };
@@ -208,8 +246,7 @@ export function reconnectSavedShotIdentityDecision(episodeId: string, shotId: st
   const audit = getJobExecution(receipt.auditJobId), owner = audit?.request.options?.pipelineOwner as
     { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
   if (audit?.job.status !== "succeeded" || owner?.pipelineId !== node.parent_pipeline_id || owner.runId !== node.run_id
-    || owner.shotNodeId !== node.id || !state.assetDiscovery.proposal
-    || !mountedEvidenceAuditReceiptMatches(audit.request, state.assetDiscovery.input, state.assetDiscovery.proposal)) return false;
+    || owner.shotNodeId !== node.id || !identityRefusal(state.assetDiscovery, audit)) return false;
   db.exec("SAVEPOINT saved_identity_handoff");
   try {
     resumeEpisodeShotPipeline(episodeId, shotId, { runId: receipt.runId,
@@ -229,9 +266,14 @@ export function reconnectSavedShotIdentityDecision(episodeId: string, shotId: st
     if (!created.ok) conflict(created.error.message);
     const resumed = get<Node>("SELECT * FROM episode_shot_pipelines WHERE id=?", receipt.checkpointId)!;
     const freshState = fromJson<Record<string, unknown>>(resumed.state_json, {});
+    const oldIssues = fromJson<{ recoveryIssues?: Record<string, { runId: string; code: string; status: string }> }>(resumed.state_json, {}).recoveryIssues ?? {};
     run("UPDATE episode_shot_pipelines SET active_job_id=?,state_json=?,message=?,updated_at=? WHERE id=? AND run_id=?",
       created.job.id, JSON.stringify({ ...freshState, activeAction: "asset-discovery", activeTargetId: shotId,
-        activeRecoveryKey: undefined, assetDiscovery: { input },
+        activeRecoveryKey: undefined, assetDiscovery: { input }, humanIdentityPending: undefined,
+        recoveryIssues: Object.fromEntries(Object.entries(oldIssues).map(([key, issue]) => [key,
+          issue.runId === receipt.runId && issue.code === "ASSET_DISCOVERY_DECISION" && issue.status === "needs_decision"
+            && [receipt.originalInputSignature, receipt.originalFailureSignature].includes((issue as { inputVersion?: string }).inputVersion ?? "")
+            ? { ...issue, status: "repairing", updatedAt: nowIso() } : issue])),
         humanIdentityRecovery: { receiptId: receipt.id, originalAuditJobId: receipt.auditJobId,
           inventoryJobId: created.job.id, previousError: fromJson(node.error_json, null), submittedAt: receipt.decidedAt } }),
       "身份选择已保存，正在重新完整清点并独立核验；原拒绝、图片审核及生成预算保留", nowIso(), receipt.checkpointId, receipt.runId);
@@ -244,4 +286,23 @@ export function reconnectSavedShotIdentityDecision(episodeId: string, shotId: st
     if ((error as {code?:string}).code === "PIPELINE_CHECKPOINT_BUSY") return false;
     throw error;
   }
+}
+
+/** Read the durable answer after a refresh, including a handoff waiting for an
+ * independent branch. A later substantive refusal is not presented as progress. */
+export function getShotIdentityHandoff(episodeId: string, shotId: string) {
+  if (getShot(shotId)?.episodeId !== episodeId) return null;
+  const receipt = currentHumanEntityDecisions(shotId);
+  if (!receipt) return null;
+  const parent = get<{ status: string; run_id: string }>("SELECT status,run_id FROM episode_pipelines WHERE episode_id=?", episodeId);
+  const node = get<Node & { message: string }>("SELECT * FROM episode_shot_pipelines WHERE id=?", receipt.checkpointId);
+  if (!parent || parent.run_id !== receipt.runId || !["running", "attention"].includes(parent.status)
+    || !node || node.run_id !== receipt.runId || !["running", "attention"].includes(node.status)) return null;
+  const state = fromJson<DecisionState>(node.state_json, {}), gate = identityGate(node);
+  if (state.humanIdentityPending?.receiptId === receipt.id && gate?.active_job_id === receipt.auditJobId)
+    return { receiptId: receipt.id, state: "pending" as const, message: "身份选择已保存，等待原检查点收尾后自动复核，无需再次提交。" };
+  if (node.status === "running" && state.humanIdentityRecovery?.receiptId === receipt.id)
+    return { receiptId: receipt.id, state: state.assetDiscovery ? "validating" as const : "continued" as const,
+      message: state.assetDiscovery ? "身份选择已保存，正在自动清点与复核，无需再次确认。" : `身份选择已生效；${node.message}` };
+  return null;
 }

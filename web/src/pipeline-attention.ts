@@ -1,11 +1,14 @@
 import type { PipelineExecutionItem } from "./api.ts";
+import {savedIdentityHandoff} from "./pipeline-task-entries.ts";
 export type PipelineAttention = { id: string; target: string; message: string; reason: string; href: string; actionLabel?: string };
 /** Read durable checkpoints, including those blocked before a failed Job exists. */
 export function pipelineAttentionNotices(pipelines: PipelineExecutionItem[]): PipelineAttention[] {
   return pipelines.flatMap(parent => {
     if (parent.status === "paused") return [];
-    const children = (parent.checkpoints ?? []).filter(child => (child.status === "attention" && child.error)||child.messageInfo?.attention);
-    const targets = children.length ? children : parent.status === "attention" && (parent.error||parent.messageInfo?.attention) ? [parent] : [];
+    const children = (parent.checkpoints ?? []).filter(child => (child.status === "attention" && child.error && !savedIdentityHandoff(child))||child.messageInfo?.attention);
+    const waitingSaved = parent.error?.code === "ASSET_DISCOVERY_DECISION"
+      && parent.checkpoints?.some(child=>savedIdentityHandoff(child)&&child.error?.message===parent.error?.message);
+    const targets = children.length ? children : !waitingSaved && parent.status === "attention" && (parent.error||parent.messageInfo?.attention) ? [parent] : [];
     return targets.map(target => ({
       id: `${target.id}:${target.messageInfo?.fingerprint??target.updatedAt}:${target.error?.code??"PIPELINE_ACTION_REQUIRED"}`,
       target: `${parent.dramaTitle} · ${parent.episodeCode}${"shotCode" in target ? ` · ${target.shotCode}` : ""}`,

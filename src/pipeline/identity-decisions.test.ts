@@ -19,7 +19,8 @@ const { createJob } = await import("../engine/runner.ts");
 const { startEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, tickEpisodePipelines, inspectAssetPreparationRecovery } = await import("./episode-pipeline.ts");
 const { assetPreparationInputVersion } = await import("./asset-preparation-policy.ts");
 const { planRecoveryIssue } = await import("./recovery-policy.ts");
-const { getShotIdentityDecision, resolveShotIdentityDecision, reconnectSavedShotIdentityDecision } = await import("./identity-decisions.ts");
+const { getShotIdentityDecision, getShotIdentityHandoff, resolveShotIdentityDecision, reconnectSavedShotIdentityDecision } = await import("./identity-decisions.ts");
+const { checkpointMessageInfo } = await import("./checkpoint-messages.ts");
 const { api } = await import("../api.ts");
 seedProfilesIfEmpty();
 const fetchBefore = globalThis.fetch;
@@ -121,7 +122,11 @@ test("独立资产占用执行位时可保存身份决定，原任务不被替�
   assert.equal(getShotIdentityDecision(f.episode.id,f.shot.id)!.token,body.token);
   const result=resolveShotIdentityDecision(f.episode.id,f.shot.id,body);
   assert.equal(result.resumed,false); assert.equal(result.pending,true);
-  assert.deepEqual(child(f),before); assert.deepEqual(rows("jobs"),jobs);
+  assert.deepEqual({...child(f),state_json:before.state_json},{...before}); assert.deepEqual(rows("jobs"),jobs);
+  assert.equal(JSON.parse(child(f).state_json).humanIdentityPending.receiptId,result.receiptId);
+  assert.equal(getShotIdentityHandoff(f.episode.id,f.shot.id)?.state,"pending");
+  const display=checkpointMessageInfo({...child(f),message:"原检查点",episode_id:f.episode.id,scope_shot_id:f.shot.id});
+  assert.equal(display.attention,false);assert.equal(display.blockers[0].mode,"automatic");assert.match(display.summary,/已保存/);
   assert.equal(resolveShotIdentityDecision(f.episode.id,f.shot.id,body).receiptId,result.receiptId);
   assert.equal(reconnectSavedShotIdentityDecision(f.episode.id,f.shot.id),false);
   run("UPDATE jobs SET status='succeeded' WHERE id=?",image.job.id);
@@ -189,7 +194,8 @@ test("保存两项决定精确自动接续且幂等，不批准图片、不改�
     undefined, "保存身份决定不得把整集自动化缩成永久单镜续跑");
   const state = JSON.parse(child(f).state_json);
   assert.deepEqual(state.retryAttempts, f.state.retryAttempts); assert.deepEqual(state.assetGenerationAttempts, f.state.assetGenerationAttempts);
-  assert.equal(state.recoveryIssues.original.status, "needs_decision", "保存并不是审核通过");
+  assert.equal(state.recoveryIssues.original.status, "repairing", "保存后进入复核，不再重复要求决定，也不代表审核通过");
+  assert.equal(getShotIdentityHandoff(f.episode.id,f.shot.id)?.state,"validating");
   assert.deepEqual(rows("jobs").filter(j => j.id !== child(f).active_job_id), jobs);
   assert.equal(rows("jobs").filter(j => j.id === child(f).active_job_id)[0].capability, "text");
   assert.deepEqual(rows("asset_items"), items); assert.equal(getShot(f.shot.id)!.prompt, story);
@@ -335,4 +341,52 @@ test("持久决定的撤挂、原文更改和新运行分别使旧对应失效�
     assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", f.auditId).status, "succeeded");
     run("UPDATE episode_pipelines SET status='paused' WHERE id=?", f.parent.id);
   }
+});
+
+function directRefusal(legacy = false) {
+  const f = fixture();
+  const scoped = assetDiscoveryInput(f.shot.id, "已挂载参考剧情称呼待核", "mounted", undefined, false, [f.cloth.id, f.shelf.id]);
+  const input = legacy ? { ...scoped, inputSignature: "original-pre-history-signature" } : scoped;
+  const request = assetDiscoveryRequest(input);
+  const made = createJob({ capability: "text", profileId: "text-codex-local", targetType: "shot", targetId: f.shot.id,
+    request: { ...request, options: { ...request.options, pipelineOwner: { pipelineId: f.parent.id, runId: f.parent.runId, shotNodeId: f.nodeId } } } });
+  assert(made.ok); finish(made.job.id, { decision: "needs-decision", reason: "原文短称不能确定两项挂载身份", corrections: [], entities: [] });
+  run("UPDATE episode_shot_pipelines SET active_job_id=?,state_json=? WHERE id=?", made.job.id,
+    toJson({ ...f.state, assetDiscovery: { input } }), f.nodeId);
+  return { ...f, input, auditId: made.job.id };
+}
+
+for (const legacy of [false, true]) test(`直接needs-decision原报告也有可保存的明确身份入口：legacy=${legacy}`, async () => {
+  const f=directRefusal(legacy), before=[rows("jobs"),rows("shots"),rows("episode_shot_pipelines")];
+  const card=getShotIdentityDecision(f.episode.id,f.shot.id);assert(card);
+  assert.deepEqual(card.questions.map(q=>q.name).sort(),[f.cloth.entityName,f.shelf.entityName].sort());
+  assert(card.questions.every(q=>q.quoteOptions?.length && !q.quote));
+  assert.deepEqual([rows("jobs"),rows("shots"),rows("episode_shot_pipelines")],before,"GET does not guess identity or start work");
+  const body={token:card.token,choices:card.questions.map(q=>({key:q.key,action:"confirm" as const,itemIds:q.currentItemIds,
+    identitySignatures:q.currentItemIds.map(id=>entityIdentitySignature([id])),quote:q.quoteOptions![0]}))};
+  const saved=resolveShotIdentityDecision(f.episode.id,f.shot.id,body);assert.equal(saved.resumed,true);
+  assert.equal(child(f).status,"running");assert.notEqual(child(f).active_job_id,f.auditId);
+  assert.equal(getShotIdentityHandoff(f.episode.id,f.shot.id)?.state,"validating");
+  const reread=await(await api.request(`/episodes/${f.episode.id}/pipeline/shots/${f.shot.id}/identity-decision`)).json();
+  assert.equal(reread.decision,null);assert.match(reread.handoff.message,/已保存/);
+  assert.equal(currentHumanEntityDecisions(f.shot.id)?.decisions.length,2);
+  assert.equal(mountedPropIntroductionApproved(f.shot.id,f.cloth.id),false);
+  const jobs=rows("jobs");resolveShotIdentityDecision(f.episode.id,f.shot.id,body);assert.deepEqual(rows("jobs"),jobs);
+  assert.equal(rows("jobs").filter(j=>j.drama_id===f.drama.id&&["image","video"].includes(String(j.capability))).length,0);
+});
+
+for (const invalid of ["missing-quote","dialogue","story","unmounted","owner","foreign-result"])
+test(`直接待决定入口拒绝过期或未明确的人工对应：${invalid}`,()=>{
+  const f=directRefusal(),card=getShotIdentityDecision(f.episode.id,f.shot.id)!;assert(card);
+  const body={token:card.token,choices:card.questions.map(q=>({key:q.key,action:"confirm" as const,itemIds:q.currentItemIds,
+    identitySignatures:q.currentItemIds.map(id=>entityIdentitySignature([id])),quote:q.quoteOptions![0]}))};
+  if(invalid==="missing-quote")delete (body.choices[0] as any).quote;
+  if(invalid==="dialogue")body.choices[0].quote="台词里提到的旧布，不是可见画面";
+  if(invalid==="story")updateShot(f.shot.id,{prompt:"人工已修改确认画面"});
+  if(invalid==="unmounted")removeShotAssetRef(f.shot.id,listShotAssetRefs(f.shot.id).find(r=>r.itemId===f.cloth.id)!.id);
+  if(invalid==="owner")run("UPDATE jobs SET input_json=json_set(input_json,'$.options.pipelineOwner.shotNodeId','other') WHERE id=?",f.auditId);
+  if(invalid==="foreign-result")finish(f.auditId,{decision:"covered",reason:"其他结果",entities:[],corrections:[]});
+  const before=[rows("jobs"),rows("shots"),rows("shot_asset_refs"),rows("episode_shot_pipelines")];
+  assert.throws(()=>resolveShotIdentityDecision(f.episode.id,f.shot.id,body));
+  assert.deepEqual([rows("jobs"),rows("shots"),rows("shot_asset_refs"),rows("episode_shot_pipelines")],before);
 });

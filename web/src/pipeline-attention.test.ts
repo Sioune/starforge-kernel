@@ -22,6 +22,16 @@ test("通知确认存储异常或无效不会破坏页面", () => {
   }
   assert.deepEqual(readAttentionAcknowledgements({ getItem: () => { throw new Error("blocked storage"); } }), []);
 });
+
+test("已保存的原实体决定不继续发待处理提醒，新的独立问题照常提示",()=>{
+  const error={code:"ASSET_DISCOVERY_DECISION",message:"原身份否决"};
+  const child={id:"c",shotId:"s",shotCode:"SH007",status:"attention",message:"原检查点",updatedAt:"saved",error,messageInfo:{attention:false,summary:"选择已保存",fingerprint:"saved",
+    blockers:[{key:"identity-saved:receipt",mode:"automatic",message:"待自动复核",href:"#/shot/s",actionLabel:"查看进展"}]}};
+  const parent={id:"p",episodeId:"e",status:"attention",error,checkpoints:[child]} as PipelineExecutionItem;
+  assert.deepEqual(pipelineAttentionNotices([parent]),[]);
+  const other={...child,id:"other",shotId:"other-shot",error:{code:"NEW_BLOCK",message:"另一个问题"},messageInfo:undefined};
+  assert.equal(pipelineAttentionNotices([{...parent,checkpoints:[child as any,other as any]}]).length,1);
+});
 test("实体判断提醒给出就地处理入口，保留完整原因供展开查看", () => {
   const parent = { id: "p", status: "running", dramaTitle: "凤阙九死", episodeId: "e", episodeCode: "E09", checkpoints: [
     { id: "c", shotId: "s", shotCode: "SH003", status: "attention", message: "冗长状态说明", updatedAt: "fixed",

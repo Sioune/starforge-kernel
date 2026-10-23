@@ -10,20 +10,24 @@ export function IdentityDecisionCard({ episodeId, shotId, refreshKey = "", onCha
   const card = data?.decision?.shotId === shotId ? data.decision : null;
   const [choices, setChoices] = useState<Record<string, { action: "confirm" | "replace"; itemIds: string[]; identitySignatures: string[] }>>({});
   const [busy, setBusy] = useState(false), [localError, setLocalError] = useState(""), [note, setNote] = useState("");
+  const [quotes, setQuotes] = useState<Record<string, string>>({});
   const active = useRef(true);
   useEffect(() => { active.current = true; return () => { active.current = false; }; }, []);
-  useEffect(() => { setChoices({}); setLocalError(""); }, [card?.token]);
+  useEffect(() => { setChoices({}); setQuotes({}); setLocalError(""); }, [card?.token]);
   const ready = card && card.questions.every(question => {
     const selected = choices[question.key];
-    return selected?.itemIds.length === question.requiredTypes.length && selected.itemIds.every((id,index)=>Boolean(id)
+    return (!question.quoteOptions || question.quoteOptions.includes(quotes[question.key]))
+      && selected?.itemIds.length === question.requiredTypes.length && selected.itemIds.every((id,index)=>Boolean(id)
       && selected.identitySignatures[index]===question.assets.find(item=>item.id===id)?.identitySignature);
   });
   const submit = async () => {
     if (!card || !ready || busy) return;
-    const body: IdentityDecisionSubmission = { token: card.token, choices: card.questions.map(question => ({ key: question.key, ...choices[question.key] })) };
+    const body: IdentityDecisionSubmission = { token: card.token, choices: card.questions.map(question => ({ key: question.key, ...choices[question.key],
+      ...(question.quoteOptions ? { quote: quotes[question.key] } : {}) })) };
     setBusy(true); setLocalError(""); setNote("");
     try {
       const result=await api.resolveShotIdentityDecision(episodeId, shotId, body);
+      window.dispatchEvent(new Event("starforge:pipeline-changed"));
       if (!active.current) return;
       setNote(result.pending ? "选择已保存。后台检查点正在处理，结束后自动接回本镜重新核验，无需再次提交。"
         : "选择已保存，本镜已自动接回原检查点。系统将重新核验并完成后续资产准备和审核。");
@@ -36,8 +40,9 @@ export function IdentityDecisionCard({ episodeId, shotId, refreshKey = "", onCha
       if (active.current) { setBusy(false); void reload(); }
     }
   };
-  if (!card) return note || localError || error ? <div>
-    <ErrorLine text={localError || error} />{note && <p role="status">{note}</p>}
+  const savedNote = data?.handoff?.message;
+  if (!card) return note || savedNote || localError || error ? <div>
+    <ErrorLine text={localError || error} />{(note || savedNote) && <p role="status">{note || savedNote}</p>}
     {(localError || error) && <button disabled={busy} onClick={()=>{setLocalError("");void reload();}}>刷新卡片</button>}
   </div> : null;
   return <section className="identity-decision-card" aria-label={`${card.shotCode} 实体对应确认`}>
@@ -48,7 +53,13 @@ export function IdentityDecisionCard({ episodeId, shotId, refreshKey = "", onCha
       const current = question.assets.filter(item => question.currentItemIds.includes(item.id));
       return <div className="identity-question" key={question.key}>
         <strong>这段原文中的{question.kind === "location" ? "地点" : question.kind === "prop" ? "物件" : "人物"}，是否对应“{question.name}”？</strong>
-        <blockquote>{question.quote}</blockquote>
+        {question.quoteOptions ? <label className="identity-select">选择这份资产对应的画面原文
+          <select aria-label={`${question.name} 对应画面原文`} disabled={busy} value={quotes[question.key] ?? ""}
+            onChange={event => setQuotes(previous => ({ ...previous, [question.key]: event.target.value }))}>
+            <option value="">请选择本镜中实际可见的画面依据</option>
+            {question.quoteOptions.map(quote => <option key={quote} value={quote}>{quote}</option>)}
+          </select>
+        </label> : <blockquote>{question.quote}</blockquote>}
         <div className="identity-assets">{current.map(item => <a href={`#/asset/${item.id}`} key={item.id}>
           {item.previewUrl && <img src={item.previewUrl} alt={item.title} loading="lazy" />}
           <span>{item.title}{item.variant && ` · ${item.variant}`}<small>{STATUS_LABEL[item.status] ?? item.status}</small></span>

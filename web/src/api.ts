@@ -1126,7 +1126,8 @@ export const api = {
   resumeEpisodeShotPipeline: (id: string, shotId: string, checkpoint: { runId: string; checkpointId: string; checkpointUpdatedAt: string }) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/shots/${shotId}/resume`, checkpoint),
   shotIdentityDecision: (id: string, shotId: string) =>
-    call<{ decision: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionCard | null }>("GET", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`),
+    call<{ decision: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionCard | null;
+      handoff?: { receiptId: string; state: "pending" | "validating" | "continued"; message: string } | null }>("GET", `/api/episodes/${id}/pipeline/shots/${shotId}/identity-decision`),
   checkpointMessages:(url:string,offset=0,version?:string,signal?:AbortSignal)=>
     call<{text:string;totalChars:number;nextOffset:number|null;version:string}>("GET",`${url}?${new URLSearchParams({offset:String(offset),...(version?{version}:{})})}`,undefined,{signal}),
   resolveShotIdentityDecision: (id: string, shotId: string, body: import("../../src/assets/human-entity-decisions.ts").IdentityDecisionSubmission) =>

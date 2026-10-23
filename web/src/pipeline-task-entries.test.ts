@@ -48,6 +48,16 @@ test("原错误或人工卡点优先于已优选标记，普通依赖等待不�
   assert.equal(dependent.kind, "normal"); assert.equal(dependent.label, "等待整集处理");
 });
 
+test("明确身份选择已保存时显示自动复核，另一个实质问题仍单独突出",()=>{
+  const item={...gate(),status:"attention",stage:"prepare-assets",keyframeGateWaiting:false,error:{code:"ASSET_DISCOVERY_DECISION",message:"原身份否决"},
+    messageInfo:{attention:false,summary:"身份选择已保存，等待自动复核",blockers:[{key:"identity-saved:receipt",mode:"automatic",message:"等待原检查点结束",actionLabel:"查看复核进展",href:"#/shot/shot"}]}} as PipelineExecutionItem;
+  const view=pipelineTaskPresentation(item);assert.equal(view.kind,"normal");assert.match(view.label,/已保存/);assert.match(view.message,/自动复核/);
+  const parent={...item,id:"parent",checkpoints:[{...item,shotCode:"SH007"}]} as PipelineExecutionItem;
+  assert.equal(pipelineTaskPresentation(parent).aggregateSummary,true);
+  assert.equal(pipelineTaskPresentation({...item,error:{code:"ASSET_DISCOVERY_DECISION",message:"新冲突"},messageInfo:{...item.messageInfo!,attention:true,
+    blockers:[{key:"checkpoint:ASSET_DISCOVERY_DECISION",label:"新对应关系",mode:"manual",message:"新的实体冲突",actionLabel:"处理实体对应",href:"#/shot/shot"}]}}).kind,"attention");
+});
+
 test("暂停投影隐藏attention标志时，带活Job的原错误和人工卡点仍单独保留", () => {
   for (const issue of [
     { error: { code: "ORIGINAL", message: "核对原任务" } },
