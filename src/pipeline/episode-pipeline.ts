@@ -6952,8 +6952,13 @@ async function reconnectChangedTechnicalDiscoveries(yieldIfBusy: () => Promise<v
       if (current.inputSignature === pending.input.inputSignature
         || !failedOwnedTechnicalTextProof(row, state, pipelineConfig(parent), undefined, false, true)) continue;
       const jobId = row.active_job_id;
+      const retiredKeys = new Set([state.activeRecoveryKey, `${row.stage}:${row.scope_shot_id}:blocked`]);
       const next = { ...state, activeRecoveryKey: undefined, activeAction: undefined, activeTargetId: undefined,
         assetDiscovery: undefined, blockedInputSignature: undefined, blockedJobReceipt: undefined,
+        recoveryIssues: Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, old]) => [key,
+          retiredKeys.has(key) && old.runId === row.run_id && old.code === issue.code && old.category === "technical"
+            ? { ...old, status: "resolved" as const, resolvedAt: nowIso(), nextCheckAt: undefined,
+              resolutionEvidence: "superseded-analysis-input" as const } : old])),
         assetDiscoveryTechnicalHandoffs: { ...state.assetDiscoveryTechnicalHandoffs, [jobId]: {
           inputSignature: current.inputSignature, previousInputSignature: pending.input.inputSignature, reconnectedAt: nowIso() } } };
       // No await between proof and guarded writes. The stage starts fresh TEXT

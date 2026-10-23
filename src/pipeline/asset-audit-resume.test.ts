@@ -262,6 +262,8 @@ test(`已变更输入的旧空文字技术失败自动交接：${status}`, async
   assert.deepEqual(f.state().keyframeRounds, before.keyframeRounds);
   assert.deepEqual(f.state().retryAttempts, before.retryAttempts);
   assert.deepEqual(f.state().recoveryIssues[f.key].attempts, before.recoveryIssues[f.key].attempts);
+  assert.equal(f.state().recoveryIssues[f.key].resolutionEvidence, "superseded-analysis-input");
+  assert.equal(f.state().recoveryIssues[f.key].status, "resolved", "Obsolete technical issues must leave the actionable list");
   assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.otherId), other);
   assert.equal(all("SELECT id FROM jobs WHERE target_id=? AND capability IN ('image','video')", f.shot.id).length, 0);
   const count = all("SELECT id FROM jobs WHERE target_id=?", f.shot.id).length;
