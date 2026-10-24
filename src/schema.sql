@@ -829,3 +829,26 @@ CREATE TABLE IF NOT EXISTS automation_recovery_observations (
   resolution_job_id TEXT,
   PRIMARY KEY(run_id,issue_key,input_version,first_seen_at)
 );
+
+-- Phase 2 local bridge queue. One job kind, no media paths and no provider secrets.
+-- Startup runs this file on existing databases, so CREATE TABLE IF NOT EXISTS is the migration.
+CREATE TABLE IF NOT EXISTS bridge_jobs (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  intent_json TEXT NOT NULL,
+  result_json TEXT,
+  claim_token_hash TEXT,
+  claim_epoch INTEGER NOT NULL DEFAULT 0,
+  claimed_at TEXT,
+  lease_expires_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bridge_jobs_claimable
+  ON bridge_jobs(created_at, id)
+  WHERE status IN ('pending', 'claimed');
+CREATE INDEX IF NOT EXISTS idx_bridge_jobs_claim_token
+  ON bridge_jobs(claim_token_hash)
+  WHERE claim_token_hash IS NOT NULL;

@@ -7,11 +7,11 @@
 | 网站化 = 云端控制面 + 本机执行节点 | **Accepted** |
 | Phase 0：本决策记录 | **Accepted**（本文） |
 | Phase 1：版本化、带节点令牌的 `/api/node/status` | **Implemented**（2026-10-24，内核路由） |
-| Phase 2：一条低风险任务领取 / 完成桥 | **Proposed** |
+| Phase 2：一条低风险任务领取 / 完成桥 | **Implemented**（2026-10-24，内核路由） |
 | 控制面复用 `starforge-commercial-next`，还是另做薄 BFF | **Open**（见文末；不改变产品形态） |
 
 日期：2026-10-23。基线提交：`d8037c2`（identity-evidence-clarity 发布谱系）。
-本文记录云地拆分决策。Phase 1 的节点状态路由已在内核落地；仍不接入生产写入，也不改 `HOST`、CDP 或 `/ref/*`。
+本文记录云地拆分决策。Phase 1 的节点状态与 Phase 2 的任务桥已在内核落地；仍不接入生产写入，也不改 `HOST`、CDP 或 `/ref/*`。
 
 相关文档：[生产发布手册](PRODUCTION_DEPLOYMENT.md)、[服务保活](SERVICE_LIVENESS.md)、[供应商组合架构](供应商组合架构.md)、[按整片声音校准字幕时间](SUBTITLE_SPEECH_TIMING.md)。
 
@@ -126,9 +126,9 @@ C:\Starforge\
 - 状态体是小 JSON。不上传母版、成片或参考原图。可选的小缩略图若在这一阶段出现，也只作为状态的附属元数据，并单独封顶。
 - 默认绑定仍是回环。控制面看到的是桥上保存的那份元数据副本。
 
-实现（2026-10-24）：`GET /api/node/status` 与 `POST /api/node/status` 返回同一份 `protocolVersion: 1` 快照。`POST` 刷新进程内租约（60 秒）并接受能力标志；标志只做形状校验，快照仍以本机观测为准，不回显请求体。令牌是环境变量 `KERNEL_NODE_TOKEN`，表示「这一台节点」的共享密钥，经 `Authorization: Bearer` 提交。按租户签发、与控制面配对的 SaaS 令牌以后再做。可选 `KERNEL_NODE_ID` 只接受短的不透明名字。中间件只包住 `/api/node/*`；未带令牌或令牌错误一律 401，其余 `/api/*`（含 `/api/health`）保持原样。能力标志来自现有开关和运行时：FFmpeg / FFprobe / Python 是否可用、即梦工作位空闲/占用计数、后台与发行自动化开关、小红书固定 `assisted`、语音模型 `unconfigured | missing | present`、数据目录是否可写。响应不包含绝对路径、Profile 目录、Cookie 或密钥。
+实现（2026-10-24）：`GET /api/node/status` 与 `POST /api/node/status` 返回同一份 `protocolVersion: 1` 快照。`POST` 刷新进程内租约（60 秒）并接受能力标志；标志只做形状校验，快照仍以本机观测为准，不回显请求体。令牌是环境变量 `KERNEL_NODE_TOKEN`，表示「这一台节点」的共享密钥，经 `Authorization: Bearer` 提交。按租户签发、与控制面配对的 SaaS 令牌以后再做。可选 `KERNEL_NODE_ID` 只接受短的不透明名字。节点令牌中间件包住 `/api/node/*`，Phase 2 起同样包住 `/api/bridge/*`。未带令牌或令牌错误一律 401，其余 `/api/*`（含 `/api/health`）保持原样。能力标志来自现有开关和运行时：FFmpeg / FFprobe / Python 是否可用、即梦工作位空闲/占用计数、后台与发行自动化开关、小红书固定 `assisted`、语音模型 `unconfigured | missing | present`、数据目录是否可写。响应不包含绝对路径、Profile 目录、Cookie 或密钥。
 
-### Phase 2 — 一条任务桥（Proposed）
+### Phase 2 — 一条任务桥（Implemented）
 
 在同一条已认证桥上，只打通 **一类** 低风险任务的领取与完成。
 
@@ -137,7 +137,105 @@ C:\Starforge\
 - 不在这一阶段开放通用任务执行，也不把现有 `/api/*` 整面向控制面代理。
 - 具体先接通哪一类任务，在开工时按「失败了也不会把媒体或密钥送出本机」来选。这是实现顺序，不是产品形态的未决项。
 
-Phase 1 已在内核实现。Phase 2 还没有实现。
+实现（2026-10-24）：任务种类是 `text.analysis.intent`。没有接通费用汇总、Codex、即梦、FFmpeg 或发行。费用汇总会带出供应商标签和金额；真正的文本分析会进入 Codex；其余车道会碰到母版、浏览器或密钥。本阶段用独立表 `bridge_jobs` 做本机夹具队列。意图只有不透明 `subjectRef` 和可选的 `charCount`。完成回执只有不透明产物 ID、计数和错误码。内核在这一阶段不调用模型，不读剧本，也不搬媒体。领取和完成只证明桥协议。形状不对的请求会被拒绝，响应不回显原文。
+
+鉴权复用 `KERNEL_NODE_TOKEN`（`Authorization: Bearer`），没有新增环境变量。协议版本仍是 `protocolVersion: 1`。
+
+租约 **120 秒**（落在 60 秒到 5 分钟之间）：够本机把夹具意图记成一笔回执，也够短，死掉的领取方不用人工解锁。持有未过期租约的一方用同一个 `claimToken` 再领取，只把 `expiresAt` 再延长 120 秒，不轮换凭证，也不会领走另一条任务。不带凭证的领取会跳过未过期租约，按 `created_at` 取下一条；过期租约回到这条队列。一次最多返回一条。没有可领任务时 `job` 为 `null`。
+
+完成必须带上 `jobId` 和仍有效的 `claimToken`。状态是 `succeeded`、`failed` 或 `cancelled`。`failed` 和 `cancelled` 必须带 `errorCode`；`succeeded` 不能带。同一凭证、同一状态、同一回执的重复完成返回已保存的回执，租约过期也不影响这笔重放。改写已结束任务会被拒绝。
+
+`POST /api/bridge/jobs/fixture` 也在节点令牌后面，只接受这一种类，用来在本机放入夹具意图。它不是客户入口，也不是云端控制面的生产入队，更不会启动生成、渲染或浏览器。未结束（`pending` 与 `claimed`）的任务最多 32 条；结束后不占名额。
+
+#### 夹具入队 `POST /api/bridge/jobs/fixture`
+
+```json
+{ "kind": "text.analysis.intent", "intent": { "subjectRef": "ep_example", "charCount": 1200 } }
+```
+
+`subjectRef` 和 `charCount` 都可以省略。`subjectRef` 只能是短的不透明名字（字母、数字、`.`、`_`、`-`）。
+
+```json
+{
+  "protocolVersion": 1,
+  "ok": true,
+  "job": { "id": "brj_example1", "kind": "text.analysis.intent", "status": "pending" }
+}
+```
+
+#### 领取 `POST /api/bridge/jobs/claim`
+
+请求可以是空对象。延长租约时带上当前凭证。凭证由节点生成，32 到 64 位，只含字母、数字、`_` 和 `-`。下面示例里的 `claimToken` 短于实际凭证，只标出字段：
+
+```json
+{ "claimToken": "opaque-lease-token" }
+```
+
+没有任务：
+
+```json
+{ "protocolVersion": 1, "ok": true, "job": null }
+```
+
+领到一条：
+
+```json
+{
+  "protocolVersion": 1,
+  "ok": true,
+  "job": {
+    "id": "brj_example1",
+    "kind": "text.analysis.intent",
+    "status": "claimed",
+    "claimToken": "opaque-lease-token",
+    "lease": {
+      "claimedAt": "2026-10-24T00:00:00.000Z",
+      "expiresAt": "2026-10-24T00:02:00.000Z",
+      "ttlMs": 120000
+    },
+    "intent": { "subjectRef": "ep_example", "charCount": 1200 }
+  }
+}
+```
+
+#### 完成 `POST /api/bridge/jobs/complete`
+
+```json
+{
+  "jobId": "brj_example1",
+  "claimToken": "opaque-lease-token",
+  "status": "succeeded",
+  "result": { "artifactRefs": ["art_example"], "counts": { "units": 1 } }
+}
+```
+
+失败或取消时 `result.errorCode` 必填，只能是大写字母、数字和下划线：
+
+```json
+{
+  "jobId": "brj_example1",
+  "claimToken": "opaque-lease-token",
+  "status": "failed",
+  "result": { "errorCode": "ANALYSIS_UNAVAILABLE", "counts": { "units": 0 } }
+}
+```
+
+```json
+{
+  "protocolVersion": 1,
+  "ok": true,
+  "job": {
+    "id": "brj_example1",
+    "kind": "text.analysis.intent",
+    "status": "succeeded",
+    "result": { "artifactRefs": ["art_example"], "counts": { "chars": 4, "units": 1 } }
+  }
+}
+```
+
+完成响应不带回 `claimToken` 或 `intent`。凭证只以哈希落在 `bridge_jobs` 里。
+
+形状不对时 HTTP 400，`error.code` 为 `INVALID_BODY`。凭证无效或租约过期时 HTTP 409，`error.code` 为 `CLAIM_INVALID`。改写已结束任务时 HTTP 409，`error.code` 为 `ALREADY_COMPLETE`。队列满时 HTTP 409，`error.code` 为 `QUEUE_FULL`。这些错误体都不回显请求里的路径或原文。缺令牌或令牌错误仍是与 Phase 1 相同的 401。
 
 ## 7. 安全
 

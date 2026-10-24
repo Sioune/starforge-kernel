@@ -194,6 +194,7 @@ run(process.execPath, [
   "src/shots/video-upload-management.test.ts",
   "src/runtime.test.ts",
   "src/system-tools.test.ts",
+  "src/bridge-jobs.test.ts",
   "src/node-status.test.ts",
   "src/distribution/status.test.ts",
   "src/distribution/task-feed.test.ts",
