@@ -288,8 +288,8 @@ export function buildNodeStatusSnapshot(input: {
 /**
  * Mount token-gated node status on an API app. Paths are `/node/*` so the
  * kernel's `/api` prefix exposes `/api/node/status` only.
- * One shared KERNEL_NODE_TOKEN stands for this machine. Per-tenant issuance
- * is a later control-plane pairing step.
+ * One shared KERNEL_NODE_TOKEN stands for this machine. Cloud pairing issues
+ * a different credential on `/api/v1` and does not replace this local token.
  */
 export function mountNodeStatus(app: Hono, options: NodeStatusOptions = {}): void {
   let lease: Lease | null = null;

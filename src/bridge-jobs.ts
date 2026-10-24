@@ -17,6 +17,9 @@ import type { RuntimeEnvironment } from "./runtime.ts";
  * Lease is 120s. The holder may re-claim with the same token before it expires;
  * that extends the lease and does not rotate the token or take a different job.
  * Protocol version stays 1. Auth is the Phase 1 node token.
+ *
+ * This table is the on-box smoke queue. The multi-tenant authority is the
+ * Phase 3 control plane (`control-plane.ts`); a node agent polls that BFF.
  */
 export const BRIDGE_PROTOCOL_VERSION = 1 as const;
 export const BRIDGE_JOB_KIND = "text.analysis.intent" as const;

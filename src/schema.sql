@@ -852,3 +852,74 @@ CREATE INDEX IF NOT EXISTS idx_bridge_jobs_claimable
 CREATE INDEX IF NOT EXISTS idx_bridge_jobs_claim_token
   ON bridge_jobs(claim_token_hash)
   WHERE claim_token_hash IS NOT NULL;
+
+-- Phase 3 control-plane BFF. Cloud-owned intent queue for one paired node.
+-- Startup runs this file on existing databases, so CREATE TABLE IF NOT EXISTS is the migration.
+-- Plaintext pairing codes, node credentials, and claim tokens are never stored.
+CREATE TABLE IF NOT EXISTS control_pairings (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  origin TEXT NOT NULL,
+  code_hash TEXT,
+  capabilities_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  node_id TEXT,
+  credential_hash TEXT,
+  expires_at TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  completed_at TEXT,
+  revoked_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_pairings_code
+  ON control_pairings(code_hash)
+  WHERE code_hash IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_pairings_credential
+  ON control_pairings(credential_hash)
+  WHERE credential_hash IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_pairings_node
+  ON control_pairings(node_id)
+  WHERE node_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_pairings_one_active_node
+  ON control_pairings(tenant_id)
+  WHERE status = 'completed' AND revoked_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS control_intents (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL,
+  intent_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_control_intents_queue
+  ON control_intents(tenant_id, created_at, id)
+  WHERE status IN ('pending', 'claimed');
+
+CREATE TABLE IF NOT EXISTS control_intent_attempts (
+  id TEXT PRIMARY KEY,
+  intent_id TEXT NOT NULL REFERENCES control_intents(id),
+  node_id TEXT NOT NULL,
+  claim_token_hash TEXT NOT NULL,
+  status TEXT NOT NULL,
+  claimed_at TEXT NOT NULL,
+  lease_expires_at TEXT NOT NULL,
+  renew_epoch INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_control_attempts_intent
+  ON control_intent_attempts(intent_id, status, lease_expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_attempts_token
+  ON control_intent_attempts(claim_token_hash);
+
+CREATE TABLE IF NOT EXISTS control_intent_outcomes (
+  id TEXT PRIMARY KEY,
+  intent_id TEXT NOT NULL UNIQUE REFERENCES control_intents(id),
+  attempt_id TEXT NOT NULL UNIQUE REFERENCES control_intent_attempts(id),
+  status TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);

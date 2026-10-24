@@ -8,12 +8,13 @@
 | Phase 0：本决策记录 | **Accepted**（本文） |
 | Phase 1：版本化、带节点令牌的 `/api/node/status` | **Implemented**（2026-10-24，内核路由） |
 | Phase 2：一条低风险任务领取 / 完成桥 | **Implemented**（2026-10-24，内核路由） |
-| 控制面复用 `starforge-commercial-next`，还是另做薄 BFF | **Open**（见文末；不改变产品形态） |
+| Phase 3：薄云端控制面 BFF；云端持有意图队列 | **Implemented**（2026-10-24，见 [控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)） |
+| 控制面复用 `starforge-commercial-next`，还是另做薄 BFF | **Accepted**：先做薄 BFF，只借用桥与安全概念（2026-10-24） |
 
 日期：2026-10-23。基线提交：`d8037c2`（identity-evidence-clarity 发布谱系）。
-本文记录云地拆分决策。Phase 1 的节点状态与 Phase 2 的任务桥已在内核落地；仍不接入生产写入，也不改 `HOST`、CDP 或 `/ref/*`。
+本文记录云地拆分决策。Phase 1 的节点状态、Phase 2 的本机任务桥和 Phase 3 的薄控制面 BFF 已在内核落地。Phase 3 不接入生产 `8788` 的控制面令牌，也不改 `HOST`、CDP 或 `/ref/*`。
 
-相关文档：[生产发布手册](PRODUCTION_DEPLOYMENT.md)、[服务保活](SERVICE_LIVENESS.md)、[供应商组合架构](供应商组合架构.md)、[按整片声音校准字幕时间](SUBTITLE_SPEECH_TIMING.md)。
+相关文档：[薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)、[生产发布手册](PRODUCTION_DEPLOYMENT.md)、[服务保活](SERVICE_LIVENESS.md)、[供应商组合架构](供应商组合架构.md)、[按整片声音校准字幕时间](SUBTITLE_SPEECH_TIMING.md)。
 
 ## 1. 决策
 
@@ -139,7 +140,7 @@ C:\Starforge\
 
 实现（2026-10-24）：任务种类是 `text.analysis.intent`。没有接通费用汇总、Codex、即梦、FFmpeg 或发行。费用汇总会带出供应商标签和金额；真正的文本分析会进入 Codex；其余车道会碰到母版、浏览器或密钥。本阶段用独立表 `bridge_jobs` 做本机夹具队列。意图只有不透明 `subjectRef` 和可选的 `charCount`。完成回执只有不透明产物 ID、计数和错误码。内核在这一阶段不调用模型，不读剧本，也不搬媒体。领取和完成只证明桥协议。形状不对的请求会被拒绝，响应不回显原文。
 
-鉴权复用 `KERNEL_NODE_TOKEN`（`Authorization: Bearer`），没有新增环境变量。协议版本仍是 `protocolVersion: 1`。
+鉴权复用 `KERNEL_NODE_TOKEN`（`Authorization: Bearer`），没有新增环境变量。协议版本仍是 `protocolVersion: 1`。这张本机表不是多租户队列。Phase 3 起，权威队列在控制面 BFF，节点代理轮询那边；见 [薄控制面](ARCHITECTURE_CONTROL_BFF.md)。
 
 租约 **120 秒**（落在 60 秒到 5 分钟之间）：够本机把夹具意图记成一笔回执，也够短，死掉的领取方不用人工解锁。持有未过期租约的一方用同一个 `claimToken` 再领取，只把 `expiresAt` 再延长 120 秒，不轮换凭证，也不会领走另一条任务。不带凭证的领取会跳过未过期租约，按 `created_at` 取下一条；过期租约回到这条队列。一次最多返回一条。没有可领任务时 `job` 为 `null`。
 
@@ -237,6 +238,16 @@ C:\Starforge\
 
 形状不对时 HTTP 400，`error.code` 为 `INVALID_BODY`。凭证无效或租约过期时 HTTP 409，`error.code` 为 `CLAIM_INVALID`。改写已结束任务时 HTTP 409，`error.code` 为 `ALREADY_COMPLETE`。队列满时 HTTP 409，`error.code` 为 `QUEUE_FULL`。这些错误体都不回显请求里的路径或原文。缺令牌或令牌错误仍是与 Phase 1 相同的 401。
 
+### Phase 3 — 薄控制面 BFF（Implemented）
+
+云端持有 `text.analysis.intent` 队列，已配对的那一台节点来领取和完成。Phase 2 的本机夹具队列继续做执行器冒烟，不再充当多租户权威。
+
+落地选择是混合方案：先做薄 BFF；只借用 commercial-next 本地桥的配对、协议版本、租约、尝试与回执分离、失败即关闭；不挂载 commercial-next，不把内核整站抬上云。合同、门禁、用量账本、漫剧和媒体字节都不在这一层。
+
+用户入队走 `POST /api/v1/intents`。配对走 `POST /api/v1/nodes/pairings`，节点用一次性配对码换凭证。节点轮询 `POST /api/v1/bridge/intents/claim` 与 `complete`。用户用 `GET /api/v1/intents/:id` 看见完成后的状态。试点令牌留空则这些路由关闭。生产 `8788` 保持留空。
+
+形状、表和拒绝码见 [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)。
+
 ## 7. 安全
 
 客户入口是云端控制面的登录，不是节点端口。
@@ -253,30 +264,29 @@ C:\Starforge\
 
 `starforge-commercial-next` 是治理体系（多租户、合同、门禁、账本）。本仓库是发动机（调用模型、产出文件）。README 里的这条分工继续有效。
 
-治理模型和本地桥的思路以后可以回搬或复用。在出现明确的 **GO** 之前，双轨冻结 / **NO-GO** 保持不变：
+治理模型和本地桥的思路以后可以回搬或复用。并库仍然 **NO-GO**：
 
 - 不把本仓库的生产库并进 commercial-next；
-- 不在本 PR 或 Phase 0 接线到那边的写接口；
-- 不把客户节点的 SQLite、媒体目录或浏览器 Profile 交给治理仓托管。
+- 不把客户节点的 SQLite、媒体目录或浏览器 Profile 交给治理仓托管；
+- Phase 3 的薄 BFF 不调用治理仓的写接口。
 
-控制面最终是复用那套治理、还是在它前面（或旁边）做一层薄 BFF，留到第 10 节。两种做法都要遵守上面的边界。
+控制面外壳已经选定薄 BFF，见第 10 节和 [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)。上面的并库边界不变。
 
 ## 9. 非目标
 
-Phase 0–2 明确不做这些事：
+Phase 0–2 明确不做这些事。Phase 3 仍然不做公网裸奔、不用 Quick Tunnel 当客户入口、不托管 GPU 农场、不与 commercial-next 合并生产库。Phase 3 自己的非目标（合同、门禁、账本、漫剧表、把内核抬上云）写在 [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)。
 
 - **公网裸奔的完整 API。** 不把 `/api/*` 不加鉴权、不加租户地暴露到互联网。
 - **把 Quick Tunnel 当作客户产品入口。** `*.trycloudflare.com` 只服务供应商取图，地址会变，也没有租户登录。
 - **托管 GPU 农场。** 不在 Phase 0–2 把 FFmpeg、Codex、即梦或发行浏览器收进云端算力。执行仍在客户自己的节点。
-- **与 commercial-next 合并生产库。** 见第 8 节。在明确 GO 之前不打通生产写入。
+- **与 commercial-next 合并生产库。** 见第 8 节。生产写入仍不指向治理仓。
 
-## 10. 仍开放的问题
+## 10. 控制面落地（已关闭）
 
-产品形态已经关闭：多客户 SaaS，每家客户一台本地执行节点。下面这项不影响该形态，只影响控制面怎么落地。
+产品形态已经关闭：多客户 SaaS，每家客户一台本地执行节点。控制面怎么落地也在 2026-10-24 关闭。
 
-**控制面复用，还是薄 BFF？**
+**先做薄 BFF。** 网站这一侧先用本仓库里的 `/api/v1` 控制面：配对、入队、领取、完成、状态。只借用 commercial-next 本地桥的安全概念，不把那套应用挂成控制面，也不把内核抬上云。合同、门禁和账本以后再接，不在 Phase 3 的表里。
 
-- 复用：云端直接采用 `starforge-commercial-next` 的租户、合同、门禁和账本，本仓库只增加节点桥。
-- 薄 BFF：网站与账单走一层新的薄控制面，治理仓的模型以后再接。
+节点侧的 MVP 是：节点代理轮询控制面 BFF（云端队列），而不是轮询 Phase 2 的本机夹具队列。本机 `KERNEL_NODE_TOKEN` 继续只保护节点状态和本机冒烟桥。
 
-两条路都还要等明确 GO 才能接线。在那之前，本仓库不导入治理仓，也不把生产写入指过去。开放的是这条实现选择，不是「要不要多客户、要不要把内核搬上云」。
+生产写入仍不指向治理仓。`8788` 不打开 `KERNEL_CONTROL_TOKEN`。
