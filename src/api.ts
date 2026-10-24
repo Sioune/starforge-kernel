@@ -149,7 +149,8 @@ import {
 } from "./episodes/episode-management.ts";
 import { getReferenceHostConfig, probeReferenceHost, saveReferenceHostConfig } from "./reference-host.ts";
 import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
-import { ASSET_DIR, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run, withRequestReads } from "./db.ts";
+import { ASSET_DIR, DATA_DIR, all, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run, withRequestReads } from "./db.ts";
+import { busyJimengSlotCount, mountNodeStatus } from "./node-status.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { buildShotMediaPath } from "./assets/shot-media-naming.ts";
@@ -225,6 +226,23 @@ installJimengKeyframeEligibility(assetId => {
   return !qc || keyframeQcAccepted(qc);
 });
 export const api = new Hono();
+// Phase 1 node bridge. Registered before the business middleware so a heartbeat
+// cannot open a manual intervention, and so only /node/* asks for the node token.
+mountNodeStatus(api, {
+  dataDir: DATA_DIR,
+  probes: {
+    jimengBusySlots(_env, configured) {
+      try {
+        const table = get<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'");
+        if (!table) return 0;
+        const rows = all<{ slot: string }>("SELECT DISTINCT slot FROM jimeng_takeover_attempts WHERE status IN ('reserved','running')");
+        return busyJimengSlotCount(rows.map((row) => row.slot), configured);
+      } catch {
+        return configured;
+      }
+    },
+  },
+});
 api.use("*", (c, next) => {
   const pipelineId = c.req.header("x-kernel-pipeline-id"), runId = c.req.header("x-kernel-pipeline-run");
   if (c.req.method === "GET" || c.req.method === "HEAD" || (!pipelineId && !runId)) return next();
