@@ -29,6 +29,8 @@ test("实际候选执行偏差可使用原有效方案的第二次预算，不�
     canRetryKeyframeExecution(r, signature, candidate, reviewed, a);
   assert(eligible());
   assert(!eligible(round, "changed-source"));
+  assert(canRetryKeyframeExecution(round,"current-reviewed-input","candidate1",true,audit,"current-reviewed-input"));
+  assert(!canRetryKeyframeExecution(round,"current-reviewed-input","candidate1",true,audit,"stale-reviewed-input"));
   assert(!eligible(round, "valid-plan", "foreign-candidate"));
   assert(!eligible(round, "valid-plan", "candidate1", false));
   assert(!eligible(round, "valid-plan", "candidate1", true, { ...audit, verdict: "conflict" }));

@@ -14,12 +14,13 @@ export type KeyframeRound = {
  * proposal, and allow exactly the remaining owned image attempt with QC feedback. */
 export function canRetryKeyframeExecution(round: KeyframeRound | undefined, signature: string,
   candidateId: string | undefined, assetsReviewed: boolean,
-  audit: { verdict: string; invariants: Array<{ status: string }> } | undefined): boolean {
+  audit: { verdict: string; invariants: Array<{ status: string }> } | undefined,
+  independentlyReviewedSignature?: string): boolean {
   const last = round?.generations.at(-1);
   return Boolean(round && round.generations.length < keyframeImageLimit(round)
     && round.executionRetry?.sourceJobId !== last?.jobId
     && last?.qc === "failed" && last.assetId === candidateId && candidateId
-    && last.inputSignature === signature && assetsReviewed
+    && (last.inputSignature === signature || independentlyReviewedSignature === signature) && assetsReviewed
     && audit && ["equivalent", "uncertain"].includes(audit.verdict)
     && audit.invariants.length === 3 && audit.invariants.every(item => item.status === "preserved"));
 }

@@ -7,7 +7,7 @@ import type { StrategyAuditInput } from "./keyframe-strategy-audit.ts";
 import { strategyReport } from "./fixtures/strategy-audit.ts";
 const directory = mkdtempSync(join(tmpdir(), "starforge-strategy-audit-"));
 process.env.KERNEL_DATA_DIR = directory;
-const { parseStrategyAudit, strategyAuditRequest, legacyStrategyAuditInput } = await import("./keyframe-strategy-audit.ts");
+const { parseStrategyAudit, strategyAuditRequest, strategyAuditSnapshot, legacyStrategyAuditInput } = await import("./keyframe-strategy-audit.ts");
 const { db } = await import("../db.ts");
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 
@@ -26,6 +26,11 @@ test("完整生图正文为逐字证据来源，共同约束不必每格重复�
   const old={...input,before:["前1","前2","前3","前4"],after:["后1","后2","后3","后4"]};
   assert.deepEqual(legacyStrategyAuditInput(strategyAuditRequest(old)),old);
   assert.equal(legacyStrategyAuditInput(req),undefined);
+  const four={...old,beforePrompt:"当前完整正文",afterPrompt:"重写正文"};
+  const sealed=strategyAuditRequest(four);
+  assert.deepEqual(strategyAuditSnapshot(sealed),four);
+  assert.equal(strategyAuditSnapshot({...sealed,prompt:sealed.prompt+"外来内容"}),undefined);
+  assert.equal(strategyAuditSnapshot(strategyAuditRequest(old)),undefined);
 });
 test("独立策略请求要求逐义比较，不把同义词或自夸当作改变，不自动回写", () => {
   const request = strategyAuditRequest(input);
