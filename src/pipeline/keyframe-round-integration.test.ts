@@ -147,6 +147,7 @@ for (const limit of [2, 4, 6, 8]) test(`真实流水线按项目 ${limit} 张上
     updateShot(shot.id,{keyframePrompt:current.keyframePrompt+"\n人工新增的不同要求"});
     await tick();assert.deepEqual(child(),unchanged,"旧独立报告不得用于人工改动后的输入");
     updateShot(shot.id,{keyframePrompt:current.keyframePrompt});
+    assert(assetDiscoveryCurrentReceiptInput(getJobExecution(reviewJob.job.id)!.request),"恢复相同输入仍须有当前正式资产核验回执");
   }
   const snapshot = get<{ updated_at: string }>("SELECT updated_at FROM episode_shot_pipelines WHERE id=?", childId)!;
   if(limit!==8)resumeEpisodeShotPipeline(ep.id, shot.id, { runId: p.runId, checkpointId: childId, checkpointUpdatedAt: snapshot.updated_at });
@@ -154,7 +155,7 @@ for (const limit of [2, 4, 6, 8]) test(`真实流水线按项目 ${limit} 张上
   await tick();
   state = JSON.parse(child().state_json);
   if(limit===8 && !state.keyframeRounds[shot.id][0].executionRetry){await tick();state=JSON.parse(child().state_json);}
-  assert(state.keyframeRounds[shot.id][0].executionRetry, JSON.stringify(state));
+  assert(state.keyframeRounds[shot.id][0].executionRetry, JSON.stringify({state,child:child(),parent:get("SELECT status,stage,state_json FROM episode_pipelines WHERE id=?",p.id)}));
   if(limit===8)assert.equal(state.keyframeRemediationAttempts[shot.id].attempts,16,"文字预算已用完仍按独立核验自动接续原生图轮次，不重置文字计数");
   assert.equal(state.keyframeRounds[shot.id][0].executionRetry.sourceJobId, currentJob);
   assert.equal(state.keyframeRounds[shot.id][0].generations.length, 1);

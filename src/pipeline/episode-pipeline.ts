@@ -4236,9 +4236,10 @@ async function reconnectRemainingKeyframeAttempts(yieldIfBusy:()=>Promise<void>|
       const round=currentKeyframeRound(state,shot.id);
       if(!round || round.generations.length>=keyframeImageLimit(round))continue;
       if(recheck && (!selected?.jobId || !round.generations.some(g=>g.jobId===selected.jobId && g.assetId===selected.id)))continue;
-      const freshParent=reloadPipeline(parent),fresh=reloadPipeline(row);
+      const freshParent=reloadPipeline(parent),fresh=get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?",row.id);
       if(!freshParent || !["running","attention"].includes(freshParent.status) || freshParent.run_id!==parent.run_id
-        || !fresh || fresh.status!==row.status || fresh.updated_at!==row.updated_at || fresh.active_job_id)continue;
+        || !fresh || fresh.parent_pipeline_id!==parent.id || fresh.run_id!==parent.run_id
+        || fresh.status!==row.status || fresh.updated_at!==row.updated_at || fresh.active_job_id)continue;
       const next=clearActiveState(row,state);delete next.blockedInputSignature;
       updatePipeline(row,{status:"running",error:null,finishedAt:null,state:next,
         message:`${shot.code} 已核对原轮剩余 ${keyframeImageLimit(round)-round.generations.length} 次生图；接回原图质量修复，不重置次数`},freshParent.status);
