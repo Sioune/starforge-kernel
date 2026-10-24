@@ -20,6 +20,7 @@
     "seed:assets": "node scripts/seed-assets.mjs",
     "rename:shot-images": "node scripts/rename-shot-images.ts",
     "pilot:cognition": "node scripts/pilot-character-cognition.ts",
+    "node:agent": "node src/node-agent/cli.ts",
     "distribution:audit": "node scripts/audit-distribution-platforms.mjs",
     "release:verify": "node scripts/verify-release.mjs",
     "benchmark:tasks": "node scripts/benchmark-task-feed.mjs",

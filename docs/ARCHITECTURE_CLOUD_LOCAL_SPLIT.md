@@ -9,12 +9,13 @@
 | Phase 1：版本化、带节点令牌的 `/api/node/status` | **Implemented**（2026-10-24，内核路由） |
 | Phase 2：一条低风险任务领取 / 完成桥 | **Implemented**（2026-10-24，内核路由） |
 | Phase 3：薄云端控制面 BFF；云端持有意图队列 | **Implemented**（2026-10-24，见 [控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)） |
+| Phase 4：节点轮询客户端；配对后领取并完成 | **Implemented**（2026-10-24，见 [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)） |
 | 控制面复用 `starforge-commercial-next`，还是另做薄 BFF | **Accepted**：先做薄 BFF，只借用桥与安全概念（2026-10-24） |
 
 日期：2026-10-23。基线提交：`d8037c2`（identity-evidence-clarity 发布谱系）。
-本文记录云地拆分决策。Phase 1 的节点状态、Phase 2 的本机任务桥和 Phase 3 的薄控制面 BFF 已在内核落地。Phase 3 不接入生产 `8788` 的控制面令牌，也不改 `HOST`、CDP 或 `/ref/*`。
+本文记录云地拆分决策。Phase 1 的节点状态、Phase 2 的本机任务桥、Phase 3 的薄控制面 BFF 和 Phase 4 的节点轮询客户端已在内核落地。Phase 3 不接入生产 `8788` 的控制面令牌，也不改 `HOST`、CDP 或 `/ref/*`。Phase 4 只增加出站轮询，不改这套生产布局。
 
-相关文档：[薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)、[生产发布手册](PRODUCTION_DEPLOYMENT.md)、[服务保活](SERVICE_LIVENESS.md)、[供应商组合架构](供应商组合架构.md)、[按整片声音校准字幕时间](SUBTITLE_SPEECH_TIMING.md)。
+相关文档：[薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)、[节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)、[生产发布手册](PRODUCTION_DEPLOYMENT.md)、[服务保活](SERVICE_LIVENESS.md)、[供应商组合架构](供应商组合架构.md)、[按整片声音校准字幕时间](SUBTITLE_SPEECH_TIMING.md)。
 
 ## 1. 决策
 
@@ -248,6 +249,14 @@ C:\Starforge\
 
 形状、表和拒绝码见 [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)。
 
+### Phase 4 — 节点轮询客户端（Implemented）
+
+配对后的那一台节点出站轮询 Phase 3 的控制面，领取并完成 `text.analysis.intent`。客户端不读取本机 `bridge_jobs`，也不使用 `KERNEL_CONTROL_TOKEN` 或 `KERNEL_NODE_TOKEN` 做领取。领取凭证来自一次性配对码换到的节点凭证；服务器只存哈希，节点把凭证写在数据目录 `node-agent/credential.json`（POSIX 上目录 `0700`、文件 `0600`），日志不打印配对码、节点凭证或领取凭证。
+
+默认处理不调用模型：回执是不透明的 `art_fixture` 和计数，形状与 Phase 2 夹具相同。调用方可以换上自己的处理函数。空领取按轮询间隔退避，上限默认 30 秒。租约剩余时间落在续租窗口（默认 30 秒）内时，用当前领取凭证和 `renewEpoch` 续租一次再完成。协议、origin、工作区或会话不一致则停止，不降级、不改打本机夹具队列。
+
+环境变量、失败时的行为和在 `8790` 上的启动步骤见 [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)。
+
 ## 7. 安全
 
 客户入口是云端控制面的登录，不是节点端口。
@@ -274,7 +283,7 @@ C:\Starforge\
 
 ## 9. 非目标
 
-Phase 0–2 明确不做这些事。Phase 3 仍然不做公网裸奔、不用 Quick Tunnel 当客户入口、不托管 GPU 农场、不与 commercial-next 合并生产库。Phase 3 自己的非目标（合同、门禁、账本、漫剧表、把内核抬上云）写在 [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)。
+Phase 0–2 明确不做这些事。Phase 3 和 Phase 4 仍然不做公网裸奔、不用 Quick Tunnel 当客户入口、不托管 GPU 农场、不与 commercial-next 合并生产库。Phase 3 自己的非目标（合同、门禁、账本、漫剧表、把内核抬上云）写在 [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)。Phase 4 也不调用模型，不改生产发布脚本，不撤掉 Phase 2 夹具路由。
 
 - **公网裸奔的完整 API。** 不把 `/api/*` 不加鉴权、不加租户地暴露到互联网。
 - **把 Quick Tunnel 当作客户产品入口。** `*.trycloudflare.com` 只服务供应商取图，地址会变，也没有租户登录。
@@ -287,6 +296,6 @@ Phase 0–2 明确不做这些事。Phase 3 仍然不做公网裸奔、不用 Qu
 
 **先做薄 BFF。** 网站这一侧先用本仓库里的 `/api/v1` 控制面：配对、入队、领取、完成、状态。只借用 commercial-next 本地桥的安全概念，不把那套应用挂成控制面，也不把内核抬上云。合同、门禁和账本以后再接，不在 Phase 3 的表里。
 
-节点侧的 MVP 是：节点代理轮询控制面 BFF（云端队列），而不是轮询 Phase 2 的本机夹具队列。本机 `KERNEL_NODE_TOKEN` 继续只保护节点状态和本机冒烟桥。
+节点侧的 MVP 已在 Phase 4 落地：节点代理轮询控制面 BFF（云端队列），而不是轮询 Phase 2 的本机夹具队列。本机 `KERNEL_NODE_TOKEN` 继续只保护节点状态和本机冒烟桥。控制面领取用的是配对凭证。
 
 生产写入仍不指向治理仓。`8788` 不打开 `KERNEL_CONTROL_TOKEN`。
