@@ -113,6 +113,18 @@ export function nodeTokenAccepted(authorization: string | undefined, env: Runtim
   return expected.length > 0 && timingSafeEqual(left, right);
 }
 
+/**
+ * Shared Phase 1–2 gate. Sets no-store before the token check so both the
+ * denial and the later handler keep the same cache header.
+ * Returns the Phase 1 401 response, or undefined when the bearer token matches.
+ */
+export function rejectUnauthorizedNode(c: Context, env: RuntimeEnvironment): Response | undefined {
+  c.header("cache-control", "no-store");
+  if (nodeTokenAccepted(c.req.header("authorization"), env)) return undefined;
+  c.header("www-authenticate", "Bearer");
+  return c.json(UNAUTHORIZED, 401);
+}
+
 function bearerToken(header: string | undefined): string {
   if (!header || header.length > 1024) return "";
   const match = /^Bearer\s+(\S+)$/iu.exec(header.trim());
@@ -297,11 +309,8 @@ export function mountNodeStatus(app: Hono, options: NodeStatusOptions = {}): voi
   };
 
   app.use("/node/*", async (c, next) => {
-    c.header("cache-control", "no-store");
-    if (!nodeTokenAccepted(c.req.header("authorization"), envOf())) {
-      c.header("www-authenticate", "Bearer");
-      return c.json(UNAUTHORIZED, 401);
-    }
+    const denied = rejectUnauthorizedNode(c, envOf());
+    if (denied) return denied;
     await next();
   });
 
