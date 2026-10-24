@@ -152,6 +152,7 @@ import { imageSize, sha256Hex } from "./providers/adapters/shared.ts";
 import { ASSET_DIR, DATA_DIR, all, ensureProjectDirectories, fromJson, get, newId, projectAssetDir, run, withRequestReads } from "./db.ts";
 import { busyJimengSlotCount, mountNodeStatus } from "./node-status.ts";
 import { mountBridgeJobs } from "./bridge-jobs.ts";
+import { mountControlPlane } from "./control-plane.ts";
 import { writeFile, mkdir } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { buildShotMediaPath } from "./assets/shot-media-naming.ts";
@@ -227,9 +228,10 @@ installJimengKeyframeEligibility(assetId => {
   return !qc || keyframeQcAccepted(qc);
 });
 export const api = new Hono();
-// Phase 1–2 node bridge. Registered before the business middleware so a heartbeat
-// or bridge post cannot open a manual intervention. The node token covers
-// /node/* and /bridge/* only; the rest of /api/* stays unchanged.
+// Phase 1–2 node bridge and the Phase 3 control BFF. Registered before the
+// business middleware so a heartbeat, fixture post, or control post cannot open
+// a manual intervention. The node token covers /node/* and /bridge/* only.
+// KERNEL_CONTROL_TOKEN covers /v1/* and stays closed when that token is blank.
 mountNodeStatus(api, {
   dataDir: DATA_DIR,
   probes: {
@@ -246,6 +248,7 @@ mountNodeStatus(api, {
   },
 });
 mountBridgeJobs(api);
+mountControlPlane(api);
 api.use("*", (c, next) => {
   const pipelineId = c.req.header("x-kernel-pipeline-id"), runId = c.req.header("x-kernel-pipeline-run");
   if (c.req.method === "GET" || c.req.method === "HEAD" || (!pipelineId && !runId)) return next();
