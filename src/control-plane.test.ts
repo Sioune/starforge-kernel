@@ -15,6 +15,7 @@ const previous = {
   KERNEL_CONTROL_TOKEN: process.env.KERNEL_CONTROL_TOKEN,
   KERNEL_CONTROL_TENANT_ID: process.env.KERNEL_CONTROL_TENANT_ID,
   KERNEL_CONTROL_USER_ID: process.env.KERNEL_CONTROL_USER_ID,
+  KERNEL_CONTROL_AUTH: process.env.KERNEL_CONTROL_AUTH,
 };
 process.env.KERNEL_DATA_DIR = directory;
 process.env.KERNEL_NODE_TOKEN = "phase3-node-token";
@@ -32,6 +33,8 @@ const {
   CONTROL_PROTOCOL_HEADER,
   CONTROL_PROTOCOL_VERSION,
   CONTROL_QUEUE_LIMIT,
+  CONTROL_SESSION_COOKIE,
+  CONTROL_SESSION_TTL_MS,
   mountControlPlane,
 } = await import("./control-plane.ts");
 const { api } = await import("./api.ts");
@@ -93,6 +96,9 @@ function nodeCall(credential: string, node: { id: string; tenantId: string; orig
 }
 
 function reset(): void {
+  db.exec("DELETE FROM control_sessions");
+  db.exec("DELETE FROM control_users");
+  db.exec("DELETE FROM control_tenants");
   db.exec("DELETE FROM control_intent_outcomes");
   db.exec("DELETE FROM control_intent_attempts");
   db.exec("DELETE FROM control_intents");
@@ -109,11 +115,11 @@ function dumpControl(): string {
   return tables.map((table) => JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all())).join("\n");
 }
 
-async function enqueue(app: Hono, intent: { subjectRef?: string; charCount?: number } = { subjectRef: "ep_a", charCount: 12 }) {
+async function enqueue(app: Hono, intent: { subjectRef?: string; charCount?: number } = { subjectRef: "ep_a", charCount: 12 }, token = TOKEN) {
   const response = await app.request("/v1/intents", userCall("POST", JSON.stringify({
     kind: CONTROL_INTENT_KIND,
     intent,
-  })));
+  }), token));
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("cache-control"), "no-store");
   assert.equal(response.headers.get(CONTROL_PROTOCOL_HEADER), "1");
@@ -126,11 +132,11 @@ async function enqueue(app: Hono, intent: { subjectRef?: string; charCount?: num
   return payload.intent;
 }
 
-async function pair(app: Hono, origin = ORIGIN) {
+async function pair(app: Hono, origin = ORIGIN, token = TOKEN, tenant = TENANT) {
   const opened = await app.request("/v1/nodes/pairings", userCall("POST", JSON.stringify({
     origin,
     capabilities: [CONTROL_CAPABILITY],
-  })));
+  }), token));
   assert.equal(opened.status, 200);
   const pairing = await opened.json() as {
     protocolVersion: number;
@@ -152,7 +158,7 @@ async function pair(app: Hono, origin = ORIGIN) {
     node: { id: string; pairingId: string; tenantId: string; origin: string; credential: string; capabilities: string[] };
   };
   assert.equal(node.node.pairingId, pairing.pairing.id);
-  assert.equal(node.node.tenantId, TENANT);
+  assert.equal(node.node.tenantId, tenant);
   assert.equal(node.node.origin, origin);
   assert.match(node.node.id, /^cnd_[A-Za-z0-9_-]{8}$/u);
   assert.match(node.node.credential, /^cnk_[A-Za-z0-9_-]{43}$/u);
@@ -179,6 +185,9 @@ test("control tables are the queue, the attempt, and the outcome, with no govern
     "control_intent_outcomes",
     "control_intents",
     "control_pairings",
+    "control_sessions",
+    "control_tenants",
+    "control_users",
   ]);
   const forbidden = [
     "production_contracts",
@@ -200,9 +209,17 @@ test("control tables are the queue, the attempt, and the outcome, with no govern
     const leaked = columns.filter((column) => /secret|cookie|token|credential|code|path|drama|episode|shot|contract|budget|ledger|gate/.test(column) && !column.endsWith("_hash"));
     assert.deepEqual(leaked, []);
   }
+  const userColumns = (db.prepare("SELECT name FROM pragma_table_info('control_users')").all() as { name: string }[]).map((row) => row.name);
+  assert.ok(userColumns.includes("password_hash"));
+  assert.ok(userColumns.includes("password_salt"));
+  assert.equal(userColumns.includes("password"), false);
+  const sessionColumns = (db.prepare("SELECT name FROM pragma_table_info('control_sessions')").all() as { name: string }[]).map((row) => row.name);
+  assert.ok(sessionColumns.includes("token_hash"));
+  assert.equal(sessionColumns.includes("token"), false);
   const source = readFileSync(new URL("./control-plane.ts", import.meta.url), "utf8");
   assert.equal(/\b(dramas|episodes|shots|production_contracts|budget_reservations|usage_ledger|generation_gates)\b/.test(source), false);
   assert.equal(/from "\.\/(domain|pipeline|providers|episodes|distribution)/.test(source), false);
+  assert.equal(/console\.(log|info|warn|error|debug)/.test(source), false);
 });
 
 test("missing and wrong credentials are the same 401 and do not open health or the local bridge", async () => {
@@ -743,4 +760,303 @@ test("mounted kernel routes keep phase 1 and 2, and the control queue is the one
   assert.equal(count("SELECT COUNT(*) AS n FROM automation_manual_interventions"), interventions);
   assert.equal(count("SELECT COUNT(*) AS n FROM bridge_jobs"), 0);
   assert.equal(count("SELECT COUNT(*) AS n FROM control_intent_outcomes"), 1);
+});
+
+const PASSWORD = "correct-horse-1";
+const OTHER_PASSWORD = "other-horse-2";
+
+type SessionPayload = {
+  protocolVersion: number;
+  ok: true;
+  account: { userId: string; tenantId: string; email: string };
+  session: { token: string; expiresAt: string; ttlMs: number };
+};
+
+function accountOverrides(): Env {
+  return {
+    KERNEL_CONTROL_AUTH: "1",
+    KERNEL_CONTROL_TOKEN: "",
+    KERNEL_CONTROL_TENANT_ID: "",
+    KERNEL_CONTROL_USER_ID: "",
+  };
+}
+
+function dumpAuth(): string {
+  const tables = ["control_tenants", "control_users", "control_sessions"];
+  return tables.map((table) => JSON.stringify(db.prepare(`SELECT * FROM ${table}`).all())).join("\n");
+}
+
+async function registerAccount(app: Hono, email: string, password = PASSWORD) {
+  const response = await app.request("/v1/auth/register", userCall("POST", JSON.stringify({ email, password }), ""));
+  assert.equal(response.status, 200);
+  const body = await response.json() as SessionPayload;
+  assert.equal(body.protocolVersion, CONTROL_PROTOCOL_VERSION);
+  assert.equal(body.account.email, email.trim().toLowerCase());
+  assert.match(body.account.userId, /^cus_[A-Za-z0-9_-]{8}$/u);
+  assert.match(body.account.tenantId, /^ctn_[A-Za-z0-9_-]{8}$/u);
+  assert.match(body.session.token, /^cst_[A-Za-z0-9_-]{43}$/u);
+  assert.equal(body.session.ttlMs, CONTROL_SESSION_TTL_MS);
+  const setCookie = response.headers.get("set-cookie") ?? "";
+  assert.equal(setCookie, `${CONTROL_SESSION_COOKIE}=${body.session.token}; HttpOnly; Path=/api/v1; SameSite=Lax; Max-Age=${CONTROL_SESSION_TTL_MS / 1000}`);
+  assert.equal(JSON.stringify(body).includes(password), false);
+  assert.equal(setCookie.includes(password), false);
+  assert.equal(dumpAuth().includes(password), false);
+  assert.equal(dumpAuth().includes(body.session.token), false);
+  const stored = db.prepare("SELECT email, password_hash, password_salt, password_params FROM control_users WHERE id = ?").get(body.account.userId) as {
+    email: string; password_hash: string; password_salt: string; password_params: string;
+  };
+  assert.equal(stored.email, body.account.email);
+  assert.match(stored.password_hash, /^[0-9a-f]{64}$/u);
+  assert.match(stored.password_salt, /^[0-9a-f]{32}$/u);
+  assert.match(stored.password_params, /^scrypt\$/u);
+  const session = db.prepare("SELECT token_hash, revoked_at FROM control_sessions WHERE user_id = ?").get(body.account.userId) as {
+    token_hash: string; revoked_at: string | null;
+  };
+  assert.match(session.token_hash, /^[0-9a-f]{64}$/u);
+  assert.equal(session.revoked_at, null);
+  return body;
+}
+
+test("a session registers, logs in, enqueues, and pairs without the pilot token", async () => {
+  reset();
+  const app = plane(() => new Date("2026-10-25T00:00:00.000Z"), accountOverrides());
+  const registered = await registerAccount(app, "Ada@Example.com");
+  const queued = await enqueue(app, { subjectRef: "ep_session", charCount: 9 }, registered.session.token);
+  const { node } = await pair(app, ORIGIN, registered.session.token, registered.account.tenantId);
+  const me = await app.request("/v1/me", userCall("GET", undefined, registered.session.token));
+  assert.equal(me.status, 200);
+  assert.deepEqual(await me.json(), {
+    protocolVersion: 1,
+    ok: true,
+    account: {
+      userId: registered.account.userId,
+      tenantId: registered.account.tenantId,
+      email: "ada@example.com",
+      auth: "session",
+    },
+  });
+  const status = await app.request(`/v1/intents/${queued.id}`, userCall("GET", undefined, registered.session.token));
+  assert.equal(status.status, 200);
+  assert.equal((await status.json() as { intent: { status: string } }).intent.status, "pending");
+
+  const loggedIn = await app.request("/v1/auth/login", userCall("POST", JSON.stringify({
+    email: "ada@example.com",
+    password: PASSWORD,
+  }), ""));
+  assert.equal(loggedIn.status, 200);
+  const second = await loggedIn.json() as SessionPayload;
+  assert.notEqual(second.session.token, registered.session.token);
+  assert.equal(second.account.userId, registered.account.userId);
+  assert.equal(second.account.tenantId, registered.account.tenantId);
+  const again = await enqueue(app, { subjectRef: "ep_login", charCount: 2 }, second.session.token);
+  assert.match(again.id, /^cin_/u);
+
+  const cookieOnly = await app.request("/v1/me", {
+    headers: { [CONTROL_PROTOCOL_HEADER]: "1", cookie: `${CONTROL_SESSION_COOKIE}=${second.session.token}` },
+  });
+  assert.equal(cookieOnly.status, 200);
+  assert.equal((await cookieOnly.json() as { account: { auth: string } }).account.auth, "session");
+  const bearerWins = await app.request("/v1/me", {
+    headers: {
+      [CONTROL_PROTOCOL_HEADER]: "1",
+      authorization: "Bearer not-a-session",
+      cookie: `${CONTROL_SESSION_COOKIE}=${second.session.token}`,
+    },
+  });
+  assert.equal(bearerWins.status, 401);
+
+  const sessionOnNode = await app.request("/v1/bridge/intents/claim", nodeCall(registered.session.token, node, "{}"));
+  assert.equal(sessionOnNode.status, 401);
+  const claimed = await app.request("/v1/bridge/intents/claim", nodeCall(node.credential, node, "{}"));
+  assert.equal(claimed.status, 200);
+  assert.equal((await claimed.json() as { intent: { id: string } }).intent.id, queued.id);
+
+  const refreshed = await app.request("/v1/auth/refresh", userCall("POST", "", registered.session.token));
+  assert.equal(refreshed.status, 200);
+  const rotated = await refreshed.json() as SessionPayload;
+  assert.notEqual(rotated.session.token, registered.session.token);
+  assert.equal(rotated.session.expiresAt, "2026-10-25T12:00:00.000Z");
+  assert.equal((await app.request("/v1/me", userCall("GET", undefined, registered.session.token))).status, 401);
+  assert.equal((await app.request("/v1/me", userCall("GET", undefined, rotated.session.token))).status, 200);
+  assert.equal(dumpAuth().includes(rotated.session.token), false);
+  assert.equal(dumpAuth().includes(PASSWORD), false);
+  assert.equal(count("SELECT COUNT(*) AS n FROM bridge_jobs"), 0);
+});
+
+test("a bad password and an unknown email are the same 401 and store nothing new", async () => {
+  reset();
+  const app = plane(() => new Date("2026-10-25T00:00:00.000Z"), accountOverrides());
+  await registerAccount(app, "ada@example.com");
+  const before = count("SELECT COUNT(*) AS n FROM control_sessions");
+  const wrong = await app.request("/v1/auth/login", userCall("POST", JSON.stringify({
+    email: "ada@example.com",
+    password: "not-the-password",
+  }), ""));
+  const unknown = await app.request("/v1/auth/login", userCall("POST", JSON.stringify({
+    email: "missing@example.com",
+    password: PASSWORD,
+  }), ""));
+  for (const response of [wrong, unknown]) {
+    assert.equal(response.status, 401);
+    assert.equal(response.headers.get("www-authenticate"), "Bearer");
+    assert.deepEqual(await response.json(), { ok: false, error: { code: "UNAUTHORIZED", message: "未授权" } });
+  }
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_sessions"), before);
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_users"), 1);
+  const shaped = await app.request("/v1/auth/register", userCall("POST", JSON.stringify({
+    email: "ada@example.com",
+    password: "x",
+    tenantId: "tenant_other",
+    userId: "user_other",
+  }), ""));
+  assert.equal(shaped.status, 400);
+  assert.equal((await shaped.json()).error.code, "INVALID_BODY");
+  assert.equal((await app.request("/v1/auth/register", userCall("POST", JSON.stringify({
+    email: "ada@example.com",
+    password: OTHER_PASSWORD,
+  }), ""))).status, 409);
+  const taken = await app.request("/v1/auth/register", userCall("POST", JSON.stringify({
+    email: "Ada@Example.com",
+    password: OTHER_PASSWORD,
+  }), ""));
+  assert.equal(taken.status, 409);
+  assert.deepEqual(await taken.json(), { ok: false, error: { code: "EMAIL_TAKEN", message: "该邮箱已注册" } });
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_users"), 1);
+  assert.equal(dumpAuth().includes(OTHER_PASSWORD), false);
+  assert.equal(dumpAuth().includes("not-the-password"), false);
+  const upgrade = await app.request("/v1/auth/register", userCall("POST", JSON.stringify({
+    email: "new@example.com",
+    password: PASSWORD,
+  }), "", "2"));
+  assert.equal(upgrade.status, 426);
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_users"), 1);
+});
+
+test("a revoked or expired session is 401 and cannot enqueue", async () => {
+  reset();
+  let now = Date.parse("2026-10-25T00:00:00.000Z");
+  const app = plane(() => new Date(now), accountOverrides());
+  const registered = await registerAccount(app, "ada@example.com");
+  const loggedOut = await app.request("/v1/auth/logout", userCall("POST", "", registered.session.token));
+  assert.equal(loggedOut.status, 200);
+  assert.equal(loggedOut.headers.get("set-cookie"), `${CONTROL_SESSION_COOKIE}=; HttpOnly; Path=/api/v1; SameSite=Lax; Max-Age=0`);
+  const body = await loggedOut.json() as { protocolVersion: number; session: { id: string; status: string } };
+  assert.equal(body.protocolVersion, 1);
+  assert.match(body.session.id, /^css_[A-Za-z0-9_-]{8}$/u);
+  assert.equal(body.session.status, "revoked");
+  assert.equal(JSON.stringify(body).includes(registered.session.token), false);
+  const revoked = db.prepare("SELECT revoked_at FROM control_sessions WHERE id = ?").get(body.session.id) as { revoked_at: string };
+  assert.equal(revoked.revoked_at, "2026-10-25T00:00:00.000Z");
+  const again = await app.request("/v1/intents", userCall("POST", JSON.stringify({
+    kind: CONTROL_INTENT_KIND, intent: { subjectRef: "ep_revoked", charCount: 1 },
+  }), registered.session.token));
+  assert.equal(again.status, 401);
+  assert.deepEqual(await again.json(), { ok: false, error: { code: "UNAUTHORIZED", message: "未授权" } });
+  const refresh = await app.request("/v1/auth/refresh", userCall("POST", "", registered.session.token));
+  assert.equal(refresh.status, 401);
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_intents"), 0);
+
+  const loggedIn = await app.request("/v1/auth/login", userCall("POST", JSON.stringify({
+    email: "ada@example.com",
+    password: PASSWORD,
+  }), ""));
+  assert.equal(loggedIn.status, 200);
+  const fresh = await loggedIn.json() as SessionPayload;
+  now += CONTROL_SESSION_TTL_MS;
+  const expired = await app.request("/v1/intents", userCall("POST", JSON.stringify({
+    kind: CONTROL_INTENT_KIND, intent: { subjectRef: "ep_expired", charCount: 1 },
+  }), fresh.session.token));
+  assert.equal(expired.status, 401);
+  assert.equal((await app.request("/v1/auth/logout", userCall("POST", "", fresh.session.token))).status, 401);
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_intents"), 0);
+});
+
+test("sessions stay inside their tenant and cannot self-assert another", async () => {
+  reset();
+  const app = plane(() => new Date("2026-10-25T00:00:00.000Z"), accountOverrides());
+  const ada = await registerAccount(app, "ada@example.com", PASSWORD);
+  const bao = await registerAccount(app, "bao@example.com", OTHER_PASSWORD);
+  assert.notEqual(ada.account.tenantId, bao.account.tenantId);
+  const queued = await enqueue(app, { subjectRef: "ep_ada", charCount: 4 }, ada.session.token);
+  const { pairing, node } = await pair(app, ORIGIN, ada.session.token, ada.account.tenantId);
+  const hidden = await app.request(`/v1/intents/${queued.id}`, userCall("GET", undefined, bao.session.token));
+  assert.equal(hidden.status, 404);
+  assert.equal((await hidden.json()).error.code, "NOT_FOUND");
+  const revoke = await app.request(`/v1/nodes/pairings/${pairing.id}/revoke`, userCall("POST", "", bao.session.token));
+  assert.equal(revoke.status, 404);
+  assert.equal((await revoke.json()).error.code, "NOT_FOUND");
+  const foreign = await app.request("/v1/nodes/pairings", userCall("POST", JSON.stringify({
+    origin: ORIGIN,
+    tenantId: ada.account.tenantId,
+    userId: ada.account.userId,
+  }), bao.session.token));
+  assert.equal(foreign.status, 400);
+  assert.equal((await foreign.json()).error.code, "INVALID_BODY");
+  const { node: other } = await pair(app, "http://127.0.0.1:8791", bao.session.token, bao.account.tenantId);
+  const missed = await app.request("/v1/bridge/intents/claim", nodeCall(other.credential, other, "{}"));
+  assert.equal(missed.status, 200);
+  assert.equal((await missed.json() as { intent: unknown }).intent, null);
+  const claimed = await app.request("/v1/bridge/intents/claim", nodeCall(node.credential, node, "{}"));
+  assert.equal(claimed.status, 200);
+  assert.equal((await claimed.json() as { intent: { id: string } }).intent.id, queued.id);
+  const own = await app.request(`/v1/intents/${queued.id}`, userCall("GET", undefined, ada.session.token));
+  assert.equal(own.status, 200);
+  assert.equal((await own.json() as { intent: { status: string } }).intent.status, "claimed");
+});
+
+test("account auth stays closed until enabled, and the pilot token remains a separate bootstrap", async () => {
+  reset();
+  const closed = new Hono();
+  mountControlPlane(closed, { env: env({ KERNEL_CONTROL_TOKEN: "  ", KERNEL_CONTROL_TENANT_ID: "", KERNEL_CONTROL_USER_ID: "" }) });
+  const register = await closed.request("/v1/auth/register", userCall("POST", JSON.stringify({
+    email: "ada@example.com", password: PASSWORD,
+  }), ""));
+  const login = await closed.request("/v1/auth/login", userCall("POST", JSON.stringify({
+    email: "ada@example.com", password: PASSWORD,
+  }), ""));
+  const intents = await closed.request("/v1/intents", userCall("POST", "{}", ""));
+  for (const response of [register, login, intents]) {
+    assert.equal(response.status, 401);
+    assert.deepEqual(await response.json(), { ok: false, error: { code: "UNAUTHORIZED", message: "未授权" } });
+  }
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_users"), 0);
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_intents"), 0);
+
+  const root = new Hono();
+  root.route("/api", api);
+  const mounted = await root.request("/api/v1/auth/register", userCall("POST", JSON.stringify({
+    email: "ada@example.com", password: PASSWORD,
+  }), ""));
+  assert.equal(mounted.status, 401);
+  assert.equal(count("SELECT COUNT(*) AS n FROM control_users"), 0);
+
+  const both = plane(() => new Date("2026-10-25T00:00:00.000Z"), { KERNEL_CONTROL_AUTH: "1" });
+  const ada = await registerAccount(both, "ada@example.com");
+  const bootstrapped = await both.request("/v1/intents", userCall("POST", JSON.stringify({
+    kind: CONTROL_INTENT_KIND, intent: { subjectRef: "ep_boot", charCount: 1 },
+  })));
+  assert.equal(bootstrapped.status, 200);
+  const bootIntent = await bootstrapped.json() as { intent: { id: string } };
+  const row = db.prepare("SELECT tenant_id, user_id FROM control_intents WHERE id = ?").get(bootIntent.intent.id) as {
+    tenant_id: string; user_id: string;
+  };
+  assert.equal(row.tenant_id, TENANT);
+  assert.equal(row.user_id, USER);
+  const mine = await both.request("/v1/intents", userCall("POST", JSON.stringify({
+    kind: CONTROL_INTENT_KIND, intent: { subjectRef: "ep_ada", charCount: 1 },
+  }), ada.session.token));
+  assert.equal(mine.status, 200);
+  const mineId = (await mine.json() as { intent: { id: string } }).intent.id;
+  assert.equal((await both.request(`/v1/intents/${mineId}`, userCall("GET"))).status, 404);
+  assert.equal((await both.request(`/v1/intents/${bootIntent.intent.id}`, userCall("GET", undefined, ada.session.token))).status, 404);
+  const who = await both.request("/v1/me", userCall("GET"));
+  assert.deepEqual(await who.json(), {
+    protocolVersion: 1,
+    ok: true,
+    account: { userId: USER, tenantId: TENANT, email: null, auth: "bootstrap" },
+  });
+  const pilotLogout = await both.request("/v1/auth/logout", userCall("POST", ""));
+  assert.equal(pilotLogout.status, 401);
+  const nodeStill = await both.request("/v1/nodes/pairing-completions", { method: "POST" });
+  assert.equal(nodeStill.status, 401);
 });

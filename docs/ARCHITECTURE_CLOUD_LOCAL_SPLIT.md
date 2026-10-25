@@ -10,12 +10,13 @@
 | Phase 2：一条低风险任务领取 / 完成桥 | **Implemented**（2026-10-24，内核路由） |
 | Phase 3：薄云端控制面 BFF；云端持有意图队列 | **Implemented**（2026-10-24，见 [控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)） |
 | Phase 4：节点轮询客户端；配对后领取并完成 | **Implemented**（2026-10-24，见 [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)） |
+| Phase 5：账户会话替换试点控制令牌 | **Implemented**（2026-10-25，见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)） |
 | 控制面复用 `starforge-commercial-next`，还是另做薄 BFF | **Accepted**：先做薄 BFF，只借用桥与安全概念（2026-10-24） |
 
 日期：2026-10-23。基线提交：`d8037c2`（identity-evidence-clarity 发布谱系）。
-本文记录云地拆分决策。Phase 1 的节点状态、Phase 2 的本机任务桥、Phase 3 的薄控制面 BFF 和 Phase 4 的节点轮询客户端已在内核落地。Phase 3 不接入生产 `8788` 的控制面令牌，也不改 `HOST`、CDP 或 `/ref/*`。Phase 4 只增加出站轮询，不改这套生产布局。
+本文记录云地拆分决策。Phase 1 的节点状态、Phase 2 的本机任务桥、Phase 3 的薄控制面 BFF、Phase 4 的节点轮询客户端和 Phase 5 的账户会话已在内核落地。Phase 3 不接入生产 `8788` 的控制面令牌，也不改 `HOST`、CDP 或 `/ref/*`。Phase 4 只增加出站轮询，不改这套生产布局。Phase 5 在同一条 `/api/v1` 上换成邮箱密码会话；生产 `8788` 仍不打开 `KERNEL_CONTROL_AUTH` 或试点令牌。
 
-相关文档：[薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)、[节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)、[生产发布手册](PRODUCTION_DEPLOYMENT.md)、[服务保活](SERVICE_LIVENESS.md)、[供应商组合架构](供应商组合架构.md)、[按整片声音校准字幕时间](SUBTITLE_SPEECH_TIMING.md)。
+相关文档：[薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)、[账户会话](ARCHITECTURE_CONTROL_AUTH.md)、[节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)、[生产发布手册](PRODUCTION_DEPLOYMENT.md)、[服务保活](SERVICE_LIVENESS.md)、[供应商组合架构](供应商组合架构.md)、[按整片声音校准字幕时间](SUBTITLE_SPEECH_TIMING.md)。
 
 ## 1. 决策
 
@@ -245,7 +246,7 @@ C:\Starforge\
 
 落地选择是混合方案：先做薄 BFF；只借用 commercial-next 本地桥的配对、协议版本、租约、尝试与回执分离、失败即关闭；不挂载 commercial-next，不把内核整站抬上云。合同、门禁、用量账本、漫剧和媒体字节都不在这一层。
 
-用户入队走 `POST /api/v1/intents`。配对走 `POST /api/v1/nodes/pairings`，节点用一次性配对码换凭证。节点轮询 `POST /api/v1/bridge/intents/claim` 与 `complete`。用户用 `GET /api/v1/intents/:id` 看见完成后的状态。试点令牌留空则这些路由关闭。生产 `8788` 保持留空。
+用户入队走 `POST /api/v1/intents`。配对走 `POST /api/v1/nodes/pairings`，节点用一次性配对码换凭证。节点轮询 `POST /api/v1/bridge/intents/claim` 与 `complete`。用户用 `GET /api/v1/intents/:id` 看见完成后的状态。Phase 5 起用户身份是账户会话；试点令牌和 `KERNEL_CONTROL_AUTH` 都留空则这些用户路由关闭。生产 `8788` 保持留空。
 
 形状、表和拒绝码见 [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)。
 
@@ -256,6 +257,14 @@ C:\Starforge\
 默认处理不调用模型：回执是不透明的 `art_fixture` 和计数，形状与 Phase 2 夹具相同。调用方可以换上自己的处理函数。空领取按轮询间隔退避，上限默认 30 秒。租约剩余时间落在续租窗口（默认 30 秒）内时，用当前领取凭证和 `renewEpoch` 续租一次再完成。协议、origin、工作区或会话不一致则停止，不降级、不改打本机夹具队列。
 
 环境变量、失败时的行为和在 `8790` 上的启动步骤见 [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)。
+
+### Phase 5 — 账户会话（Implemented）
+
+试点用的 `KERNEL_CONTROL_TOKEN` 是登录替身。这一阶段换成邮箱和密码：注册时新建租户和用户，签发可撤销的不透明会话，服务端只存 scrypt 密码哈希和会话令牌哈希。入队、配对和读状态从会话推导租户与用户，请求体不能自报。
+
+`KERNEL_CONTROL_AUTH=1` 才打开注册、登录和会话 bearer。未设置时这些路由 401。引导令牌若仍设置，只作为已弃用的冒烟路径，映射到环境里的租户和用户，不写入用户表。节点领取仍只用配对凭证。不改 Phase 2 的 `bridge_jobs`，不做 SSO、账单或界面。
+
+表、路由和拒绝码见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)。
 
 ## 7. 安全
 
@@ -298,4 +307,4 @@ Phase 0–2 明确不做这些事。Phase 3 和 Phase 4 仍然不做公网裸奔
 
 节点侧的 MVP 已在 Phase 4 落地：节点代理轮询控制面 BFF（云端队列），而不是轮询 Phase 2 的本机夹具队列。本机 `KERNEL_NODE_TOKEN` 继续只保护节点状态和本机冒烟桥。控制面领取用的是配对凭证。
 
-生产写入仍不指向治理仓。`8788` 不打开 `KERNEL_CONTROL_TOKEN`。
+生产写入仍不指向治理仓。`8788` 不打开 `KERNEL_CONTROL_AUTH`，也不打开 `KERNEL_CONTROL_TOKEN`。产品登录是 Phase 5 的账户会话，见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)。

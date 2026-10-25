@@ -7,6 +7,7 @@
 | 不把内核整站抬上云 | **Accepted** |
 | 云端持有 `text.analysis.intent` 队列，已配对节点来领取 | **Implemented**（内核内的控制面模块） |
 | Phase 2 本机 `bridge_jobs` 只做执行器冒烟，不是多租户权威 | **Accepted** |
+| 试点用户令牌由账户会话替换 | **Implemented**（Phase 5，见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)） |
 
 日期：2026-10-24。产品形态仍是 [云地拆分](ARCHITECTURE_CLOUD_LOCAL_SPLIT.md)：多客户 SaaS，每家客户一台本地执行节点。本文只关闭「控制面怎么落地」这一项。
 
@@ -27,7 +28,7 @@
 ## 2. 队列在哪
 
 ```text
-已登录用户（试点用 KERNEL_CONTROL_TOKEN）
+已登录用户（Phase 5 账户会话；试点令牌已弃用）
     │  POST /api/v1/intents
     ▼
 云端控制面 BFF
@@ -49,7 +50,7 @@ Phase 2  POST /api/bridge/jobs/fixture|claim|complete
 
 节点代理的 MVP 路径是 **轮询控制面**。不要把本机夹具队列当成多租户调度器。本机夹具继续给「这台机器上的桥协议」做冒烟。Phase 4 的客户端是 `src/node-agent/client.ts`，用 `npm run node:agent` 启动，见 [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)。
 
-生产轨道 `8788` 不配置控制面令牌，因此 `/api/v1/*` 保持关闭。不改 `C:\Starforge\current` 的目录布局。试点仍是 `8790` 上的这份构建。
+生产轨道 `8788` 不配置 `KERNEL_CONTROL_AUTH`，也不配置控制面令牌，因此 `/api/v1/*` 的用户路由保持关闭。不改 `C:\Starforge\current` 的目录布局。试点仍是 `8790` 上的这份构建。账户会话见 [控制面账户会话](ARCHITECTURE_CONTROL_AUTH.md)。
 
 ## 3. 三张记录
 
@@ -68,13 +69,14 @@ Phase 2  POST /api/bridge/jobs/fixture|claim|complete
 
 | 钥匙 | 环境变量或来源 | 打开 |
 |---|---|---|
-| 试点用户 | `KERNEL_CONTROL_TOKEN`，外加不透明的 `KERNEL_CONTROL_TENANT_ID`、`KERNEL_CONTROL_USER_ID` | 入队、创建/撤销配对、读状态 |
+| 账户会话 | `KERNEL_CONTROL_AUTH=1` 之后，注册或登录签发。只存哈希 | 入队、创建/撤销配对、读状态、`/me` |
+| 试点引导（已弃用） | `KERNEL_CONTROL_TOKEN`，外加不透明的 `KERNEL_CONTROL_TENANT_ID`、`KERNEL_CONTROL_USER_ID` | 同上，但不创建用户。不是产品登录 |
 | 节点凭证 | 配对完成时发一次，只存哈希 | 领取、完成、续租 |
 | 本机节点令牌 | `KERNEL_NODE_TOKEN` | 仅 `/api/node/*` 与 `/api/bridge/*` |
 
-三把钥匙不通用。请求体里不能自报租户或用户。用户令牌不落库。节点凭证和领取凭证不落明文。
+这几把钥匙不通用。请求体里不能自报租户或用户。会话令牌和节点凭证只以哈希落库。试点引导令牌不落库。
 
-这把用户令牌是试点里的登录替身，不是最终 SSO。租户 ID 和用户 ID 是标签，不是秘密。
+Phase 3 的用户令牌是登录替身。Phase 5 用邮箱和密码账户替换它。引导令牌可以留着做冒烟，映射到环境里的租户和用户；生产不要设置。细节见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)。
 
 ## 5. 协议
 
@@ -94,7 +96,7 @@ Phase 2  POST /api/bridge/jobs/fixture|claim|complete
 
 ### 入队 `POST /api/v1/intents`
 
-`Authorization: Bearer <KERNEL_CONTROL_TOKEN>`，并带协议头。
+`Authorization: Bearer <会话令牌>`，并带协议头。已弃用的试点路径仍接受 `Bearer <KERNEL_CONTROL_TOKEN>`。
 
 ```json
 { "kind": "text.analysis.intent", "intent": { "subjectRef": "ep_example", "charCount": 1200 } }
@@ -259,6 +261,7 @@ Phase 2  POST /api/bridge/jobs/fixture|claim|complete
 ## 8. 相关文档
 
 - [云地拆分](ARCHITECTURE_CLOUD_LOCAL_SPLIT.md)（Phase 0–2，以及本决策如何收口第 10 节）
+- [账户会话](ARCHITECTURE_CONTROL_AUTH.md)（Phase 5：替换试点用户令牌）
 - [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)（Phase 4：配对、领取、续租、完成）
 - [生产发布手册](PRODUCTION_DEPLOYMENT.md)
 - [服务保活](SERVICE_LIVENESS.md)

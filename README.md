@@ -34,8 +34,9 @@ Phase 3 只借用桥和安全概念，不导入那套应用。
 - Phase 0–2：[云地拆分](docs/ARCHITECTURE_CLOUD_LOCAL_SPLIT.md)。Phase 1 是带节点令牌的 `/api/node/status`。Phase 2 是本机夹具队列 `text.analysis.intent` 的领取和完成，用来冒烟执行器，不是多租户队列。
 - Phase 3：[薄控制面 BFF](docs/ARCHITECTURE_CONTROL_BFF.md)。云端持有意图队列；配对后的节点来领取并完成。合同、门禁和账本还不在这一层。
 - Phase 4：[节点轮询客户端](docs/ARCHITECTURE_NODE_AGENT.md)。节点用配对凭证轮询控制面，领取并完成 `text.analysis.intent`。不调用模型，也不把本机夹具队列当成云端权威。
+- Phase 5：[账户会话](docs/ARCHITECTURE_CONTROL_AUTH.md)。邮箱和密码替换试点控制令牌。会话 bearer 入队、开配对、读状态。节点领取仍用配对凭证。
 
-生产 `8788` 不开启控制面令牌。试点在 `8790`。
+生产 `8788` 不开启 `KERNEL_CONTROL_AUTH`，也不开启控制面令牌。试点在 `8790`。
 
 单机生产目录、端口和发布步骤见 [生产发布手册](docs/PRODUCTION_DEPLOYMENT.md)。供应商接入形状见 [供应商组合架构](docs/供应商组合架构.md)。
 

@@ -231,7 +231,9 @@ export const api = new Hono();
 // Phase 1–2 node bridge and the Phase 3 control BFF. Registered before the
 // business middleware so a heartbeat, fixture post, or control post cannot open
 // a manual intervention. The node token covers /node/* and /bridge/* only.
-// KERNEL_CONTROL_TOKEN covers /v1/* and stays closed when that token is blank.
+// Account sessions cover /v1/* when KERNEL_CONTROL_AUTH=1. The deprecated
+// KERNEL_CONTROL_TOKEN bootstrap also covers those user routes when set.
+// With neither, /v1/* stays closed. Node claim still uses the pairing credential.
 mountNodeStatus(api, {
   dataDir: DATA_DIR,
   probes: {
