@@ -26,7 +26,7 @@ Phase 3 已经把 `text.analysis.intent` 放在云端表里。本阶段加的是
 
 | 钥匙 | 本客户端 |
 |---|---|
-| `KERNEL_CONTROL_TOKEN` | 不读。那是试点用户入队、开配对、读状态用的 |
+| `KERNEL_CONTROL_TOKEN` | 不读。Phase 5 起产品登录是账户会话；这把令牌只是已弃用的试点引导 |
 | `KERNEL_NODE_TOKEN` | 不读。那只保护 `/api/node/*` 和 `/api/bridge/*` |
 | 节点凭证 | 配对完成时出现一次。之后 `Authorization: Bearer` 只用它 |
 
@@ -81,29 +81,36 @@ POSIX 上目录模式 `0700`、文件模式 `0600`。组或其他人可读则拒
 | `KERNEL_CONTROL_TIMEOUT_MS` | 单次 HTTP 超时，默认 `10000` |
 | `KERNEL_CONTROL_ONCE` | `1` 时只轮询一轮，用于试跑 |
 
-`KERNEL_CONTROL_TOKEN` 和 `KERNEL_NODE_TOKEN` 可以留在同一个进程环境里，这个客户端不读取它们。
+`KERNEL_CONTROL_TOKEN` 和 `KERNEL_NODE_TOKEN` 可以留在同一个进程环境里，这个客户端不读取它们。用户入队和开配对用 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)，不用节点进程里的环境变量。
 
 ## 6. 对着本地 8790 跑
 
-生产 `8788` 不要设置 `KERNEL_CONTROL_TOKEN`。下面是试点进程，数据目录用现有的 `KERNEL_DATA_DIR`，不要把代码树搬到 `C:\Starforge\current` 之外的新布局里。
+生产 `8788` 不要设置 `KERNEL_CONTROL_AUTH` 或 `KERNEL_CONTROL_TOKEN`。下面是试点进程，数据目录用现有的 `KERNEL_DATA_DIR`，不要把代码树搬到 `C:\Starforge\current` 之外的新布局里。
 
-终端 A，控制面：
+终端 A，控制面。打开账户登录，不设置试点引导令牌：
 
 ```powershell
 $env:HOST = '127.0.0.1'
 $env:PORT = '8790'
 $env:KERNEL_DATA_DIR = 'C:\Starforge\shared\data'
-$env:KERNEL_CONTROL_TOKEN = '<pilot-user-token>'
-$env:KERNEL_CONTROL_TENANT_ID = 'tenant_pilot'
-$env:KERNEL_CONTROL_USER_ID = 'user_pilot'
+$env:KERNEL_CONTROL_AUTH = '1'
 npm start
 ```
 
-用试点用户令牌开一个 5 分钟配对码（`capabilities` 可省略）：
+注册并拿到会话（响应里的 `session.token` 只出现这一次，服务端只存哈希）：
+
+```powershell
+curl.exe -s http://127.0.0.1:8790/api/v1/auth/register `
+  -H "X-Starforge-Protocol: 1" `
+  -H "Content-Type: application/json" `
+  -d "{\"email\":\"ada@example.com\",\"password\":\"correct-horse-1\"}"
+```
+
+用会话开一个 5 分钟配对码（`capabilities` 可省略）：
 
 ```powershell
 curl.exe -s http://127.0.0.1:8790/api/v1/nodes/pairings `
-  -H "Authorization: Bearer <pilot-user-token>" `
+  -H "Authorization: Bearer <cst_…>" `
   -H "X-Starforge-Protocol: 1" `
   -H "Content-Type: application/json" `
   -d "{\"origin\":\"http://127.0.0.1:8790\",\"capabilities\":[\"intent:claim\"]}"
@@ -113,11 +120,13 @@ curl.exe -s http://127.0.0.1:8790/api/v1/nodes/pairings `
 
 ```powershell
 curl.exe -s http://127.0.0.1:8790/api/v1/intents `
-  -H "Authorization: Bearer <pilot-user-token>" `
+  -H "Authorization: Bearer <cst_…>" `
   -H "X-Starforge-Protocol: 1" `
   -H "Content-Type: application/json" `
   -d "{\"kind\":\"text.analysis.intent\",\"intent\":{\"subjectRef\":\"ep_example\",\"charCount\":1200}}"
 ```
+
+已弃用的试点引导仍然可用，但不是产品登录：设置 `KERNEL_CONTROL_TOKEN`、`KERNEL_CONTROL_TENANT_ID`、`KERNEL_CONTROL_USER_ID`，用那把令牌代替上面的会话。它不写入 `control_users`。不要把 `cst_` 会话令牌填进 `KERNEL_CONTROL_TOKEN`。
 
 终端 B，节点。第一次带配对码；凭证写入后可以去掉这行再启动：
 
@@ -145,9 +154,10 @@ npm run typecheck
 - 不调用 Grok、Codex 或其他模型，不读剧本，不搬媒体
 - 不挂 commercial-next，不做合同、门禁、账本或漫剧表
 - 不改界面，不改生产发布脚本，不撤 Phase 2 的 `/api/bridge/jobs/*`
-- 不把生产 `8788` 的控制面令牌打开
+- 不把生产 `8788` 的 `KERNEL_CONTROL_AUTH` 或控制面令牌打开
 
 ## 8. 相关文档
 
 - [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)
+- [账户会话](ARCHITECTURE_CONTROL_AUTH.md)
 - [云地拆分](ARCHITECTURE_CLOUD_LOCAL_SPLIT.md)

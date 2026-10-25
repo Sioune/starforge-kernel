@@ -923,3 +923,38 @@ CREATE TABLE IF NOT EXISTS control_intent_outcomes (
   result_json TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
+
+-- Phase 5 account sessions. Startup runs this file on existing databases,
+-- so CREATE TABLE IF NOT EXISTS is the migration. Password plaintext and
+-- session tokens are never stored. These tables do not reference pairings
+-- or intents: the pilot bootstrap identity has no user row.
+CREATE TABLE IF NOT EXISTS control_tenants (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS control_users (
+  id TEXT PRIMARY KEY,
+  tenant_id TEXT NOT NULL REFERENCES control_tenants(id),
+  email TEXT NOT NULL,
+  password_hash TEXT NOT NULL,
+  password_salt TEXT NOT NULL,
+  password_params TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_users_email
+  ON control_users(email);
+
+CREATE TABLE IF NOT EXISTS control_sessions (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES control_users(id),
+  tenant_id TEXT NOT NULL REFERENCES control_tenants(id),
+  token_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  revoked_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_control_sessions_token
+  ON control_sessions(token_hash);
+CREATE INDEX IF NOT EXISTS idx_control_sessions_user
+  ON control_sessions(user_id, expires_at);

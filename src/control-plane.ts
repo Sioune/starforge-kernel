@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { db, newId } from "./db.ts";
 import {
@@ -26,6 +26,13 @@ import type { RuntimeEnvironment } from "./runtime.ts";
  *
  * Protocol header `X-Starforge-Protocol: 1` is required after auth. Any other
  * value fails closed. Origin, workspace, and session must match the pairing.
+ *
+ * Phase 5 account sessions are the product login. A user registers with email
+ * and password, receives an opaque bearer (also set as an HttpOnly cookie),
+ * and calls the same user routes. The server stores scrypt hashes and session
+ * token hashes only. KERNEL_CONTROL_TOKEN remains a deprecated bootstrap that
+ * maps to the env tenant and user when it is set. With neither a live session
+ * nor that bootstrap, user routes stay closed.
  */
 export const CONTROL_PROTOCOL_VERSION = 1 as const;
 export const CONTROL_INTENT_KIND = BRIDGE_JOB_KIND;
@@ -37,6 +44,8 @@ export const CONTROL_PROTOCOL_HEADER = "x-starforge-protocol";
 export const CONTROL_ORIGIN_HEADER = "x-starforge-origin";
 export const CONTROL_WORKSPACE_HEADER = "x-starforge-workspace";
 export const CONTROL_SESSION_HEADER = "x-starforge-session";
+export const CONTROL_SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+export const CONTROL_SESSION_COOKIE = "starforge_session";
 
 const BODY_LIMIT = 4_096;
 const OPAQUE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u;
@@ -46,6 +55,14 @@ const ATTEMPT_ID = /^cat_[A-Za-z0-9_-]{8}$/u;
 const PAIRING_CODE = /^cpc_[A-Za-z0-9_-]{24}$/u;
 const NODE_CREDENTIAL = /^cnk_[A-Za-z0-9_-]{43}$/u;
 const CLAIM_TOKEN = /^[A-Za-z0-9_-]{32,64}$/u;
+const SESSION_TOKEN = /^cst_[A-Za-z0-9_-]{43}$/u;
+const EMAIL = /^[a-z0-9._%+-]{1,64}@[a-z0-9.-]{1,188}\.[a-z]{2,24}$/u;
+const SCRYPT_N = 16384;
+const SCRYPT_R = 8;
+const SCRYPT_P = 1;
+const SCRYPT_KEYLEN = 32;
+const SCRYPT_PARAMS = `scrypt$N=${SCRYPT_N},r=${SCRYPT_R},p=${SCRYPT_P},keylen=${SCRYPT_KEYLEN}`;
+const DUMMY_SALT = Buffer.from("5a".repeat(16), "hex");
 const TERMINAL = new Set(["succeeded", "failed", "cancelled"]);
 
 export type ControlPlaneOptions = {
@@ -55,7 +72,13 @@ export type ControlPlaneOptions = {
 };
 
 type Failure = { status: 400 | 401 | 403 | 404 | 409 | 426 | 500; code: string; message: string };
-type Identity = { tenantId: string; userId: string };
+type Identity = {
+  tenantId: string;
+  userId: string;
+  sessionId?: string;
+  email: string | null;
+  auth: "session" | "bootstrap";
+};
 type Op<T> = { ok: true; value: T } | { ok: false; failure: Failure };
 
 type PairedNode = {
@@ -129,6 +152,21 @@ const NODE_ALREADY_PAIRED: Failure = { status: 409, code: "NODE_ALREADY_PAIRED",
 const INTENT_NOT_FOUND: Failure = { status: 404, code: "NOT_FOUND", message: "意图不存在" };
 const PAIRING_NOT_FOUND: Failure = { status: 404, code: "NOT_FOUND", message: "配对不存在" };
 const UNAVAILABLE: Failure = { status: 500, code: "CONTROL_UNAVAILABLE", message: "控制面暂不可用" };
+const EMAIL_TAKEN: Failure = { status: 409, code: "EMAIL_TAKEN", message: "该邮箱已注册" };
+
+type SessionRow = {
+  id: string;
+  user_id: string;
+  tenant_id: string;
+  token_hash: string;
+  expires_at: string;
+  revoked_at: string | null;
+  email: string;
+  user_tenant_id: string;
+};
+
+type IssuedSession = { identity: Identity; token: string; expiresAt: string };
+type SessionLookup = { kind: "none" } | { kind: "invalid" } | { kind: "live"; identity: Identity };
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -156,19 +194,111 @@ function bearerToken(header: string | undefined): string {
   return token.length > 512 ? "" : token;
 }
 
-function controlTokenAccepted(authorization: string | undefined, env: RuntimeEnvironment): boolean {
+function controlAccountAuthEnabled(env: RuntimeEnvironment): boolean {
+  return env.KERNEL_CONTROL_AUTH === "1";
+}
+
+function controlTokenAccepted(presented: string, env: RuntimeEnvironment): boolean {
   const expected = env.KERNEL_CONTROL_TOKEN?.trim() ?? "";
-  const provided = bearerToken(authorization);
-  const left = createHash("sha256").update(provided, "utf8").digest();
+  if (expected.length === 0 || presented.length === 0) return false;
+  // Session bearers are cst_… and are never the bootstrap secret.
+  if (SESSION_TOKEN.test(expected) || SESSION_TOKEN.test(presented)) return false;
+  const left = createHash("sha256").update(presented, "utf8").digest();
   const right = createHash("sha256").update(expected, "utf8").digest();
-  return expected.length > 0 && timingSafeEqual(left, right);
+  return timingSafeEqual(left, right);
 }
 
 function readIdentity(env: RuntimeEnvironment): Identity | undefined {
   const tenantId = env.KERNEL_CONTROL_TENANT_ID?.trim() ?? "";
   const userId = env.KERNEL_CONTROL_USER_ID?.trim() ?? "";
   if (!OPAQUE_ID.test(tenantId) || !OPAQUE_ID.test(userId)) return undefined;
-  return { tenantId, userId };
+  return { tenantId, userId, email: null, auth: "bootstrap" };
+}
+
+function cookieToken(header: string | undefined): string {
+  if (!header || header.length > 4096) return "";
+  for (const part of header.split(";")) {
+    const trimmed = part.trim();
+    const eq = trimmed.indexOf("=");
+    if (eq <= 0) continue;
+    if (trimmed.slice(0, eq) !== CONTROL_SESSION_COOKIE) continue;
+    const token = trimmed.slice(eq + 1);
+    return token.length > 512 ? "" : token;
+  }
+  return "";
+}
+
+function presentedCredential(c: Context): string {
+  if (c.req.header("authorization") !== undefined) return bearerToken(c.req.header("authorization"));
+  return cookieToken(c.req.header("cookie"));
+}
+
+function hashPassword(password: string, salt: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(password, salt, SCRYPT_KEYLEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P }, (error, key) => {
+      if (error) reject(error);
+      else resolve(key);
+    });
+  });
+}
+
+function normalizeEmail(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const email = value.trim().toLowerCase();
+  if (email.length < 3 || email.length > 254 || email.includes("..")) return undefined;
+  if (!EMAIL.test(email)) return undefined;
+  return email;
+}
+
+function acceptablePassword(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 8 && value.length <= 128 && !value.includes("\0");
+}
+
+function newSessionToken(): string {
+  return `cst_${randomBytes(32).toString("base64url")}`;
+}
+
+function sessionCookie(token: string, maxAgeSeconds: number): string {
+  return `${CONTROL_SESSION_COOKIE}=${token}; HttpOnly; Path=/api/v1; SameSite=Lax; Max-Age=${maxAgeSeconds}`;
+}
+
+function loadSession(token: string): SessionRow | undefined {
+  if (!SESSION_TOKEN.test(token)) return undefined;
+  const hash = tokenHash(token);
+  const row = one<SessionRow>(
+    `SELECT s.id, s.user_id, s.tenant_id, s.token_hash, s.expires_at, s.revoked_at, u.email, u.tenant_id AS user_tenant_id
+     FROM control_sessions s
+     JOIN control_users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+    hash,
+  );
+  if (!row || !hashesEqual(row.token_hash, hash)) return undefined;
+  if (row.tenant_id !== row.user_tenant_id) return undefined;
+  if (!OPAQUE_ID.test(row.tenant_id) || !OPAQUE_ID.test(row.user_id)) return undefined;
+  return row;
+}
+
+function sessionIdentity(row: SessionRow): Identity {
+  return {
+    tenantId: row.tenant_id,
+    userId: row.user_id,
+    sessionId: row.id,
+    email: row.email,
+    auth: "session",
+  };
+}
+
+function lookupSession(token: string, now: Date, authEnabled: boolean): SessionLookup {
+  if (!authEnabled || !SESSION_TOKEN.test(token)) return { kind: "none" };
+  const row = loadSession(token);
+  if (!row || row.revoked_at || !activeLease(row.expires_at, now)) return { kind: "invalid" };
+  return { kind: "live", identity: sessionIdentity(row) };
+}
+
+function passwordsMatch(actual: Buffer, storedHash: string | undefined, params: string | undefined): boolean {
+  if (params !== SCRYPT_PARAMS || !storedHash || !/^[0-9a-f]{64}$/u.test(storedHash)) return false;
+  const expected = Buffer.from(storedHash, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
 function canonicalOrigin(value: string | undefined): string | undefined {
@@ -310,8 +440,15 @@ async function readRaw(c: Context): Promise<string | Failure> {
   return raw;
 }
 
-function authedIdentity(c: Context, env: RuntimeEnvironment): Identity | Response {
-  if (!controlTokenAccepted(c.req.header("authorization"), env)) return sendFailure(c, UNAUTHORIZED);
+function authedIdentity(c: Context, env: RuntimeEnvironment, now: Date): Identity | Response {
+  const presented = presentedCredential(c);
+  const session = lookupSession(presented, now, controlAccountAuthEnabled(env));
+  if (session.kind === "invalid") return sendFailure(c, UNAUTHORIZED);
+  if (session.kind === "live") {
+    if (!protocolOk(c)) return sendFailure(c, PROTOCOL_UPGRADE);
+    return session.identity;
+  }
+  if (!controlTokenAccepted(presented, env)) return sendFailure(c, UNAUTHORIZED);
   if (!protocolOk(c)) return sendFailure(c, PROTOCOL_UPGRADE);
   const identity = readIdentity(env);
   if (!identity) return sendFailure(c, UNAUTHORIZED);
@@ -740,9 +877,149 @@ function readIntent(identity: Identity, id: string, now: Date): Op<Record<string
   };
 }
 
+function parseCredentials(raw: string): { email: string; password: string } | Failure {
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw) as unknown; } catch { return INVALID_BODY; }
+  if (!isObject(parsed) || !allowedKeys(parsed, ["email", "password"])) return INVALID_BODY;
+  const email = normalizeEmail(parsed.email);
+  if (!email || !acceptablePassword(parsed.password)) return INVALID_BODY;
+  return { email, password: parsed.password };
+}
+
+function isFailure(value: { email: string; password: string } | Failure): value is Failure {
+  return "status" in value;
+}
+
+function issueSession(userId: string, tenantId: string, email: string, now: Date): IssuedSession {
+  const token = newSessionToken();
+  const at = now.toISOString();
+  const expiresAt = new Date(now.getTime() + CONTROL_SESSION_TTL_MS).toISOString();
+  const sessionId = newId("css");
+  write(
+    `INSERT INTO control_sessions (id, user_id, tenant_id, token_hash, created_at, expires_at, revoked_at)
+     VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+    sessionId, userId, tenantId, tokenHash(token), at, expiresAt,
+  );
+  return {
+    identity: { tenantId, userId, sessionId, email, auth: "session" },
+    token,
+    expiresAt,
+  };
+}
+
+async function registerAccount(email: string, password: string, now: Date): Promise<Op<IssuedSession>> {
+  const salt = randomBytes(16);
+  const hash = await hashPassword(password, salt);
+  const at = now.toISOString();
+  try {
+    return immediate(() => {
+      const existing = one<{ id: string }>(`SELECT id FROM control_users WHERE email = ?`, email);
+      if (existing) return { ok: false, failure: EMAIL_TAKEN };
+      const tenantId = newId("ctn");
+      const userId = newId("cus");
+      write(`INSERT INTO control_tenants (id, created_at) VALUES (?, ?)`, tenantId, at);
+      write(
+        `INSERT INTO control_users (id, tenant_id, email, password_hash, password_salt, password_params, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        userId, tenantId, email, hash.toString("hex"), salt.toString("hex"), SCRYPT_PARAMS, at,
+      );
+      return { ok: true, value: issueSession(userId, tenantId, email, now) };
+    });
+  } catch (error) {
+    if (error instanceof Error && /UNIQUE constraint failed: control_users\.email/u.test(error.message)) {
+      return { ok: false, failure: EMAIL_TAKEN };
+    }
+    throw error;
+  }
+}
+
+async function loginAccount(email: string, password: string, now: Date): Promise<Op<IssuedSession>> {
+  const row = one<{
+    id: string;
+    tenant_id: string;
+    email: string;
+    password_hash: string;
+    password_salt: string;
+    password_params: string;
+  }>(
+    `SELECT id, tenant_id, email, password_hash, password_salt, password_params FROM control_users WHERE email = ?`,
+    email,
+  );
+  const salt = row && /^[0-9a-f]{32}$/u.test(row.password_salt) ? Buffer.from(row.password_salt, "hex") : DUMMY_SALT;
+  let actual: Buffer;
+  try {
+    actual = await hashPassword(password, salt);
+  } catch {
+    return { ok: false, failure: UNAUTHORIZED };
+  }
+  if (!row || !passwordsMatch(actual, row.password_hash, row.password_params)) return { ok: false, failure: UNAUTHORIZED };
+  if (!OPAQUE_ID.test(row.tenant_id) || !OPAQUE_ID.test(row.id)) return { ok: false, failure: UNAUTHORIZED };
+  const account = row;
+  return immediate(() => ({ ok: true, value: issueSession(account.id, account.tenant_id, account.email, now) }));
+}
+
+function rotateSession(token: string, now: Date): Op<IssuedSession> {
+  return immediate(() => {
+    const row = loadSession(token);
+    if (!row || row.revoked_at || !activeLease(row.expires_at, now)) return { ok: false, failure: UNAUTHORIZED };
+    const at = now.toISOString();
+    const changed = write(
+      `UPDATE control_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND expires_at > ?`,
+      at, row.id, at,
+    );
+    if (changed !== 1) return { ok: false, failure: UNAUTHORIZED };
+    return { ok: true, value: issueSession(row.user_id, row.tenant_id, row.email, now) };
+  });
+}
+
+function revokeSession(token: string, now: Date): Op<{ id: string; status: "revoked" }> {
+  return immediate(() => {
+    const row = loadSession(token);
+    if (!row || row.revoked_at || !activeLease(row.expires_at, now)) return { ok: false, failure: UNAUTHORIZED };
+    const changed = write(
+      `UPDATE control_sessions SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`,
+      now.toISOString(), row.id,
+    );
+    if (changed !== 1) return { ok: false, failure: UNAUTHORIZED };
+    return { ok: true, value: { id: row.id, status: "revoked" as const } };
+  });
+}
+
+function accountClosed(c: Context, env: RuntimeEnvironment): Response | undefined {
+  if (!controlAccountAuthEnabled(env)) return sendFailure(c, UNAUTHORIZED);
+  if (!protocolOk(c)) return sendFailure(c, PROTOCOL_UPGRADE);
+  return undefined;
+}
+
+function requireLiveSession(c: Context, env: RuntimeEnvironment, now: Date): { token: string; identity: Identity } | Response {
+  if (!controlAccountAuthEnabled(env)) return sendFailure(c, UNAUTHORIZED);
+  const presented = presentedCredential(c);
+  const session = lookupSession(presented, now, true);
+  if (session.kind !== "live") return sendFailure(c, UNAUTHORIZED);
+  if (!protocolOk(c)) return sendFailure(c, PROTOCOL_UPGRADE);
+  return { token: presented, identity: session.identity };
+}
+
+function sendSession(c: Context, value: IssuedSession): Response {
+  c.header("set-cookie", sessionCookie(value.token, Math.floor(CONTROL_SESSION_TTL_MS / 1000)));
+  return sendOk(c, {
+    account: {
+      userId: value.identity.userId,
+      tenantId: value.identity.tenantId,
+      email: value.identity.email,
+    },
+    session: {
+      token: value.token,
+      expiresAt: value.expiresAt,
+      ttlMs: CONTROL_SESSION_TTL_MS,
+    },
+  });
+}
+
 /**
  * Mount the control BFF under `/v1/*` so `/api` exposes `/api/v1/...`.
- * User routes use KERNEL_CONTROL_TOKEN. The node uses the pairing credential.
+ * User routes accept an account session. KERNEL_CONTROL_TOKEN is the
+ * deprecated pilot bootstrap. The node uses the pairing credential.
  */
 export function mountControlPlane(app: Hono, options: ControlPlaneOptions = {}): void {
   const envOf = () => options.env ?? process.env;
@@ -755,7 +1032,7 @@ export function mountControlPlane(app: Hono, options: ControlPlaneOptions = {}):
   });
 
   const userGate = async (c: Context, next: () => Promise<void>) => {
-    const identity = authedIdentity(c, envOf());
+    const identity = authedIdentity(c, envOf(), nowOf());
     if (identity instanceof Response) return identity;
     await next();
   };
@@ -775,7 +1052,7 @@ export function mountControlPlane(app: Hono, options: ControlPlaneOptions = {}):
   };
 
   control.post("/intents", (c) => guard(c, async () => {
-    const identity = authedIdentity(c, envOf());
+    const identity = authedIdentity(c, envOf(), nowOf());
     if (identity instanceof Response) return identity;
     const raw = await readRaw(c);
     if (typeof raw !== "string") return sendFailure(c, raw);
@@ -792,7 +1069,7 @@ export function mountControlPlane(app: Hono, options: ControlPlaneOptions = {}):
   }));
 
   control.get("/intents/:id", (c) => guard(c, async () => {
-    const identity = authedIdentity(c, envOf());
+    const identity = authedIdentity(c, envOf(), nowOf());
     if (identity instanceof Response) return identity;
     const id = c.req.param("id") ?? "";
     if (!INTENT_ID.test(id)) return sendFailure(c, INTENT_NOT_FOUND);
@@ -802,7 +1079,7 @@ export function mountControlPlane(app: Hono, options: ControlPlaneOptions = {}):
   }));
 
   control.post("/nodes/pairings", (c) => guard(c, async () => {
-    const identity = authedIdentity(c, envOf());
+    const identity = authedIdentity(c, envOf(), nowOf());
     if (identity instanceof Response) return identity;
     const raw = await readRaw(c);
     if (typeof raw !== "string") return sendFailure(c, raw);
@@ -830,7 +1107,7 @@ export function mountControlPlane(app: Hono, options: ControlPlaneOptions = {}):
   }));
 
   control.post("/nodes/pairings/:id/revoke", (c) => guard(c, async () => {
-    const identity = authedIdentity(c, envOf());
+    const identity = authedIdentity(c, envOf(), nowOf());
     if (identity instanceof Response) return identity;
     const id = c.req.param("id") ?? "";
     if (!PAIRING_ID.test(id)) return sendFailure(c, PAIRING_NOT_FOUND);
@@ -935,6 +1212,74 @@ export function mountControlPlane(app: Hono, options: ControlPlaneOptions = {}):
     });
     if (!done.ok) return sendFailure(c, done.failure);
     return sendOk(c, { intent: done.value });
+  }));
+
+  control.post("/auth/register", (c) => guard(c, async () => {
+    const closed = accountClosed(c, envOf());
+    if (closed) return closed;
+    const raw = await readRaw(c);
+    if (typeof raw !== "string") return sendFailure(c, raw);
+    const creds = parseCredentials(raw);
+    if (isFailure(creds)) return sendFailure(c, creds);
+    const created = await registerAccount(creds.email, creds.password, nowOf());
+    if (!created.ok) return sendFailure(c, created.failure);
+    return sendSession(c, created.value);
+  }));
+
+  control.post("/auth/login", (c) => guard(c, async () => {
+    const closed = accountClosed(c, envOf());
+    if (closed) return closed;
+    const raw = await readRaw(c);
+    if (typeof raw !== "string") return sendFailure(c, raw);
+    const creds = parseCredentials(raw);
+    if (isFailure(creds)) return sendFailure(c, creds);
+    const loggedIn = await loginAccount(creds.email, creds.password, nowOf());
+    if (!loggedIn.ok) return sendFailure(c, loggedIn.failure);
+    return sendSession(c, loggedIn.value);
+  }));
+
+  control.post("/auth/logout", (c) => guard(c, async () => {
+    const session = requireLiveSession(c, envOf(), nowOf());
+    if (session instanceof Response) return session;
+    const raw = await readRaw(c);
+    if (typeof raw !== "string") return sendFailure(c, raw);
+    if (raw.trim()) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(raw) as unknown; } catch { return sendFailure(c, INVALID_BODY); }
+      if (!isObject(parsed) || !allowedKeys(parsed, [])) return sendFailure(c, INVALID_BODY);
+    }
+    const revoked = revokeSession(session.token, nowOf());
+    if (!revoked.ok) return sendFailure(c, revoked.failure);
+    c.header("set-cookie", sessionCookie("", 0));
+    return sendOk(c, { session: revoked.value });
+  }));
+
+  control.post("/auth/refresh", (c) => guard(c, async () => {
+    const session = requireLiveSession(c, envOf(), nowOf());
+    if (session instanceof Response) return session;
+    const raw = await readRaw(c);
+    if (typeof raw !== "string") return sendFailure(c, raw);
+    if (raw.trim()) {
+      let parsed: unknown;
+      try { parsed = JSON.parse(raw) as unknown; } catch { return sendFailure(c, INVALID_BODY); }
+      if (!isObject(parsed) || !allowedKeys(parsed, [])) return sendFailure(c, INVALID_BODY);
+    }
+    const rotated = rotateSession(session.token, nowOf());
+    if (!rotated.ok) return sendFailure(c, rotated.failure);
+    return sendSession(c, rotated.value);
+  }));
+
+  control.get("/me", (c) => guard(c, async () => {
+    const identity = authedIdentity(c, envOf(), nowOf());
+    if (identity instanceof Response) return identity;
+    return sendOk(c, {
+      account: {
+        userId: identity.userId,
+        tenantId: identity.tenantId,
+        email: identity.auth === "session" ? identity.email : null,
+        auth: identity.auth,
+      },
+    });
   }));
 
   app.route("/v1", control);
