@@ -117,6 +117,8 @@ npm run distribution:audit -- --platform all
 - 也可以改用环境变量：`secretRef` 里声明的变量名存在时会被使用（界面填写优先）。
 - 没配好的组合会自动跳过，所以先跑通流程、再逐步接真实供应商。
 
+Grok 是同一套供应商组合里的可选文本通路。适配器 `grok-chat` 调用 xAI 的 OpenAI 兼容 Chat Completions（默认 `https://api.x.ai/v1`，模型 `grok-4.7`）。种子组合 `text-grok` 默认停用，优先级 40，排在 DeepSeek（10）和 Codex（30）之后，所以只填写 `XAI_API_KEY` 不会改变当前自动选型。启用、改选某个功能的文本组合，以及这次为什么不接生图，见 [Grok 文本通路](docs/GROK_TEXT_PATHWAY.md)。
+
 ## 剧集导入
 
 在漫剧页点「导入剧集」，选择剧集 JSON 即可批量建档：

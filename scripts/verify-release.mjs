@@ -220,6 +220,7 @@ run(process.execPath, [
   "src/providers/takeover-launch.test.ts",
   "src/providers/takeover-crash-runtime.test.ts",
   "src/providers/adapters/deepseek-chat.test.ts",
+  "src/providers/adapters/grok-chat.test.ts",
   "src/providers/codex-output-schema.test.ts",
   "src/providers/codex-text-execution.test.ts",
   "src/providers/codex-text-quiescence.test.ts",
