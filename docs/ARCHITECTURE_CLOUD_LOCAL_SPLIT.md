@@ -262,7 +262,7 @@ C:\Starforge\
 
 试点用的 `KERNEL_CONTROL_TOKEN` 是登录替身。这一阶段换成邮箱和密码：注册时新建租户和用户，签发可撤销的不透明会话，服务端只存 scrypt 密码哈希和会话令牌哈希。入队、配对和读状态从会话推导租户与用户，请求体不能自报。
 
-`KERNEL_CONTROL_AUTH=1` 才打开注册、登录和会话 bearer。未设置时这些路由 401。引导令牌若仍设置，只作为已弃用的冒烟路径，映射到环境里的租户和用户，不写入用户表。节点领取仍只用配对凭证。不改 Phase 2 的 `bridge_jobs`，不做 SSO、账单或界面。
+`KERNEL_CONTROL_AUTH=1` 才打开注册、登录和会话 bearer。未设置时这些路由 401。引导令牌若仍设置，只作为已弃用的冒烟路径，映射到环境里的租户和用户，不写入用户表。节点领取仍只用配对凭证。不改 Phase 2 的 `bridge_jobs`，不做 SSO 或账单。制作工作台不在这一阶段改版；试点账户页见 [控制面登录页](ARCHITECTURE_CONTROL_UI.md)。
 
 表、路由和拒绝码见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)。
 
@@ -307,4 +307,4 @@ Phase 0–2 明确不做这些事。Phase 3 和 Phase 4 仍然不做公网裸奔
 
 节点侧的 MVP 已在 Phase 4 落地：节点代理轮询控制面 BFF（云端队列），而不是轮询 Phase 2 的本机夹具队列。本机 `KERNEL_NODE_TOKEN` 继续只保护节点状态和本机冒烟桥。控制面领取用的是配对凭证。
 
-生产写入仍不指向治理仓。`8788` 不打开 `KERNEL_CONTROL_AUTH`，也不打开 `KERNEL_CONTROL_TOKEN`。产品登录是 Phase 5 的账户会话，见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)。
+生产写入仍不指向治理仓。`8788` 不打开 `KERNEL_CONTROL_AUTH`，也不打开 `KERNEL_CONTROL_TOKEN`。产品登录是 Phase 5 的账户会话，见 [账户会话](ARCHITECTURE_CONTROL_AUTH.md)。试点页面是同一 Vite 应用的 `/control`，见 [控制面登录页](ARCHITECTURE_CONTROL_UI.md)。

@@ -97,6 +97,8 @@ $env:KERNEL_CONTROL_AUTH = '1'
 npm start
 ```
 
+也可以不手写下面的 curl：构建前端后打开 `http://127.0.0.1:8790/control`（试点进程另加 `KERNEL_SERVE_WEB=1`），注册、查看身份，再生成配对码。见 [控制面登录页](ARCHITECTURE_CONTROL_UI.md)。
+
 注册并拿到会话（响应里的 `session.token` 只出现这一次，服务端只存哈希）：
 
 ```powershell
