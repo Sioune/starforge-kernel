@@ -143,6 +143,8 @@ app.route("/api", api);
 // /api 与 /ref 始终优先，SPA fallback 只处理浏览器页面路由。
 if (serveWeb) {
   const indexPath = join(webDistDir, "index.html");
+  app.get("/control", (c) => c.redirect("/control.html", 302));
+  app.get("/control/", (c) => c.redirect("/control.html", 302));
   if (!existsSync(indexPath)) {
     throw new Error(`生产前端不存在：${indexPath}；请先运行 npm run build:web`);
   }

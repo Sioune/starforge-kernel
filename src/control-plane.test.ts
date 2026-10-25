@@ -869,7 +869,9 @@ test("a session registers, logs in, enqueues, and pairs without the pilot token"
   assert.equal(sessionOnNode.status, 401);
   const claimed = await app.request("/v1/bridge/intents/claim", nodeCall(node.credential, node, "{}"));
   assert.equal(claimed.status, 200);
-  assert.equal((await claimed.json() as { intent: { id: string } }).intent.id, queued.id);
+  // Both intents share the frozen clock, so the oldest row is the lower id.
+  const oldest = [queued.id, again.id].sort()[0];
+  assert.equal((await claimed.json() as { intent: { id: string } }).intent.id, oldest);
 
   const refreshed = await app.request("/v1/auth/refresh", userCall("POST", "", registered.session.token));
   assert.equal(refreshed.status, 200);

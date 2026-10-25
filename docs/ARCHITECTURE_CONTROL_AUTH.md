@@ -136,11 +136,12 @@ starforge_session=<cst_…>; HttpOnly; Path=/api/v1; SameSite=Lax; Max-Age=43200
 - 外部 SSO、OIDC、魔法链接、密码重置邮件
 - 一个租户多名用户、角色、邀请
 - 账单、合同、门禁、用量账本
-- 界面改版、commercial-next、Grok、媒体
+- 制作工作台改版、commercial-next、Grok、媒体。试点账户页是单独入口，见 [控制面登录页](ARCHITECTURE_CONTROL_UI.md)
 - 改 Phase 2 的 `bridge_jobs`，或让账户会话领取意图
 
 ## 7. 相关文档
 
+- [控制面登录页](ARCHITECTURE_CONTROL_UI.md)（同一 Vite 应用里的 `/control`）
 - [薄控制面 BFF](ARCHITECTURE_CONTROL_BFF.md)（Phase 3：队列、配对、领取）
 - [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)（Phase 4：节点不读这把用户钥匙）
 - [云地拆分](ARCHITECTURE_CLOUD_LOCAL_SPLIT.md)

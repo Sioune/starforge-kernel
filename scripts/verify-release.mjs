@@ -76,6 +76,7 @@ run(process.execPath, [
   "--import", "./scripts/test-runtime-isolation.mjs",
   "--test",
   "--test-concurrency=2",
+  "web/src/control-client.test.ts",
   "web/src/task-result-read.test.ts",
   "web/src/task-job-snapshots.test.ts",
   "web/src/keyframe-selection-state.test.ts",

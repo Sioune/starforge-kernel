@@ -2,7 +2,10 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { brotliCompressSync, gzipSync, constants } from "node:zlib";
 import { readFile, writeFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), "web");
 
 const API_TARGET = process.env.KERNEL_API ?? "http://127.0.0.1:8787";
 
@@ -16,6 +19,21 @@ export default defineConfig(({ command }) => {
         name: "starforge-environment-title",
         transformIndexHtml(html) {
           return html.replace("__STARFORGE_PAGE_TITLE__", `星火内核 · ${environmentLabel} | STARFORGE KERNEL`);
+        },
+      },
+      {
+        name: "starforge-control-page",
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            const path = req.url?.split("?")[0];
+            if (path === "/control" || path === "/control/") {
+              res.statusCode = 302;
+              res.setHeader("location", "/control.html");
+              res.end();
+              return;
+            }
+            next();
+          });
         },
       },
       {
@@ -42,6 +60,15 @@ export default defineConfig(({ command }) => {
         "/api": { target: API_TARGET, changeOrigin: true },
       },
     },
-    build: { outDir: "../dist/web", emptyOutDir: true },
+    build: {
+      outDir: "../dist/web",
+      emptyOutDir: true,
+      rollupOptions: {
+        input: {
+          main: join(webRoot, "index.html"),
+          control: join(webRoot, "control.html"),
+        },
+      },
+    },
   };
 });
