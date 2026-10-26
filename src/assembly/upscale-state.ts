@@ -9,7 +9,9 @@ export type FeatureSoundtrack = { source: { renderId: string; path: string; file
 export type FeatureReceipt = { id: string; inputVersion: string; path: string; file: unknown;
   width: number; height: number; durationMs: number; createdAt: string; soundtrack?: FeatureSoundtrack;
   /** Full current export configuration, independent of the returned 720P receipt. */
-  exportVersion?: string; contentVersion?: string };
+  exportVersion?: string; contentVersion?: string;
+  /** Compatible download is separate from the frozen lossless production source. */
+  download?: {policy:"mp4-aac-v1";path:string;file:unknown;sourceFile:unknown} };
 export type UpscaleReceipt = { featureId: string; path: string; file: unknown; sha256: string;
   name: string; width: number; height: number; durationMs: number; createdAt: string; hasAudio?: boolean };
 export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt;

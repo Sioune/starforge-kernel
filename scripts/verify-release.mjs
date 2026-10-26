@@ -279,6 +279,7 @@ run(process.execPath, [
   "src/assembly/speech-match.test.ts",
   "src/assembly/speech-alignment.test.ts",
   "src/assembly/upscale.test.ts",
+  "src/assembly/feature-download.test.ts",
   "src/assembly/avc-track-config.test.ts",
   "src/assembly/render-input-version.test.ts",
   "src/assembly/media-runtime.test.ts",
