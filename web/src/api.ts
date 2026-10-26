@@ -1461,7 +1461,7 @@ export const api = {
   assemblyUpscale: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/upscale`),
   assemblyStatus: (id: string) => call<{subtitles: AssemblySubtitleTrack | null; upscale: AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/status`),
   refreshAssemblyFeatureSoundtrack: (id: string, featureId: string) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/refresh`, {featureId}),
-  exportLatestAssemblyFeature: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/export`, {}),
+  exportLatestAssemblyFeature: (id: string, preview = false) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/export`, preview?{preview:true}:{}),
   setAssemblyDeliveryMode: (id: string, mode: "direct" | "upscale") => call<{upscale:AssemblyUpscaleInfo}>("PATCH", `/api/assemblies/${id}/delivery-mode`, {mode}),
   uploadAssemblyUpscale: async (id: string, featureId: string, file: File) => {
     const form=new FormData(); form.append("file",file); form.append("featureId",featureId);

@@ -1999,9 +1999,11 @@ api.patch("/assemblies/:id/delivery-mode", async (c) => {
 });
 api.get("/assemblies/:id/upscale/feature", async (c) => {
   try {
-    const path=assemblyFeatureFile(c.req.param("id"),c.req.query("featureId") ?? "");
+    const preview=c.req.query("variant")==="preview";
+    const path=assemblyFeatureFile(c.req.param("id"),c.req.query("featureId") ?? "",preview);
     const response=await serveMediaRange(c,path,"video/mp4");
-    if(c.req.query("download") === "1") response.headers.set("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(basename(path))}`);
+    const name=preview ? `${basename(path,extname(path))}_兼容预览_勿用于超分.mp4` : basename(path);
+    if(c.req.query("download") === "1") response.headers.set("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(name)}`);
     return response;
   } catch(error) { if(error instanceof UpscaleError) return fail(c as never,error.status,error.code,error.message); throw error; }
 });
@@ -2014,7 +2016,8 @@ api.post("/assemblies/:id/upscale/feature/refresh", async (c) => {
   }
 });
 api.post("/assemblies/:id/upscale/feature/export",async(c)=>{
-  try{return c.json({ok:true,upscale:await exportLatestAssemblyFeature(c.req.param("id"))});}
+  const body=await c.req.json().catch(()=>({}));
+  try{return c.json({ok:true,upscale:await exportLatestAssemblyFeature(c.req.param("id"),body.preview===true)});}
   catch(error){
     if(error instanceof UpscaleError)return fail(c as never,error.status,error.code,error.message);
     return fail(c as never,409,"UPSCALE_FEATURE_EXPORT_FAILED",error instanceof Error?error.message:String(error));

@@ -770,8 +770,8 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     if (recapSaving || bgmBusy) { statusOptionWrites.current = true; return; }
     if (statusOptionWrites.current) { statusOptionWrites.current = false; void loadSubtitles(); }
   }, [assemblyId, recapSaving, bgmBusy]);
-  const downloadFeature = async () => {
-    setUpscaleBusy(true); setUpscaleFeedback("正在按当前剪辑、字幕和BGM配置准备完整待超分正片…");
+  const downloadFeature = async (preview = false) => {
+    setUpscaleBusy(true); setUpscaleFeedback(preview?"正在准备兼容播放预览版（不用于超分）…":"正在按当前剪辑、字幕和BGM配置准备待超分母版，不额外压缩画面…");
     try {
       let editRevision=draftRevision.current, cueRevision=subtitleRevision.current;
       if(dirtyRef.current){
@@ -786,15 +786,15 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
       }
       if(draftRevision.current!==editRevision || subtitleRevision.current!==cueRevision)
         throw new Error("配置又有修改，已保留新修改；请再次点击下载。");
-      const {upscale:current}=await api.exportLatestAssemblyFeature(assemblyId);
+      const {upscale:current}=await api.exportLatestAssemblyFeature(assemblyId,preview);
       setUpscale(current);
       if(draftRevision.current!==editRevision || subtitleRevision.current!==cueRevision)
         throw new Error("合成期间配置又有修改，未下载旧配置文件；请再次点击下载。");
       if(!current.feature || current.featureConfigStale)throw new Error("最新配置正片尚未完成，请按提示处理后重试。");
       const link=document.createElement("a");
-      link.href=`/api/assemblies/${assemblyId}/upscale/feature?featureId=${encodeURIComponent(current.feature.id)}&download=1`;
+      link.href=`/api/assemblies/${assemblyId}/upscale/feature?featureId=${encodeURIComponent(current.feature.id)}&download=1${preview?"&variant=preview":""}`;
       link.download="";document.body.appendChild(link);link.click();link.remove();
-      setUpscaleFeedback("正在下载按最新配置合成的完整待超分正片（含字幕、对白和BGM，无片头片尾）。超分后上传720P，再总装下集预告。");
+      setUpscaleFeedback(preview?"正在下载兼容预览版，仅用于观看；请使用原画质母版进行超分。":"正在下载原画质待超分母版，不额外压缩视频（含字幕、对白和BGM，无片头片尾）。超分后上传720P，再总装下集预告。");
     } catch(error) {setUpscaleFeedback(error instanceof Error?error.message:String(error));}
     finally {setUpscaleBusy(false);}
   };
@@ -2042,11 +2042,13 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
           {upscaleBusy && upscale.featureExport?.status === "running" && <p role="status">{upscale.featureExport.phase} · {Math.round(upscale.featureExport.progress*100)}%</p>}
           <div className="row" style={{flexWrap:"wrap",gap:12}}>
             <button className="assembly-download" disabled={upscaleBusy || activeSubtitle || recapSaving || bgmBusy || Boolean(busy) || subtitleBusy!==""}
-              onClick={()=>void downloadFeature()}>{upscaleBusy ? "正在合成待超分正片…" : "下载待超分正片"}{upscale.feature ? ` · ${formatDuration(upscale.feature.durationMs)}` : ""}</button>
+              onClick={()=>void downloadFeature()}>{upscaleBusy ? "正在准备文件…" : "下载待超分正片（原画质母版）"}{upscale.feature ? ` · ${formatDuration(upscale.feature.durationMs)}` : ""}</button>
+            <button disabled={upscaleBusy || activeSubtitle || recapSaving || bgmBusy || Boolean(busy) || subtitleBusy!==""}
+              onClick={()=>void downloadFeature(true)}>下载兼容预览版（不用于超分）</button>
             <label>上传 720P 超分正片并总装 <input aria-label="上传 720P 超分正片" type="file" accept=".mp4,.mov,.mkv,.webm"
               disabled={!upscale.feature || upscaleBusy || activeSubtitle || dirty || subtitleDirty || recapSaving}
               onChange={event => {const file=event.target.files?.[0]; event.target.value=""; if(file) void uploadUpscaledFeature(file);}} /></label>
-            <span className="hint">第一步：点击下载，按最新剪辑、字幕与BGM配置合成完整正片，再交给机器超分到720P。第二步：回传720P后，加装所选片头片尾。</span>
+            <span className="hint">超分请用原画质母版，不做额外视频压缩。系统播放器不支持时，可下载兼容预览版观看。回传720P后，再加装所选片头片尾。</span>
           </div>
           {upscale.upload && <>
             <p className="hint">已上传：{upscale.upload.fileName} · {upscale.upload.width}×{upscale.upload.height}</p>

@@ -26,6 +26,26 @@ const {resizeSubtitleStyle}=await import("./subtitle-layout.ts");
 const {renderUpscaledFinal}=await import("./upscale-final-render.ts");
 after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
 
+test("待超分下载逐字节返回原母版；兼容预览须明确请求且缓存永不替代超分源",{timeout:180_000},async()=>{
+ const {exportLatestAssemblyFeature}=await import("./upscale.ts");const f=await fixture();
+ await exportLatestAssemblyFeature(f.id);const original=readUpscaleState(f.id).feature!,bytes=readFileSync(original.path);
+ assert.equal(original.download,undefined,"普通导出不创建有损预览");
+ const url=`/assemblies/${f.id}/upscale/feature?featureId=${original.id}&download=1`;
+ const first=await api.request(url);assert.equal(first.status,200);assert.deepEqual(Buffer.from(await first.arrayBuffer()),bytes);
+ const missing=await api.request(url+'&variant=preview');assert.equal(missing.status,409);
+ const explicit=await api.request(`/assemblies/${f.id}/upscale/feature/export`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({preview:true})});
+ assert.equal(explicit.status,200,await explicit.clone().text());const prepared=readUpscaleState(f.id).feature!;assert(prepared.download);
+ const preview=await api.request(url+'&variant=preview');assert.equal(preview.status,200);
+ assert.match(decodeURIComponent(preview.headers.get("content-disposition")!),/兼容预览_勿用于超分/);
+ assert.deepEqual(Buffer.from(await preview.arrayBuffer()),readFileSync(prepared.download.path));
+ const withCache=await api.request(url);assert.equal(withCache.status,200);assert.deepEqual(Buffer.from(await withCache.arrayBuffer()),bytes,"已有有损缓存也不可替代待超分母版");
+ const ranged=await api.request(url,{headers:{range:`bytes=${bytes.length-128}-`}});assert.equal(ranged.status,206);assert.deepEqual(Buffer.from(await ranged.arrayBuffer()),bytes.subarray(-128));
+ assert.doesNotMatch(decodeURIComponent(withCache.headers.get("content-disposition")!),/兼容预览/);
+ assert.deepEqual(readFileSync(original.path),bytes);assert.equal(prepared.id,original.id);
+ const previewRuns=get<{n:number}>("SELECT count(*) n FROM media_work_runs WHERE kind='upscale-feature-preview' AND target_id=?",f.id)!.n;
+ await exportLatestAssemblyFeature(f.id);assert.equal(get<{n:number}>("SELECT count(*) n FROM media_work_runs WHERE kind='upscale-feature-preview' AND target_id=?",f.id)!.n,previewRuns);
+});
+
 test("旧大画布切换480P：人工模式、自动检查点与显式总装都同步默认及人工字幕比例",{timeout:180_000},async()=>{
   for(const route of ["manual","checkpoint","render"]) {
     const f=await fixture(false);
@@ -191,11 +211,8 @@ test("已回传后的待超分下载独立更新配乐：旧音轨不可误下�
   assert.ok(await spectrum(updated.path,1,220)<music/20,"remove old music instead of mixing into the old soundtrack");
   assert.equal((await probe(updated.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac");
   const download=await api.request(`/assemblies/${f.id}/upscale/feature?featureId=${updated.id}&download=1`,{headers:{range:"bytes=0-127"}});
-  assert.equal(download.status,206);assert.ok(updated.download);
-  assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(updated.download.path).subarray(0,128));
-  assert.equal((await probe(updated.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"aac");
-  assert.equal((await probe(updated.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="video").profile,"High");
-  assert.equal((await probe(updated.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="video").pix_fmt,"yuv420p");
+  assert.equal(download.status,206);assert.equal(updated.download,undefined);
+  assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(updated.path).subarray(0,128));
   assert.match(download.headers.get("content-disposition")!,/attachment/);
   const repeat=await api.request(`/assemblies/${f.id}/upscale/feature/refresh`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({featureId:updated.id})});
   assert.equal(repeat.status,200);assert.equal((await repeat.json()).upscale.feature.id,updated.id);
@@ -276,13 +293,9 @@ test("统一待超分导出：手动和自动、已有720P回传、旧文件都�
     assert.deepEqual(await packetHashes(quiet.path),await packetHashes(fresh.path),"BGM-only export copies the already-current subtitle video");
     assert.ok(await spectrum(quiet.path,1,880)<await spectrum(fresh.path,1,880)/4);
     const download=await api.request(`/assemblies/${f.id}/upscale/feature?featureId=${quiet.id}&download=1`,{headers:{range:"bytes=0-127"}});
-    assert.equal(download.status,206);assert.ok(quiet.download);
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(quiet.download.path).subarray(0,128));
-    assert.equal((await mediaInfo(quiet.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"aac");
+    assert.equal(download.status,206);assert.equal(quiet.download,undefined);
+    assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(quiet.path).subarray(0,128));
     assert.equal((await mediaInfo(quiet.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac","内部无损母版保留");
-    const compatibleVideo=(await mediaInfo(quiet.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="video");
-    assert.equal(compatibleVideo.profile,"High");assert.equal(compatibleVideo.pix_fmt,"yuv420p");
-    assert.equal(compatibleVideo.width,quiet.width);assert.equal(compatibleVideo.height,quiet.height);
   }
 });
 
@@ -376,7 +389,8 @@ test("480P样片按冻结生成记录分流，人工正片输出无片头尾，�
   const info=assemblyUpscaleInfo(f.id);assert.ok(info.feature);assert.equal(info.feature.width,480);
   assert.ok(Math.abs(info.feature.durationMs-3000)<100,"feature has no recap/preview duration");
   const feature=readUpscaleState(f.id).feature!;
-  assert.throws(()=>assemblyFeatureFile(f.id,feature.id),(error:unknown)=>(error as {code?:string}).code==="UPSCALE_FEATURE_DOWNLOAD_REQUIRED");
+  assert.equal(assemblyFeatureFile(f.id,feature.id),feature.path);
+  assert.throws(()=>assemblyFeatureFile(f.id,feature.id,true),(error:unknown)=>(error as {code?:string}).code==="UPSCALE_FEATURE_DOWNLOAD_REQUIRED");
   assert.ok(await subtitlePixels(feature.path,1)>50,"subtitle text is actually burned into the blue body");
   assert.ok(await spectrum(feature.path,1,220)>await spectrum(f.video,1,220)*2+2,"BGM tone is mixed into the feature");
   assert.equal((await mediaInfo(feature.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac","BGM must not purchase another lossy AAC round");
@@ -598,7 +612,7 @@ test("只烧字幕不混音：原音轨直接复制，已签发超分正片版�
   const u=await fixture();assert.ok(queueAssemblySubtitleRender(u.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
   const before=readUpscaleState(u.id).feature!;
   assert.equal(before.inputVersion,assemblySubtitleFeatureInputVersion(u.id));
-  assert.throws(()=>assemblyFeatureFile(u.id,before.id),(error:unknown)=>(error as {code?:string}).code==="UPSCALE_FEATURE_DOWNLOAD_REQUIRED");
+  assert.equal(assemblyFeatureFile(u.id,before.id),before.path);
 });
 
 test("非样片保留一站到底；仅改当前模型设置不改变已生成视频的通道",async()=>{

@@ -64,7 +64,7 @@ export function setAssemblyDeliveryMode(id: string, mode: AssemblyDeliveryMode) 
   run("UPDATE assemblies SET delivery_mode=?,updated_at=? WHERE id=?", mode, nowIso(), id);
   return assemblyUpscaleInfo(id);
 }
-export function assemblyFeatureFile(id: string, featureId: string) {
+export function assemblyFeatureFile(id: string, featureId: string, preview = false) {
   const stored = readUpscaleState(id).feature;
   const feature = receiptFileCurrent(stored) ? stored : undefined;
   if (assemblyDeliveryMode(id) !== "upscale" || !feature || feature.id !== featureId)
@@ -74,8 +74,11 @@ export function assemblyFeatureFile(id: string, featureId: string) {
   if(feature.exportVersion ? feature.exportVersion!==assemblyFeatureExportVersion(id)
     : feature.inputVersion!==assemblySubtitleFeatureInputVersion(id))
     throw new UpscaleError("UPSCALE_FEATURE_CONFIG_STALE","待超分正片尚未使用当前剪辑、字幕或配乐，请点击下载按最新配置导出",409);
+  // Super-resolution must receive the original production source, never the
+  // lossy playback proxy, even when a proxy was cached by an earlier release.
+  if(!preview)return feature.path;
   const download=currentFeatureDownload(feature);
-  if(!download)throw new UpscaleError("UPSCALE_FEATURE_DOWNLOAD_REQUIRED","请点击下载待超分正片，系统会准备兼容播放器的文件；无需重新生成画面",409);
+  if(!download)throw new UpscaleError("UPSCALE_FEATURE_DOWNLOAD_REQUIRED","请点击下载兼容预览版；待超分母版可直接下载，无需再次压缩",409);
   return download;
 }
 
@@ -105,7 +108,7 @@ export async function refreshAssemblyFeatureSoundtrack(id:string,featureId:strin
     guard();
     const attemptId=newId("feature"),stem=basename(feature.path,extname(feature.path)).split("_配乐更新_")[0],
       outputPath=join(dirname(feature.path),`${stem}_配乐更新_${attemptId}.mp4`);
-    let published=false,downloadPath:string|undefined;
+    let published=false;
     try {
       progress("更新待超分正片配乐，复制原画面和字幕",.1);
       const result=await renderUpscaledFinal({uploadPath:feature.path,featureAudioPath:feature.path,
@@ -118,24 +121,22 @@ export async function refreshAssemblyFeatureSoundtrack(id:string,featureId:strin
       await captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-i",outputPath,"-map","0:v:0","-map","0:a:0",
         "-f","null",process.platform==="win32"?"NUL":"/dev/null"],{timeoutMs:240_000});
       guard();assertMediaWorkCurrent();
-      const updated={...feature,id:attemptId,inputVersion,path:outputPath,file:mediaInputFileVersion(outputPath),createdAt:nowIso(),
+      const {download:_previousDownload,...original}=feature;
+      const updated={...original,id:attemptId,inputVersion,path:outputPath,file:mediaInputFileVersion(outputPath),createdAt:nowIso(),
         exportVersion:feature.contentVersion===assemblyFeatureContentVersion(id) ? assemblyFeatureExportVersion(id) : undefined,
         soundtrack:{source:plan.source!,bgm:plan.bgm}};
-      const download=await prepareFeatureDownload(updated,join(dirname(outputPath),"download",newId("download"),basename(outputPath)),
-        ()=>{guard();assertMediaWorkCurrent();},progress);
-      downloadPath=download.path;
       guard();assertMediaWorkCurrent();
       const current=readUpscaleState(id),uploadFeature=upscaleUploadFeature(id);
-      writeUpscaleState(id,{...current,feature:{...updated,download},...(current.upload ? {uploadFeature} : {})});
+      writeUpscaleState(id,{...current,feature:updated,...(current.upload ? {uploadFeature} : {})});
       expectedFeature=updated;published=true;
       return assemblyUpscaleInfo(id);
-    } finally {if(!published){if(downloadPath&&downloadPath!==outputPath)await unlink(downloadPath).catch(()=>undefined);await unlink(outputPath).catch(()=>undefined);}}
+    } finally {if(!published)await unlink(outputPath).catch(()=>undefined);}
   },guard);
 }
 
 /** One explicit download action prepares the complete current body. Only local
  * render work is permitted here; returned 720P and packaging remain frozen. */
-export async function exportLatestAssemblyFeature(id:string) {
+export async function exportLatestAssemblyFeature(id:string, preview = false) {
   if(assemblyDeliveryMode(id)!=="upscale")throw new UpscaleError("UPSCALE_MODE_REQUIRED","请先选择正片超分后总装模式");
   if(get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','paused','cancelled')",id))
     throw new UpscaleError("ASSEMBLY_BUSY","原合成任务正在执行、暂停或取消，请先处理该任务；未重置原任务");
@@ -174,6 +175,13 @@ export async function exportLatestAssemblyFeature(id:string) {
     const ready=readUpscaleState(id).feature;
     if(!receiptFileCurrent(ready) || ready?.exportVersion!==requested)
       throw new UpscaleError("UPSCALE_FEATURE_EXPORT_FAILED","最新配置正片尚未完成，原文件保留；未返回旧文件");
+    return assemblyUpscaleInfo(id);
+  },guard);
+  if(preview)await withMediaWork("upscale-feature-preview",id,requested,async progress=>{
+    guard();assertMediaWorkCurrent();
+    const ready=readUpscaleState(id).feature;
+    if(!receiptFileCurrent(ready) || ready?.exportVersion!==requested)
+      throw new UpscaleError("UPSCALE_FEATURE_EXPORT_FAILED","最新配置正片尚未完成，请先导出待超分母版");
     const download=await prepareFeatureDownload(ready,join(dirname(ready.path),"download",newId("download"),basename(ready.path)),
       ()=>{guard();assertMediaWorkCurrent();if(readUpscaleState(id).feature?.id!==ready.id)
         throw new UpscaleError("UPSCALE_FEATURE_STALE","原正片已更新，请重新下载");},progress);
