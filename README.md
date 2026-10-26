@@ -119,6 +119,8 @@ npm run distribution:audit -- --platform all
 
 Grok 是同一套供应商组合里的可选文本通路。适配器 `grok-chat` 调用 xAI 的 OpenAI 兼容 Chat Completions（默认 `https://api.x.ai/v1`，模型 `grok-4.7`）。种子组合 `text-grok` 默认停用，优先级 40，排在 DeepSeek（10）和 Codex（30）之后，所以只填写 `XAI_API_KEY` 不会改变当前自动选型。启用、改选某个功能的文本组合，以及这次为什么不接生图，见 [Grok 文本通路](docs/GROK_TEXT_PATHWAY.md)。
 
+另有一条**个人本机、默认停用**的实验通路：适配器 `grok-cli`、组合 `text-grok-cli`（优先级 50）。它用 Grok CLI 的设备码登录访问订阅代理，不使用 `XAI_API_KEY`，也不供多租户客户。登录与风险见 [Grok CLI 个人订阅通路](docs/GROK_CLI_PATHWAY.md)。
+
 ## 剧集导入
 
 在漫剧页点「导入剧集」，选择剧集 JSON 即可批量建档：
@@ -201,6 +203,7 @@ data/                     SQLite 与产物文件（已 gitignore）
 | POST | `/api/jobs/tick` | 手动推进一次（调试用） |
 | GET | `/api/profiles` | 组合列表（含可用性校验与模型候选） |
 | POST | `/api/profiles/test-connection` | 测试连通性并拉取模型列表（只读、不计费） |
+| POST | `/api/profiles/grok-cli-login/start` | 本机 Grok CLI 设备码登录（个人实验通路，不回传令牌） |
 | PUT | `/api/profiles/:id/secret` | 保存密钥到本地库（不回传原值） |
 | GET | `/api/assets/:id/file` | 取产物文件 |
 | POST | `/api/uploads` | 上传参考图（multipart） |

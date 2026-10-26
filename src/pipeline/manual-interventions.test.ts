@@ -107,7 +107,8 @@ test("新增同域写入口默认纳入，预览/回调/被动对账/首次启�
     assert.ok(manualMutationTarget("POST", path), path);
   for (const path of ["/episodes/e/pipeline/start", "/episodes/e/pipeline/start-assembly", "/episodes/e/resplit/preview",
     "/shots/s/write-prompt/codex/j", "/asset-items/i/design-brief/j", "/browser-automation/jimeng/tasks/j/heartbeat",
-    "/browser-automation/jimeng/tasks/j/result-callback", "/jobs/tick", "/profiles/test-connection"])
+    "/browser-automation/jimeng/tasks/j/result-callback", "/jobs/tick", "/profiles/test-connection",
+    "/profiles/grok-cli-login/start", "/profiles/grok-cli-login/poll"])
     assert.equal(manualMutationTarget("POST", path), undefined, path);
   assert.deepEqual(manualMutationTarget("POST", "/uploads", { shotId: "s" }), { type: "shot", id: "s" });
 });
@@ -134,7 +135,8 @@ test("实际首次启动不算介入，暂停/取消后重复启动按原代次�
 
 test("全部生产写路由都有明确分类，新增未知域不得静默漏记", () => {
   const source = readFileSync(new URL("../api.ts", import.meta.url), "utf8");
-  const exemptions = new Set(["/dramas", "/profiles/test-connection", "/reference-host/probe", "/jobs/tick",
+  const exemptions = new Set(["/dramas", "/profiles/test-connection", "/profiles/grok-cli-login",
+    "/profiles/grok-cli-login/start", "/profiles/grok-cli-login/poll", "/reference-host/probe", "/jobs/tick",
     "/episodes/:id/pipeline/start", "/episodes/:id/pipeline/start-assembly", "/episodes/:id/mount-assets/codex/:jobId",
     "/episodes/:id/resplit/codex/:jobId", "/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/design-brief/:jobId"]);
   let covered = 0;

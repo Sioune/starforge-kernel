@@ -49,6 +49,8 @@ XAI_API_KEY=
 
 要让 Grok 成为文本自动选型的第一条：启用 `text-grok`，并把优先级调到当前默认之前（例如 5，排在 DeepSeek 的 10 之前），或停用正在命中的 `text-deepseek` / `text-codex-local`。已写死组合 id 的项目偏好仍以那个 id 为准。
 
+个人本机若要走 SuperGrok / X Premium+ 订阅，而不是 API 额度，那是另一条默认停用的实验通路（`grok-cli` / `text-grok-cli`）。它不读取 `XAI_API_KEY`。多租户客户不要启用。见 [Grok CLI 个人订阅通路](GROK_CLI_PATHWAY.md)。
+
 ## 生图
 
 这次只接聊天。xAI 的图像接口路径也是 `POST /v1/images/generations`，但请求使用 `aspect_ratio`、`resolution`，编辑接口是 JSON 而不是现有 `image-openai-compatible` 的 `size` 加 multipart。不能直接复用现有生图适配器，所以没有种子生图组合。
