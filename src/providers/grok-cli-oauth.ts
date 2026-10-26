@@ -14,6 +14,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ProxyAgent, fetch as undiciFetch } from "undici";
 
 /**
  * 个人本机 Grok CLI 订阅登录。
@@ -23,11 +24,38 @@ import { fileURLToPath } from "node:url";
  * 令牌落在内核数据目录，不写入供应商组合配置。
  *
  * CLI 代理与客户端身份头是非官方约定，xAI 可随时更改或按服务条款拒绝。
+ *
+ * Node 的全局 fetch 不读 Windows 系统代理。设置了 HTTPS_PROXY / HTTP_PROXY 时，
+ * 这里改用 undici ProxyAgent，因此不依赖 NODE_USE_ENV_PROXY。这只服务本机个人订阅登录。
  */
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const FILE_LIMIT = 65_536;
 const REFRESH_LEAD_MS = 60_000;
+const NETWORK_ATTEMPTS = 3;
+const NETWORK_BACKOFF_MS = [0, 40, 120];
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ECONNABORTED",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "EPIPE",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "EHOSTDOWN",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT",
+]);
+const TRANSIENT_NETWORK_NAMES = new Set([
+  "ConnectTimeoutError",
+  "HeadersTimeoutError",
+  "BodyTimeoutError",
+  "SocketError",
+]);
 
 export const GROK_CLI_CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828";
 export const GROK_CLI_SCOPE = "openid profile email offline_access grok-cli:access api:access conversations:read conversations:write";
@@ -93,7 +121,157 @@ type LoginDeps = {
   signal?: AbortSignal;
   storeDir?: string;
   now?: () => number;
+  /** 显式代理。null 表示强制直连；省略时读取 HTTPS_PROXY / HTTP_PROXY。 */
+  proxyUrl?: string | null;
 };
+
+let cachedProxy: { href: string; agent: ProxyAgent } | undefined;
+
+function readProxyEnv(env: NodeJS.ProcessEnv, name: "HTTPS_PROXY" | "HTTP_PROXY"): string {
+  for (const candidate of [env[name], env[name.toLowerCase()]]) {
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return "";
+}
+
+function normalizeProxyUrl(raw: string): string {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new GrokCliOAuthError("GROK_CLI_PROXY_INVALID", "HTTP(S)_PROXY 不是合法的 http(s) URL");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new GrokCliOAuthError(
+      "GROK_CLI_PROXY_INVALID",
+      `Grok CLI 只接受 http 或 https 代理，当前协议是 ${url.protocol.replace(":", "")}`,
+    );
+  }
+  if (!url.hostname) {
+    throw new GrokCliOAuthError("GROK_CLI_PROXY_INVALID", "HTTP(S)_PROXY 缺少主机名");
+  }
+  return url.href;
+}
+
+/** HTTPS_PROXY 优先于 HTTP_PROXY；也接受小写变量名。未设置时返回 undefined。 */
+export function grokCliProxyUrl(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const raw = readProxyEnv(env, "HTTPS_PROXY") || readProxyEnv(env, "HTTP_PROXY");
+  if (!raw) return undefined;
+  return normalizeProxyUrl(raw);
+}
+
+/**
+ * override 为 null 时直连，即使 env 里有代理。
+ * 非空字符串优先于 env。undefined 时读取 env。
+ */
+export function resolveGrokCliProxyUrl(
+  override?: string | null,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (override === null) return undefined;
+  if (typeof override === "string" && override.trim()) return normalizeProxyUrl(override);
+  return grokCliProxyUrl(env);
+}
+
+function proxyAgentFor(href: string): ProxyAgent {
+  if (cachedProxy?.href === href) return cachedProxy.agent;
+  if (cachedProxy) {
+    const previous = cachedProxy.agent;
+    cachedProxy = undefined;
+    void previous.close().catch(() => {});
+  }
+  const agent = new ProxyAgent(href);
+  cachedProxy = { href, agent };
+  return agent;
+}
+
+/** 登录命令结束时关掉连接池，让进程能随 exitCode 正常退出。 */
+export async function closeGrokCliProxyAgent(): Promise<void> {
+  const current = cachedProxy;
+  cachedProxy = undefined;
+  if (!current) return;
+  await current.agent.close();
+}
+
+/**
+ * 全局 fetch 与 npm 上的 ProxyAgent 不是同一份 undici，instanceof 对不上。
+ * 有代理且调用方传的是全局 fetch 时，改用这份 undici 的 fetch。
+ * 测试注入的 fetch 保持不变，只额外带上 dispatcher。
+ */
+export function grokCliHttpFetch(fetchImpl: typeof fetch, dispatcher?: ProxyAgent): typeof fetch {
+  if (dispatcher && fetchImpl === globalThis.fetch) return undiciFetch as unknown as typeof fetch;
+  return fetchImpl;
+}
+
+export function isTransientGrokCliNetworkError(error: unknown, seen = new Set<unknown>()): boolean {
+  if (!error || typeof error !== "object" || seen.has(error)) return false;
+  seen.add(error);
+  if (error instanceof Error && error.name === "AbortError") return false;
+  const codeValue = (error as { code?: unknown }).code;
+  if (typeof codeValue === "string" && TRANSIENT_NETWORK_CODES.has(codeValue)) return true;
+  if (error instanceof Error && TRANSIENT_NETWORK_NAMES.has(error.name)) return true;
+  if (error instanceof TypeError && /fetch failed/i.test(error.message)) return true;
+  if (error instanceof Error && /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT)\b/.test(error.message)) {
+    return true;
+  }
+  if (error instanceof AggregateError && error.errors.some((item) => isTransientGrokCliNetworkError(item, seen))) {
+    return true;
+  }
+  if (error instanceof Error && error.cause !== undefined) return isTransientGrokCliNetworkError(error.cause, seen);
+  return false;
+}
+
+export function formatErrorCauseChain(error: unknown): string {
+  const lines: string[] = [];
+  const seen = new Set<unknown>();
+  const visit = (value: unknown) => {
+    if (value == null || lines.length >= 8) return;
+    if (typeof value !== "object" && typeof value !== "function") {
+      lines.push(String(value));
+      return;
+    }
+    if (seen.has(value)) return;
+    seen.add(value);
+    if (!(value instanceof Error)) {
+      lines.push(String(value));
+      return;
+    }
+    lines.push(describeError(value));
+    if (value instanceof AggregateError) {
+      for (const item of value.errors) visit(item);
+    }
+    visit(value.cause);
+  };
+  visit(error);
+  if (lines.length === 0) return String(error);
+  const bare = error instanceof Error && error.cause == null && !(error instanceof AggregateError && error.errors.length > 0);
+  if (lines.length === 1 && bare) return error.message;
+  return lines.join("\n");
+}
+
+function describeError(error: Error): string {
+  const codeValue = (error as { code?: unknown }).code;
+  const code = typeof codeValue === "string" && codeValue ? ` [${codeValue}]` : "";
+  const named = error.name && error.name !== "Error";
+  if (!named && !code) return error.message;
+  return `${named ? error.name : "Error"}${code}: ${error.message}`;
+}
+
+function throwIfAborted(signal?: AbortSignal | null): void {
+  if (!signal?.aborted) return;
+  const reason = signal.reason;
+  if (reason instanceof Error) throw reason;
+  const error = new Error(typeof reason === "string" && reason ? reason : "The operation was aborted");
+  error.name = "AbortError";
+  throw error;
+}
+
+function delay(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
 
 const refreshing = new Map<string, Promise<StoredOAuth>>();
 
@@ -144,9 +322,34 @@ export function grokCliIdentityHeaders(options: { clientVersion?: string; userAg
   return headers;
 }
 
-export async function grokCliFetch(fetchImpl: typeof fetch, url: string, init: RequestInit = {}): Promise<Response> {
+export async function grokCliFetch(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit = {},
+  options?: { proxyUrl?: string | null },
+): Promise<Response> {
   assertGrokTokenDestination(url);
-  return fetchImpl(url, { ...init, redirect: "manual" });
+  const proxyHref = resolveGrokCliProxyUrl(options ? options.proxyUrl : undefined);
+  const dispatcher = proxyHref ? proxyAgentFor(proxyHref) : undefined;
+  const implementation = grokCliHttpFetch(fetchImpl, dispatcher);
+  const nextInit: RequestInit & { dispatcher?: ProxyAgent } = { ...init, redirect: "manual" };
+  if (dispatcher) nextInit.dispatcher = dispatcher;
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= NETWORK_ATTEMPTS; attempt += 1) {
+    try {
+      throwIfAborted(init.signal);
+      return await implementation(url, nextInit);
+    } catch (error) {
+      lastError = error;
+      const giveUp = attempt >= NETWORK_ATTEMPTS
+        || !isTransientGrokCliNetworkError(error)
+        || init.signal?.aborted;
+      if (giveUp) throw error;
+      await delay(NETWORK_BACKOFF_MS[attempt] ?? 100);
+    }
+  }
+  throw lastError;
 }
 
 export function grokCliCredentialProblem(storeDir?: string): string | null {
@@ -176,7 +379,7 @@ export async function startGrokCliDeviceLogin(options: LoginDeps): Promise<GrokC
   const result = await postForm(options.fetch, GROK_CLI_DEVICE_CODE_URL, {
     client_id: GROK_CLI_CLIENT_ID,
     scope: GROK_CLI_SCOPE,
-  }, options.signal);
+  }, options.signal, options.proxyUrl);
   if (!result.json || result.status < 200 || result.status >= 300) {
     throw new GrokCliOAuthError(
       "GROK_CLI_DEVICE_FAILED",
@@ -227,7 +430,7 @@ export async function pollGrokCliDeviceLogin(options: LoginDeps): Promise<GrokCl
     grant_type: GROK_CLI_DEVICE_GRANT,
     client_id: GROK_CLI_CLIENT_ID,
     device_code: pending.deviceCode,
-  }, options.signal);
+  }, options.signal, options.proxyUrl);
   const errorCode = typeof result.json?.error === "string" ? result.json.error : "";
   if (errorCode === "authorization_pending") {
     return { status: "authorization_pending", intervalSeconds: pending.intervalSeconds };
@@ -389,7 +592,7 @@ async function refreshOnce(stored: StoredOAuth, options: LoginDeps): Promise<Sto
       grant_type: "refresh_token",
       client_id: GROK_CLI_CLIENT_ID,
       refresh_token: stored.refreshToken,
-    }, options.signal);
+    }, options.signal, options.proxyUrl);
   } catch (error) {
     if (error instanceof GrokCliOAuthError) throw error;
     throw new GrokCliOAuthError("GROK_CLI_REFRESH_FAILED", `刷新登录失败：${redact(String(error), [stored.refreshToken, stored.accessToken])}`, true);
@@ -420,6 +623,7 @@ async function postForm(
   url: string,
   fields: Record<string, string>,
   signal?: AbortSignal,
+  proxyUrl?: string | null,
 ): Promise<FormResult> {
   const response = await grokCliFetch(fetchImpl, url, {
     method: "POST",
@@ -429,7 +633,7 @@ async function postForm(
     },
     body: new URLSearchParams(fields),
     signal,
-  });
+  }, { proxyUrl });
   const text = await response.text();
   return { status: response.status, text, json: parseObject(text) };
 }

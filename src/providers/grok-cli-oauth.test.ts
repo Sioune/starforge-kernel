@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { ProxyAgent, fetch as undiciFetch } from "undici";
 import { runGrokCliLogin } from "../cli/grok-cli-login.ts";
 import {
   GROK_CLI_CLIENT_ID,
@@ -10,19 +11,36 @@ import {
   GROK_CLI_DEVICE_GRANT,
   GROK_CLI_SCOPE,
   GROK_CLI_TOKEN_URL,
+  GrokCliOAuthError,
   assertGrokCliLocalPeer,
   assertGrokTokenDestination,
+  closeGrokCliProxyAgent,
+  formatErrorCauseChain,
   grokCliCredentialProblem,
   grokCliFetch,
+  grokCliHttpFetch,
+  grokCliProxyUrl,
   handleGrokCliLoginStart,
+  isTransientGrokCliNetworkError,
   pollGrokCliDeviceLogin,
   resolveGrokCliAccessToken,
+  resolveGrokCliProxyUrl,
   startGrokCliDeviceLogin,
 } from "./grok-cli-oauth.ts";
 
 const root = mkdtempSync(join(tmpdir(), "starforge-grok-cli-oauth-"));
 let storeCounter = 0;
-after(() => rmSync(root, { recursive: true, force: true }));
+after(async () => {
+  await closeGrokCliProxyAgent();
+  rmSync(root, { recursive: true, force: true });
+});
+
+function proxyAgentUri(agent: object): string | undefined {
+  const symbol = Object.getOwnPropertySymbols(agent).find((item) => item.description === "proxy agent options");
+  if (!symbol) return undefined;
+  const value = Reflect.get(agent, symbol) as { uri?: string } | undefined;
+  return value?.uri;
+}
 
 function storeDir(): string {
   storeCounter += 1;
@@ -299,4 +317,176 @@ test("登录接口拒绝非本机访问，成功响应也不含 device_code", as
   assert.equal(JSON.stringify(started.body).includes(DEVICE_CODE), false);
   const login = (started.body.login ?? {}) as { userCode?: string };
   assert.equal(login.userCode, "ABCD-EFGH");
+});
+
+test("代理环境变量优先 HTTPS_PROXY，也接受 HTTP_PROXY 与小写名称", () => {
+  const env = (values: Record<string, string>) => values as NodeJS.ProcessEnv;
+  assert.equal(grokCliProxyUrl(env({})), undefined);
+  assert.equal(grokCliProxyUrl(env({ HTTPS_PROXY: " http://127.0.0.1:7890 " })), "http://127.0.0.1:7890/");
+  assert.equal(grokCliProxyUrl(env({ HTTP_PROXY: "http://127.0.0.1:7890" })), "http://127.0.0.1:7890/");
+  assert.equal(grokCliProxyUrl(env({ https_proxy: "http://127.0.0.1:7897" })), "http://127.0.0.1:7897/");
+  assert.equal(grokCliProxyUrl(env({ http_proxy: "http://127.0.0.1:7898" })), "http://127.0.0.1:7898/");
+  assert.equal(
+    grokCliProxyUrl(env({ HTTPS_PROXY: "http://127.0.0.1:7890", HTTP_PROXY: "http://127.0.0.1:1" })),
+    "http://127.0.0.1:7890/",
+  );
+  assert.equal(
+    grokCliProxyUrl(env({ https_proxy: "http://127.0.0.1:7897", HTTP_PROXY: "http://127.0.0.1:1" })),
+    "http://127.0.0.1:7897/",
+  );
+  assert.equal(resolveGrokCliProxyUrl(null, env({ HTTPS_PROXY: "http://127.0.0.1:7890" })), undefined);
+  assert.equal(
+    resolveGrokCliProxyUrl("http://10.0.0.8:8888", env({ HTTPS_PROXY: "http://127.0.0.1:7890" })),
+    "http://10.0.0.8:8888/",
+  );
+  assert.throws(() => grokCliProxyUrl(env({ HTTPS_PROXY: "socks5://127.0.0.1:7890" })), /http 或 https/);
+  assert.throws(() => grokCliProxyUrl(env({ HTTP_PROXY: "not a url" })), /不是合法/);
+});
+
+test("有代理时 OAuth 请求带 ProxyAgent，瞬时网络错误重试三次，其它错误不重试", async () => {
+  const dir = storeDir();
+  let calls = 0;
+  let seenUrl = "";
+  let dispatcher: unknown;
+  const cause = Object.assign(new Error("Connect Timeout Error"), {
+    name: "ConnectTimeoutError",
+    code: "UND_ERR_CONNECT_TIMEOUT",
+  });
+  const login = await startGrokCliDeviceLogin({
+    storeDir: dir,
+    proxyUrl: "http://127.0.0.1:7890",
+    fetch: async (url, init) => {
+      calls += 1;
+      seenUrl = String(url);
+      dispatcher = (init as { dispatcher?: unknown } | undefined)?.dispatcher;
+      if (calls < 3) throw Object.assign(new TypeError("fetch failed"), { cause });
+      return jsonResponse(devicePayload());
+    },
+  });
+  assert.equal(calls, 3);
+  assert.equal(seenUrl, GROK_CLI_DEVICE_CODE_URL);
+  assert.equal(login.userCode, "ABCD-EFGH");
+  assert.ok(dispatcher instanceof ProxyAgent);
+  assert.equal(proxyAgentUri(dispatcher), "http://127.0.0.1:7890/");
+
+  let directCalls = 0;
+  let directDispatcher = "unset" as unknown;
+  await grokCliFetch(async (_url, init) => {
+    directCalls += 1;
+    directDispatcher = (init as { dispatcher?: unknown } | undefined)?.dispatcher;
+    return jsonResponse({ ok: true });
+  }, GROK_CLI_TOKEN_URL, { method: "POST" }, { proxyUrl: null });
+  assert.equal(directCalls, 1);
+  assert.equal(directDispatcher, undefined);
+
+  let plainCalls = 0;
+  await assert.rejects(() => grokCliFetch(async () => {
+    plainCalls += 1;
+    throw new Error("解析失败");
+  }, GROK_CLI_DEVICE_CODE_URL, {}, { proxyUrl: null }), /解析失败/);
+  assert.equal(plainCalls, 1);
+
+  let abortCalls = 0;
+  await assert.rejects(() => grokCliFetch(async () => {
+    abortCalls += 1;
+    throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" });
+  }, GROK_CLI_DEVICE_CODE_URL, {}, { proxyUrl: null }), /aborted/);
+  assert.equal(abortCalls, 1);
+
+  let statusCalls = 0;
+  const failed = await grokCliFetch(async () => {
+    statusCalls += 1;
+    return jsonResponse({ error: "upstream" }, 500);
+  }, GROK_CLI_TOKEN_URL, {}, { proxyUrl: null });
+  assert.equal(failed.status, 500);
+  assert.equal(statusCalls, 1);
+
+  let blocked = 0;
+  await assert.rejects(() => startGrokCliDeviceLogin({
+    storeDir: storeDir(),
+    proxyUrl: "socks5://127.0.0.1:7891",
+    fetch: async () => {
+      blocked += 1;
+      return jsonResponse(devicePayload());
+    },
+  }), /http 或 https/);
+  assert.equal(blocked, 0);
+});
+
+test("全局 fetch 加代理时会连到代理端口，失败原因链含 ECONNREFUSED", async () => {
+  await assert.rejects(
+    () => grokCliFetch(globalThis.fetch, GROK_CLI_DEVICE_CODE_URL, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: "client_id=test",
+      signal: AbortSignal.timeout(3000),
+    }, { proxyUrl: "http://127.0.0.1:1" }),
+    (error: unknown) => {
+      const text = formatErrorCauseChain(error);
+      assert.match(text, /fetch failed/);
+      assert.match(text, /ECONNREFUSED/);
+      assert.match(text, /127\.0\.0\.1:1/);
+      return true;
+    },
+  );
+});
+
+test("全局 fetch 在设置代理时改走同一份 undici fetch", async () => {
+  const agent = new ProxyAgent("http://127.0.0.1:7890");
+  try {
+    assert.equal(grokCliHttpFetch(globalThis.fetch, agent), undiciFetch);
+    const custom: typeof fetch = async () => new Response(null, { status: 204 });
+    assert.equal(grokCliHttpFetch(custom, agent), custom);
+    assert.equal(grokCliHttpFetch(globalThis.fetch, undefined), globalThis.fetch);
+  } finally {
+    await agent.close();
+  }
+});
+
+test("瞬时网络错误识别连接失败，但不把中止当成可重试", () => {
+  const timeout = Object.assign(new Error("Connect Timeout Error"), {
+    name: "ConnectTimeoutError",
+    code: "UND_ERR_CONNECT_TIMEOUT",
+  });
+  assert.equal(isTransientGrokCliNetworkError(Object.assign(new TypeError("fetch failed"), { cause: timeout })), true);
+  assert.equal(isTransientGrokCliNetworkError(Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" })), true);
+  assert.equal(isTransientGrokCliNetworkError(new Error("connect ECONNREFUSED 127.0.0.1:7890")), true);
+  assert.equal(isTransientGrokCliNetworkError(Object.assign(new Error("The operation was aborted"), { name: "AbortError" })), false);
+  assert.equal(isTransientGrokCliNetworkError(new Error("解析失败")), false);
+  assert.equal(isTransientGrokCliNetworkError(new GrokCliOAuthError("GROK_CLI_HOST_REJECTED", "拒绝")), false);
+});
+
+test("登录失败打印完整错误原因链，没有 cause 时仍只打印消息", async () => {
+  const logs: string[] = [];
+  const cause = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:7890"), { code: "ECONNREFUSED" });
+  const code = await runGrokCliLogin(["login"], {
+    storeDir: storeDir(),
+    log: (message) => logs.push(message),
+    error: (message) => logs.push(message),
+    fetch: async () => {
+      throw Object.assign(new TypeError("fetch failed"), { cause });
+    },
+  });
+  assert.equal(code, 1);
+  const text = logs.join("\n");
+  assert.match(text, /TypeError: fetch failed/);
+  assert.match(text, /ECONNREFUSED/);
+  assert.match(text, /127\.0\.0\.1:7890/);
+  assert.equal(text.includes(DEVICE_CODE), false);
+
+  const plain = await runGrokCliLogin(["login"], {
+    storeDir: storeDir(),
+    log: (message) => logs.push(message),
+    error: (message) => logs.push(message),
+    fetch: async () => jsonResponse(devicePayload({ verification_uri: "http://auth.x.ai/device" })),
+  });
+  assert.equal(plain, 1);
+  const plainText = logs.at(-1) ?? "";
+  assert.match(plainText, /verification_uri/);
+  assert.equal(plainText.includes("GrokCliOAuthError"), false);
+  assert.equal(formatErrorCauseChain(new GrokCliOAuthError("GROK_CLI_DEVICE_FAILED", "设备码申请失败")), "设备码申请失败");
+  const nested = Object.assign(new TypeError("fetch failed"), {
+    cause: Object.assign(new Error("Connect Timeout Error"), { name: "ConnectTimeoutError", code: "UND_ERR_CONNECT_TIMEOUT" }),
+  });
+  assert.match(formatErrorCauseChain(nested), /TypeError: fetch failed\nConnectTimeoutError \[UND_ERR_CONNECT_TIMEOUT\]: Connect Timeout Error/);
 });
