@@ -46,6 +46,28 @@ npm run grok:login poll      # 只轮询一次已经开始的登录
 npm run grok:login logout    # 删除令牌和未完成的设备码
 ```
 
+### 本机 HTTP 代理
+
+Node 自带的 `fetch` 不读取 Windows 系统代理（WinHTTP / IE）。Clash Verge 把系统代理指到 `127.0.0.1:7890` 时，设备码登录和之后对 `cli-chat-proxy.grok.com` 的请求会失败。终端以前只显示 `TypeError: fetch failed`，连接超时或 `ECONNREFUSED` 在 `error.cause` 里。
+
+在运行登录命令和内核的同一环境里设置 HTTP 代理，例如 Clash 的本地端口：
+
+```powershell
+$env:HTTPS_PROXY = "http://127.0.0.1:7890"
+$env:HTTP_PROXY = "http://127.0.0.1:7890"
+npm run grok:login
+```
+
+```bash
+HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890 npm run grok:login
+```
+
+`HTTPS_PROXY` 优先于 `HTTP_PROXY`，小写的 `https_proxy` / `http_proxy` 同样有效。设置了其中任一变量后，这条通路的 OAuth 和 CLI 代理请求使用 undici 的 `ProxyAgent`，不要求先打开 `NODE_USE_ENV_PROXY`。`npm run grok:login` 另外带上 Node 的 `--use-env-proxy`，作为同一组环境变量的补充。直接执行 `node src/cli/grok-cli-login.ts` 时，只要上述变量已设置，`ProxyAgent` 仍会生效。代理变量和这个开关同时存在时，Node 可能多打一行 EnvHttpProxyAgent 的实验性提示；请求本身仍由 ProxyAgent 发出。
+
+登录失败时，终端会打印完整错误原因链，而不只是 `fetch failed`。瞬时网络错误会自动再试，最多 3 次。
+
+这只影响操作者自己的机器。不要把个人代理或 `text-grok-cli` 当成多租户 SaaS 的默认出站方式；客户流量继续走 `text-grok` 与 `XAI_API_KEY`。
+
 内核 API 也提供同等能力，且只接受本机回环访问；带 `Forwarded` 或非回环 `X-Forwarded-For` 的请求会被拒绝：
 
 | 方法 | 路径 | 作用 |

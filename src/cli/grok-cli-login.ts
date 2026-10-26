@@ -1,7 +1,9 @@
 import { realpathSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  closeGrokCliProxyAgent,
   defaultGrokCliStoreDir,
+  formatErrorCauseChain,
   grokCliLoginStatus,
   logoutGrokCli,
   pollGrokCliDeviceLogin,
@@ -21,7 +23,10 @@ const HELP = `个人本机 Grok CLI 订阅登录（实验，非官方 API 密钥
 令牌写入 $KERNEL_DATA_DIR/grok-cli/oauth.json（未设置时为 data/grok-cli/oauth.json）。
 终端、日志和供应商组合配置都不会打印访问令牌或刷新令牌。
 登录成功后，在「供应商组合」里启用「Grok CLI · 个人订阅（实验）」（text-grok-cli）。
-多租户客户请使用官方 text-grok / XAI_API_KEY，不要启用这条通路。`;
+多租户客户请使用官方 text-grok / XAI_API_KEY，不要启用这条通路。
+
+本机 HTTP 代理（例如 Clash 的 http://127.0.0.1:7890）请设置 HTTPS_PROXY 和 HTTP_PROXY。
+设置后 OAuth 与 CLI 代理请求会使用 ProxyAgent，不必再单独打开 NODE_USE_ENV_PROXY。`;
 
 export type GrokCliLoginIo = {
   log: (message: string) => void;
@@ -76,7 +81,7 @@ export async function runGrokCliLogin(argv: string[], io: GrokCliLoginIo): Promi
     io.error("设备码已过期。请重新运行 npm run grok:login");
     return 1;
   } catch (error) {
-    io.error(error instanceof Error ? error.message : String(error));
+    io.error(formatErrorCauseChain(error));
     return 1;
   }
 }
@@ -136,6 +141,18 @@ function invokedDirectly(): boolean {
 }
 
 if (invokedDirectly()) {
+  // 用 exitCode 而不是 process.exit。Windows 上代理套接字还在关闭时，直接 exit 会触发 libuv UV_HANDLE_CLOSING。
   runGrokCliLogin(process.argv.slice(2), { log: (message) => console.log(message), error: (message) => console.error(message) })
-    .then((code) => process.exit(code));
+    .then((code) => {
+      process.exitCode = code;
+    })
+    .catch((error: unknown) => {
+      console.error(formatErrorCauseChain(error));
+      process.exitCode = 1;
+    })
+    .finally(() => {
+      closeGrokCliProxyAgent().catch((error: unknown) => {
+        console.error(formatErrorCauseChain(error));
+      });
+    });
 }

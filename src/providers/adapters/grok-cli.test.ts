@@ -4,12 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import type { AdapterContext, ProviderProfile } from "../types.ts";
-import { GROK_CLI_SCOPE, GROK_CLI_TOKEN_URL } from "../grok-cli-oauth.ts";
+import { GROK_CLI_SCOPE, GROK_CLI_TOKEN_URL, closeGrokCliProxyAgent } from "../grok-cli-oauth.ts";
 import { grokCliAdapter } from "./grok-cli.ts";
 
 const directory = mkdtempSync(join(tmpdir(), "starforge-grok-cli-"));
 process.env.KERNEL_DATA_DIR = directory;
 after(async () => {
+  await closeGrokCliProxyAgent();
   const { db } = await import("../../db.ts");
   db.close();
   rmSync(directory, { recursive: true, force: true });
@@ -279,12 +280,18 @@ test("截断、空正文、非法 JSON、HTTP 与网络错误沿用文本适配�
   assert.equal(aborted.ok, false);
   if (!aborted.ok) assert.equal(aborted.error.code, "REQUEST_TIMEOUT");
 
+  const cause = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:7890"), { code: "ECONNREFUSED" });
   const offline = await grokCliAdapter.run!(
-    context(new Error("connect ECONNREFUSED")),
+    context(Object.assign(new TypeError("fetch failed"), { cause })),
     { prompt: "审片" },
   );
   assert.equal(offline.ok, false);
-  if (!offline.ok) assert.equal(offline.error.code, "NETWORK_ERROR");
+  if (!offline.ok) {
+    assert.equal(offline.error.code, "NETWORK_ERROR");
+    assert.match(offline.error.message, /TypeError: fetch failed/);
+    assert.match(offline.error.message, /ECONNREFUSED/);
+    assert.match(offline.error.message, /127\.0\.0\.1:7890/);
+  }
 });
 
 test("未登录不能通过校验；登录后不需要 XAI_API_KEY", async () => {

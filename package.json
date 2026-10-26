@@ -16,7 +16,7 @@
     "typecheck": "tsc --noEmit",
     "build:web": "vite build",
     "profiles": "node src/cli/profiles.ts",
-    "grok:login": "node src/cli/grok-cli-login.ts",
+    "grok:login": "node --use-env-proxy src/cli/grok-cli-login.ts",
     "tunnel": "node scripts/tunnel.mjs",
     "seed:assets": "node scripts/seed-assets.mjs",
     "rename:shot-images": "node scripts/rename-shot-images.ts",
@@ -32,7 +32,8 @@
   "dependencies": {
     "@hono/node-server": "^1.14.0",
     "@openai/codex-sdk": "^0.154.0",
-    "hono": "^4.6.0"
+    "hono": "^4.6.0",
+    "undici": "^7.21.0"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

@@ -11,6 +11,7 @@ import {
   GROK_CLI_DEFAULT_CLIENT_VERSION,
   GrokCliOAuthError,
   assertGrokTokenDestination,
+  formatErrorCauseChain,
   grokCliCredentialProblem,
   grokCliFetch,
   grokCliIdentityHeaders,
@@ -214,7 +215,7 @@ function fromTransportError(error: unknown): AdapterFail {
       },
     };
   }
-  return { ok: false, error: { code: "NETWORK_ERROR", message: String(error), retryable: true } };
+  return { ok: false, error: { code: "NETWORK_ERROR", message: formatErrorCauseChain(error).slice(0, 600), retryable: true } };
 }
 
 function fromOAuthError(error: unknown): AdapterFail {
