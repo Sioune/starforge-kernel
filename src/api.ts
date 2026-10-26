@@ -159,6 +159,13 @@ import { buildShotMediaPath } from "./assets/shot-media-naming.ts";
 import { getManualVideoEdit, listManualVideoEdits, ManualVideoEditError, queueManualVideoEdit } from "./shots/manual-video-edit.ts";
 import { adapterConfigFields, getAdapter, listAdapters, validateProfile } from "./providers/adapters/index.ts";
 import {
+  handleGrokCliLoginPoll,
+  handleGrokCliLoginStart,
+  handleGrokCliLoginStatus,
+  handleGrokCliLogout,
+  readRequestPeerAddress,
+} from "./providers/grok-cli-oauth.ts";
+import {
   collectJimengBrowserResult,
   collectJimengBrowserResultFile,
   cancelJimengBrowserTask,
@@ -609,6 +616,42 @@ api.post("/profiles/test-connection", async (c) => {
     clearTimeout(timer);
   }
 });
+
+/**
+ * 个人本机 Grok CLI 设备码登录。
+ * 不返回 device_code、访问令牌或刷新令牌。非回环与代理请求会被拒绝。
+ * 官方 API 密钥通路仍走 /profiles 上的 secretRef，与这里无关。
+ */
+function grokCliLoginDeps(c: Context) {
+  return {
+    fetch,
+    signal: c.req.raw.signal,
+    peerAddress: readRequestPeerAddress(c.env),
+    forwardedFor: c.req.header("x-forwarded-for"),
+    forwarded: c.req.header("forwarded"),
+  };
+}
+
+api.get("/profiles/grok-cli-login", (c) => {
+  const result = handleGrokCliLoginStatus(grokCliLoginDeps(c));
+  return Response.json(result.body, { status: result.status });
+});
+
+api.post("/profiles/grok-cli-login/start", async (c) => {
+  const result = await handleGrokCliLoginStart(grokCliLoginDeps(c));
+  return Response.json(result.body, { status: result.status });
+});
+
+api.post("/profiles/grok-cli-login/poll", async (c) => {
+  const result = await handleGrokCliLoginPoll(grokCliLoginDeps(c));
+  return Response.json(result.body, { status: result.status });
+});
+
+api.delete("/profiles/grok-cli-login", (c) => {
+  const result = handleGrokCliLogout(grokCliLoginDeps(c));
+  return Response.json(result.body, { status: result.status });
+});
+
 /** 界面里填写密钥：只进本地库，接口永不回传原值 */
 api.put("/profiles/:id/secret", async (c) => {
   const id = c.req.param("id");

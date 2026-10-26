@@ -16,6 +16,7 @@
     "typecheck": "tsc --noEmit",
     "build:web": "vite build",
     "profiles": "node src/cli/profiles.ts",
+    "grok:login": "node src/cli/grok-cli-login.ts",
     "tunnel": "node scripts/tunnel.mjs",
     "seed:assets": "node scripts/seed-assets.mjs",
     "rename:shot-images": "node scripts/rename-shot-images.ts",

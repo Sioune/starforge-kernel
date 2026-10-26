@@ -71,6 +71,36 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
     // 这是本地估算，不含输入 token，也不代替 xAI 账单。
     pricing: { unit: "1k-token", microsPerUnit: 6000, currency: "USD" },
   },
+  // 个人本机实验通路：SuperGrok / X Premium+ 的非官方 CLI 代理。
+  // 默认停用，优先级低于官方 text-grok。不使用 XAI_API_KEY，凭据在本机 OAuth 令牌库。
+  // 多租户客户不要启用。说明见 docs/GROK_CLI_PATHWAY.md。
+  {
+    id: "text-grok-cli",
+    label: "Grok CLI · 个人订阅（实验）",
+    capability: "text",
+    adapter: "grok-cli",
+    enabled: false,
+    priority: 50,
+    config: {
+      baseUrl: "https://cli-chat-proxy.grok.com/v1",
+      model: "grok-4.7",
+      responsesPath: "/responses",
+      modelsPath: "/models",
+      clientVersion: "1.0.46",
+      temperature: 0.7,
+      maxTokens: 32768,
+      timeoutMs: 1_200_000,
+      systemPrompt: "你是漫剧分镜师。用简洁中文描述画面、镜头运动与光线，不要解释过程。",
+    },
+    transfer: {
+      dataClasses: ["prompt"],
+      payloadShape: "json-inline",
+      retention: { storesInput: false, trainsOnInput: false },
+      note: "个人本机实验：经非官方 Grok CLI 代理外发文本提示词。默认停用。不供多租户客户使用。",
+    },
+    features: { languages: ["zh-CN", "en"], streaming: false, personalLocalOnly: true, experimental: true },
+    pricing: { unit: "request", microsPerUnit: 0, currency: "USD" },
+  },
   {
     id: "text-local",
     label: "本地占位 · 文本",

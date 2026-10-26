@@ -1,0 +1,302 @@
+import assert from "node:assert/strict";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { runGrokCliLogin } from "../cli/grok-cli-login.ts";
+import {
+  GROK_CLI_CLIENT_ID,
+  GROK_CLI_DEVICE_CODE_URL,
+  GROK_CLI_DEVICE_GRANT,
+  GROK_CLI_SCOPE,
+  GROK_CLI_TOKEN_URL,
+  assertGrokCliLocalPeer,
+  assertGrokTokenDestination,
+  grokCliCredentialProblem,
+  grokCliFetch,
+  handleGrokCliLoginStart,
+  pollGrokCliDeviceLogin,
+  resolveGrokCliAccessToken,
+  startGrokCliDeviceLogin,
+} from "./grok-cli-oauth.ts";
+
+const root = mkdtempSync(join(tmpdir(), "starforge-grok-cli-oauth-"));
+let storeCounter = 0;
+after(() => rmSync(root, { recursive: true, force: true }));
+
+function storeDir(): string {
+  storeCounter += 1;
+  return join(root, `store-${storeCounter}`);
+}
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+}
+
+const DEVICE_CODE = "device-code-secret";
+const ACCESS_TOKEN = "access-token-secret";
+const REFRESH_TOKEN = "refresh-token-secret";
+
+function devicePayload(overrides: Record<string, unknown> = {}) {
+  return {
+    device_code: DEVICE_CODE,
+    user_code: "ABCD-EFGH",
+    verification_uri: "https://auth.x.ai/oauth2/device",
+    verification_uri_complete: "https://auth.x.ai/oauth2/device?user_code=ABCD-EFGH",
+    expires_in: 600,
+    interval: 5,
+    ...overrides,
+  };
+}
+
+function tokenPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    access_token: ACCESS_TOKEN,
+    refresh_token: REFRESH_TOKEN,
+    expires_in: 3600,
+    token_type: "Bearer",
+    scope: GROK_CLI_SCOPE,
+    ...overrides,
+  };
+}
+
+test("令牌只允许发往 https 的 x.ai / grok.com 主机", () => {
+  assert.equal(assertGrokTokenDestination("https://auth.x.ai/oauth2/token").hostname, "auth.x.ai");
+  assert.equal(assertGrokTokenDestination("https://cli-chat-proxy.grok.com/v1/responses").hostname, "cli-chat-proxy.grok.com");
+  for (const url of [
+    "http://cli-chat-proxy.grok.com/v1/responses",
+    "https://cli-chat-proxy.grok.com.evil.example/v1/responses",
+    "https://user:token@cli-chat-proxy.grok.com/v1/responses",
+    "https://example.com/v1/responses",
+    "not-a-url",
+  ]) {
+    assert.throws(() => assertGrokTokenDestination(url), /GROK_CLI_HOST_REJECTED|OAuth 令牌|无法解析|用户信息/);
+  }
+});
+
+test("设备码申请只打 auth.x.ai，公开结果不含 device_code，文件权限仅本人可读", async () => {
+  const dir = storeDir();
+  let captured: { url: string; init: RequestInit } | undefined;
+  const login = await startGrokCliDeviceLogin({
+    storeDir: dir,
+    fetch: async (url, init) => {
+      captured = { url: String(url), init: init ?? {} };
+      return jsonResponse(devicePayload());
+    },
+  });
+  assert.equal(captured?.url, GROK_CLI_DEVICE_CODE_URL);
+  assert.equal(captured?.init.redirect, "manual");
+  const fields = new URLSearchParams(String(captured?.init.body));
+  assert.equal(fields.get("client_id"), GROK_CLI_CLIENT_ID);
+  assert.equal(fields.get("scope"), GROK_CLI_SCOPE);
+  assert.match(GROK_CLI_SCOPE, /conversations:read/);
+  assert.match(GROK_CLI_SCOPE, /conversations:write/);
+  assert.equal((captured?.init.headers as Record<string, string>)["content-type"], "application/x-www-form-urlencoded");
+  assert.equal(login.userCode, "ABCD-EFGH");
+  assert.equal(JSON.stringify(login).includes(DEVICE_CODE), false);
+  const pending = readFileSync(join(dir, "pending-device.json"), "utf8");
+  assert.match(pending, new RegExp(DEVICE_CODE));
+  assert.equal(statSync(join(dir, "pending-device.json")).mode & 0o777, 0o600);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+});
+
+test("轮询成功后写入刷新令牌，并在过期前自动刷新；失败状态不外泄设备码", async () => {
+  const dir = storeDir();
+  const calls: { url: string; body: string }[] = [];
+  const fetchImpl: typeof fetch = async (url, init) => {
+    calls.push({ url: String(url), body: String(init?.body ?? "") });
+    if (String(url) === GROK_CLI_DEVICE_CODE_URL) return jsonResponse(devicePayload());
+    const fields = new URLSearchParams(String(init?.body ?? ""));
+    if (fields.get("grant_type") === "refresh_token") {
+      assert.equal(String(url), GROK_CLI_TOKEN_URL);
+      assert.equal(fields.get("refresh_token"), REFRESH_TOKEN);
+      assert.equal(fields.get("client_id"), GROK_CLI_CLIENT_ID);
+      return jsonResponse(tokenPayload({ access_token: "access-token-rotated", refresh_token: "" }));
+    }
+    if (calls.filter((call) => call.url === GROK_CLI_TOKEN_URL).length === 1) {
+      return jsonResponse({ error: "authorization_pending" }, 400);
+    }
+    return jsonResponse(tokenPayload());
+  };
+  await startGrokCliDeviceLogin({ storeDir: dir, fetch: fetchImpl });
+  const pending = await pollGrokCliDeviceLogin({ storeDir: dir, fetch: fetchImpl });
+  assert.equal(pending.status, "authorization_pending");
+  assert.equal(JSON.stringify(pending).includes(DEVICE_CODE), false);
+  const authorized = await pollGrokCliDeviceLogin({ storeDir: dir, fetch: fetchImpl });
+  assert.equal(authorized.status, "authorized");
+  assert.equal(JSON.stringify(authorized).includes(ACCESS_TOKEN), false);
+  assert.equal(JSON.stringify(authorized).includes(REFRESH_TOKEN), false);
+  const saved = JSON.parse(readFileSync(join(dir, "oauth.json"), "utf8")) as { accessToken: string; refreshToken: string };
+  assert.equal(saved.accessToken, ACCESS_TOKEN);
+  assert.equal(saved.refreshToken, REFRESH_TOKEN);
+  assert.equal(statSync(join(dir, "oauth.json")).mode & 0o777, 0o600);
+  assert.equal(grokCliCredentialProblem(dir), null);
+
+  const fresh = await resolveGrokCliAccessToken({ storeDir: dir, fetch: fetchImpl });
+  assert.equal(fresh, ACCESS_TOKEN);
+  const rotated = await resolveGrokCliAccessToken({
+    storeDir: dir,
+    fetch: fetchImpl,
+    force: true,
+  });
+  assert.equal(rotated, "access-token-rotated");
+  const rewritten = JSON.parse(readFileSync(join(dir, "oauth.json"), "utf8")) as { refreshToken: string };
+  assert.equal(rewritten.refreshToken, REFRESH_TOKEN);
+  const tokenCalls = calls.filter((call) => call.url === GROK_CLI_TOKEN_URL);
+  assert.equal(new URLSearchParams(tokenCalls[0]?.body ?? "").get("grant_type"), GROK_CLI_DEVICE_GRANT);
+  assert.equal(new URLSearchParams(tokenCalls.at(-1)?.body ?? "").get("grant_type"), "refresh_token");
+});
+
+test("拒绝、过期和减速都按设备码协议处理，坏验证地址不会落盘", async () => {
+  const deniedDir = storeDir();
+  await startGrokCliDeviceLogin({
+    storeDir: deniedDir,
+    fetch: async () => jsonResponse(devicePayload()),
+  });
+  const denied = await pollGrokCliDeviceLogin({
+    storeDir: deniedDir,
+    fetch: async () => jsonResponse({ error: "access_denied" }, 400),
+  });
+  assert.equal(denied.status, "access_denied");
+  assert.equal(grokCliCredentialProblem(deniedDir)?.includes("尚未登录"), true);
+
+  const slowDir = storeDir();
+  await startGrokCliDeviceLogin({
+    storeDir: slowDir,
+    fetch: async () => jsonResponse(devicePayload({ interval: 5 })),
+  });
+  const slowed = await pollGrokCliDeviceLogin({
+    storeDir: slowDir,
+    fetch: async () => jsonResponse({ error: "slow_down", error_description: DEVICE_CODE }, 400),
+  });
+  assert.deepEqual(slowed, { status: "slow_down", intervalSeconds: 10 });
+  assert.equal(JSON.stringify(slowed).includes(DEVICE_CODE), false);
+
+  const expiredDir = storeDir();
+  await startGrokCliDeviceLogin({
+    storeDir: expiredDir,
+    now: () => 1_000,
+    fetch: async () => jsonResponse(devicePayload({ expires_in: 1 })),
+  });
+  let polled = false;
+  const expired = await pollGrokCliDeviceLogin({
+    storeDir: expiredDir,
+    now: () => 5_000,
+    fetch: async () => {
+      polled = true;
+      return jsonResponse({});
+    },
+  });
+  assert.equal(expired.status, "expired_token");
+  assert.equal(polled, false);
+
+  const badDir = storeDir();
+  await assert.rejects(
+    () => startGrokCliDeviceLogin({
+      storeDir: badDir,
+      fetch: async () => jsonResponse(devicePayload({ verification_uri: "http://auth.x.ai/device" })),
+    }),
+    /verification_uri/,
+  );
+  assert.equal(grokCliCredentialProblem(badDir)?.includes("尚未登录"), true);
+});
+
+test("过宽权限的令牌文件会被拒绝，重定向不会被跟随", async () => {
+  const dir = storeDir();
+  mkdirSync(dir, { recursive: true });
+  const tokenPath = join(dir, "oauth.json");
+  writeFileSync(tokenPath, JSON.stringify({
+    version: 1,
+    accessToken: ACCESS_TOKEN,
+    refreshToken: REFRESH_TOKEN,
+    expiresAt: Date.now() + 60_000,
+    tokenType: "Bearer",
+    scope: GROK_CLI_SCOPE,
+    obtainedAt: "",
+    updatedAt: "",
+  }), { mode: 0o644 });
+  chmodSync(tokenPath, 0o644);
+  assert.match(grokCliCredentialProblem(dir) ?? "", /权限过宽/);
+
+  let calls = 0;
+  const response = await grokCliFetch(async () => {
+    calls += 1;
+    return new Response(null, { status: 302, headers: { location: "https://example.com/steal" } });
+  }, "https://cli-chat-proxy.grok.com/v1/responses", { method: "POST" });
+  assert.equal(response.status, 302);
+  assert.equal(calls, 1);
+  await assert.rejects(
+    () => grokCliFetch(async () => {
+      throw new Error("should not fetch");
+    }, "https://example.com/v1/responses"),
+    /example\.com/,
+  );
+});
+
+test("登录命令打印验证地址和用户码，不打印令牌", async () => {
+  const dir = storeDir();
+  let polls = 0;
+  const logs: string[] = [];
+  let now = 1_000_000;
+  const code = await runGrokCliLogin(["login"], {
+    storeDir: dir,
+    log: (message) => logs.push(message),
+    error: (message) => logs.push(message),
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    fetch: async (url) => {
+      if (String(url) === GROK_CLI_DEVICE_CODE_URL) return jsonResponse(devicePayload({ expires_in: 30 }));
+      polls += 1;
+      if (polls === 1) return jsonResponse({ error: "authorization_pending" }, 400);
+      return jsonResponse(tokenPayload());
+    },
+  });
+  assert.equal(code, 0);
+  const text = logs.join("\n");
+  assert.match(text, /https:\/\/auth\.x\.ai\/oauth2\/device\?user_code=ABCD-EFGH/);
+  assert.match(text, /用户码：ABCD-EFGH/);
+  assert.equal(text.includes(DEVICE_CODE), false);
+  assert.equal(text.includes(ACCESS_TOKEN), false);
+  assert.equal(text.includes(REFRESH_TOKEN), false);
+  const status = await runGrokCliLogin(["status"], {
+    storeDir: dir,
+    log: (message) => logs.push(message),
+    error: (message) => logs.push(message),
+  });
+  assert.equal(status, 0);
+  assert.equal(logs.join("\n").includes(ACCESS_TOKEN), false);
+  assert.equal(await runGrokCliLogin(["logout"], {
+    storeDir: dir,
+    log: () => {},
+    error: () => {},
+  }), 0);
+  assert.match(grokCliCredentialProblem(dir) ?? "", /尚未登录/);
+});
+
+test("登录接口拒绝非本机访问，成功响应也不含 device_code", async () => {
+  assert.throws(() => assertGrokCliLocalPeer("203.0.113.8"), /GROK_CLI_LOCAL_ONLY|回环/);
+  assert.throws(() => assertGrokCliLocalPeer("127.0.0.1", "198.51.100.4"), /反向代理/);
+  assert.doesNotThrow(() => assertGrokCliLocalPeer(undefined, undefined, undefined));
+  assert.doesNotThrow(() => assertGrokCliLocalPeer("::ffff:127.0.0.1"));
+
+  const dir = storeDir();
+  const denied = await handleGrokCliLoginStart({
+    storeDir: dir,
+    peerAddress: "203.0.113.8",
+    fetch: async () => {
+      throw new Error("should not fetch");
+    },
+  });
+  assert.equal(denied.status, 403);
+  const started = await handleGrokCliLoginStart({
+    storeDir: dir,
+    peerAddress: "127.0.0.1",
+    fetch: async () => jsonResponse(devicePayload()),
+  });
+  assert.equal(started.status, 200);
+  assert.equal(JSON.stringify(started.body).includes(DEVICE_CODE), false);
+  const login = (started.body.login ?? {}) as { userCode?: string };
+  assert.equal(login.userCode, "ABCD-EFGH");
+});

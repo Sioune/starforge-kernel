@@ -9,7 +9,7 @@ export function manualMutationTarget(method: string, path: string, body: Record<
   const parts = path.replace(/^\/api(?=\/)/u, "").split("/").filter(Boolean);
   const [domain, id, action] = parts;
   if (parts.at(-1) === "preview" || domain === "distribution" || domain === "diagnostics") return;
-  if (domain === "profiles" && id === "test-connection") return;
+  if (domain === "profiles" && (id === "test-connection" || id === "grok-cli-login")) return;
   if (domain === "reference-host" && id === "probe") return;
   if (domain === "jobs" && id === "tick") return;
   if (domain === "episodes" && action === "pipeline" && ["start", "start-assembly"].includes(parts[3] ?? "")) return;
