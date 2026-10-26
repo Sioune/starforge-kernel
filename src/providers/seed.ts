@@ -39,6 +39,38 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
     features: { languages: ["zh-CN"], streaming: false },
     pricing: { unit: "1k-token", microsPerUnit: 2000, currency: "CNY" },
   },
+  // 默认停用，且优先级低于 DeepSeek(10) 与 Codex(30)。
+  // 写入后不会改变现有自动选型；启用方法见 docs/GROK_TEXT_PATHWAY.md。
+  {
+    id: "text-grok",
+    label: "Grok · grok-4.7",
+    capability: "text",
+    adapter: "grok-chat",
+    enabled: false,
+    priority: 40,
+    config: {
+      baseUrl: "https://api.x.ai/v1",
+      model: "grok-4.7",
+      chatPath: "/chat/completions",
+      modelsPath: "/models",
+      temperature: 0.7,
+      // 与 DeepSeek 文本组合对齐：推理 token 与正文共用这个预算。
+      maxTokens: 32768,
+      timeoutMs: 1_200_000,
+      systemPrompt: "你是漫剧分镜师。用简洁中文描述画面、镜头运动与光线，不要解释过程。",
+    },
+    secretRef: "XAI_API_KEY",
+    transfer: {
+      dataClasses: ["prompt"],
+      payloadShape: "json-inline",
+      retention: { storesInput: false, trainsOnInput: false },
+      note: "仅外发文本提示词，不传图、不传音频。默认停用。",
+    },
+    features: { languages: ["zh-CN", "en"], streaming: false },
+    // grok-4.7 在 200k prompt 以内的公开输出标价为 $6 / 1M tokens（2026-10 文档）。
+    // 这是本地估算，不含输入 token，也不代替 xAI 账单。
+    pricing: { unit: "1k-token", microsPerUnit: 6000, currency: "USD" },
+  },
   {
     id: "text-local",
     label: "本地占位 · 文本",

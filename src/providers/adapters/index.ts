@@ -1,5 +1,6 @@
 import type { ProviderAdapter } from "../types.ts";
 import { deepseekChatAdapter } from "./deepseek-chat.ts";
+import { grokChatAdapter } from "./grok-chat.ts";
 import { gptsApiImageAdapter } from "./gptsapi-image.ts";
 import { imageOpenAiCompatibleAdapter } from "./image-openai-compatible.ts";
 import { volcengineArkVideoAdapter } from "./volcengine-ark-video.ts";
@@ -16,6 +17,7 @@ import { viduVideoAdapter } from "./vidu-video.ts";
  */
 const adapters: ProviderAdapter[] = [
   deepseekChatAdapter,
+  grokChatAdapter,
   codexAgentAdapter,
   codexImageAgentAdapter,
   imageOpenAiCompatibleAdapter,
