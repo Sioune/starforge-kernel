@@ -4,6 +4,7 @@ import { pipelineTaskEntries, pipelineTaskPresentation } from "./pipeline-task-e
 import { pipelineAttentionNotices, readAttentionAcknowledgements, PIPELINE_ATTENTION_ACK_KEY } from "./pipeline-attention.ts";
 import {PipelineMessage} from "./pipeline-message.tsx";
 import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
+import { FloatingTaskCenter } from "./floating-task-center.tsx";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTaskSummary, type ShotNav } from "./api.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode, type AutomationMode } from "../../src/shared/automation-mode.ts";
@@ -506,7 +507,6 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
 
   useEffect(() => {
     if (activeCount > 0) {
-      setActivePanelOpen(true);
       setTaskCenterTab("active");
     } else if (completedCount > 0) {
       setTaskCenterTab("completed");
@@ -576,12 +576,14 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
           </div>
         </div>
       ))}
+      <FloatingTaskCenter attentionCount={problemCount}>
       <div className={`job-running-panel${activePanelOpen ? " is-open" : ""}`}>
         <button
           type="button"
           className="job-running-pill"
           aria-expanded={activePanelOpen}
           aria-controls="global-task-center"
+          title="单击查看记录，长按后拖动；拖到右侧边缘可收起"
           onClick={() => setActivePanelOpen((open) => !open)}
         >
           <span className={`job-running-dot${activeCount === 0 ? " is-idle" : ""}`} />
@@ -741,6 +743,7 @@ function GlobalJobNotifier({ hidden = false }: { hidden?: boolean }) {
           </div>
         )}
       </div>
+      </FloatingTaskCenter>
       {subtitleNotices.map(({ noticeId, track }) => {
         const failed = track.status === "failed";
         return (

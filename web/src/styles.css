@@ -143,6 +143,18 @@ h2 { font-size: 15px; margin: 0 0 10px; font-weight: 600; }
 .job-notifier { position: fixed; top: 18px; right: 20px; z-index: 200; width: min(470px, calc(100vw - 40px)); display: flex; flex-direction: column; gap: 10px; pointer-events: none; }
 .job-running-panel, .job-toast { pointer-events: auto; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 18px 55px rgba(0, 0, 0, .48); backdrop-filter: blur(14px); }
 .job-running-panel { overflow: hidden; background: rgba(23, 26, 33, .97); }
+.task-center-float { position: relative; width: min(470px, calc(100vw - 16px)); max-width: 100%; pointer-events: auto; }
+.task-center-float .job-running-panel { display: flex; flex-direction: column; max-height: var(--task-center-available-height, calc(100dvh - 106px)); }
+.task-center-float .job-running-pill { padding-right: 45px; touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; flex-shrink: 0; }
+.task-center-float .job-center-body { min-height: 0; overflow: auto; }
+.task-center-float.is-dragging .job-running-pill { cursor: grabbing; background: #343b43; }
+.task-center-float.is-dragging { user-select: none; filter: drop-shadow(0 0 6px rgba(242,125,75,.3)); }
+.task-center-dock { position: absolute; right: 7px; top: 8px; min-width: 28px; min-height: 28px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); font-size: 25px; line-height: 1; box-shadow: none; }
+.task-center-float.is-docked { width: 44px; max-width: 44px; }
+.task-center-restore { display: flex; flex-direction: column; align-items: center; gap: 5px; width: 44px; min-height: 76px; padding: 8px 4px; border: 1px solid #43505d; border-right: 0; border-radius: 12px 0 0 12px; background: rgba(25,31,38,.97); color: var(--text); font-size: 12px; box-shadow: 0 5px 22px #0005; }
+.task-center-restore > span:first-child { color: var(--accent); font-size: 24px; line-height: 1; }
+.task-center-dock-count { min-width: 20px; padding: 1px 4px; border-radius: 10px; background: #663b42; color: #ffb0b5; font-size: 11px; }
+.task-center-dock:focus-visible, .task-center-restore:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .job-running-pill { display: flex; width: 100%; min-height: 42px; align-items: center; gap: 8px; padding: 10px 13px; border: 0; border-radius: 0; background: rgba(30, 34, 43, .94); color: var(--text); font-size: 12.5px; text-align: left; box-shadow: none; }
 .job-running-pill:hover:not(:disabled) { border-color: transparent; background: rgba(37, 42, 52, .98); }
 .job-running-title { font-weight: 650; }

@@ -1,0 +1,41 @@
+// Real built app, disposable database, headless browser; no production or model calls.
+import assert from 'node:assert/strict';import fs from 'node:fs';import {fork} from 'node:child_process';import {tmpdir} from 'node:os';import {join,resolve} from 'node:path';import {pathToFileURL} from 'node:url';
+const root=resolve(import.meta.dirname,'..'),at=process.argv.indexOf('--out');assert(at>=0);
+const output=resolve(process.argv[at+1]);fs.mkdirSync(output,{recursive:true});
+const directory=fs.mkdtempSync(join(tmpdir(),'starforge-passive-pages-')),port=8927,origin=`http://127.0.0.1:${port}`;
+let browser,server,log='',modelWrites=[],errors=[];const results=[];
+const launch=mode=>{const child=fork(join(root,'scripts/verify-system-passive-pages.mjs'),['--child',mode,'--data',directory,'--port',String(port)],{cwd:root,execArgv:[],windowsHide:true,stdio:['ignore','pipe','pipe','ipc']});for(const stream of [child.stdout,child.stderr])stream.on('data',x=>log+=x);return child;};
+try{
+ const prepare=launch('prepare');await new Promise((ok,fail)=>{prepare.once('error',fail);prepare.once('exit',code=>code===0?ok():fail(new Error(log)));});
+ server=launch('serve');await new Promise((ok,fail)=>{const timer=setTimeout(()=>fail(new Error(log)),30000);server.once('error',fail);server.once('message',()=>{clearTimeout(timer);ok();});});
+ const {chromium}=await import(pathToFileURL(process.env.STARFORGE_TEST_PLAYWRIGHT??'C:/Users/赵元章/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright/index.mjs'));
+ browser=await chromium.launch({headless:true,executablePath:process.env.STARFORGE_TEST_CHROMIUM??'C:/Program Files/Google/Chrome/Application/chrome.exe'});
+ const context=await browser.newContext({viewport:{width:1440,height:1000}}),page=await context.newPage();
+ const guard=async p=>{p.on('pageerror',e=>errors.push(String(e)));await p.route('**/*',async route=>{const r=route.request(),url=new URL(r.url());if(url.origin!==origin||!['GET','HEAD'].includes(r.method())){modelWrites.push({url:r.url(),method:r.method()});await route.abort();}else await route.continue();});};
+ await guard(page);await page.goto(origin+'/#/profiles');const pill=page.locator('.job-running-pill'),floating=page.locator('.task-center-float');await pill.waitFor();
+ assert.equal(await pill.getAttribute('aria-expanded'),'false');await pill.click();assert.equal(await pill.getAttribute('aria-expanded'),'true');await pill.click();
+ results.push('普通单击仍可展开和折叠');
+ const before=await floating.boundingBox();const point=await page.locator('.job-running-title').boundingBox();
+ await page.mouse.move(point.x+40,point.y+10);await page.mouse.down();await page.waitForTimeout(460);await page.mouse.move(point.x-180,point.y+160,{steps:8});await page.mouse.up();
+ const moved=await floating.boundingBox();assert(moved.x<before.x-100);assert(moved.y>before.y+90);assert.equal(await pill.getAttribute('aria-expanded'),'false','drag release must not open records');
+ await page.reload();await pill.waitFor();const reloaded=await floating.boundingBox();assert(Math.abs(reloaded.x-moved.x)<2&&Math.abs(reloaded.y-moved.y)<2);results.push('长按拖动、释放不误触、刷新记住位置');
+ await page.getByRole('button',{name:'向右收起后台任务中心',exact:true}).click();const restore=page.getByRole('button',{name:'展开后台任务中心',exact:true});await restore.waitFor();
+ const tucked=await restore.boundingBox();assert(tucked.width<=48&&tucked.x+tucked.width>=1439);
+ assert.equal(await page.evaluate(({x,y})=>Boolean(document.elementFromPoint(x,y)?.closest('.task-center-float')),{x:moved.x+120,y:moved.y+20}),false);
+ await page.reload();await restore.waitFor();await page.screenshot({path:join(output,'docked.png')});await restore.click();await pill.waitFor();results.push('右侧缩入、原区域可操作、收起状态持久保存、一键恢复');
+ const edge=await page.locator('.job-running-title').boundingBox();await page.mouse.move(edge.x+40,edge.y+10);await page.mouse.down();await page.waitForTimeout(460);await page.mouse.move(1436,edge.y+10,{steps:10});await page.mouse.up();await restore.waitFor();results.push('拖到右侧边缘自动缩入');
+ await page.setViewportSize({width:390,height:640});await restore.click();await pill.waitFor();const small=await floating.boundingBox();assert(small.x>=0&&small.x+small.width<=391&&small.y>=0&&small.y<640);
+ await page.getByRole('button',{name:'向右收起后台任务中心',exact:true}).focus();await page.keyboard.press('Enter');await restore.waitFor();await restore.focus();await page.keyboard.press('Enter');await pill.waitFor();results.push('窄屏边界校正与键盘收起恢复');
+ await page.screenshot({path:join(output,'narrow.png')});
+ const touch=await browser.newContext({viewport:{width:390,height:800},hasTouch:true,isMobile:true}),mobile=await touch.newPage();await guard(mobile);await mobile.goto(origin+'/#/profiles');await mobile.locator('.job-running-pill').waitFor();
+ const title=await mobile.locator('.job-running-title').boundingBox(),first=await mobile.locator('.task-center-float').boundingBox(),cdp=await touch.newCDPSession(mobile);
+ const xy={x:title.x+30,y:title.y+10};await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[xy]});await mobile.waitForTimeout(460);await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:xy.x,y:xy.y+120}]});await cdp.send('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+ const last=await mobile.locator('.task-center-float').boundingBox();assert(last.y>first.y+80);assert.equal(await mobile.locator('.job-running-pill').getAttribute('aria-expanded'),'false');results.push('真实触摸长按拖动');
+ const cancelTitle=await mobile.locator('.job-running-title').boundingBox(),cancelPoint={x:cancelTitle.x+30,y:cancelTitle.y+10};
+ await cdp.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[cancelPoint]});await mobile.waitForTimeout(460);
+ await cdp.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:cancelPoint.x,y:cancelPoint.y+40}]});await cdp.send('Input.dispatchTouchEvent',{type:'touchCancel',touchPoints:[]});
+ const cancelled=await mobile.locator('.task-center-float').boundingBox();assert(Math.abs(cancelled.y-last.y)<2);
+ await mobile.locator('.job-running-pill').tap();assert.equal(await mobile.locator('.job-running-pill').getAttribute('aria-expanded'),'true');results.push('触摸取消恢复原位，下一次点击仍正常');
+ assert.deepEqual(modelWrites,[]);assert.deepEqual(errors,[]);
+ const result={at:new Date().toISOString(),passed:true,productionTouched:false,businessWrites:0,results};fs.writeFileSync(join(output,'result.json'),JSON.stringify(result,null,2));console.log(JSON.stringify(result));
+}finally{await browser?.close();if(server?.exitCode===null){const exited=new Promise(ok=>server.once('exit',ok));server.kill();await exited;}fs.writeFileSync(join(output,'server.log'),log);}
