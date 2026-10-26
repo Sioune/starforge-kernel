@@ -11,7 +11,7 @@ export type FeatureReceipt = { id: string; inputVersion: string; path: string; f
   /** Full current export configuration, independent of the returned 720P receipt. */
   exportVersion?: string; contentVersion?: string;
   /** Compatible download is separate from the frozen lossless production source. */
-  download?: {policy:"mp4-aac-v1";path:string;file:unknown;sourceFile:unknown} };
+  download?: {policy:"mp4-aac-v1"|"mp4-h264-aac-v2";path:string;file:unknown;sourceFile:unknown} };
 export type UpscaleReceipt = { featureId: string; path: string; file: unknown; sha256: string;
   name: string; width: number; height: number; durationMs: number; createdAt: string; hasAudio?: boolean };
 export type UpscaleState = { feature?: FeatureReceipt; upload?: UpscaleReceipt;

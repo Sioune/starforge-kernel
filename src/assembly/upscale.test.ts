@@ -194,7 +194,8 @@ test("已回传后的待超分下载独立更新配乐：旧音轨不可误下�
   assert.equal(download.status,206);assert.ok(updated.download);
   assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(updated.download.path).subarray(0,128));
   assert.equal((await probe(updated.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"aac");
-  assert.deepEqual(await packetHashes(updated.download.path),await packetHashes(updated.path));
+  assert.equal((await probe(updated.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="video").profile,"High");
+  assert.equal((await probe(updated.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="video").pix_fmt,"yuv420p");
   assert.match(download.headers.get("content-disposition")!,/attachment/);
   const repeat=await api.request(`/assemblies/${f.id}/upscale/feature/refresh`,{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({featureId:updated.id})});
   assert.equal(repeat.status,200);assert.equal((await repeat.json()).upscale.feature.id,updated.id);
@@ -279,7 +280,9 @@ test("统一待超分导出：手动和自动、已有720P回传、旧文件都�
     assert.deepEqual(Buffer.from(await download.arrayBuffer()),readFileSync(quiet.download.path).subarray(0,128));
     assert.equal((await mediaInfo(quiet.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"aac");
     assert.equal((await mediaInfo(quiet.path)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac","内部无损母版保留");
-    assert.deepEqual(await packetHashes(quiet.download.path),await packetHashes(quiet.path),"下载兼容处理不重编码画面");
+    const compatibleVideo=(await mediaInfo(quiet.download.path)).streams.find((s:{codec_type:string})=>s.codec_type==="video");
+    assert.equal(compatibleVideo.profile,"High");assert.equal(compatibleVideo.pix_fmt,"yuv420p");
+    assert.equal(compatibleVideo.width,quiet.width);assert.equal(compatibleVideo.height,quiet.height);
   }
 });
 
