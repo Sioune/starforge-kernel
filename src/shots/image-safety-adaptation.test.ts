@@ -201,7 +201,7 @@ test("原失败任务指针丢失仍接回安全拒绝；只创建文本改编�
   } finally { globalThis.fetch = originalFetch; pauseEpisodePipeline(episode.id); }
 });
 
-test("安全改编连续两轮无效后明确交人工，不能无限生图或误判关键帧完成", async () => {
+test("安全改编方案不合格时继续文本修正，不重复生图或误判关键帧完成", async () => {
   const { episode, shot } = blockFixture();
   for (let attempt = 1; attempt <= 2; attempt++) {
     for (let index = 0; index < 4 && !getEpisodePipeline(episode.id)?.activeJobId; index++) await tick();
@@ -212,16 +212,13 @@ test("安全改编连续两轮无效后明确交人工，不能无限生图或�
     await tick();
   }
   await tick();
-  const stopped = getEpisodePipeline(episode.id)!;
-  assert.equal(stopped.status, "attention", stopped.message);
-  assert.equal(stopped.error?.code, "IMAGE_SAFETY_ADAPTATION_REQUIRED");
-  assert.equal(stopped.keyframePhaseComplete, false);
-  assert.match(stopped.message, /2 次自动重规划上限/);
+  const continuing = getEpisodePipeline(episode.id)!;
+  assert.equal(continuing.status, "running", continuing.message);
+  assert.equal(continuing.keyframePhaseComplete, false);
   assert.equal(getShot(shot.id)?.prompt, shot.prompt, "无效方案不得先落库");
   assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='image'", shot.id)?.count, 1);
-  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='text'", shot.id)?.count, 2);
-  resumeEpisodePipeline(episode.id);
-  assert.equal(pipelineState(episode.id).keyframeSafetyAttempts[shot.id].attempts, 2, "恢复不能重置安全预算");
+  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='text'", shot.id)?.count, 3);
+  assert.equal(pipelineState(episode.id).keyframeSafetyAttempts[shot.id].attempts, 3, "方案次数如实累计");
   pauseEpisodePipeline(episode.id);
 });
 

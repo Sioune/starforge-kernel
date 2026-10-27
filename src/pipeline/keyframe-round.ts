@@ -1,11 +1,11 @@
 /** Paid image attempts and text planning attempts have separate ledgers. */
-import { automaticImageReplanLimit, DEFAULT_AUTOMATIC_IMAGE_LIMIT, parseAutomaticImageLimit } from "../shared/automatic-image-limit.ts";
+import { DEFAULT_AUTOMATIC_IMAGE_LIMIT, parseAutomaticImageLimit } from "../shared/automatic-image-limit.ts";
 export const KEYFRAME_ROUND_IMAGES = DEFAULT_AUTOMATIC_IMAGE_LIMIT;
 export const KEYFRAME_ROUND_REPLANS = 4;
 export type KeyframeRound = {
   id: string; startedAt: string; replanBaseline: number;
   imageLimit?: number;
-  /** Adopted legacy checkpoints retain their smaller original text budget. */
+  /** Historical metadata only; text planning no longer has an attempt limit. */
   replanLimit?: number;
   executionRetry?: { sourceAssetId: string; sourceJobId: string; auditJobId: string; reason: string };
   generations: Array<{ jobId: string; inputSignature: string; assetId?: string; qc?: "passed" | "warning" | "failed" }>;
@@ -29,13 +29,10 @@ export function keyframeImageLimit(round: KeyframeRound): number {
 }
 export function newKeyframeRound(id: string, at: string, replans: number, imageLimit = KEYFRAME_ROUND_IMAGES): KeyframeRound {
   const limit = parseAutomaticImageLimit(imageLimit) ?? KEYFRAME_ROUND_IMAGES;
-  return { id, startedAt: at, replanBaseline: replans, imageLimit: limit,
-    replanLimit: automaticImageReplanLimit(limit), generations: [] };
+  return { id, startedAt: at, replanBaseline: replans, imageLimit: limit, generations: [] };
 }
-export function canReplanKeyframe(round: KeyframeRound | undefined, lifetimeReplans: number): boolean {
-  // Legacy runs keep their original budget until an explicit human resume.
-  return round ? round.generations.length < keyframeImageLimit(round)
-    && lifetimeReplans - round.replanBaseline < (round.replanLimit ?? KEYFRAME_ROUND_REPLANS) : lifetimeReplans < 2;
+export function canReplanKeyframe(round: KeyframeRound | undefined, _lifetimeReplans: number): boolean {
+  return !round || round.generations.length < keyframeImageLimit(round);
 }
 export function recordKeyframeGeneration(round: KeyframeRound, jobId: string, inputSignature: string): KeyframeRound {
   if (round.generations.some(item => item.jobId === jobId)) return round;

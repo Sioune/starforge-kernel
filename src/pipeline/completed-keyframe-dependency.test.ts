@@ -258,7 +258,7 @@ for (const legacy of [false, true]) test(`真实前镜内容失败自动接原�
   const round = source.state.keyframeRounds[f.shots[0].id].at(-1);
   assert.equal(round.generations.length, 1); assert.equal(round.generations[0].jobId, f.imageJobId);
   assert.equal(round.generations[0].qc, "failed");
-  if (legacy) { assert.equal(round.replanBaseline, 0); assert.equal(round.replanLimit, 2); assert.equal(canReplanKeyframe(round, 2), false); }
+  if (legacy) { assert.equal(round.replanBaseline, 0); assert.equal(round.replanLimit, undefined); assert.equal(canReplanKeyframe(round, 2), true); }
   assert.equal(getEpisodePipeline(f.episode.id)?.counts.videos, 0, "retained invalid video is not counted as repaired");
   assert.equal(getEpisodePipeline(f.episode.id, true)?.counts.videos, 0);
   assert.equal(selectedAssets(f.shots[0].id, "video")?.id, f.video.id, "original file/selection remains available as fallback");

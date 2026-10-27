@@ -10,5 +10,3 @@ export function parseAutomaticImageLimit(value: unknown): number | undefined {
 export function automaticImageLimit(preferences: Record<string, string> = {}): number {
   return parseAutomaticImageLimit(preferences[AUTOMATIC_IMAGE_LIMIT_KEY]) ?? DEFAULT_AUTOMATIC_IMAGE_LIMIT;
 }
-/** Text planning stays bounded separately, with room to repair every allowed image. */
-export const automaticImageReplanLimit = (imageLimit: number) => Math.max(4, imageLimit * 2);

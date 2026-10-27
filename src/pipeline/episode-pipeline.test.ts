@@ -309,7 +309,7 @@ test("E55 旧硬门禁续跑先自动重规划四格，而非原样重复付费�
   assert.equal(childState.retryAttempts?.[`generate-keyframes:keyframe-image:${shot.id}`], undefined,
     "本镜检查点与整集汇总必须一致");
   assert.equal(childState.keyframeRemediationAttempts[shot.id].attempts, 1,
-    "图像新方案不清空外层重规划次数，不能无限重规划");
+    "图像新方案不清空外层重规划历史");
   pauseEpisodePipeline(episode.id);
 });
 
@@ -318,7 +318,7 @@ test("人物名只作玉佩归属时不补挂人物；本人另行出场时仍�
   assert.equal(hasVisibleCharacterMention("苏靖", "苏昭宁左掌握着苏靖玉佩，苏靖从门外进来。"), true);
 });
 
-test("E01 一站到底旧硬门禁续跑两次文本重规划后才暂停，且不会复用失败任务或付费生图", async () => {
+test("E01 一站到底旧硬门禁两次文本失败后仍可继续重规划，不复用失败任务或付费生图", async () => {
   const { drama, episode, shot } = fixture("E01 一站到底自动返工上限测试");
   updateDrama(drama.id, { enginePreferences: { automationMode: "codex", "kernel.engine.pipeline.text": "text-codex-local" } });
   upsertProfile({ id: "text-codex-local", label: "测试 Codex 文本", capability: "text", adapter: "codex-agent", config: {} });
@@ -347,11 +347,10 @@ test("E01 一站到底旧硬门禁续跑两次文本重规划后才暂停，且�
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   await tickEpisodePipelines("http://127.0.0.1:1");
-  const stopped = getEpisodePipeline(episode.id)!;
-  assert.equal(stopped.status, "attention");
-  assert.match(stopped.message, /2 次自动重规划上限/);
-  assert.equal(stopped.counts.keyframes, 0);
-  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='text'", shot.id)?.count, 2);
+  const continuing = getEpisodePipeline(episode.id)!;
+  assert.equal(continuing.status, "running");
+  assert.equal(continuing.counts.keyframes, 0);
+  assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='text'", shot.id)?.count, 3);
   assert.equal(get<{ count: number }>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='image'", shot.id)?.count, 0);
 });
 

@@ -47,9 +47,10 @@ test("技术质检不消耗第二张；第二张通过不是整轮失败；旧�
   round = recordKeyframeGeneration(round, "job2", "p2");
   round = recordKeyframeQc(round, "job2", "a2", "passed");
   assert.equal(keyframeRoundFailed(round), false);
-  assert.equal(canReplanKeyframe(undefined, 2), false);
+  assert.equal(canReplanKeyframe(undefined, 2), true);
   assert.equal(canReplanKeyframe(newKeyframeRound("human", "today", 2), 2), true);
-  assert.equal(canReplanKeyframe(newKeyframeRound("human", "today", 2, 2), 6), false, "文字生成无法产出合格方案时也有上限并交人工");
+  assert.equal(canReplanKeyframe(newKeyframeRound("human", "today", 2, 2), 1000000), true, "文字修正次数不阻止尚有生图预算的轮次");
+  assert.equal(canReplanKeyframe({ ...newKeyframeRound("legacy", "today", 0, 8), replanLimit: 16 }, 1000000), true, "历史文字上限不再生效");
 });
 test("默认四张、项目可设两至六张；只在全部实际质检失败且上限耗尽时结束", () => {
   assert.equal(newKeyframeRound("default", "now", 0).imageLimit, 4);

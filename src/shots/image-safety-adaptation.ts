@@ -3,7 +3,6 @@ import { fromJson, toJson } from "../db.ts";
 import { type Shot, type ShotPanel } from "../domain.ts";
 import { FIXED_KEYFRAME_PANELS } from "./keyframe-panels.ts";
 
-export const MAX_IMAGE_SAFETY_ADAPTATIONS = 2;
 export const IMAGE_SAFETY_CATEGORY = "内容安全改编";
 const VISUAL_FIELDS = ["manualPrompt", "logline", "firstFrame", "lastFrame", "beats", "performance", "camera",
   "continuity", "actionTimeline", "physicsContract", "endFrameContract"];
