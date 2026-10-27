@@ -1116,6 +1116,9 @@ test(`输出修复派发前 ${change} 不应用旧报告或产生图片`, async 
 });
 
 test("两部剧的输出修复分别携带各自错误和原归属，另一镜照常推进", async () => {
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async url=>{ assert.match(new URL(String(url)).pathname,/^\/api\/asset-items\/[^/]+\/design-brief$/u);throw new Error("fixture API unavailable"); };
+  try {
   const a = fixture("清禾", true), b = fixture("小满", true); await step();
   const firstA = checkpoint(a.episode.id), firstB = checkpoint(b.episode.id);
   finish(firstA.active_job_id, "A-bad-json"); finish(firstB.active_job_id, report(b.name, b.prompt)); await step();
@@ -1126,6 +1129,7 @@ test("两部剧的输出修复分别携带各自错误和原归属，另一镜�
   assert.ok(request.prompt.includes("A-bad-json"));
   assert.deepEqual(request.options.pipelineOwner, requestOf(firstA.active_job_id).options.pipelineOwner);
   assert.equal(request.options.pipelineOwner.pipelineId, firstA.parent_pipeline_id);
+  } finally { globalThis.fetch=originalFetch; }
 });
 
 test("资产分析原请求可跨无关库进度和本镜准备进度复用，但不丢失原快照", () => {
@@ -1173,6 +1177,9 @@ test("资产分析回执的原格式、任务角色、签名和参考图必须�
 });
 
 test("同一清点任务幂等复用时固定原输入，无关太监资产进度不新增分析或付费任务", async () => {
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async url=>{ assert.match(new URL(String(url)).pathname,/^\/api\/asset-items\/[^/]+\/design-brief$/u);throw new Error("fixture API unavailable"); };
+  try {
   const f = fixture("清禾", true);
   const unrelated = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "UNRELATED", entityName: "太监",
     itemType: "identity-face", title: "太监" });
@@ -1189,6 +1196,7 @@ test("同一清点任务幂等复用时固定原输入，无关太监资产进�
   finish(row.active_job_id, report(f.name, f.prompt)); await step(); row = checkpoint(f.episode.id);
   assert.equal(row.stage, "prepare-assets"); assert.equal(assetCoverageBasis(f.shot.id), "current");
   assert.equal(getAssetItem(unrelated.id)!.status, "generated");
+  } finally { globalThis.fetch=originalFetch; }
 });
 
 test("旧检查点误存新库快照时接回原成功回执，不重提、不批准草稿、不清空内容预算", async () => {

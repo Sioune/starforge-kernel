@@ -52,7 +52,7 @@ function completeAudit(row: ReturnType<typeof checkpoint>, verdict: "changed" | 
   assert.ok(input);
   run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "text", text: toJson(strategyReport(input, verdict)) }), row.active_job_id);
 }
-test("旧逐格否决只接回原方案完整正文核验一次，保持次数及原回执；新否决不循环",async()=>{
+test("旧逐格否决只接回原方案完整正文核验一次；新否决后继续修正而不重复旧核验",async()=>{
   const f=fixture();
   const panels=["左上","右上","左下","右下"].map((position,i)=>({position,role:["First","过渡1","过渡2","Last"][i],description:`第${i+1}格终端独占画面`}));
   updateShot(f.shot.id,{keyframePanels:panels});
@@ -81,8 +81,10 @@ test("旧逐格否决只接回原方案完整正文核验一次，保持次数�
   const original=get<any>("SELECT input_json,output_json FROM jobs WHERE id=?",oldAuditId);
   completeAudit(row,"equivalent");await step();await step();
   assert.deepEqual(get<any>("SELECT input_json,output_json FROM jobs WHERE id=?",oldAuditId),original);
-  assert.equal(count(f.shot.id),3);
-  assert.equal(checkpoint(f.episode.id).state.keyframeRemediationAttempts[f.shot.id].attempts,2);
+  assert.equal(count(f.shot.id),4);
+  assert.equal(checkpoint(f.episode.id).state.keyframeRemediationAttempts[f.shot.id].attempts,3);
+  assert.notEqual(checkpoint(f.episode.id).active_job_id,oldAuditId);
+  assert.equal(count(f.shot.id,"image"),0);
 });
 async function proposed() {
   const f = fixture(); await step();

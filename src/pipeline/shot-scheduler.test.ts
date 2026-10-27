@@ -262,7 +262,9 @@ test("exhausted hard gate blocks only its true Last descendants, not an independ
   const signature = keyframeInputSignature(getShot(blocked.id)!);
   run("UPDATE episode_pipelines SET state_json=? WHERE episode_id=?", toJson({ keyframeBlocks: {
     [blocked.id]: { shotId: blocked.id, shotCode: blocked.code, category: "道具连续性", reason: "真实硬门禁", inputSignature: signature, blockedAt: new Date().toISOString() } },
-    keyframeRemediationAttempts: { [blocked.id]: { inputSignature: signature, attempts: 2 } } }), ep.id);
+    keyframeRemediationAttempts: { [blocked.id]: { inputSignature: signature, attempts: 2 } },
+    keyframeRounds: { [blocked.id]: [{ id: "exhausted", startedAt: new Date().toISOString(), replanBaseline: 0,
+      imageLimit: 4, generations: Array.from({ length: 4 }, (_, i) => ({ jobId: `old-${i}`, inputSignature: signature, qc: "failed" })) }] } }), ep.id);
   const calls = fakeProvider(); await step();
   const view = getEpisodePipeline(ep.id)!;
   assert.equal(view.status, "running");
