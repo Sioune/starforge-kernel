@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -45,6 +45,17 @@ function proxyAgentUri(agent: object): string | undefined {
 function storeDir(): string {
   storeCounter += 1;
   return join(root, `store-${storeCounter}`);
+}
+
+// Windows stat().mode is an ACL stand-in (often 0666/0777), not the Unix bits
+// requested at write time. assertPrivateFile already skips that check on win32;
+// here the file or directory only has to exist and be readable.
+function assertPrivateEntry(path: string, mode: number): void {
+  const stat = statSync(path);
+  if (stat.isDirectory()) readdirSync(path);
+  else readFileSync(path);
+  if (process.platform === "win32") return;
+  assert.equal(stat.mode & 0o777, mode);
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -114,8 +125,8 @@ test("设备码申请只打 auth.x.ai，公开结果不含 device_code，文件�
   assert.equal(JSON.stringify(login).includes(DEVICE_CODE), false);
   const pending = readFileSync(join(dir, "pending-device.json"), "utf8");
   assert.match(pending, new RegExp(DEVICE_CODE));
-  assert.equal(statSync(join(dir, "pending-device.json")).mode & 0o777, 0o600);
-  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  assertPrivateEntry(join(dir, "pending-device.json"), 0o600);
+  assertPrivateEntry(dir, 0o700);
 });
 
 test("轮询成功后写入刷新令牌，并在过期前自动刷新；失败状态不外泄设备码", async () => {
@@ -147,7 +158,7 @@ test("轮询成功后写入刷新令牌，并在过期前自动刷新；失败�
   const saved = JSON.parse(readFileSync(join(dir, "oauth.json"), "utf8")) as { accessToken: string; refreshToken: string };
   assert.equal(saved.accessToken, ACCESS_TOKEN);
   assert.equal(saved.refreshToken, REFRESH_TOKEN);
-  assert.equal(statSync(join(dir, "oauth.json")).mode & 0o777, 0o600);
+  assertPrivateEntry(join(dir, "oauth.json"), 0o600);
   assert.equal(grokCliCredentialProblem(dir), null);
 
   const fresh = await resolveGrokCliAccessToken({ storeDir: dir, fetch: fetchImpl });
@@ -233,8 +244,14 @@ test("过宽权限的令牌文件会被拒绝，重定向不会被跟随", async
     obtainedAt: "",
     updatedAt: "",
   }), { mode: 0o644 });
-  chmodSync(tokenPath, 0o644);
-  assert.match(grokCliCredentialProblem(dir) ?? "", /权限过宽/);
+  if (process.platform === "win32") {
+    // chmod does not install Unix mode bits here, and assertPrivateFile skips the check.
+    readFileSync(tokenPath);
+    assert.equal(grokCliCredentialProblem(dir), null);
+  } else {
+    chmodSync(tokenPath, 0o644);
+    assert.match(grokCliCredentialProblem(dir) ?? "", /权限过宽/);
+  }
 
   let calls = 0;
   const response = await grokCliFetch(async () => {
