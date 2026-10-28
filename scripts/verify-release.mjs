@@ -77,6 +77,7 @@ run(process.execPath, [
   "--test",
   "--test-concurrency=2",
   "src/pipeline/keyframe-text-limit-removal.test.ts",
+  "src/pipeline/unsubmitted-image-recovery.test.ts",
   "web/src/task-result-read.test.ts",
   "web/src/task-job-snapshots.test.ts",
   "web/src/keyframe-selection-state.test.ts",

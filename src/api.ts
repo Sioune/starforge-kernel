@@ -1005,6 +1005,19 @@ api.post("/episodes/:id/pipeline/shots/:shotId/identity-decision", async (c) => 
   }
 });
 
+api.post("/episodes/:id/pipeline/shots/:shotId/reconcile-unsubmitted-image", async (c) => {
+  const body=await c.req.json().catch(()=>null) as Record<string,unknown>|null;
+  if(!body || Object.keys(body).some(k=>!["jobId","runId","checkpointId","checkpointUpdatedAt"].includes(k))
+    || ["jobId","runId","checkpointId","checkpointUpdatedAt"].some(k=>typeof body[k]!=="string" || !(body[k] as string).trim() || (body[k] as string).length>100))
+    return fail(c as never,400,"UNSUBMITTED_IMAGE_INVALID","需要原任务和当前检查点");
+  try{
+    const {reconcileUnsubmittedImageAttempt}=await import("./pipeline/unsubmitted-image-recovery.ts");
+    const result=await reconcileUnsubmittedImageAttempt(c.req.param("id"),c.req.param("shotId"),body.jobId as string,
+      {runId:body.runId as string,checkpointId:body.checkpointId as string,checkpointUpdatedAt:body.checkpointUpdatedAt as string});
+    return c.json({ok:true,...result});
+  }catch(error){const e=error as Error & {code?:string};return fail(c as never,409,e.code??"UNSUBMITTED_IMAGE_FAILED",e.message);}
+});
+
 api.post("/episodes/:id/pipeline/shots/:shotId/resume", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");

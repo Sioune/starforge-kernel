@@ -8,8 +8,13 @@ export type KeyframeRound = {
   /** Historical metadata only; text planning no longer has an attempt limit. */
   replanLimit?: number;
   executionRetry?: { sourceAssetId: string; sourceJobId: string; auditJobId: string; reason: string };
-  generations: Array<{ jobId: string; inputSignature: string; assetId?: string; qc?: "passed" | "warning" | "failed" }>;
+  generations: Array<{ jobId: string; inputSignature: string; assetId?: string; qc?: "passed" | "warning" | "failed";
+    unsubmittedProof?: { threadId: string; verifiedAt: string } }>;
 };
+/** An independently verified terminal thread with no tool invocation did not use an image attempt. */
+export function keyframeImageAttempts(round: KeyframeRound): number {
+  return round.generations.filter(item => !item.unsubmittedProof || item.assetId || item.qc).length;
+}
 /** An already valid plan may fail during rendering. Keep it, reject the weaker
  * proposal, and allow exactly the remaining owned image attempt with QC feedback. */
 export function canRetryKeyframeExecution(round: KeyframeRound | undefined, signature: string,
@@ -17,7 +22,7 @@ export function canRetryKeyframeExecution(round: KeyframeRound | undefined, sign
   audit: { verdict: string; invariants: Array<{ status: string }> } | undefined,
   independentlyReviewedSignature?: string): boolean {
   const last = round?.generations.at(-1);
-  return Boolean(round && round.generations.length < keyframeImageLimit(round)
+  return Boolean(round && keyframeImageAttempts(round) < keyframeImageLimit(round)
     && round.executionRetry?.sourceJobId !== last?.jobId
     && last?.qc === "failed" && last.assetId === candidateId && candidateId
     && (last.inputSignature === signature || independentlyReviewedSignature === signature) && assetsReviewed
@@ -32,11 +37,11 @@ export function newKeyframeRound(id: string, at: string, replans: number, imageL
   return { id, startedAt: at, replanBaseline: replans, imageLimit: limit, generations: [] };
 }
 export function canReplanKeyframe(round: KeyframeRound | undefined, _lifetimeReplans: number): boolean {
-  return !round || round.generations.length < keyframeImageLimit(round);
+  return !round || keyframeImageAttempts(round) < keyframeImageLimit(round);
 }
 export function recordKeyframeGeneration(round: KeyframeRound, jobId: string, inputSignature: string): KeyframeRound {
   if (round.generations.some(item => item.jobId === jobId)) return round;
-  if (round.generations.length >= keyframeImageLimit(round)) throw new Error("KEYFRAME_IMAGE_ROUND_EXHAUSTED");
+  if (keyframeImageAttempts(round) >= keyframeImageLimit(round)) throw new Error("KEYFRAME_IMAGE_ROUND_EXHAUSTED");
   return { ...round, generations: [...round.generations, { jobId, inputSignature }] };
 }
 export function recordKeyframeQc(round: KeyframeRound, jobId: string, assetId: string,
@@ -44,5 +49,5 @@ export function recordKeyframeQc(round: KeyframeRound, jobId: string, assetId: s
   return { ...round, generations: round.generations.map(item => item.jobId === jobId ? { ...item, assetId, qc } : item) };
 }
 export function keyframeRoundFailed(round: KeyframeRound | undefined): boolean {
-  return Boolean(round && round.generations.length >= keyframeImageLimit(round) && round.generations.every(item => item.qc === "failed"));
+  return Boolean(round && keyframeImageAttempts(round) >= keyframeImageLimit(round) && round.generations.filter(item => !item.unsubmittedProof || item.assetId || item.qc).every(item => item.qc === "failed"));
 }
