@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { releaseSourceFingerprint, assertReleaseSourceUnchanged } from './release-source-fingerprint.mjs';
 const arg = key => process.argv[process.argv.indexOf(key)+1];
-const root=resolve(import.meta.dirname,'..'),port=8928,origin=`http://127.0.0.1:${port}`;
+const root=resolve(import.meta.dirname,'..'),port=18928,origin=`http://127.0.0.1:${port}`;
 if(process.argv.includes('--child')){
   const directory=resolve(arg('--data'));
   assert.match(relative(resolve(tmpdir()),directory),/^starforge-identity-browser-[^/\\]+$/);

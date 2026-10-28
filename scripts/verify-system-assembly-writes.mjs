@@ -26,7 +26,7 @@ const hash = value => createHash("sha256").update(value).digest("hex");
 
 if (arg("--child")) {
   const directory = isolated(arg("--data"));
-  const port = Number(arg("--port")); assert.ok(port >= 8920 && port <= 8929);
+  const port = Number(arg("--port")); assert.ok((port >= 8920 && port <= 8929) || (port >= 18920 && port <= 18929));
   Object.assign(process.env, { NODE_ENV: "test", KERNEL_DATA_DIR: directory, KERNEL_MEDIA_RESOURCE_DB: join(directory, "resources.sqlite"),
     KERNEL_BACKGROUND_AUTOMATION_ENABLED: "0", KERNEL_DISTRIBUTION_AUTOMATION_ENABLED: "0", KERNEL_JIMENG_AUTO_TAKEOVER: "0",
     KERNEL_SERVE_WEB: "1", KERNEL_WEB_DIST_DIR: join(root, "dist/web"), HOST: "127.0.0.1", PORT: String(port) });
@@ -97,10 +97,10 @@ if (arg("--child")) {
   const output = resolve(arg("--out")); mkdirSync(output, { recursive: true });
   const sourceFingerprint = releaseSourceFingerprint(root);
   const requestedPort = arg("--port");
-  const candidates = requestedPort === undefined ? [8922, 8920, 8921, 8923, 8924, 8925, 8926, 8927, 8928, 8929] : [Number(requestedPort)];
+  const candidates = requestedPort === undefined ? [8922, 8920, 8921, 8923, 8924, 8925, 8926, 8927, 8928, 8929, 18922, 18920, 18921, 18923, 18924, 18925, 18926, 18927, 18928, 18929] : [Number(requestedPort)];
   let port;
   for (const candidatePort of candidates) {
-    assert.ok(candidatePort >= 8920 && candidatePort <= 8929);
+    assert.ok((candidatePort >= 8920 && candidatePort <= 8929) || (candidatePort >= 18920 && candidatePort <= 18929));
     try {
       await new Promise((ok, fail) => { const listener = createServer(); listener.once("error", fail);
         listener.listen(candidatePort, "127.0.0.1", () => listener.close(ok)); });

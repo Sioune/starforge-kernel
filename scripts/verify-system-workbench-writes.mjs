@@ -28,7 +28,7 @@ const isolated = value => {
 
 if (arg("--child")) {
   const directory = isolated(arg("--data")), port = Number(arg("--port"));
-  assert.ok(port >= 8920 && port <= 8929);
+  assert.ok((port >= 8920 && port <= 8929) || (port >= 18920 && port <= 18929));
   Object.assign(process.env, { NODE_ENV: "test", KERNEL_DATA_DIR: directory, KERNEL_MEDIA_RESOURCE_DB: join(directory, "resources.sqlite"),
     KERNEL_BACKGROUND_AUTOMATION_ENABLED: "0", KERNEL_DISTRIBUTION_AUTOMATION_ENABLED: "0", KERNEL_JIMENG_AUTO_TAKEOVER: "0",
     KERNEL_SERVE_WEB: "1", KERNEL_WEB_DIST_DIR: join(root, "dist/web"), HOST: "127.0.0.1", PORT: String(port) });
@@ -77,7 +77,7 @@ if (arg("--child")) {
   const output = resolve(arg("--out")); mkdirSync(output, { recursive: true });
   const sourceFingerprint = releaseSourceFingerprint(root);
   const directory = mkdtempSync(join(tmpdir(), "starforge-workbench-writes-"));
-  const port = Number(arg("--port") ?? 8923); assert.ok(port >= 8920 && port <= 8929);
+  const port = Number(arg("--port") ?? 18923); assert.ok((port >= 8920 && port <= 8929) || (port >= 18920 && port <= 18929));
   await new Promise((ok, fail) => { const listener = createServer(); listener.once("error", fail);
     listener.listen(port, "127.0.0.1", () => listener.close(ok)); });
   const launch = mode => fork(import.meta.filename, ["--child", mode, "--data", directory, "--port", String(port)],
