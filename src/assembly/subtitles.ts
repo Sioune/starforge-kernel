@@ -21,7 +21,7 @@ import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStr
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
 import { assertMediaWorkCurrent } from "../runtime/media-work.ts";
-import { ensureSpeechAlignment, queueSpeechAlignment, retainSpeechAlignmentForCharacterUpdate, speechAlignmentStatus, subtitleCuesHash } from "./speech-alignment.ts";
+import { ensureSpeechAlignment, hasSavedManualSubtitleTiming, queueSpeechAlignment, retainSpeechAlignmentForCharacterUpdate, speechAlignmentStatus, subtitleCuesHash } from "./speech-alignment.ts";
 import { assemblyStatusMemo, withAssemblyStatusReads } from "./status-read-context.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -744,10 +744,10 @@ export function generateAssemblySubtitles(assemblyId: string, renderId?: string,
   if (existing) {
     run(
       `UPDATE assembly_subtitle_tracks
-          SET source_render_id=?, source_edl_hash=?, alignment_mode='structured', status='draft', progress=NULL,
+          SET source_render_id=?, source_edl_hash=?, alignment_mode=?, status='draft', progress=NULL,
               cues_json=?, style_json=?, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL
         WHERE id=?`,
-      sourceRender.id, currentEdlHash, toJson(cues), toJson(style), now, id,
+      sourceRender.id, currentEdlHash, preserveExisting && hasSavedManualSubtitleTiming(assemblyId) ? "manual" : "structured", toJson(cues), toJson(style), now, id,
     );
   } else {
     run(
@@ -781,10 +781,12 @@ export function alignAssemblySubtitles(assemblyId:string) {
   const source=resolveSourceRender(assemblyId);
   if(!source)return {ok:false as const,error:"请先完成当前版本的无字幕总装"};
   const row=get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(row?.status==="running")return {ok:false as const,error:"字幕正在烧录，请完成后再校准"};
   if(!row || row.source_render_id!==source.id) {
     const generated=generateAssemblySubtitles(assemblyId,source.id,true);
     if(!generated.ok)return generated;
   }
+  run("UPDATE assembly_subtitle_tracks SET alignment_mode='structured' WHERE assembly_id=? AND alignment_mode='manual'",assemblyId);
   const queued=queueSpeechAlignment(assemblyId,source.id,true);
   if(!queued.ok)return queued;
   return {ok:true as const,track:getAssemblySubtitleTrack(assemblyId)!};
@@ -794,7 +796,7 @@ export function alignAssemblySubtitles(assemblyId:string) {
 export function applySpeechAlignedSubtitles(assemblyId:string,renderId:string,expectedHash:string,cues:unknown[],matched:boolean):boolean {
   const row=get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
   const assembly=get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?",assemblyId);
-  if(!row || !assembly || row.status==="running" || row.source_render_id!==renderId || subtitleCuesHash(row.cues_json)!==expectedHash
+  if(!row || !assembly || row.status==="running" || row.alignment_mode==="manual" || row.source_render_id!==renderId || subtitleCuesHash(row.cues_json)!==expectedHash
     || !resolveSourceRender(assemblyId,renderId))return false;
   const aligned=normalizeCues(cues as AssemblySubtitleCue[]);
   const style=normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(row.style_json,{}),assembly.canvas_height);
@@ -846,11 +848,12 @@ export function saveAssemblySubtitles(
   const paths = writeSidecars(row, assembly, cues, style);
   run(
     `UPDATE assembly_subtitle_tracks
-        SET source_render_id=?, source_edl_hash=?, status='draft', progress=NULL, cues_json=?, style_json=?,
+        SET source_render_id=?, source_edl_hash=?, alignment_mode=?, status='draft', progress=NULL, cues_json=?, style_json=?,
             srt_path=?, ass_path=?, output_path=NULL, error_json=NULL, updated_at=?, started_at=NULL, finished_at=NULL
       WHERE id=?`,
     currentSource?.id ?? null,
     currentEdlHash,
+    input.cues && subtitleCuesHash(toJson(cues)) !== subtitleCuesHash(row.cues_json) ? "manual" : row.alignment_mode,
     toJson(cues),
     toJson(style),
     paths.srtPath,

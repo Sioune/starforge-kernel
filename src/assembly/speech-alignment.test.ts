@@ -9,8 +9,8 @@ process.env.KERNEL_DATA_DIR=folder;
 process.env.KERNEL_SPEECH_MODEL_PATH=join(folder,"missing-model");
 const {db,get,run,toJson,nowIso}=await import("../db.ts");
 const {assemblyRenderInputVersion}=await import("./render-input-version.ts");
-const {queueSpeechAlignment,tickSpeechAlignment,recoverInterruptedSpeechAlignments,subtitleCuesHash,speechAlignmentStatus,retainSpeechAlignmentForCharacterUpdate}=await import("./speech-alignment.ts");
-const {applySpeechAlignedSubtitles,prepareRenderedAssemblySubtitles,saveAssemblySubtitles}=await import("./subtitles.ts");
+const {queueSpeechAlignment,ensureSpeechAlignment,tickSpeechAlignment,recoverInterruptedSpeechAlignments,subtitleCuesHash,speechAlignmentStatus,retainSpeechAlignmentForCharacterUpdate}=await import("./speech-alignment.ts");
+const {applySpeechAlignedSubtitles,prepareRenderedAssemblySubtitles,saveAssemblySubtitles,alignAssemblySubtitles}=await import("./subtitles.ts");
 after(()=>{db.close();rmSync(folder,{recursive:true,force:true});});
 let sequence=0;
 function fixture(){
@@ -20,8 +20,8 @@ function fixture(){
   run("INSERT INTO episodes(id,drama_id,code,title,ord,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",e,d,"E01","speech",1,now,now);
   run("INSERT INTO assemblies(id,episode_id,title,edl_json,created_at,updated_at) VALUES(?,?,?,?,?,?)",a,e,"speech",edl,now,now);
   run("INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,source_input_version,created_at) VALUES(?,?,'succeeded',?,?,?,?,?)",r,a,path,5000,createHash("sha256").update(edl).digest("hex"),assemblyRenderInputVersion(a),now);
-  const cues=[{id:"manual_a",kind:"dialogue",text:"别怕",speaker:"苏昭宁",startMs:0,endMs:1500,shotId:"shot",shotCode:"SH001"},
-    {id:"manual_b",kind:"dialogue",text:"我在",speaker:"苏昭宁",startMs:1500,endMs:3000,shotId:"shot",shotCode:"SH001"}];
+  const cues=[{id:"manual_a",kind:"dialogue" as const,text:"别怕",speaker:"苏昭宁",startMs:0,endMs:1500,shotId:"shot",shotCode:"SH001"},
+    {id:"manual_b",kind:"dialogue" as const,text:"我在",speaker:"苏昭宁",startMs:1500,endMs:3000,shotId:"shot",shotCode:"SH001"}];
   run("INSERT INTO assembly_subtitle_tracks(id,assembly_id,source_render_id,source_edl_hash,cues_json,style_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)",`str_s${n}`,a,r,createHash("sha256").update(edl).digest("hex"),toJson(cues),toJson({fontSize:31}),now,now);
   return {a,r,cues};
 }
@@ -38,6 +38,30 @@ test("saved edits fence old ASR results, while a style-only edit permits timing 
   assert.equal(applySpeechAlignedSubtitles(a,r,hash,cues.map(c=>({...c,startMs:c.startMs+500,endMs:c.endMs+500})),true),true);
   assert.equal(JSON.parse(get<{style_json:string}>("SELECT style_json FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!.style_json).fontSize,40);
   assert.equal(applySpeechAlignedSubtitles(a,r,hash,cues,true),false);
+});
+test("手工保存时间后导出及新母版保留字幕，只有主动校准才重新排队",async()=>{
+  const {a,r,cues}=fixture();const changed=cues.map((c,i)=>i===0?{...c,startMs:250,endMs:1200}:c);
+  assert.ok(saveAssemblySubtitles(a,{cues:changed}).ok);
+  const saved=get<{cues_json:string;alignment_mode:string}>("SELECT cues_json,alignment_mode FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!;
+  assert.equal(saved.alignment_mode,"manual");prepareRenderedAssemblySubtitles(a,r);await ensureSpeechAlignment(a,r);
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM assembly_subtitle_alignments WHERE assembly_id=?",a)!.n,0);
+  const r2=r+"_new",now=nowIso(),path=join(folder,`${r2}.mp4`);writeFileSync(path,"new-master");
+  run("INSERT INTO assembly_renders(id,assembly_id,status,output_path,duration_ms,source_edl_hash,source_input_version,created_at) SELECT ?,assembly_id,'succeeded',?,duration_ms,source_edl_hash,source_input_version,? FROM assembly_renders WHERE id=?",r2,path,now,r);
+  prepareRenderedAssemblySubtitles(a,r2);await ensureSpeechAlignment(a,r2);
+  const after=get<{cues_json:string;alignment_mode:string}>("SELECT cues_json,alignment_mode FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!;
+  assert.equal(after.cues_json,saved.cues_json);assert.equal(after.alignment_mode,"manual");
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM assembly_subtitle_alignments WHERE assembly_id=?",a)!.n,0);
+  assert.ok(alignAssemblySubtitles(a).ok);
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM assembly_subtitle_alignments WHERE assembly_id=?",a)!.n,1);
+  run("UPDATE assembly_subtitle_alignments SET status='superseded' WHERE assembly_id=?",a);
+});
+test("旧版校准后重新保存的原时间在首次导出时也不再被覆盖",async()=>{
+  const {a,r,cues}=fixture(),q=queueSpeechAlignment(a,r);assert.ok(q.ok);
+  run("UPDATE assembly_subtitle_alignments SET status='succeeded',output_cues_hash='different-output',finished_at='2026-01-01T00:00:00Z' WHERE id=?",q.id);
+  run("UPDATE assembly_subtitle_tracks SET updated_at='2026-01-02T00:00:00Z' WHERE assembly_id=?",a);
+  await ensureSpeechAlignment(a,r);
+  assert.deepEqual(JSON.parse(get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!.cues_json),cues);
+  assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM assembly_subtitle_alignments WHERE assembly_id=?",a)!.n,1);
 });
 test("missing runtime becomes a visible failed alignment without corrupting the master or blocking other cues",async()=>{
   const {a,r,cues}=fixture();const q=queueSpeechAlignment(a,r);assert.equal(q.ok,true);

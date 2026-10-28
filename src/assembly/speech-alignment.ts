@@ -18,6 +18,16 @@ export const subtitleCuesHash = (json:string) => {
   let canonical=json;try {canonical=JSON.stringify(ordered(JSON.parse(json)));}catch{ /* Invalid inputs retain a distinct fence. */ }
   return createHash("sha256").update(canonical).digest("hex");
 };
+/** Recognize an existing saved snapshot restored after an older automatic alignment. */
+export function hasSavedManualSubtitleTiming(assemblyId:string):boolean {
+  const track=get<{cues_json:string;source_render_id:string;alignment_mode:string;updated_at:string}>("SELECT cues_json,source_render_id,alignment_mode,updated_at FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  if(!track)return false;
+  if(track.alignment_mode==="manual")return true;
+  const previous=get<AlignmentRow & {finished_at:string|null}>("SELECT * FROM assembly_subtitle_alignments WHERE assembly_id=? AND render_id=? ORDER BY rowid DESC LIMIT 1",assemblyId,track.source_render_id);
+  return Boolean(previous && ["succeeded","partial"].includes(previous.status) && previous.finished_at
+    && track.updated_at>previous.finished_at && previous.output_cues_hash && previous.output_cues_hash!==previous.cues_hash
+    && subtitleCuesHash(track.cues_json)===previous.cues_hash);
+}
 function sourceVersion(renderId:string): {source:Source;version:string}|null {
   const source=get<Source>("SELECT * FROM assembly_renders WHERE id=? AND status='succeeded'",renderId);
   if(!source?.output_path || !existsSync(source.output_path) || source.source_input_version!==assemblyRenderInputVersion(source.assembly_id))return null;
@@ -52,9 +62,11 @@ export function speechAlignmentStatus(assemblyId:string) {
 }
 export function queueSpeechAlignment(assemblyId:string, renderId:string, retry=false) {
   const bound=sourceVersion(renderId);
-  const track=get<{cues_json:string;status:string}>("SELECT cues_json,status FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
+  const track=get<{cues_json:string;status:string;alignment_mode:string}>("SELECT cues_json,status,alignment_mode FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
   if(!bound || bound.source.assembly_id!==assemblyId || !track)return {ok:false as const,error:"请先完成当前剪辑版本的无字幕总装"};
   if(track.status==="running")return {ok:false as const,error:"字幕正在烧录，请完成后再校准"};
+  // A saved manual timeline is authoritative until the user explicitly asks to align it.
+  if(!retry && hasSavedManualSubtitleTiming(assemblyId))return {ok:true as const,id:"",skipped:true as const};
   const current=speechAlignmentStatus(assemblyId);
   if(current && ["succeeded","partial"].includes(current.status) && !retry)return {ok:true as const,id:current.id};
   const hash=subtitleCuesHash(track.cues_json);
@@ -74,8 +86,8 @@ export function queueSpeechAlignment(assemblyId:string, renderId:string, retry=f
   return {ok:true as const,id};
 }
 function inputsCurrent(row:AlignmentRow) {
-  const track=get<{cues_json:string;source_render_id:string}>("SELECT cues_json,source_render_id FROM assembly_subtitle_tracks WHERE assembly_id=?",row.assembly_id);
-  return track?.source_render_id===row.render_id && subtitleCuesHash(track.cues_json)===row.cues_hash && sourceVersion(row.render_id)?.version===row.input_version;
+  const track=get<{cues_json:string;source_render_id:string;alignment_mode:string}>("SELECT cues_json,source_render_id,alignment_mode FROM assembly_subtitle_tracks WHERE assembly_id=?",row.assembly_id);
+  return track?.alignment_mode!=="manual" && track?.source_render_id===row.render_id && subtitleCuesHash(track.cues_json)===row.cues_hash && sourceVersion(row.render_id)?.version===row.input_version;
 }
 export function recoverInterruptedSpeechAlignments() {
   return Number(run(`UPDATE assembly_subtitle_alignments SET status=CASE WHEN attempts<2 THEN 'queued' ELSE 'failed' END,
@@ -154,6 +166,7 @@ export async function tickSpeechAlignment() {
 export async function ensureSpeechAlignment(assemblyId:string,renderId:string) {
   const queued=queueSpeechAlignment(assemblyId,renderId);
   if(!queued.ok)throw new Error(queued.error);
+  if("skipped" in queued)return;
   const deadline=Date.now()+960000;
   while(Date.now()<deadline) {
     const row=get<AlignmentRow>("SELECT * FROM assembly_subtitle_alignments WHERE id=?",queued.id)!;

@@ -259,6 +259,17 @@ async function subtitlePixels(path:string,start:number) {
   await ff(["-ss",String(start),"-i",path,"-vf","scale=480:640,crop=480:200:0:440,format=gray","-frames:v","1","-f","rawvideo",raw]);
   return readFileSync(raw).filter(value=>value>200).length;
 }
+test("下载待超分正片使用人工保存的字幕时间",{timeout:180_000},async()=>{
+  const {exportLatestAssemblyFeature}=await import("./upscale.ts"),f=await fixture();
+  const track=getAssemblySubtitleTrack(f.id)!;
+  assert.ok(saveAssemblySubtitles(f.id,{cues:track.cues.map(c=>({...c,startMs:1600,endMs:2500}))}).ok);
+  const saved=get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.cues_json;
+  const result=await exportLatestAssemblyFeature(f.id);assert.ok(result.feature);
+  assert.equal(get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.cues_json,saved);
+  const feature=readUpscaleState(f.id).feature!;
+  assert.ok(await subtitlePixels(feature.path,.7)<20,"字幕开始前没有字幕");
+  assert.ok(await subtitlePixels(feature.path,1.9)>50,"人工设定的时间点已烧录字幕");
+});
 
 test("统一待超分导出：手动和自动、已有720P回传、旧文件都按最新字幕与BGM完成后下载",{timeout:180_000},async()=>{
   const {exportLatestAssemblyFeature}=await import("./upscale.ts"),{uploadAssemblyBgm}=await import("./feature-bgm.ts");
