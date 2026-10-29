@@ -4,6 +4,7 @@ import {
   acceptableControlPassword,
   createControlClient,
   initialControlOrigin,
+  NODE_AGENT_PILOT_DATA_DIR,
   nodeAgentEnvHint,
   type ControlAccount,
   type ControlClient,
@@ -264,7 +265,7 @@ export function ControlApp() {
       {account ? (
         <section className="control-card">
           <h2>节点配对</h2>
-          <p className="control-note">配对码只出现这一次，约 5 分钟内有效。贴进 KERNEL_CONTROL_PAIRING_CODE 后运行 npm run node:agent。凭证文件已经存在时，节点会忽略新的配对码。</p>
+          <p className="control-note">配对码只出现这一次，约 5 分钟内有效。贴进 KERNEL_CONTROL_PAIRING_CODE 后运行 npm.cmd run node:agent。凭证文件已经存在时，节点会忽略新的配对码。</p>
           <form className="control-stack" onSubmit={(event) => void createPairing(event)}>
             <label>
               控制面 origin
@@ -295,7 +296,7 @@ export function ControlApp() {
                 <button className="danger" type="button" onClick={() => void revokePairing()} disabled={busy}>撤销此配对</button>
               </div>
               <div>
-                <div className="control-note">在节点终端执行。bash 把 <code>$env:NAME = &apos;value&apos;</code> 换成 <code>export NAME=&apos;value&apos;</code>。</div>
+                <div className="control-note">在节点终端执行。数据目录按试点布局写成 <code>{NODE_AGENT_PILOT_DATA_DIR}</code>，凭证落在其中的 <code>node-agent\credential.json</code>。控制面若用了别的 KERNEL_DATA_DIR，改成同一个目录。PowerShell 直接粘贴；<code>npm.cmd</code> 不经过 <code>npm.ps1</code>，默认执行策略也能跑。bash 把 <code>$env:NAME = &apos;value&apos;</code> 换成 <code>export NAME=&apos;value&apos;</code>，并把 <code>npm.cmd</code> 换成 <code>npm</code>。</div>
                 <pre className="control-hint" data-control="node-hint">{nodeAgentEnvHint(pairing.origin, pairing.code)}</pre>
                 <div className="control-actions" style={{ marginTop: 8 }}>
                   <CopyButton value={nodeAgentEnvHint(pairing.origin, pairing.code)} label="复制启动命令" />

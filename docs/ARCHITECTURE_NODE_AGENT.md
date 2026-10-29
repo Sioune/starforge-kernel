@@ -10,7 +10,7 @@
 
 ## 1. 决策
 
-Phase 3 已经把 `text.analysis.intent` 放在云端表里。本阶段加的是节点上跑的客户端：`src/node-agent/client.ts`，入口 `npm run node:agent`。
+Phase 3 已经把 `text.analysis.intent` 放在云端表里。本阶段加的是节点上跑的客户端：`src/node-agent/client.ts`，npm script 是 `node:agent`（`node src/node-agent/cli.ts`）。PowerShell 里写 `npm.cmd run node:agent`，避免执行策略拦截 `npm.ps1`。
 
 它做五件事：
 
@@ -92,7 +92,7 @@ POSIX 上目录模式 `0700`、文件模式 `0600`。组或其他人可读则拒
 ```powershell
 $env:HOST = '127.0.0.1'
 $env:PORT = '8790'
-$env:KERNEL_DATA_DIR = 'C:\Starforge\shared\data'
+$env:KERNEL_DATA_DIR = 'C:\Starforge\pilot\shared\data'
 $env:KERNEL_CONTROL_AUTH = '1'
 npm start
 ```
@@ -135,10 +135,12 @@ curl.exe -s http://127.0.0.1:8790/api/v1/intents `
 ```powershell
 $env:KERNEL_CONTROL_BASE_URL = 'http://127.0.0.1:8790'
 $env:KERNEL_CONTROL_ORIGIN = 'http://127.0.0.1:8790'
-$env:KERNEL_DATA_DIR = 'C:\Starforge\shared\data'
+$env:KERNEL_DATA_DIR = 'C:\Starforge\pilot\shared\data'
 $env:KERNEL_CONTROL_PAIRING_CODE = '<cpc_...>'
-npm run node:agent
+npm.cmd run node:agent
 ```
+
+`npm.cmd` 走 cmd 垫片，不加载 `npm.ps1`，默认 Restricted 执行策略不用改。bash 把 `$env:NAME = 'value'` 写成 `export NAME='value'`，并把 `npm.cmd` 换成 `npm`。控制面页面复制出来的片段与此相同，当次配对码会填进 `KERNEL_CONTROL_PAIRING_CODE`，数据目录用上面的试点路径。
 
 节点不打开 `kernel.sqlite`。用户用 `GET /api/v1/intents/<id>` 能看到 `succeeded` 和 `art_fixture`。日志里只有 `nodeId`、意图 ID 和状态，没有配对码、节点凭证或领取凭证。
 

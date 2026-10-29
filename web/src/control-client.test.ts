@@ -55,12 +55,17 @@ test("origin helpers accept a bare http(s) origin and keep the page origin other
   assert.equal(acceptableControlPassword(`bad\0horse-1`), false);
 });
 
-test("node agent hint quotes the pilot origin and the one-time code", () => {
+test("node agent hint quotes the pilot origin, data dir, and one-time code", () => {
   const hint = nodeAgentEnvHint("http://127.0.0.1:8790", CODE);
-  assert.match(hint, /KERNEL_CONTROL_BASE_URL = 'http:\/\/127\.0\.0\.1:8790'/);
-  assert.match(hint, /KERNEL_CONTROL_ORIGIN = 'http:\/\/127\.0\.0\.1:8790'/);
-  assert.match(hint, new RegExp(`KERNEL_CONTROL_PAIRING_CODE = '${CODE}'`));
-  assert.match(hint, /npm run node:agent/);
+  assert.equal(hint, [
+    "$env:KERNEL_CONTROL_BASE_URL = 'http://127.0.0.1:8790'",
+    "$env:KERNEL_CONTROL_ORIGIN = 'http://127.0.0.1:8790'",
+    "$env:KERNEL_DATA_DIR = 'C:\\Starforge\\pilot\\shared\\data'",
+    `$env:KERNEL_CONTROL_PAIRING_CODE = '${CODE}'`,
+    "npm.cmd run node:agent",
+  ].join("\n"));
+  assert.doesNotMatch(hint, /<[^>\n]+>/u);
+  assert.doesNotMatch(hint, /^npm run node:agent$/mu);
   assert.match(nodeAgentEnvHint("http://127.0.0.1:8790", "cpc_it's"), /KERNEL_CONTROL_PAIRING_CODE = 'cpc_it''s'/);
 });
 

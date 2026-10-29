@@ -48,7 +48,7 @@ Phase 2  POST /api/bridge/jobs/fixture|claim|complete
     不读取、不写入上面的控制面表
 ```
 
-节点代理的 MVP 路径是 **轮询控制面**。不要把本机夹具队列当成多租户调度器。本机夹具继续给「这台机器上的桥协议」做冒烟。Phase 4 的客户端是 `src/node-agent/client.ts`，用 `npm run node:agent` 启动，见 [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)。
+节点代理的 MVP 路径是 **轮询控制面**。不要把本机夹具队列当成多租户调度器。本机夹具继续给「这台机器上的桥协议」做冒烟。Phase 4 的客户端是 `src/node-agent/client.ts`，npm script 是 `node:agent`。PowerShell 写 `npm.cmd run node:agent`，见 [节点轮询客户端](ARCHITECTURE_NODE_AGENT.md)。
 
 生产轨道 `8788` 不配置 `KERNEL_CONTROL_AUTH`，也不配置控制面令牌，因此 `/api/v1/*` 的用户路由保持关闭。不改 `C:\Starforge\current` 的目录布局。试点仍是 `8790` 上的这份构建。账户会话见 [控制面账户会话](ARCHITECTURE_CONTROL_AUTH.md)。
 
