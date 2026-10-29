@@ -93,11 +93,12 @@ export function initialControlOrigin(pageOrigin: string, search: string): string
 }
 
 /**
- * Pilot data directory from the control-UI and node-agent docs
- * (`C:\Starforge\shared\data`). The copied snippet uses this path as-is;
- * the node writes `node-agent/credential.json` under it.
+ * Pilot data directory. The 8790 pilot root is `C:\Starforge\pilot`, and
+ * its `KERNEL_DATA_DIR` is `C:\Starforge\pilot\shared\data`. The copied
+ * snippet uses this path as-is; the node writes `node-agent/credential.json`
+ * under it.
  */
-export const NODE_AGENT_PILOT_DATA_DIR = "C:\\Starforge\\shared\\data";
+export const NODE_AGENT_PILOT_DATA_DIR = "C:\\Starforge\\pilot\\shared\\data";
 
 export function nodeAgentEnvHint(origin: string, pairingCode: string): string {
   const quote = (value: string) => `'${value.replaceAll("'", "''")}'`;

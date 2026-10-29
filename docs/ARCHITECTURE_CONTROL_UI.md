@@ -7,7 +7,7 @@
 1. `POST /api/v1/auth/register` 与 `POST /api/v1/auth/login`（邮箱 + 密码，请求头 `X-Starforge-Protocol: 1`）
 2. `GET /api/v1/me` 显示当前身份
 3. `POST /api/v1/auth/logout`
-4. `POST /api/v1/nodes/pairings` 签发一次性配对码，并给出可直接粘贴的 PowerShell：`KERNEL_DATA_DIR` 写成试点布局 `C:\Starforge\shared\data`，启动命令是 `npm.cmd run node:agent`（调用 `npm.cmd`，不加载 `npm.ps1`，因此不用放宽执行策略）
+4. `POST /api/v1/nodes/pairings` 签发一次性配对码，并给出可直接粘贴的 PowerShell：`KERNEL_DATA_DIR` 写成试点布局 `C:\Starforge\pilot\shared\data`，启动命令是 `npm.cmd run node:agent`（调用 `npm.cmd`，不加载 `npm.ps1`，因此不用放宽执行策略）
 
 会话 bearer 记在本标签页的 `sessionStorage`（键 `starforge.control.session`）。请求同时带 cookie，因此 API 已经设置的 HttpOnly `starforge_session` 在没有 bearer 时仍然有效。带了错误的 `Authorization` 时，API 不会改读 cookie；页面遇到 401 会丢掉这份 bearer 再试一次 cookie。密码、bearer 和配对码不进日志。
 
@@ -21,7 +21,7 @@
 npm run build:web
 $env:HOST = '127.0.0.1'
 $env:PORT = '8790'
-$env:KERNEL_DATA_DIR = 'C:\Starforge\shared\data'
+$env:KERNEL_DATA_DIR = 'C:\Starforge\pilot\shared\data'
 $env:KERNEL_CONTROL_AUTH = '1'
 $env:KERNEL_SERVE_WEB = '1'
 npm start

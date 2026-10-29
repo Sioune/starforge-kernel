@@ -60,7 +60,7 @@ test("node agent hint quotes the pilot origin, data dir, and one-time code", () 
   assert.equal(hint, [
     "$env:KERNEL_CONTROL_BASE_URL = 'http://127.0.0.1:8790'",
     "$env:KERNEL_CONTROL_ORIGIN = 'http://127.0.0.1:8790'",
-    "$env:KERNEL_DATA_DIR = 'C:\\Starforge\\shared\\data'",
+    "$env:KERNEL_DATA_DIR = 'C:\\Starforge\\pilot\\shared\\data'",
     `$env:KERNEL_CONTROL_PAIRING_CODE = '${CODE}'`,
     "npm.cmd run node:agent",
   ].join("\n"));

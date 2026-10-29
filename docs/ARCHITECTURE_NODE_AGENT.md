@@ -92,7 +92,7 @@ POSIX 上目录模式 `0700`、文件模式 `0600`。组或其他人可读则拒
 ```powershell
 $env:HOST = '127.0.0.1'
 $env:PORT = '8790'
-$env:KERNEL_DATA_DIR = 'C:\Starforge\shared\data'
+$env:KERNEL_DATA_DIR = 'C:\Starforge\pilot\shared\data'
 $env:KERNEL_CONTROL_AUTH = '1'
 npm start
 ```
@@ -135,7 +135,7 @@ curl.exe -s http://127.0.0.1:8790/api/v1/intents `
 ```powershell
 $env:KERNEL_CONTROL_BASE_URL = 'http://127.0.0.1:8790'
 $env:KERNEL_CONTROL_ORIGIN = 'http://127.0.0.1:8790'
-$env:KERNEL_DATA_DIR = 'C:\Starforge\shared\data'
+$env:KERNEL_DATA_DIR = 'C:\Starforge\pilot\shared\data'
 $env:KERNEL_CONTROL_PAIRING_CODE = '<cpc_...>'
 npm.cmd run node:agent
 ```
