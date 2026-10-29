@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { all, db, fromJson, get, newId, nowIso, run, toJson, withReadContext } from "../db.ts";
 import { schedulingRead, schedulingYield } from "./scheduling-reads.ts";
+import { pipelineHttp, pipelineHttpTimedOut } from "./pipeline-http.ts";
 import { createRecoveryRecheck, installRecoveryRevision, recoveryInputVersion } from "../performance/recovery-recheck.ts";
 import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDependencies } from "./scheduling-dependencies.ts";
 import { measureBackground, measureSyncWork } from "../performance/metrics.ts";
@@ -1513,15 +1514,15 @@ async function apiCall<T>(
   }
   let response: Response;
   try {
-    response = await fetch(`${baseUrl}${path}`, {
+    response = await pipelineHttp(`${baseUrl}${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
+      timeoutMs,
     });
   } catch (error) {
     const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined;
-    const timedOut = error instanceof Error && /TimeoutError|AbortError/u.test(error.name);
+    const timedOut = pipelineHttpTimedOut(error);
     throw new PipelineApiError(timedOut ? "PIPELINE_API_TIMEOUT" : "PIPELINE_API_NETWORK",
       `${method} ${path} 本机接口${timedOut ? "等待超时" : "连接失败"}：${error instanceof Error ? error.message : String(error)}${cause?.code ? ` (${cause.code})` : ""}`);
   }
