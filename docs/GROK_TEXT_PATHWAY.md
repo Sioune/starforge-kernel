@@ -53,4 +53,6 @@ XAI_API_KEY=
 
 ## 生图
 
-这次只接聊天。xAI 的图像接口路径也是 `POST /v1/images/generations`，但请求使用 `aspect_ratio`、`resolution`，编辑接口是 JSON 而不是现有 `image-openai-compatible` 的 `size` 加 multipart。不能直接复用现有生图适配器，所以没有种子生图组合。
+官方密钥通路这次仍只接聊天，没有 `image-grok` 种子。xAI 的图像接口使用 `aspect_ratio`、`resolution`，编辑接口是 JSON 而不是现有 `image-openai-compatible` 的 `size` 加 multipart，所以不能把 `XAI_API_KEY` 直接配进现有生图适配器。
+
+个人订阅生图是另一条默认停用的组合 `image-grok-cli`（适配器 `grok-cli-image`），与 `text-grok-cli` 共用本机 `oauth.json`。见 [Grok CLI 个人订阅通路](GROK_CLI_PATHWAY.md)。

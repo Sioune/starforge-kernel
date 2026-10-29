@@ -22,7 +22,7 @@ const HELP = `个人本机 Grok CLI 订阅登录（实验，非官方 API 密钥
 
 令牌写入 $KERNEL_DATA_DIR/grok-cli/oauth.json（未设置时为 data/grok-cli/oauth.json）。
 终端、日志和供应商组合配置都不会打印访问令牌或刷新令牌。
-登录成功后，在「供应商组合」里启用「Grok CLI · 个人订阅（实验）」（text-grok-cli）。
+登录成功后，文本启用 text-grok-cli，生图启用 image-grok-cli。两条都默认停用，共用这一份令牌库。
 多租户客户请使用官方 text-grok / XAI_API_KEY，不要启用这条通路。
 
 本机 HTTP 代理（例如 Clash 的 http://127.0.0.1:7890）请设置 HTTPS_PROXY 和 HTTP_PROXY。
@@ -69,7 +69,7 @@ export async function runGrokCliLogin(argv: string[], io: GrokCliLoginIo): Promi
       if (polled.status === "authorized") {
         io.log("登录成功。访问令牌与刷新令牌已写入本机令牌库，终端不打印令牌。");
         io.log(`令牌目录：${storeDir}`);
-        io.log("下一步：在供应商组合中启用 text-grok-cli。该组合默认停用，启用前不会改变自动选型。");
+        io.log("下一步：在供应商组合中启用 text-grok-cli（文本）和 image-grok-cli（生图）。两条都默认停用，共用这一份令牌库，启用前不会改变自动选型。");
         return 0;
       }
       if (polled.status === "authorization_pending" || polled.status === "slow_down") {
