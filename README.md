@@ -119,7 +119,7 @@ npm run distribution:audit -- --platform all
 
 Grok 是同一套供应商组合里的可选文本通路。适配器 `grok-chat` 调用 xAI 的 OpenAI 兼容 Chat Completions（默认 `https://api.x.ai/v1`，模型 `grok-4.7`）。种子组合 `text-grok` 默认停用，优先级 40，排在 DeepSeek（10）和 Codex（30）之后，所以只填写 `XAI_API_KEY` 不会改变当前自动选型。启用、改选某个功能的文本组合，以及这次为什么不接生图，见 [Grok 文本通路](docs/GROK_TEXT_PATHWAY.md)。
 
-另有一条**个人本机、默认停用**的实验通路：适配器 `grok-cli`、组合 `text-grok-cli`（优先级 50）。它用 Grok CLI 的设备码登录访问订阅代理，不使用 `XAI_API_KEY`，也不供多租户客户。登录与风险见 [Grok CLI 个人订阅通路](docs/GROK_CLI_PATHWAY.md)。
+另有一条**个人本机、默认停用**的实验通路：文本适配器 `grok-cli` / 组合 `text-grok-cli`，生图适配器 `grok-cli-image` / 组合 `image-grok-cli`（优先级都是 50）。两条都用同一次 Grok CLI 设备码登录访问订阅代理，不使用 `XAI_API_KEY`，也不供多租户客户。登录、试点启用和风险见 [Grok CLI 个人订阅通路](docs/GROK_CLI_PATHWAY.md)。
 
 ## 剧集导入
 
@@ -274,6 +274,7 @@ data/assets/shot-media/
 |---|---|---|---|
 | `image-openai-compatible` | OpenAI 官方形状 | `POST /v1/images/generations` | `size` |
 | `gptsapi-image` | **异步任务** | `POST /api/v3/openai/{model}/text-to-image` → `GET /api/v3/predictions/{id}/result` | `aspect_ratio` + `resolution` |
+| `grok-cli-image` | Grok CLI 订阅代理（JSON） | `POST /images/generations`，有参考图则 `POST /images/edits` | `aspect_ratio` + `resolution`；参考图是 data URI，不是 multipart |
 
 用错适配器的报错长这样：
 

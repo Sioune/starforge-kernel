@@ -73,7 +73,7 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
   },
   // 个人本机实验通路：SuperGrok / X Premium+ 的非官方 CLI 代理。
   // 默认停用，优先级低于官方 text-grok。不使用 XAI_API_KEY，凭据在本机 OAuth 令牌库。
-  // 多租户客户不要启用。说明见 docs/GROK_CLI_PATHWAY.md。
+  // 生图是同一令牌库上的 image-grok-cli。多租户客户不要启用。说明见 docs/GROK_CLI_PATHWAY.md。
   {
     id: "text-grok-cli",
     label: "Grok CLI · 个人订阅（实验）",
@@ -159,6 +159,45 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
       supportsMultiReference: true,
       aspectRatios: ["1:1", "2:3", "3:2", "9:16", "16:9", "4:3", "3:4"],
     },
+  },
+  // 个人本机实验生图：与 text-grok-cli 共用 KERNEL_DATA_DIR/grok-cli/oauth.json。
+  // 默认停用，优先级 50，低于 image2(10)、Gemini(20) 和 Codex(30)。
+  // 启用后也不会抢走自动选型；试点需在 DeepSeek 模式里点名 image-grok-cli。
+  // Codex 纯血模式仍只允许 codex-image-agent。说明见 docs/GROK_CLI_PATHWAY.md。
+  {
+    id: "image-grok-cli",
+    label: "Grok CLI · 个人订阅生图（实验）",
+    capability: "image",
+    adapter: "grok-cli-image",
+    enabled: false,
+    priority: 50,
+    config: {
+      baseUrl: "https://cli-chat-proxy.grok.com/v1",
+      model: "grok-imagine-image",
+      generationPath: "/images/generations",
+      editPath: "/images/edits",
+      modelsPath: "/models",
+      clientVersion: "1.0.46",
+      responseFormat: "b64_json",
+      resolution: "1k",
+      maxReferences: 5,
+      timeoutMs: 1_200_000,
+    },
+    transfer: {
+      dataClasses: ["prompt", "referenceImage"],
+      payloadShape: "json-inline",
+      retention: { storesInput: false, trainsOnInput: false },
+      note: "个人本机实验：提示词与参考图字节经非官方 Grok CLI 代理以 JSON data URI 外发，不上传公网图床。与 text-grok-cli 共用 oauth.json。默认停用。不供多租户客户使用。",
+    },
+    features: {
+      personalLocalOnly: true,
+      experimental: true,
+      supportsTextOnly: true,
+      supportsMultiReference: true,
+      maxReferences: 5,
+      aspectRatios: ["1:1", "2:3", "3:2", "9:16", "16:9", "4:3", "3:4"],
+    },
+    pricing: { unit: "image", microsPerUnit: 0, currency: "USD" },
   },
 
   // ── 生图：image2（第三方 GPTs 中转，OpenAI 兼容） ──────────────────

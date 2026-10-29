@@ -2,6 +2,7 @@ import type { ProviderAdapter } from "../types.ts";
 import { deepseekChatAdapter } from "./deepseek-chat.ts";
 import { grokChatAdapter } from "./grok-chat.ts";
 import { grokCliAdapter } from "./grok-cli.ts";
+import { grokCliImageAdapter } from "./grok-cli-image.ts";
 import { gptsApiImageAdapter } from "./gptsapi-image.ts";
 import { imageOpenAiCompatibleAdapter } from "./image-openai-compatible.ts";
 import { volcengineArkVideoAdapter } from "./volcengine-ark-video.ts";
@@ -20,6 +21,7 @@ const adapters: ProviderAdapter[] = [
   deepseekChatAdapter,
   grokChatAdapter,
   grokCliAdapter,
+  grokCliImageAdapter,
   codexAgentAdapter,
   codexImageAgentAdapter,
   imageOpenAiCompatibleAdapter,
