@@ -4738,36 +4738,47 @@ async function tickPromptStage(
     return;
   }
   const mode = assertPipelineTextRoute(config);
-  if (mode === "deepseek") {
-    updatePipeline(row, {
-      state: { ...state, activeAction: target + "-prompt", activeTargetId: shot.id },
-      message: `正在编写 ${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词`,
-    });
-    const result = await apiCall<{ prompt?: string; panels?: unknown }>(baseUrl, "POST", `/api/shots/${shot.id}/write-prompt`, {
-      target,
-      profileId: config.textProfileId,
-    });
-    if (!result.prompt) {
-      throw new PipelineApiError("PROMPT_FAILED", `${shot.code} 提示词没有返回可用结果`);
-    }
-    const review = await auditShotPrompt(config, shot, target, result.prompt, result.panels ?? []);
-    const finalPrompt = reviewedPrompt(result.prompt, review);
+  const label = target === "keyframe" ? "关键帧" : "视频";
+  const savePrompt = async (prompt: string, panels: unknown) => {
+    const review = await auditShotPrompt(config, shot, target, prompt, panels ?? []);
+    const finalPrompt = reviewedPrompt(prompt, review);
     await apiCall(baseUrl, "PATCH", `/api/shots/${shot.id}`, target === "keyframe"
-      ? { keyframePrompt: finalPrompt, keyframePanels: result.panels ?? [], specJson: shotSpecWithReview(shot.specJson, target, review) }
+      ? { keyframePrompt: finalPrompt, keyframePanels: panels ?? [], specJson: shotSpecWithReview(shot.specJson, target, review) }
       : { videoPrompt: finalPrompt, specJson: shotSpecWithReview(shot.specJson, target, review) });
     updatePipeline(row, {
       activeJobId: null,
       state: clearActiveState(row, pipelineState(row)),
       message: review.status === "fail"
-        ? `${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词已自动审核并补充修正要求`
-        : `${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词已写入并通过自动审核`,
+        ? `${shot.code} ${label}提示词已自动审核并补充修正要求`
+        : `${shot.code} ${label}提示词已写入并通过自动审核`,
     });
-    return;
+  };
+  // DeepSeek 聊天若直接带回 prompt，仍当场审核落库。
+  // grok-cli 等外部适配器只返回后台任务编号。这时必须记下任务并轮询，
+  // 不能把“还没有即时正文”当成 PROMPT_FAILED：隔离后业务归属不再允许落库。
+  if (mode === "deepseek" && !row.active_job_id) {
+    updatePipeline(row, {
+      state: { ...state, activeAction: target + "-prompt", activeTargetId: shot.id },
+      message: `正在编写 ${shot.code} ${label}提示词`,
+    });
+    const result = await apiCall<{ prompt?: string; panels?: unknown; mode?: string; job?: { id?: string } }>(
+      baseUrl, "POST", `/api/shots/${shot.id}/write-prompt`,
+      { target, profileId: config.textProfileId },
+    );
+    if (typeof result.prompt === "string" && result.prompt.trim()) {
+      await savePrompt(result.prompt, result.panels);
+      return;
+    }
+    if (result.job?.id || result.mode === "background") {
+      setActiveJob(row, activeJobIdFrom(result), `${target}-prompt`, shot.id, `正在编写 ${shot.code} ${label}提示词`);
+      return;
+    }
+    throw new PipelineApiError("PROMPT_FAILED", `${shot.code} 提示词没有返回可用结果`);
   }
   if (!row.active_job_id) {
     updatePipeline(row, {
       state: { ...state, activeAction: target + "-prompt", activeTargetId: shot.id },
-      message: `正在编写 ${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词`,
+      message: `正在编写 ${shot.code} ${label}提示词`,
     });
     const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/shots/${shot.id}/write-prompt/codex`, {
       target,
@@ -4775,12 +4786,12 @@ async function tickPromptStage(
       promptResumeId: state.cancelledPromptResumes?.[shot.id]?.target === target
         ? `${row.run_id}:${row.id}:${state.cancelledPromptResumes[shot.id]!.jobId}` : undefined,
     });
-    setActiveJob(row, activeJobIdFrom(queued), `${target}-prompt`, shot.id, `正在编写 ${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词`);
+    setActiveJob(row, activeJobIdFrom(queued), `${target}-prompt`, shot.id, `正在编写 ${shot.code} ${label}提示词`);
     return;
   }
   const task = await apiCall<any>(baseUrl, "POST", `/api/shots/${shot.id}/write-prompt/codex/${row.active_job_id}`);
   if (task.status === "queued" || task.status === "running") {
-    updatePipeline(row, { message: `正在编写 ${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词` });
+    updatePipeline(row, { message: `正在编写 ${shot.code} ${label}提示词` });
     return;
   }
   if (task.status === "retrying") {
@@ -4790,18 +4801,7 @@ async function tickPromptStage(
   if (task.status !== "succeeded" || !task.result?.prompt) {
     throw new PipelineApiError(task.error?.code ?? "PROMPT_FAILED", task.error?.message ?? `${shot.code} 提示词没有返回可用结果`, task.error?.retryable);
   }
-  const review = await auditShotPrompt(config, shot, target, task.result.prompt, task.result.panels ?? []);
-  const finalPrompt = reviewedPrompt(task.result.prompt, review);
-  await apiCall(baseUrl, "PATCH", `/api/shots/${shot.id}`, target === "keyframe"
-    ? { keyframePrompt: finalPrompt, keyframePanels: task.result.panels ?? [], specJson: shotSpecWithReview(shot.specJson, target, review) }
-    : { videoPrompt: finalPrompt, specJson: shotSpecWithReview(shot.specJson, target, review) });
-  updatePipeline(row, {
-    activeJobId: null,
-    state: clearActiveState(row, pipelineState(row)),
-    message: review.status === "fail"
-      ? `${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词已自动审核并补充修正要求`
-      : `${shot.code} ${target === "keyframe" ? "关键帧" : "视频"}提示词已写入并通过自动审核`,
-  });
+  await savePrompt(task.result.prompt, task.result.panels);
 }
 
 /** A source at its natural keyframe gate also needs current Last evidence.
