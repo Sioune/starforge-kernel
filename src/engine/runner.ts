@@ -743,7 +743,10 @@ function finishCurrentSuccess(job: JobRecord, output: SyncOutput, bytes: Buffer,
       videoSourceSignature?: unknown;
     } | undefined;
     const promptTarget = options?.promptTarget === "video" ? "video" : options?.promptTarget === "keyframe" ? "keyframe" : null;
-    if (options?.autoApplyPrompt === true && promptTarget && mayApply) {
+    // 流水线若把“后台任务尚未返回正文”误记成 PROMPT_FAILED，镜头会先进入 attention。
+    // 任务当时已经在跑，完成时归属是 waiting，普通 mayApply 会丢掉已成功的提示词。
+    // 只放行这一种误隔离；人工暂停、取消和其他失败码仍然不落库。
+    if (options?.autoApplyPrompt === true && promptTarget && (mayApply || promptFailedAttentionAllowsApply(job))) {
       const snapshot = fromJson<ProviderProfile>(job.profile_snapshot_json, {
         id: job.profile_id,
         label: job.profile_id,
@@ -1000,6 +1003,24 @@ function currentAttempt(job: JobRecord): boolean {
 function businessOwnerDisposition(job: JobRecord) {
   return jobBusinessOwnerDisposition(fromJson<WorkerRequest>(job.input_json, { prompt: "" }).options?.pipelineOwner,
     { type: job.target_type, id: job.target_id });
+}
+
+function promptFailedAttentionAllowsApply(job: JobRecord): boolean {
+  const owner = fromJson<WorkerRequest>(job.input_json, { prompt: "" }).options?.pipelineOwner as
+    { pipelineId?: string; runId?: string; shotNodeId?: string } | undefined;
+  if (!owner?.pipelineId || !owner.runId) return false;
+  const parent = get<{ run_id: string; status: string; error_json: string | null }>(
+    "SELECT run_id, status, error_json FROM episode_pipelines WHERE id=?", owner.pipelineId);
+  if (!parent || parent.run_id !== owner.runId || !["running", "attention"].includes(parent.status)) return false;
+  let checkpoint: { status: string; error_json: string | null } | undefined = parent;
+  if (owner.shotNodeId) {
+    if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'")) return false;
+    checkpoint = get<{ status: string; error_json: string | null }>(
+      "SELECT status, error_json FROM episode_shot_pipelines WHERE id=? AND parent_pipeline_id=? AND run_id=?",
+      owner.shotNodeId, owner.pipelineId, owner.runId);
+  }
+  if (!checkpoint || checkpoint.status !== "attention") return false;
+  return fromJson<{ code?: string }>(checkpoint.error_json, {}).code === "PROMPT_FAILED";
 }
 
 function queuedBusinessOwnerReady(job: JobRecord): boolean {
