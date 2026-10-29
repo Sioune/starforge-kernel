@@ -103,3 +103,17 @@ test("已删人物只在旧focus或台词中提及不要求补挂，确认动作
   updateShot(f.shot.id, { specJson: JSON.stringify({ firstFrame: "无人空房。", beats: [{ action: "林岚走入房间。" }] }) });
   assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
 });
+
+test("手动移除人物后，记录上的名字和台词比较不会误判为出场，但真正出场仍被阻止", () => {
+  const f = fixture(), item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "JH", entityName: "萧景衡", itemType: "identity-face", title: "面部" });
+  recordShotAssetRefExclusion(f.shot.id, item);
+  const spec = { firstFrame: "苏昭宁握笔指向记录中萧景衡的名字。", beats: [
+    { action: "萧承煜的视线从萧景衡的名字移到苏昭宁脸上。" },
+    { action: "萧承煜说苏昭宁越来越像萧景衡。" },
+  ] };
+  updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
+  assert.equal(manualAssetRefConflict(f.shot.id), null);
+  spec.beats.push({ action: "萧景衡从门外走入。" });
+  updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
+  assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
+});

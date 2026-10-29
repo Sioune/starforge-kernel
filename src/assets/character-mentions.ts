@@ -2,5 +2,14 @@
 export function hasVisibleCharacterMention(name: string, text: string): boolean {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   // “苏靖玉佩”说的是所属道具，不代表苏靖本人入镜。仍允许同段文字里后续独立出场被识别。
-  return new RegExp(`${escaped}(?!公投|投票|入口|界面|系统|记录|玉佩)`, "u").test(text);
+  const matches = text.matchAll(new RegExp(escaped, "gu"));
+  for (const match of matches) {
+    const before = text.slice(Math.max(0, match.index - 12), match.index);
+    const after = text.slice(match.index + match[0].length);
+    // 记录上的姓名和对白中的比较不等于该人物实际出场。
+    if (/^(?:公投|投票|入口|界面|系统|记录|玉佩|(?:的)?(?:名字|姓名))/.test(after)) continue;
+    if (/(?:越来越像|变得像)$/.test(before)) continue;
+    return true;
+  }
+  return false;
 }
