@@ -262,6 +262,25 @@ test("人物只在logline或台词提及：人工移除后完整清点一次，�
   assert.equal(Object.values(checkpoint(f.episode.id).state.recoveryIssues ?? {}).some((issue: any) => issue.status === "needs_decision"), false);
 });
 
+test("资产清点重复提及人工移除但未出镜的人物时自动忽略，其他实体照常处理", () => {
+  const f = fixture("林岚", true), item = listAssetItems({ dramaId: f.drama.id }).find(item => item.itemType === "identity-face")!;
+  const ref = addShotAssetRef({ shotId: f.shot.id, itemId: item.id }); assert.ok(ref.ok);
+  assert.ok(removeShotAssetRef(f.shot.id, ref.ref.id, { source: "manual" }));
+  const action = "苏昭宁解释林岚可能会离开，随后拿起案上的信件。";
+  run("UPDATE shots SET prompt=?,spec_json=? WHERE id=?", action,
+    toJson({ firstFrame: "案上放着信件。", beats: [{ action }], lastFrame: "苏昭宁拿着信件。" }), f.shot.id);
+  const input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");
+  const character = { kind: "character", name: "林岚", quote: action, visual: "人物造型", reason: "名字被提及" };
+  const single = parseAssetDiscovery(toJson({ decision: "mount", reason: "人物", entities: [character] }), input);
+  assert.equal(single.decision, "covered"); assert.deepEqual(single.entities, []);
+  const letter = { kind: "prop", name: "信件", quote: "案上放着信件", visual: "纸质信件", reason: "画面可见" };
+  const mixed = parseAssetDiscovery(toJson({ decision: "mount", reason: "清点", entities: [character, letter] }), input);
+  assert.equal(mixed.decision, "mount"); assert.deepEqual(mixed.entities.map(e => e.name), ["信件"]);
+  const plan = assetDiscoveryPlan(input, mixed); assert.equal(plan.ok, true);
+  if (plan.ok) assert.ok(plan.plan.shots[0]!.entities.every(entity => entity.name !== "林岚"));
+  assert.equal(listShotAssetRefs(f.shot.id).some(value => value.itemId === item.id), false);
+});
+
 test("人工删除使原资产报告失效，新报告也不能声明被删实体已覆盖或补回其他版本", () => {
   const f = fixture("林岚", true), item = listAssetItems({ dramaId: f.drama.id }).find(item => item.itemType === "identity-face")!;
   const input = assetDiscoveryInput(f.shot.id, "完整清点", "inventory");

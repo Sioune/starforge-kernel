@@ -145,3 +145,23 @@ test("讲述因果或计划中的人物不必入镜，真正阻止人物的画�
   updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
   assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
 });
+
+test("人物资产移除后，不同措辞的叙述、假设、台词和所属道具不再伪装成出镜", () => {
+  const f = fixture(), item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "JH", entityName: "萧景衡", itemType: "identity-face", title: "面部" });
+  recordShotAssetRefExclusion(f.shot.id, item);
+  for (const action of [
+    "苏昭宁当众解释必须抢在萧景衡之前行动。",
+    "谢沉渊分析萧景衡可能已经派人埋伏。",
+    "苏昭宁担心萧景衡走入城门以后会点火。",
+    "顾长风说「萧景衡明日便会出现在殿中」。",
+    "她指向萧景衡的信件和遗像。",
+    "真正的目标是让萧景衡不能得逞。",
+  ]) {
+    updateShot(f.shot.id, { specJson: JSON.stringify({ firstFrame: "众人围桌。", beats: [{ action }] }) });
+    assert.equal(manualAssetRefConflict(f.shot.id), null, action);
+  }
+  for (const action of ["萧景衡从门外走入。", "萧景衡站在苏昭宁身旁。", "苏昭宁拉住萧景衡。", "苏昭宁解释计划，萧景衡走入房间。", "萧景衡与苏昭宁并肩站在殿前。", "萧景衡身穿黑袍。", "萧景衡在画面右侧。", "苏昭宁和萧景衡对视。"] ) {
+    updateShot(f.shot.id, { specJson: JSON.stringify({ firstFrame: action }) });
+    assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/, action);
+  }
+});

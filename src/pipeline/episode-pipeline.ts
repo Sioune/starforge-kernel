@@ -75,7 +75,7 @@ import { keyframeRepairEvidence, keyframeRequiresStrategyChange, requiresAssetCo
 import { REVIEW_CONTRACT_VERSION, REVIEW_EVIDENCE_REQUIRED } from "../workflow/review-rules.ts";
 import { applyEpisodeMounting } from "../assets/asset-mounting.ts";
 import { assetCoverageBasis, recordAssetCoverageBasis, manualAssetRefConflict } from "../assets/asset-coverage-basis.ts";
-import { isShotAssetRefExcluded } from "../assets/asset-ref-exclusions.ts";
+import { isShotAssetRefExcluded, listShotAssetRefExclusions } from "../assets/asset-ref-exclusions.ts";
 import { recordMountedStoryEvidence, historicalMountedStoryAudit } from "../assets/mounted-story-evidence.ts";
 import { prepareAssetBriefRequest, parseAssetBriefOutput, ASSET_BRIEF_SYSTEM_PROMPT, ASSET_BRIEF_OUTPUT_SCHEMA } from "../assets/brief-writer.ts";
 import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedReconciliationCurrent, mountedReconciliationRequest,
@@ -1054,6 +1054,23 @@ function resolvedKeyframeDependency(child: PipelineRow): boolean {
     && Boolean(child.scope_shot_id && sceneRelation(child.scope_shot_id)?.ready);
 }
 
+/** Recheck an old removal conflict against current visual evidence. A saved
+ * manual exclusion remains authoritative; do not wake user-paused runs or
+ * replace an in-flight task, a separate issue, or an existing discovery. */
+function resolvedRemovedCharacterConflict(child: PipelineRow, parent: PipelineRow): boolean {
+  if (pipelineConfig(parent).runScope !== "production" || child.status !== "attention"
+    || !["prepare-assets", "write-keyframe-prompts", "generate-keyframes"].includes(child.stage)
+    || child.active_job_id || !child.scope_shot_id || pipelineLaneById.has(child.id)
+    || fromJson<{code?:string}>(child.error_json, {}).code !== "REF_MANUALLY_REMOVED") return false;
+  const state = pipelineState(child), shot = getShot(child.scope_shot_id);
+  if (!shot || state.manualShotHold || state.episodeCancellation || state.assetDiscovery || state.assetRepair
+    || state.keyframeRemediationJob || hasInFlightKeyframeWork(shot.id)) return false;
+  if (!listShotAssetRefExclusions(shot.id).some(exclusion => exclusion.kind === "character")) return false;
+  if (manualAssetRefConflict(shot.id)) return false;
+  return !Object.values(state.recoveryIssues ?? {}).some(issue => issue.runId === child.run_id
+    && issue.status !== "resolved" && issue.code !== "REF_MANUALLY_REMOVED");
+}
+
 /** Attention is an aggregate display, not a user pause. Recompute schedulability
  * from the original run after a real resolution, a returned result, or a newly
  * added independent shot. No child error, retry ledger or payment ceiling resets. */
@@ -1084,7 +1101,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     const preparations = permitted.filter(child => recoveredOriginalVideoPreparation(child, parent));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!;
-      if (child.status === "attention") return Boolean(resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(resolvedRemovedCharacterConflict(child, parent) || resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
         || changedBlockedCheckpointCanContinue(child, parent, shot));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -1096,12 +1113,24 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
-    const returned = permitted.filter(child => resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
+    const returned = permitted.filter(child => resolvedRemovedCharacterConflict(child, parent) || resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
     if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
     if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
       message: "检测到已解决的卡点或可独立推进工作，原自动化接管后续；其余卡点、人工暂停和生成预算保留" });
     for (const repaired of returned) {
+      if (resolvedRemovedCharacterConflict(repaired, parent)) {
+        const next = { ...pipelineState(repaired) };
+        delete next.blockedInputSignature; delete next.activeRecoveryKey;
+        next.recoveryIssues = Object.fromEntries(Object.entries(next.recoveryIssues ?? {}).map(([key, issue]) => [key,
+          issue.runId === repaired.run_id && issue.code === "REF_MANUALLY_REMOVED" && issue.status !== "resolved"
+            ? { ...issue, status: "resolved" as const, nextCheckAt: undefined, resolvedAt: nowIso(), resolutionEvidence: "manual-exclusion-rechecked" as const } : issue]));
+        updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
+          message: "已复核人工移除的人物仅被提及，自动继续原检查点；原资产、次数和其他卡点保留" });
+        recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
+          detail: { action: "manual-exclusion-rechecked", checkpointId: repaired.id, result: "resumed", budget: "unchanged" } });
+        continue;
+      }
       if (resolvedKeyframeDependency(repaired)) {
         const next = clearActiveState(repaired, pipelineState(repaired));
         delete next.dependencyWait; delete next.blockedInputSignature;

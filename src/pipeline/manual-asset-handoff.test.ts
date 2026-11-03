@@ -10,6 +10,7 @@ const { db, get, all, run, newId, toJson } = await import("../db.ts");
 const { createDrama, createEpisode, createShot, createShotAsset } = await import("../domain.ts");
 const { createAssetItem } = await import("../assets/asset-items.ts");
 const { addShotAssetRef } = await import("../assets/shot-refs.ts");
+const { recordShotAssetRefExclusion } = await import("../assets/asset-ref-exclusions.ts");
 const { assetDiscoveryInput } = await import("../assets/runtime-asset-discovery.ts");
 const { assetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { propAppearanceContext, propAppearanceAuditRequest } = await import("../assets/prop-appearance.ts");
@@ -80,6 +81,31 @@ function fixture(mode: "keyframe-gated" | "end-to-end", missing = false) {
   if (missing) run("UPDATE asset_items SET status='draft',approved_asset_id=NULL WHERE id=?", location.id);
   return { episode, shot, parent, childId, siblingId, jobId: made.job.id, state, location, locationFile, propFile, blockedAt };
 }
+
+for (const scenario of ["nonvisual", "visual", "paused", "other-issue"] as const)
+test(`人物移除的旧卡点按当前画面复核并保留用户边界：${scenario}`, () => {
+  const f = fixture("keyframe-gated");
+  const item = createAssetItem({ dramaId: get<any>("SELECT drama_id FROM episodes WHERE id=?", f.episode.id)!.drama_id,
+    kind: "character", entityCode: "JH", entityName: "萧景衡", itemType: "identity-face", title: "面部" });
+  recordShotAssetRefExclusion(f.shot.id, item);
+  const text = scenario === "visual" ? "萧景衡从门外走入。" : "苏昭宁解释萧景衡可能已经离开。";
+  run("UPDATE shots SET spec_json=? WHERE id=?", toJson({ firstFrame: text }), f.shot.id);
+  const key = `generate-keyframes:${f.shot.id}:blocked`, state = { blockedInputSignature: "v1", activeRecoveryKey: key,
+    retryAttempts: { original: { technical: 1, content: 2, paid: 3 } },
+    recoveryIssues: { [key]: { key, runId: f.parent.run_id, inputVersion: "v1", code: "REF_MANUALLY_REMOVED", status: "needs_decision", attempts: { technical: 1, content: 2, paid: 3 } },
+      ...(scenario === "other-issue" ? { other: { key: "other", runId: f.parent.run_id, code: "OTHER", status: "needs_decision" } } : {}) } };
+  const error = toJson({ code: "REF_MANUALLY_REMOVED", message: "旧人物冲突" });
+  run("UPDATE episode_shot_pipelines SET stage='generate-keyframes',active_job_id=NULL,state_json=?,error_json=? WHERE id=?", toJson(state), error, f.childId);
+  run("UPDATE episode_pipelines SET status=?,stage='generate-keyframes',error_json=? WHERE id=?", scenario === "paused" ? "paused" : "attention", error, f.parent.id);
+  const jobs = all("SELECT * FROM jobs ORDER BY id"), sibling = get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.siblingId);
+  reconcileAutomaticShotContinuations(f.episode.id);
+  const actual = get<any>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.childId)!;
+  assert.equal(actual.status, scenario === "nonvisual" ? "running" : "attention");
+  assert.deepEqual(JSON.parse(actual.state_json).retryAttempts, state.retryAttempts);
+  assert.deepEqual(all("SELECT * FROM jobs ORDER BY id"), jobs);
+  assert.deepEqual(get("SELECT * FROM episode_shot_pipelines WHERE id=?", f.siblingId), sibling);
+  if (scenario === "nonvisual") assert.equal(JSON.parse(actual.state_json).recoveryIssues[key].status, "resolved");
+});
 
 for (const mode of ["keyframe-gated", "end-to-end"] as const)
 test(`${mode}: 实际人工特批接回取消且未执行的原造型核验；旧任务、预算和人工确认节点保留`, async () => {

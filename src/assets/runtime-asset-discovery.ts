@@ -14,6 +14,7 @@ import { mountedEvidenceAuditReceiptMatches, parseMountedEvidenceAudit } from ".
 import { mountedStoryHistory, type MountedStoryHistory } from "./mounted-story-evidence.ts";
 import { currentHumanEntityDecisions, type HumanEntityDecisionReceipt } from "./human-entity-decisions.ts";
 import { isShotAssetRefExcluded, listShotAssetRefExclusions } from "./asset-ref-exclusions.ts";
+import { hasExplicitVisualCharacter } from "./character-mentions.ts";
 import { confirmedAssetStory, sceneAssetContext, localSceneAliases, validateSceneBindings, decodeSceneQuotePair, decodeVisibleStoryQuote, sceneVisibleQuote,
   SCENE_BINDINGS_SCHEMA, SCENE_BINDINGS_EVIDENCE_SCHEMA,
   assertSceneBindingApproval, type SceneAssetContext, type SceneAssetBinding } from "./scene-asset-binding.ts";
@@ -193,6 +194,39 @@ export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, pro
     || (["rewrite-prompt", "needs-decision", "correct-asset"].includes(report.decision) && report.entities.length)) return invalid("结论与实体清单矛盾");
   if (report.decision === "correct-asset") validateFormalCorrections(input.formal, report.corrections);
   else if (report.corrections !== undefined && (!Array.isArray(report.corrections) || report.corrections.length)) return invalid("非纠形决策不能夹带正式资产修订");
+  // An inventory model can repeat an explicitly removed character because its
+  // name appears in dialogue or a plan. Drop only that nonvisual proposal and
+  // its bindings; keep validating and applying every other proposed entity.
+  // The input signature still fences older reports and the mounting layer still
+  // prevents excluded references and alternate identities from being restored.
+  if (input.purpose === "inventory" && input.excluded?.length && ["mount", "covered"].includes(report.decision)) {
+    let story: { narrative?: { firstFrame?: unknown; lastFrame?: unknown; beats?: unknown } } = {};
+    try { story = JSON.parse(input.confirmed); } catch { /* unstructured input is not safe to simplify */ }
+    const narrative = story.narrative;
+    const visual = [narrative?.firstFrame, narrative?.lastFrame,
+      ...(Array.isArray(narrative?.beats) ? narrative.beats.map(beat => beat && typeof beat === "object" ? (beat as { action?: unknown }).action : undefined) : [])]
+      .filter((value): value is string => typeof value === "string" && Boolean(value.trim()));
+    if (visual.length) {
+      const ignored = report.entities.filter(entity => {
+        if (!entity || entity.kind !== "character" || typeof entity.name !== "string" || !entity.name.trim()) return false;
+        const names = [entity.name, ...input.library.filter(item => item.kind === "character"
+          && (item.name === entity.name || item.aliases.includes(entity.name))).flatMap(item => [item.name, ...item.aliases])];
+        const norm = (value: string) => value.replace(/\s+/gu, "").toLocaleLowerCase();
+        return input.excluded!.some(exclusion => exclusion.kind === "character" && names.some(name => norm(name) === norm(exclusion.entityName)))
+          && !names.some(name => hasExplicitVisualCharacter(name, visual.join("\n")));
+      });
+      if (ignored.length) {
+        for (const entity of ignored) {
+          if ([entity.name, entity.visual, entity.quote, entity.reason].some(value => typeof value !== "string" || !value.trim())
+            || !input.confirmed.includes(decodeVisibleStoryQuote(input.confirmed, entity.quote))) return invalid("被移除人物的原始出场依据无效");
+        }
+        const keys = new Set(ignored.map(entity => `${entity.kind}:${entity.name}`));
+        report.entities = report.entities.filter(entity => !keys.has(`${entity.kind}:${entity.name}`));
+        if (Array.isArray(report.bindings)) report.bindings = report.bindings.filter(binding => !keys.has(`${binding.kind}:${binding.mention}`));
+        if (report.decision === "mount" && !report.entities.length) report.decision = "covered";
+      }
+    }
+  }
   if (input.purpose === "mounted") {
     if (!["covered", "needs-decision"].includes(report.decision) || report.bindings?.length)
       return invalid("挂载用途核验不能扩展为新实体或邻镜绑定");

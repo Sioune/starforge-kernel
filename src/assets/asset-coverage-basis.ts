@@ -6,7 +6,7 @@ import { localSceneBindings } from "./scene-asset-binding.ts";
 import { mountedReconciliationBindings } from "./mounted-asset-reconciliation.ts";
 import { propAppearanceBindings } from "./prop-appearance.ts";
 import { getAssetItem, listAssetItems } from "./asset-items.ts";
-import { hasVisibleCharacterMention } from "./character-mentions.ts";
+import { hasExplicitVisualCharacter } from "./character-mentions.ts";
 import { listShotAssetRefExclusions } from "./asset-ref-exclusions.ts";
 
 /** Removal is a human decision, not an automatic missing-asset repair request.
@@ -33,7 +33,7 @@ export function manualAssetRefConflict(shotId: string): string | null {
         || Boolean(item.entityName && exclusion.entityName && normalized(item.entityName) === normalized(exclusion.entityName))));
     const names = [exclusion.entityName, ...(item ? [item.entityName, ...readAssetContinuity(item.specJson).aliases] : []),
       ...identities.flatMap(item => [item.entityName, ...readAssetContinuity(item.specJson).aliases])].filter(Boolean);
-    return names.some(name => exclusion.kind === "character" ? hasVisibleCharacterMention(name, text) : text.includes(name));
+    return names.some(name => exclusion.kind === "character" ? hasExplicitVisualCharacter(name, text) : text.includes(name));
   }).map(exclusion => exclusion.entityName))];
   return names.length ? `当前确认画面仍要求「${names.join("、")}」，但其资产引用已被人工移除；请核对画面描述或明确重新挂载。自动化不会恢复已移除引用、补建替代资产或重复生成。` : null;
 }
