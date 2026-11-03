@@ -131,3 +131,17 @@ test("讨论不能刺杀某人及其皇帝身份不要求人物出场，同段�
   updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
   assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
 });
+
+test("讲述因果或计划中的人物不必入镜，真正阻止人物的画面仍须引用", () => {
+  const f = fixture(), item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "JH", entityName: "萧景衡", itemType: "identity-face", title: "面部" });
+  recordShotAssetRefExclusion(f.shot.id, item);
+  const spec = { firstFrame: "苏昭宁站在桌旁。", beats: [
+    { action: "苏昭宁拿起十年后的信，扫过尸检记录、地道图和货单，当众把争位与死亡之间的错误因果改为阻止萧景衡点火。" },
+    { action: "苏昭宁讲清真正因果是阻止萧景衡点火；众人凝神听取。" },
+  ] };
+  updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
+  assert.equal(manualAssetRefConflict(f.shot.id), null);
+  spec.beats.push({ action: "苏昭宁冲上前阻止萧景衡点火。" });
+  updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
+  assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
+});
