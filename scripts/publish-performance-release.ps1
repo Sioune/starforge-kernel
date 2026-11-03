@@ -7,7 +7,9 @@ function FileSha256([string]$path) {
 $binding=Get-Content -LiteralPath $Plan -Raw | ConvertFrom-Json
 $planHash=FileSha256 $Plan
 $guard=Join-Path $PSScriptRoot 'performance-release-guard.mjs'
-. (Join-Path $PSScriptRoot 'tcp-listener-owners.ps1')
+$listenerHelper=Join-Path $PSScriptRoot 'tcp-listener-owners.ps1'
+if($binding.helperHashes.'tcp-listener-owners.ps1' -notmatch '^[a-f0-9]{64}$' -or (FileSha256 $listenerHelper) -ne $binding.helperHashes.'tcp-listener-owners.ps1'){throw 'Verified listener helper changed'}
+. $listenerHelper
 $node=$binding.node
 function Guard([string]$mode,[string]$file='') {
   if((FileSha256 $Plan) -ne $planHash){throw 'Release plan changed during publication'}

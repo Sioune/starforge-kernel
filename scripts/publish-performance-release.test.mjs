@@ -77,7 +77,7 @@ $preflight=Join-Path $PSScriptRoot 'preflight.json';$frozen=$preflight+'.fenced-
 [IO.File]::WriteAllText($frozen,'latest-original-observation-and-human-choice')
 $script:outcome=@{stopped=$true;fencedSnapshot=$frozen;fencedSnapshotSha256=(FileSha256 $frozen)}
 function Guard {param($mode,$file) return $script:outcome}
-function Get-NetTCPConnection {param($State,$LocalPort,$ErrorAction) return $null}
+function Get-StarforgeListenerOwners {param($Port) if($Port -ne 8788){throw 'Unexpected fixture port'}}
 if(!(StopHost $preflight)){throw 'Verified fixture stop failed'}
 if($script:lastFencedSnapshot -ne $frozen){throw 'Frozen baseline was not selected'}
 $copy=$ast.Find({param($node) $node -is [Management.Automation.Language.CommandAst] -and $node.GetCommandName() -eq 'Copy-Item' -and $node.Extent.Text -match 'lastFencedSnapshot'},$false)
