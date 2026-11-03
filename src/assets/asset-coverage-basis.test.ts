@@ -117,3 +117,17 @@ test("手动移除人物后，记录上的名字和台词比较不会误判为�
   updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
   assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
 });
+
+test("讨论不能刺杀某人及其皇帝身份不要求人物出场，同段真实出场仍不能漏检", () => {
+  const f = fixture(), item = createAssetItem({ dramaId: f.drama.id, kind: "character", entityCode: "JH", entityName: "萧景衡", itemType: "identity-face", title: "面部" });
+  recordShotAssetRefExclusion(f.shot.id, item);
+  const spec = { firstFrame: "苏昭宁面对顾长风。", beats: [
+    { action: "顾长风示意苏昭宁不能直接刺杀萧景衡，并警告近卫可能点火。" },
+    { action: "苏昭宁说明真正要先摧毁的是萧景衡的皇帝身份；众人开始拓印。" },
+  ] };
+  updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
+  assert.equal(manualAssetRefConflict(f.shot.id), null);
+  spec.beats.push({ action: "萧景衡从门外走入。" });
+  updateShot(f.shot.id, { specJson: JSON.stringify(spec) });
+  assert.match(manualAssetRefConflict(f.shot.id)!, /人工移除/);
+});
