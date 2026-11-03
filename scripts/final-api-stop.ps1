@@ -25,6 +25,7 @@ public static class StarforgeApiHandle {
   [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr handle);
 }
 '@
+. (Join-Path $PSScriptRoot 'tcp-listener-owners.ps1')
 $handle=[IntPtr]::Zero; $frozen=$false; $terminated=$false
 function Output([string]$line){[Console]::Out.WriteLine($line);[Console]::Out.Flush()}
 function Command([int]$milliseconds){return [StarforgeApiHandle]::ReadCommand($milliseconds)}
@@ -34,14 +35,8 @@ function CheckIdentity {
   $hash=[Security.Cryptography.SHA256]::Create()
   try{$actual=([BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes([string]$row.CommandLine)))).Replace('-','').ToLowerInvariant()}finally{$hash.Dispose()}
   if($actual -ne $ExpectedCommandHash -or $row.CreationDate.ToUniversalTime().Ticks.ToString() -ne $ExpectedBirth){throw 'Verified API full command or birth changed'}
-  $listeners=[Collections.Generic.HashSet[int]]::new()
-  $table=@(& (Join-Path $env:SystemRoot 'System32/netstat.exe') -ano)
-  if($LASTEXITCODE -ne 0){throw 'API listener evidence unavailable'}
-  foreach($line in $table){
-    $parts=$line.Trim() -split '\s+'
-    if($parts.Length -eq 5 -and $parts[0] -eq 'TCP' -and $parts[3] -eq 'LISTENING' -and $parts[1] -match ":$ExpectedPort`$"){[void]$listeners.Add([int]$parts[4])}
-  }
-  if($listeners.Count -ne 1 -or !$listeners.Contains($ProcessId)){throw 'Unique API listener owner changed'}
+  $listeners=@(Get-StarforgeListenerOwners $ExpectedPort)
+  if($listeners.Count -ne 1 -or $listeners[0] -ne $ProcessId){throw 'Unique API listener owner changed'}
 }
 try {
   if($ProcessId -le 0 -or $ExpectedBirth -notmatch '^\d+$' -or $ExpectedCommandHash -notmatch '^[a-f0-9]{64}$'){throw 'Invalid API process identity'}

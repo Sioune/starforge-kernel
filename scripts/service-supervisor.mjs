@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, readFileSync, appendFileSync, existsSync, renameSync, openSync, closeSync, statSync, realpathSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 export const delay = ms => new Promise(r => setTimeout(r, ms));
@@ -57,11 +57,14 @@ $rows=@($all | ForEach-Object { @{pid=[int]$_.ProcessId; birth=$_.CreationDate.T
 `;
   // NetTCPIP's CIM provider can hang even while the kernel's TCP table is healthy.
   // Native netstat supplies listener PIDs; birth+complete-command proof stays CIM.
-  const [{ stdout }, { stdout: table }] = await Promise.all([exec(c.powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
+  const ownerScript = fileURLToPath(new URL('./tcp-listener-owners.ps1', import.meta.url));
+  const [{ stdout }, { stdout: owners }] = await Promise.all([exec(c.powershell, ['-NoProfile', '-NonInteractive', '-Command', script], {
     windowsHide: true, timeout: c.probeTimeoutMs ?? 30000, maxBuffer: 512000,
     env: { ...process.env, SF_PROBE_PIDS: pids.join(','), SF_PROBE_OWNED: includeOwned ? '1' : '0', SF_PROBE_MARKER: c.marker, SF_PROBE_PORT: String(c.port) },
-  }),exec(join(process.env.SystemRoot || 'C:\\Windows','System32','netstat.exe'),['-ano'],{windowsHide:true,timeout:5000,maxBuffer:2*1024*1024})]);
-  return {...JSON.parse(stdout.replace(/^\uFEFF/, '').trim()),listeners:netstatListenerPids(table,c.port)};
+  }), exec(c.powershell, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', ownerScript, '-Port', String(c.port)], { windowsHide: true, timeout: 10000, maxBuffer: 512000 })]);
+  const listeners = JSON.parse(owners.replace(/^\uFEFF/, '').trim());
+  if (!Array.isArray(listeners) || listeners.some(pid => !Number.isInteger(pid) || pid <= 0)) throw new Error('Unverifiable TCP listener owners');
+  return {...JSON.parse(stdout.replace(/^\uFEFF/, '').trim()),listeners};
 }
 
 export const sameProcess = (row, identity) => !!row && !!identity && row.pid === identity.pid && row.birth === identity.birth && row.command === identity.command;

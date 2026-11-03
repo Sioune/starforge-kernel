@@ -11,7 +11,7 @@ import { registerHooks, syncBuiltinESMExports } from 'node:module';
 import { releaseSourceFingerprint } from './release-source-fingerprint.mjs';
 
 export const digest = value => createHash('sha256').update(value).digest('hex');
-export const releaseHelperNames = ['performance-release-guard.mjs', 'release-source-fingerprint.mjs', 'publish-performance-release.ps1', 'final-api-stop.ps1'];
+export const releaseHelperNames = ['performance-release-guard.mjs', 'release-source-fingerprint.mjs', 'publish-performance-release.ps1', 'final-api-stop.ps1', 'tcp-listener-owners.ps1'];
 export function assertHelperHashes(plan, directory) {
   for (const name of releaseHelperNames) assert.equal(digest(readFileSync(join(directory, name))), plan.helperHashes[name], 'Verified publisher helper changed: ' + name);
 }
@@ -894,7 +894,7 @@ async function command(plan, mode, file) {
     assert(lstatSync(plan.rollback).isSymbolicLink(), 'Rollback must be the verified junction');
     assert.equal(canonical(realpathSync(plan.rollback)), canonical(plan.previous));
     assert.equal(digest(readFileSync(plan.config)), plan.configSha256);
-    const { loadConfig, store, probe, ownedProcesses } = await import(pathToFileURL(join(plan.previous, 'scripts/service-supervisor.mjs')).href);
+    const { loadConfig, store, probe, ownedProcesses } = await import(pathToFileURL(join(plan.candidate, 'scripts/service-supervisor.mjs')).href);
     const config = loadConfig(plan.config), control = store(config);
     try {
       assert(provenSupervisorStop(control.get('desired'), stopReceipts(plan), plan.revision, plan.previous), 'No original verified stop proof for missing pointer recovery');
@@ -924,7 +924,7 @@ async function command(plan, mode, file) {
     for (const name of readdirSync(plan.tasks).filter(name => name.endsWith('.json'))) { copyFileSync(join(plan.tasks, name), join(destination, name)); assert.equal(digest(readFileSync(join(plan.tasks, name))), digest(readFileSync(join(destination, name)))); }
     return { integrity: 'ok', taskPackages: readdirSync(destination).length };
   } else if (mode === 'stop-verified-host') {
-    const { loadConfig, probe, ownedProcesses, sameProcess, store } = await import(pathToFileURL(join(plan.previous, 'scripts/service-supervisor.mjs')).href);
+    const { loadConfig, probe, ownedProcesses, sameProcess, store } = await import(pathToFileURL(join(plan.candidate, 'scripts/service-supervisor.mjs')).href);
     assert.equal(digest(readFileSync(plan.config)), plan.configSha256, 'Service configuration changed');
     const config = loadConfig(plan.config);
     const target = canonical(realpathSync(plan.current));

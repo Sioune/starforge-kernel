@@ -7,11 +7,12 @@ function FileSha256([string]$path) {
 $binding=Get-Content -LiteralPath $Plan -Raw | ConvertFrom-Json
 $planHash=FileSha256 $Plan
 $guard=Join-Path $PSScriptRoot 'performance-release-guard.mjs'
+. (Join-Path $PSScriptRoot 'tcp-listener-owners.ps1')
 $node=$binding.node
 function Guard([string]$mode,[string]$file='') {
   if((FileSha256 $Plan) -ne $planHash){throw 'Release plan changed during publication'}
   foreach($proof in $binding.helperHashes.PSObject.Properties){
-    if($proof.Name -notin @('performance-release-guard.mjs','release-source-fingerprint.mjs','publish-performance-release.ps1','final-api-stop.ps1')){throw 'Unexpected release helper'}
+    if($proof.Name -notin @('performance-release-guard.mjs','release-source-fingerprint.mjs','publish-performance-release.ps1','final-api-stop.ps1','tcp-listener-owners.ps1')){throw 'Unexpected release helper'}
     if((FileSha256 (Join-Path $PSScriptRoot $proof.Name)) -ne $proof.Value){throw 'Verified release helper changed'}
   }
   $items=@('--disable-warning=ExperimentalWarning',$guard,$mode,$Plan)
@@ -71,7 +72,7 @@ function StopHost([string]$snapshot) {
     $script:lastFencedSnapshot=$expectedFrozen
   }elseif(!$stop.alreadyExited){throw 'Verified API stop did not provide its frozen baseline'}
   $deadline=[DateTime]::UtcNow.AddSeconds(30)
-  while(Get-NetTCPConnection -State Listen -LocalPort 8788 -ErrorAction SilentlyContinue) {
+  while(@(Get-StarforgeListenerOwners 8788).Count -gt 0) {
     if([DateTime]::UtcNow -gt $deadline){throw 'Verified API host did not stop'}
     Start-Sleep -Milliseconds 250
   }
