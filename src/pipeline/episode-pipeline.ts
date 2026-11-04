@@ -1098,6 +1098,53 @@ function returnedOriginalKeyframeQc(child: PipelineRow, parent: PipelineRow): bo
     && Number.isFinite(Date.parse(qc.updatedAt)) && Date.parse(qc.updatedAt) > Date.parse(child.updated_at));
 }
 
+/** A different, currently selected and accepted candidate can supersede an old
+ * QC error. Retire only that error; never resume the keyframe-review gate. */
+function settleSupersededKeyframeQc(child: PipelineRow, parent: PipelineRow): void {
+  if (pipelineConfig(parent).runScope !== "production" || child.run_id !== parent.run_id
+    || child.status !== "paused" || child.stage !== "keyframe-review" || child.active_job_id || !child.scope_shot_id
+    || pipelineLaneById.has(child.id)) return;
+  const state = pipelineState(child), asset = selectedAssets(child.scope_shot_id, "image");
+  if (!asset || !existsSync(asset.path)) return;
+  const qc = getKeyframeImageQc(asset.id);
+  if (!keyframeQcAccepted(qc)) return;
+  const reviewedAt = qc!.manualReview?.valid ? qc!.manualReview.createdAt : qc!.updatedAt;
+  const reviewedTime = Date.parse(reviewedAt);
+  if (!Number.isFinite(reviewedTime)) return;
+  let changed = false;
+  const recoveryIssues = Object.fromEntries(Object.entries(state.recoveryIssues ?? {}).map(([key, issue]) => {
+    if (issue.runId !== child.run_id || issue.status === "resolved"
+      || !/^(?:KEYFRAME_IMAGE_QC_|KEYFRAME_QC_REFERENCE_PREPARATION_FAILED)/u.test(issue.code)
+      || !Number.isFinite(Date.parse(issue.updatedAt)) || reviewedTime <= Date.parse(issue.updatedAt)) return [key, issue];
+    changed = true;
+    return [key, { ...issue, status: "resolved" as const, nextCheckAt: undefined, resolvedAt: nowIso(),
+      resolutionEvidence: "original-review-received" as const }];
+  }));
+  if (!changed) return;
+  const next = { ...state, recoveryIssues };
+  if (next.activeRecoveryKey && recoveryIssues[next.activeRecoveryKey]?.status === "resolved") delete next.activeRecoveryKey;
+  updatePipeline(child, { state: next }, parent.status);
+  const storedChild = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
+  const liveParent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", parent.id);
+  if (!storedChild || !liveParent || storedChild.run_id !== parent.run_id || liveParent.run_id !== parent.run_id
+    || !["running", "attention"].includes(liveParent.status)) return;
+  const storedIssues = pipelineState(storedChild).recoveryIssues ?? {}, parentState = pipelineState(liveParent);
+  let parentChanged = false;
+  const parentIssues = Object.fromEntries(Object.entries(parentState.recoveryIssues ?? {}).map(([key, issue]) => {
+    const prefix = `${child.scope_shot_id}:`;
+    const settled = key.startsWith(prefix) ? storedIssues[key.slice(prefix.length)] : undefined;
+    if (!settled || settled.status !== "resolved" || settled.resolutionEvidence !== "original-review-received"
+      || issue.status === "resolved" || issue.runId !== settled.runId || issue.code !== settled.code
+      || issue.inputVersion !== settled.inputVersion) return [key, issue];
+    parentChanged = true;
+    return [key, { ...issue, status: "resolved" as const, nextCheckAt: undefined, resolvedAt: settled.resolvedAt,
+      resolutionEvidence: "original-review-received" as const }];
+  }));
+  if (parentChanged) updatePipeline(liveParent, { state: { ...parentState, recoveryIssues: parentIssues } }, liveParent.status);
+  recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: child.scope_shot_id, kind: "recovery",
+    detail: { action: "selected-keyframe-qc-supersedes-error", checkpointId: child.id, assetId: asset.id, result: "resolved", budget: "unchanged" } });
+}
+
 /** Attention is an aggregate display, not a user pause. Recompute schedulability
  * from the original run after a real resolution, a returned result, or a newly
  * added independent shot. No child error, retry ledger or payment ceiling resets. */
@@ -1107,7 +1154,9 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     ...(episodeId ? [episodeId] : []))) {
     if (!SHOT_WORK_STAGES.has(parent.stage) || pipelineLaneById.has(parent.id)) continue;
     parent = reconcileSavedShotScope(parent);
-    const state = pipelineState(parent), config = pipelineConfig(parent), children = shotRows(parent);
+    const state = pipelineState(parent), config = pipelineConfig(parent);
+    for (const child of shotRows(parent)) settleSupersededKeyframeQc(child, parent);
+    const children = shotRows(parent);
     if (parent.status === "running" && !children.some(child => child.status === "attention")) continue;
     const shots = listShots(parent.episode_id);
     const automatic = config.executionMode === "end-to-end" && config.runScope === "production";

@@ -127,6 +127,30 @@ test(`原关键帧重新质检回执衔接：${result}`, () => {
   assert.equal(f.jobs(), jobs); assert.deepEqual(JSON.parse(row.state_json).recoveryIssues[key].attempts, issue.attempts);
   if (shouldResume) assert.equal(JSON.parse(row.state_json).recoveryIssues[key].resolutionEvidence, "original-review-received");
 });
+for (const result of ["passed", "warning", "failed", "stale", "parent-paused"] as const)
+test(`新优选候选结清旧质检异常但保留整集确认：${result}`, () => {
+  const f = fixture("keyframe-gated"), old = new Date(Date.now() - 60000).toISOString(), now = nowIso();
+  const key = `generate-keyframes:${f.shot.id}:blocked`, code = "KEYFRAME_QC_REFERENCE_PREPARATION_FAILED";
+  const issue = { key, runId: f.parent.runId, inputVersion: "original", code, message: "旧 FFmpeg 错误", category: "decision", action: "request-decision",
+    status: "needs_decision", attempts: { technical: 0, content: 2, paid: 0 }, firstSeenAt: old, updatedAt: old };
+  run("UPDATE episode_shot_pipelines SET status='paused',stage='keyframe-review',active_job_id=NULL,state_json=?,error_json=NULL WHERE id=?",
+    toJson({ recoveryIssues: { [key]: issue }, activeRecoveryKey: key }), f.childId);
+  const aggregateKey = `${f.shot.id}:${key}`;
+  run("UPDATE episode_pipelines SET status=?,state_json=? WHERE id=?", result === "parent-paused" ? "paused" : "attention",
+    toJson({ shotSchedulerVersion: 1, recoveryIssues: { [aggregateKey]: issue } }), f.parent.id);
+  assert.ok(selectAsset(f.shot.id, f.manual.id));
+  const status = result === "failed" ? "failed" : result === "warning" ? "warning" : "passed";
+  const signature = result === "stale" ? "old-input" : keyframeContinuitySignature(f.shot.id, f.manual.id);
+  run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,references_json,profile_id,created_at,updated_at,finished_at)
+    VALUES(?,?,?,?,'[]','text-codex-local',?,?,?)`, f.manual.id, f.shot.id, status,
+    toJson({ version: "keyframe-image-qc-v3", overall: status === "failed" ? "fail" : "pass", continuitySignature: signature, findings: [] }), now, now, now);
+  const jobs = f.jobs(); reconcileAutomaticShotContinuations(f.episode.id);
+  const child = f.row(), shouldResolve = ["passed", "warning"].includes(result);
+  assert.equal(child.status, "paused"); assert.equal(child.stage, "keyframe-review"); assert.equal(child.active_job_id, null);
+  assert.equal(JSON.parse(child.state_json).recoveryIssues[key].status, shouldResolve ? "resolved" : "needs_decision");
+  assert.equal(JSON.parse(f.parentRow().state_json).recoveryIssues[aggregateKey].status, shouldResolve ? "resolved" : "needs_decision");
+  assert.equal(f.jobs(), jobs); assert.equal(selectedAssets(f.shot.id, "image")!.id, f.manual.id);
+});
 function routePrivateBackend() {
   let generationCalls = 0;
   globalThis.fetch = async (input, options) => {
