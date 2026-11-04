@@ -1090,6 +1090,9 @@ function returnedOriginalKeyframeQc(child: PipelineRow, parent: PipelineRow): bo
   const asset = assetId && getAsset(assetId), selected = selectedAssets(child.scope_shot_id, "image");
   if (!asset || asset.shotId !== child.scope_shot_id || asset.kind !== "image" || asset.jobId !== execution.job.id
     || !existsSync(asset.path) || selected && selected.id !== asset.id) return false;
+  const shot = getShot(child.scope_shot_id);
+  if (!shot || keyframeGenerationInputStale(execution.request, keyframeInputSignature(shot),
+    listShotAssetRefs(shot.id).map(ref => ref.itemId))) return false;
   const qc = getKeyframeImageQc(asset.id);
   return Boolean(qc && ["passed", "warning", "failed"].includes(qc.status)
     && Number.isFinite(Date.parse(qc.updatedAt)) && Date.parse(qc.updatedAt) > Date.parse(child.updated_at));

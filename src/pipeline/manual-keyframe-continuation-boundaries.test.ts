@@ -104,7 +104,7 @@ function fixture(mode: Mode = "end-to-end") {
     row, parentRow, changeState, candidate, images, jobs, keptRound };
 }
 type Fixture = ReturnType<typeof fixture>;
-for (const result of ["passed", "warning", "failed", "stale", "paused-parent", "other-issue"] as const)
+for (const result of ["passed", "warning", "failed", "stale", "changed-generation", "paused-parent", "other-issue"] as const)
 test(`原关键帧重新质检回执衔接：${result}`, () => {
   const f = fixture("keyframe-gated"), old = new Date(Date.now() - 60000).toISOString(), now = nowIso();
   const key = `generate-keyframes:${f.shot.id}:blocked`, code = "KEYFRAME_QC_REFERENCE_PREPARATION_FAILED";
@@ -115,6 +115,7 @@ test(`原关键帧重新质检回执衔接：${result}`, () => {
   const error = toJson({ code, message: "旧 FFmpeg 路径不存在" });
   run("UPDATE episode_shot_pipelines SET state_json=?,active_job_id=?,error_json=?,updated_at=? WHERE id=?", toJson(state), f.jobId, error, old, f.childId);
   run("UPDATE episode_pipelines SET status=?,error_json=? WHERE id=?", result === "paused-parent" ? "paused" : "attention", error, f.parent.id);
+  if (result === "changed-generation") updateShot(f.shot.id, { keyframePrompt: "用户后来重新修改的关键帧描述" });
   const status = result === "failed" ? "failed" : result === "warning" ? "warning" : "passed";
   const signature = result === "stale" ? "old-input" : keyframeContinuitySignature(f.shot.id, f.manual.id);
   run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,references_json,profile_id,created_at,updated_at,finished_at)
