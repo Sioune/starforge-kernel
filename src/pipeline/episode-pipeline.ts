@@ -1071,6 +1071,30 @@ function resolvedRemovedCharacterConflict(child: PipelineRow, parent: PipelineRo
     && issue.status !== "resolved" && issue.code !== "REF_MANUALLY_REMOVED");
 }
 
+/** A later QC receipt replaces an old technical failure for the same original
+ * image. A failed content review is reprocessed as a failure, never as a pass. */
+function returnedOriginalKeyframeQc(child: PipelineRow, parent: PipelineRow): boolean {
+  if (pipelineConfig(parent).runScope !== "production" || child.status !== "attention"
+    || child.stage !== "generate-keyframes" || !child.scope_shot_id || !child.active_job_id
+    || pipelineLaneById.has(child.id) || child.run_id !== parent.run_id) return false;
+  const code = fromJson<{code?:string}>(child.error_json, {}).code ?? "";
+  if (!/^(?:KEYFRAME_IMAGE_QC_|KEYFRAME_QC_REFERENCE_PREPARATION_FAILED)/u.test(code)) return false;
+  const state = pipelineState(child);
+  if (state.manualShotHold || state.episodeCancellation || state.assetDiscovery || state.assetRepair || state.keyframeRemediationJob) return false;
+  if (Object.values(state.recoveryIssues ?? {}).some(issue => issue.runId === child.run_id
+    && issue.status !== "resolved" && issue.code !== code)) return false;
+  const execution = getJobExecution(child.active_job_id);
+  if (!execution || execution.job.status !== "succeeded" || execution.job.capability !== "image"
+    || execution.job.targetType !== "shot" || execution.job.targetId !== child.scope_shot_id) return false;
+  const assetId = (execution.job.output as {assetId?:string} | undefined)?.assetId;
+  const asset = assetId && getAsset(assetId), selected = selectedAssets(child.scope_shot_id, "image");
+  if (!asset || asset.shotId !== child.scope_shot_id || asset.kind !== "image" || asset.jobId !== execution.job.id
+    || !existsSync(asset.path) || selected && selected.id !== asset.id) return false;
+  const qc = getKeyframeImageQc(asset.id);
+  return Boolean(qc && ["passed", "warning", "failed"].includes(qc.status)
+    && Number.isFinite(Date.parse(qc.updatedAt)) && Date.parse(qc.updatedAt) > Date.parse(child.updated_at));
+}
+
 /** Attention is an aggregate display, not a user pause. Recompute schedulability
  * from the original run after a real resolution, a returned result, or a newly
  * added independent shot. No child error, retry ledger or payment ceiling resets. */
@@ -1101,7 +1125,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     const preparations = permitted.filter(child => recoveredOriginalVideoPreparation(child, parent));
     const repaired = permitted.find(child => {
       const shot = getShot(child.scope_shot_id!)!;
-      if (child.status === "attention") return Boolean(resolvedRemovedCharacterConflict(child, parent) || resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
+      if (child.status === "attention") return Boolean(returnedOriginalKeyframeQc(child, parent) || resolvedRemovedCharacterConflict(child, parent) || resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent) || changedOwnedDiscoveryInput(child,parent) || usableSelectedAsset(shot.id, "video")
         || changedBlockedCheckpointCanContinue(child, parent, shot));
       if (!automatic) return false;
       if (child.status === "paused") return manualHeldResultReady(child, shot);
@@ -1113,12 +1137,24 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
       && shotResumeScopeAllows(state, parent.run_id)) : undefined;
     const allVideos = automatic && shots.length > 0 && shots.every(shot => Boolean(usableSelectedAsset(shot.id, "video")))
       && children.every(child => !["paused", "cancelled"].includes(child.status));
-    const returned = permitted.filter(child => resolvedRemovedCharacterConflict(child, parent) || resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
+    const returned = permitted.filter(child => returnedOriginalKeyframeQc(child, parent) || resolvedRemovedCharacterConflict(child, parent) || resolvedKeyframeDependency(child) || briefPolicyHandoffs.has(child.id) || assetPolicyHandoffs.has(child.id) || manualAssetHandoffs.has(child.id) || preparations.some(preparation => preparation.id === child.id) || returnedOwnedTextReceipt(child, parent) || resolvedOwnedVariantReceipt(child, parent));
     if (parent.status === "running" && !returned.length) continue;
     if (!repaired && !newShot && !allVideos) continue;
     if (parent.status === "attention") updatePipeline(parent, { status: "running", error: null, finishedAt: null,
       message: "检测到已解决的卡点或可独立推进工作，原自动化接管后续；其余卡点、人工暂停和生成预算保留" });
     for (const repaired of returned) {
+      if (returnedOriginalKeyframeQc(repaired, parent)) {
+        const code = fromJson<{code?:string}>(repaired.error_json, {}).code;
+        const next = { ...pipelineState(repaired) }; delete next.blockedInputSignature; delete next.activeRecoveryKey;
+        next.recoveryIssues = Object.fromEntries(Object.entries(next.recoveryIssues ?? {}).map(([key, issue]) => [key,
+          issue.runId === repaired.run_id && issue.code === code && issue.status !== "resolved"
+            ? { ...issue, status: "resolved" as const, nextCheckAt: undefined, resolvedAt: nowIso(), resolutionEvidence: "original-review-received" as const } : issue]));
+        updatePipeline(repaired, { status: "running", state: next, error: null, finishedAt: null,
+          message: "原候选已有新的质检结果，自动接回并按实际结论处理；没有重复生图" });
+        recordAutomationEvent({ episodeId: parent.episode_id, runId: parent.run_id, targetId: repaired.scope_shot_id, kind: "recovery",
+          detail: { action: "original-keyframe-qc-received", checkpointId: repaired.id, originalJobId: repaired.active_job_id, result: "validating", budget: "unchanged" } });
+        continue;
+      }
       if (resolvedRemovedCharacterConflict(repaired, parent)) {
         const next = { ...pipelineState(repaired) };
         delete next.blockedInputSignature; delete next.activeRecoveryKey;

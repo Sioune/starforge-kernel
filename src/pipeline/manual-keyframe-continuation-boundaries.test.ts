@@ -20,7 +20,7 @@ const { createJob, getJobExecution } = await import("../engine/runner.ts");
 const { manualKeyframeRequestSignature } = await import("./manual-keyframe-request.ts");
 const { getKeyframeImageQc, keyframeContinuitySignature, runKeyframeImageQc } = await import("../shots/keyframe-image-qc.ts");
 const { startEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, tickEpisodePipelines,
-  keyframeInputSignature, manualKeyframeContinuationContext } = await import("./episode-pipeline.ts");
+  keyframeInputSignature, manualKeyframeContinuationContext, reconcileAutomaticShotContinuations } = await import("./episode-pipeline.ts");
 const { api } = await import("../api.ts");
 const adapter = getAdapter("codex-agent")!, originalAdapterRun = adapter.run, originalFetch = globalThis.fetch;
 
@@ -104,6 +104,28 @@ function fixture(mode: Mode = "end-to-end") {
     row, parentRow, changeState, candidate, images, jobs, keptRound };
 }
 type Fixture = ReturnType<typeof fixture>;
+for (const result of ["passed", "warning", "failed", "stale", "paused-parent", "other-issue"] as const)
+test(`原关键帧重新质检回执衔接：${result}`, () => {
+  const f = fixture("keyframe-gated"), old = new Date(Date.now() - 60000).toISOString(), now = nowIso();
+  const key = `generate-keyframes:${f.shot.id}:blocked`, code = "KEYFRAME_QC_REFERENCE_PREPARATION_FAILED";
+  const issue = { key, runId: f.parent.runId, inputVersion: "original", code, message: "FFmpeg 出错", category: "decision", action: "request-decision",
+    status: "needs_decision", attempts: { technical: 0, content: 2, paid: 0 }, firstSeenAt: old, updatedAt: old };
+  const state = { activeAction: "keyframe-image", activeTargetId: f.shot.id, activeRecoveryKey: key, blockedInputSignature: "original",
+    recoveryIssues: { [key]: issue, ...(result === "other-issue" ? { other: { ...issue, key: "other", code: "OTHER" } } : {}) } };
+  const error = toJson({ code, message: "旧 FFmpeg 路径不存在" });
+  run("UPDATE episode_shot_pipelines SET state_json=?,active_job_id=?,error_json=?,updated_at=? WHERE id=?", toJson(state), f.jobId, error, old, f.childId);
+  run("UPDATE episode_pipelines SET status=?,error_json=? WHERE id=?", result === "paused-parent" ? "paused" : "attention", error, f.parent.id);
+  const status = result === "failed" ? "failed" : result === "warning" ? "warning" : "passed";
+  const signature = result === "stale" ? "old-input" : keyframeContinuitySignature(f.shot.id, f.manual.id);
+  run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,references_json,profile_id,created_at,updated_at,finished_at)
+    VALUES(?,?,?,?,'[]','text-codex-local',?,?,?)`, f.manual.id, f.shot.id, status,
+    toJson({ version: "keyframe-image-qc-v3", overall: status === "failed" ? "fail" : "pass", continuitySignature: signature, findings: [] }), now, now, now);
+  const jobs = f.jobs(); reconcileAutomaticShotContinuations(f.episode.id);
+  const row = f.row(), shouldResume = ["passed", "warning", "failed"].includes(result);
+  assert.equal(row.status, shouldResume ? "running" : "attention"); assert.equal(row.active_job_id, f.jobId);
+  assert.equal(f.jobs(), jobs); assert.deepEqual(JSON.parse(row.state_json).recoveryIssues[key].attempts, issue.attempts);
+  if (shouldResume) assert.equal(JSON.parse(row.state_json).recoveryIssues[key].resolutionEvidence, "original-review-received");
+});
 function routePrivateBackend() {
   let generationCalls = 0;
   globalThis.fetch = async (input, options) => {
