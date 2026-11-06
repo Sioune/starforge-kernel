@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -53,6 +53,34 @@ function unchangedChildren(f: ReturnType<typeof fixture>) {
   return all<Record<string, unknown>>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND id!=? ORDER BY id", f.parent.id, f.child.id);
 }
 function parentRow(f: ReturnType<typeof fixture>) { return get<Row>("SELECT * FROM episode_pipelines WHERE id=?", f.parent.id)!; }
+
+for (const quality of ["warning", "failed", "warning-inflight"]) {
+  test(`运行中的镜头已有优选图：${quality}`, async () => {
+    const f = fixture("running", "running"), shot = f.shots[2];
+    run("UPDATE episode_shot_pipelines SET status='cancelled' WHERE parent_pipeline_id=? AND id!=?", f.parent.id, f.child.id);
+    run("UPDATE episode_shot_pipelines SET state_json=?,error_json=NULL WHERE id=?", toJson({ completionTarget: "keyframes", retryAttempts: { original: 2 } }), f.child.id);
+    const file = join(dir, `${f.child.id}.png`); writeFileSync(file, "fixture");
+    const assetId = newId("ast"), stamp = new Date().toISOString();
+    run(`INSERT INTO assets(id,drama_id,shot_id,kind,mime,path,bytes,sha256,selected,created_at)
+      VALUES(?,?,?,'image','image/png',?,7,'fixture',1,?)`, assetId, f.drama.id, shot.id, file, stamp);
+    run(`INSERT INTO keyframe_image_qc(asset_id,shot_id,status,created_at,updated_at) VALUES(?,?,?,?,?)`, assetId, shot.id, quality === "warning-inflight" ? "warning" : quality, stamp, stamp);
+    // Failed quality must not be sent to a provider by this isolated test.
+    if (quality !== "warning") {
+      const jobId = newId("job");
+      run(`INSERT INTO jobs(id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+        VALUES(?,?,'text','text-codex-local','{}','shot',?,'{}','queued',?)`, jobId, f.drama.id, shot.id, stamp);
+      if (quality === "warning-inflight") run("UPDATE episode_shot_pipelines SET active_job_id=?,state_json=? WHERE id=?", jobId,
+        toJson({ completionTarget: "keyframes", activeAction: "keyframe-prompt", activeTargetId: shot.id, retryAttempts: { original: 2 } }), f.child.id);
+    }
+    await tickEpisodePipelines("http://fixture.local");
+    for (let i = 0; i < 100 && getPipelineExecutionSnapshot().lanes.some(lane => lane.active); i++) await new Promise(resolve => setTimeout(resolve, 5));
+    const child = get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=?", f.child.id)!;
+    if (quality === "warning") {
+      assert.equal(child.stage, "keyframe-review"); assert.equal(child.status, "paused");
+      assert.deepEqual(JSON.parse(child.state_json).retryAttempts, { original: 2 });
+    } else assert.notEqual(child.stage, "keyframe-review");
+  });
+}
 test("人工继续质检失败镜头开启两张真实生图的新轮次，历史次数保留，重复点击不再加轮次", () => {
   const f = fixture();
   run("UPDATE episode_shot_pipelines SET error_json=? WHERE id=?", toJson({ code: "KEYFRAME_REPAIR_REQUIRED", message: "两次文字修正后仅生图一次" }), f.child.id);

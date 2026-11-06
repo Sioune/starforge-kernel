@@ -954,6 +954,15 @@ function synchronizeShotPipelines(parent: PipelineRow, onlyShotIds?: Set<string>
     const actualVideo = frontier === "create-assembly";
     const gateReleased = current.stage === "keyframe-review" && frontier !== "keyframe-review"
       && (!childState.manualShotHold || holdReleased);
+    // A selected, accepted keyframe can arrive while this checkpoint is still
+    // running (for example after a manual QC). Reconcile it to the configured
+    // episode gate instead of dispatching the completed generation forever.
+    // Do not detach any original work or implicitly release a human hold.
+    const arrivedAtGate = current.status === "running" && current.stage === "generate-keyframes"
+      && frontier === "keyframe-review" && !current.active_job_id && !childState.manualShotHold
+      && !childState.activeAction && !childState.pendingVideoIdentityQcAssetId && !childState.assetDiscovery
+      && !childState.assetRepair && !childState.keyframeRemediationJob && !hasInFlightKeyframeWork(shot.id)
+      && Boolean(usableSelectedAsset(shot.id, "image"));
     // A human hold must not detach an in-flight prompt or paid generation.
     // Let its original stage collect/validate the original receipt first.
     if (holdReleased && current.active_job_id && getJobExecution(current.active_job_id)
@@ -968,7 +977,7 @@ function synchronizeShotPipelines(parent: PipelineRow, onlyShotIds?: Set<string>
     }
     // Completed/failed work is reconsidered only after a real input/output change, not every tick.
     const removedResult = current.status === "completed" && !actualVideo;
-    if ((actualVideo && current.status !== "completed") || gateReleased || changedBlockedInput || removedResult || holdReleased) {
+    if ((actualVideo && current.status !== "completed") || gateReleased || arrivedAtGate || changedBlockedInput || removedResult || holdReleased) {
       if (changedBlockedInput && childState.assetDiscovery && !actualVideo && !gateReleased && !removedResult) {
         // Shared asset approval may wake a failed text checkpoint. Its original
         // discovery receipt still belongs to the stage; clearing only the job
