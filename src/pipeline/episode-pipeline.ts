@@ -5196,6 +5196,12 @@ async function tickGenerationStage(
     await reviewManualKeyframeContinuation(row, config); return;
   }
   if (capability === "image" && await reviewCompletedKeyframeDependency(row, config)) return;
+  if (capability === "image" && row.scope_shot_id && !row.active_job_id && config.autoReviewEnabled === false) {
+    const shot = shots.find(candidate => candidate.id === row.scope_shot_id);
+    const image = shot && selectedAssets(shot.id, "image"), qc = image && getKeyframeImageQc(image.id);
+    if (image && qc?.status === "stale" && !keyframeQcAccepted(qc)) throw new PipelineApiError(
+      "KEYFRAME_IMAGE_QC_UNAVAILABLE", `${shot!.code} 原优选图跨镜质检已过期，需配置审核或人工复核；不重新生图`, false);
+  }
   if (capability === "image" && row.scope_shot_id && !row.active_job_id && !state.resumedSelectedKeyframe
     && !state.assetDiscovery && !state.keyframeRemediationJob && !state.manualShotHold && config.autoReviewEnabled !== false) {
     const shot = shots.find(candidate => candidate.id === row.scope_shot_id);
@@ -8383,6 +8389,10 @@ function reconcileAvailableCheckpointEvidence(row: PipelineRow): PipelineRow {
       || asset.kind !== "image" || !existsSync(asset.path)
       || listRejections("shot", shot.id).some(rejection => !rejection.resolved && rejection.assetId === asset.id)) continue;
     const qc = getKeyframeImageQc(asset.id);
+    // A selected image with stale continuity evidence is already collected.
+    // Reattaching its successful generation receipt masks the predecessor QC
+    // recovery and loops forever; leave it for the original-image review path.
+    if (asset.selected && qc?.status === "stale") continue;
     if (qc?.manualReview?.valid || (qc?.manualReview?.decision === "revoke" && qc.manualReview.signature === qc.reviewSignature)) continue;
     const next = clearActiveState(row, state);
     if (recovery && next.recoveryIssues?.[recovery.key]) next.recoveryIssues[recovery.key] = {

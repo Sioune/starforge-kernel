@@ -20,7 +20,7 @@ const { seedProfilesIfEmpty } = await import("../providers/seed.ts");
 const { getProfile, upsertProfile } = await import("../providers/registry.ts");
 const { startEpisodePipeline, tickEpisodePipelines, getEpisodePipeline, getPipelineExecutionSnapshot,
   pauseEpisodePipeline, resumeEpisodePipeline, cancelEpisodePipeline, resetEpisodePipeline, startAssemblyAutomation,
-  keyframeInputSignature } = await import("./episode-pipeline.ts");
+  keyframeInputSignature, reconcileImageLimitChanges } = await import("./episode-pipeline.ts");
 const { reconcileAutomaticShotContinuations } = await import("./episode-pipeline.ts");
 const { removeExternalUploadedVideo } = await import("../shots/video-upload-management.ts");
 const { api } = await import("../api.ts");
@@ -171,6 +171,62 @@ test(`reconnect a signed successful candidate before old backoff: ${mode}`, asyn
   assert.equal(proof.status, mode === "current" ? "resolved" : issue.status);
   if (mode === "current") { assert.equal(proof.resolutionEvidence, "current-candidate-reconnected"); assert.equal(proof.resolutionJobId, source); }
   else assert.equal(row.active_job_id, old);
+});
+
+test("已选图的旧质检依赖前镜时不反复接回已完成生图；优先处理前镜原图复审", async () => {
+  await reconcileImageLimitChanges();
+  const d = createDrama({ title: "旧质检和已完成回执" }), ep = episode(d.id);
+  const first = shot(ep.id, "SH001"), next = shot(ep.id, "SH002");
+  const frame = "仍在会议室，苏昭宁按住地图，谢沉渊低头看图，楚妧站在桌角。";
+  updateShot(first.id, { specJson: toJson({ firstFrame: frame, lastFrame: frame }) });
+  updateShot(next.id, { specJson: toJson({ firstFrame: frame, lastFrame: frame }) });
+  recordAssetCoverageBasis(first.id, "fixture"); recordAssetCoverageBasis(next.id, "fixture");
+  begin(ep.id, true, "generate-keyframes"); getEpisodePipeline(ep.id, true);
+  const parent = get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?", ep.id)!;
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), parent.id);
+  for (const [s, status, stage] of [[first,"paused","keyframe-review"],[next,"running","generate-keyframes"]] as const) {
+    const job = insertJob(d.id, s.id, "image", "shot", { options: { keyframeSourceSignature: keyframeInputSignature(getShot(s.id)!) } });
+    const image = asset(d.id, s.id, "image", job); selectAsset(s.id, image.id);
+    run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "file", assetId: image.id }), job);
+    const stamp = new Date().toISOString();
+    run("INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,created_at,updated_at) VALUES(?,?,'warning',?,?,?)",
+      image.id, s.id, toJson({ version: "keyframe-image-qc-v3", continuitySignature: "old" }), stamp, stamp);
+    run(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,progress,message,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,0.5,'fixture',?,?)`, newId("spipe"), parent.id, s.id, ep.id, parent.run_id, status, stage,
+      parent.config_json, toJson({ completionTarget: "keyframes" }), stamp, stamp);
+  }
+  const nextCheckpoint = get<{id:string}>("SELECT id FROM episode_shot_pipelines WHERE scope_shot_id=? AND run_id=?", next.id, parent.run_id)!;
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1,
+    shotResumeFence: { runId: parent.run_id, allowedCheckpointIds: [nextCheckpoint.id] } }), parent.id);
+  const before = all<Row>("SELECT * FROM jobs WHERE target_id=?", next.id), calls = fakeProvider();
+  await step(); await step();
+  const row = get<any>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=? AND run_id=?", next.id, parent.run_id)!;
+  assert.equal(row.status, "attention", JSON.stringify({ stage:row.stage, message:row.message, job:row.active_job_id })); assert.equal(JSON.parse(row.error_json).code, "KEYFRAME_DEPENDENCY_REVIEW_BLOCKED");
+  assert.equal(row.active_job_id, null); assert.deepEqual(all<Row>("SELECT * FROM jobs WHERE target_id=?", next.id), before);
+  assert.equal(calls.filter(call => call.method === "POST" && call.path.endsWith("/generate")).length, 0);
+  assert.ok(selectedAssets(next.id, "image"));
+});
+
+test("已选图质检过期且未启用审核时保留原图并提示处理，不重新生图", async () => {
+  await reconcileImageLimitChanges();
+  const d = createDrama({ title: "未启用质检" }), ep = episode(d.id), s = shot(ep.id, "SH001");
+  recordAssetCoverageBasis(s.id, "fixture"); begin(ep.id, true, "generate-keyframes");
+  const parent = get<any>("SELECT * FROM episode_pipelines WHERE episode_id=?", ep.id)!;
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ shotSchedulerVersion: 1 }), parent.id);
+  const job = insertJob(d.id, s.id, "image", "shot", { options: { keyframeSourceSignature: keyframeInputSignature(getShot(s.id)!) } });
+  const image = asset(d.id, s.id, "image", job); selectAsset(s.id, image.id);
+  run("UPDATE jobs SET status='succeeded',output_json=? WHERE id=?", toJson({ kind: "file", assetId: image.id }), job);
+  const stamp = new Date().toISOString();
+  run("INSERT INTO keyframe_image_qc(asset_id,shot_id,status,report_json,created_at,updated_at) VALUES(?,?,'warning',?,?,?)",
+    image.id, s.id, toJson({ version: "keyframe-image-qc-v3", continuitySignature: "old" }), stamp, stamp);
+  run(`INSERT INTO episode_shot_pipelines(id,parent_pipeline_id,scope_shot_id,episode_id,run_id,status,stage,config_json,state_json,progress,message,created_at,updated_at)
+    VALUES(?,?,?,?,?,'running','generate-keyframes',?,?,0.5,'fixture',?,?)`, newId("spipe"), parent.id, s.id, ep.id, parent.run_id,
+    parent.config_json, toJson({ completionTarget: "keyframes" }), stamp, stamp);
+  const calls = fakeProvider(); await step();
+  const row = get<any>("SELECT * FROM episode_shot_pipelines WHERE scope_shot_id=? AND run_id=?", s.id, parent.run_id)!;
+  assert.equal(row.status, "attention"); assert.equal(JSON.parse(row.error_json).code, "KEYFRAME_IMAGE_QC_UNAVAILABLE");
+  assert.equal(selectedAssets(s.id, "image")?.id, image.id);
+  assert.equal(calls.filter(call => call.method === "POST" && call.path.endsWith("/generate")).length, 0);
 });
 
 test("pure DAG only waits on explicit Last; quality gate and fair drama/episode rotation", () => {
