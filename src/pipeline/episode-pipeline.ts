@@ -5196,7 +5196,9 @@ async function tickGenerationStage(
     await reviewManualKeyframeContinuation(row, config); return;
   }
   if (capability === "image" && await reviewCompletedKeyframeDependency(row, config)) return;
-  if (capability === "image" && row.scope_shot_id && !row.active_job_id && config.autoReviewEnabled === false) {
+  if (capability === "image" && row.scope_shot_id && !row.active_job_id && config.autoReviewEnabled === false
+    && !state.assetDiscovery && !state.assetRepair && !state.keyframeRemediationJob && !state.manualShotHold
+    && !state.resumedSelectedKeyframe && !hasInFlightKeyframeWork(row.scope_shot_id)) {
     const shot = shots.find(candidate => candidate.id === row.scope_shot_id);
     const image = shot && selectedAssets(shot.id, "image"), qc = image && getKeyframeImageQc(image.id);
     if (image && qc?.status === "stale" && !keyframeQcAccepted(qc)) throw new PipelineApiError(
