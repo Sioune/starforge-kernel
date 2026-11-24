@@ -35,6 +35,7 @@ import { jimengControllerEnv } from "./providers/codex-runtime-env.ts";
 import { createJimengTakeoverPump } from "./providers/takeover-pump.ts";
 import { fileURLToPath } from "node:url";
 import { createFairWorkPump } from "./runtime/fair-work-pump.ts";
+import { createLanePump } from "./engine/lane-pump.ts";
 import { seedProfilesIfEmpty } from "./providers/seed.ts";
 import { listPendingRejectionRemediationReviews } from "./shots/rejection-remediation.ts";
 import { tickRejectionAssetRecoveries } from "./shots/rejection-asset-recovery.ts";
@@ -251,7 +252,6 @@ const laneLimits: Record<WorkerLane, number> = {
   "external-voice": readConcurrency("KERNEL_EXTERNAL_VOICE_CONCURRENCY", 2),
   external: readConcurrency("KERNEL_EXTERNAL_CONCURRENCY", 2),
 };
-const laneActive = new Map<WorkerLane, number>(WORKER_LANES.map((lane) => [lane, 0]));
 configureWorkerLaneCapacity(laneLimits);
 
 const JIMENG_AUTO_TAKEOVER = isJimengAutoTakeoverEnabled();
@@ -428,20 +428,17 @@ console.log(
 );
 console.log("[内核] 即梦网页双工作位", JIMENG_WORKERS);
 
-function pumpLane(lane: WorkerLane) {
-  const vacancies = laneLimits[lane] - (laneActive.get(lane) ?? 0);
-  for (let index = 0; index < vacancies; index += 1) {
-    laneActive.set(lane, (laneActive.get(lane) ?? 0) + 1);
-    void tick((message, extra) => console.log(message, extra ?? ""), lane)
-      .catch((error) => console.error(`[${WORKER_LANE_LABELS[lane]}] 推进任务出错`, error))
-      .finally(() => laneActive.set(lane, Math.max(0, (laneActive.get(lane) ?? 1) - 1)));
-  }
-}
+const pumpLanes = createLanePump({
+  lanes: WORKER_LANES,
+  limit: lane => laneLimits[lane],
+  dispatch: lane => withJobAdmissionBatch(() => tick((message, extra) => console.log(message, extra ?? ""), lane)),
+  onError: (lane, error) => console.error(`[${WORKER_LANE_LABELS[lane]}] 推进任务出错`, error),
+});
 
 function pumpAllLanes() {
   void measureBackground("video-prompt-audits", tickVideoPromptAudits)
     .catch((error) => console.error("[视频提示词审核] 推进出错，下轮继续", error));
-  withJobAdmissionBatch(() => { for (const lane of WORKER_LANES) pumpLane(lane); });
+  void pumpLanes().catch(error => console.error("[内核] 任务派发出错，下轮继续", error));
 }
 
 if (backgroundAutomationEnabled) {
