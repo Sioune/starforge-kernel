@@ -212,6 +212,21 @@ export async function chooseReferenceFilesStandard(page, paths, {
       }
     }
     if (controls === 0) {
+      // Observed current Jimeng empty-composer control: role=button with a
+      // reference-upload-* class, without an id or aria-label. Require one
+      // visible, enabled control in the unique composer and reject thumbnails.
+      const byClass = scope.locator('[role="button"][class*="reference-upload-"]:visible');
+      const count = await byClass.count();
+      if (count > 1) throw new Error('JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器存在多个上传控件，不能安全选择');
+      if (count === 1 && await byClass.evaluate(el =>
+        [...el.classList].some(name => name.startsWith('reference-upload-'))
+        && el.getAttribute('aria-disabled') !== 'true' && el.getAttribute('aria-busy') !== 'true'
+        && !el.querySelector('img'))) {
+        control = byClass;
+        controls = 1;
+      }
+    }
+    if (controls === 0) {
       // Only a unique standard file input inside the same unique composer is a
       // safe alternate. Never search body or choose among multiple inputs.
       const input = scope.locator('input[type="file"]');
