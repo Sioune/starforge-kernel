@@ -858,18 +858,25 @@ async function uploadReferences(page, task, options = {}) {
   if (!paths.length) return { count: 0, uploadMode: "none", audit: await remoteReferenceAudit(page, 0), resumedFrom: 0, uploadedThisRun: 0 };
   const localFingerprints = await localVisualFingerprints(page, paths);
   const isCurrent = options.isCurrent || (async () => true);
+  const previousResume = task.automation?.preparationResumes?.at(-1);
+  const reconcileOnly = /JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(previousResume?.previousError ?? '');
   return uploadReferenceFiles(paths, {
-    isCurrent,
+    isCurrent, reconcileOnly,
     select: async (files, transport) => {
       // Audit the current prefix before the modal overlays the editor.
       const existing=await safeReferenceSnapshot(page, { isCurrent });
       if (!existing) throw new Error('JIMENG_UPLOAD_CONTEXT_LOST: 无法读取当前参考图');
       const prefixCount=existing.length;
       const prefixProof=prefixCount ? await auditReferenceOrder(page,paths.slice(0,prefixCount),localFingerprints.slice(0,prefixCount)) : null;
-      return chooseReferenceFilesStandard(page, files, { transport, isCurrent,
+      return chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly,
       matchLibraryImages: async (localPaths, sources, options = {}) => {
         const local=await localVisualFingerprints(page, localPaths);
         const remote=await visualFingerprints(page, sources);
+        if (reconcileOnly) {
+          const readable=remote.filter(value=>value.ok);
+          console.log(JSON.stringify({libraryMatchDiagnostic:{expected:local.length,candidates:sources.length,readable:readable.length,
+            best:local.map(value=>readable.map(candidate=>visualDistance(value,candidate)).sort((a,b)=>a-b).slice(0,2))}}));
+        }
         if (remote.some(value => !value.ok)) return undefined;
         return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, options.exact ? 0 : 96);
       },

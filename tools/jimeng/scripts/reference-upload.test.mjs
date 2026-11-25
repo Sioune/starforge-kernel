@@ -3,6 +3,13 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel, matchUniqueLibraryFingerprints } from './reference-upload.mjs';
 
+test('素材库对账模式不清理未证实的参考图或重新上传',async()=>{
+ let clears=0,selects=0;
+ await assert.rejects(uploadReferenceFiles(['requested'],{read:async()=>[{src:'different',ready:true}],clear:async()=>{clears++},
+  audit:async()=>({orderVerified:false,uniqueCount:1,duplicateCount:0}),select:async()=>{selects++},wait:async()=>{},reconcileOnly:true}),/JIMENG_LIBRARY_MATCH_UNCERTAIN/);
+ assert.equal(clears,0);assert.equal(selects,0);
+});
+
 test('素材库有唯一精确匹配时直接选取，不重复上传', {timeout:30000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
  const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
