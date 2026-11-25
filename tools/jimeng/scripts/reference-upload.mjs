@@ -190,12 +190,27 @@ export async function chooseReferenceFilesStandard(page, paths, {
     await current();
     await input.setInputFiles(paths, { timeout: timeoutMs });
   } else {
-    const control = scope.locator('[id*="-reference-upload-"]:visible');
+    let control = scope.locator('[id*="-reference-upload-"]:visible');
     // The SPA can briefly unmount its upload button after the attachment panel
     // clears. Give that single owned control a bounded chance to remount.
     if (await control.count() === 0) await control.first().waitFor({state:'visible', timeout:2000}).catch(() => {});
     await current();
-    const controls = await control.count();
+    let controls = await control.count();
+    if (controls === 0) {
+      // Jimeng's actual add-reference control also exposes this semantic role
+      // and label. Its generated id may be absent after a site update. Only
+      // accept a single enabled add control in this composer; never use an
+      // attachment thumbnail or another page's similarly named control.
+      const labeled = scope.locator('[role="button"][aria-label="参考内容"]:visible');
+      if (await labeled.count() === 1 && await labeled.evaluate(el =>
+        el.getAttribute('aria-disabled') !== 'true' && el.getAttribute('aria-busy') !== 'true'
+        && !el.querySelector('img') && Boolean(el.querySelector('svg')))) {
+        control = labeled;
+        controls = 1;
+      } else if (await labeled.count() > 1) {
+        throw new Error('JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器存在多个参考内容入口，不能安全选择');
+      }
+    }
     if (controls === 0) {
       // Only a unique standard file input inside the same unique composer is a
       // safe alternate. Never search body or choose among multiple inputs.

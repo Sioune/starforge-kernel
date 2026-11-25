@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel } from './reference-upload.mjs';
 
+test('无生成ID的唯一参考内容入口走本镜文件选择器，多入口和禁用入口拒绝', {timeout:30000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();await page.setContent(`<div hidden data-content-generator-references="true"><div role="button" aria-label="参考内容"><svg></svg></div></div><div data-content-generator-references="true" style="width:250px;height:120px"><div role="button" aria-label="参考内容" onclick="document.querySelector('#input').click()"><svg width="10" height="10"></svg></div><input id="input" type="file" hidden onchange="window.uploads++"></div><button onclick="window.pays++">生成</button><script>window.uploads=0;window.pays=0</script>`);
+  const file={name:'ref.png',mimeType:'image/png',buffer:Buffer.from('test')};await chooseReferenceFilesStandard(page,[file]);assert.equal(await page.evaluate(()=>uploads),1);
+  await page.evaluate(()=>{const root=document.querySelector('[data-content-generator-references]:not([hidden])');root.insertAdjacentHTML('beforeend','<div role="button" aria-label="参考内容"><svg width="10" height="10"></svg></div>')});
+  await assert.rejects(chooseReferenceFilesStandard(page,[file]),/多个参考内容入口/);
+  assert.equal(await page.evaluate(()=>uploads+pays),1);
+ }finally{await browser.close()}
+});
+
 test('上传控件暂缺时只使用当前唯一文件输入；多个控件或输入绝不猜选', { timeout:30000 }, async () => {
   const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
