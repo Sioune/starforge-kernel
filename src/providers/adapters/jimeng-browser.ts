@@ -1230,7 +1230,18 @@ async function finishJimengDownloadedResult(
     if (!current.resultSource || !current.boundRecord) throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 本次回收缺少结果归属证据");
     const hash = sha256Hex(await readFile(resultPath));
     if (hash !== current.resultSource.sha256) throw new Error("JIMENG_RESULT_HASH_MISMATCH: 下载文件与回收证据不符");
-    const previous = get<{ id: string }>("SELECT id FROM assets WHERE kind='video' AND sha256=? LIMIT 1", hash);
+    // A manually uploaded candidate removed from this exact shot is retained as
+    // an archive for EDL/audit, but is no longer an active candidate. It must
+    // not by itself reject the bound original task's download. All other assets
+    // (including another shot, generated assets and still-attached uploads)
+    // remain duplicate blockers; completed task receipts are checked below.
+    const previous = get<{ id: string }>(`SELECT a.id FROM assets a WHERE a.kind='video' AND a.sha256=?
+      AND NOT (a.shot_id IS NULL AND a.job_id IS NULL AND EXISTS (
+        SELECT 1 FROM shot_video_upload_removals r JOIN jobs j ON j.id=? AND j.target_type='shot'
+          AND j.target_id=r.shot_id AND j.capability='video' AND j.status='running' AND j.remote_task_id=j.id
+        WHERE r.asset_id=a.id AND a.created_at>=j.created_at AND a.created_at>=?
+          AND r.removed_at>=a.created_at
+      )) LIMIT 1`, hash, current.jobId, current.submittedAt ?? '9999');
     const completed = listJimengBrowserTasks(false, task => task.id !== current.id && task.state === "completed" && task.resultSource?.sha256 === hash);
     if (previous || completed.length) throw new Error("JIMENG_STALE_RESULT: 本次文件与已有视频完全相同，拒绝把旧片登记为新生成；只重试原任务回收，不重新付费提交");
   }

@@ -90,6 +90,32 @@ test('真实文件回收：同一原任务幂等；其他任务同一文件拒�
   const third = await collect(different); assert.equal((await third.result).state, 'completed');
 });
 
+test('仅当前镜明确移除的人工回传历史不阻挡原任务回收，其他同哈希资产仍阻挡', { timeout: 60000 }, async () => {
+  const path = join(directory, 'removed-manual.mp4');
+  await captureObservedProcess(FFMPEG_EXECUTABLE, ['-v','error','-y','-f','lavfi','-i','color=c=green:s=480x640:r=10:d=1','-c:v','libx264',path], { timeoutMs:30000 });
+  const {task, attempt} = await fixture();
+  const boundRecord = {recordKey:`record-${task.id}`,submissionNonce:attempt.nonce};
+  const hash = sha256Hex(readFileSync(path));
+  updateJimengBrowserTask(task.id, {state:'submitted',submittedAt:attempt.startedAt,submissionAttempt:attempt,boundRecord,
+    resultSource:{...boundRecord,sha256:hash}});
+  db.prepare(`INSERT INTO jobs(id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at,remote_task_id)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`).run(task.id,'video','p','{}','shot','shot-current','{}','running',task.createdAt,task.id);
+  const stamp = new Date(Date.now()+1000).toISOString();
+  db.prepare("INSERT INTO assets(id,kind,path,sha256,created_at) VALUES (?,?,?,?,?)").run('removed-upload','video',path,hash,stamp);
+  db.prepare("INSERT INTO shot_video_upload_removals(asset_id,shot_id,drama_id,was_selected,removed_at) VALUES (?,?,?,?,?)")
+    .run('removed-upload','different-shot','drama',1,stamp);
+  await assert.rejects(collectJimengBrowserResultFile(task.id,path), /STALE_RESULT/);
+  db.prepare("UPDATE shot_video_upload_removals SET shot_id='shot-current' WHERE asset_id='removed-upload'").run();
+  db.prepare("UPDATE assets SET created_at='2000-01-01T00:00:00.000Z' WHERE id='removed-upload'").run();
+  await assert.rejects(collectJimengBrowserResultFile(task.id,path), /STALE_RESULT/);
+  db.prepare("UPDATE assets SET created_at=? WHERE id='removed-upload'").run(stamp);
+  db.prepare("INSERT INTO assets(id,kind,path,sha256,created_at) VALUES (?,?,?,?,?)").run('other-asset','video',path,hash,stamp);
+  await assert.rejects(collectJimengBrowserResultFile(task.id,path), /STALE_RESULT/);
+  db.prepare("DELETE FROM assets WHERE id='other-asset'").run();
+  assert.equal((await collectJimengBrowserResultFile(task.id,path)).state,'completed');
+  assert.equal(db.prepare("SELECT shot_id FROM assets WHERE id='removed-upload'").get()!.shot_id,null);
+});
+
 test('明确平台拒绝由原身份映射为不可重试；真实 PATCH 即刻同步生产任务且保留付费记录', async () => {
   const { reconcileJimengPlatformFailure } = await import('../../engine/runner.ts');
   const { jimengPlatformFailure } = await import('../../../tools/jimeng/scripts/platform-failure.mjs');
