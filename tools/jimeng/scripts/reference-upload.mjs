@@ -222,7 +222,20 @@ export async function chooseReferenceFilesStandard(page, paths, {
         return;
       }
     }
-    if (controls !== 1) throw new Error(`JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口数量为 ${controls}，不能安全选择`);
+    if (controls !== 1) {
+      // Record structural controls only: never log prompts, filenames, image
+      // URLs, cookies, or editable text. This makes an unknown site layout
+      // diagnosable without guessing an upload or clicking a payment button.
+      const structure = await scope.evaluate(root => {
+        const visible = el => { const r=el.getBoundingClientRect(),s=getComputedStyle(el); return !!r.width && !!r.height && s.visibility!=='hidden' && s.display!=='none'; };
+        return [...root.querySelectorAll('button,[role="button"],input[type="file"],[class*="upload"]')]
+          .filter(el => visible(el) || el.matches('input[type="file"]')).slice(0,18)
+          .map(el => ({tag:el.tagName,role:el.getAttribute('role') || '',label:['参考内容','上传','添加参考','收起素材面板'].includes(el.getAttribute('aria-label')) ? el.getAttribute('aria-label') : '',
+            cls:[...el.classList].slice(0,3).join(' '),id:el.id && /upload/i.test(el.id) ? 'upload-id' : '',visible:visible(el)}));
+      });
+      console.warn('[即梦上传入口结构]', JSON.stringify(structure));
+      throw new Error(`JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口数量为 ${controls}，不能安全选择`);
+    }
     // Attach the listener first. Observe its rejection even when clicking fails.
     const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
     chooserPending.catch(() => {});
