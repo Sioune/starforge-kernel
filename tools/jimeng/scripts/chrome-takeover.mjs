@@ -867,11 +867,11 @@ async function uploadReferences(page, task, options = {}) {
       const prefixCount=existing.length;
       const prefixProof=prefixCount ? await auditReferenceOrder(page,paths.slice(0,prefixCount),localFingerprints.slice(0,prefixCount)) : null;
       return chooseReferenceFilesStandard(page, files, { transport, isCurrent,
-      matchLibraryImages: async (localPaths, sources) => {
+      matchLibraryImages: async (localPaths, sources, options = {}) => {
         const local=await localVisualFingerprints(page, localPaths);
         const remote=await visualFingerprints(page, sources);
         if (remote.some(value => !value.ok)) return undefined;
-        return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance);
+        return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, options.exact ? 0 : 96);
       },
       verifyLibrarySelection: async (sources, count) => {
         if (count > paths.length || sources.length !== count || prefixCount !== count

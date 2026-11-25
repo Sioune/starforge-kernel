@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel, matchUniqueLibraryFingerprints } from './reference-upload.mjs';
 
+test('素材库有唯一精确匹配时直接选取，不重复上传', {timeout:30000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();await page.setContent(`<div data-content-generator-references="true" style="width:250px;height:120px"><div role="button" aria-label="资产库" aria-haspopup="dialog" aria-controls="dialog" aria-expanded="true" class="reference-upload-current" style="width:40px;height:40px"></div></div><div id="dialog" role="dialog"><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="window.uploads++">上传</div><img style="width:20px;height:20px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'/%3E" onclick="document.getElementById('count').textContent='选中 1 项'"><span id="count">选中 0 项</span><button onclick="document.getElementById('dialog').hidden=true">确认</button></div><script>window.uploads=0</script>`);
+  await chooseReferenceFilesStandard(page,['fixture'],{matchLibraryImages:async(_f,s,o)=>o?.exact?s:undefined});assert.equal(await page.evaluate(()=>uploads),0);
+ }finally{await browser.close()}
+});
+
 test('已通过审计的前六张保留，仅继续上传其余参考图',async()=>{
  const paths=Array.from({length:12},(_,i)=>`ref-${i}`),refs=paths.slice(0,6).map(src=>({src,ready:true}));let clears=0,uploaded=[];let clock=0;
  const result=await uploadReferenceFiles(paths,{read:async()=>refs,clear:async()=>{clears++;refs.length=0},
@@ -30,6 +39,8 @@ test('素材库按原参考顺序匹配，重图或近似歧义不猜选',()=>{
  assert.equal(matchUniqueLibraryFingerprints([0,100],[0,3],sources,distance),undefined);
  assert.equal(matchUniqueLibraryFingerprints([0,0],[0,100],sources,distance),undefined);
  assert.equal(matchUniqueLibraryFingerprints([0],[200,300],sources,distance),undefined);
+ assert.equal(matchUniqueLibraryFingerprints([0],[1,100],sources,distance,0),undefined,'历史素材必须精确匹配');
+ assert.deepEqual(matchUniqueLibraryFingerprints([0],[0,100],sources,distance,0),['new-B']);
 });
 
 test('资产库选图归属不明时停止，不能自动再次上传或点击生成',async()=>{

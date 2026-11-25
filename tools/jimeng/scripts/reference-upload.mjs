@@ -1,13 +1,13 @@
 // Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
 export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v2';
-export function matchUniqueLibraryFingerprints(local, remote, sources, distance) {
+export function matchUniqueLibraryFingerprints(local, remote, sources, distance, maxDistance = 96) {
   if (remote.length!==sources.length) return undefined;
   const result=[];
   for (const expected of local) {
     const ranked=remote.map((value,index)=>({index,distance:distance(expected,value)})).sort((a,b)=>a.distance-b.distance);
     const best=ranked[0], next=ranked[1];
-    if (!best || best.distance>96 || (next && next.distance-best.distance<10)) return undefined;
+    if (!best || best.distance>maxDistance || (next && next.distance-best.distance<10)) return undefined;
     result.push(sources[best.index]);
   }
   return new Set(result).size===result.length ? result : undefined;
@@ -275,7 +275,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     // The current empty-composer control opens an asset-library dialog rather
     // than the OS chooser. Resolve the dialog by the control's own aria-controls
     // identity and choose only its unique explicitly labelled upload action.
-    let chooserControl = control, libraryDialog, libraryBefore, librarySelected = 0;
+    let chooserControl = control, libraryDialog, libraryBefore, librarySelected = 0, librarySelectedSources = new Set();
     const popup = await control.getAttribute('aria-haspopup');
     if (popup === 'dialog') {
       if (await control.getAttribute('aria-expanded') !== 'true') {
@@ -316,35 +316,42 @@ export async function chooseReferenceFilesStandard(page, paths, {
         if (selectedSources.length !== librarySelected || new Set(selectedSources).size !== librarySelected
           || typeof verifyLibrarySelection !== 'function' || !await verifyLibrarySelection(selectedSources,librarySelected))
           throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 已选素材与当前参考图无法一一核对');
+        librarySelectedSources = new Set(selectedSources);
       }
       libraryDialog = dialog;
       libraryBefore = new Set(await dialog.locator('img:visible').evaluateAll(images => images.map(img => img.currentSrc || img.src).filter(Boolean)));
     }
-    // Attach the listener first. Observe its rejection even when clicking fails.
-    const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
-    chooserPending.catch(() => {});
-    await chooserControl.click({ timeout: timeoutMs });
-    const chooser = await chooserPending;
-    await current();
-    const handle = chooser.element();
-    const belongs = await handle.evaluate(element => {
-      const scope = element.closest('[data-content-generator-references="true"]');
-      if (scope) { const box = scope.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(scope).visibility !== 'hidden'; }
-      // Some upload components create an ephemeral input under body. It is
-      // accepted only as the chooser produced by the uniquely scoped click.
-      return element.tagName === 'INPUT' && element.type === 'file';
-    });
-    if (!belongs) throw new Error('JIMENG_UPLOAD_CHOOSER_MISMATCH: 文件选择器不属于当前编辑器');
-    await chooser.setFiles(paths, { timeout: timeoutMs });
+    const unselectedBefore = libraryDialog ? [...libraryBefore].filter(src => !librarySelectedSources.has(src)) : [];
+    let picked = unselectedBefore.length >= paths.length
+      ? await matchLibraryImages(paths,unselectedBefore,{exact:true}) : undefined;
+    if (!picked) {
+      // Attach the listener first. Observe its rejection even when clicking fails.
+      const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
+      chooserPending.catch(() => {});
+      await chooserControl.click({ timeout: timeoutMs });
+      const chooser = await chooserPending;
+      await current();
+      const handle = chooser.element();
+      const belongs = await handle.evaluate(element => {
+        const scope = element.closest('[data-content-generator-references="true"]');
+        if (scope) { const box = scope.getBoundingClientRect(); return box.width > 0 && box.height > 0 && getComputedStyle(scope).visibility !== 'hidden'; }
+        return element.tagName === 'INPUT' && element.type === 'file';
+      });
+      if (!belongs) throw new Error('JIMENG_UPLOAD_CHOOSER_MISMATCH: 文件选择器不属于当前编辑器');
+      await chooser.setFiles(paths, { timeout: timeoutMs });
+    }
     if (libraryDialog) {
       try {
         const end=Date.now()+60000;
-        let picked;
-        while (Date.now()<end) {
+        while (!picked && Date.now()<end) {
           await current();
           const sources=await libraryDialog.locator('img:visible').evaluateAll(images => images.filter(img => img.complete && img.naturalWidth>0).map(img => img.currentSrc || img.src).filter(Boolean));
           const newSources=[...new Set(sources.filter(src => !libraryBefore.has(src)))];
           if (newSources.length>=paths.length) picked=await matchLibraryImages(paths,newSources);
+          // Deduplicated uploads may retain old URLs. Only an exact unique
+          // visual match may reuse an existing library item.
+          const unselectedSources=[...new Set(sources.filter(src => !librarySelectedSources.has(src)))];
+          if (!picked && unselectedSources.length>=paths.length) picked=await matchLibraryImages(paths,unselectedSources,{exact:true});
           if (picked) break;
           await page.waitForTimeout(500);
         }
