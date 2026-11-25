@@ -6,7 +6,7 @@ export function canResumeJimengPreparation(task: {
   confirmationDecision?: string; automation?: { checkpoint?: string };
 }): boolean {
   const error = task.error ?? '';
-  const recognized = /^提交前准备失败：(?:Error: )?JIMENG_(?:CREATE_(?:ENTRY_UNCERTAIN|NOT_FRESH)|SUBMIT_CONTEXT_LOST|REFERENCE_UPLOAD_TIMEOUT|REFERENCE_LAYOUT_UNSUPPORTED|UPLOAD_INPUT_UNAVAILABLE):/u.test(error);
+  const recognized = /^提交前准备失败：(?:Error: )?JIMENG_(?:CREATE_(?:ENTRY_UNCERTAIN|NOT_FRESH)|SUBMIT_CONTEXT_LOST|REFERENCE_UPLOAD_TIMEOUT|REFERENCE_LAYOUT_UNSUPPORTED|UPLOAD_INPUT_UNAVAILABLE|UPLOAD_CONTROL_UNCERTAIN):/u.test(error);
   // A browser click timeout is resumable only when its call log identifies
   // this composer's reference-panel/upload controls. Never infer it from a
   // generic timeout or from a generation/payment button.

@@ -191,7 +191,23 @@ export async function chooseReferenceFilesStandard(page, paths, {
     await input.setInputFiles(paths, { timeout: timeoutMs });
   } else {
     const control = scope.locator('[id*="-reference-upload-"]:visible');
-    if (await control.count() !== 1) throw new Error('JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口不唯一');
+    // The SPA can briefly unmount its upload button after the attachment panel
+    // clears. Give that single owned control a bounded chance to remount.
+    if (await control.count() === 0) await control.first().waitFor({state:'visible', timeout:2000}).catch(() => {});
+    await current();
+    const controls = await control.count();
+    if (controls === 0) {
+      // Only a unique standard file input inside the same unique composer is a
+      // safe alternate. Never search body or choose among multiple inputs.
+      const input = scope.locator('input[type="file"]');
+      if (await input.count() === 1) {
+        await current();
+        await input.setInputFiles(paths, {timeout:timeoutMs});
+        await current();
+        return;
+      }
+    }
+    if (controls !== 1) throw new Error(`JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口数量为 ${controls}，不能安全选择`);
     // Attach the listener first. Observe its rejection even when clicking fails.
     const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
     chooserPending.catch(() => {});

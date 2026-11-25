@@ -12,6 +12,13 @@ const { db } = await import("../../db.ts");
 const { resumeJimengBrowserTask, claimJimengBrowserTask, releaseJimengBrowserTask } = await import('./jimeng-browser.ts');
 const { canResumeJimengPreparation } = await import('../../shared/jimeng-recovery.ts');
 
+test('上传入口无法确认时仅允许明确未提交任务人工续接',()=>{
+ const task={state:'awaiting_manual',error:'提交前准备失败：JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口不唯一。已用尽自动恢复次数',automation:{checkpoint:'model_selected'}};
+ assert.equal(canResumeJimengPreparation(task),true);
+ for(const patch of [{submissionAttempt:{}},{submittedAt:'2026-11-25'},{boundRecord:{}},{confirmationDecision:'manual_required'},{state:'paused'},{state:'cancelled'},{automation:{checkpoint:'submitted'}}])
+  assert.equal(canResumeJimengPreparation({...task,...patch}),false);
+});
+
 test('参考面板点击超时有原任务显式续接入口；同版本只续接一次，付费及人工裁决不重投', async()=>{
  const id='job_upload_resume';
  const previous=process.env.KERNEL_JIMENG_AUTO_TAKEOVER;process.env.KERNEL_JIMENG_AUTO_TAKEOVER='1';

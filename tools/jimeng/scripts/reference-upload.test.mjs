@@ -3,6 +3,23 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel } from './reference-upload.mjs';
 
+test('上传控件暂缺时只使用当前唯一文件输入；多个控件或输入绝不猜选', { timeout:30000 }, async () => {
+  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+  const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+  try {
+    const page=await browser.newPage();
+    const file={name:'ref.png',mimeType:'image/png',buffer:Buffer.from('test')};
+    await page.setContent('<div data-content-generator-references="true" style="width:200px;height:100px"><input type="file" multiple onchange="window.changes++"></div><button onclick="payments++">生成</button><script>window.changes=0;window.payments=0</script>');
+    await chooseReferenceFilesStandard(page,[file]);
+    assert.equal(await page.evaluate(()=>changes),1);
+    await page.evaluate(()=>document.querySelector('[data-content-generator-references]').insertAdjacentHTML('beforeend','<button id="a-reference-upload-0">A</button><button id="b-reference-upload-0">B</button>'));
+    await assert.rejects(chooseReferenceFilesStandard(page,[file]),/上传入口数量为 2/);
+    await page.evaluate(()=>{document.querySelector('#a-reference-upload-0').remove();document.querySelector('#b-reference-upload-0').remove();document.querySelector('[data-content-generator-references]').insertAdjacentHTML('beforeend','<input type="file">')});
+    await assert.rejects(chooseReferenceFilesStandard(page,[file]),/上传入口数量为 0/);
+    assert.equal(await page.evaluate(()=>changes+payments),1);
+  } finally { await browser.close(); }
+});
+
 test('悬浮层拦截并引发布局移动时仍打开唯一素材面板，保留14张原图且不点击生成', { timeout: 30000 }, async () => {
   const { default: playwright } = await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
   const browser = await playwright.chromium.launch({ executablePath: process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe', headless: true, args: ['--disable-gpu'] });
