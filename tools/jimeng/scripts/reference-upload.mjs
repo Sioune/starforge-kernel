@@ -251,10 +251,32 @@ export async function chooseReferenceFilesStandard(page, paths, {
       console.warn('[即梦上传入口结构]', JSON.stringify(structure));
       throw new Error(`JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口数量为 ${controls}，不能安全选择`);
     }
+    // The current empty-composer control opens an asset-library dialog rather
+    // than the OS chooser. Resolve the dialog by the control's own aria-controls
+    // identity and choose only its unique explicitly labelled upload action.
+    let chooserControl = control;
+    const popup = await control.getAttribute('aria-haspopup');
+    if (popup === 'dialog') {
+      const controlledId = await control.getAttribute('aria-controls');
+      if (!controlledId || controlledId.length > 200 || /["\\]/u.test(controlledId))
+        throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板身份不可确认');
+      const dialog = page.locator(`[id="${controlledId}"]:visible`);
+      if (await control.getAttribute('aria-expanded') !== 'true') {
+        await current();
+        await control.click({timeout:timeoutMs});
+      }
+      await dialog.first().waitFor({state:'visible',timeout:timeoutMs});
+      if (await dialog.count() !== 1) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板不唯一');
+      chooserControl = dialog.locator('[role="button"][aria-label="上传素材"]:visible');
+      if (await chooserControl.count() !== 1 || !await chooserControl.evaluate(el =>
+        el.getAttribute('aria-disabled') !== 'true' && el.getAttribute('aria-busy') !== 'true'))
+        throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库上传素材入口不唯一或不可用');
+      await current();
+    }
     // Attach the listener first. Observe its rejection even when clicking fails.
     const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
     chooserPending.catch(() => {});
-    await control.click({ timeout: timeoutMs });
+    await chooserControl.click({ timeout: timeoutMs });
     const chooser = await chooserPending;
     await current();
     const handle = chooser.element();

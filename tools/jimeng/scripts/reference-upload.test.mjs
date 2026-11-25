@@ -3,6 +3,17 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel } from './reference-upload.mjs';
 
+test('资产库入口先打开绑定面板，再通过面板内唯一上传素材触发文件选择器', {timeout:30000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();await page.setContent(`<div data-content-generator-references="true" style="width:250px;height:120px"><div role="button" aria-label="资产库" aria-haspopup="dialog" aria-controls=":r1p:" aria-expanded="false" class="reference-upload-Jp_yFQ light-eWKixE" style="width:40px;height:40px" onclick="this.setAttribute('aria-expanded','true');document.getElementById(':r1p:').hidden=false"></div></div><div id=":r1p:" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="document.getElementById('files').click()">上传素材</div><input id="files" type="file" hidden onchange="window.uploads++"></div><button onclick="window.pays++">生成</button><script>window.uploads=0;window.pays=0</script>`);
+  const file={name:'ref.png',mimeType:'image/png',buffer:Buffer.from('test')};await chooseReferenceFilesStandard(page,[file]);assert.equal(await page.evaluate(()=>uploads),1);
+  await page.evaluate(()=>document.getElementById(':r1p:').insertAdjacentHTML('beforeend','<div role="button" aria-label="上传素材" style="width:80px;height:30px">第二个</div>'));
+  await assert.rejects(chooseReferenceFilesStandard(page,[file]),/上传素材入口不唯一/);assert.equal(await page.evaluate(()=>uploads+pays),1);
+ }finally{await browser.close()}
+});
+
 test('真实空编辑器上传控件无ID无标签时使用唯一类名，重复或其他编辑器不误选', {timeout:30000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
  const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
