@@ -20,6 +20,18 @@ test('上传入口无法确认时仅允许明确未提交任务人工续接',()=
   assert.equal(canResumeJimengPreparation({...task,...patch}),false);
 });
 
+test('仅明确未提交且素材对账失败的任务可记录用户确认并续接', async()=>{
+ const id='job_user_confirmed_empty_library';
+ const previous=process.env.KERNEL_JIMENG_AUTO_TAKEOVER;process.env.KERNEL_JIMENG_AUTO_TAKEOVER='1';
+ try { await jimengBrowserAdapter.submit!({profile:{id:'video-jimeng-browser',label:'fixture',capability:'video',adapter:'jimeng-browser',enabled:true,priority:1,config:{model:'Seedance 2.5 (样片模式)'},transfer:{dataClasses:['prompt'],payloadShape:'multipart'},features:{}},jobId:id,dataDir:testDataDir,fetch,signal:new AbortController().signal,log:()=>{}},{prompt:'fixture',referenceImages:[]}); } finally { if(previous===undefined)delete process.env.KERNEL_JIMENG_AUTO_TAKEOVER;else process.env.KERNEL_JIMENG_AUTO_TAKEOVER=previous; }
+ const blocked=updateJimengBrowserTask(id,{state:'awaiting_manual',error:'提交前准备失败：JIMENG_LIBRARY_MATCH_UNCERTAIN: 素材未核对'})!;
+ assert.equal(resumeJimengBrowserTask(id,'stale',true).ok,false);
+ const resumed=resumeJimengBrowserTask(id,blocked.updatedAt,true); assert.equal(resumed.ok,true);
+ if(resumed.ok) assert.equal(resumed.task.automation.preparationResumes?.at(-1)?.userConfirmedNoLibraryUploads,true);
+ assert.equal(resumeJimengBrowserTask(id,blocked.updatedAt,true).ok,false);
+ updateJimengBrowserTask(id,{state:'cancelled'});
+});
+
 test('参考面板点击超时有原任务显式续接入口；同版本只续接一次，付费及人工裁决不重投', async()=>{
  const id='job_upload_resume';
  const previous=process.env.KERNEL_JIMENG_AUTO_TAKEOVER;process.env.KERNEL_JIMENG_AUTO_TAKEOVER='1';

@@ -93,7 +93,7 @@ export type JimengAutomationProgress = {
   conversationLocator?: JimengConversationLocator;
   interferenceDetectedAt?: string;
   lease?: JimengAutomationLease;
-  preparationResumes?: Array<{ at: string; previousError: string; previousAttempts: number }>;
+  preparationResumes?: Array<{ at: string; previousError: string; previousAttempts: number; userConfirmedNoLibraryUploads?: boolean }>;
   uploadRepair?: { version: string; at: string; previousError: string; previousAttempts: number };
   referenceLayoutVersion?: string;
   submissionRepair?: { version: string; at: string; previousError: string; previousAttempts: number };
@@ -424,11 +424,12 @@ export function pauseJimengBrowserTask(id: string): JimengTaskControlResult {
   };
 }
 
-export function resumeJimengBrowserTask(id: string, expectedUpdatedAt?: string): JimengTaskControlResult {
+export function resumeJimengBrowserTask(id: string, expectedUpdatedAt?: string, userConfirmedNoLibraryUploads = false): JimengTaskControlResult {
   const current = getJimengBrowserTask(id);
   if (!current) return { ok: false, reason: "not_found" };
   const preparation = canResumeJimengPreparation(current);
   if (current.state !== "paused" && !preparation) return { ok: false, reason: "not_paused", task: current };
+  if (userConfirmedNoLibraryUploads && (!preparation || !/JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(current.error ?? ''))) return { ok: false, reason: 'not_paused', task: current };
   if (preparation && (!expectedUpdatedAt || current.updatedAt !== expectedUpdatedAt)) return { ok: false, reason: "stale", task: current };
   if (isJimengLeaseActive(current) || (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
     && get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", current.id, current.workerSlot ?? '')))
@@ -447,7 +448,7 @@ export function resumeJimengBrowserTask(id: string, expectedUpdatedAt?: string):
       pausedAt: undefined,
       error: "",
       ...(preparation ? { automation: { ...current.automation, stageAttempt: 0, lease: undefined,
-        preparationResumes: [...(current.automation.preparationResumes ?? []), { at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt }] } } : {}),
+        preparationResumes: [...(current.automation.preparationResumes ?? []), { at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt, ...(userConfirmedNoLibraryUploads ? { userConfirmedNoLibraryUploads: true } : {}) }] } } : {}),
       updatedAt: now,
     }),
   };

@@ -868,7 +868,7 @@ async function uploadReferences(page, task, options = {}) {
       if (!existing) throw new Error('JIMENG_UPLOAD_CONTEXT_LOST: 无法读取当前参考图');
       const prefixCount=existing.length;
       const prefixProof=prefixCount ? await auditReferenceOrder(page,paths.slice(0,prefixCount),localFingerprints.slice(0,prefixCount)) : null;
-      return chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly,
+      return chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly, allowFreshUpload: previousResume?.userConfirmedNoLibraryUploads === true,
       matchLibraryImages: async (localPaths, sources, options = {}) => {
         const local=await localVisualFingerprints(page, localPaths);
         const remote=await visualFingerprints(page, sources);

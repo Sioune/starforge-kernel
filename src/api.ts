@@ -4166,7 +4166,7 @@ api.post("/browser-automation/jimeng/tasks/:id/pause", (c) => {
 });
 
 api.post("/browser-automation/jimeng/tasks/:id/resume", async (c) => {
-  const body = await c.req.json().catch(() => ({})) as { expectedUpdatedAt?: string };
+  const body = await c.req.json().catch(() => ({})) as { expectedUpdatedAt?: string; userConfirmedNoLibraryUploads?: boolean };
   const current = getJimengBrowserTask(c.req.param("id"));
   if (!current) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
   const currentJob = getJob(current.jobId);
@@ -4176,7 +4176,7 @@ api.post("/browser-automation/jimeng/tasks/:id/resume", async (c) => {
   const execution = getJobExecution(currentJob.id);
   if (currentJob.status !== 'running' || !execution || jobBusinessOwnerDisposition(execution.request.options?.pipelineOwner, {type:currentJob.targetType,id:currentJob.targetId}) !== 'runnable')
     return fail(c as never, 409, 'JIMENG_OWNER_NOT_RUNNABLE', '原业务已暂停、取消、换代或完成，不能仅恢复网页任务。');
-  const result = resumeJimengBrowserTask(current.id, body.expectedUpdatedAt);
+  const result = resumeJimengBrowserTask(current.id, body.expectedUpdatedAt, body.userConfirmedNoLibraryUploads === true);
   if (!result.ok) return fail(c as never, 409, result.reason === 'stale' ? 'JIMENG_TASK_CHANGED' : result.reason === 'locked' ? 'JIMENG_TASK_LOCKED' : 'JIMENG_TASK_NOT_RESUMABLE',
     result.reason === 'stale' ? '任务已变化，请刷新后再恢复。' : result.reason === 'locked' ? '原工作位仍有执行者，不能重叠接管。' : '仅暂停任务或明确未提交的创作入口技术失败可从原任务恢复；已有提交不重新生成。');
   return c.json({ ok: true, task: result.task }, 202);

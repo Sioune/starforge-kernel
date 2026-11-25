@@ -191,7 +191,7 @@ export async function uploadReferenceFiles(paths, {
 }
 
 export async function chooseReferenceFilesStandard(page, paths, {
-  transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000, matchLibraryImages, verifyLibrarySelection, reconcileOnly = false,
+  transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000, matchLibraryImages, verifyLibrarySelection, reconcileOnly = false, allowFreshUpload = false,
 } = {}) {
   if (!paths.length) throw new Error('JIMENG_UPLOAD_FILES_EMPTY');
   const scope = await referenceComposer(page);
@@ -208,7 +208,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     // batch there may be no persistent input at all. Reopen the owned chooser
     // for ONE file; keep the verified prefix instead of restarting the batch.
     if (count === 0 && paths.length === 1)
-      return chooseReferenceFilesStandard(page, paths, { transport: 'filechooser', isCurrent, timeoutMs, matchLibraryImages, verifyLibrarySelection, reconcileOnly });
+      return chooseReferenceFilesStandard(page, paths, { transport: 'filechooser', isCurrent, timeoutMs, matchLibraryImages, verifyLibrarySelection, reconcileOnly, allowFreshUpload });
     if (count !== 1) throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE: 当前编辑器没有唯一的标准文件输入，不能盲选其他编辑器');
     await current();
     await input.setInputFiles(paths, { timeout: timeoutMs });
@@ -324,9 +324,9 @@ export async function chooseReferenceFilesStandard(page, paths, {
       libraryBefore = new Set(await dialog.locator('img:visible').evaluateAll(images => images.map(img => img.currentSrc || img.src).filter(Boolean)));
     }
     const unselectedBefore = libraryDialog ? [...libraryBefore].filter(src => !librarySelectedSources.has(src)) : [];
-    let picked = unselectedBefore.length >= paths.length
+    let picked = !allowFreshUpload && unselectedBefore.length >= paths.length
       ? await matchLibraryImages(paths,unselectedBefore,{exact:true}) : undefined;
-    if (libraryDialog && reconcileOnly && !picked)
+    if (libraryDialog && reconcileOnly && !allowFreshUpload && !picked)
       throw new Error(`JIMENG_LIBRARY_MATCH_UNCERTAIN: 已有素材库中无法唯一核对原任务（待匹配 ${paths.length}，可见候选 ${unselectedBefore.length}），本次未上传`);
     if (!picked) {
       // Attach the listener first. Observe its rejection even when clicking fails.
