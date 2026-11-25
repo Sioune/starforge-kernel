@@ -3,6 +3,27 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel, matchUniqueLibraryFingerprints } from './reference-upload.mjs';
 
+test('已通过审计的前六张保留，仅继续上传其余参考图',async()=>{
+ const paths=Array.from({length:12},(_,i)=>`ref-${i}`),refs=paths.slice(0,6).map(src=>({src,ready:true}));let clears=0,uploaded=[];let clock=0;
+ const result=await uploadReferenceFiles(paths,{read:async()=>refs,clear:async()=>{clears++;refs.length=0},
+  audit:async count=>({orderVerified:refs.slice(0,count).every((r,i)=>r.src===paths[i]),uniqueCount:count,duplicateCount:0}),
+  select:async files=>{uploaded.push(...files);refs.push(...files.map(src=>({src,ready:true})))},wait:async ms=>{clock+=ms},now:()=>clock,settleMs:1,timeoutMs:5000});
+ assert.equal(clears,0);assert.equal(result.resumedFrom,6);assert.deepEqual(uploaded,paths.slice(6));
+});
+
+test('资产库已有选中素材必须与现有参考图逐一核验', {timeout:30000}, async()=>{
+ const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
+ const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
+ try{
+  const page=await browser.newPage();await page.setContent(`<div data-content-generator-references="true" style="width:250px;height:120px"><div role="button" aria-label="资产库" aria-haspopup="dialog" aria-controls="owned-dialog" aria-expanded="true" class="reference-upload-current" style="width:40px;height:40px"></div></div><div id="owned-dialog" role="dialog"><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="document.getElementById('files').click()">上传</div><input id="files" type="file" hidden onchange="upload(this)"><div class="selected-card"><img style="width:20px;height:20px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'/%3E"></div><span id="count">选中 1 项</span><button onclick="document.getElementById('owned-dialog').hidden=true">确认</button></div><script>window.uploads=0;window.selected=1;function upload(input){uploads++;for(const f of input.files){const i=document.createElement('img');i.style.cssText='width:30px;height:30px';i.src=URL.createObjectURL(f);i.onclick=()=>{selected++;document.getElementById('count').textContent='选中 '+selected+' 项'};document.getElementById('owned-dialog').append(i)}}</script>`);
+  const file={name:'ref.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII=','base64')};
+  await assert.rejects(chooseReferenceFilesStandard(page,[file],{matchLibraryImages:async(_f,s)=>s,verifyLibrarySelection:async()=>false}),/无法一一核对/);
+  assert.equal(await page.evaluate(()=>uploads),0);
+  await chooseReferenceFilesStandard(page,[file],{matchLibraryImages:async(_f,s)=>s,verifyLibrarySelection:async(s,n)=>s.length===1&&n===1});
+  assert.equal(await page.evaluate(()=>uploads),1);
+ }finally{await browser.close()}
+});
+
 test('素材库按原参考顺序匹配，重图或近似歧义不猜选',()=>{
  const distance=(a,b)=>Math.abs(a-b);const sources=['new-B','new-A'];
  assert.deepEqual(matchUniqueLibraryFingerprints([0,100], [100,0], sources, distance),['new-A','new-B']);

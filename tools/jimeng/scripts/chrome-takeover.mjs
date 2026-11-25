@@ -860,14 +860,28 @@ async function uploadReferences(page, task, options = {}) {
   const isCurrent = options.isCurrent || (async () => true);
   return uploadReferenceFiles(paths, {
     isCurrent,
-    select: (files, transport) => chooseReferenceFilesStandard(page, files, { transport, isCurrent,
+    select: async (files, transport) => {
+      // Audit the current prefix before the modal overlays the editor.
+      const existing=await safeReferenceSnapshot(page, { isCurrent });
+      if (!existing) throw new Error('JIMENG_UPLOAD_CONTEXT_LOST: 无法读取当前参考图');
+      const prefixCount=existing.length;
+      const prefixProof=prefixCount ? await auditReferenceOrder(page,paths.slice(0,prefixCount),localFingerprints.slice(0,prefixCount)) : null;
+      return chooseReferenceFilesStandard(page, files, { transport, isCurrent,
       matchLibraryImages: async (localPaths, sources) => {
         const local=await localVisualFingerprints(page, localPaths);
         const remote=await visualFingerprints(page, sources);
         if (remote.some(value => !value.ok)) return undefined;
         return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance);
       },
-    }),
+      verifyLibrarySelection: async (sources, count) => {
+        if (count > paths.length || sources.length !== count || prefixCount !== count
+          || !prefixProof?.orderVerified || prefixProof.uniqueCount !== count || prefixProof.duplicateCount !== 0) return false;
+        const remote = await visualFingerprints(page, sources);
+        if (remote.some(value => !value.ok)) return false;
+        return Boolean(matchUniqueLibraryFingerprints(localFingerprints.slice(0,count),remote,sources,visualDistance));
+      },
+      });
+    },
     read: () => safeReferenceSnapshot(page, { isCurrent }),
     clear: () => clearReferenceImages(page, isCurrent),
     audit: count => auditReferenceOrder(page, paths.slice(0, count), localFingerprints.slice(0, count)),

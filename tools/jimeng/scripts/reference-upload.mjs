@@ -140,15 +140,22 @@ export async function uploadReferenceFiles(paths, {
     throw new Error(`JIMENG_REFERENCE_UPLOAD_TIMEOUT: ${mode} 上传超时，${(await read())?.length ?? 0}/${expected}`);
   };
   await check();
-  await clear();
-  await progress({ uploaded: 0, expected: paths.length, mode: 'batch', phase: 'cleared' });
+  const existing = await read();
   let index = 0, fallback = '';
+  if (existing?.length && existing.length <= paths.length && existing.every(item => item.ready !== false && !item.uploading)) {
+    const proof = await audit(existing.length);
+    if (proof.orderVerified && proof.uniqueCount === existing.length && proof.duplicateCount === 0) index = existing.length;
+  }
+  if (!index) await clear();
+  const resumedFrom = index;
+  await progress({ uploaded: index, expected: paths.length, mode: 'batch', phase: index ? 'verified-prefix' : 'cleared' });
   while (index < paths.length) {
     await check();
     const end = Math.min(paths.length, index + (paths.length <= 9 ? paths.length : 6));
     try {
-      await select(paths.slice(index, end), 'filechooser');
-      await settled(end, 'batch');
+      const result = await select(paths.slice(index, end), 'filechooser');
+      try { await settled(end, 'batch'); }
+      catch (error) { if (result?.assetLibrary) throw new Error(`JIMENG_LIBRARY_SELECTION_UNCERTAIN: 回填后校验失败 (${error?.message||error})`); throw error; }
       index = end;
     } catch (error) {
       await check(); // Cancellation/input changes must not enter an alternate upload.
@@ -178,11 +185,11 @@ export async function uploadReferenceFiles(paths, {
     throw new Error(`JIMENG_REFERENCE_ORDER_INVALID: ${result.reason || '参考图数量、唯一性或顺序不符'}`);
   await progress({ uploaded: paths.length, expected: paths.length, mode: fallback ? 'serial' : 'batch', phase: 'verified' });
   return { count: paths.length, uploadMode: fallback ? 'serial' : 'batch', audit: { ...result, batchFallbackReason: fallback },
-    resumedFrom: 0, uploadedThisRun: paths.length };
+    resumedFrom, uploadedThisRun: paths.length - resumedFrom };
 }
 
 export async function chooseReferenceFilesStandard(page, paths, {
-  transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000, matchLibraryImages,
+  transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000, matchLibraryImages, verifyLibrarySelection,
 } = {}) {
   if (!paths.length) throw new Error('JIMENG_UPLOAD_FILES_EMPTY');
   const scope = await referenceComposer(page);
@@ -199,7 +206,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     // batch there may be no persistent input at all. Reopen the owned chooser
     // for ONE file; keep the verified prefix instead of restarting the batch.
     if (count === 0 && paths.length === 1)
-      return chooseReferenceFilesStandard(page, paths, { transport: 'filechooser', isCurrent, timeoutMs, matchLibraryImages });
+      return chooseReferenceFilesStandard(page, paths, { transport: 'filechooser', isCurrent, timeoutMs, matchLibraryImages, verifyLibrarySelection });
     if (count !== 1) throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE: 当前编辑器没有唯一的标准文件输入，不能盲选其他编辑器');
     await current();
     await input.setInputFiles(paths, { timeout: timeoutMs });
@@ -268,7 +275,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     // The current empty-composer control opens an asset-library dialog rather
     // than the OS chooser. Resolve the dialog by the control's own aria-controls
     // identity and choose only its unique explicitly labelled upload action.
-    let chooserControl = control, libraryDialog, libraryBefore;
+    let chooserControl = control, libraryDialog, libraryBefore, librarySelected = 0;
     const popup = await control.getAttribute('aria-haspopup');
     if (popup === 'dialog') {
       if (await control.getAttribute('aria-expanded') !== 'true') {
@@ -295,7 +302,21 @@ export async function chooseReferenceFilesStandard(page, paths, {
       await current();
       if (typeof matchLibraryImages !== 'function') throw new Error('JIMENG_LIBRARY_MATCHER_REQUIRED: 不能确认上传素材归属');
       const countText = (await dialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-      if (!countText || Number(countText[1]) !== 0) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库存在未确认的选择');
+      if (!countText) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认');
+      librarySelected = Number(countText[1]);
+      if (librarySelected) {
+        const selectedSources = await dialog.locator('img:visible').evaluateAll(images => images.flatMap(img => {
+          let item=img; for(let i=0;item && i<5;i++,item=item.parentElement) {
+            if (item.querySelectorAll('img').length>1) break;
+            if (item.getAttribute('aria-selected')==='true' || item.getAttribute('aria-checked')==='true'
+              || item.getAttribute('data-state')==='checked' || [...item.classList].some(c=>/^selected(?:-|$)/u.test(c)))
+              return [img.currentSrc || img.src];
+          } return [];
+        }));
+        if (selectedSources.length !== librarySelected || new Set(selectedSources).size !== librarySelected
+          || typeof verifyLibrarySelection !== 'function' || !await verifyLibrarySelection(selectedSources,librarySelected))
+          throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 已选素材与当前参考图无法一一核对');
+      }
       libraryDialog = dialog;
       libraryBefore = new Set(await dialog.locator('img:visible').evaluateAll(images => images.map(img => img.currentSrc || img.src).filter(Boolean)));
     }
@@ -332,7 +353,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
         for (let i=0;i<picked.length;i++) {
           await current();
           const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-          if (!selected || Number(selected[1])!==i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
+          if (!selected || Number(selected[1])!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
           const image=libraryDialog.locator('img:visible');
           const matches=await image.evaluateAll((images,src) => images.filter(img => (img.currentSrc||img.src)===src).length,picked[i]);
           if (matches!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
@@ -340,7 +361,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
           await image.nth(idx).click({timeout:timeoutMs});
         }
         const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-        if (!selected || Number(selected[1])!==paths.length) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材选择数量不符');
+        if (!selected || Number(selected[1])!==librarySelected+paths.length) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材选择数量不符');
         const confirm=libraryDialog.getByRole('button',{name:'确认',exact:true}).and(page.locator(':visible'));
         if (await confirm.count()!==1 || !await confirm.isEnabled()) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 确认入口不可用');
         await current(); await confirm.click({timeout:timeoutMs});
@@ -350,6 +371,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
         throw new Error(`JIMENG_LIBRARY_SELECTION_UNCERTAIN: 资产库回填未确认，保留原任务 (${error?.message||error})`);
       }
     }
+    if (libraryDialog) return {assetLibrary:true};
   }
   await current();
 }
