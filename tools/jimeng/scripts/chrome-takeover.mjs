@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
-import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
+import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, matchUniqueLibraryFingerprints, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
 import { assertPreparedSubmissionContext, generationSubmitButton, SUBMISSION_CONTEXT_VERSION } from "./submission-context.mjs";
@@ -860,7 +860,14 @@ async function uploadReferences(page, task, options = {}) {
   const isCurrent = options.isCurrent || (async () => true);
   return uploadReferenceFiles(paths, {
     isCurrent,
-    select: (files, transport) => chooseReferenceFilesStandard(page, files, { transport, isCurrent }),
+    select: (files, transport) => chooseReferenceFilesStandard(page, files, { transport, isCurrent,
+      matchLibraryImages: async (localPaths, sources) => {
+        const local=await localVisualFingerprints(page, localPaths);
+        const remote=await visualFingerprints(page, sources);
+        if (remote.some(value => !value.ok)) return undefined;
+        return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance);
+      },
+    }),
     read: () => safeReferenceSnapshot(page, { isCurrent }),
     clear: () => clearReferenceImages(page, isCurrent),
     audit: count => auditReferenceOrder(page, paths.slice(0, count), localFingerprints.slice(0, count)),

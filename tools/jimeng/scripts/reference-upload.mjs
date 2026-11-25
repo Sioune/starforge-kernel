@@ -1,6 +1,17 @@
 // Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
 export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v2';
+export function matchUniqueLibraryFingerprints(local, remote, sources, distance) {
+  if (remote.length!==sources.length) return undefined;
+  const result=[];
+  for (const expected of local) {
+    const ranked=remote.map((value,index)=>({index,distance:distance(expected,value)})).sort((a,b)=>a.distance-b.distance);
+    const best=ranked[0], next=ranked[1];
+    if (!best || best.distance>96 || (next && next.distance-best.distance<10)) return undefined;
+    result.push(sources[best.index]);
+  }
+  return new Set(result).size===result.length ? result : undefined;
+}
 export async function referenceComposer(page) {
   const scope = page.locator('[data-content-generator-references="true"]:visible');
   if (await scope.count() !== 1) throw new Error('JIMENG_UPLOAD_SCOPE_UNCERTAIN: 未唯一定位当前可见参考图编辑器');
@@ -141,6 +152,9 @@ export async function uploadReferenceFiles(paths, {
       index = end;
     } catch (error) {
       await check(); // Cancellation/input changes must not enter an alternate upload.
+      // Upload into the asset library can succeed before selection fails.
+      // Never re-upload those same files via a fallback when ownership is unknown.
+      if (/JIMENG_LIBRARY_/u.test(String(error?.message || error))) throw error;
       fallback = String(error?.message || error);
       const snapshot = await read();
       if (!snapshot || snapshot.length > paths.length) throw error;
@@ -168,7 +182,7 @@ export async function uploadReferenceFiles(paths, {
 }
 
 export async function chooseReferenceFilesStandard(page, paths, {
-  transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000,
+  transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000, matchLibraryImages,
 } = {}) {
   if (!paths.length) throw new Error('JIMENG_UPLOAD_FILES_EMPTY');
   const scope = await referenceComposer(page);
@@ -185,7 +199,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     // batch there may be no persistent input at all. Reopen the owned chooser
     // for ONE file; keep the verified prefix instead of restarting the batch.
     if (count === 0 && paths.length === 1)
-      return chooseReferenceFilesStandard(page, paths, { transport: 'filechooser', isCurrent, timeoutMs });
+      return chooseReferenceFilesStandard(page, paths, { transport: 'filechooser', isCurrent, timeoutMs, matchLibraryImages });
     if (count !== 1) throw new Error('JIMENG_UPLOAD_INPUT_UNAVAILABLE: 当前编辑器没有唯一的标准文件输入，不能盲选其他编辑器');
     await current();
     await input.setInputFiles(paths, { timeout: timeoutMs });
@@ -254,7 +268,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     // The current empty-composer control opens an asset-library dialog rather
     // than the OS chooser. Resolve the dialog by the control's own aria-controls
     // identity and choose only its unique explicitly labelled upload action.
-    let chooserControl = control;
+    let chooserControl = control, libraryDialog, libraryBefore;
     const popup = await control.getAttribute('aria-haspopup');
     if (popup === 'dialog') {
       if (await control.getAttribute('aria-expanded') !== 'true') {
@@ -279,6 +293,11 @@ export async function chooseReferenceFilesStandard(page, paths, {
         el.getAttribute('aria-disabled') !== 'true' && el.getAttribute('aria-busy') !== 'true'))
         throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库上传素材入口不唯一或不可用');
       await current();
+      if (typeof matchLibraryImages !== 'function') throw new Error('JIMENG_LIBRARY_MATCHER_REQUIRED: 不能确认上传素材归属');
+      const countText = (await dialog.innerText()).match(/选中\s*(\d+)\s*项/u);
+      if (!countText || Number(countText[1]) !== 0) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库存在未确认的选择');
+      libraryDialog = dialog;
+      libraryBefore = new Set(await dialog.locator('img:visible').evaluateAll(images => images.map(img => img.currentSrc || img.src).filter(Boolean)));
     }
     // Attach the listener first. Observe its rejection even when clicking fails.
     const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
@@ -296,6 +315,41 @@ export async function chooseReferenceFilesStandard(page, paths, {
     });
     if (!belongs) throw new Error('JIMENG_UPLOAD_CHOOSER_MISMATCH: 文件选择器不属于当前编辑器');
     await chooser.setFiles(paths, { timeout: timeoutMs });
+    if (libraryDialog) {
+      try {
+        const end=Date.now()+60000;
+        let picked;
+        while (Date.now()<end) {
+          await current();
+          const sources=await libraryDialog.locator('img:visible').evaluateAll(images => images.filter(img => img.complete && img.naturalWidth>0).map(img => img.currentSrc || img.src).filter(Boolean));
+          const newSources=[...new Set(sources.filter(src => !libraryBefore.has(src)))];
+          if (newSources.length>=paths.length) picked=await matchLibraryImages(paths,newSources);
+          if (picked) break;
+          await page.waitForTimeout(500);
+        }
+        if (!Array.isArray(picked) || picked.length!==paths.length || new Set(picked).size!==picked.length)
+          throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 无法唯一匹配本次上传的每张素材');
+        for (let i=0;i<picked.length;i++) {
+          await current();
+          const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
+          if (!selected || Number(selected[1])!==i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
+          const image=libraryDialog.locator('img:visible');
+          const matches=await image.evaluateAll((images,src) => images.filter(img => (img.currentSrc||img.src)===src).length,picked[i]);
+          if (matches!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
+          const idx=await image.evaluateAll((images,src) => images.findIndex(img => (img.currentSrc||img.src)===src),picked[i]);
+          await image.nth(idx).click({timeout:timeoutMs});
+        }
+        const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
+        if (!selected || Number(selected[1])!==paths.length) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材选择数量不符');
+        const confirm=libraryDialog.getByRole('button',{name:'确认',exact:true}).and(page.locator(':visible'));
+        if (await confirm.count()!==1 || !await confirm.isEnabled()) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 确认入口不可用');
+        await current(); await confirm.click({timeout:timeoutMs});
+        await libraryDialog.waitFor({state:'hidden',timeout:timeoutMs});
+      } catch (error) {
+        if (/JIMENG_LIBRARY_/.test(String(error?.message||error))) throw error;
+        throw new Error(`JIMENG_LIBRARY_SELECTION_UNCERTAIN: 资产库回填未确认，保留原任务 (${error?.message||error})`);
+      }
+    }
   }
   await current();
 }
@@ -312,9 +366,12 @@ export function preparationFailurePatch(task, error, command = 'prepare') {
   if (!task || task.submissionAttempt || task.submittedAt || task.boundRecord
     || ['submitted', 'conversation_renamed', 'result_watch_installed', 'result_detected', 'result_collected'].includes(task.automation?.checkpoint)
     || (!['filling', 'blocked_setup', 'blocked_interference'].includes(task.state) && !preIntentSubmit)) return null;
-  const exhausted = task.automation.stageAttempt >= task.automation.maxStageAttempts;
+  // Library upload may already have succeeded. Any uncertainty after entering
+  // that path needs review, not another automatic upload on the next tick.
+  const libraryUncertain = /^JIMENG_LIBRARY_/u.test(reason);
+  const exhausted = task.automation.stageAttempt >= task.automation.maxStageAttempts || libraryUncertain;
   return {
     state: exhausted ? 'awaiting_manual' : 'blocked_interference',
-    error: `提交前准备失败：${reason}。${exhausted ? '已用尽自动恢复次数；保留原任务和素材，等待处理，其他队列继续。' : '约 1 分钟后从原任务自动恢复；尚未付费提交。'}`,
+    error: `提交前准备失败：${reason}。${libraryUncertain ? '素材库结果待核对；停止自动补传，保留原任务和素材。' : exhausted ? '已用尽自动恢复次数；保留原任务和素材，等待处理，其他队列继续。' : '约 1 分钟后从原任务自动恢复；尚未付费提交。'}`,
   };
 }

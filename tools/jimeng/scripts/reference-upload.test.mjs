@@ -1,16 +1,35 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel } from './reference-upload.mjs';
+import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel, matchUniqueLibraryFingerprints } from './reference-upload.mjs';
+
+test('素材库按原参考顺序匹配，重图或近似歧义不猜选',()=>{
+ const distance=(a,b)=>Math.abs(a-b);const sources=['new-B','new-A'];
+ assert.deepEqual(matchUniqueLibraryFingerprints([0,100], [100,0], sources, distance),['new-A','new-B']);
+ assert.equal(matchUniqueLibraryFingerprints([0,100],[0,3],sources,distance),undefined);
+ assert.equal(matchUniqueLibraryFingerprints([0,0],[0,100],sources,distance),undefined);
+ assert.equal(matchUniqueLibraryFingerprints([0],[200,300],sources,distance),undefined);
+});
+
+test('资产库选图归属不明时停止，不能自动再次上传或点击生成',async()=>{
+ let calls=0;
+ await assert.rejects(uploadReferenceFiles(['ref'],{select:async()=>{calls++;throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: ambiguous')},
+  read:async()=>[],clear:async()=>{},audit:async()=>({}),wait:async()=>{}}),/JIMENG_LIBRARY_MATCH_UNCERTAIN/);
+ assert.equal(calls,1);
+ const task={state:'filling',automation:{checkpoint:'model_selected',stageAttempt:0,maxStageAttempts:3}};
+ const patch=preparationFailurePatch(task,new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: ambiguous'));
+ assert.equal(patch.state,'awaiting_manual');assert.match(patch.error,/停止自动补传/);
+});
 
 test('资产库入口先打开绑定面板，再通过面板内唯一上传素材触发文件选择器', {timeout:30000}, async()=>{
  const {default:playwright}=await import('file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js');
  const browser=await playwright.chromium.launch({executablePath:process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Users/赵元章/AppData/Local/Google/Chrome/Application/chrome.exe',headless:true});
  try{
-  const page=await browser.newPage();await page.setContent(`<div data-content-generator-references="true" style="width:250px;height:120px"><div role="button" aria-label="资产库" aria-haspopup="dialog" aria-expanded="false" class="reference-upload-Jp_yFQ light-eWKixE" style="width:40px;height:40px" onclick="this.setAttribute('aria-expanded','true');this.setAttribute('aria-controls',':r1p:');document.getElementById(':r1p:').hidden=false"></div></div><div id=":r1p:" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="document.getElementById('files').click()">上传素材</div><input id="files" type="file" hidden onchange="window.uploads++"></div><button onclick="window.pays++">生成</button><script>window.uploads=0;window.pays=0</script>`);
-  const file={name:'ref.png',mimeType:'image/png',buffer:Buffer.from('test')};await chooseReferenceFilesStandard(page,[file]);assert.equal(await page.evaluate(()=>uploads),1);
+  const page=await browser.newPage();await page.setContent(`<div data-content-generator-references="true" style="width:250px;height:120px"><div id="trigger" role="button" aria-label="资产库" aria-haspopup="dialog" aria-expanded="false" class="reference-upload-Jp_yFQ light-eWKixE" style="width:40px;height:40px" onclick="this.setAttribute('aria-expanded','true');this.setAttribute('aria-controls',':r1p:');document.getElementById(':r1p:').hidden=false"></div></div><div id=":r1p:" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="document.getElementById('files').click()">上传素材</div><input id="files" type="file" hidden onchange="upload(this)"><span id="count">选中 0 项</span><button onclick="confirmSelection()">确认</button></div><button onclick="window.pays++">生成</button><script>window.uploads=0;window.pays=0;window.confirms=0;window.selected=0;function upload(input){uploads++;for(const f of input.files){const i=document.createElement('img');i.style.cssText='width:30px;height:30px';i.src=URL.createObjectURL(f);i.onclick=()=>{selected++;document.getElementById('count').textContent='选中 '+selected+' 项'};document.getElementById(':r1p:').append(i)}}function confirmSelection(){confirms++;document.getElementById(':r1p:').hidden=true;document.getElementById('trigger').setAttribute('aria-expanded','false');}</script>`);
+  const file={name:'ref.png',mimeType:'image/png',buffer:Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j9ioAAAAASUVORK5CYII=','base64')};
+  await chooseReferenceFilesStandard(page,[file],{matchLibraryImages:async(_files,sources)=>sources});assert.deepEqual(await page.evaluate(()=>({uploads,confirms,pays})),{uploads:1,confirms:1,pays:0});
   await page.evaluate(()=>document.getElementById(':r1p:').insertAdjacentHTML('beforeend','<div role="button" aria-label="上传素材" style="width:80px;height:30px">第二个</div>'));
-  await assert.rejects(chooseReferenceFilesStandard(page,[file]),/上传素材入口不唯一/);assert.equal(await page.evaluate(()=>uploads+pays),1);
+  await assert.rejects(chooseReferenceFilesStandard(page,[file],{matchLibraryImages:async()=>[]}),/上传素材入口不唯一/);assert.equal(await page.evaluate(()=>uploads+pays),1);
  }finally{await browser.close()}
 });
 
