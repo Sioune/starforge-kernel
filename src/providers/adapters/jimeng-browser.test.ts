@@ -15,6 +15,7 @@ const { canResumeJimengPreparation } = await import('../../shared/jimeng-recover
 test('上传入口无法确认时仅允许明确未提交任务人工续接',()=>{
  const task={state:'awaiting_manual',error:'提交前准备失败：JIMENG_UPLOAD_CONTROL_UNCERTAIN: 当前编辑器上传入口不唯一。已用尽自动恢复次数',automation:{checkpoint:'model_selected'}};
  assert.equal(canResumeJimengPreparation(task),true);
+ assert.equal(canResumeJimengPreparation({...task,error:'提交前准备失败：JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板身份不可确认'}),true);
  for(const patch of [{submissionAttempt:{}},{submittedAt:'2026-11-25'},{boundRecord:{}},{confirmationDecision:'manual_required'},{state:'paused'},{state:'cancelled'},{automation:{checkpoint:'submitted'}}])
   assert.equal(canResumeJimengPreparation({...task,...patch}),false);
 });

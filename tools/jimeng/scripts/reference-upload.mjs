@@ -257,14 +257,21 @@ export async function chooseReferenceFilesStandard(page, paths, {
     let chooserControl = control;
     const popup = await control.getAttribute('aria-haspopup');
     if (popup === 'dialog') {
-      const controlledId = await control.getAttribute('aria-controls');
-      if (!controlledId || controlledId.length > 200 || /["\\]/u.test(controlledId))
-        throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板身份不可确认');
-      const dialog = page.locator(`[id="${controlledId}"]:visible`);
       if (await control.getAttribute('aria-expanded') !== 'true') {
         await current();
         await control.click({timeout:timeoutMs});
       }
+      // Radix sets aria-controls only while the dialog is open.
+      let controlledId = await control.getAttribute('aria-controls');
+      const deadline = Date.now() + Math.min(timeoutMs, 3000);
+      while (!controlledId && Date.now() < deadline) {
+        await current();
+        await page.waitForTimeout(100);
+        controlledId = await control.getAttribute('aria-controls');
+      }
+      if (!controlledId || controlledId.length > 200 || /["\\]/u.test(controlledId))
+        throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板身份不可确认');
+      const dialog = page.locator(`[id="${controlledId}"]:visible`);
       await dialog.first().waitFor({state:'visible',timeout:timeoutMs});
       if (await dialog.count() !== 1) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板不唯一');
       chooserControl = dialog.locator('[role="button"][aria-label="上传素材"]:visible');
