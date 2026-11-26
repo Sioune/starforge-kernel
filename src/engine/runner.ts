@@ -1,6 +1,6 @@
 import { ASSET_DIR, ROOT, all, db, databaseVersion, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { measureSyncWork } from "../performance/metrics.ts";
-import { getJimengBrowserTask, repairJimengUploadPreparation, repairJimengSubmissionPreparation, suspendObsoleteJimengPreparation } from "../providers/adapters/jimeng-browser.ts";
+import { cancelJimengBrowserTask, getJimengBrowserTask, repairJimengUploadPreparation, repairJimengSubmissionPreparation, suspendObsoleteJimengPreparation } from "../providers/adapters/jimeng-browser.ts";
 import { isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { getAdapter } from "../providers/adapters/index.ts";
@@ -23,7 +23,7 @@ import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
 import { approveAssetDesignBrief, approveAssetItem, assetBriefFeedbackIssue, checkAssetBriefForGeneration, composeAssetDesignFeedback, getAssetItem } from "../assets/asset-items.ts";
 import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
 import { applyShotPromptResult } from "../shots/prompt-writer.ts";
-import { existsSync, mkdirSync, renameSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, statSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join } from "node:path";
 import { packReferenceBundle, validateReferencePackingPlan, type ReferencePackingPreview } from "../shots/reference-packer.ts";
@@ -1376,6 +1376,43 @@ function admissionLeaseRequests(): ReturnType<typeof listProviderLeaseRequests> 
  * 同步完成任务占用，必须发生在第一个 await 之前。SQLite 的条件 UPDATE 让多个通道
  * 即使同时唤醒，也只有一个能把 queued 改成 running。
  */
+const SUPERSEDED_CANCEL_REASON = '旧视频请求已被同镜头已优选的较新结果替代，原请求未提交';
+
+/** Reconcile only a proven, never-started obsolete preparation. The package is
+ * fenced first; if interrupted before the Job update, the same check resumes it. */
+export function reconcileSupersededJimengJob(id: string): boolean {
+  const task = getJimengBrowserTask(id);
+  if (!task || !((task.state === 'awaiting_manual' && task.error?.startsWith('JIMENG_INPUT_SUPERSEDED:'))
+    || (task.state === 'cancelled' && task.cancelReason === SUPERSEDED_CANCEL_REASON))) return false;
+  const job = get<JobRecord>('SELECT * FROM jobs WHERE id=?', id);
+  if (!job || job.status !== 'running' || job.capability !== 'video' || job.target_type !== 'shot'
+    || job.remote_task_id !== id || job.output_json || job.cost_micros || inFlightJobIds.has(id)
+    || fromJson<ProviderProfile | null>(job.profile_snapshot_json, null)?.adapter !== 'jimeng-browser'
+    || listProviderLeases().some(lease => lease.task_id === id)
+    || get('SELECT id FROM assets WHERE job_id=? LIMIT 1', id)) return false;
+  if (task.automation.checkpoint !== 'task_created' || task.automation.stageAttempt !== 0
+    || task.automation.uploadedReferenceCount !== 0 || task.automation.lease
+    || task.submissionAttempt || task.submittedAt || task.boundRecord || task.resultSource
+    || task.remoteUrl || task.remoteMediaUrl || task.resultPath || task.archivedPath
+    || task.resultDetectedAt || task.resultCollectionStartedAt || task.manualResolution) return false;
+  if (existsSync(join(task.dataDir ?? ASSET_DIR, 'jimeng-browser', 'results', id))) return false;
+  // A historical takeover is itself uncertain evidence even if its lease expired.
+  if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
+    && get('SELECT id FROM jimeng_takeover_attempts WHERE task_id=? LIMIT 1', id)) return false;
+  const replacement = get<{path:string; bytes:number}>(`SELECT a.path,a.bytes FROM jobs newer
+    JOIN jobs older ON older.id=?
+    JOIN assets a ON a.job_id=newer.id AND a.shot_id=older.target_id AND a.kind='video' AND a.selected=1
+    WHERE newer.target_type='shot' AND newer.target_id=older.target_id AND newer.capability='video'
+      AND newer.drama_id=older.drama_id AND newer.status='succeeded'
+      AND (newer.created_at>older.created_at OR (newer.created_at=older.created_at AND newer.rowid>older.rowid))
+    LIMIT 1`, id);
+  if (!replacement || replacement.bytes <= 0) return false;
+  try { if (!statSync(replacement.path).isFile() || statSync(replacement.path).size !== replacement.bytes) return false; }
+  catch { return false; }
+  if (task.state !== 'cancelled' && !cancelJimengBrowserTask(id, SUPERSEDED_CANCEL_REASON).ok) return false;
+  return cancelReservedJimengJob(id).ok;
+}
+
 function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
   const laneKey = lane ?? "all";
   // Requests for full local lanes cannot keep otherwise usable account seats reserved.
@@ -1423,6 +1460,7 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
       if (profile?.adapter !== 'jimeng-browser' || job.remote_task_id !== job.id) return true;
       let task = getJimengBrowserTask(job.id);
       if (task && !inFlightJobIds.has(job.id) && suspendObsoleteJimengPreparation(job.id)) task = getJimengBrowserTask(job.id);
+      if (task && reconcileSupersededJimengJob(job.id)) return false;
       if (task && job.capability === 'video' && job.target_type === 'shot'
         && businessOwnerDisposition(job) === 'runnable' && !inFlightJobIds.has(job.id)
         && !listProviderLeases().some(lease => lease.task_id === job.id)

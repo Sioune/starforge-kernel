@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -15,6 +15,7 @@ await tickEpisodePipelines('http://127.0.0.1:1'); // Initialize scheduler schema
 const { jimengPreparationIssue } = await import('./jimeng-input-eligibility.ts');
 const { jimengTakeoverAction } = await import('../providers/takeover-owner.ts');
 const browser = await import('../providers/adapters/jimeng-browser.ts');
+const { reconcileSupersededJimengJob } = await import('./runner.ts');
 
 after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
 const profile = { id:'video-jimeng-browser', label:'隔离', capability:'video' as const, adapter:'jimeng-browser',
@@ -126,4 +127,48 @@ test('领取后新增请求仍会被付费意图与点击前检查拦住；已�
   assert.equal(get<{n:number}>("SELECT COUNT(*) n FROM jobs WHERE target_id=?",f.s.id)?.n,2,'no regenerated Job');
   assert.equal(jimengTakeoverAction({...paid,state:'paused'}),null);
   assert.equal(jimengTakeoverAction({...paid,state:'cancelled'}),null);
+});
+
+test('仅在同镜头较新结果已成功优选且文件完整时收尾无提交的旧请求',async()=>{
+  const f=await fixture('旧请求收尾');
+  const old=await f.request('job_obsolete_reconcile');
+  const next=await f.request('job_successor_reconcile');
+  assert.equal(browser.suspendObsoleteJimengPreparation(old.id),true);
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'running successor is insufficient');
+  const path=join(dir,'successor-video.mp4'); writeFileSync(path,'video');
+  const asset=createShotAsset({dramaId:f.d.id,shotId:f.s.id,kind:'video',mime:'video/mp4',path,bytes:5,sha256:'a'.repeat(64)});
+  run('UPDATE assets SET job_id=? WHERE id=?',next.id,asset.id);
+  run("UPDATE jobs SET status='succeeded' WHERE id=?",next.id);
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'unselected result is insufficient');
+  selectAsset(f.s.id,asset.id);
+  writeFileSync(path,'bad');
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'wrong file size is insufficient');
+  writeFileSync(path,'video');
+  assert.equal(reconcileSupersededJimengJob(old.id),true);
+  assert.equal(get<{status:string}>('SELECT status FROM jobs WHERE id=?',old.id)?.status,'cancelled');
+  assert.equal(browser.getJimengBrowserTask(old.id)?.state,'cancelled');
+  assert.match(browser.getJimengBrowserTask(old.id)?.cancelReason ?? '',/已被同镜头/);
+  assert.equal(get<{status:string}>('SELECT status FROM jobs WHERE id=?',next.id)?.status,'succeeded');
+  assert.equal(get<{selected:number}>('SELECT selected FROM assets WHERE id=?',asset.id)?.selected,1);
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'terminal job is idempotent');
+});
+
+test('疑似提交或遗留结果不得自动收尾；中断后可恢复原收尾',async()=>{
+  const f=await fixture('收尾保护');
+  const old=await f.request('job_reconcile_guard'); const next=await f.request('job_reconcile_guard_next');
+  browser.suspendObsoleteJimengPreparation(old.id);
+  const path=join(dir,'guard-video.mp4'); writeFileSync(path,'video');
+  const asset=createShotAsset({dramaId:f.d.id,shotId:f.s.id,kind:'video',mime:'video/mp4',path,bytes:5,sha256:'b'.repeat(64)});
+  run('UPDATE assets SET job_id=?,selected=1 WHERE id=?',next.id,asset.id);
+  run("UPDATE jobs SET status='succeeded' WHERE id=?",next.id);
+  const resultDir=join(old.dataDir ?? join(dir,'assets'),'jimeng-browser','results',old.id);
+  mkdirSync(resultDir,{recursive:true});
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'unidentified result directory requires review');
+  rmSync(resultDir,{recursive:true});
+  browser.updateJimengBrowserTask(old.id,{remoteUrl:'https://example.invalid/possible-receipt'});
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'remote evidence must be preserved');
+  browser.updateJimengBrowserTask(old.id,{remoteUrl:''});
+  const reason='旧视频请求已被同镜头已优选的较新结果替代，原请求未提交';
+  assert.equal(browser.cancelJimengBrowserTask(old.id,reason).ok,true);
+  assert.equal(reconcileSupersededJimengJob(old.id),true,'completes after interruption between package and job');
 });
