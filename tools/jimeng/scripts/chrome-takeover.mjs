@@ -1,9 +1,9 @@
-import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
-import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, matchUniqueLibraryFingerprints, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
+import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, matchUniqueLibraryFingerprints, removeLibraryMaterials, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
 import { assertPreparedSubmissionContext, generationSubmitButton, SUBMISSION_CONTEXT_VERSION } from "./submission-context.mjs";
@@ -13,6 +13,28 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = process.env.STARFORGE_JIMENG_BROWSER_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT_DIR = join(ROOT, "outputs");
+// 两个工作位共用同一个即梦账号的上传历史；素材库的上传/选择/清理必须串行，
+// 否则并发上传会让同名参考图在库里成对出现、互相干扰归属判断。
+const LIBRARY_LOCK = join(ROOT, "library.lock");
+async function acquireLibraryLock(timeoutMs = 240_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const fd = openSync(LIBRARY_LOCK, "wx");
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, slot: workerSlot, at: Date.now() }));
+      closeSync(fd);
+      return () => { try { unlinkSync(LIBRARY_LOCK); } catch {} };
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      try {
+        const info = JSON.parse(readFileSync(LIBRARY_LOCK, "utf8"));
+        if (Date.now() - Number(info?.at ?? 0) > 600_000) { try { unlinkSync(LIBRARY_LOCK); } catch {} continue; }
+      } catch { try { unlinkSync(LIBRARY_LOCK); } catch {} }
+      await new Promise(resolve => setTimeout(resolve, 2000));
+    }
+  }
+  throw new Error("JIMENG_LIBRARY_BUSY: 另一个工作位正在操作即梦素材库，等待超时");
+}
 mkdirSync(OUTPUT_DIR, { recursive: true });
 
 const PLAYWRIGHT_URL = "file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js";
@@ -860,15 +882,21 @@ async function uploadReferences(page, task, options = {}) {
   const isCurrent = options.isCurrent || (async () => true);
   const previousResume = task.automation?.preparationResumes?.at(-1);
   const reconcileOnly = /JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(previousResume?.previousError ?? '');
-  return uploadReferenceFiles(paths, {
-    isCurrent, reconcileOnly,
+  // The asset-library dialog confirms one selection set at a time and replaces
+  // the composer's attachments, so every reference of this task goes in a single
+  // library selection round instead of several batches.
+  const selectedAssetIds = [];
+  const uploaded = await uploadReferenceFiles(paths, {
+    isCurrent, reconcileOnly, batchSize: paths.length,
     select: async (files, transport) => {
+      const releaseLibrary = await acquireLibraryLock();
+      try {
       // Audit the current prefix before the modal overlays the editor.
       const existing=await safeReferenceSnapshot(page, { isCurrent });
       if (!existing) throw new Error('JIMENG_UPLOAD_CONTEXT_LOST: 无法读取当前参考图');
       const prefixCount=existing.length;
       const prefixProof=prefixCount ? await auditReferenceOrder(page,paths.slice(0,prefixCount),localFingerprints.slice(0,prefixCount)) : null;
-      return chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly, allowFreshUpload: previousResume?.userConfirmedNoLibraryUploads === true,
+      const chosen = await chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly, allowFreshUpload: previousResume?.userConfirmedNoLibraryUploads === true,
       matchLibraryImages: async (localPaths, sources, options = {}) => {
         const local=await localVisualFingerprints(page, localPaths);
         const remote=await visualFingerprints(page, sources);
@@ -878,7 +906,10 @@ async function uploadReferences(page, task, options = {}) {
             best:local.map(value=>readable.map(candidate=>visualDistance(value,candidate)).sort((a,b)=>a-b).slice(0,2))}}));
         }
         if (remote.some(value => !value.ok)) return undefined;
-        return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, options.exact ? 0 : 96);
+        // Asset-library thumbnails are re-encoded/resized, so "same picture" is a
+        // near-zero distance, never bit equality. Anything above this stays
+        // unverified and must not be picked from the library.
+        return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, options.exact ? 8 : 96);
       },
       verifyLibrarySelection: async (sources, count) => {
         if (count > paths.length || sources.length !== count || prefixCount !== count
@@ -888,6 +919,9 @@ async function uploadReferences(page, task, options = {}) {
         return Boolean(matchUniqueLibraryFingerprints(localFingerprints.slice(0,count),remote,sources,visualDistance));
       },
       });
+      if (Array.isArray(chosen?.selectedAssetIds)) selectedAssetIds.push(...chosen.selectedAssetIds);
+      return chosen;
+      } finally { releaseLibrary(); }
     },
     read: () => safeReferenceSnapshot(page, { isCurrent }),
     clear: () => clearReferenceImages(page, isCurrent),
@@ -895,6 +929,7 @@ async function uploadReferences(page, task, options = {}) {
     progress: options.onProgress,
     wait: ms => page.waitForTimeout(ms),
   });
+  return { ...uploaded, selectedAssetIds: [...new Set(selectedAssetIds)] };
 }
 async function fillPrompt(page, prompt) {
   const selector = "textarea:visible, [contenteditable='true']:visible";
@@ -1639,6 +1674,25 @@ async function main() {
             throw error;
           }
           leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
+          // The video is safely downloaded and bound, so the per-shot reference
+          // copies can leave 上传历史; this keeps the library from growing forever.
+          try {
+            const materialFile = task.referenceImages?.length
+              ? join(dirname(task.referenceImages[0].uploadPath), "library-materials.json") : "";
+            if (materialFile && existsSync(materialFile)) {
+              const stored = JSON.parse(readFileSync(materialFile, "utf8"));
+              await page.goto(task.pageUrl, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+              await page.waitForTimeout(2_500);
+              const releaseLibrary = await acquireLibraryLock();
+              let cleanup;
+              try { cleanup = await removeLibraryMaterials(page, stored?.materials ?? []); }
+              finally { releaseLibrary(); }
+              console.log(JSON.stringify({ jobId, libraryCleanup: cleanup }));
+              if (cleanup.removed + cleanup.skipped >= (stored?.materials?.length ?? 0)) unlinkSync(materialFile);
+            }
+          } catch (error) {
+            console.log(JSON.stringify({ jobId, libraryCleanup: { error: String(error?.message || error).slice(0, 160) } }));
+          }
           console.log(JSON.stringify({
             ok: true,
             jobId,
@@ -1724,6 +1778,17 @@ async function main() {
       uploadAudit: uploadResult.audit,
       automationCheckpoint: "references_uploaded",
     });
+    // Remember which asset-library materials this task consumed, so the whole set
+    // can be removed from 上传历史 once the video is collected and never pile up.
+    try {
+      const materialIds = (uploadResult.selectedAssetIds || []).filter(Boolean);
+      if (materialIds.length) {
+        const materialFile = join(dirname(task.referenceImages[0].uploadPath), "library-materials.json");
+        writeFileSync(materialFile, JSON.stringify({ jobId, materials: materialIds.map(assetId => ({ assetId })) }, null, 2));
+      }
+    } catch (error) {
+      console.log(JSON.stringify({ jobId, libraryMaterials: { error: String(error?.message || error).slice(0, 160) } }));
+    }
     // 即梦会在参考图上传完成后把视频时长重置到最小值（当前为 4s）。
     // 必须在上传后再次应用并审计设置，避免内核记录 10s、最终页面却实际提交 4s。
     selectedSettings = await configureSettings(page, task);

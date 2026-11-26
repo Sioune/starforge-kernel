@@ -1,6 +1,6 @@
-// Only operate the unique visible composer. Never invoke private React callbacks
+﻿// Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
-export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v2';
+export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v4';
 export function matchUniqueLibraryFingerprints(local, remote, sources, distance, maxDistance = 96) {
   if (remote.length!==sources.length) return undefined;
   const result=[];
@@ -25,6 +25,30 @@ export async function expandReferencePanel(page, { isCurrent = async () => true 
   // The stacked composer mounts only the first/last preview, not the full list.
   // First reveal its normal UI expand entry, then open the materials panel.
   if (await scope.getByRole('button', { name: '收起素材面板', exact: true }).and(page.locator(':visible')).count()) return;
+  // Current editor exposes exactly one expander whose own label flips between
+  // 查看全部 and 收起素材面板. It only exists once references are attached, so a
+  // composer without references stays untouched.
+  const expander = scope.locator('[data-reference-expander="true"]');
+  if (await expander.count() === 1) {
+    const label = String(await expander.getAttribute('aria-label') ?? '');
+    if (label === '收起素材面板') return;
+    if (label !== '查看全部') throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 附件展开入口含义不明，停止操作');
+    await check();
+    const activated = await expander.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      if (!element.isConnected || !rect.width || !rect.height || style.visibility === 'hidden'
+        || style.display === 'none' || element.getAttribute('aria-disabled') === 'true') return false;
+      element.click();
+      return true;
+    });
+    if (!activated) throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 素材面板入口已变化，停止操作');
+    await scope.getByRole('button', { name: '收起素材面板', exact: true })
+      .waitFor({ state: 'visible', timeout: 8000 })
+      .catch(() => { throw new Error('JIMENG_REFERENCE_EXPAND_UNCERTAIN: 完整素材面板未打开'); });
+    await check();
+    return;
+  }
   const stacked = scope.locator('[class*="collapsed-more-entry-"]');
   const trigger = scope.locator('[class*="reference-group-hover-trigger-"]');
   let expand = scope.locator('[class*="expand-entry-"]');
@@ -61,11 +85,39 @@ export async function readVisibleReferenceSnapshot(page, options = {}) {
   if (options.expand !== false) await expandReferencePanel(page, options);
   const scope = await referenceComposer(page);
   return scope.evaluate(scope => {
+    const visible = element => {
+      if (!element || !element.isConnected) return false;
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const removeSelector = '[data-native-reference-action="remove"], [class*="remove-button-"]:not([class*="remove-button-container-"])';
+    // Current editor: every attachment body carries data-native-reference-body and
+    // exactly one preview <img>; the remove control sits beside it in the same box.
+    const bodies = [...scope.querySelectorAll('[data-native-reference-body]')]
+      .filter(body => visible(body) && body.querySelector('img'));
+    if (bodies.length) {
+      return bodies.filter(body => !bodies.some(other => other !== body && other.contains(body))).map((body, domIndex) => {
+        const image = body.querySelector('img');
+        const box = body.closest('[data-index]') ?? body.parentElement;
+        return {
+          domIndex,
+          dataIndex: Number(box?.getAttribute('data-index') ?? body.getAttribute('data-index') ?? domIndex),
+          src: image.currentSrc || image.src || '',
+          alt: image.alt || '',
+          name: String(body.getAttribute('aria-label') || '').replace(/^添加到输入框\s*·\s*/u, ''),
+          ready: image.complete && image.naturalWidth > 0,
+          uploading: body.getAttribute('data-uploading') === 'true'
+            || !!body.querySelector('[role="progressbar"], [class*="uploading"], [class*="loading-"]'),
+          removable: !!body.parentElement?.querySelector(removeSelector),
+        };
+      }).filter(item => item.src); // Keep duplicate cards: deduplicating by URL would hide a broken upload.
+    }
     // Jimeng rotates CSS module hashes. Recognize the card class family,
     // excluding upload/group/panel controls, rather than one historic hash.
     const items = [...scope.querySelectorAll('[class*="reference-"]')].filter(item => [...item.classList]
       .some(name => name.startsWith('reference-item-') || /^reference-[A-Za-z0-9_]+$/u.test(name)
-        && item.querySelector('[class*="remove-button-"]:not([class*="remove-button-container-"])')));
+        && item.querySelector(removeSelector)));
     if (!items.some(item => item.querySelector('img')) && scope.querySelector('img[class*="image-"]'))
       throw new Error('JIMENG_REFERENCE_LAYOUT_UNSUPPORTED: 当前编辑器已有附件预览，但附件卡结构未被识别；停止补传，保留原任务');
     return items.filter(item => !items.some(other => other !== item && item.contains(other))).flatMap((item, domIndex) => {
@@ -73,9 +125,10 @@ export async function readVisibleReferenceSnapshot(page, options = {}) {
       const src = image?.currentSrc || image?.src || '';
       if (!image || !src) return [];
       return [{ domIndex, dataIndex: Number(item.getAttribute('data-index') ?? domIndex), src,
-        alt: image.alt || '', ready: image.complete && image.naturalWidth > 0,
-        uploading: !!item.querySelector('[role="progressbar"], [class*="uploading"], [class*="loading-"]') }];
-    }); // Keep duplicate cards: deduplicating by URL would hide a broken upload.
+        alt: image.alt || '', name: '', ready: image.complete && image.naturalWidth > 0,
+        uploading: !!item.querySelector('[role="progressbar"], [class*="uploading"], [class*="loading-"]'),
+        removable: !!item.querySelector(removeSelector) }];
+    });
   });
 }
 
@@ -89,10 +142,20 @@ export async function clearOwnedReferenceImages(page, { isCurrent = async () => 
     const scope = await referenceComposer(page);
     await check();
     const clicked = await scope.evaluate(scope => {
+      const visible = element => {
+        if (!element || !element.isConnected) return false;
+        const rect = element.getBoundingClientRect();
+        const style = getComputedStyle(element);
+        return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+      };
+      const removeSelector = '[data-native-reference-action="remove"], [class*="remove-button-"]:not([class*="remove-button-container-"])';
+      const bodies = [...scope.querySelectorAll('[data-native-reference-body]')].filter(body => visible(body) && body.querySelector('img'));
+      const body = bodies[bodies.length - 1];
+      const nativeButton = body ? (body.parentElement ?? body).querySelector(removeSelector) : null;
+      if (nativeButton) { nativeButton.click(); return true; }
       const items = [...scope.querySelectorAll('[class*="reference-"]')].filter(item => [...item.classList]
         .some(name => name.startsWith('reference-item-') || /^reference-[A-Za-z0-9_]+$/u.test(name)
-          && item.querySelector('[class*="remove-button-"]:not([class*="remove-button-container-"])')));
-      const removeSelector = '[class*="remove-button-"]:not([class*="remove-button-container-"])';
+          && item.querySelector(removeSelector)));
       const item = items.filter(item => !items.some(other => other !== item && item.contains(other)))
         .reverse().find(item => item.querySelector('img') && item.querySelector(removeSelector));
       const button = item?.querySelector(removeSelector);
@@ -116,7 +179,7 @@ export async function clearOwnedReferenceImages(page, { isCurrent = async () => 
 
 export async function uploadReferenceFiles(paths, {
   select, read, clear, audit, progress = async () => {}, isCurrent = async () => true,
-  wait, now = Date.now, timeoutMs = 60000, settleMs = 1500, reconcileOnly = false,
+  wait, now = Date.now, timeoutMs = 60000, settleMs = 1500, reconcileOnly = false, batchSize = 0,
 }) {
   const check = async () => { if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED'); };
   const settled = async (expected, mode) => {
@@ -153,7 +216,8 @@ export async function uploadReferenceFiles(paths, {
   await progress({ uploaded: index, expected: paths.length, mode: 'batch', phase: index ? 'verified-prefix' : 'cleared' });
   while (index < paths.length) {
     await check();
-    const end = Math.min(paths.length, index + (paths.length <= 9 ? paths.length : 6));
+    const perBatch = batchSize > 0 ? batchSize : (paths.length <= 9 ? paths.length : 6);
+    const end = Math.min(paths.length, index + perBatch);
     try {
       const result = await select(paths.slice(index, end), 'filechooser');
       try { await settled(end, 'batch'); }
@@ -188,6 +252,123 @@ export async function uploadReferenceFiles(paths, {
   await progress({ uploaded: paths.length, expected: paths.length, mode: fallback ? 'serial' : 'batch', phase: 'verified' });
   return { count: paths.length, uploadMode: fallback ? 'serial' : 'batch', audit: { ...result, batchFallbackReason: fallback },
     resumedFrom, uploadedThisRun: paths.length - resumedFrom };
+}
+
+export function libraryCardName(value) {
+  return String(value ?? '').trim().split(/[\\/]/u).pop() ?? '';
+}
+
+// Current asset library renders one card per material with the original file
+// name in aria-label and a stable data-asset-id. Names are the only identity the
+// platform exposes after an upload; the thumbnail pixels are re-encoded and
+// square-cropped in the grid, so they can never prove file identity on their own.
+export async function readLibraryCards(dialog) {
+  return dialog.evaluate(dialog => {
+    const visible = element => {
+      if (!element || !element.isConnected) return false;
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const found = [...dialog.querySelectorAll('[data-asset-id], [class*="card-"]')]
+      .filter(card => visible(card) && card.querySelector('img')
+        && (card.getAttribute('data-asset-id') || card.getAttribute('aria-label')));
+    // Keep the innermost card: wrappers that merely contain a card match too.
+    return found.filter(card => !found.some(other => other !== card && card.contains(other))).map(card => {
+      const image = card.querySelector('img');
+      return {
+        name: card.getAttribute('aria-label') || '',
+        assetId: card.getAttribute('data-asset-id') || '',
+        src: image.currentSrc || image.src || '',
+        selected: card.getAttribute('data-selected') === 'true',
+        uploading: card.getAttribute('data-uploading') === 'true',
+        loading: card.getAttribute('data-loading') === 'true',
+        ready: image.complete && image.naturalWidth > 0,
+      };
+    }).filter(card => card.src);
+  });
+}
+
+// Match each requested file to exactly one library card: the platform file name
+// must match and the thumbnail must still be the same picture. Extra unrelated
+// cards (other uploads, older takes) are expected and never block the match.
+// Two workers share one 即梦 account, so the same reference (character anchor,
+// location, prop) can exist twice under the same file name; identical-content
+// duplicates are interchangeable and must not be treated as ambiguity.
+export async function pickLibraryCards(paths, cards, { matchLibraryImages } = {}) {
+  if (typeof matchLibraryImages !== 'function') return undefined;
+  // The platform's own data-loading/data-uploading flags are authoritative; a
+  // freshly uploaded thumbnail may simply not have decoded yet in this page.
+  const available = cards.filter(card => !card.selected && !card.uploading && !card.loading);
+  const picked = [];
+  const used = new Set();
+  for (const path of paths) {
+    const name = libraryCardName(path);
+    if (!name) return undefined;
+    const candidates = available.filter(card => card.name === name).sort((a, b) => String(a.assetId).localeCompare(String(b.assetId)));
+    if (!candidates.length) return undefined;
+    const verified = [];
+    for (const candidate of candidates) {
+      const matched = await matchLibraryImages([path], [candidate.src], { exact: true });
+      if (Array.isArray(matched) && matched.length === 1 && matched[0] === candidate.src) verified.push(candidate);
+    }
+    if (!verified.length) return undefined;
+    // Prefer a card not already used by another path of this batch; otherwise stop
+    // rather than clicking the same card twice (that would toggle it off).
+    const chosen = verified.find(candidate => !used.has(candidate.assetId));
+    if (!chosen) return undefined;
+    used.add(chosen.assetId);
+    picked.push(chosen);
+  }
+  return picked;
+}
+
+// Remove only the named materials from the platform's upload history. Used after a
+// task's video is collected so per-shot reference copies do not accumulate forever.
+export async function removeLibraryMaterials(page, materials, { timeoutMs = 15000 } = {}) {
+  const wanted = (Array.isArray(materials) ? materials : [])
+    .map(item => String(item?.assetId ?? ''))
+    .filter(assetId => /^uploaded:[\w:-]+$/u.test(assetId));
+  if (!wanted.length) return { removed: 0, skipped: 0, reason: 'no-materials' };
+  const scope = await referenceComposer(page);
+  const control = scope.locator('[role="button"][aria-label="资产库"]:visible');
+  if (await control.count() !== 1) return { removed: 0, skipped: wanted.length, reason: 'library-trigger-uncertain' };
+  if (await control.getAttribute('aria-expanded') !== 'true') await control.click({ timeout: timeoutMs });
+  await page.locator('[role="dialog"]:visible').last().waitFor({ state: 'visible', timeout: timeoutMs }).catch(() => {});
+  const dialog = page.locator('[role="dialog"]:visible').last();
+  // The grid mounts asynchronously; wait for its first cards before matching ids.
+  for (let attempt = 0; attempt < 25; attempt++) {
+    if (await dialog.locator('button[class*="card-"]').count()) break;
+    await page.waitForTimeout(400);
+  }
+  let removed = 0, skipped = 0;
+  for (const assetId of wanted) {
+    let card = dialog.locator(`[data-asset-id="${assetId}"]:visible`).first();
+    if (await card.count() !== 1) {
+      // Reopen once: the panel may have been mounted before the list request finished.
+      await page.keyboard.press('Escape').catch(() => {});
+      await page.waitForTimeout(600);
+      if (await control.getAttribute('aria-expanded') !== 'true') await control.click({ timeout: timeoutMs }).catch(() => {});
+      await page.waitForTimeout(1800);
+      card = dialog.locator(`[data-asset-id="${assetId}"]:visible`).first();
+    }
+    if (await card.count() !== 1) { skipped++; continue; }
+    await card.hover();
+    const cell = card.locator('xpath=ancestor::*[contains(@class,"card-cell-")][1]');
+    const remove = cell.locator('[aria-label^="从上传历史移除"]').first();
+    if (await remove.count() !== 1) { skipped++; continue; }
+    await remove.click({ timeout: timeoutMs });
+    await page.waitForTimeout(600);
+    const confirm = page.locator('[role="dialog"]:visible').filter({ hasText: '确认删除' }).last();
+    if (await confirm.count() !== 1) { skipped++; continue; }
+    const del = confirm.getByRole('button', { name: '删除', exact: true });
+    if (await del.count() !== 1) { skipped++; continue; }
+    await del.click({ timeout: timeoutMs });
+    await page.waitForTimeout(800);
+    if (await dialog.locator(`[data-asset-id="${assetId}"]`).count() === 0) removed++; else skipped++;
+  }
+  await page.keyboard.press('Escape').catch(() => {});
+  return { removed, skipped };
 }
 
 export async function chooseReferenceFilesStandard(page, paths, {
@@ -278,6 +459,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
     // than the OS chooser. Resolve the dialog by the control's own aria-controls
     // identity and choose only its unique explicitly labelled upload action.
     let chooserControl = control, libraryDialog, libraryBefore, librarySelected = 0, librarySelectedSources = new Set();
+    let libraryCards = [];
     const popup = await control.getAttribute('aria-haspopup');
     if (popup === 'dialog') {
       if (await control.getAttribute('aria-expanded') !== 'true') {
@@ -307,28 +489,94 @@ export async function chooseReferenceFilesStandard(page, paths, {
       if (!countText) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认');
       librarySelected = Number(countText[1]);
       if (librarySelected) {
-        const selectedSources = await dialog.locator('img:visible').evaluateAll(images => images.flatMap(img => {
-          let item=img; for(let i=0;item && i<5;i++,item=item.parentElement) {
-            if (item.querySelectorAll('img').length>1) break;
-            if (item.getAttribute('aria-selected')==='true' || item.getAttribute('aria-checked')==='true'
-              || item.getAttribute('data-state')==='checked' || [...item.classList].some(c=>/^selected(?:-|$)/u.test(c)))
-              return [img.currentSrc || img.src];
-          } return [];
-        }));
-        if (selectedSources.length !== librarySelected || new Set(selectedSources).size !== librarySelected
-          || typeof verifyLibrarySelection !== 'function' || !await verifyLibrarySelection(selectedSources,librarySelected))
-          throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 已选素材与当前参考图无法一一核对');
-        librarySelectedSources = new Set(selectedSources);
+        // A reopened dialog carries the previous batch's selection. Those cards are
+        // already attached in the composer, so this batch adds only its own new
+        // materials on top; the composer audit after 确认 is the authority for the
+        // final count, uniqueness and order before anything is submitted.
+        const batchNames = new Set(paths.map(libraryCardName));
+        let allCards = [];
+        for (let attempt = 0; attempt < 10 && !allCards.length; attempt++) {
+          allCards = await readLibraryCards(dialog);
+          if (!allCards.length) await page.waitForTimeout(300);
+        }
+        const selectedCards = allCards.filter(card => card.selected);
+        if (!allCards.length) {
+          // No recognizable card markup: keep the original strict verification.
+          const selectedSources = await dialog.locator('img:visible').evaluateAll(images => images.flatMap(img => {
+            let item=img; for(let i=0;item && i<5;i++,item=item.parentElement) {
+              if (item.querySelectorAll('img').length>1) break;
+              if (item.getAttribute('aria-selected')==='true' || item.getAttribute('aria-checked')==='true'
+                || item.getAttribute('data-state')==='checked' || [...item.classList].some(c=>/^selected(?:-|$)/u.test(c)))
+                return [img.currentSrc || img.src];
+            } return [];
+          }));
+          if (selectedSources.length !== librarySelected || new Set(selectedSources).size !== librarySelected
+            || typeof verifyLibrarySelection !== 'function' || !await verifyLibrarySelection(selectedSources,librarySelected))
+            throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 已选素材与当前参考图无法一一核对');
+          librarySelectedSources = new Set(selectedSources);
+        } else if (selectedCards.length === librarySelected && selectedCards.length > 0) {
+          const foreign = selectedCards.every(card => card.name && !batchNames.has(card.name));
+          if (foreign) {
+            for (let guard = 0; guard < 60 && librarySelected > 0; guard++) {
+              const selectedCard = dialog.locator('[data-selected="true"]:visible').first();
+              if (!await selectedCard.count()) break;
+              await current();
+              await selectedCard.click({ timeout: timeoutMs });
+              await page.waitForTimeout(150);
+              const remaining = (await dialog.innerText()).match(/选中\s*(\d+)\s*项/u);
+              librarySelected = remaining ? Number(remaining[1]) : librarySelected - 1;
+            }
+            const settledCount = (await dialog.innerText()).match(/选中\s*(\d+)\s*项/u);
+            librarySelected = settledCount ? Number(settledCount[1]) : 0;
+            if (librarySelected !== 0)
+              throw new Error(`JIMENG_LIBRARY_SELECTION_UNCERTAIN: 上一批素材库选择无法清空（仍选中 ${librarySelected} 项）`);
+          }
+        }
+        // Cards are rendered but the carried-over ones are on another page of the
+        // grid: keep the selection untouched and let the composer audit decide.
       }
       libraryDialog = dialog;
+      libraryCards = await readLibraryCards(dialog);
       libraryBefore = new Set(await dialog.locator('img:visible').evaluateAll(images => images.map(img => img.currentSrc || img.src).filter(Boolean)));
     }
     const unselectedBefore = libraryDialog ? [...libraryBefore].filter(src => !librarySelectedSources.has(src)) : [];
-    let picked = !allowFreshUpload && unselectedBefore.length >= paths.length
-      ? await matchLibraryImages(paths,unselectedBefore,{exact:true}) : undefined;
-    if (libraryDialog && reconcileOnly && !allowFreshUpload && !picked)
-      throw new Error(`JIMENG_LIBRARY_MATCH_UNCERTAIN: 已有素材库中无法唯一核对原任务（待匹配 ${paths.length}，可见候选 ${unselectedBefore.length}），本次未上传`);
-    if (!picked) {
+    const pickFromCards = () => libraryCards.length
+      ? pickLibraryCards(paths, libraryCards, { matchLibraryImages }) : Promise.resolve(undefined);
+    let picks = await pickFromCards();
+    let picked = !picks && libraryDialog && !libraryCards.length && !allowFreshUpload && unselectedBefore.length >= paths.length
+      ? await matchLibraryImages(paths, unselectedBefore, { exact: true }) : undefined;
+    if (libraryDialog && reconcileOnly && !allowFreshUpload && !picks && !picked)
+      throw new Error(`JIMENG_LIBRARY_MATCH_UNCERTAIN: 已有素材库中无法唯一核对原任务（待匹配 ${paths.length}，可见候选 ${libraryCards.length || unselectedBefore.length}），本次未上传`);
+    // The platform deduplicates uploads by file identity: its prepare call may
+    // return the already stored material instead of creating a second card. That
+    // receipt is the strongest identity the platform offers, so capture it while
+    // the files are being chosen and prefer it over any thumbnail comparison.
+    const uploadReceipts = new Map();
+    const captureUploadReceipt = async response => {
+      try {
+        if (!/\/mweb\/v1\/uploaded_material\/prepare(?:\?|$)/u.test(response.url())) return;
+        const body = await response.json();
+        const receipt = body?.data?.reused_material;
+        if (receipt?.material_id && typeof receipt.filename === 'string')
+          uploadReceipts.set(receipt.filename, String(receipt.material_id));
+      } catch {}
+    };
+    let receiptListener = false;
+    const pickFromReceipts = () => {
+      if (!uploadReceipts.size || !libraryCards.length) return undefined;
+      const chosen = [];
+      for (const path of paths) {
+        const materialId = uploadReceipts.get(libraryCardName(path));
+        if (!materialId) return undefined;
+        const card = libraryCards.find(value => value.assetId === `uploaded:${materialId}`);
+        if (!card) return undefined;
+        chosen.push(card);
+      }
+      return new Set(chosen.map(card => card.assetId)).size === chosen.length ? chosen : undefined;
+    };
+    if (!picked && !picks) {
+      page.on('response', captureUploadReceipt);
+      receiptListener = true;
       // Attach the listener first. Observe its rejection even when clicking fails.
       const chooserPending = page.waitForEvent('filechooser', { timeout: timeoutMs });
       chooserPending.catch(() => {});
@@ -346,30 +594,73 @@ export async function chooseReferenceFilesStandard(page, paths, {
     }
     if (libraryDialog) {
       try {
-        const end=Date.now()+60000;
-        while (!picked && Date.now()<end) {
+        // The material dialog renders a cached page of cards and does not always
+        // repaint after an upload, so the new materials can be missing from the
+        // DOM even though the platform stored them. Reopening refetches the list.
+        const reopenLibrary = async () => {
+          await page.keyboard.press('Escape').catch(() => {});
+          await libraryDialog.waitFor({ state: 'hidden', timeout: 5000 }).catch(() => {});
+          if (await control.getAttribute('aria-expanded') !== 'true') {
+            await current();
+            await control.click({ timeout: timeoutMs });
+          }
+          await libraryDialog.first().waitFor({ state: 'visible', timeout: timeoutMs }).catch(() => {});
+          await page.waitForTimeout(900);
+        };
+        const deadline=Date.now()+60000;
+        let staleRounds = 0;
+        while (!picks && !picked && Date.now()<deadline) {
           await current();
-          const sources=await libraryDialog.locator('img:visible').evaluateAll(images => images.filter(img => img.complete && img.naturalWidth>0).map(img => img.currentSrc || img.src).filter(Boolean));
-          const newSources=[...new Set(sources.filter(src => !libraryBefore.has(src)))];
-          if (newSources.length>=paths.length) picked=await matchLibraryImages(paths,newSources);
-          // Deduplicated uploads may retain old URLs. Only an exact unique
-          // visual match may reuse an existing library item.
-          const unselectedSources=[...new Set(sources.filter(src => !librarySelectedSources.has(src)))];
-          if (!picked && unselectedSources.length>=paths.length) picked=await matchLibraryImages(paths,unselectedSources,{exact:true});
-          if (picked) break;
+          libraryCards = await readLibraryCards(libraryDialog);
+          // A platform reuse receipt outranks any pixel comparison: the platform
+          // has the actual bytes and names the material that now holds them.
+          picks = pickFromReceipts() || await pickFromCards();
+          // Only a card-rendering dialog needs the refetch; legacy plain-image
+          // dialogs keep their existing polling and fallback behaviour.
+          if (!picks && libraryCards.length && Date.now() + 4000 < deadline && ++staleRounds % 4 === 0) await reopenLibrary();
+          if (!picks && !libraryCards.length) {
+            const sources=await libraryDialog.locator('img:visible').evaluateAll(images => images.filter(img => img.complete && img.naturalWidth>0).map(img => img.currentSrc || img.src).filter(Boolean));
+            const newSources=[...new Set(sources.filter(src => !libraryBefore.has(src)))];
+            if (newSources.length>=paths.length) picked=await matchLibraryImages(paths,newSources);
+            // Content-deduplicated uploads keep the earlier card, so the same
+            // files may never appear as new sources. Only an exact unique visual
+            // match may reuse an existing library item.
+            const unselectedSources=[...new Set(sources.filter(src => !librarySelectedSources.has(src)))];
+            if (!picked && unselectedSources.length>=paths.length) picked=await matchLibraryImages(paths,unselectedSources,{exact:true});
+          }
+          if (picks || picked) break;
           await page.waitForTimeout(500);
         }
-        if (!Array.isArray(picked) || picked.length!==paths.length || new Set(picked).size!==picked.length)
+        if (picks) {
+          for (let i=0;i<picks.length;i++) {
+            await current();
+            const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
+            if (!selected || Number(selected[1])!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
+            if (picks[i].assetId) {
+              const card=libraryDialog.locator(`[data-asset-id="${picks[i].assetId.replace(/["\\]/gu,'')}"]:visible`);
+              if (await card.count()!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
+              await card.click({timeout:timeoutMs});
+            } else {
+              const image=libraryDialog.locator('img:visible');
+              const matches=await image.evaluateAll((images,src) => images.filter(img => (img.currentSrc||img.src)===src).length,picks[i].src);
+              if (matches!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
+              const idx=await image.evaluateAll((images,src) => images.findIndex(img => (img.currentSrc||img.src)===src),picks[i].src);
+              await image.nth(idx).click({timeout:timeoutMs});
+            }
+          }
+        } else if (Array.isArray(picked) && picked.length===paths.length && new Set(picked).size===picked.length) {
+          for (let i=0;i<picked.length;i++) {
+            await current();
+            const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
+            if (!selected || Number(selected[1])!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
+            const image=libraryDialog.locator('img:visible');
+            const matches=await image.evaluateAll((images,src) => images.filter(img => (img.currentSrc||img.src)===src).length,picked[i]);
+            if (matches!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
+            const idx=await image.evaluateAll((images,src) => images.findIndex(img => (img.currentSrc||img.src)===src),picked[i]);
+            await image.nth(idx).click({timeout:timeoutMs});
+          }
+        } else {
           throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 无法唯一匹配本次上传的每张素材');
-        for (let i=0;i<picked.length;i++) {
-          await current();
-          const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-          if (!selected || Number(selected[1])!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
-          const image=libraryDialog.locator('img:visible');
-          const matches=await image.evaluateAll((images,src) => images.filter(img => (img.currentSrc||img.src)===src).length,picked[i]);
-          if (matches!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
-          const idx=await image.evaluateAll((images,src) => images.findIndex(img => (img.currentSrc||img.src)===src),picked[i]);
-          await image.nth(idx).click({timeout:timeoutMs});
         }
         const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
         if (!selected || Number(selected[1])!==librarySelected+paths.length) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材选择数量不符');
@@ -380,9 +671,12 @@ export async function chooseReferenceFilesStandard(page, paths, {
       } catch (error) {
         if (/JIMENG_LIBRARY_/.test(String(error?.message||error))) throw error;
         throw new Error(`JIMENG_LIBRARY_SELECTION_UNCERTAIN: 资产库回填未确认，保留原任务 (${error?.message||error})`);
+      } finally {
+        if (receiptListener) page.off('response', captureUploadReceipt);
       }
     }
-    if (libraryDialog) return {assetLibrary:true};
+    if (receiptListener) page.off('response', captureUploadReceipt);
+    if (libraryDialog) return { assetLibrary: true, selectedAssetIds: Array.isArray(picks) ? picks.map(card => card.assetId).filter(Boolean) : [] };
   }
   await current();
 }

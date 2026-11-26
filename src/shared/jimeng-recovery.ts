@@ -51,7 +51,10 @@ export function canRepairJimengUploadPreparation(task: {
     && ['task_created','page_opened','model_selected','references_uploaded','prompt_filled'].includes(task.automation?.checkpoint ?? '')
     && (/^提交前准备失败：(?:Error: )?JIMENG_UPLOAD_INPUT_UNAVAILABLE:/u.test(task.error ?? '')
       || /^提交前准备失败：(?:Error: )?JIMENG_REFERENCE_UPLOAD_TIMEOUT: (?:batch|serial) 上传超时，0\/\d+/u.test(task.error ?? '')
-        && task.uploadAudit?.receivedCount === 0 && task.automation?.uploadedReferenceCount === 0)
+        && task.uploadAudit?.receivedCount === 0 && task.automation?.uploadedReferenceCount === 0
+      // 资产库引用改版（逐张按文件名/稳定素材ID选择、平台复用回执、单批确认）；
+      // 旧版本在这类错误上只会停等人工，升级后由既有 repair 通道自动续跑一次。
+      || /^提交前准备失败：(?:Error: )?JIMENG_LIBRARY_(?:MATCH_UNCERTAIN|SELECTION_UNCERTAIN|MATCHER_REQUIRED|DIALOG_UNCERTAIN):/u.test(task.error ?? ''))
     && task.automation?.referenceLayoutVersion !== JIMENG_UPLOAD_REPAIR_VERSION
     && task.automation?.uploadRepair?.version !== JIMENG_UPLOAD_REPAIR_VERSION;
 }
