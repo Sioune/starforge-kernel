@@ -1394,6 +1394,9 @@ export function reconcileSupersededJimengJob(id: string): boolean {
     || task.automation.checkpoint !== 'task_created' || task.automation.stageAttempt !== 0
     || task.automation.uploadedReferenceCount !== 0 || task.automation.lease
     || task.automation.conversationWitness || task.automation.conversationWorkspace || task.automation.conversationLocator
+    || task.automation.selectedModel || task.automation.modelAudit || task.automation.generationSettingsAudit
+    || task.automation.promptHash || task.automation.workPageFingerprint || task.automation.interferenceDetectedAt
+    || task.automation.preparationResumes?.length || task.automation.uploadRepair || task.automation.submissionRepair || task.uploadAudit
     || task.confirmationDecision || task.confirmationDecidedAt || task.conversationRenamedAt
     || task.submissionAttempt || task.submittedAt || task.boundRecord || task.resultSource
     || task.remoteUrl || task.remoteMediaUrl || task.resultPath || task.archivedPath

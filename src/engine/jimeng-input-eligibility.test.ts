@@ -173,7 +173,11 @@ test('疑似提交或遗留结果不得自动收尾；中断后可恢复原收�
   stored.automation.conversationLocator={version:1,jobId:old.id,submissionNonce:'unknown',name:'possible paid task',observedAt:new Date().toISOString()};
   writeFileSync(taskPath,JSON.stringify(stored));
   assert.equal(reconcileSupersededJimengJob(old.id),false,'conversation receipt cannot be discarded');
-  delete stored.automation.conversationLocator; writeFileSync(taskPath,JSON.stringify(stored));
+  delete stored.automation.conversationLocator;
+  stored.automation.preparationResumes=[{at:new Date().toISOString(),previousError:'unknown',previousAttempts:1}];
+  writeFileSync(taskPath,JSON.stringify(stored));
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'previous preparation history requires review');
+  delete stored.automation.preparationResumes; writeFileSync(taskPath,JSON.stringify(stored));
   const reason='旧视频请求已被同镜头已优选的较新结果替代，原请求未提交';
   assert.equal(browser.cancelJimengBrowserTask(old.id,reason).ok,true);
   assert.equal(reconcileSupersededJimengJob(old.id),true,'completes after interruption between package and job');
