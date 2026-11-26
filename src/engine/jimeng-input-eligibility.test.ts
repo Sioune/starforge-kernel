@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
@@ -168,6 +168,12 @@ test('疑似提交或遗留结果不得自动收尾；中断后可恢复原收�
   browser.updateJimengBrowserTask(old.id,{remoteUrl:'https://example.invalid/possible-receipt'});
   assert.equal(reconcileSupersededJimengJob(old.id),false,'remote evidence must be preserved');
   browser.updateJimengBrowserTask(old.id,{remoteUrl:''});
+  const taskPath=join(dir,'assets','jimeng-browser','tasks',old.id+'.json');
+  const stored=JSON.parse(readFileSync(taskPath,'utf8'));
+  stored.automation.conversationLocator={version:1,jobId:old.id,submissionNonce:'unknown',name:'possible paid task',observedAt:new Date().toISOString()};
+  writeFileSync(taskPath,JSON.stringify(stored));
+  assert.equal(reconcileSupersededJimengJob(old.id),false,'conversation receipt cannot be discarded');
+  delete stored.automation.conversationLocator; writeFileSync(taskPath,JSON.stringify(stored));
   const reason='旧视频请求已被同镜头已优选的较新结果替代，原请求未提交';
   assert.equal(browser.cancelJimengBrowserTask(old.id,reason).ok,true);
   assert.equal(reconcileSupersededJimengJob(old.id),true,'completes after interruption between package and job');

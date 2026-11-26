@@ -1390,11 +1390,15 @@ export function reconcileSupersededJimengJob(id: string): boolean {
     || fromJson<ProviderProfile | null>(job.profile_snapshot_json, null)?.adapter !== 'jimeng-browser'
     || listProviderLeases().some(lease => lease.task_id === id)
     || get('SELECT id FROM assets WHERE job_id=? LIMIT 1', id)) return false;
-  if (task.automation.checkpoint !== 'task_created' || task.automation.stageAttempt !== 0
+  if (task.id !== id || task.jobId !== id || task.version !== 2
+    || task.automation.checkpoint !== 'task_created' || task.automation.stageAttempt !== 0
     || task.automation.uploadedReferenceCount !== 0 || task.automation.lease
+    || task.automation.conversationWitness || task.automation.conversationWorkspace || task.automation.conversationLocator
+    || task.confirmationDecision || task.confirmationDecidedAt || task.conversationRenamedAt
     || task.submissionAttempt || task.submittedAt || task.boundRecord || task.resultSource
     || task.remoteUrl || task.remoteMediaUrl || task.resultPath || task.archivedPath
-    || task.resultDetectedAt || task.resultCollectionStartedAt || task.manualResolution) return false;
+    || task.remoteProgressPercent != null || task.remoteProgressAt || task.resultDetectedAt
+    || task.resultCollectionStartedAt || task.manualResolution) return false;
   if (existsSync(join(task.dataDir ?? ASSET_DIR, 'jimeng-browser', 'results', id))) return false;
   // A historical takeover is itself uncertain evidence even if its lease expired.
   if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
