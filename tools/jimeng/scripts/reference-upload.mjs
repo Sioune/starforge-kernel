@@ -704,7 +704,14 @@ export async function chooseReferenceFilesStandard(page, paths, {
       }
     }
     if (receiptListener) page.off('response', captureUploadReceipt);
-    if (libraryDialog) return { assetLibrary: true, selectedAssetIds: Array.isArray(picks) ? picks.map(card => card.assetId).filter(Boolean) : [] };
+    if (libraryDialog) return {
+      assetLibrary: true,
+      selectedAssetIds: Array.isArray(picks) ? picks.map(card => card.assetId).filter(Boolean) : [],
+      // A file chooser or a newly visible card does not prove ownership: Jimeng
+      // can deduplicate against a material outside the visible page. Preserve
+      // all selected library materials unless exclusive creation is proven.
+      cleanupAssetIds: [],
+    };
   }
   await current();
 }

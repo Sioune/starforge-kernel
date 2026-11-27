@@ -772,6 +772,8 @@ async function uploadReferences(page, task, options = {}) {
   // the composer's attachments, so every reference of this task goes in a single
   // library selection round instead of several batches.
   const selectedAssetIds = [];
+  const cleanupAssetIds = [];
+  let usedAssetLibrary = false;
   const uploaded = await uploadReferenceFiles(paths, {
     isCurrent, reconcileOnly, batchSize: paths.length,
     select: async (files, transport) => {
@@ -807,6 +809,8 @@ async function uploadReferences(page, task, options = {}) {
       },
       });
       if (Array.isArray(chosen?.selectedAssetIds)) selectedAssetIds.push(...chosen.selectedAssetIds);
+      if (chosen?.assetLibrary) usedAssetLibrary = true;
+      if (Array.isArray(chosen?.cleanupAssetIds)) cleanupAssetIds.push(...chosen.cleanupAssetIds);
       return chosen;
       } finally { releaseLibrary(); }
     },
@@ -816,7 +820,7 @@ async function uploadReferences(page, task, options = {}) {
     progress: options.onProgress,
     wait: ms => page.waitForTimeout(ms),
   });
-  return { ...uploaded, selectedAssetIds: [...new Set(selectedAssetIds)] };
+  return { ...uploaded, selectedAssetIds: [...new Set(selectedAssetIds)], cleanupAssetIds: [...new Set(cleanupAssetIds)], usedAssetLibrary };
 }
 async function fillPrompt(page, prompt) {
   const selector = "textarea:visible, [contenteditable='true']:visible";
@@ -1568,14 +1572,18 @@ async function main() {
               ? join(dirname(task.referenceImages[0].uploadPath), "library-materials.json") : "";
             if (materialFile && existsSync(materialFile)) {
               const stored = JSON.parse(readFileSync(materialFile, "utf8"));
-              await page.goto(task.pageUrl, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
-              await page.waitForTimeout(2_500);
-              const releaseLibrary = await acquireLibraryLock();
-              let cleanup;
-              try { cleanup = await removeLibraryMaterials(page, stored?.materials ?? []); }
-              finally { releaseLibrary(); }
-              console.log(JSON.stringify({ jobId, libraryCleanup: cleanup }));
-              if (cleanup.removed + cleanup.skipped >= (stored?.materials?.length ?? 0)) unlinkSync(materialFile);
+              if (Array.isArray(stored?.materials) && stored.materials.length === 0) {
+                unlinkSync(materialFile);
+              } else {
+                await page.goto(task.pageUrl, { waitUntil: "domcontentloaded", timeout: 60_000 }).catch(() => {});
+                await page.waitForTimeout(2_500);
+                const releaseLibrary = await acquireLibraryLock();
+                let cleanup;
+                try { cleanup = await removeLibraryMaterials(page, stored?.materials ?? []); }
+                finally { releaseLibrary(); }
+                console.log(JSON.stringify({ jobId, libraryCleanup: cleanup }));
+                if (cleanup.removed + cleanup.skipped >= (stored?.materials?.length ?? 0)) unlinkSync(materialFile);
+              }
             }
           } catch (error) {
             console.log(JSON.stringify({ jobId, libraryCleanup: { error: String(error?.message || error).slice(0, 160) } }));
@@ -1665,16 +1673,19 @@ async function main() {
       uploadAudit: uploadResult.audit,
       automationCheckpoint: "references_uploaded",
     });
-    // Remember which asset-library materials this task consumed, so the whole set
-    // can be removed from 上传历史 once the video is collected and never pile up.
+    // Replace stale cleanup manifests even when nothing is safe to delete.
+    // Selected library assets can be shared or deduplicated; selection is not
+    // evidence that this task owns them exclusively.
     try {
-      const materialIds = (uploadResult.selectedAssetIds || []).filter(Boolean);
-      if (materialIds.length) {
+      const materialIds = (uploadResult.cleanupAssetIds || []).filter(Boolean);
+      if (uploadResult.usedAssetLibrary) {
         const materialFile = join(dirname(task.referenceImages[0].uploadPath), "library-materials.json");
         writeFileSync(materialFile, JSON.stringify({ jobId, materials: materialIds.map(assetId => ({ assetId })) }, null, 2));
       }
     } catch (error) {
-      console.log(JSON.stringify({ jobId, libraryMaterials: { error: String(error?.message || error).slice(0, 160) } }));
+      // A stale manifest could otherwise delete shared materials after result
+      // collection. Stop before submission if it cannot be safely replaced.
+      throw new Error(`JIMENG_LIBRARY_CLEANUP_MANIFEST_FAILED: 无法保护已有素材，停止提交 (${String(error?.message || error).slice(0, 160)})`);
     }
     // 即梦会在参考图上传完成后把视频时长重置到最小值（当前为 4s）。
     // 必须在上传后再次应用并审计设置，避免内核记录 10s、最终页面却实际提交 4s。

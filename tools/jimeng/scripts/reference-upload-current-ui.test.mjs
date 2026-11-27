@@ -59,6 +59,7 @@ test('素材已上传但缩略图被裁切：按原任务顺序唯一匹配并�
     const result=await chooseReferenceFilesStandard(page,paths,{reconcileOnly:true,matchLibraryImages:async(_paths,sources,opts)=>
       opts?.libraryThumbnail ? [sources[1],sources[2],sources[0]] : undefined});
     assert.deepEqual(result.selectedAssetIds,['uploaded:1','uploaded:2','uploaded:3']);
+    assert.deepEqual(result.cleanupAssetIds,[]);
     assert.deepEqual(await page.evaluate(()=>({uploads,order})),{uploads:0,order:['uploaded:1','uploaded:2','uploaded:3']});
   });
   await withPage(html,async page=>{
@@ -91,6 +92,7 @@ test('lib: 内容去重后素材库不新增卡片，仍按文件名复用已有
       matchLibraryImages: async (_paths, sources) => sources,
     });
     assert.equal(picked.assetLibrary, true);
+    assert.deepEqual(picked.cleanupAssetIds, []);
     assert.deepEqual(await page.evaluate(() => ({ uploads, confirms, selected: confirmedSelection })), { uploads: 0, confirms: 1, selected: '选中 1 项' });
   });
 });
@@ -182,6 +184,7 @@ test('lib: 平台去重返回 reused_material 时按素材ID选回原素材，�
       matchLibraryImages: async () => undefined,
     });
     assert.equal(picked.assetLibrary, true);
+    assert.deepEqual(picked.cleanupAssetIds, []);
     assert.deepEqual(await page.evaluate(() => ({ uploads, confirms, selected: confirmedSelection })), { uploads: 1, confirms: 1, selected: '选中 1 项' });
   });
 });
