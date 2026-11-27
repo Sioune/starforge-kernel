@@ -19,6 +19,16 @@ test('新版资产库失败在旧版本上获得一次自动续跑（无需人�
   assert.equal(canRepairJimengUploadPreparation({ ...base, error: '提交前准备失败：JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认' }), true);
 });
 
+test('v4 升级只接回素材匹配失败，不重试无关准备故障', () => {
+  const v4 = {...base,automation:{...base.automation,referenceLayoutVersion:'owned-reference-card-layout-v4'}};
+  assert.equal(canRepairJimengUploadPreparation(v4),true);
+  for(const error of ['提交前准备失败：JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选择不明',
+    '提交前准备失败：JIMENG_UPLOAD_INPUT_UNAVAILABLE: 缺少入口']) {
+    assert.equal(canRepairJimengUploadPreparation({...v4,error}),false);
+    assert.equal(canRepairJimengUploadPreparation({...base,error,automation:{...base.automation,uploadRepair:{version:'owned-reference-card-layout-v4'}}}),false);
+  }
+});
+
 test('已用当前修复版本准备过仍失败时不再自动重试（有界）', () => {
   const current = { ...base, automation: { ...base.automation, referenceLayoutVersion: JIMENG_UPLOAD_REPAIR_VERSION } };
   assert.equal(canRepairJimengUploadPreparation(current), false);
@@ -29,6 +39,9 @@ test('已用当前修复版本准备过仍失败时不再自动重试（有界�
 test('已提交/人工决定/非自动确认的任务永不自动续跑', () => {
   assert.equal(canRepairJimengUploadPreparation({ ...base, submittedAt: '2026-11-26T00:00:00Z' }), false);
   assert.equal(canRepairJimengUploadPreparation({ ...base, submissionAttempt: { nonce: 'x' } }), false);
+  assert.equal(canRepairJimengUploadPreparation({ ...base, remoteUrl: 'https://example.invalid/receipt' }), false);
+  assert.equal(canRepairJimengUploadPreparation({ ...base, resultPath: 'original-result.mp4' }), false);
+  assert.equal(canRepairJimengUploadPreparation({ ...base, resultSource: { recordKey: 'original' } }), false);
   assert.equal(canRepairJimengUploadPreparation({ ...base, confirmationDecision: 'manual_required' }), false);
   assert.equal(canRepairJimengUploadPreparation({ ...base, confirmationPolicy: { mode: 'manual' } }), false);
   assert.equal(canRepairJimengUploadPreparation({ ...base, state: 'filling' }), false);

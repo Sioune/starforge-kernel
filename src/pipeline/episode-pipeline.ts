@@ -781,6 +781,33 @@ function recoveredOriginalVideoPreparation(child: PipelineRow, parent: PipelineR
     && task.confirmationPolicy.mode === "auto-below-limit" && task.confirmationDecision !== "manual_required");
 }
 
+/** Recover the original pointer without starting any work. A matching frozen
+ * receipt, owner and unchanged shot input are required; an unrelated or newer
+ * job must never be adopted. The actual preparation still uses its own gates. */
+function restoreBlockedVideoPointer(child: PipelineRow, parent: PipelineRow): PipelineRow {
+  if (child.status !== "attention" || child.stage !== "generate-videos" || child.active_job_id
+    || !child.scope_shot_id || pipelineLaneById.has(child.id)
+    || pipelineConfig(parent).executionMode !== "end-to-end" || pipelineConfig(parent).runScope !== "production"
+    || !shotResumeScopeAllows(pipelineState(parent), parent.run_id, child.id)
+    || fromJson<{code?:string}>(child.error_json,{}).code !== "JIMENG_PREPARATION_ATTENTION") return child;
+  const state = pipelineState(child), saved = state.blockedJobReceipt;
+  const shot = getShot(child.scope_shot_id), receipt = saved && checkpointJobReceipt(saved.jobId);
+  const job = receipt?.execution.job;
+  const owner = receipt?.execution.request.options?.pipelineOwner as {pipelineId?:string;runId?:string;shotNodeId?:string}|undefined;
+  const task = saved && getJimengBrowserTask(saved.jobId);
+  if (!saved || !shot || state.manualShotHold || state.episodeCancellation || !receipt || receipt.signature !== saved.signature || !state.blockedInputSignature
+    || shotCheckpointSignature(shot) !== state.blockedInputSignature
+    || job?.status !== "running" || job.adapter !== "jimeng-browser" || job.capability !== "video"
+    || job.targetType !== "shot" || job.targetId !== shot.id || existingVideoJob(shot.id) !== job.id
+    || owner?.pipelineId !== parent.id || owner.runId !== parent.run_id || owner.shotNodeId !== child.id
+    || !task || task.jobId !== job.id || task.state !== "awaiting_manual"
+    || task.submissionAttempt || task.submittedAt || task.boundRecord || task.remoteUrl || task.remoteMediaUrl
+    || task.resultPath || task.archivedPath || task.resultSource || task.resultDetectedAt || task.resultCollectionStartedAt
+    || task.manualResolution) return child;
+  updatePipeline(child, { activeJobId: job.id }, parent.status);
+  return get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id) ?? child;
+}
+
 /** Input changes do not authorize replacing a cancelled or foreign discovery.
  * Both parent handoff and child synchronization must be able to continue the
  * same owned text checkpoint before advertising runnable work. */
@@ -1165,7 +1192,7 @@ export function reconcileAutomaticShotContinuations(episodeId?: string, source =
     parent = reconcileSavedShotScope(parent);
     const state = pipelineState(parent), config = pipelineConfig(parent);
     for (const child of shotRows(parent)) settleSupersededKeyframeQc(child, parent);
-    const children = shotRows(parent);
+    const children = shotRows(parent).map(child => restoreBlockedVideoPointer(child, parent));
     if (parent.status === "running" && !children.some(child => child.status === "attention")) continue;
     const shots = listShots(parent.episode_id);
     const automatic = config.executionMode === "end-to-end" && config.runScope === "production";
@@ -5275,9 +5302,16 @@ async function tickGenerationStage(
         && !getJimengBrowserTask(jobId)?.submittedAt;
       if (jobId && !preSubmissionFailure) {
         const result = reconcileVideoResult(recovered, jobId, state.videoRecovery);
-        if (result.status === "blocked") throw new PipelineApiError(
-          result.code ?? (getJimengBrowserTask(jobId)?.submittedAt ? "JIMENG_SUBMITTED_RESULT_UNRESOLVED" : "VIDEO_RESULT_UNRESOLVED"),
-          `${recovered.code} 原任务 ${jobId}：${result.message}`, result.retryable);
+        if (result.status === "blocked") {
+          // The original Job may have been rediscovered after a checkpoint lost
+          // its pointer. Persist its exact identity before recording attention so
+          // a later repair can reconnect the same Job instead of stranding it.
+          if (row.active_job_id !== jobId) updatePipeline(row, { activeJobId: jobId,
+            state: { ...state, activeAction: "video", activeTargetId: recovered.id } });
+          throw new PipelineApiError(
+            result.code ?? (getJimengBrowserTask(jobId)?.submittedAt ? "JIMENG_SUBMITTED_RESULT_UNRESOLVED" : "VIDEO_RESULT_UNRESOLVED"),
+            `${recovered.code} 原任务 ${jobId}：${result.message}`, result.retryable);
+        }
         if (result.status === "waiting") {
           updatePipeline(row, { activeJobId: jobId,
             state: { ...state, activeAction: "video", activeTargetId: recovered.id, videoRecovery: result.checkpoint },

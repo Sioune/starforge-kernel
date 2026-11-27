@@ -83,6 +83,49 @@ test("修复后仍失败仅保留明确上传原因与人工恢复入口，不�
  const result=reconcileVideoResult(getShot(f.shot.id)!,f.id);assert.equal(result.status,"blocked");if(result.status==="blocked")assert.equal(result.message,error);
 });
 
+test("恢复时原视频检查点指针缺失，遇到原准备故障仍须保留原任务编号",async()=>{
+ const f=await fixture();
+ run("UPDATE episode_shot_pipelines SET status='running',active_job_id=NULL,error_json=NULL WHERE id=?",f.child().id);
+ await tickEpisodePipelines("http://isolated");
+ for(let n=0;n<1000&&getPipelineExecutionSnapshot().lanes.some(l=>l.active);n++)await new Promise(r=>setTimeout(r,5));
+ assert.equal(f.child().status,"attention");
+ assert.equal(f.child().active_job_id,f.id,"existing original job must remain attached on the blocked checkpoint");
+ assert.equal(JSON.parse(f.child().error_json).code,"JIMENG_PREPARATION_ATTENTION");
+});
+
+for(const condition of ["same-original","foreign-owner","changed-input","paused-child"]){
+ test(`旧准备故障丢失指针时按归属与输入核对 ${condition}`,async()=>{
+  const f=await fixture();
+  const row=get<any>("SELECT input_json FROM jobs WHERE id=?",f.id)!;
+  const input=JSON.parse(row.input_json);
+  input.options={...input.options,pipelineOwner:{pipelineId:condition==='foreign-owner'?'foreign':f.parent.id,runId:f.parent.runId,shotNodeId:f.child().id}};
+  run("UPDATE jobs SET input_json=? WHERE id=?",toJson(input),f.id);
+  run("UPDATE episode_shot_pipelines SET active_job_id=NULL,status=? WHERE id=?",condition==='paused-child'?'paused':'attention',f.child().id);
+  if(condition==='changed-input')updateShot(f.shot.id,{prompt:'人工已更换剧情'});
+  process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED="1";process.env.KERNEL_JIMENG_AUTO_TAKEOVER="0";
+  reconcileAutomaticShotContinuations(f.episode.id);
+  assert.equal(f.child().active_job_id,condition==='same-original'?f.id:null);
+  assert.equal(getJimengBrowserTask(f.id)?.state,'awaiting_manual');
+ });
+}
+
+test('素材库升级后从遗留回执恢复缺失指针并接回同一个原任务',async()=>{
+ const libraryError='提交前准备失败：JIMENG_LIBRARY_MATCH_UNCERTAIN: 无法唯一匹配本次上传的每张素材。素材库结果待核对';
+ const f=await fixture(libraryError);
+ const row=get<any>("SELECT input_json FROM jobs WHERE id=?",f.id)!;const input=JSON.parse(row.input_json);
+ input.options={...input.options,pipelineOwner:{pipelineId:f.parent.id,runId:f.parent.runId,shotNodeId:f.child().id}};
+ run("UPDATE jobs SET input_json=? WHERE id=?",toJson(input),f.id);
+ updateJimengBrowserTask(f.id,{referenceLayoutVersion:'owned-reference-card-layout-v4'});
+ run("UPDATE episode_shot_pipelines SET active_job_id=NULL WHERE id=?",f.child().id);
+ const before=get<any>("SELECT COUNT(*) n FROM jobs")!.n;
+ process.env.KERNEL_BACKGROUND_AUTOMATION_ENABLED="1";process.env.KERNEL_JIMENG_AUTO_TAKEOVER="1";
+ reconcileAutomaticShotContinuations(f.episode.id);
+ const task=getJimengBrowserTask(f.id)!;
+ assert.equal(f.child().active_job_id,f.id);assert.equal(f.child().status,'running');
+ assert.equal(task.state,'awaiting_browser');assert.equal(task.automation.uploadRepair?.previousError,libraryError);
+ assert.equal(get<any>("SELECT COUNT(*) n FROM jobs")!.n,before,'no new video job');
+});
+
 const submitError="提交前准备失败：JIMENG_SUBMIT_CONTEXT_LOST: 提示词准备后页面已切换或编辑器未就绪（结果详情 0、参考编辑器 1、模式 视频生成、参数入口 1、提交入口 0）；从原任务重新准备并核验。已用尽自动恢复次数";
 test("旧提交按钮故障接回同一视频任务；保留上一上传修复和耗尽计数，新版本仍失败不得循环",async()=>{
  const f=await fixture(submitError,"prompt_filled"),before=get<any>("SELECT COUNT(*) n FROM jobs")!.n;

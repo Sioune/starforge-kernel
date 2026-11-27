@@ -4,11 +4,12 @@ import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubm
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
 import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, matchUniqueLibraryFingerprints, removeLibraryMaterials, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
+import { visualFingerprints, localVisualFingerprints, visualDistance } from "./reference-fingerprint.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
 import { assertPreparedSubmissionContext, generationSubmitButton, SUBMISSION_CONTEXT_VERSION } from "./submission-context.mjs";
 import { execFileSync } from "node:child_process";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = process.env.STARFORGE_JIMENG_BROWSER_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -682,123 +683,6 @@ async function generationProgress(page) {
   return { generating, percent, videoCount };
 }
 
-function referenceMimeType(filePath) {
-  const extension = extname(filePath).toLowerCase();
-  if (extension === ".png") return "image/png";
-  if (extension === ".webp") return "image/webp";
-  if (extension === ".gif") return "image/gif";
-  if (extension === ".bmp") return "image/bmp";
-  return "image/jpeg";
-}
-
-async function visualFingerprints(page, sources) {
-  return page.evaluate(async (sourceList) => {
-    function bitsToHex(bits) {
-      let output = "";
-      for (let offset = 0; offset < bits.length; offset += 8) {
-        let value = 0;
-        for (let bit = 0; bit < 8; bit += 1) value = (value << 1) | (bits[offset + bit] ?? 0);
-        output += value.toString(16).padStart(2, "0");
-      }
-      return output;
-    }
-
-    async function fingerprint(source) {
-      const image = new Image();
-      image.decoding = "async";
-      if (/^https?:/i.test(source)) image.crossOrigin = "anonymous";
-      image.src = source;
-      if (typeof image.decode === "function") {
-        let timeout;
-        try { await Promise.race([image.decode(), new Promise((_, reject) => {
-          timeout = setTimeout(() => reject(new Error("reference image decode timed out")), 20000);
-        })]); } finally { clearTimeout(timeout); }
-      } else {
-        await new Promise((resolve, reject) => {
-          image.onload = resolve;
-          image.onerror = () => reject(new Error("image load failed"));
-        });
-      }
-      const canvas = document.createElement("canvas");
-      canvas.width = 17;
-      canvas.height = 16;
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-      if (!context) throw new Error("canvas context unavailable");
-      context.drawImage(image, 0, 0, canvas.width, canvas.height);
-      const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
-      const gray = new Array(canvas.width * canvas.height);
-      for (let index = 0; index < gray.length; index += 1) {
-        const offset = index * 4;
-        gray[index] = pixels[offset] * 0.299 + pixels[offset + 1] * 0.587 + pixels[offset + 2] * 0.114;
-      }
-      let sum = 0;
-      for (let y = 0; y < 16; y += 1) {
-        for (let x = 0; x < 16; x += 1) sum += gray[y * 17 + x];
-      }
-      const average = sum / 256;
-      const aBits = new Array(256);
-      for (let y = 0; y < 16; y += 1) {
-        for (let x = 0; x < 16; x += 1) aBits[y * 16 + x] = gray[y * 17 + x] >= average ? 1 : 0;
-      }
-      const dBits = new Array(256);
-      for (let y = 0; y < 16; y += 1) {
-        for (let x = 0; x < 16; x += 1) dBits[y * 16 + x] = gray[y * 17 + x] > gray[y * 17 + x + 1] ? 1 : 0;
-      }
-      return {
-        ahash: bitsToHex(aBits),
-        dhash: bitsToHex(dBits),
-        width: image.naturalWidth || image.width,
-        height: image.naturalHeight || image.height,
-      };
-    }
-
-    const result = [];
-    for (let index = 0; index < sourceList.length; index += 1) {
-      try {
-        result.push({ ok: true, ...(await fingerprint(sourceList[index])) });
-      } catch (error) {
-        result.push({ ok: false, error: String(error?.message || error) });
-      }
-    }
-    return result;
-  }, sources);
-}
-
-async function localVisualFingerprints(page, paths) {
-  const sources = paths.map((filePath) => {
-    const bytes = readFileSync(filePath);
-    return `data:${referenceMimeType(filePath)};base64,${bytes.toString("base64")}`;
-  });
-  const fingerprints = await visualFingerprints(page, sources);
-  const failed = fingerprints.findIndex((item) => item.ok !== true);
-  if (failed >= 0) {
-    throw new Error(`无法生成本地参考图视觉指纹：第 ${failed + 1} 张 ${fingerprints[failed]?.error ?? "unknown error"}`);
-  }
-  return fingerprints;
-}
-
-function hexBitDistance(left, right) {
-  if (left.length !== right.length) return Number.MAX_SAFE_INTEGER;
-  let distance = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    let value = Number.parseInt(left[index], 16) ^ Number.parseInt(right[index], 16);
-    while (value) {
-      distance += value & 1;
-      value >>= 1;
-    }
-  }
-  return distance;
-}
-
-function visualDistance(left, right) {
-  const ahashDistance = hexBitDistance(left.ahash, right.ahash);
-  const dhashDistance = hexBitDistance(left.dhash, right.dhash);
-  const leftAspect = left.width > 0 && left.height > 0 ? left.width / left.height : 1;
-  const rightAspect = right.width > 0 && right.height > 0 ? right.width / right.height : 1;
-  const aspectPenalty = Math.min(48, Math.round(Math.abs(Math.log(leftAspect / rightAspect)) * 24));
-  return ahashDistance + dhashDistance + aspectPenalty;
-}
-
 async function auditReferenceOrder(page, paths, localFingerprints, reader = null) {
   const base = {
     expectedCount: paths.length, receivedCount: 0, uniqueCount: 0, duplicateCount: 0,
@@ -881,7 +765,9 @@ async function uploadReferences(page, task, options = {}) {
   const localFingerprints = await localVisualFingerprints(page, paths);
   const isCurrent = options.isCurrent || (async () => true);
   const previousResume = task.automation?.preparationResumes?.at(-1);
-  const reconcileOnly = /JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(previousResume?.previousError ?? '');
+  const repair = task.automation?.uploadRepair;
+  const reconcileOnly = /JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(previousResume?.previousError ?? '')
+    || (repair?.version === REFERENCE_LAYOUT_VERSION && /JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(repair.previousError ?? ''));
   // The asset-library dialog confirms one selection set at a time and replaces
   // the composer's attachments, so every reference of this task goes in a single
   // library selection round instead of several batches.
@@ -898,18 +784,19 @@ async function uploadReferences(page, task, options = {}) {
       const prefixProof=prefixCount ? await auditReferenceOrder(page,paths.slice(0,prefixCount),localFingerprints.slice(0,prefixCount)) : null;
       const chosen = await chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly, allowFreshUpload: previousResume?.userConfirmedNoLibraryUploads === true,
       matchLibraryImages: async (localPaths, sources, options = {}) => {
-        const local=await localVisualFingerprints(page, localPaths);
-        const remote=await visualFingerprints(page, sources);
+        const crop = options.libraryThumbnail === true;
+        const local=await localVisualFingerprints(page, localPaths, {centerCrop:crop});
+        const remote=await visualFingerprints(page, sources, {centerCrop:crop});
         if (reconcileOnly) {
           const readable=remote.filter(value=>value.ok);
           console.log(JSON.stringify({libraryMatchDiagnostic:{expected:local.length,candidates:sources.length,readable:readable.length,
             best:local.map(value=>readable.map(candidate=>visualDistance(value,candidate)).sort((a,b)=>a-b).slice(0,2))}}));
         }
         if (remote.some(value => !value.ok)) return undefined;
-        // Asset-library thumbnails are re-encoded/resized, so "same picture" is a
-        // near-zero distance, never bit equality. Anything above this stays
-        // unverified and must not be picked from the library.
-        return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, options.exact ? 8 : 96);
+        // A cropped library preview is compared in both directions against the
+        // entire set with a wide uniqueness margin; composer audit still gates submission.
+        return matchUniqueLibraryFingerprints(local, remote, sources, visualDistance,
+          crop ? 96 : options.exact ? 8 : 96, crop ? 80 : 10, crop);
       },
       verifyLibrarySelection: async (sources, count) => {
         if (count > paths.length || sources.length !== count || prefixCount !== count

@@ -49,6 +49,25 @@ test('lib: 文件名与稳定素材ID优先，无关素材不阻塞', async () =
   assert.equal(libraryCardName('C:\\a\\b\\09-reference.jpg'), '09-reference.jpg');
 });
 
+test('素材已上传但缩略图被裁切：按原任务顺序唯一匹配并选择，不再上传', {timeout:90000}, async () => {
+  const cards = [3,1,2].map(n=>`<div aria-label="old-${n}.jpg" data-asset-id="uploaded:${n}" data-selected="false" style="display:inline-block;width:50px;height:50px" onclick="toggle(this)"><img style="width:40px;height:40px" src="${PIXEL}?${n}"></div>`).join('');
+  const html=`<div data-content-generator-references="true" style="width:260px;height:120px"><div id="trigger" role="button" class="reference-upload-current" aria-label="资产库" aria-haspopup="dialog" aria-expanded="false" style="width:40px;height:40px" onclick="openLib()"></div></div>
+  <div id="lib" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="uploads++">上传素材</div>${cards}<span id="count">选中 0 项</span><button onclick="confirmSel()">确认</button></div>
+  <script>window.uploads=0;window.order=[];function openLib(){trigger.setAttribute('aria-expanded','true');trigger.setAttribute('aria-controls','lib');lib.hidden=false} function toggle(el){el.setAttribute('data-selected','true');order.push(el.getAttribute('data-asset-id'));count.textContent='选中 '+order.length+' 项'}function confirmSel(){lib.hidden=true;trigger.setAttribute('aria-expanded','false')}</script>`;
+  await withPage(html,async page=>{
+    const paths=['01-reference.jpg','02-reference.jpg','03-reference.jpg'];
+    const result=await chooseReferenceFilesStandard(page,paths,{reconcileOnly:true,matchLibraryImages:async(_paths,sources,opts)=>
+      opts?.libraryThumbnail ? [sources[1],sources[2],sources[0]] : undefined});
+    assert.deepEqual(result.selectedAssetIds,['uploaded:1','uploaded:2','uploaded:3']);
+    assert.deepEqual(await page.evaluate(()=>({uploads,order})),{uploads:0,order:['uploaded:1','uploaded:2','uploaded:3']});
+  });
+  await withPage(html,async page=>{
+    await assert.rejects(chooseReferenceFilesStandard(page,['01-reference.jpg','02-reference.jpg','03-reference.jpg'],
+      {reconcileOnly:true,matchLibraryImages:async()=>undefined}),/JIMENG_LIBRARY_MATCH_UNCERTAIN/);
+    assert.deepEqual(await page.evaluate(()=>({uploads,order})),{uploads:0,order:[]});
+  });
+});
+
 test('lib: 内容去重后素材库不新增卡片，仍按文件名复用已有素材且不上传', { timeout: 60000 }, async () => {
   await withPage(`<div data-content-generator-references="true" style="width:260px;height:120px">
     <div id="trigger" role="button" aria-label="资产库" aria-haspopup="dialog" aria-expanded="false" class="reference-upload-x" style="width:40px;height:40px" onclick="openLib()"></div>

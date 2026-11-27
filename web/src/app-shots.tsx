@@ -1477,7 +1477,13 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
                 {jimengTask.estimatedCredits != null && <span>预计 {jimengTask.estimatedCredits} 积分</span>}
                 {jimengTask.confirmationDecision === "auto_approved" && <span>系统自动确认</span>}
                 {jimengTask.confirmationDecision === "manual_required" && <span>需人工确认</span>}
-                {jimengTask.uploadAudit && <span>远端附件审计通过</span>}
+                {jimengTask.uploadAudit && <span>{jimengTask.uploadAudit.orderVerified === true
+                  && jimengTask.uploadAudit.expectedCount === jimengTask.referenceImages.length
+                  && jimengTask.uploadAudit.receivedCount === jimengTask.uploadAudit.expectedCount
+                  && jimengTask.uploadAudit.uniqueCount === jimengTask.uploadAudit.expectedCount
+                  && jimengTask.uploadAudit.duplicateCount === 0
+                  ? "远端附件审计通过"
+                  : `远端附件待核对 ${jimengTask.uploadAudit.receivedCount}/${jimengTask.uploadAudit.expectedCount}`}</span>}
                 {jimengTask.manualResolution && <span>人工结案 · {jimengTask.manualResolution.assetId}</span>}
               </div>
             </div>

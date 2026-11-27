@@ -1,13 +1,17 @@
 ﻿// Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
-export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v4';
-export function matchUniqueLibraryFingerprints(local, remote, sources, distance, maxDistance = 96) {
+export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v5';
+export function matchUniqueLibraryFingerprints(local, remote, sources, distance, maxDistance = 96, minMargin = 10, requireReciprocal = false) {
   if (remote.length!==sources.length) return undefined;
   const result=[];
-  for (const expected of local) {
+  for (const [localIndex, expected] of local.entries()) {
     const ranked=remote.map((value,index)=>({index,distance:distance(expected,value)})).sort((a,b)=>a.distance-b.distance);
     const best=ranked[0], next=ranked[1];
-    if (!best || best.distance>maxDistance || (next && next.distance-best.distance<10)) return undefined;
+    if (!best || best.distance>maxDistance || (next && next.distance-best.distance<minMargin)) return undefined;
+    if (requireReciprocal) {
+      const reverse=local.map((value,index)=>({index,distance:distance(value,remote[best.index])})).sort((a,b)=>a.distance-b.distance);
+      if (reverse[0]?.index!==localIndex || (reverse[1] && reverse[1].distance-reverse[0].distance<minMargin)) return undefined;
+    }
     result.push(sources[best.index]);
   }
   return new Set(result).size===result.length ? result : undefined;
@@ -542,7 +546,31 @@ export async function chooseReferenceFilesStandard(page, paths, {
     const unselectedBefore = libraryDialog ? [...libraryBefore].filter(src => !librarySelectedSources.has(src)) : [];
     const pickFromCards = () => libraryCards.length
       ? pickLibraryCards(paths, libraryCards, { matchLibraryImages }) : Promise.resolve(undefined);
+    // Uploaded library previews may be square crops even when the original is
+    // portrait. Match the entire set together, require a strong unique margin,
+    // and still audit the final composer before a submission can be allowed.
+    const pickFromThumbnails = async () => {
+      const available = libraryCards.filter(card => !card.selected && !card.uploading && !card.loading && card.src && card.assetId);
+      if (available.length < Math.max(2, paths.length) || new Set(available.map(card => card.src)).size !== available.length
+        || new Set(available.map(card => card.assetId)).size !== available.length) return undefined;
+      const sources = available.map(card => card.src);
+      const matched = await matchLibraryImages(paths, sources, { libraryThumbnail: true });
+      if (!Array.isArray(matched) || matched.length !== paths.length || new Set(matched).size !== paths.length) return undefined;
+      const bySource = new Map(available.map(card => [card.src, card]));
+      const chosen = matched.map(src => bySource.get(src));
+      return chosen.every(Boolean) ? chosen : undefined;
+    };
     let picks = await pickFromCards();
+    if (!picks && libraryDialog && libraryCards.length) picks = await pickFromThumbnails();
+    if (!picks && libraryDialog && reconcileOnly && !allowFreshUpload) {
+      const deadline = Date.now() + 15000;
+      while (!picks && Date.now() < deadline) {
+        await current();
+        await page.waitForTimeout(500);
+        libraryCards = await readLibraryCards(libraryDialog);
+        picks = await pickFromCards() || (libraryCards.length ? await pickFromThumbnails() : undefined);
+      }
+    }
     let picked = !picks && libraryDialog && !libraryCards.length && !allowFreshUpload && unselectedBefore.length >= paths.length
       ? await matchLibraryImages(paths, unselectedBefore, { exact: true }) : undefined;
     if (libraryDialog && reconcileOnly && !allowFreshUpload && !picks && !picked)
@@ -614,7 +642,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
           libraryCards = await readLibraryCards(libraryDialog);
           // A platform reuse receipt outranks any pixel comparison: the platform
           // has the actual bytes and names the material that now holds them.
-          picks = pickFromReceipts() || await pickFromCards();
+          picks = pickFromReceipts() || await pickFromCards() || await pickFromThumbnails();
           // Only a card-rendering dialog needs the refetch; legacy plain-image
           // dialogs keep their existing polling and fallback behaviour.
           if (!picks && libraryCards.length && Date.now() + 4000 < deadline && ++staleRounds % 4 === 0) await reopenLibrary();

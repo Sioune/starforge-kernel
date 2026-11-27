@@ -489,7 +489,7 @@ export type JimengBrowserTask = {
     verifyAfterEachImage: boolean;
     maxTransientCopiesPerImage: number;
   };
-  uploadAudit?: { expectedCount: number; receivedCount: number; uniqueCount: number; duplicateCount: number; verifiedAt: string };
+  uploadAudit?: { expectedCount: number; receivedCount: number; uniqueCount: number; duplicateCount: number; orderVerified?: boolean; verifiedAt: string };
   createdAt: string;
   updatedAt: string;
   submittedAt?: string;

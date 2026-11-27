@@ -42,11 +42,21 @@ export function canRepairJimengSubmissionPreparation(task: {
  * payment, quality or user-approved budgets. */
 export function canRepairJimengUploadPreparation(task: {
   state: string; error?: string; submittedAt?: string; submissionAttempt?: unknown; boundRecord?: unknown;
+  remoteUrl?: string; remoteMediaUrl?: string; resultPath?: string; archivedPath?: string; resultSource?: unknown;
+  resultDetectedAt?: string; resultCollectionStartedAt?: string; manualResolution?: unknown;
   confirmationDecision?: string; confirmationPolicy?: { mode: string };
   uploadAudit?: { receivedCount?: number };
   automation?: { checkpoint?: string; referenceLayoutVersion?: string; uploadedReferenceCount?: number; uploadRepair?: { version: string } };
 }): boolean {
+  // v5 only changes matching of an existing uploaded library set. Do not give
+  // unrelated v4 upload/selection failures a second compatibility attempt.
+  const triedV4 = task.automation?.referenceLayoutVersion === 'owned-reference-card-layout-v4'
+    || task.automation?.uploadRepair?.version === 'owned-reference-card-layout-v4';
+  const cropRepair = /^提交前准备失败：(?:Error: )?JIMENG_LIBRARY_MATCH_UNCERTAIN:/u.test(task.error ?? '');
+  if (triedV4 && !cropRepair) return false;
   return task.state === 'awaiting_manual' && !task.submissionAttempt && !task.submittedAt && !task.boundRecord
+    && !task.remoteUrl && !task.remoteMediaUrl && !task.resultPath && !task.archivedPath && !task.resultSource
+    && !task.resultDetectedAt && !task.resultCollectionStartedAt && !task.manualResolution
     && task.confirmationPolicy?.mode === 'auto-below-limit' && task.confirmationDecision !== 'manual_required'
     && ['task_created','page_opened','model_selected','references_uploaded','prompt_filled'].includes(task.automation?.checkpoint ?? '')
     && (/^提交前准备失败：(?:Error: )?JIMENG_UPLOAD_INPUT_UNAVAILABLE:/u.test(task.error ?? '')

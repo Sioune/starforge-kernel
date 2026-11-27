@@ -3,6 +3,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { chooseReferenceFilesStandard, clearOwnedReferenceImages, readVisibleReferenceSnapshot, uploadReferenceFiles, preparationFailurePatch, expandReferencePanel, matchUniqueLibraryFingerprints } from './reference-upload.mjs';
 
+test('缩略图对账要求逐张唯一且充分区分，模糊或重复的结果不放行',()=>{
+ const local=['a','b','c'], remote=['c','a','b','other'], sources=['u3','u1','u2','u4'];
+ const distance=(a,b)=>a===b?20:200;
+ assert.deepEqual(matchUniqueLibraryFingerprints(local,remote,sources,distance,96,80),['u1','u2','u3']);
+ assert.equal(matchUniqueLibraryFingerprints(local,['c','a','a','b'],sources,distance,96,80),undefined);
+ assert.equal(matchUniqueLibraryFingerprints(local,remote,sources,(a,b)=>a===b?97:200,96,80),undefined);
+ assert.equal(matchUniqueLibraryFingerprints(['a','b'],['a','a','b'],['u1','u2','u3'],distance,96,80),undefined);
+});
+
 test('素材库对账模式不清理未证实的参考图或重新上传',async()=>{
  let clears=0,selects=0;
  await assert.rejects(uploadReferenceFiles(['requested'],{read:async()=>[{src:'different',ready:true}],clear:async()=>{clears++},
