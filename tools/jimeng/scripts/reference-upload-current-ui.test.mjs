@@ -69,6 +69,19 @@ test('素材已上传但缩略图被裁切：按原任务顺序唯一匹配并�
   });
 });
 
+test('新版素材库确认按钮展示数量：安全选择既有素材，不重复上传或清理', {timeout:60000}, async () => {
+  const cards=[3,1,2].map(n=>`<button aria-label="old-${n}.jpg" data-asset-id="uploaded:${n}" data-selected="false" style="width:50px;height:50px" onclick="toggle(this)"><img style="width:40px;height:40px" src="${PIXEL}?${n}"></button>`).join('');
+  const html=`<div data-content-generator-references="true" style="width:260px;height:120px"><div id="trigger" role="button" class="reference-upload-current" aria-haspopup="dialog" aria-expanded="false" style="width:40px;height:40px" onclick="openLib()"></div></div>
+  <div id="lib" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="uploads++">上传素材</div>${cards}<button id="confirmButton" disabled onclick="confirmSel()">确认 (0)</button></div>
+  <script>window.uploads=0;window.order=[];function openLib(){trigger.setAttribute('aria-expanded','true');trigger.setAttribute('aria-controls','lib');lib.hidden=false} function toggle(el){el.setAttribute('data-selected','true');order.push(el.getAttribute('data-asset-id'));confirmButton.textContent='确认 ('+order.length+')';confirmButton.disabled=false}function confirmSel(){lib.hidden=true;trigger.setAttribute('aria-expanded','false')}</script>`;
+  await withPage(html,async page=>{
+    const result=await chooseReferenceFilesStandard(page,['01-reference.jpg','02-reference.jpg','03-reference.jpg'],{reconcileOnly:true,matchLibraryImages:async(_p,s,o)=>o?.libraryThumbnail?[s[1],s[2],s[0]]:undefined});
+    assert.deepEqual(result.selectedAssetIds,['uploaded:1','uploaded:2','uploaded:3']);
+    assert.deepEqual(result.cleanupAssetIds,[]);
+    assert.deepEqual(await page.evaluate(()=>({uploads,order})),{uploads:0,order:['uploaded:1','uploaded:2','uploaded:3']});
+  });
+});
+
 test('lib: 内容去重后素材库不新增卡片，仍按文件名复用已有素材且不上传', { timeout: 60000 }, async () => {
   await withPage(`<div data-content-generator-references="true" style="width:260px;height:120px">
     <div id="trigger" role="button" aria-label="资产库" aria-haspopup="dialog" aria-expanded="false" class="reference-upload-x" style="width:40px;height:40px" onclick="openLib()"></div>

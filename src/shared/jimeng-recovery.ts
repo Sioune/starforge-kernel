@@ -53,7 +53,11 @@ export function canRepairJimengUploadPreparation(task: {
   const triedV4 = task.automation?.referenceLayoutVersion === 'owned-reference-card-layout-v4'
     || task.automation?.uploadRepair?.version === 'owned-reference-card-layout-v4';
   const cropRepair = /^提交前准备失败：(?:Error: )?JIMENG_LIBRARY_MATCH_UNCERTAIN:/u.test(task.error ?? '');
-  if (triedV4 && !cropRepair) return false;
+  const countRepair = /^提交前准备失败：(?:Error: )?JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认/u.test(task.error ?? '');
+  const triedV5 = task.automation?.referenceLayoutVersion === 'owned-reference-card-layout-v5'
+    || task.automation?.uploadRepair?.version === 'owned-reference-card-layout-v5';
+  if (triedV4 && !cropRepair && !countRepair) return false;
+  if (triedV5 && !countRepair) return false;
   return task.state === 'awaiting_manual' && !task.submissionAttempt && !task.submittedAt && !task.boundRecord
     && !task.remoteUrl && !task.remoteMediaUrl && !task.resultPath && !task.archivedPath && !task.resultSource
     && !task.resultDetectedAt && !task.resultCollectionStartedAt && !task.manualResolution

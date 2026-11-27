@@ -766,8 +766,9 @@ async function uploadReferences(page, task, options = {}) {
   const isCurrent = options.isCurrent || (async () => true);
   const previousResume = task.automation?.preparationResumes?.at(-1);
   const repair = task.automation?.uploadRepair;
-  const reconcileOnly = /JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(previousResume?.previousError ?? '')
-    || (repair?.version === REFERENCE_LAYOUT_VERSION && /JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(repair.previousError ?? ''));
+  const existingLibraryProblem = /JIMENG_LIBRARY_MATCH_UNCERTAIN|JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认/u;
+  const reconcileOnly = existingLibraryProblem.test(previousResume?.previousError ?? '')
+    || (repair?.version === REFERENCE_LAYOUT_VERSION && existingLibraryProblem.test(repair.previousError ?? ''));
   // The asset-library dialog confirms one selection set at a time and replaces
   // the composer's attachments, so every reference of this task goes in a single
   // library selection round instead of several batches.

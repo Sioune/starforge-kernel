@@ -55,3 +55,12 @@ test('其它失败类型不借用资产库修复通道', () => {
 test('人工显式续跑路径仍然识别资产库失败', () => {
   assert.equal(canResumeJimengPreparation(base), true);
 });
+
+
+test('v5 新版数量提示失配只接回原任务，其他错误与已有回执仍不放行', () => {
+  const v5 = {...base, error:'提交前准备失败：JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认',automation:{...base.automation,referenceLayoutVersion:'owned-reference-card-layout-v5'}};
+  assert.equal(canRepairJimengUploadPreparation(v5),true);
+  assert.equal(canRepairJimengUploadPreparation({...v5,error:'提交前准备失败：JIMENG_LIBRARY_SELECTION_UNCERTAIN: 其他错误'}),false);
+  assert.equal(canRepairJimengUploadPreparation({...v5,submissionAttempt:{}}),false);
+  assert.equal(canRepairJimengUploadPreparation({...v5,submittedAt:'2026-01-01'}),false);
+});

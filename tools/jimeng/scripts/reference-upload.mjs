@@ -1,6 +1,6 @@
 ﻿// Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
-export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v5';
+export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v6';
 export function matchUniqueLibraryFingerprints(local, remote, sources, distance, maxDistance = 96, minMargin = 10, requireReciprocal = false) {
   if (remote.length!==sources.length) return undefined;
   const result=[];
@@ -375,6 +375,21 @@ export async function removeLibraryMaterials(page, materials, { timeoutMs = 1500
   return { removed, skipped };
 }
 
+// The current site puts the count in the uniquely scoped confirm button;
+// older layouts show it as '选中 N 项'. Reject disagreement or ambiguity.
+async function readLibrarySelectedCount(dialog) {
+  const text = await dialog.innerText();
+  const counts = [...text.matchAll(/选中\s*(\d+)\s*项/gu)].map(m => Number(m[1]));
+  const buttons = dialog.getByRole('button', {name: /^确认(?:\s*[（(]\s*\d+\s*[）)])?$/u}).and(dialog.locator(':visible'));
+  if (await buttons.count() !== 1) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库确认入口不唯一');
+  const label = await buttons.innerText();
+  const countInButton = label.match(/^确认\s*[（(]\s*(\d+)\s*[）)]$/u);
+  if (countInButton) counts.push(Number(countInButton[1]));
+  if (!counts.length || counts.some(n => !Number.isSafeInteger(n) || n !== counts[0]))
+    throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认');
+  return counts[0];
+}
+
 export async function chooseReferenceFilesStandard(page, paths, {
   transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000, matchLibraryImages, verifyLibrarySelection, reconcileOnly = false, allowFreshUpload = false,
 } = {}) {
@@ -489,9 +504,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
         throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库上传素材入口不唯一或不可用');
       await current();
       if (typeof matchLibraryImages !== 'function') throw new Error('JIMENG_LIBRARY_MATCHER_REQUIRED: 不能确认上传素材归属');
-      const countText = (await dialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-      if (!countText) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认');
-      librarySelected = Number(countText[1]);
+      librarySelected = await readLibrarySelectedCount(dialog);
       if (librarySelected) {
         // A reopened dialog carries the previous batch's selection. Those cards are
         // already attached in the composer, so this batch adds only its own new
@@ -527,11 +540,9 @@ export async function chooseReferenceFilesStandard(page, paths, {
               await current();
               await selectedCard.click({ timeout: timeoutMs });
               await page.waitForTimeout(150);
-              const remaining = (await dialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-              librarySelected = remaining ? Number(remaining[1]) : librarySelected - 1;
+              librarySelected = await readLibrarySelectedCount(dialog);
             }
-            const settledCount = (await dialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-            librarySelected = settledCount ? Number(settledCount[1]) : 0;
+            librarySelected = await readLibrarySelectedCount(dialog);
             if (librarySelected !== 0)
               throw new Error(`JIMENG_LIBRARY_SELECTION_UNCERTAIN: 上一批素材库选择无法清空（仍选中 ${librarySelected} 项）`);
           }
@@ -662,8 +673,8 @@ export async function chooseReferenceFilesStandard(page, paths, {
         if (picks) {
           for (let i=0;i<picks.length;i++) {
             await current();
-            const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-            if (!selected || Number(selected[1])!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
+            const selected=await readLibrarySelectedCount(libraryDialog);
+            if (selected!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
             if (picks[i].assetId) {
               const card=libraryDialog.locator(`[data-asset-id="${picks[i].assetId.replace(/["\\]/gu,'')}"]:visible`);
               if (await card.count()!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
@@ -679,8 +690,8 @@ export async function chooseReferenceFilesStandard(page, paths, {
         } else if (Array.isArray(picked) && picked.length===paths.length && new Set(picked).size===picked.length) {
           for (let i=0;i<picked.length;i++) {
             await current();
-            const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-            if (!selected || Number(selected[1])!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
+            const selected=await readLibrarySelectedCount(libraryDialog);
+            if (selected!==librarySelected+i) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
             const image=libraryDialog.locator('img:visible');
             const matches=await image.evaluateAll((images,src) => images.filter(img => (img.currentSrc||img.src)===src).length,picked[i]);
             if (matches!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
@@ -690,9 +701,9 @@ export async function chooseReferenceFilesStandard(page, paths, {
         } else {
           throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 无法唯一匹配本次上传的每张素材');
         }
-        const selected=(await libraryDialog.innerText()).match(/选中\s*(\d+)\s*项/u);
-        if (!selected || Number(selected[1])!==librarySelected+paths.length) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材选择数量不符');
-        const confirm=libraryDialog.getByRole('button',{name:'确认',exact:true}).and(page.locator(':visible'));
+        const selected=await readLibrarySelectedCount(libraryDialog);
+        if (selected!==librarySelected+paths.length) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材选择数量不符');
+        const confirm=libraryDialog.getByRole('button',{name:/^确认(?:\s*[（(]\s*\d+\s*[）)])?$/u}).and(page.locator(':visible'));
         if (await confirm.count()!==1 || !await confirm.isEnabled()) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 确认入口不可用');
         await current(); await confirm.click({timeout:timeoutMs});
         await libraryDialog.waitFor({state:'hidden',timeout:timeoutMs});
