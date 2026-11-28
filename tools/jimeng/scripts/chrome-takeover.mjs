@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
-import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, matchUniqueLibraryFingerprints, removeLibraryMaterials, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
+import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, clearComposerLibrarySelection, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, matchUniqueLibraryFingerprints, removeLibraryMaterials, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
 import { visualFingerprints, localVisualFingerprints, visualDistance } from "./reference-fingerprint.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
@@ -766,7 +766,7 @@ async function uploadReferences(page, task, options = {}) {
   const isCurrent = options.isCurrent || (async () => true);
   const previousResume = task.automation?.preparationResumes?.at(-1);
   const repair = task.automation?.uploadRepair;
-  const existingLibraryProblem = /JIMENG_LIBRARY_MATCH_UNCERTAIN|JIMENG_LIBRARY_SELECTION_UNCERTAIN: 素材库选中数量不可确认/u;
+  const existingLibraryProblem = /JIMENG_LIBRARY_MATCH_UNCERTAIN|JIMENG_LIBRARY_SELECTION_UNCERTAIN: (?:素材库选中数量不可确认|选中数量变化)/u;
   const reconcileOnly = existingLibraryProblem.test(previousResume?.previousError ?? '')
     || (repair?.version === REFERENCE_LAYOUT_VERSION && existingLibraryProblem.test(repair.previousError ?? ''));
   // The asset-library dialog confirms one selection set at a time and replaces
@@ -1385,6 +1385,51 @@ async function main() {
           : "原提交已保存，但平台尚未返回独立会话地址及结果编号；等待核对原结果，不重新付费提交",
       });
       if (task.boundRecord) await nameTaskConversation(page, task, kernelApi, jobId, leaseToken, true);
+      // A submitted, bound record is durable before touching its composer. Clear
+      // only if the exact references and original lease are still provable.
+      try {
+        const latest = await getTask(kernelApi, jobId);
+        const isOwnedSubmitted = async () => {
+          const current = await getTask(kernelApi, jobId);
+          return current.id === jobId && current.submissionAttempt?.nonce === submissionAttempt.nonce
+            && current.boundRecord?.submissionNonce === submissionAttempt.nonce
+            && current.automation?.lease?.token === leaseToken && current.workerSlot === task.workerSlot
+            && Date.parse(current.automation.lease.expiresAt) > Date.now()
+            && current.promptSha256 === task.promptSha256 && JSON.stringify(current.referenceImages) === JSON.stringify(task.referenceImages)
+            && !["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(current.state);
+        };
+        if (latest.boundRecord?.submissionNonce === submissionAttempt.nonce && await isOwnedSubmitted()) {
+          const paths = task.referenceImages.map(ref => ref.uploadPath || ref.path);
+          const snapshot = await safeReferenceSnapshot(page, { isCurrent: isOwnedSubmitted });
+          if (snapshot && paths.length && (snapshot.length === 0 || snapshot.length === paths.length)) {
+            let composerProven = snapshot.length === 0;
+            let cleaned = { removed: 0 };
+            if (snapshot.length) {
+              const proof = await auditReferenceOrder(page, paths, await localVisualFingerprints(page, paths));
+              composerProven = proof.orderVerified && proof.uniqueCount === paths.length && proof.duplicateCount === 0;
+              if (composerProven) cleaned = await clearReferenceImages(page, isOwnedSubmitted);
+            }
+            if (composerProven) {
+              const releaseLibrary = await acquireLibraryLock();
+              let selection;
+              try {
+                selection = await clearComposerLibrarySelection(page, { isCurrent: isOwnedSubmitted, verifySelected: async cards => {
+                  if (cards.length !== paths.length || new Set(cards.map(card => card.src)).size !== paths.length) return false;
+                  const local = await localVisualFingerprints(page, paths, { centerCrop: true });
+                  const sources = cards.map(card => card.src);
+                  const remote = await visualFingerprints(page, sources, { centerCrop: true });
+                  return remote.every(value => value.ok) && Boolean(matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, 96, 80, true));
+                } });
+              } finally { releaseLibrary(); }
+              console.log(JSON.stringify({ jobId, submittedReferenceCleanup: { composer: cleaned, librarySelection: selection } }));
+            }
+          }
+        }
+      } catch (error) {
+        // A cleanup failure must not retry a paid submit; the next empty
+        // composer safely reconciles any leftover library selection.
+        console.log(JSON.stringify({ jobId, submittedReferenceCleanup: { skipped: String(error?.message || error).slice(0, 160) } }));
+      }
       leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
       console.log(JSON.stringify({
         ok: true,

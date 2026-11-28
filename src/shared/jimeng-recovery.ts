@@ -58,6 +58,10 @@ export function canRepairJimengUploadPreparation(task: {
     || task.automation?.uploadRepair?.version === 'owned-reference-card-layout-v5';
   if (triedV4 && !cropRepair && !countRepair) return false;
   if (triedV5 && !countRepair) return false;
+  const triedV6 = task.automation?.referenceLayoutVersion === 'owned-reference-card-layout-v6'
+    || task.automation?.uploadRepair?.version === 'owned-reference-card-layout-v6';
+  const staleSelectionRepair = /^提交前准备失败：(?:Error: )?JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化/u.test(task.error ?? '');
+  if (triedV6 && !staleSelectionRepair) return false;
   return task.state === 'awaiting_manual' && !task.submissionAttempt && !task.submittedAt && !task.boundRecord
     && !task.remoteUrl && !task.remoteMediaUrl && !task.resultPath && !task.archivedPath && !task.resultSource
     && !task.resultDetectedAt && !task.resultCollectionStartedAt && !task.manualResolution

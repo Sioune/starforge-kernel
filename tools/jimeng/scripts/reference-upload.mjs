@@ -1,6 +1,6 @@
 ﻿// Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
-export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v6';
+export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v7';
 export function matchUniqueLibraryFingerprints(local, remote, sources, distance, maxDistance = 96, minMargin = 10, requireReciprocal = false) {
   if (remote.length!==sources.length) return undefined;
   const result=[];
@@ -284,7 +284,7 @@ export async function readLibraryCards(dialog) {
         name: card.getAttribute('aria-label') || '',
         assetId: card.getAttribute('data-asset-id') || '',
         src: image.currentSrc || image.src || '',
-        selected: card.getAttribute('data-selected') === 'true',
+        selected: ['data-selected','aria-pressed','aria-checked','aria-selected'].some(name => card.getAttribute(name) === 'true'),
         uploading: card.getAttribute('data-uploading') === 'true',
         loading: card.getAttribute('data-loading') === 'true',
         ready: image.complete && image.naturalWidth > 0,
@@ -390,6 +390,70 @@ async function readLibrarySelectedCount(dialog) {
   return counts[0];
 }
 
+async function waitForLibrarySelectedCount(dialog, expected, { isCurrent, timeoutMs }) {
+  const deadline = Date.now() + Math.min(timeoutMs, 5000);
+  let actual;
+  do {
+    if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED');
+    actual = await readLibrarySelectedCount(dialog);
+    if (actual === expected) return;
+    await dialog.page().waitForTimeout(100);
+  } while (Date.now() < deadline);
+  throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化');
+}
+
+// Clear selection only, not items in upload history. Require every selected card
+// to be visible and identifiable; a partial grid is not proof of an empty set.
+export async function clearLibrarySelection(dialog, { isCurrent = async () => true, timeoutMs = 10000 } = {}) {
+  let count = await readLibrarySelectedCount(dialog), removed = 0;
+  while (count > 0) {
+    if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED');
+    const cards = (await readLibraryCards(dialog)).filter(card => card.selected);
+    if (cards.length !== count || new Set(cards.map(card => card.assetId)).size !== count
+      || cards.some(card => !/^uploaded:[\w:-]+$/u.test(card.assetId)))
+      throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 旧选择未全部显示或无法唯一确认');
+    const card = dialog.locator(`[data-asset-id="${cards[0].assetId}"]:visible`);
+    if (await card.count() !== 1) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 旧选择不唯一');
+    await card.click({ timeout: timeoutMs });
+    const deadline = Date.now() + Math.min(timeoutMs, 5000);
+    let next = count;
+    do { await dialog.page().waitForTimeout(100); next = await readLibrarySelectedCount(dialog); }
+    while (next === count && Date.now() < deadline);
+    if (next !== count - 1) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 取消旧选择后数量不符');
+    count = next; removed++;
+  }
+  return { removed };
+}
+
+// Only the current composer's own library modal is touched. This never uses
+// the upload-history delete action; it only toggles currently selected cards.
+export async function clearComposerLibrarySelection(page, { isCurrent = async () => true, verifySelected, timeoutMs = 10000 } = {}) {
+  if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED');
+  const scope = await referenceComposer(page);
+  const control = scope.locator('[role="button"][aria-label="资产库"]:visible');
+  if (await control.count() !== 1) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库入口不唯一');
+  if (await control.getAttribute('aria-expanded') !== 'true') await control.click({ timeout: timeoutMs });
+  const id = await control.getAttribute('aria-controls');
+  if (!id || id.length > 200 || /["\\]/u.test(id)) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板身份不可确认');
+  const dialog = page.locator(`[id="${id}"]:visible`);
+  if (await dialog.count() !== 1) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板不唯一');
+  try {
+    const count = await readLibrarySelectedCount(dialog);
+    if (count && typeof verifySelected === 'function') {
+      const selected = (await readLibraryCards(dialog)).filter(card => card.selected);
+      if (selected.length !== count || !await verifySelected(selected))
+        throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 旧选择与原任务素材不一致');
+    }
+    return await clearLibrarySelection(dialog, { isCurrent, timeoutMs });
+  }
+  finally {
+    if (await isCurrent()) {
+      await page.keyboard.press('Escape');
+      await dialog.waitFor({state:'hidden',timeout:timeoutMs});
+    }
+  }
+}
+
 export async function chooseReferenceFilesStandard(page, paths, {
   transport = 'filechooser', isCurrent = async () => true, timeoutMs = 10000, matchLibraryImages, verifyLibrarySelection, reconcileOnly = false, allowFreshUpload = false,
 } = {}) {
@@ -398,6 +462,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
   const current = async () => {
     if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED: 原任务、租约或提交状态已变化，停止上传');
     await referenceComposer(page);
+    return true;
   };
   await current();
   await expandReferencePanel(page, { isCurrent });
@@ -506,20 +571,13 @@ export async function chooseReferenceFilesStandard(page, paths, {
       if (typeof matchLibraryImages !== 'function') throw new Error('JIMENG_LIBRARY_MATCHER_REQUIRED: 不能确认上传素材归属');
       librarySelected = await readLibrarySelectedCount(dialog);
       if (librarySelected) {
-        // A reopened dialog carries the previous batch's selection. Those cards are
-        // already attached in the composer, so this batch adds only its own new
-        // materials on top; the composer audit after 确认 is the authority for the
-        // final count, uniqueness and order before anything is submitted.
-        const batchNames = new Set(paths.map(libraryCardName));
-        let allCards = [];
-        for (let attempt = 0; attempt < 10 && !allCards.length; attempt++) {
-          allCards = await readLibraryCards(dialog);
-          if (!allCards.length) await page.waitForTimeout(300);
-        }
-        const selectedCards = allCards.filter(card => card.selected);
-        if (!allCards.length) {
-          // No recognizable card markup: keep the original strict verification.
-          const selectedSources = await dialog.locator('img:visible').evaluateAll(images => images.flatMap(img => {
+        // A selected set may outlive the previous job even when this composer is
+        // empty. File names repeat across shots and do not prove ownership.
+        const currentRefs = await readVisibleReferenceSnapshot(page, { expand: false, isCurrent });
+        const allCards = await readLibraryCards(dialog);
+        const cards = allCards.filter(card => card.selected);
+        if (currentRefs.length) {
+          const sources = allCards.length ? cards.map(card => card.src) : await dialog.locator('img:visible').evaluateAll(images => images.flatMap(img => {
             let item=img; for(let i=0;item && i<5;i++,item=item.parentElement) {
               if (item.querySelectorAll('img').length>1) break;
               if (item.getAttribute('aria-selected')==='true' || item.getAttribute('aria-checked')==='true'
@@ -527,28 +585,16 @@ export async function chooseReferenceFilesStandard(page, paths, {
                 return [img.currentSrc || img.src];
             } return [];
           }));
-          if (selectedSources.length !== librarySelected || new Set(selectedSources).size !== librarySelected
-            || typeof verifyLibrarySelection !== 'function' || !await verifyLibrarySelection(selectedSources,librarySelected))
+          if (sources.length !== librarySelected || new Set(sources).size !== librarySelected
+            || typeof verifyLibrarySelection !== 'function' || !await verifyLibrarySelection(sources, librarySelected))
             throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 已选素材与当前参考图无法一一核对');
-          librarySelectedSources = new Set(selectedSources);
-        } else if (selectedCards.length === librarySelected && selectedCards.length > 0) {
-          const foreign = selectedCards.every(card => card.name && !batchNames.has(card.name));
-          if (foreign) {
-            for (let guard = 0; guard < 60 && librarySelected > 0; guard++) {
-              const selectedCard = dialog.locator('[data-selected="true"]:visible').first();
-              if (!await selectedCard.count()) break;
-              await current();
-              await selectedCard.click({ timeout: timeoutMs });
-              await page.waitForTimeout(150);
-              librarySelected = await readLibrarySelectedCount(dialog);
-            }
-            librarySelected = await readLibrarySelectedCount(dialog);
-            if (librarySelected !== 0)
-              throw new Error(`JIMENG_LIBRARY_SELECTION_UNCERTAIN: 上一批素材库选择无法清空（仍选中 ${librarySelected} 项）`);
-          }
+          librarySelectedSources = new Set(sources);
+        } else {
+          await clearLibrarySelection(dialog, { isCurrent: current, timeoutMs });
+          librarySelected = await readLibrarySelectedCount(dialog);
+          if (librarySelected !== 0) throw new Error('JIMENG_LIBRARY_SELECTION_UNCERTAIN: 旧选择未清空');
+          libraryCards = await readLibraryCards(dialog);
         }
-        // Cards are rendered but the carried-over ones are on another page of the
-        // grid: keep the selection untouched and let the composer audit decide.
       }
       libraryDialog = dialog;
       libraryCards = await readLibraryCards(dialog);
@@ -686,6 +732,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
               const idx=await image.evaluateAll((images,src) => images.findIndex(img => (img.currentSrc||img.src)===src),picks[i].src);
               await image.nth(idx).click({timeout:timeoutMs});
             }
+            await waitForLibrarySelectedCount(libraryDialog, librarySelected+i+1, { isCurrent: current, timeoutMs });
           }
         } else if (Array.isArray(picked) && picked.length===paths.length && new Set(picked).size===picked.length) {
           for (let i=0;i<picked.length;i++) {
@@ -697,6 +744,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
             if (matches!==1) throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 目标素材不唯一');
             const idx=await image.evaluateAll((images,src) => images.findIndex(img => (img.currentSrc||img.src)===src),picked[i]);
             await image.nth(idx).click({timeout:timeoutMs});
+            await waitForLibrarySelectedCount(libraryDialog, librarySelected+i+1, { isCurrent: current, timeoutMs });
           }
         } else {
           throw new Error('JIMENG_LIBRARY_MATCH_UNCERTAIN: 无法唯一匹配本次上传的每张素材');

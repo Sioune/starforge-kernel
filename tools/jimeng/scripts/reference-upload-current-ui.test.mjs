@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chooseReferenceFilesStandard, readVisibleReferenceSnapshot, clearOwnedReferenceImages, pickLibraryCards, readLibraryCards, libraryCardName, expandReferencePanel, removeLibraryMaterials } from './reference-upload.mjs';
+import { chooseReferenceFilesStandard, readVisibleReferenceSnapshot, clearOwnedReferenceImages, clearComposerLibrarySelection, pickLibraryCards, readLibraryCards, libraryCardName, expandReferencePanel, removeLibraryMaterials } from './reference-upload.mjs';
 
 const CHROME = process.env.STARFORGE_TEST_CHROMIUM ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const PIXEL = 'data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%272%27 height=%272%27%3E%3Crect width=%272%27 height=%272%27 fill=%27%23222%27/%3E%3C/svg%3E';
@@ -79,6 +79,55 @@ test('新版素材库确认按钮展示数量：安全选择既有素材，不�
     assert.deepEqual(result.selectedAssetIds,['uploaded:1','uploaded:2','uploaded:3']);
     assert.deepEqual(result.cleanupAssetIds,[]);
     assert.deepEqual(await page.evaluate(()=>({uploads,order})),{uploads:0,order:['uploaded:1','uploaded:2','uploaded:3']});
+  });
+});
+
+test('新任务素材库残留同名旧选择：先取消勾选，再按本任务顺序选图', {timeout:60000}, async () => {
+  const card=(name,id,on)=>`<button aria-label="${name}" data-asset-id="uploaded:${id}" data-selected="${on}" style="width:50px;height:50px" onclick="toggle(this)"><img style="width:40px;height:40px" src="${PIXEL}?${id}"></button>`;
+  const html=`<div data-content-generator-references="true" style="width:260px;height:120px"><div id="trigger" role="button" class="reference-upload-current" aria-haspopup="dialog" aria-expanded="false" style="width:40px;height:40px" onclick="openLib()"></div></div>
+  <div id="lib" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="uploads++">上传素材</div>${card('01-reference.jpg','old1',true)}${card('02-reference.jpg','old2',true)}${card('01-reference.jpg','new1',false)}${card('02-reference.jpg','new2',false)}<button id="confirmButton" onclick="confirmSel()">确认 (2)</button></div>
+  <script>window.uploads=0;window.actions=[];window.selected=2;function openLib(){trigger.setAttribute('aria-expanded','true');trigger.setAttribute('aria-controls','lib');lib.hidden=false} function toggle(el){const was=el.getAttribute('data-selected')==='true';el.setAttribute('data-selected',was?'false':'true');actions.push([el.getAttribute('data-asset-id'),!was]);selected+=was?-1:1;setTimeout(()=>{confirmButton.textContent='确认 ('+selected+')'},200)}function confirmSel(){lib.hidden=true;trigger.setAttribute('aria-expanded','false')}</script>`;
+  await withPage(html,async page=>{
+    const result=await chooseReferenceFilesStandard(page,['01-reference.jpg','02-reference.jpg'],{reconcileOnly:true,matchLibraryImages:async(paths,sources,o)=>{
+      if(o?.libraryThumbnail) return [sources.find(x=>x.endsWith('?new1')),sources.find(x=>x.endsWith('?new2'))];
+      return sources[0]?.endsWith('?new1') || sources[0]?.endsWith('?new2') ? sources : undefined;
+    }});
+    assert.deepEqual(result.selectedAssetIds,['uploaded:new1','uploaded:new2']);
+    assert.deepEqual(result.cleanupAssetIds,[]);
+    assert.deepEqual(await page.evaluate(()=>({uploads,actions})),{uploads:0,actions:[['uploaded:old1',false],['uploaded:old2',false],['uploaded:new1',true],['uploaded:new2',true]]});
+    assert.equal(await page.locator('[data-asset-id]').count(),4);
+  });
+});
+
+test('生成后清除素材库勾选而保留图片，归属变化时停止', {timeout:60000}, async () => {
+  const cards=[1,2].map(n=>`<button data-asset-id="uploaded:${n}" data-selected="true" aria-label="${n}-reference.jpg" style="width:50px;height:50px" onclick="toggle(this)"><img style="width:40px;height:40px" src="${PIXEL}?${n}"></button>`).join('');
+  const html=`<div data-content-generator-references="true" style="width:260px;height:120px"><div id="trigger" role="button" aria-label="资产库" aria-haspopup="dialog" aria-expanded="false" style="width:40px;height:40px" onclick="openLib()"></div></div>
+  <div id="lib" role="dialog" hidden>${cards}<button id="confirmButton">确认 (2)</button></div>
+  <script>window.selected=2;function openLib(){trigger.setAttribute('aria-expanded','true');trigger.setAttribute('aria-controls','lib');lib.hidden=false}function toggle(el){el.setAttribute('data-selected','false');selected--;confirmButton.textContent='确认 ('+selected+')'}document.addEventListener('keydown',e=>{if(e.key==='Escape'){lib.hidden=true;trigger.setAttribute('aria-expanded','false')}})</script>`;
+  await withPage(html,async page=>{
+    const result=await clearComposerLibrarySelection(page,{isCurrent:async()=>true});
+    assert.equal(result.removed,2);
+    assert.equal(await page.locator('[data-asset-id]').count(),2);
+    assert.equal(await page.locator('[data-selected="true"]').count(),0);
+    assert.equal(await page.locator('#lib').isVisible(),false);
+  });
+  await withPage(html,async page=>{
+    await assert.rejects(clearComposerLibrarySelection(page,{isCurrent:async()=>false}),/JIMENG_UPLOAD_INPUT_CHANGED/);
+    assert.equal(await page.locator('[data-selected="true"]').count(),2);
+  });
+  await withPage(html,async page=>{
+    await assert.rejects(clearComposerLibrarySelection(page,{isCurrent:async()=>true,verifySelected:async()=>false}),/旧选择与原任务素材不一致/);
+    assert.equal(await page.locator('[data-selected="true"]').count(),2);
+  });
+});
+
+test('素材库选择没有全部显示时停止，不取消已选素材、不补传', {timeout:60000}, async () => {
+  const html=`<div data-content-generator-references="true" style="width:260px;height:120px"><div id="trigger" role="button" class="reference-upload-current" aria-haspopup="dialog" aria-expanded="false" style="width:40px;height:40px" onclick="openLib()"></div></div>
+  <div id="lib" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="uploads++">上传素材</div><button aria-label="01-reference.jpg" data-asset-id="uploaded:old1" data-selected="true" style="width:50px;height:50px" onclick="toggles++"><img style="width:40px;height:40px" src="${PIXEL}"></button><button>确认 (2)</button></div>
+  <script>window.uploads=0;window.toggles=0;function openLib(){trigger.setAttribute('aria-expanded','true');trigger.setAttribute('aria-controls','lib');lib.hidden=false}</script>`;
+  await withPage(html,async page=>{
+    await assert.rejects(chooseReferenceFilesStandard(page,['01-reference.jpg'],{reconcileOnly:true,matchLibraryImages:async()=>undefined}),/旧选择未全部显示/);
+    assert.deepEqual(await page.evaluate(()=>({uploads,toggles})),{uploads:0,toggles:0});
   });
 });
 

@@ -64,3 +64,12 @@ test('v5 新版数量提示失配只接回原任务，其他错误与已有回�
   assert.equal(canRepairJimengUploadPreparation({...v5,submissionAttempt:{}}),false);
   assert.equal(canRepairJimengUploadPreparation({...v5,submittedAt:'2026-01-01'}),false);
 });
+
+
+test('v6 残留勾选导致数量变化可接回未提交原任务，不放行其他错误或付费回执', () => {
+  const v6 = {...base, error:'提交前准备失败：JIMENG_LIBRARY_SELECTION_UNCERTAIN: 选中数量变化',automation:{...base.automation,referenceLayoutVersion:'owned-reference-card-layout-v6'}};
+  assert.equal(canRepairJimengUploadPreparation(v6),true);
+  assert.equal(canRepairJimengUploadPreparation({...v6,error:'提交前准备失败：JIMENG_LIBRARY_SELECTION_UNCERTAIN: 其他问题'}),false);
+  assert.equal(canRepairJimengUploadPreparation({...v6,submissionAttempt:{}}),false);
+  assert.equal(canRepairJimengUploadPreparation({...v6,boundRecord:{}}),false);
+});
