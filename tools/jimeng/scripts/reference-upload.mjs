@@ -390,6 +390,20 @@ async function readLibrarySelectedCount(dialog) {
   return counts[0];
 }
 
+// The modal shell can appear before its footer is mounted. Observe the real
+// count for a bounded interval; multiple or missing controls never authorize a click.
+async function waitForReadableLibrarySelectedCount(dialog, { isCurrent, timeoutMs }) {
+  const deadline = Date.now() + Math.min(timeoutMs, 5000);
+  let lastError;
+  do {
+    if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED');
+    try { return await readLibrarySelectedCount(dialog); }
+    catch (error) { lastError = error; }
+    await dialog.page().waitForTimeout(100);
+  } while (Date.now() < deadline);
+  throw lastError;
+}
+
 async function waitForLibrarySelectedCount(dialog, expected, { isCurrent, timeoutMs }) {
   const deadline = Date.now() + Math.min(timeoutMs, 5000);
   let actual;
@@ -433,12 +447,19 @@ export async function clearComposerLibrarySelection(page, { isCurrent = async ()
   const control = scope.locator('[role="button"][aria-label="资产库"]:visible');
   if (await control.count() !== 1) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库入口不唯一');
   if (await control.getAttribute('aria-expanded') !== 'true') await control.click({ timeout: timeoutMs });
-  const id = await control.getAttribute('aria-controls');
+  let id = await control.getAttribute('aria-controls');
+  const deadline = Date.now() + Math.min(timeoutMs, 3000);
+  while (!id && Date.now() < deadline) {
+    if (!await isCurrent()) throw new Error('JIMENG_UPLOAD_INPUT_CHANGED');
+    await page.waitForTimeout(100);
+    id = await control.getAttribute('aria-controls');
+  }
   if (!id || id.length > 200 || /["\\]/u.test(id)) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板身份不可确认');
   const dialog = page.locator(`[id="${id}"]:visible`);
+  await dialog.first().waitFor({state:'visible',timeout:timeoutMs});
   if (await dialog.count() !== 1) throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库面板不唯一');
   try {
-    const count = await readLibrarySelectedCount(dialog);
+    const count = await waitForReadableLibrarySelectedCount(dialog, { isCurrent, timeoutMs });
     if (count && typeof verifySelected === 'function') {
       const selected = (await readLibraryCards(dialog)).filter(card => card.selected);
       if (selected.length !== count || !await verifySelected(selected))
@@ -569,7 +590,7 @@ export async function chooseReferenceFilesStandard(page, paths, {
         throw new Error('JIMENG_UPLOAD_DIALOG_UNCERTAIN: 资产库上传素材入口不唯一或不可用');
       await current();
       if (typeof matchLibraryImages !== 'function') throw new Error('JIMENG_LIBRARY_MATCHER_REQUIRED: 不能确认上传素材归属');
-      librarySelected = await readLibrarySelectedCount(dialog);
+      librarySelected = await waitForReadableLibrarySelectedCount(dialog, { isCurrent: current, timeoutMs });
       if (librarySelected) {
         // A selected set may outlive the previous job even when this composer is
         // empty. File names repeat across shots and do not prove ownership.

@@ -121,6 +121,18 @@ test('生成后清除素材库勾选而保留图片，归属变化时停止', {t
   });
 });
 
+test('生成后素材库弹窗先出现、确认按钮稍后加载时仍能清除勾选', {timeout:30000}, async () => {
+  const html=`<div data-content-generator-references="true" style="width:260px;height:120px"><div id="trigger" role="button" aria-label="资产库" aria-haspopup="dialog" aria-expanded="false" style="width:40px;height:40px" onclick="openLib()"></div></div>
+  <div id="lib" role="dialog" hidden><button data-asset-id="uploaded:one" data-selected="true" aria-label="01-reference.jpg" style="width:50px;height:50px" onclick="toggle(this)"><img style="width:40px;height:40px" src="${PIXEL}"></button><button id="confirmButton" hidden>确认 (1)</button></div>
+  <script>function openLib(){trigger.setAttribute('aria-expanded','true');trigger.setAttribute('aria-controls','lib');lib.hidden=false;setTimeout(()=>confirmButton.hidden=false,700)}function toggle(el){el.setAttribute('data-selected','false');confirmButton.textContent='确认 (0)'}document.addEventListener('keydown',e=>{if(e.key==='Escape'){lib.hidden=true;trigger.setAttribute('aria-expanded','false')}})</script>`;
+  await withPage(html,async page=>{
+    const result=await clearComposerLibrarySelection(page,{isCurrent:async()=>true,verifySelected:async cards=>cards.length===1});
+    assert.equal(result.removed,1);
+    assert.equal(await page.locator('[data-asset-id]').count(),1);
+    assert.equal(await page.locator('[data-selected="true"]').count(),0);
+  });
+});
+
 test('素材库选择没有全部显示时停止，不取消已选素材、不补传', {timeout:60000}, async () => {
   const html=`<div data-content-generator-references="true" style="width:260px;height:120px"><div id="trigger" role="button" class="reference-upload-current" aria-haspopup="dialog" aria-expanded="false" style="width:40px;height:40px" onclick="openLib()"></div></div>
   <div id="lib" role="dialog" hidden><div role="button" aria-label="上传素材" style="width:80px;height:30px" onclick="uploads++">上传素材</div><button aria-label="01-reference.jpg" data-asset-id="uploaded:old1" data-selected="true" style="width:50px;height:50px" onclick="toggles++"><img style="width:40px;height:40px" src="${PIXEL}"></button><button>确认 (2)</button></div>
