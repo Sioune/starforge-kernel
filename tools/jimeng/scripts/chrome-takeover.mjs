@@ -984,6 +984,55 @@ function assertUnsubmittedTask(task) {
   if (hasPersistedSubmission(task)) throw new Error("JIMENG_ALREADY_SUBMITTED: 原任务已有提交标记，只允许 watch/回收，禁止再次准备、上传或付费提交");
   if (["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(task.state)) throw new Error("JIMENG_TASK_NOT_ACTIVE: 原任务已终止或等待人工，禁止继续准备/提交");
 }
+// Cleanup remains best-effort and never changes the submitted result.
+async function cleanupSubmittedReferenceState(page, task, { kernelApi, jobId, leaseToken, submissionNonce }) {
+  // A submitted, bound record is durable before touching its composer. Clear
+  // only if the exact references and original lease are still provable.
+  try {
+    const latest = await getTask(kernelApi, jobId);
+    const isOwnedSubmitted = async () => {
+      const current = await getTask(kernelApi, jobId);
+      return current.id === jobId && current.submissionAttempt?.nonce === submissionNonce
+        && current.boundRecord?.submissionNonce === submissionNonce
+        && current.automation?.lease?.token === leaseToken && current.workerSlot === task.workerSlot
+        && Date.parse(current.automation.lease.expiresAt) > Date.now()
+        && current.promptSha256 === task.promptSha256 && JSON.stringify(current.referenceImages) === JSON.stringify(task.referenceImages)
+        && !["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(current.state);
+    };
+    if (latest.boundRecord?.submissionNonce === submissionNonce && await isOwnedSubmitted()) {
+      const paths = task.referenceImages.map(ref => ref.uploadPath || ref.path);
+      const snapshot = await safeReferenceSnapshot(page, { isCurrent: isOwnedSubmitted });
+      if (snapshot && paths.length && (snapshot.length === 0 || snapshot.length === paths.length)) {
+        let composerProven = snapshot.length === 0;
+        let cleaned = { removed: 0 };
+        if (snapshot.length) {
+          const proof = await auditReferenceOrder(page, paths, await localVisualFingerprints(page, paths));
+          composerProven = proof.orderVerified && proof.uniqueCount === paths.length && proof.duplicateCount === 0;
+          if (composerProven) cleaned = await clearReferenceImages(page, isOwnedSubmitted);
+        }
+        if (composerProven) {
+          const releaseLibrary = await acquireLibraryLock();
+          let selection;
+          try {
+            selection = await clearComposerLibrarySelection(page, { isCurrent: isOwnedSubmitted, verifySelected: async cards => {
+              if (cards.length !== paths.length || new Set(cards.map(card => card.src)).size !== paths.length) return false;
+              const local = await localVisualFingerprints(page, paths, { centerCrop: true });
+              const sources = cards.map(card => card.src);
+              const remote = await visualFingerprints(page, sources, { centerCrop: true });
+              return remote.every(value => value.ok) && Boolean(matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, 96, 80, true));
+            } });
+          } finally { releaseLibrary(); }
+          console.log(JSON.stringify({ jobId, submittedReferenceCleanup: { composer: cleaned, librarySelection: selection } }));
+        }
+      }
+    }
+  } catch (error) {
+    // A cleanup failure must not retry a paid submit; the next empty
+    // composer safely reconciles any leftover library selection.
+    console.log(JSON.stringify({ jobId, submittedReferenceCleanup: { skipped: String(error?.message || error).slice(0, 160) } }));
+  }
+}
+
 async function main() {
   const options = args();
   const command = process.argv[2] && !process.argv[2].startsWith("--") ? process.argv[2] : "inspect";
@@ -1385,51 +1434,7 @@ async function main() {
           : "原提交已保存，但平台尚未返回独立会话地址及结果编号；等待核对原结果，不重新付费提交",
       });
       if (task.boundRecord) await nameTaskConversation(page, task, kernelApi, jobId, leaseToken, true);
-      // A submitted, bound record is durable before touching its composer. Clear
-      // only if the exact references and original lease are still provable.
-      try {
-        const latest = await getTask(kernelApi, jobId);
-        const isOwnedSubmitted = async () => {
-          const current = await getTask(kernelApi, jobId);
-          return current.id === jobId && current.submissionAttempt?.nonce === submissionAttempt.nonce
-            && current.boundRecord?.submissionNonce === submissionAttempt.nonce
-            && current.automation?.lease?.token === leaseToken && current.workerSlot === task.workerSlot
-            && Date.parse(current.automation.lease.expiresAt) > Date.now()
-            && current.promptSha256 === task.promptSha256 && JSON.stringify(current.referenceImages) === JSON.stringify(task.referenceImages)
-            && !["completed", "failed", "cancelled", "paused", "awaiting_manual"].includes(current.state);
-        };
-        if (latest.boundRecord?.submissionNonce === submissionAttempt.nonce && await isOwnedSubmitted()) {
-          const paths = task.referenceImages.map(ref => ref.uploadPath || ref.path);
-          const snapshot = await safeReferenceSnapshot(page, { isCurrent: isOwnedSubmitted });
-          if (snapshot && paths.length && (snapshot.length === 0 || snapshot.length === paths.length)) {
-            let composerProven = snapshot.length === 0;
-            let cleaned = { removed: 0 };
-            if (snapshot.length) {
-              const proof = await auditReferenceOrder(page, paths, await localVisualFingerprints(page, paths));
-              composerProven = proof.orderVerified && proof.uniqueCount === paths.length && proof.duplicateCount === 0;
-              if (composerProven) cleaned = await clearReferenceImages(page, isOwnedSubmitted);
-            }
-            if (composerProven) {
-              const releaseLibrary = await acquireLibraryLock();
-              let selection;
-              try {
-                selection = await clearComposerLibrarySelection(page, { isCurrent: isOwnedSubmitted, verifySelected: async cards => {
-                  if (cards.length !== paths.length || new Set(cards.map(card => card.src)).size !== paths.length) return false;
-                  const local = await localVisualFingerprints(page, paths, { centerCrop: true });
-                  const sources = cards.map(card => card.src);
-                  const remote = await visualFingerprints(page, sources, { centerCrop: true });
-                  return remote.every(value => value.ok) && Boolean(matchUniqueLibraryFingerprints(local, remote, sources, visualDistance, 96, 80, true));
-                } });
-              } finally { releaseLibrary(); }
-              console.log(JSON.stringify({ jobId, submittedReferenceCleanup: { composer: cleaned, librarySelection: selection } }));
-            }
-          }
-        }
-      } catch (error) {
-        // A cleanup failure must not retry a paid submit; the next empty
-        // composer safely reconciles any leftover library selection.
-        console.log(JSON.stringify({ jobId, submittedReferenceCleanup: { skipped: String(error?.message || error).slice(0, 160) } }));
-      }
+      await cleanupSubmittedReferenceState(page, task, { kernelApi, jobId, leaseToken, submissionNonce: submissionAttempt.nonce });
       leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
       console.log(JSON.stringify({
         ok: true,
@@ -1494,6 +1499,7 @@ async function main() {
       let lastRehydrateAt = 0;
       let sawMatchedRecord = false;
       let conversationNamingAttempted = false;
+      let referenceCleanupAttempted = false;
       const expectedReferenceCount = task.referenceImages.length;
       const readExactRecord = () => readTaskGenerationRecords(page, task);
       try {
@@ -1532,6 +1538,10 @@ async function main() {
           if (!conversationNamingAttempted && task.boundRecord) {
             conversationNamingAttempted = true;
             await nameTaskConversation(page, task, kernelApi, jobId, leaseToken, true);
+          }
+          if (!referenceCleanupAttempted && task.boundRecord) {
+            referenceCleanupAttempted = true;
+            await cleanupSubmittedReferenceState(page, task, { kernelApi, jobId, leaseToken, submissionNonce: task.submissionAttempt.nonce });
           }
           recordMisses = 0;
           sawMatchedRecord = true;
