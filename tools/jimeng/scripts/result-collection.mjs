@@ -1,4 +1,4 @@
-import { selectGenerationRecord } from './generation-identity.mjs';
+﻿import { selectGenerationRecord } from './generation-identity.mjs';
 
 // Home retains the previous workspace query after a SPA navigation. That
 // parameter is not evidence that its fresh composer belongs to that workspace.
@@ -259,7 +259,9 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
     && new URL(page.url()).origin === url.origin && (await readTaskGenerationRecords(page, task)).length
     && await recoverRenamedSubmissionWorkspace(page, task, { persist, isCurrent, verifyRecordReferences })) return true;
   await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await page.waitForTimeout(1500);
+  // The conversation feed renders after the shell; give the paid record time to
+  // appear before deciding it is missing.
+  await page.waitForTimeout(4000);
   if (await readBound()) return true;
   // The first result can appear after the submission response was saved. Stay
   // in the original observed private workspace, never bind same-prompt history

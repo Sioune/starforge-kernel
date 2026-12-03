@@ -1,3 +1,5 @@
+import { selectStaleLibraryAssets } from "./library-hygiene.mjs";
+import { clickThroughModal } from "./modal-guard.mjs";
 ﻿// Only operate the unique visible composer. Never invoke private React callbacks
 // or a native desktop dialog shared by the two independent browser workers.
 export const REFERENCE_LAYOUT_VERSION = 'owned-reference-card-layout-v7';
@@ -327,6 +329,43 @@ export async function pickLibraryCards(paths, cards, { matchLibraryImages } = {}
   return picked;
 }
 
+/**
+ * 素材库刚上传的缩略图可能还没解码，内容核对会暂时失败。
+ * 这里做有界重试：只在"读不到/未解码"时重读卡片，绝不在内容真的不符时改选别的素材。
+ */
+export async function pickLibraryCardsWithRetry(paths, readCards, options = {}) {
+  const attempts = Math.max(1, Math.min(4, options.attempts ?? 3));
+  const wait = options.wait ?? (ms => new Promise(resolve => setTimeout(resolve, ms)));
+  let lastCards = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    lastCards = await readCards();
+    if (Array.isArray(lastCards)) {
+      const picked = await pickLibraryCards(paths, lastCards, options);
+      if (picked) return { picked, cards: lastCards, attempts: attempt + 1 };
+    }
+    if (attempt < attempts - 1) await wait(800);
+  }
+  return { picked: undefined, cards: lastCards, attempts };
+}
+
+/**
+ * 准备前清掉"没人再用"的逐镜参考副本，避免同名素材堆积导致选图无法唯一核对。
+ * 只删 `NN-reference.jpg` 这类逐镜副本，且跳过仍被未完成任务引用的 id。
+ */
+export async function sweepStaleReferenceMaterials(page, { keepIds = [], timeoutMs = 15000, limit = 60 } = {}) {
+  const scope = await referenceComposer(page);
+  const control = scope.locator('[role="button"][aria-label="资产库"]:visible');
+  if (await control.count() !== 1) return { removed: 0, reason: 'library-trigger-uncertain' };
+  if (await control.getAttribute('aria-expanded') !== 'true') await control.click({ timeout: timeoutMs });
+  await page.locator('[role="dialog"]:visible').last().waitFor({ state: 'visible', timeout: timeoutMs }).catch(() => {});
+  const dialog = page.locator('[role="dialog"]:visible').last();
+  const cards = await readLibraryCards(dialog).catch(() => []);
+  const stale = selectStaleLibraryAssets(cards, { keepIds, limit });
+  if (!stale.length) { await page.keyboard.press('Escape').catch(() => {}); return { removed: 0, reason: 'clean' }; }
+  const result = await removeLibraryMaterials(page, stale, { timeoutMs });
+  return { ...result, candidates: stale.length };
+}
+
 // Remove only the named materials from the platform's upload history. Used after a
 // task's video is collected so per-shot reference copies do not accumulate forever.
 export async function removeLibraryMaterials(page, materials, { timeoutMs = 15000 } = {}) {
@@ -640,6 +679,13 @@ export async function chooseReferenceFilesStandard(page, paths, {
     };
     let picks = await pickFromCards();
     if (!picks && libraryDialog && libraryCards.length) picks = await pickFromThumbnails();
+    // 缩略图可能还没解码：再给几轮重读，避免把"没解码"误判成"无法唯一匹配"。
+    for (let retry = 0; !picks && libraryDialog && !reconcileOnly && retry < 3; retry += 1) {
+      await current();
+      await page.waitForTimeout(900);
+      libraryCards = await readLibraryCards(libraryDialog);
+      picks = await pickFromCards() || (libraryCards.length ? await pickFromThumbnails() : undefined);
+    }
     if (!picks && libraryDialog && reconcileOnly && !allowFreshUpload) {
       const deadline = Date.now() + 15000;
       while (!picks && Date.now() < deadline) {

@@ -53,6 +53,10 @@ function textDiagnostic(nativeMessage: string): string {
   if (/^(?:Error:\s*)?Failed to parse item:/u.test(nativeMessage)) return "UNKNOWN";
   if (/^(?:Error:\s*)?Codex Exec exited with signal\b/u.test(nativeMessage)) return "INTERRUPTED";
   const message = nativeMessage;
+  // 第三方 MCP 服务（例如 Canva）鉴权/传输失败，不等于 Codex 账号被拒绝：
+  // 归为上游暂时不可用，允许按限额重试，而不是把整条流水线判死。
+  if (/rmcp::transport|Transport channel closed|AuthRequired(AuthRequiredError)?/iu.test(message)) return "UPSTREAM_UNAVAILABLE";
+  if (/failed to refresh available models|request timed out/iu.test(message)) return "UPSTREAM_UNAVAILABLE";
   if (/\b(?:HTTP|status(?:[ _-]?code)?)\s*[:=]?\s*(?:401|403)\b|unauthori[sz]ed|forbidden|authentication[ _-]?(?:failed|required)|not_authenticated|invalid[ _-]?(?:api[ _-]?)?key|invalid[ _-]?(?:auth[ _-]?)?token|access[ _-]?denied/iu.test(message)) return "AUTHENTICATION";
   if (/insufficient[ _-]?quota|quota[ _-]?(?:exceeded|exhausted)|usage_limit_reached|(?:usage|weekly|monthly)[ _-]?limit[ _-]?(?:reached|exceeded)|(?:hit|reached|exceeded)[^\n]{0,40}(?:usage|weekly|monthly)[ _-]?limit|billing[ _-]?(?:hard[ _-]?)?limit|credits?[ _-]?exhausted|account[ _-]?deactivated/iu.test(message)) return "QUOTA";
   if (/invalid_json_schema|unsupported_model|model_not_found|not supported when using Codex|CONFIGURATION_INVALID|CODEX_RUNTIME_UNAVAILABLE|context[ _-]?length|\b400\b/iu.test(message)) return "CONFIGURATION";

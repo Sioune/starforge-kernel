@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+﻿import { mkdtemp, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { FFMPEG_EXECUTABLE, FFPROBE_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
@@ -64,6 +64,8 @@ export async function renderUpscaledFinal(input: {
   uploadPath: string; featureAudioPath: string; lead: Segment | null; tail: Segment | null;
   soundtrackEdit?: {sourcePath:string;bgm:{path:string;volumeDb:number;ducking:boolean}|null};
   outputPath: string; onOutput?: (chunk: string) => void;
+  /** 交付版（正式成片）必须用 AAC，保证 Windows/浏览器/手机都能出声；内部母版仍无损。 */
+  audioCodec?: "aac";
 }): Promise<{ width: number; height: number; durationMs: number; videoCopied: boolean; audioCopied: boolean }> {
   const body = await probe(input.uploadPath);
   // A returned feature with sound is authoritative. Silent upscales use the saved soundtrack.
@@ -185,7 +187,11 @@ export async function renderUpscaledFinal(input: {
     if (filters.length) args.push("-filter_complex", filters.join(";"));
     // Final assembly has no video encoder fallback, including mismatched packaging headers.
     args.push("-map", "0:v:0", "-map", audioMap, "-c:v", "copy", ...videoTag,
-      ...(audioCopied ? ["-c:a", "copy"] : losslessAudioArgs()), "-video_track_timescale", String(timescale),
+      // 交付版必须是 AAC：即使外层能"兼容复制"FLAC，也要重新编码成 AAC。
+      ...(input.audioCodec === "aac" && !audios.every(a => a.stream?.codec_name === "aac")
+        ? ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "320k"]
+        : audioCopied ? ["-c:a", "copy"] : losslessAudioArgs()),
+      "-video_track_timescale", String(timescale),
       "-avoid_negative_ts", "disabled", "-movflags", "+faststart", input.outputPath);
     await execute(args);
     if (!sameHeaders && v.codec_name === "h264")

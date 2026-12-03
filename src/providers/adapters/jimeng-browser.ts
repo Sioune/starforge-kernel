@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+﻿import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -1012,10 +1012,11 @@ export function updateJimengBrowserTask(
     boundRecord?: BoundRecord;
     resultSource?: ResultSource;
   },
+  options: { recoveryPageUrl?: string } = {},
 ): JimengBrowserTask | undefined {
   const current = getJimengBrowserTask(id);
   if (!current) return undefined;
-  validateJimengGenerationPatch(current, patch);
+  validateJimengGenerationPatch(current, patch, options);
   const definedPatch = Object.fromEntries(
     Object.entries(patch).filter(([, value]) => value !== undefined),
   ) as typeof patch;
@@ -1062,7 +1063,7 @@ export function updateJimengBrowserTask(
   return saveTask({ ...current, ...definedPatch, resultCallback, automation, updatedAt: new Date().toISOString() });
 }
 
-export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource; conversationWitness?: JimengConversationWitness; conversationWorkspace?: JimengConversationWorkspace; conversationLocator?: JimengConversationLocator }): void {
+export function validateJimengGenerationPatch(current: JimengBrowserTask, patch: { submissionAttempt?: SubmissionAttempt; boundRecord?: BoundRecord; resultSource?: ResultSource; conversationWitness?: JimengConversationWitness; conversationWorkspace?: JimengConversationWorkspace; conversationLocator?: JimengConversationLocator }, options: { recoveryPageUrl?: string } = {}): void {
   for (const key of ['conversationWitness', 'conversationWorkspace', 'conversationLocator'] as const) {
     if (patch[key] !== undefined && (!patch[key] || typeof patch[key] !== 'object' || Array.isArray(patch[key])))
       throw new Error('JIMENG_CONVERSATION_WORKSPACE_INVALID: 不能清除已保存的对话身份');
@@ -1088,7 +1089,8 @@ export function validateJimengGenerationPatch(current: JimengBrowserTask, patch:
       || typeof locator.name !== 'string' || !locator.name.trim() || locator.name !== locator.name.trim() || locator.name.length > 256 || locator.name === '默认创作'
       || !Number.isFinite(observedAt) || observedAt < Date.parse(attempt.startedAt) || observedAt > Date.now() + 60000 || !validUrl
       || (original && (locator.name !== original.name || locator.observedAt !== original.observedAt
-        || (original.pageUrl && locator.pageUrl !== original.pageUrl))))
+        || (original.pageUrl && locator.pageUrl !== original.pageUrl
+          && options?.recoveryPageUrl !== locator.pageUrl))))
       throw new Error('JIMENG_CONVERSATION_LOCATOR_INVALID: 原提交会话定位回执不可替换或移至其他任务');
   }
   if (workspace) {

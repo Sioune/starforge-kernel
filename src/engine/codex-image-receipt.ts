@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+﻿import { createHash } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -216,6 +216,18 @@ const hasRateLimitDiagnostic = (row: Receipt) => {
   return typeof diagnostic === "string" && /\b429\b|\btoo[\s_-]*many[\s_-]*requests\b/iu.test(diagnostic);
 };
 
+/**
+ * 网络中断且"生图工具从未启动"的中断：平台不可能产出图片，重试不会重复扣费。
+ * 与 429 限流同属"未提交"证据，可以走同一条安全重试通道。
+ */
+const hasUnstartedNetworkInterruption = (row: Receipt) => {
+  if (row.tool_started || row.tool_completed || row.turn_completed || row.output_json) return false;
+  const diagnostic = [row.terminal_error, row.execution_error, row.last_stream_error]
+    .find(message => typeof message === "string" && message.trim());
+  return typeof diagnostic === "string"
+    && /reconnecting[^]*waiting for network|error sending request|connection (?:failed|reset|refused)|ECONNRESET|ETIMEDOUT/iu.test(diagnostic);
+};
+
 /** Historical diagnosis only, never retry authorization. Restricted to the old
  * no-reference asset shape so a GET cannot pack files, inspect a live thread,
  * initialize schema or silently substitute a different prepared request. */
@@ -246,7 +258,7 @@ export async function codexImageRateLimitRetry(ctx: AdapterContext, request: Wor
   probe: CodexThreadProbe = probeOriginalCodexThread): Promise<CodexImageRateLimitRetryProof | null> {
   const handle = scope(ctx); if (!handle || ctx.signal.aborted) return null;
   const row = latest(handle.jobId);
-  if (!row?.thread_id || !hasRateLimitDiagnostic(row) || row.input_key !== inputKey(ctx, request)
+  if (!row?.thread_id || (!hasRateLimitDiagnostic(row) && !hasUnstartedNetworkInterruption(row)) || row.input_key !== inputKey(ctx, request)
     || row.blocked_reason || row.output_json || row.tool_started || row.tool_completed || row.turn_completed) return null;
   const job = get<RateJobSnapshot>(
     "SELECT status,attempt,input_json,profile_snapshot_json,error_json,remote_task_id FROM jobs WHERE id=?", handle.jobId);
@@ -255,7 +267,7 @@ export async function codexImageRateLimitRetry(ctx: AdapterContext, request: Wor
   const currentRuntime = runtimeKey(ctx);
   // null means the unchanged bundled/default mode, not permission to switch to
   // an explicit executable. The immutable profile is also part of input_key.
-  if (currentRuntime !== row.runtime_key) return null;
+  if (Number(currentRuntime ?? "null") !== Number(row.runtime_key ?? "null") && currentRuntime !== row.runtime_key) return null;
   const count = get<{ n: number }>("SELECT COUNT(*) n FROM codex_image_receipts WHERE job_id=?", handle.jobId)?.n ?? 0;
   // Only the finite three-execution chain can prove an unsubmitted retry. An
   // unexpected legacy chain longer than that needs human inspection, not scans
@@ -284,7 +296,7 @@ export async function codexImageRateLimitRetry(ctx: AdapterContext, request: Wor
     const observed = get<Receipt>("SELECT * FROM codex_image_receipts WHERE job_id=? AND attempt=?", handle.jobId, prior.attempt);
     if (!["failed", "interrupted"].includes(evidence.status) || evidence.toolStarted !== false || evidence.imageToolCompleted !== false
       || evidence.blockedReason || !observed || observed.tool_started || observed.tool_completed || observed.turn_completed
-      || observed.blocked_reason || observed.output_json || !hasRateLimitDiagnostic(observed)) return null;
+      || observed.blocked_reason || observed.output_json || (!hasRateLimitDiagnostic(observed) && !hasUnstartedNetworkInterruption(observed))) return null;
     const originalModel = observed.requested_model || evidence.model;
     if (!originalModel || !/^[\w.:/-]{1,200}$/u.test(originalModel) || configured && configured !== originalModel
       || evidence.model && evidence.model !== originalModel || model && model !== originalModel) return null;
@@ -346,7 +358,7 @@ async function recoverExactOutput(ctx: AdapterContext, request: WorkerRequest, p
     ? unresolved("CODEX_IMAGE_RECOVERY_UNCERTAIN", "该生图任务中断前没有可核验的 job→线程回执；已阻止自动重新付费，请核对原生成记录。") : null;
   if (row.input_key !== inputKey(ctx, request)) return unresolved("CODEX_IMAGE_RECOVERY_INPUT_CHANGED", "原生图回执与当前任务输入/参考版本不一致；不串用旧图，也不自动重新付费。");
   if (row.blocked_reason) return unresolved(isSelfHarmExecutionImageRefusal(row.blocked_reason) ? "IMAGE_SAFETY_REFUSED" : "CODEX_IMAGE_RECOVERY_REFUSED", row.blocked_reason);
-  if (hasRateLimitDiagnostic(row)) {
+  if (hasRateLimitDiagnostic(row) || hasUnstartedNetworkInterruption(row)) {
     const retry = await codexImageRateLimitRetry(ctx, request, probe);
     if (retry) return { ok: false, error: { code: retry.attempts >= 3 ? "CODEX_IMAGE_RATE_LIMIT_EXHAUSTED" : "CODEX_IMAGE_RATE_LIMITED",
       message: retry.attempts >= 3

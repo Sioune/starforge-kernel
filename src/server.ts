@@ -21,6 +21,8 @@ import {
   type WorkerLane,
 } from "./engine/runner.ts";
 import { recoverInterruptedAssemblyRenders, tickAssemblyRender } from "./assembly/assembly.ts";
+import { tickJimengRecoveryPatrol } from "./engine/jimeng-recovery-patrol.ts";
+import { reconcileDirectorRepairAttention, repairZombieShotPipelines, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence } from "./pipeline/episode-pipeline.ts";
 import { recoverInterruptedSubtitleRenders, tickAssemblySubtitleRender } from "./assembly/subtitles.ts";
 import { recoverInterruptedSpeechAlignments, tickSpeechAlignment } from "./assembly/speech-alignment.ts";
 import { recoverInterruptedRecapRenders, tickRecapRender } from "./assembly/recap.ts";
@@ -66,6 +68,7 @@ import {
 import { inspectSystemTools, powershellExecutable } from "./system-tools.ts";
 import { mediaResponse } from "./media/serve.ts";
 import { measureBackground } from "./performance/metrics.ts";
+import { tickUpstreamRecovery, tickUpstreamRecoveryParent } from "./engine/upstream-recovery.ts";
 import { readCostSummary } from "./performance/statistics-reader.ts";
 import { ensureApiProcessPriority } from "./runtime/api-process-priority.ts";
 import {
@@ -391,8 +394,30 @@ setInterval(async () => {
 }, tickMs);
 
 if (backgroundAutomationEnabled) {
+  const repairedZombieShots = repairZombieShotPipelines();
+  if (repairedZombieShots > 0) console.log(`[内核] 已收敛 ${repairedZombieShots} 个僵尸分镜检查点`);
+  const reconciledDirectorRepairs = reconcileDirectorRepairAttention();
+  if (reconciledDirectorRepairs > 0) console.log(`[内核] 已自动对账 ${reconciledDirectorRepairs} 个导演返工卡点`);
+  setInterval(() => {
+    void measureBackground("director-repair-reconcile", async () => {
+      const count = reconcileDirectorRepairAttention();
+      if (count > 0) console.log(`[内核] 已自动对账 ${count} 个导演返工卡点`);
+    }).catch(error => console.error("[内核] 导演返工对账出错，下轮继续", error));
+  }, 5 * 60_000);
   const repairedAssetSelections = repairApprovedAssetSelections();
   if (repairedAssetSelections > 0) console.log(`[内核] 已修复 ${repairedAssetSelections} 个已批准资产的选中状态`);
+  // 额度/上游恢复后自动接续：只重试"上游暂时不可用"类卡点，按退避递增，内容决策仍等人工。
+  const runUpstreamRecovery = () => {
+    void measureBackground("upstream-recovery", async () => {
+      const count = await tickUpstreamRecovery((episodeId, shotId, options) =>
+        resumeEpisodeShotPipelineWithQuiescence(episodeId, shotId, options));
+      if (count > 0) console.log(`[内核] 上游恢复：已自动接续 ${count} 个检查点`);
+      const parents = await tickUpstreamRecoveryParent(episodeId => resumeEpisodePipeline(episodeId));
+      if (parents > 0) console.log(`[内核] 上游恢复：已重新调度 ${parents} 个整集流水线`);
+    }).catch(error => console.error("[内核] 上游恢复检查出错，下轮继续", error));
+  };
+  runUpstreamRecovery();
+  setInterval(runUpstreamRecovery, 3 * 60_000);
   const recoveredSubtitleRenders = recoverInterruptedSubtitleRenders();
   if (recoveredSubtitleRenders > 0) console.log(`[内核] 已恢复 ${recoveredSubtitleRenders} 个被重启中断的字幕渲染任务`);
   const recoveredAssemblyRenders = recoverInterruptedAssemblyRenders();
@@ -446,6 +471,11 @@ if (backgroundAutomationEnabled) {
 
   // 即梦网页任务不属于 DeepSeek/Codex 模型模式；它始终由独立本机浏览器接管线程推进。
   setInterval(pumpJimengTakeovers, Math.max(3_000, tickMs));
+// 即梦恢复巡检：卡在"已提交但找不到会话"的任务，空闲时自动跑一次恢复扫描。
+if (JIMENG_AUTO_TAKEOVER) setInterval(() => {
+  void measureBackground("jimeng-recovery-patrol", () => tickJimengRecoveryPatrol())
+    .catch(error => console.error("[即梦恢复巡检] 执行出错，下轮继续", error));
+}, 5 * 60_000);
   pumpJimengTakeovers();
   pumpAllLanes();
 }

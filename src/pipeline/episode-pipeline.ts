@@ -84,7 +84,7 @@ import { mountedIdentityInventoryNeeded, mountedReconciliationContext, mountedRe
 import { propAppearanceContext, propAppearanceCurrent, propAppearanceRequest, propAppearanceAuditRequest,
   parsePropAppearance, parsePropAppearanceAudit, applyPropAppearance,
   type PropAppearanceContext, type PropAppearancePlan } from "../assets/prop-appearance.ts";
-import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryCurrentReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
+import { assetDiscoveryInput, assetDiscoveryRequest, assetDiscoveryReceiptInput, assetDiscoveryCurrentReceiptInput, assetDiscoveryRetryRequest, parseAssetDiscovery, assetDiscoveryPlan, repairAssetDiscoveryEvidence, type AssetDiscoveryInput, type AssetDiscoveryReport } from "../assets/runtime-asset-discovery.ts";
 import { assetOutputBaseRequest, assetOutputDiagnostic, assetOutputRepairRequest, MAX_ASSET_OUTPUT_REPAIRS,
   type AssetOutputRepair } from "../assets/asset-discovery-output-repair.ts";
 import { applyFormalCorrections, formalCorrectionAuditRequest, parseFormalCorrectionAudit, isFormalCorrection } from "../assets/formal-correction.ts";
@@ -288,7 +288,7 @@ type PipelineState = {
   directorApplied?: number;
   directorSkipped?: number;
   directorWarnings?: Array<{ shotCode: string; action: string; instruction: string; reason: string;
-    status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved";
+    status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved" | "resolved";
     originalAssetId?: string; newAssetId?: string; failureCode?: string; jobId?: string }>;
   directorRegeneration?: {
     tasks: Array<{ shotId: string; shotCode: string; instructions: string[]; originalAssetId: string; jobId?: string;
@@ -2049,6 +2049,15 @@ function keyframeExecutionRetryReady(state: PipelineState, shot: Shot): boolean 
         && input?.purpose === "repair" && input.formal?.candidate.id === candidateId && input.formal?.visualAvailable === true,
       currentReport ?? savedAudit?.report, currentReport ? keyframeInputSignature(shot) : undefined));
 }
+/** 统一入口：先严格校验，失败时做一次确定性证据修复再校验（其余校验规则不放宽）。 */
+function parseDiscoveryWithRepair(raw: string, input: AssetDiscoveryInput, propose = true): AssetDiscoveryReport {
+  try { return parseAssetDiscovery(raw, input, propose); }
+  catch (error) {
+    const repaired = repairAssetDiscoveryEvidence(raw, input);
+    if (!repaired) throw error;
+    return parseAssetDiscovery(repaired, input, propose);
+  }
+}
 export function keyframeQcTimeoutForRetry(configuredTimeout: number, timeoutRetries: number): number | undefined {
   if (timeoutRetries <= 0) return undefined;
   const base = Number.isFinite(configuredTimeout) && configuredTimeout > 0 ? configuredTimeout : 20 * 60_000;
@@ -3379,7 +3388,7 @@ function mountedInventoryRepairJobId(row: PipelineRow): string | undefined {
       || candidate.job.targetId!==shot.id || candidateOwner?.pipelineId!==owner.pipelineId || candidateOwner.runId!==row.run_id
       || candidateOwner.shotNodeId!==owner.shotNodeId || !assetDiscoveryReceiptInput(candidate.request,current)) return;
     try {
-      const report=parseAssetDiscovery(candidate.job.output?.kind==="text"?candidate.job.output.text??"":"",current,true);
+      const report=parseDiscoveryWithRepair(candidate.job.output?.kind==="text"?candidate.job.output.text??"":"",current,true);
       if(!["mount","covered"].includes(report.decision)) return;
       if(needsMountedEvidenceAudit(current,report)) mountedEvidenceAuditRequest(current,report);
       else if(report.bindings?.length) sceneBindingAuditRequest(current.scene!,report.bindings);
@@ -3695,7 +3704,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       } else reconciliationProposal = parseMountedReconciliation(raw, reconciliation.context);
       report = reconciliation.context.inventory;
     } else if (pending.proposal) {
-      const proposal = parseAssetDiscovery(JSON.stringify(pending.proposal), currentInput, true);
+      const proposal = parseDiscoveryWithRepair(JSON.stringify(pending.proposal), currentInput, true);
       if (proposal.decision === "correct-asset") {
         const audit = parseFormalCorrectionAudit(raw, currentInput.formal!, proposal.corrections!);
         report = audit.approved ? proposal : { decision: "rewrite-prompt", entities: [],
@@ -3709,7 +3718,16 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
         report = audit.approved ? { ...proposal, decision: "mount" } : { decision: "needs-decision", entities: [],
           reason: `同场景实体绑定独立复核未通过：${audit.reason}；没有合并、新建或批准任何资产。` };
       }
-    } else report = parseAssetDiscovery(raw, currentInput, true);
+} else {
+      try {
+        report = parseDiscoveryWithRepair(raw, currentInput, true);
+      } catch (error) {
+        // 先用确定性证据修复（逐字引用/covered 与挂载一致性）再校验，避免因措辞反复重跑模型。
+        const repaired = repairAssetDiscoveryEvidence(raw, currentInput);
+        if (!repaired) throw error;
+        report = parseAssetDiscovery(repaired, currentInput, true);
+      }
+    }
   }
   catch (error) {
     if ((error as { code?: string })?.code === "REF_MANUALLY_REMOVED")
@@ -7245,7 +7263,7 @@ function failedOwnedTechnicalTextProof(row: PipelineRow, state: PipelineState, c
         if (prior?.job.status !== "succeeded" || prior.job.capability !== "text" || prior.job.targetType !== "shot"
           || prior.job.targetId !== shot.id || prior.job.output?.kind !== "text" || !sameOwner(prior.request)
           || !assetDiscoveryReceiptInput(prior.request, original)
-          || !isDeepStrictEqual(parseAssetDiscovery(prior.job.output.text ?? "", original, true), pending.proposal)) return;
+          || !isDeepStrictEqual(parseDiscoveryWithRepair(prior.job.output.text ?? "", original, true), pending.proposal)) return;
         const version = base.options?.mountedEvidenceAuditVersion ?? 1;
         if (![1, 2, 3, 4, 5].includes(Number(version))) return;
         expected = pending.proposal.decision === "correct-asset"
@@ -8010,6 +8028,82 @@ export function retrySkippedKeyframe(episodeId: string, shotId: string): ReturnT
   return getEpisodePipeline(episodeId);
 }
 
+/**
+ * 人工确认导演返工已完成：只解除"人工返工"类告警（failed/unresolved），
+ * 清掉 DIRECTOR_REPAIR_INCOMPLETE 并回到总装 QC，不再阻塞任务中心。
+ * 必须显式给出要确认的分镜，避免一键跳过真实问题。
+ */
+/**
+ * 自动对账：导演返工告警的 originalAssetId 与当前该镜优选视频不一致时，
+ * 说明这一镜已经换过新片，人工返工实际已完成——自动标记 resolved 并继续流水线。
+ * 只处理有"换片"实证的告警，其余仍留人工确认。
+ */
+export function reconcileDirectorRepairAttention(): number {
+  const rows = all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='attention'");
+  let reconciled = 0;
+  for (const row of rows) {
+    const error = fromJson<{ code?: string }>(row.error_json, {});
+    if (error.code !== "DIRECTOR_REPAIR_INCOMPLETE") continue;
+    const state = pipelineState(row);
+    const warnings = state.directorWarnings ?? [];
+    let changed = false;
+    const updated = warnings.map(item => {
+      if (!["failed", "unresolved"].includes(item.status) || !item.originalAssetId) return item;
+      const shot = get<{ id: string }>("SELECT id FROM shots WHERE episode_id=? AND code=?", row.episode_id, item.shotCode);
+      if (!shot) return item;
+      const current = selectedAssets(shot.id, "video");
+      if (!current || current.id === item.originalAssetId) return item;
+      changed = true;
+      return { ...item, status: "resolved" as const, newAssetId: current.id,
+        reason: `${item.reason}；已换新片（${current.id}），自动对账完成` };
+    });
+    if (!changed) continue;
+    const remaining = updated.filter(item => ["failed", "unresolved", "regenerating"].includes(item.status));
+    if (remaining.length || state.directorRegeneration) {
+      run("UPDATE episode_pipelines SET state_json=?, updated_at=? WHERE id=? AND run_id=? AND status='attention'",
+        toJson({ ...state, directorWarnings: updated }), nowIso(), row.id, row.run_id);
+      continue;
+    }
+    advance(row, "assembly-qc", "导演返工已换新片，自动对账完成，继续总装 QC",
+      { ...state, directorWarnings: updated, directorRegeneration: undefined });
+    const after = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE episode_id=?", row.episode_id);
+    if (after && after.status === "attention") {
+      updatePipeline(after, { status: "running", stage: "assembly-qc", activeJobId: null, error: null, finishedAt: null,
+        message: "导演返工已换新片，自动对账完成，继续总装 QC" }, "attention");
+    }
+    reconciled += 1;
+  }
+  return reconciled;
+}
+export function resolveDirectorWarnings(episodeId: string, shotCodes: string[], runId?: string) {
+  const row = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE episode_id=?", episodeId);
+  if (!row) throw new PipelineApiError("PIPELINE_NOT_FOUND", "流水线不存在", false);
+  if (runId && row.run_id !== runId) throw new PipelineApiError("PIPELINE_RUN_MISMATCH", "流水线运行轮次已变化，请刷新后重试", false);
+  if (row.status !== "attention") throw new PipelineApiError("DIRECTOR_REPAIR_NOT_APPLICABLE", "当前流水线不在人工处理状态", false);
+  const error = fromJson<{ code?: string }>(row.error_json, {});
+  if (error.code !== "DIRECTOR_REPAIR_INCOMPLETE") throw new PipelineApiError("DIRECTOR_REPAIR_NOT_APPLICABLE", "当前卡点不是导演返工未完成", false);
+  const state = pipelineState(row);
+  const warnings = state.directorWarnings ?? [];
+  const wanted = new Set(shotCodes.map(code => String(code ?? "").trim().toUpperCase()).filter(Boolean));
+  if (!wanted.size) throw new PipelineApiError("DIRECTOR_REPAIR_TARGET_REQUIRED", "请指定要确认完成的分镜", false);
+  const known = new Set(warnings.map(item => item.shotCode.toUpperCase()));
+  for (const code of wanted) if (!known.has(code))
+    throw new PipelineApiError("DIRECTOR_REPAIR_TARGET_UNKNOWN", `分镜 ${code} 不在返工清单里`, false);
+  const updated = warnings.map(item => wanted.has(item.shotCode.toUpperCase()) && ["failed", "unresolved"].includes(item.status)
+    ? { ...item, status: "resolved" as const, reason: `${item.reason}；人工确认已处理` } : item);
+  const remaining = updated.filter(item => ["failed", "unresolved", "regenerating"].includes(item.status));
+  if (remaining.length) throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE",
+    `还有 ${remaining.length} 项导演返工未完成（${remaining.map(item => item.shotCode).join("、")}）`, false);
+  advance(row, "assembly-qc", "导演返工已人工确认完成，继续总装 QC",
+    { ...state, directorWarnings: updated, directorRegeneration: undefined });
+  // advance 只改阶段不改状态；这里显式把 attention 拉回 running，让下一个 tick 继续总装 QC。
+  const after = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE episode_id=?", row.episode_id);
+  if (after && after.status === "attention") {
+    updatePipeline(after, { status: "running", stage: "assembly-qc", activeJobId: null, error: null, finishedAt: null,
+      message: "导演返工已人工确认完成，继续总装 QC" }, "attention");
+  }
+  return getEpisodePipeline(row.episode_id);
+}
 export function resolveDirectorAdvice(episodeId: string, adviceId: string,
   choice: "keep", note: string): ReturnType<typeof getEpisodePipeline> {
   const row = rowForEpisode(episodeId);
@@ -8055,6 +8149,39 @@ function pipelineFailureView(row: PipelineRow): PipelineRow {
     state_json: toJson({ ...state, assetPreparationFailures: failures }) };
 }
 
+/**
+ * 僵尸单镜检查点：状态还是 running，但绑定的任务已经 failed/cancelled 或记录消失。
+ * 这种状态既不推进也不报警，自动模式会一直"看起来在跑"。启动时统一收敛到 attention。
+ */
+export function repairZombieShotPipelines(): number {
+  const now = Date.now();
+  const rows = all<{ id: string; active_job_id: string | null; message: string; updated_at: string }>(
+    "SELECT id, active_job_id, message, updated_at FROM episode_shot_pipelines WHERE status='running'");
+  let repaired = 0;
+  for (const row of rows) {
+    if (row.active_job_id) {
+      const job = get<{ status: string; error_json: string | null }>("SELECT status, error_json FROM jobs WHERE id=?", row.active_job_id);
+      if (job && !["failed", "cancelled"].includes(job.status)) continue;
+      const message = job
+        ? `原任务已失败，检查点收敛为待处理：${String(job.error_json ?? "").slice(0, 600)}`
+        : "原任务记录已不存在；检查点收敛为待处理，等待复核";
+      const changed = run(
+        "UPDATE episode_shot_pipelines SET status='attention', active_job_id=NULL, message=?, error_json=COALESCE(error_json, ?), updated_at=? WHERE id=? AND status='running' AND active_job_id=?",
+        message, job?.error_json ?? null, nowIso(), row.id, row.active_job_id);
+      repaired += Number(changed.changes ?? 0);
+      continue;
+    }
+    // 没有活动任务却一直 running：等待前镜是合法状态，其余超过 45 分钟就是僵尸。
+    if (/^等待前镜/u.test(String(row.message ?? ""))) continue;
+    if (now - Date.parse(row.updated_at) < 45 * 60_000) continue;
+    const changed = run(
+      "UPDATE episode_shot_pipelines SET status='attention', message=?, error_json=COALESCE(error_json, ?), updated_at=? WHERE id=? AND status='running' AND active_job_id IS NULL",
+      `检查点超过 45 分钟没有活动任务，收敛为待处理：${String(row.message ?? "").slice(0, 300)}`,
+      toJson({ code: "CHECKPOINT_STALLED", message: "检查点超过 45 分钟没有活动任务，自动接续" }), nowIso(), row.id);
+    repaired += Number(changed.changes ?? 0);
+  }
+  return repaired;
+}
 export function getEpisodePipeline(episodeId: string, summary = false) {
   const row = rowForEpisode(episodeId);
   if (!row) return null;

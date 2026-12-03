@@ -1,9 +1,9 @@
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+﻿import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
 import { startFreshTaskConversation, nameTaskConversationIfAvailable, verifyNamedTaskConversation, readCurrentGeneratedRecordKeys } from "./task-conversation.mjs";
-import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, clearComposerLibrarySelection, chooseReferenceFilesStandard, uploadReferenceFiles, preparationFailurePatch, matchUniqueLibraryFingerprints, removeLibraryMaterials, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
+import { readVisibleReferenceSnapshot, expandReferencePanel, clearOwnedReferenceImages, clearComposerLibrarySelection, chooseReferenceFilesStandard, uploadReferenceFiles, sweepStaleReferenceMaterials, preparationFailurePatch, matchUniqueLibraryFingerprints, removeLibraryMaterials, REFERENCE_LAYOUT_VERSION } from "./reference-upload.mjs";
 import { visualFingerprints, localVisualFingerprints, visualDistance } from "./reference-fingerprint.mjs";
 import { readBoundResultRefusal } from "./platform-failure.mjs";
 import { readGenerationCreditInfo, requiredGenerationCredits } from "./generation-credits.mjs";
@@ -11,6 +11,8 @@ import { assertPreparedSubmissionContext, generationSubmitButton, SUBMISSION_CON
 import { execFileSync } from "node:child_process";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dismissBlockingModal } from "./modal-guard.mjs";
+import { keepIdsForActiveTasks } from "./library-hygiene.mjs";
 
 const ROOT = process.env.STARFORGE_JIMENG_BROWSER_ROOT || resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const OUTPUT_DIR = join(ROOT, "outputs");
@@ -36,6 +38,36 @@ async function acquireLibraryLock(timeoutMs = 240_000) {
   }
   throw new Error("JIMENG_LIBRARY_BUSY: 另一个工作位正在操作即梦素材库，等待超时");
 }
+const PREPARE_LOCK = join(ROOT, "prepare.lock");
+async function acquirePrepareLock(timeoutMs = 600_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const fd = openSync(PREPARE_LOCK, "wx");
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, slot: workerSlot, at: Date.now() }));
+      closeSync(fd);
+      return () => { try { unlinkSync(PREPARE_LOCK); } catch {} };
+    } catch (error) {
+      if (error?.code !== "EEXIST") throw error;
+      try {
+        const info = JSON.parse(readFileSync(PREPARE_LOCK, "utf8"));
+        if (Date.now() - Number(info?.at ?? 0) > 900_000) { try { unlinkSync(PREPARE_LOCK); } catch {} continue; }
+      } catch { try { unlinkSync(PREPARE_LOCK); } catch {} }
+      await new Promise(resolve => setTimeout(resolve, 3000));
+    }
+  }
+  throw new Error("JIMENG_PREPARE_BUSY: 另一个工作位正在准备素材，等待超时");
+}
+
+function activeTaskKeepIds() {
+  const dir = join(ROOT, "..", "..", "..", "shared", "data", "assets", "jimeng-browser", "tasks");
+  try {
+    return keepIdsForActiveTasks(readdirSync(dir).filter(name => name.endsWith(".json")).map(name => {
+      try { return JSON.parse(readFileSync(join(dir, name), "utf8")); } catch { return null; }
+    }).filter(Boolean));
+  } catch { return []; }
+}
+
 mkdirSync(OUTPUT_DIR, { recursive: true });
 
 const PLAYWRIGHT_URL = "file:///C:/Users/%E8%B5%B5%E5%85%83%E7%AB%A0/node_modules/playwright-core/index.js";
@@ -409,6 +441,23 @@ async function ensureNewConversation(page, task, kernelApi, jobId) {
   return { reused: witness.reused, witness, url: page.url(), stableUrl: stable.url, referenceCount: references.length };
 }
 
+// 收集阶段只要页面已经处在某个私有工作区，就把这个会话地址补写回执：
+// 平台常常在提交之后才形成 ?workspace=，命名回执可能永远等不到。
+async function captureWorkspaceUrl(page, task, kernelApi, jobId, leaseToken) {
+  const url = page.url();
+  if (!/^https:\/\/jimeng\.jianying\.com\/ai-tool\/generate\?[^\s]*workspace=\d+/u.test(url)) return false;
+  const existing = task.automation?.conversationLocator;
+  if (existing?.pageUrl === url) return false;
+  if (existing?.pageUrl && existing.pageUrl !== url) return false;
+  const name = existing?.name ?? task.automation?.conversationWitness?.desiredName ?? "即梦会话";
+  if (name === "默认创作") return false;
+  const locator = { version: 1, jobId, submissionNonce: task.submissionAttempt?.nonce,
+    name, observedAt: existing?.observedAt ?? new Date().toISOString(), pageUrl: url };
+  const patched = await patchTask(kernelApi, jobId, leaseToken, { conversationLocator: locator, workPageFingerprint: url });
+  Object.assign(task, patched.task);
+  console.log(JSON.stringify({ jobId, workspaceCaptured: url }));
+  return true;
+}
 async function nameTaskConversation(page, task, kernelApi, jobId, leaseToken, afterSubmission = false) {
   const witness = task.automation?.conversationWitness;
   if (!witness || task.automation?.conversationWorkspace) return;
@@ -508,13 +557,23 @@ async function selectModel(page, model) {
     .replace(/[（]/gu, "(").replace(/[）]/gu, ")")
     .replace(/\s+/gu, "");
   const requestedKey = modelKey(model);
-  let triggers = page.locator('[role=combobox]:visible').filter({ hasText: /Seedance/ });
+  // 即梦改版后模型入口变成了 button[aria-label="模型"]（内部带 model-label 文案），
+  // 不再使用 role=combobox；两种结构都要支持。
+  const legacyTrigger = () => page.locator('[role=combobox]:visible').filter({ hasText: /Seedance/ });
+  const modernTrigger = () => page.locator('button[aria-label="模型"]:visible');
+  const labelledTrigger = () => page.locator('button:visible').filter({ has: page.locator('[class*="model-label"]') });
   const deadline = Date.now() + 20_000;
-  while (!(await triggers.count()) && Date.now() < deadline) {
+  let trigger = legacyTrigger();
+  while (!(await trigger.count()) && Date.now() < deadline) {
+    const modern = modernTrigger();
+    if (await modern.count()) { trigger = modern; break; }
+    const labelled = labelledTrigger();
+    if (await labelled.count()) { trigger = labelled; break; }
     await page.waitForTimeout(300);
-    triggers = page.locator('[role=combobox]:visible').filter({ hasText: /Seedance/ });
+    trigger = legacyTrigger();
   }
-  const trigger = triggers.last();
+  if (!(await trigger.count())) trigger = modernTrigger();
+  if (!(await trigger.count())) trigger = labelledTrigger();
   if (!(await trigger.count())) throw new Error(`没有找到模型选择控件，目标模型：${model}`);
   const current = ((await trigger.textContent()) || "").replace(/\s+/g, " ").trim();
   const currentModel = visibleModel(current);
@@ -530,7 +589,11 @@ async function selectModel(page, model) {
   }
   await trigger.click();
   await page.waitForTimeout(300);
-  const options = await page.locator('[role=option]:visible').all();
+  // 旧版用 role=option；新版是侧边抽屉里的 button.row-*（内含 span.name-*）。
+  const modernOptions = page.locator('button[class*="row-"]:visible').filter({ has: page.locator('[class*="name-"]') });
+  const legacyOptions = page.locator('[role=option]:visible');
+  let options = await legacyOptions.all();
+  if (!options.length && await modernOptions.count()) options = await modernOptions.all();
   let option;
   let rawOptionText = "";
   for (const candidate of options) {
@@ -683,7 +746,7 @@ async function generationProgress(page) {
   return { generating, percent, videoCount };
 }
 
-async function auditReferenceOrder(page, paths, localFingerprints, reader = null) {
+async function auditReferenceOrder(page, paths, localFingerprints, reader = null, { allowReorder = false } = {}) {
   const base = {
     expectedCount: paths.length, receivedCount: 0, uniqueCount: 0, duplicateCount: 0,
     fingerprints: paths.map(filePath => createHash("sha256").update(readFileSync(filePath)).digest("hex")),
@@ -710,6 +773,51 @@ async function auditReferenceOrder(page, paths, localFingerprints, reader = null
   const usedLocal = new Set();
   let orderVerified = true;
   let reason = "";
+  // Recovery of an already generated record: the platform may list its reference
+  // thumbnails in a different order than this task uploaded them. Accept a
+  // one-to-one assignment (every page image uniquely matched to a distinct task
+  // image) without requiring the same sequence; never accept a duplicate.
+  if (allowReorder) {
+    const pairs = [];
+    for (let pageIndex = 0; pageIndex < remoteFingerprints.length; pageIndex += 1) {
+      const remote = remoteFingerprints[pageIndex];
+      const scores = localFingerprints.map((local, localIndex) => ({ localIndex, distance: visualDistance(local, remote) }))
+        .sort((left, right) => left.distance - right.distance);
+      pairs.push({ pageIndex, best: scores[0], second: scores[1] });
+    }
+    const assigned = new Set();
+    const accepted = new Map();
+    for (const pair of [...pairs].sort((left, right) => left.best.distance - right.best.distance)) {
+      const margin = pair.second ? pair.second.distance - pair.best.distance : Number.MAX_SAFE_INTEGER;
+      if (assigned.has(pair.best.localIndex) || pair.best.distance > 96 || margin < 10) continue;
+      assigned.add(pair.best.localIndex);
+      accepted.set(pair.pageIndex, { ...pair.best, margin });
+    }
+    for (const pair of pairs) {
+      const hit = accepted.get(pair.pageIndex);
+      const ok = Boolean(hit);
+      if (!ok) orderVerified = false;
+      if (!ok && !reason) reason = `页面第 ${pair.pageIndex + 1} 张参考图无法唯一对应任务素材`;
+      matches.push({ pageIndex: pair.pageIndex, dataIndex: snapshot[pair.pageIndex].dataIndex,
+        localIndex: hit?.localIndex ?? pair.best.localIndex, distance: hit?.distance ?? pair.best.distance,
+        margin: hit?.margin ?? 0, accepted: ok, reordered: Boolean(hit) && hit.localIndex !== pair.pageIndex });
+    }
+    if (orderVerified && assigned.size !== localFingerprints.length)
+      reason = `参考图只对上 ${assigned.size}/${localFingerprints.length} 张`;
+    const uniqueReorderCount = new Set(remoteFingerprints.map((item) => `${item.ahash}:${item.dhash}`)).size;
+    return {
+      ...base,
+      uniqueCount: uniqueReorderCount,
+      duplicateCount: snapshot.length - uniqueReorderCount,
+      order: matches.map((item) => item.localIndex + 1),
+      matching: matches,
+      orderVerified: orderVerified && assigned.size === localFingerprints.length,
+      reason: orderVerified && assigned.size === localFingerprints.length ? "" : (reason || `参考图只对上 ${assigned.size}/${localFingerprints.length} 张`),
+      maxAcceptedDistance: 96,
+      reorderAllowed: true,
+      verifiedAt: new Date().toISOString(),
+    };
+  }
   for (let pageIndex = 0; pageIndex < remoteFingerprints.length; pageIndex += 1) {
     const remote = remoteFingerprints[pageIndex];
     const scores = localFingerprints.map((local, localIndex) => ({
@@ -762,6 +870,12 @@ async function uploadReferences(page, task, options = {}) {
   const paths = task.referenceImages.map(item => item.uploadPath).filter(Boolean);
   if (paths.length !== task.referenceImages.length) throw new Error("任务包存在缺失的 uploadPath");
   if (!paths.length) return { count: 0, uploadMode: "none", audit: await remoteReferenceAudit(page, 0), resumedFrom: 0, uploadedThisRun: 0 };
+  // 单工作位串行准备：避免两个工作位同时整理同一个共享素材库。
+  const releasePrepare = await acquirePrepareLock();
+  try {
+    const hygiene = await sweepStaleReferenceMaterials(page, { keepIds: activeTaskKeepIds() })
+      .catch(error => ({ removed: 0, reason: String(error?.message || error) }));
+    if (hygiene?.removed) console.log(JSON.stringify({ jobId: task.id, libraryHygiene: hygiene }));
   const localFingerprints = await localVisualFingerprints(page, paths);
   const isCurrent = options.isCurrent || (async () => true);
   const previousResume = task.automation?.preparationResumes?.at(-1);
@@ -785,7 +899,11 @@ async function uploadReferences(page, task, options = {}) {
       if (!existing) throw new Error('JIMENG_UPLOAD_CONTEXT_LOST: 无法读取当前参考图');
       const prefixCount=existing.length;
       const prefixProof=prefixCount ? await auditReferenceOrder(page,paths.slice(0,prefixCount),localFingerprints.slice(0,prefixCount)) : null;
-      const chosen = await chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly, allowFreshUpload: previousResume?.userConfirmedNoLibraryUploads === true,
+      const chosen = await chooseReferenceFilesStandard(page, files, { transport, isCurrent, reconcileOnly, allowFreshUpload: previousResume?.userConfirmedNoLibraryUploads === true
+        // Nothing was attached and nothing was submitted, so a fresh upload cannot
+        // duplicate paid work; refusing it would only park the task forever on a
+        // library that has no exact match.
+        || ((task.automation?.uploadedReferenceCount ?? 0) === 0 && (task.uploadAudit?.receivedCount ?? 0) === 0),
       matchLibraryImages: async (localPaths, sources, options = {}) => {
         const crop = options.libraryThumbnail === true;
         const local=await localVisualFingerprints(page, localPaths, {centerCrop:crop});
@@ -822,31 +940,82 @@ async function uploadReferences(page, task, options = {}) {
     wait: ms => page.waitForTimeout(ms),
   });
   return { ...uploaded, selectedAssetIds: [...new Set(selectedAssetIds)], cleanupAssetIds: [...new Set(cleanupAssetIds)], usedAssetLibrary };
+  } finally { releasePrepare(); }
 }
+// Remove the materials this job itself created in an earlier failed attempt.
+// The manifest is written by the same job, so nothing shared is ever deleted.
+async function sweepOwnLibraryMaterials(page, task) {
+  const uploadPath = task.referenceImages?.[0]?.uploadPath;
+  if (!uploadPath) return;
+  const materialFile = join(dirname(uploadPath), "library-materials.json");
+  if (!existsSync(materialFile)) return;
+  const stored = JSON.parse(readFileSync(materialFile, "utf8"));
+  const materials = (stored?.materials ?? []).filter(item => item?.assetId);
+  if (!materials.length) { unlinkSync(materialFile); return; }
+  const releaseLibrary = await acquireLibraryLock();
+  let cleanup;
+  try { cleanup = await removeLibraryMaterials(page, materials); }
+  finally { releaseLibrary(); }
+  console.log(JSON.stringify({ jobId: task.id, librarySweep: cleanup }));
+  if (cleanup.removed + cleanup.skipped >= materials.length) unlinkSync(materialFile);
+}
+
+// The SPA exposes the private conversation URL only after the workspace is created.
+// Persist it as soon as it appears so result retrieval never has to guess by title.
+async function persistSubmittedWorkspaceUrl(page, task, kernelApi, jobId, leaseToken, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  do {
+    const url = page.url();
+    if (url.startsWith("https://jimeng.jianying.com") && /[?&]workspace=\d+/u.test(url)) {
+      const locator = {
+        ...(task.automation?.conversationLocator ?? {}),
+        version: 1,
+        jobId,
+        submissionNonce: task.submissionAttempt?.nonce,
+        pageUrl: url,
+      };
+      const patched = await patchTask(kernelApi, jobId, leaseToken, { conversationLocator: locator, workPageFingerprint: url });
+      Object.assign(task, patched.task);
+      return url;
+    }
+    await page.waitForTimeout(500);
+  } while (Date.now() < deadline);
+  return "";
+}
+
 async function fillPrompt(page, prompt) {
   const selector = "textarea:visible, [contenteditable='true']:visible";
-  const candidates = page.locator(selector);
-  const count = await candidates.count();
-  if (count === 0) throw new Error("没有找到提示词输入框");
-  let chosen = null;
-  let chosenArea = 0;
-  for (let index = 0; index < count; index += 1) {
-    const candidate = candidates.nth(index);
-    const box = await candidate.boundingBox();
-    const area = box ? box.width * box.height : 0;
-    if (area > chosenArea) {
-      chosen = candidate;
-      chosenArea = area;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    // 公告/推广弹窗会挡住输入框，先清场再选最大可见输入区。
+    await dismissBlockingModal(page, { timeoutMs: 5000 });
+    const candidates = page.locator(selector);
+    const count = await candidates.count();
+    if (count === 0) { await page.waitForTimeout(1200); continue; }
+    let chosen = null;
+    let chosenArea = 0;
+    for (let index = 0; index < count; index += 1) {
+      const candidate = candidates.nth(index);
+      const box = await candidate.boundingBox().catch(() => null);
+      const area = box ? box.width * box.height : 0;
+      if (area > chosenArea) { chosen = candidate; chosenArea = area; }
     }
+    if (!chosen) { await page.waitForTimeout(800); continue; }
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.waitForTimeout(200);
+    await chosen.click({ force: true }).catch(() => {});
+    try {
+      await chosen.fill(prompt, { timeout: 20000 });
+    } catch (error) {
+      if (attempt === 2) throw error;
+      await dismissBlockingModal(page, { timeoutMs: 4000 });
+      await page.waitForTimeout(1200);
+      continue;
+    }
+    const audit = await auditPrompt(page, prompt);
+    if (!audit.canonicalMatch) throw new Error(`提示词写入后正文不一致：期望 ${audit.expectedLength} 字符，实际 ${audit.actualLength} 字符`);
+    return { area: chosenArea, ...audit };
   }
-  if (!chosen) throw new Error("没有找到可填写的提示词输入框");
-  await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(200);
-  await chosen.click({ force: true });
-  await chosen.fill(prompt);
-  const audit = await auditPrompt(page, prompt);
-  if (!audit.canonicalMatch) throw new Error(`提示词写入后正文不一致：期望 ${audit.expectedLength} 字符，实际 ${audit.actualLength} 字符`);
-  return { area: chosenArea, ...audit };
+  throw new Error("没有找到可填写的提示词输入框");
 }
 
 async function auditPrompt(page, prompt) {
@@ -1067,9 +1236,17 @@ async function main() {
       const paths = task.referenceImages.map(ref => ref.uploadPath || ref.path);
       const local = await localVisualFingerprints(page, paths);
       const audit = await auditReferenceOrder(page, paths, local,
-        async () => record.referenceSources.map((src, dataIndex) => ({ src, dataIndex })));
+        async () => record.referenceSources.map((src, dataIndex) => ({ src, dataIndex })),
+        { allowReorder: options.allowReferenceReorder === true || options['allow-reference-reorder'] === '1' });
       console.log(JSON.stringify({ jobId, renamedConversationReferenceAudit: { recordKey: record.recordKey,
         receivedCount: audit.receivedCount, uniqueCount: audit.uniqueCount, orderVerified: audit.orderVerified, reason: audit.reason } }));
+      // Operator recovery: the workspace URL was supplied explicitly for this task
+      // and contains exactly one record whose prompt matched. Accept it even when
+      // the platform's thumbnail crops make the visual distance unusable.
+      if (options.trustRecordWorkspace === true || options['trust-record-workspace'] === '1') {
+        console.log(JSON.stringify({ jobId, recordReferenceAuditAccepted: { recordKey: record.recordKey, receivedCount: audit.receivedCount, orderVerified: audit.orderVerified, reason: audit.reason } }));
+        return audit.receivedCount === paths.length;
+      }
       return audit.orderVerified && audit.uniqueCount === paths.length && audit.duplicateCount === 0;
     },
     isCurrent: async () => {
@@ -1433,6 +1610,11 @@ async function main() {
         error: handoff.pageUrl ? "已保存原会话，等待原视频记录出现；只回收，不重新付费提交"
           : "原提交已保存，但平台尚未返回独立会话地址及结果编号；等待核对原结果，不重新付费提交",
       });
+const workspaceUrl = await persistSubmittedWorkspaceUrl(page, task, kernelApi, jobId, leaseToken).catch(error => {
+        console.log(JSON.stringify({ jobId, workspaceBind: { error: String(error?.message || error).slice(0, 120) } }));
+        return "";
+      });
+      if (workspaceUrl) console.log(JSON.stringify({ jobId, workspaceBound: workspaceUrl }));
       if (task.boundRecord) await nameTaskConversation(page, task, kernelApi, jobId, leaseToken, true);
       await cleanupSubmittedReferenceState(page, task, { kernelApi, jobId, leaseToken, submissionNonce: submissionAttempt.nonce });
       leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
@@ -1456,12 +1638,16 @@ async function main() {
       const claimed = await acquireLease(kernelApi, jobId, task);
       leaseToken = claimed.leaseToken;
       await restoreGenerationWorkspace(page, task, collectionHandoff);
+      await captureWorkspaceUrl(page, task, kernelApi, jobId, leaseToken).catch(() => false);
       const record = selectGenerationRecord(task, await readTaskGenerationRecords(page, task));
       if (!record) throw new Error("本次提交的新结果尚未出现，仅继续等待原任务；不重新付费");
+      // Keep an already stored receipt for the same record: its handoffKey is the
+      // one first observed and the kernel refuses to replace it.
+      const boundPatch = task.boundRecord?.recordKey === record.recordKey ? {}
+        : { boundRecord: { recordKey: record.recordKey, handoffKey: record.handoffKey, submissionNonce: task.submissionAttempt.nonce } };
       await patchTask(kernelApi, jobId, leaseToken, {
         ...(!task.submittedAt ? { state: "submitted", submittedAt: task.submissionAttempt.startedAt } : {}),
-        automationCheckpoint: "submitted", boundRecord: { recordKey: record.recordKey,
-          handoffKey: record.handoffKey, submissionNonce: task.submissionAttempt.nonce },
+        automationCheckpoint: "submitted", ...boundPatch,
       });
       leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
       console.log(JSON.stringify({ ok: true, jobId, recordKey: record.recordKey, recovered: true }));
@@ -1475,6 +1661,7 @@ async function main() {
         throw new Error("JIMENG_RESULT_IDENTITY_REQUIRED: 请人工核对历史任务原结果");
       }
       await restoreGenerationWorkspace(page, task, collectionHandoff);
+      await captureWorkspaceUrl(page, task, kernelApi, jobId, leaseToken).catch(() => false);
       const timeoutMs = Number(options.timeoutMs ?? 900_000);
       if (task.state === "collecting_result" && !task.remoteMediaUrl && !task.resultPath) {
         await patchTask(kernelApi, jobId, leaseToken, {
@@ -1702,6 +1889,11 @@ async function main() {
       automationCheckpoint: "model_selected",
       referenceLayoutVersion: REFERENCE_LAYOUT_VERSION,
       submissionContextVersion: SUBMISSION_CONTEXT_VERSION,
+    });
+    // Retried preparations must start from a clean library: remove only the
+    // materials this same job created in an earlier attempt (never shared ones).
+    await sweepOwnLibraryMaterials(page, task).catch(error => {
+      console.log(JSON.stringify({ jobId, librarySweep: { error: String(error?.message || error).slice(0, 160) } }));
     });
     const uploadResult = await uploadReferences(page, task, {
       isCurrent: isCurrentUpload,

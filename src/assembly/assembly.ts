@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+﻿import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
@@ -19,6 +19,26 @@ import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
 import { defaultBgmVolumeDb } from "./bgm-preferences.ts";
 
+/**
+ * 剧集默认倍速变更后，把"整集都还是旧默认值"的总装同步到新倍速。
+ * 只同步所有片段倍速都等于旧默认值（说明没人手工改过）的总装；混合倍速的一律不动。
+ */
+export function applyDramaDefaultSpeed(dramaId: string, from: number, to: number): string[] {
+  if (!Number.isFinite(from) || !Number.isFinite(to) || Math.abs(from - to) < 1e-6) return [];
+  const rows = all<{ id: string }>(
+    "SELECT a.id FROM assemblies a JOIN episodes e ON e.id = a.episode_id WHERE e.drama_id = ?", dramaId);
+  const updated: string[] = [];
+  for (const row of rows) {
+    const assembly = getAssembly(row.id);
+    if (!assembly?.clips.length) continue;
+    const untouched = assembly.clips.every(clip => Math.abs(Number(clip.speed ?? 1) - from) < 1e-6);
+    if (!untouched) continue;
+    const clips = assembly.clips.map(clip => ({ ...clip, speed: to }));
+    const result = saveAssemblySnapshot(row.id, { clips, historyReason: `剧集默认倍速 ${from}× → ${to}×` });
+    if (result.ok) updated.push(row.id);
+  }
+  return updated;
+}
 export type AssemblyStatus = "draft" | "ready" | "rendering" | "rendered" | "failed";
 export type AssemblyRenderStatus = "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
 export type AssemblyTransition = { type: "hard-cut" | "fade"; durationMs: number };

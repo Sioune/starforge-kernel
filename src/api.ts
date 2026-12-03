@@ -1,4 +1,4 @@
-import { Hono, type Context } from "hono";
+﻿import { Hono, type Context } from "hono";
 import { manualAssetRefConflict } from "./assets/asset-coverage-basis.ts";
 import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./engine/job-business-owner.ts";
 import { jimengPreparationIssue, installJimengKeyframeEligibility } from "./engine/jimeng-input-eligibility.ts";
@@ -93,7 +93,7 @@ import {
 import {
   assemblyRenderDownloadName, autoTrimAssembly, createAssemblyFromEpisode, getAssembly, getAssemblyRender, listAssemblies,
   listAssemblyCandidates, listAssemblyRenderFeed, listAssemblyRenders, prioritizeQueuedAssemblyRender, queueAssemblyRender,
-  deleteAssemblyClip, removeAssemblyClipRange, resyncAssembly, runQc, saveAssembly, splitAssemblyClip, undoAssemblyEdit, type AssemblyClip,
+  applyDramaDefaultSpeed, deleteAssemblyClip, removeAssemblyClipRange, resyncAssembly, runQc, saveAssembly, splitAssemblyClip, undoAssemblyEdit, type AssemblyClip,
 } from "./assembly/assembly.ts";
 import {
   assemblySubtitleDownloadName, assemblySubtitleFile, generateAssemblySubtitles, getAssemblySubtitleTrack,
@@ -197,7 +197,7 @@ import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
   episodePlanningRunId, recordEpisodePlanningCompletion,
-  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resolveDirectorWarnings, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
@@ -657,9 +657,16 @@ api.patch("/dramas/:id", async (c) => {
   if (body.aspectRatio && !ALLOWED_ASPECTS.includes(body.aspectRatio)) {
     return fail(c as never, 400, "INVALID_ASPECT", `画面比例只能是 ${ALLOWED_ASPECTS.join(" / ")}`);
   }
-  const updated = updateDrama(c.req.param("id"), body.enginePreferences ? { ...body, enginePreferences: normalizeAutomationPreferences(body.enginePreferences) } : body);
+  const dramaId = c.req.param("id");
+  const before = getDrama(dramaId)?.productionContract.pacing.defaultAssemblySpeed;
+  const updated = updateDrama(dramaId, body.enginePreferences ? { ...body, enginePreferences: normalizeAutomationPreferences(body.enginePreferences) } : body);
   if (!updated) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
-  return c.json({ ok: true, drama: updated });
+  const after = updated.productionContract.pacing.defaultAssemblySpeed;
+  // 剧集默认倍速改了就同步"还没被手工改过速度"的总装，避免老剧集仍按旧倍速出片。
+  const syncedAssemblies = Number.isFinite(before) && Number.isFinite(after) && before !== after
+    ? applyDramaDefaultSpeed(dramaId, Number(before), Number(after))
+    : [];
+  return c.json({ ok: true, drama: updated, syncedAssemblies });
 });
 
 api.patch("/dramas/:id/automation-mode", async (c) => {
@@ -1037,6 +1044,21 @@ api.post("/episodes/:id/pipeline/shots/:shotId/resume", async (c) => {
   }
 });
 
+/** 人工确认导演返工完成：清掉 DIRECTOR_REPAIR_INCOMPLETE，让流水线回到总装 QC。 */
+api.post("/episodes/:id/pipeline/director-warnings/resolve", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { shotCodes?: unknown; runId?: unknown };
+  const shotCodes = Array.isArray(body.shotCodes)
+    ? body.shotCodes.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
+    : [];
+  try {
+    return c.json({ ok: true, pipeline: resolveDirectorWarnings(c.req.param("id"), shotCodes,
+      typeof body.runId === "string" ? body.runId : undefined) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, ["PIPELINE_NOT_FOUND"].includes(coded.code ?? "") ? 404 : 409,
+      coded.code ?? "DIRECTOR_REPAIR_RESOLVE_FAILED", coded.message || String(error));
+  }
+});
 api.post("/episodes/:id/pipeline/director-advice/:adviceId/resolve", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
@@ -4426,6 +4448,51 @@ api.post("/browser-automation/jimeng/tasks/:id/resolve-manual", async (c) => {
   return c.json({ ok: true, task: completedTask, job: completedJob.job, asset: selectedVideo, pipeline, duplicate: false });
 });
 
+/**
+ * 恢复扫描：把一次已付费提交的私有会话地址写回任务回执，让回收器按该会话
+ * 找回原视频。只允许"已提交、未取回"的任务；不改提交身份、不会触发新生成。
+ */
+api.post("/browser-automation/jimeng/tasks/:id/recover-workspace", async (c) => {
+  const task = getJimengBrowserTask(c.req.param("id"));
+  if (!task) return fail(c as never, 404, "JIMENG_TASK_NOT_FOUND", "即梦网页任务不存在");
+  if (!task.submissionAttempt) return fail(c as never, 409, "JIMENG_RESULT_IDENTITY_REQUIRED", "任务没有原提交身份，不能按会话恢复");
+  if (task.state === "completed") return fail(c as never, 409, "JIMENG_RECOVERY_ALREADY_DONE", "任务已完成，无需恢复");
+  if (isJimengLeaseActive(task)) return fail(c as never, 423, "JIMENG_TASK_LOCKED", "该任务正由网页自动化接管，请等待释放后再恢复");
+  const body = (await c.req.json().catch(() => ({}))) as { pageUrl?: string; recordKey?: string; by?: string };
+  let url: URL | null = null;
+  try { url = new URL(String(body.pageUrl ?? "")); } catch { url = null; }
+  if (!url || url.origin !== "https://jimeng.jianying.com" || !url.searchParams.get("workspace")
+    || url.searchParams.get("workspace") === "0") {
+    return fail(c as never, 400, "JIMENG_RECOVERY_WORKSPACE_INVALID", "恢复会话地址必须是即梦的独立工作区地址");
+  }
+  const recordKey = String(body.recordKey ?? "");
+  if (recordKey && !/^[a-f0-9][a-f0-9-]{7,80}$/iu.test(recordKey))
+    return fail(c as never, 400, "JIMENG_RECOVERY_RECORD_INVALID", "恢复记录号格式不正确");
+  if (task.boundRecord && recordKey && task.boundRecord.recordKey !== recordKey)
+    return fail(c as never, 409, "JIMENG_RESULT_ALREADY_BOUND", "任务已绑定其它结果，不能改绑");
+  const now = new Date().toISOString();
+  const previous = task.automation?.conversationLocator;
+  const observedAt = previous?.observedAt && Date.parse(previous.observedAt) >= Date.parse(task.submissionAttempt.startedAt)
+    ? previous.observedAt : now;
+  const locator = {
+    version: 1 as const,
+    jobId: task.id,
+    submissionNonce: task.submissionAttempt.nonce,
+    name: previous?.name ?? "未命名对话",
+    observedAt,
+    pageUrl: url.href,
+  };
+  const boundRecord = task.boundRecord ?? (recordKey
+    ? { recordKey, handoffKey: recordKey, submissionNonce: task.submissionAttempt.nonce }
+    : undefined);
+  const updated = updateJimengBrowserTask(task.id, {
+    automationCheckpoint: "result_watch_installed",
+    ...(boundRecord ? { boundRecord } : {}),
+    conversationLocator: locator,
+    workPageFingerprint: url.href,
+  }, { recoveryPageUrl: url.href });
+  return c.json({ ok: true, task: updated });
+});
 api.patch("/browser-automation/jimeng/tasks/:id", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     state?: JimengBrowserTaskState;

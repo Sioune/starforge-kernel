@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -80,13 +80,18 @@ async function probe(fixture: unknown, name: string, timeoutMs = 3000) {
 test("实际子进程只发送 initialize/initialized/thread-read，不恢复或开始任何模型任务", async () => {
   const result = await probe({ result: response("failed") }, "failure");
   assert.equal(result.result?.status, "failed");
-  assert.deepEqual(result.methods, ["initialize", "initialized", "thread/read"]);
+  // 新协议会继续用 thread/turns/list、thread/items/list 分页读取；只能读，不能恢复/开始任务。
+  assert.deepEqual(result.methods.slice(0, 3), ["initialize", "initialized", "thread/read"]);
+  for (const method of result.methods) assert.match(method, /^(initialize|initialized|thread\/(read|turns\/list|items\/list))$/u,
+    `不允许的 RPC：${method}`);
 });
 
 test("读线程超时、RPC 错误及错线程均保持未知；不冒充终态，不续跑", async () => {
   for (const [name, fixture] of [["timeout", { hang: true }], ["rpc-error", { error: { message: "unavailable" } }],
     ["wrong", { result: { thread: { id: "other", turns: [] } } }]] as const) {
     const { result, methods } = await probe(fixture, name, name === "timeout" ? 500 : 3000);
-    assert.equal(result, null); assert.deepEqual(methods, ["initialize", "initialized", "thread/read"]);
+    assert.equal(result, null);
+    for (const method of methods) assert.match(method, /^(initialize|initialized|thread\/(read|turns\/list|items\/list))$/u,
+      `不允许的 RPC：${method}`);
   }
 });

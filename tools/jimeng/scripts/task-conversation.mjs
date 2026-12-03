@@ -1,3 +1,4 @@
+import { clickThroughModal } from "./modal-guard.mjs";
 const normalize = value => String(value ?? '').replace(/\s+/gu, ' ').trim();
 const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const rows = page => page.locator('[class*="workspace-row-"]:visible');
@@ -75,7 +76,7 @@ export async function startFreshTaskConversation(page, task, { isCurrent = async
   const createCount = await create.count();
   if (createCount !== 1) throw new Error(`JIMENG_CREATE_ENTRY_UNCERTAIN: 创作按钮匹配 ${createCount} 个，未唯一定位截图确认的创作入口`);
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-  await create.click({ timeout: 8000, noWaitAfter: true });
+  await clickThroughModal(page, create.first(), { timeoutMs: 8000, label: "创作" });
   await page.locator("[contenteditable='true']:visible").last().waitFor({ state: 'visible', timeout: 20000 });
   // Blank creation pages may not materialize a sidebar conversation until the
   // first submission. Never rename the pinned shared default in that case.

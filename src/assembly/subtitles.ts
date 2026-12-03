@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+﻿import { createHash } from "node:crypto";
 import { basename, dirname, extname, join } from "node:path";
 import { existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
@@ -17,6 +17,7 @@ import { ASSEMBLY_VIDEO_POLICY, losslessVideoArgs, sourcePreservingCanvas, sourc
 import { subtitleCanvasScale } from "./subtitle-layout.ts";
 import { ANCIENT_CHARACTER_THEMES, ancientCharacterCard, ancientCharacterPhase, isAncientCharacterStyle } from "../shared/character-label-style.ts";
 import { mergeCharacterLabelCues } from "../shared/character-label-cues.ts";
+import { segmentSubtitleCues, stripTrailingPunctuation } from "./subtitle-segmentation.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
@@ -206,7 +207,7 @@ function shotCharacterNames(shot: { id: string; focusCharacters?: string[]; spec
   return [...names];
 }
 
-function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
+function buildStructuredCues(row: AssemblyRow, segmentOptions?: { maxChars?: number; singleCueExtra?: number }): AssemblySubtitleCue[] {
   const edl = fromJson<AssemblyEdl>(row.edl_json, { version: 1, clips: [] });
   const cues: AssemblySubtitleCue[] = [];
   let cursorMs = 0;
@@ -268,7 +269,8 @@ function buildStructuredCues(row: AssemblyRow): AssemblySubtitleCue[] {
     previousDurationMs = durationMs;
   });
 
-  return cues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+  // 自动生成时统一做断句/长度/时间轴处理：过长的对白或旁白拆成多段，人物名片不动。
+  return segmentSubtitleCues(cues.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs), segmentOptions);
 }
 
 function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
@@ -296,8 +298,34 @@ function normalizeCues(input: AssemblySubtitleCue[]): AssemblySubtitleCue[] {
         : {}),
     }))
     .filter((cue) => (cue.text || (cue.kind === "character" && cue.speaker)) && Number.isFinite(cue.startMs) && Number.isFinite(cue.endMs) && cue.endMs >= cue.startMs + 100)
-    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    .sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)
+    .reduce<AssemblySubtitleCue[]>((result, cue) => {
+      // 同屏两条字幕是硬错误，但"首尾相接"是合法的（上一句结束=下一句开始）。
+      if (cue.kind === "character") { result.push(cue); return result; }
+      const previous = result[result.length - 1];
+      if (!previous || previous.kind === "character" || cue.startMs >= previous.endMs) {
+        result.push(cue);
+        return result;
+      }
+      const shortened = cue.startMs - SUBTITLE_GAP_MS;
+      if (shortened - previous.startMs >= SUBTITLE_MIN_MS) {
+        // 优先收短上一条（下一条往往已对到语音起点）。
+        previous.endMs = shortened;
+        result.push(cue);
+        return result;
+      }
+      // 上一条无法再收短时，把当前条整体后移，保持各自时长。
+      const duration = Math.max(SUBTITLE_MIN_MS, cue.endMs - cue.startMs);
+      const start = previous.endMs + SUBTITLE_GAP_MS;
+      result.push({ ...cue, startMs: start, endMs: start + duration });
+      return result;
+    }, []);
 }
+
+/** 相邻字幕之间至少留出的间隔（毫秒），避免同屏叠两条。 */
+const SUBTITLE_GAP_MS = 40;
+/** 单条字幕允许被收短到的最小时长（毫秒）。 */
+const SUBTITLE_MIN_MS = 500;
 
 function wrapSubtitle(text: string, maxChars: number, keepAll = false): string {
   const compact = text.replace(/\s+/g, " ").trim();
@@ -309,6 +337,15 @@ function wrapSubtitle(text: string, maxChars: number, keepAll = false): string {
     let cut = -1;
     for (let index = window.length - 1; index >= Math.floor(maxChars * 0.58); index -= 1) {
       if (/[，。！？；：、,.!?;:\s]/u.test(window[index])) { cut = index + 1; break; }
+    }
+    // 没有标点可断时，按"两行尽量均衡"来断，别把第二行切成 1~2 个字
+    // （例如「…这里是垃 / 圾场」），只要两行都至少有 3 个字。
+    if (cut < 1) {
+      const balanced = Math.ceil(rest.length / 2);
+      const maxCut = Math.min(maxChars, rest.length - 3);
+      cut = rest.length <= maxChars + 3 && rest.length - maxChars < 3
+        ? Math.max(3, Math.min(maxCut, balanced))
+        : maxChars;
     }
     if (cut < 1) cut = maxChars;
     lines.push(rest.slice(0, cut).trim());
@@ -440,14 +477,21 @@ function ancientCharacterDialogues(cue: AssemblySubtitleCue, width: number, heig
   return output;
 }
 
+/** 每行最多能放几个字：画布宽度、左右留白、描边和字号共同决定。 */
+export function subtitleLineLimit(style: AssemblySubtitleStyle, canvasWidth?: number): number {
+  return style.fitToCanvas !== false && canvasWidth
+    ? Math.max(6, Math.min(style.maxCharsPerLine, Math.floor((canvasWidth - 96 - 2 * (style.outlineWidth + 1)) / style.fontSize)))
+    : style.maxCharsPerLine;
+}
+
 function subtitleText(cue: AssemblySubtitleCue, style: AssemblySubtitleStyle, canvasWidth?: number): string {
   const prefix = style.showSpeaker && cue.kind === "dialogue" && cue.speaker ? `${cue.speaker}：` : "";
   // A full-width glyph may occupy the font size. Reserve both ASS margins,
   // outline and shadow; the user's line count is an upper bound, not permission to clip.
-  const limit = style.fitToCanvas && canvasWidth
-    ? Math.max(1, Math.min(style.maxCharsPerLine, Math.floor((canvasWidth - 96 - 2 * (style.outlineWidth + 1)) / style.fontSize)))
-    : style.maxCharsPerLine;
-  return wrapSubtitle(`${prefix}${cue.text}`, limit, style.fitToCanvas === true);
+    const limit = subtitleLineLimit(style, canvasWidth);
+  // 每条字幕结尾不显示标点（手动/历史字幕也一并遵守）。
+  const body = cue.kind === "character" ? cue.text : stripTrailingPunctuation(cue.text);
+  return wrapSubtitle(`${prefix}${body}`, limit, style.fitToCanvas === true);
 }
 
 function writeSidecars(row: SubtitleRow, assembly: AssemblyRow, cues: AssemblySubtitleCue[], style: AssemblySubtitleStyle, attemptId?: string): { srtPath: string; assPath: string } {
@@ -737,10 +781,12 @@ export function generateAssemblySubtitles(assemblyId: string, renderId?: string,
   const existing = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE assembly_id=?", assemblyId);
   if (existing?.status === "running" || existing?.status === "queued" || existing?.status === "paused" || existing?.status === "cancelled")
     return {ok:false as const,error:"字幕任务正在执行或已暂停；保留原任务和字幕"};
-  const cues = preserveExisting && existing ? fromJson<AssemblySubtitleCue[]>(existing.cues_json, []) : buildStructuredCues(assembly);
   const id = existing?.id ?? newId("str");
   const now = nowIso();
   const style = existing ? { ...normalizeStyle(fromJson<Partial<AssemblySubtitleStyle>>(existing.style_json, {}), assembly.canvas_height), fitToCanvas: true } : defaultSubtitleStyle(assembly.canvas_height);
+  const cues = preserveExisting && existing
+    ? fromJson<AssemblySubtitleCue[]>(existing.cues_json, [])
+    : buildStructuredCues(assembly);
   if (existing) {
     run(
       `UPDATE assembly_subtitle_tracks
@@ -930,7 +976,7 @@ async function packageUploadedBody(row: SubtitleRow,assembly: AssemblyRow,upload
   const result=await renderUpscaledFinal({uploadPath:upload.path,featureAudioPath:feature?.path ?? upload.path,
     soundtrackEdit:soundtrack?{sourcePath:soundtrack.source!.path,bgm:soundtrack.bgm.enabled
       ?{path:soundtrack.bgm.path!,volumeDb:soundtrack.bgm.volumeDb,ducking:soundtrack.bgm.ducking}:null}:undefined,
-    lead:merge.lead,tail:merge.tail,outputPath,onOutput});
+    lead:merge.lead,tail:merge.tail,outputPath,onOutput,audioCodec:"aac"});
   outputDurationMs=result.durationMs;
   if(!existsSync(outputPath) || statSync(outputPath).size<1024)throw new Error("正式成片输出为空");
   const metadata=JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
@@ -938,7 +984,7 @@ async function packageUploadedBody(row: SubtitleRow,assembly: AssemblyRow,upload
   const video=metadata.streams?.find((s:{codec_type:string})=>s.codec_type==="video"),
     audio=metadata.streams?.find((s:{codec_type:string})=>s.codec_type==="audio");
   const durationMs=Math.round(Number(metadata.format?.duration)*1000);
-  if(video?.width!==upload.width || video?.height!==upload.height || !audio || !Number.isFinite(durationMs)
+  if(video?.width!==upload.width || video?.height!==upload.height || !audio || audio.codec_name!=="aac" || !Number.isFinite(durationMs)
     || Math.abs(durationMs-outputDurationMs)>1500)throw new Error("正式成片画幅、音轨或时长异常");
   const rate=String(video.avg_frame_rate || video.r_frame_rate || "24/1").split("/").map(Number);
   const fps=rate.length===2 && rate[1]>0 ? rate[0]/rate[1] : 24;

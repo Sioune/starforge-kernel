@@ -1,4 +1,4 @@
-import assert from "node:assert/strict";
+﻿import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import type { SpawnOptions } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
@@ -31,11 +31,12 @@ const rpcMethods: string[][] = [];
 // Redirect only the explicit private node/app-server pair. The actual default
 // probe still performs and parses its real collection-only JSON-RPC protocol.
 const rpc = `import readline from 'node:readline';const mode=process.argv[1];
+const items=mode==='tool'?[{type:'imageGeneration',status:'inProgress'}]:[];
 readline.createInterface({input:process.stdin}).on('line',line=>{const r=JSON.parse(line);
  if(r.method==='initialize')console.log(JSON.stringify({id:r.id,result:{}}));
- if(r.method==='thread/read')console.log(JSON.stringify({id:r.id,result:{thread:{id:r.params.threadId,model:'gpt-5.6-sol',
- turns:[{status:'failed',itemsView:'full',items:mode==='tool'?[{type:'imageGeneration',status:'inProgress'}]:[],
- error:{message:'HTTP 429 Too Many Requests'}}]}}}));});`;
+ if(r.method==='thread/read')console.log(JSON.stringify({id:r.id,result:{thread:{id:r.params.threadId,model:'gpt-5.6-sol',status:{type:'notLoaded'}}}}));
+ if(r.method==='thread/turns/list')console.log(JSON.stringify({id:r.id,result:{data:[{id:'turn-1',status:'failed',itemsView:'full',items,error:{message:'HTTP 429 Too Many Requests'}}]}}));
+ if(r.method==='thread/items/list')console.log(JSON.stringify({id:r.id,result:{data:items.map(item=>({turnId:'turn-1',item}))}}));});`;
 beforeEach(() => {
   probes = 0; probeMode = "rate"; beforeProbe = undefined; rpcMethods.length = 0;
   globalThis.fetch = async () => assert.fail("PRIVATE_API_TEST_FORBIDS_NETWORK");
@@ -61,7 +62,10 @@ beforeEach(() => {
 afterEach(() => {
   childProcess.spawn = originalSpawn; syncBuiltinESMExports(); globalThis.fetch = originalFetch;
   for (const saved of adapters) Object.assign(saved.adapter, { run: saved.run, submit: saved.submit, poll: saved.poll });
-  for (const methods of rpcMethods) assert.deepEqual(methods, ["initialize", "initialized", "thread/read"]);
+  for (const methods of rpcMethods) {
+    assert.deepEqual(methods.slice(0, 3), ["initialize", "initialized", "thread/read"]);
+    for (const method of methods) assert.match(method, /^(initialize|initialized|thread\/(read|turns\/list|items\/list))$/u, `不允许的 RPC：${method}`);
+  }
   run("UPDATE jobs SET status='cancelled' WHERE status IN ('queued','running')");
   run("UPDATE episode_pipelines SET status='paused'");
 });

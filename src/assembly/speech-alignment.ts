@@ -3,10 +3,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node
 import { join, resolve } from "node:path";
 import { fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { FFMPEG_EXECUTABLE, PYTHON_EXECUTABLE } from "../system-tools.ts";
-import { runObservedProcess } from "../runtime/process-watchdog.ts";
+import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-input-version.ts";
 import { matchSpeechCues, SPEECH_ALIGNMENT_VERSION, type SpeechWord, type TimedCue } from "./speech-match.ts";
+import { parseSilencedetect, snapCuesToSpeech } from "./speech-onsets.ts";
 
 type AlignmentRow = { id:string; assembly_id:string; render_id:string; input_version:string; cues_hash:string;
   output_cues_hash:string|null; cues_json:string; status:string; attempts:number; progress:number; phase:string|null;
@@ -18,6 +19,13 @@ export const subtitleCuesHash = (json:string) => {
   let canonical=json;try {canonical=JSON.stringify(ordered(JSON.parse(json)));}catch{ /* Invalid inputs retain a distinct fence. */ }
   return createHash("sha256").update(canonical).digest("hex");
 };
+/** 用 ffmpeg 的静音检测得到"有人声"的区间，用来校准字幕起点/收尾。 */
+async function detectSpeechRegions(sourcePath: string, durationMs: number) {
+  const result = await captureObservedProcess(FFMPEG_EXECUTABLE,
+    ["-hide_banner", "-nostats", "-i", sourcePath, "-af", "silencedetect=noise=-35dB:d=0.25", "-f", "null",
+      process.platform === "win32" ? "NUL" : "/dev/null"], { timeoutMs: 300_000 });
+  return parseSilencedetect(String(result.stderr ?? ""), durationMs);
+}
 /** Recognize an existing saved snapshot restored after an older automatic alignment. */
 export function hasSavedManualSubtitleTiming(assemblyId:string):boolean {
   const track=get<{cues_json:string;source_render_id:string;alignment_mode:string;updated_at:string}>("SELECT cues_json,source_render_id,alignment_mode,updated_at FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);
@@ -107,41 +115,66 @@ async function execute(row:AlignmentRow):Promise<void> {
         if(!inputsCurrent(row)) {run("UPDATE assembly_subtitle_alignments SET status='superseded',finished_at=? WHERE id=?",nowIso(),row.id);return;}
         startedAt=nowIso();
         if(Number(run("UPDATE assembly_subtitle_alignments SET status='running',attempts=attempts+1,started_at=?,updated_at=? WHERE id=? AND status='queued'",startedAt,startedAt,row.id).changes)!==1)return;
-        const model=process.env.KERNEL_SPEECH_MODEL_PATH?.trim();
-        if(!model || !existsSync(join(model,"model.bin")))throw Object.assign(new Error("本地语音校准模型未安装；原字幕时间保留，可安装后点击按声音校准"),{code:"SPEECH_MODEL_MISSING"});
         const source=sourceVersion(row.render_id)!.source;
         const drama=get<{drama_id:string}>("SELECT e.drama_id FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?",row.assembly_id)!;
         const folder=join(projectAssetDir(drama.drama_id),"subtitle-speech",row.id);
         mkdirSync(folder,{recursive:true});
         const audio=join(folder,"audio.wav"),output=join(folder,"words.json"),prompt=join(folder,"prompt.txt");
         const cues=fromJson<TimedCue[]>(row.cues_json,[]);
-        writeFileSync(prompt,"请用简体中文转录。"+cues.filter(c=>c.kind!=="character").map(c=>c.text).join(" ").slice(0,1600),"utf8");
+        writeFileSync(prompt,"请用简体中文转写。的"+cues.filter(c=>c.kind!=="character").map(c=>c.text).join(" ").slice(0,1600),"utf8");
         const report=(phase:string,value:number)=>{progress(phase,value);run("UPDATE assembly_subtitle_alignments SET progress=?,phase=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",value,phase,nowIso(),row.id,startedAt);};
-        report("提取整片声音，保留原视频",.01);
-        await runObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-i",source.output_path,"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",audio],{timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
-        let buffer="";
-        await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
-          [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",audio,"--output",output,"--prompt",prompt],
-          {timeoutMs:900000,idleTimeoutMs:240000,resourceUnits:1,env:{...process.env,PYTHONIOENCODING:"utf-8"},onOutput:chunk=>{
-            buffer+=String(chunk);let end:number;while((end=buffer.indexOf("\n"))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);
-              let state:{phase:string;progress:number};try {state=JSON.parse(line);}catch{continue;}
-              if(Number.isFinite(state.progress))report(String(state.phase),state.progress*.95);
-            }
-          }});
-        const transcript=JSON.parse(readFileSync(output,"utf8")) as {words:SpeechWord[]};
-        if(!Array.isArray(transcript.words))throw new Error("语音识别结果缺少实际词时间");
-        const matched=matchSpeechCues(cues,transcript.words,source.duration_ms);
+        const model=process.env.KERNEL_SPEECH_MODEL_PATH?.trim();
+        let matched: { cues: TimedCue[]; matched: number; total: number } | null = null;
+        if (model && existsSync(join(model,"model.bin"))) {
+          report("提取整片声音，保留原视频",.01);
+          await runObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-i",source.output_path,"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",audio],{timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
+          let buffer="";
+          await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
+            [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",audio,"--output",output,"--prompt",prompt],
+            {timeoutMs:900000,idleTimeoutMs:240000,resourceUnits:1,env:{...process.env,PYTHONIOENCODING:"utf-8"},onOutput:chunk=>{
+              buffer+=String(chunk);let end:number;while((end=buffer.indexOf("\n"))>=0){const line=buffer.slice(0,end);buffer=buffer.slice(end+1);
+                let state:{phase:string;progress:number};try {state=JSON.parse(line);}catch{continue;}
+                if(Number.isFinite(state.progress))report(String(state.phase),state.progress*.95);
+              }
+            }});
+          const transcript=JSON.parse(readFileSync(output,"utf8")) as {words:SpeechWord[]};
+          if(!Array.isArray(transcript.words))throw new Error("语音识别结果缺少实际词时间");
+          matched = matchSpeechCues(cues,transcript.words,source.duration_ms);
+        } else {
+          report("没有本地语音模型，改用静音检测校准时间",.5);
+        }
+        // 静音检测校准：把落进静音的字幕挪到说话起点、把尾巴收回到说话结束。
+        // 不依赖语音模型，任何机器都能用；移位上限 2 秒，避免甩到别的句子。
+        let calibrated = matched?.cues ?? cues.map(cue=>({...cue}));
+        let calibrationChanged = false;
+        try {
+          const regions = await detectSpeechRegions(source.output_path, source.duration_ms);
+          const snapped = snapCuesToSpeech(calibrated, regions);
+          if (snapped.shifted > 0 || snapped.trimmed > 0) {
+            calibrated = snapped.cues;
+            calibrationChanged = true;
+            report(`按静音检测校准了 ${snapped.shifted + snapped.trimmed} 条字幕时间`,.97);
+          }
+        } catch { /* 静音检测失败时保留原时间 */ }
+        if (!matched && !calibrationChanged) {
+          run("UPDATE assembly_subtitle_alignments SET status='failed',error_json=?,finished_at=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",
+            toJson({ code: "SPEECH_MODEL_MISSING", message: "本地语音模型未安装，静音检测也未能校准（音频不可解析或没有可用人声）；原字幕时间保留" }),
+            nowIso(), nowIso(), row.id, startedAt);
+          rmSync(audio,{force:true});
+          return;
+        }
         assertMediaWorkCurrent();
         if(!inputsCurrent(row)){run("UPDATE assembly_subtitle_alignments SET status='superseded',finished_at=? WHERE id=? AND started_at=?",nowIso(),row.id,startedAt);return;}
         const {applySpeechAlignedSubtitles}=await import("./subtitles.ts");
         assertMediaWorkCurrent();
-        if(!inputsCurrent(row) || !applySpeechAlignedSubtitles(row.assembly_id,row.render_id,row.cues_hash,matched.cues,matched.matched>0)) {
+        if(!inputsCurrent(row) || !applySpeechAlignedSubtitles(row.assembly_id,row.render_id,row.cues_hash,calibrated,Boolean(matched && matched.matched>0))) {
           run("UPDATE assembly_subtitle_alignments SET status='superseded',finished_at=? WHERE id=? AND started_at=?",nowIso(),row.id,startedAt);return;
         }
         const finalCues=get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id=?",row.assembly_id)!;
+        const summary = matched ?? { matched: 0, total: calibrated.filter(cue => cue.kind !== "character").length };
         run("UPDATE assembly_subtitle_alignments SET status=?,progress=1,phase=?,result_json=?,output_cues_hash=?,finished_at=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",
-          matched.matched===matched.total?"succeeded":"partial",`已校准 ${matched.matched}/${matched.total} 条`,
-          toJson({...matched,cues:undefined,wordsPath:output}),subtitleCuesHash(finalCues.cues_json),nowIso(),nowIso(),row.id,startedAt);
+          summary.matched===summary.total?"succeeded":"partial",`已校准 ${summary.matched}/${summary.total} 条`+(matched && matched.matched>0 ? "" : "（静音检测）"),
+          toJson({...summary,cues:undefined,wordsPath:output}),subtitleCuesHash(finalCues.cues_json),nowIso(),nowIso(),row.id,startedAt);
         rmSync(audio,{force:true});
       });
     } catch(error) {

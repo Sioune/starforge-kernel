@@ -183,6 +183,92 @@ export function assetDiscoveryCurrentReceiptInput(request: WorkerRequest): Asset
   } catch { return; }
 }
 
+/**
+ * 有界确定性修复：模型给的 quote 不是 confirmed 原文时，从剧情里挑一条逐字包含该实体的
+ * 片段替换；"covered" 但实体其实没完整挂载时改判为 mount（让流水线自动补建/生成资产）。
+ * 这只修"可核对的文字证据与决策一致性"，不放宽任何身份或出图校验。
+ */
+export function repairAssetDiscoveryEvidence(raw: string, input: AssetDiscoveryInput): string | null {
+  let value: Record<string, unknown>;
+  try { value = JSON.parse(raw) as Record<string, unknown>; } catch { return null; }
+  if (!value || typeof value !== "object" || !Array.isArray(value.entities)) return null;
+  let story: { description?: unknown; narrative?: { firstFrame?: unknown; lastFrame?: unknown; beats?: unknown } };
+  try { story = JSON.parse(input.confirmed) as typeof story; } catch { return null; }
+  const narrative = story.narrative ?? {};
+  const texts: string[] = [narrative.firstFrame, narrative.lastFrame]
+    .filter((text): text is string => typeof text === "string" && text.trim().length > 0);
+  if (Array.isArray(narrative.beats)) for (const beat of narrative.beats) {
+    const action = (beat as { action?: unknown } | null)?.action;
+    if (typeof action === "string" && action.trim()) texts.push(action);
+  }
+  if (typeof story.description === "string" && story.description.trim()) texts.push(story.description);
+  const clauses = texts.flatMap(text => text.split(/[；;。]/u)).map(text => text.trim())
+    .filter(text => text.length >= 4 && input.confirmed.includes(text));
+  const repairs: Array<{ kind: string; name: string; original: string; replacement: string }> = [];
+  const entities = value.entities as Array<Record<string, unknown>>;
+  const knownNames = new Set<string>();
+  for (const item of input.library ?? []) { knownNames.add(item.name); for (const alias of item.aliases ?? []) knownNames.add(alias); }
+  for (const entity of entities) {
+    if (!entity || typeof entity.name !== "string" || typeof entity.quote !== "string") continue;
+    const name = entity.name.trim();
+    const quoteOk = input.confirmed.includes(String(entity.quote));
+    const quoteNames = [name, ...[...(input.library ?? [])].filter(item => item.kind === entity.kind
+      && (item.name === name || (item.aliases ?? []).includes(name))).flatMap(item => [item.name, ...(item.aliases ?? [])])];
+    const quote = String(entity.quote);
+    const containsName = quoteNames.some(candidate => candidate && quote.includes(candidate));
+    if (quoteOk && containsName) continue;
+    const withName = clauses.filter(clause => clause.includes(name));
+    let replacement = withName.sort((left, right) => right.length - left.length)[0];
+    if (!replacement && !knownNames.has(name)) {
+      // 新实体：模型给的名称可能是"说明性名称"（如生态档案结构），原文只写"完整档案结构"。
+      // 这里按原文最长的可见片段改名，保证 quote 逐字含名，之后仍走正常新建/生成流程。
+      for (let size = Math.min(6, name.length); size >= 2 && !replacement; size -= 1) {
+        const suffix = name.slice(-size);
+        const hit = clauses.filter(clause => clause.includes(suffix)).sort((left, right) => right.length - left.length)[0];
+        if (hit) { entity.name = suffix; replacement = hit; break; }
+      }
+    }
+    if (!replacement) {
+      // 已完整挂载的实体只是"名称写法"和原文不同（例：储存区 vs 储藏区），
+      // 不需要新建或改挂；从报告实体里去掉，避免措辞差异卡住整条自动化。
+      const types = entity.kind === "character" ? ["identity-face", "stage-outfit"]
+        : entity.kind === "prop" ? ["prop-master"] : entity.kind === "location" ? ["location-master"] : [];
+      const completeMounted = types.length > 0 && types.every(type => (input.mounted ?? []).some(item =>
+        item.kind === entity.kind && item.name === name && item.itemType === type));
+      if (completeMounted) {
+        repairs.push({ kind: String(entity.kind ?? ""), name, original: quote, replacement: "" });
+        entity.__drop = true;
+        continue;
+      }
+      return null;
+    }
+    repairs.push({ kind: String(entity.kind ?? ""), name, original: entity.quote, replacement });
+    entity.quote = replacement;
+  }
+  value.entities = entities.filter(entity => entity.__drop !== true);
+  for (const entity of value.entities as Array<Record<string, unknown>>) delete entity.__drop;
+  // covered 必须"每个实体都已完整挂载"；新实体或挂载不全时改成 mount，让流水线自动补建。
+  const mounted = input.mounted ?? [];
+  const complete = (entity: Record<string, unknown>) => {
+    const kind = String(entity.kind ?? ""), name = String(entity.name ?? "").trim();
+    const types = kind === "character" ? ["identity-face", "stage-outfit"]
+      : kind === "prop" ? ["prop-master"] : kind === "location" ? ["location-master"] : [];
+    if (!types.length) return true;
+    return types.every(type => mounted.some(item => item.kind === kind
+      && (item.name === name) && item.itemType === type));
+  };
+  let decisionChanged = false;
+  if (value.decision === "covered" && entities.some(entity => !complete(entity))) {
+    value.decision = "mount";
+    decisionChanged = true;
+  }
+  if (!repairs.length && !decisionChanged) return null;
+  if (repairs.length) {
+    const prior = Array.isArray(value.evidenceRepairs) ? value.evidenceRepairs as unknown[] : [];
+    value.evidenceRepairs = [...prior, ...repairs];
+  }
+  return JSON.stringify(value);
+}
 export function parseAssetDiscovery(raw: string, input: AssetDiscoveryInput, proposeMountedEvidence = false): AssetDiscoveryReport {
   const text = raw.trim().replace(/^```(?:json)?\s*/iu, "").replace(/\s*```$/u, "");
   const report = JSON.parse(text) as AssetDiscoveryReport;

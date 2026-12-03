@@ -19,3 +19,4 @@ __pycache__/
 *.tsbuildinfo
 Thumbs.db
 .DS_Store
+tools/jimeng/outputs/

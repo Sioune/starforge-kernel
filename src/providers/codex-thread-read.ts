@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+﻿import { spawn } from "node:child_process";
 import type { AdapterContext } from "./types.ts";
 import { codexImageRuntimeOptions, codexTextRuntimeOptions } from "./codex-text-runtime.ts";
 import { isSelfHarmExecutionImageRefusal } from "./image-safety-refusal.ts";
@@ -61,14 +61,22 @@ export async function readOriginalCodexThread(threadId: string, options: {
   return new Promise(resolve => {
     const child = spawn(options.executable, options.args ?? ["app-server"], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: codexRuntimeEnv() });
     let buffer = "", bytes = 0, settled = false, result: OriginalThreadEvidence | null = null;
+    // thread/read 不再内联完整 turns（0.159+ 改为分页）。先取线程元数据，
+    // 再用 thread/turns/list（含 items）拼成单轮证据；缺失时才回退到 thread/items/list。
+    let threadMeta: Record<string, unknown> = {};
+    let turn: Record<string, unknown> = {};
     const finish = (value: OriginalThreadEvidence | null) => {
       if (settled) return;
       settled = true; result = value; clearTimeout(timer);
       options.signal?.removeEventListener("abort", abort);
       child.stdin.end(); child.kill();
     };
+    const build = (items: unknown[]) => originalThreadEvidence({
+      thread: { id: threadMeta.id, model: threadMeta.model, status: threadMeta.status,
+        turns: [{ status: turn.status, error: turn.error, items, itemsView: "full" }] },
+    }, threadId);
     const abort = () => finish(null);
-    const timer = setTimeout(() => finish(null), options.timeoutMs ?? 15_000);
+    const timer = setTimeout(() => finish(null), options.timeoutMs ?? 20_000);
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
     child.on("error", () => { finish(null); resolve(null); });
@@ -87,11 +95,25 @@ export async function readOriginalCodexThread(threadId: string, options: {
         if (!line.trim()) continue;
         let response: Record<string, unknown>;
         try { response = record(JSON.parse(line)); } catch { finish(null); return; }
-        if (response.error && (response.id === 1 || response.id === 2)) { finish(null); return; }
+        if (response.error) { finish(null); return; }
         if (response.id === 1 && response.result) {
           child.stdin.write(`${JSON.stringify({ method: "initialized" })}\n`);
-          child.stdin.write(`${JSON.stringify({ id: 2, method: "thread/read", params: { threadId, includeTurns: true } })}\n`);
-        } else if (response.id === 2) finish(originalThreadEvidence(response.result, threadId));
+          child.stdin.write(`${JSON.stringify({ id: 2, method: "thread/read", params: { threadId } })}\n`);
+        } else if (response.id === 2 && response.result) {
+          threadMeta = record(record(response.result).thread);
+          child.stdin.write(`${JSON.stringify({ id: 3, method: "thread/turns/list", params: { threadId, limit: 1 } })}\n`);
+        } else if (response.id === 3 && response.result) {
+          const turns = record(response.result).data;
+          if (!Array.isArray(turns) || !turns.length) { finish(null); return; }
+          turn = record(turns[0]);
+          const items = turn.items;
+          if (Array.isArray(items)) finish(build(items));
+          else child.stdin.write(`${JSON.stringify({ id: 4, method: "thread/items/list", params: { threadId, turnId: turn.id, limit: 200 } })}\n`);
+        } else if (response.id === 4 && response.result) {
+          const data = record(response.result).data;
+          // 空 items 也是有效证据（工具从未启动）；只有 data 缺失才算未知。
+          finish(Array.isArray(data) ? build(data.map(entry => record(entry).item)) : null);
+        }
       }
     });
     if (!settled) child.stdin.write(`${JSON.stringify({ id: 1, method: "initialize", params: {
