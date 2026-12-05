@@ -289,7 +289,7 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 echo '== I. 换行符（部署物恒 LF） =='
-for f in deploy/*.sh deploy/*.yml deploy/*.Dockerfile deploy/*.example deploy/nginx/*.conf deploy/web/nginx.conf.template .dockerignore; do
+for f in deploy/*.sh deploy/*.mjs deploy/*.yml deploy/*.Dockerfile deploy/*.example deploy/nginx/*.conf deploy/web/nginx.conf.template .dockerignore; do
   check_lf "$f 恒 LF" "$f"
 done
 
@@ -338,6 +338,25 @@ check '页面镜像检查：页面容器起得来、首页取得到' "$WEB_VERIF
 check '页面镜像检查：config.json 同源' "$WEB_VERIFY" '"apiBase":\[\[:space:\]\]\*""'
 check '页面镜像检查：测试容器用完即删' "$WEB_VERIFY" 'cleanup\(\) \{ docker rm -f'
 check '页面镜像检查：有断言不过即非零退出' "$WEB_VERIFY" '^exit "\$fail"$'
+
+echo '== M. 执行机守护脚本（deploy/execution-machine.mjs，在执行机上运行） =='
+MACHINE='deploy/execution-machine.mjs'
+if command -v node >/dev/null 2>&1; then
+  if node --check "$MACHINE" >/dev/null 2>&1; then ok '执行机守护脚本语法（node --check）'; else bad 'deploy/execution-machine.mjs 语法错误（node --check）'; fi
+else
+  bad '本机没有 node，检查不了 deploy/execution-machine.mjs 的语法'
+fi
+# 登录启动项拉起的是守护脚本；内核由仓库自带的保活进程（scripts/service-supervisor.mjs，有自己的生命周期测试）管，
+# 守护脚本只管隧道和同步。两条界限守住，就不会出现两个内核，也不会打断在途的付费任务
+check '保活进程经仓库自带的入口拉起（scripts/start-production-supervisor.vbs，已在运行时它自己退出）' "$MACHINE" 'join\(ROOT, "scripts", "start-production-supervisor\.vbs"\)'
+check '守护脚本自己不启动内核（内核只由保活进程启动）' "$MACHINE" 'start-production\.mjs' invert=1
+check '守护脚本不按进程树结束进程（会连带结束浏览器登录态和在途任务）' "$MACHINE" '"/T"' invert=1
+check 'stop 走保活进程的维护停止（记住停止状态，登录后不再自动启动）' "$MACHINE" 'service\("stop"\)'
+check '隧道地址经 deploy/server.sh upstream 同步（新地址先在服务器上验证，通过了才切换）' "$MACHINE" '\["deploy/server\.sh", "upstream", url\]'
+check '只认临时隧道的地址（换成固定地址的隧道后不需要同步）' "$MACHINE" 'trycloudflare\\\.com'
+check '同步前先确认本机内核能响应（登录时内核和隧道差不多同时启动）' "$MACHINE" 'await healthy\(`\$\{API\}/api/health`\)'
+check '隧道启动后很快退出时逐次拉长重试间隔（创建临时隧道太频繁会被 Cloudflare 限流）' "$MACHINE" 'Math\.min\(TICK_MS \* 2 \*\* quickExits, 15 \* 60_000\)'
+check '从外部访问不到时先区分「本机断了外网」和「隧道坏了」（断网时重建隧道没有用，还多耗一次创建额度）' "$MACHINE" '\|\| !\(await online\(\)\)'
 
 echo
 if [ "$fail" -eq 0 ]; then
