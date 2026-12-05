@@ -24,8 +24,14 @@ const playwrightPath = join(process.env.USERPROFILE || "C:\\Users\\赵元章", "
 if (!existsSync(playwrightPath)) throw new Error(`缺少浏览器自动化运行时：${playwrightPath}`);
 const { default: playwright } = await import(pathToFileURL(playwrightPath).href);
 
-async function request(path, init) {
-  const response = await fetch(`${kernelApi}${path}`, init);
+function internalAuthHeaders(extra = {}) {
+  const token = process.env.KERNEL_INTERNAL_TOKEN;
+  const workspace = process.env.KERNEL_WORKSPACE_KEY;
+  return { ...(token ? { "x-starforge-session": token } : {}), ...(workspace ? { "x-starforge-workspace": workspace } : {}), ...extra };
+}
+
+async function request(path, init = {}) {
+  const response = await fetch(`${kernelApi}${path}`, { ...init, headers: internalAuthHeaders(init.headers ?? {}) });
   const text = await response.text();
   let payload;
   try { payload = JSON.parse(text); } catch { payload = { raw: text }; }

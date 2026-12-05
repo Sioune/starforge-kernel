@@ -36,7 +36,9 @@ const maxWorkspaces = Number(option("maxWorkspaces") ?? 40);
 const explicitWorkspace = option("workspace");
 
 async function kernel(path, init) {
-  const response = await fetch(`${kernelApi}${path}`, init);
+  const internalToken = process.env.KERNEL_INTERNAL_TOKEN;
+  const workspaceKey = process.env.KERNEL_WORKSPACE_KEY;
+  const response = await fetch(`${kernelApi}${path}`, { ...init, headers: { ...(internalToken ? { "x-starforge-session": internalToken } : {}), ...(workspaceKey ? { "x-starforge-workspace": workspaceKey } : {}), ...(init?.headers ?? {}) } });
   const body = await response.json().catch(() => ({}));
   return { ok: response.ok, status: response.status, body };
 }

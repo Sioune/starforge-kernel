@@ -1,6 +1,7 @@
 ﻿import { Hono, type Context } from "hono";
 import { localTokenRequestAllowed, originAllowed, protectedApiPath, resolvePublicAccess, tokenMatches } from "./security/public-access.ts";
-import { accounts, authRequired, bootstrapInvite, createSession, currentUser, isAuthWhitelisted, resolveRequestAuth, withRequestAuth } from "./auth/service.ts";
+import { accounts, authRequired, bootstrapInvite, createSession, currentUser, isAuthWhitelisted, resolveRequestAuth, withRequestAuth, workspaceByKey } from "./auth/service.ts";
+import { runInWorkspace } from "./db.ts";
 import { authenticate, createInvite, publicUserView, registerWithInvite, revokeSession } from "./auth/accounts.ts";
 import { manualAssetRefConflict } from "./assets/asset-coverage-basis.ts";
 import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./engine/job-business-owner.ts";
@@ -246,7 +247,9 @@ if (publicAccess) {
       c.header("access-control-max-age", "600");
     }
     if (c.req.method === "OPTIONS") return c.body(null, 204);
-    if (protectedApiPath(c.req.path, c.req.method)
+    // 本机子进程与已登录会话携带 x-starforge-session；传输令牌由会话层另行校验。
+    const hasSession = Boolean(c.req.header("x-starforge-session"));
+    if (!hasSession && protectedApiPath(c.req.path, c.req.method)
       && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") }, publicAccess.token)) {
       return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "需要访问令牌；请在页面「连接设置」填入本机内核令牌" } }, 401);
     }
@@ -271,8 +274,17 @@ api.use("*", async (c, next) => {
     "x-starforge-session": c.req.header("x-starforge-session"),
     origin: c.req.header("origin"),
   });
+  // 内部子进程（即梦接管等）可以声明自己服务的工作区；只接受 usr_ 形式的 key。
+  const internalWorkspace = auth.kind === "system" ? c.req.header("x-starforge-workspace") : undefined;
   if (auth.kind === "anonymous" && !isAuthWhitelisted(c.req.path)) {
     return c.json({ ok: false, error: { code: "AUTH_REQUIRED", message: "请先登录后再操作" } }, 401);
+  }
+  if (internalWorkspace) {
+    let workspace;
+    try { workspace = workspaceByKey(internalWorkspace); }
+    catch { return c.json({ ok: false, error: { code: "INVALID_WORKSPACE", message: "工作区标识无效" } }, 400); }
+    await runInWorkspace(workspace, async () => { await next(); });
+    return;
   }
   await withRequestAuth(auth, async () => { await next(); });
 });

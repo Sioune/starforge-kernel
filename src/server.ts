@@ -5,7 +5,8 @@ import { readFile } from "node:fs/promises";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
-import { DATA_DIR, ROOT } from "./db.ts";
+import { DATA_DIR, ROOT, currentWorkspace, runInWorkspace } from "./db.ts";
+import { activeWorkspaces, internalToken } from "./auth/service.ts";
 import { selfHostedReferenceResponse, cleanupSelfHostedRefs } from "./reference-host.ts";
 import { api } from "./api.ts";
 import { createPromptResultHandoff } from "./engine/prompt-result-handoff.ts";
@@ -217,6 +218,22 @@ longRunningServer.setTimeout(30 * 60 * 1000);
 
 /** 后台任务按用途分池并发，每个 Codex 任务会创建独立 Thread。 */
 const tickMs = Number(process.env.KERNEL_TICK_MS ?? 2000);
+
+// 后台推进按工作区逐个执行：每个用户有独立 SQLite，tick 必须在自己的工作区里跑。
+const workspaceInFlight = new Set<string>();
+async function tickEveryWorkspace(label: string, work: () => Promise<unknown> | unknown): Promise<{ did: boolean }> {
+  let did = false;
+  for (const workspace of activeWorkspaces()) {
+    if (workspaceInFlight.has(workspace.key)) continue;
+    workspaceInFlight.add(workspace.key);
+    try {
+      const result = await runInWorkspace(workspace, async () => work());
+      if ((result as { did?: unknown } | undefined)?.did) did = true;
+    } catch (error) { console.error(`[多工作区] ${label} 出错`, workspace.key || "default", error); }
+    finally { workspaceInFlight.delete(workspace.key); }
+  }
+  return { did };
+}
 function readConcurrency(name: string, fallback: number): number {
   const parsed = Number(process.env[name] ?? fallback);
   return Number.isFinite(parsed) ? Math.max(1, Math.min(16, Math.floor(parsed))) : fallback;
@@ -335,12 +352,14 @@ async function startJimengTakeover(
         "-ProfileDir", worker.profileDir,
       ];
       const powershell = powershellExecutable("KERNEL_JIMENG_POWERSHELL");
-      return spawn(powershell, args, {
+      const child = spawn(powershell, args, {
         cwd: projectDir,
         windowsHide: true,
-        env: jimengControllerEnv(controller.kind),
+        env: { ...jimengControllerEnv(controller.kind), KERNEL_INTERNAL_TOKEN: internalToken(), KERNEL_WORKSPACE_KEY: currentWorkspace().key },
         stdio: ["pipe", "pipe", "pipe"],
       });
+      jimengActiveChildren += 1;
+      return child;
     },
     onOutput: (text, stderr) => (stderr ? console.error : console.log)(prefix, text),
     onError: error => console.error(`${prefix} 接管生命周期异常`, error),
@@ -348,6 +367,7 @@ async function startJimengTakeover(
       console.log(`${prefix} 接管进程结案`, { exitCode, error });
       recordJimengWorkerHealth(worker, { status: exitCode === 0 ? "ready" : "unknown",
         detail: exitCode === 0 ? "当前接管检查点完成" : "接管失败；仅当前工作位退避，另一工作位继续", retryAfterMs: 60_000 });
+      releaseJimengChild();
     },
   });
 }
@@ -355,8 +375,17 @@ async function startJimengTakeover(
 const jimengTakeoverPump = createJimengTakeoverPump({ workers: JIMENG_WORKERS,
   list: listJimengBrowserTasks, get: getJimengBrowserTask, assign: assignJimengWorkerSlot,
   start: startJimengTakeover, onError: (error, slot) => console.error("[即梦接管] 调度失败", { slot, error }) });
+
+// 浏览器是共享资源：同一时刻只让一个工作区在跑接管，避免两个工作区抢同一个 Chrome。
+let jimengActiveChildren = 0;
+function releaseJimengChild(): void { jimengActiveChildren = Math.max(0, jimengActiveChildren - 1); }
 function pumpJimengTakeovers(): void {
-  if (JIMENG_AUTO_TAKEOVER) jimengTakeoverPump.pump();
+  if (!JIMENG_AUTO_TAKEOVER || jimengActiveChildren > 0) return;
+  for (const workspace of activeWorkspaces()) {
+    if (jimengActiveChildren > 0) break;
+    try { runInWorkspace(workspace, () => { if (jimengActiveChildren === 0) jimengTakeoverPump.pump(); }); }
+    catch (error) { console.error("[即梦接管] 工作区调度失败", workspace.key || "default", error); }
+  }
 }
 // 先异步核对 OS 进程出生时间，避免 PID 被复用时把失联 owner 当成仍在执行。
 // 核对失败时保守保留租约；各业务恢复器再按原任务证据处理，不批量重新付费提交。
@@ -387,7 +416,7 @@ setInterval(async () => {
   if (manualVideoEditBusy) return;
   manualVideoEditBusy = true;
   try {
-    await tickManualVideoEdits();
+    await tickEveryWorkspace("manual-video-edits", () => tickManualVideoEdits());
   } catch (error) {
     console.error("[人工精剪] 任务调度失败", error);
   } finally {
@@ -411,8 +440,11 @@ if (backgroundAutomationEnabled) {
   // 额度/上游恢复后自动接续：只重试"上游暂时不可用"类卡点，按退避递增，内容决策仍等人工。
   const runUpstreamRecovery = () => {
     void measureBackground("upstream-recovery", async () => {
-      const count = await tickUpstreamRecovery((episodeId, shotId, options) =>
-        resumeEpisodeShotPipelineWithQuiescence(episodeId, shotId, options));
+      let count = 0;
+      await tickEveryWorkspace("upstream-recovery", async () => {
+        count += await tickUpstreamRecovery((episodeId, shotId, options) =>
+          resumeEpisodeShotPipelineWithQuiescence(episodeId, shotId, options));
+      });
       if (count > 0) console.log(`[内核] 上游恢复：已自动接续 ${count} 个检查点`);
       const parents = await tickUpstreamRecoveryParent(episodeId => resumeEpisodePipeline(episodeId));
       if (parents > 0) console.log(`[内核] 上游恢复：已重新调度 ${parents} 个整集流水线`);
@@ -463,7 +495,7 @@ const pumpLanes = createLanePump({
 });
 
 function pumpAllLanes() {
-  void measureBackground("video-prompt-audits", tickVideoPromptAudits)
+  void measureBackground("video-prompt-audits", () => tickEveryWorkspace("video-prompt-audits", () => tickVideoPromptAudits()))
     .catch((error) => console.error("[视频提示词审核] 推进出错，下轮继续", error));
   void pumpLanes().catch(error => console.error("[内核] 任务派发出错，下轮继续", error));
 }
@@ -624,7 +656,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   if (episodePipelineBusy) return;
   episodePipelineBusy = true;
   try {
-    const result = await tickEpisodePipelines(internalApiBaseUrl);
+    const result = await tickEveryWorkspace("episode-pipelines", () => tickEpisodePipelines(internalApiBaseUrl));
     if (result.did) console.log("[剧集流水线] 推进", result);
   } catch (error) {
     console.error("[剧集流水线] 推进出错", error);
@@ -640,7 +672,7 @@ let subtitleSpeechBusy=false;
 setInterval(async()=>{
   if(subtitleSpeechBusy)return;
   subtitleSpeechBusy=true;
-  try { await tickSpeechAlignment(); }
+  try { await tickEveryWorkspace("speech-alignment", () => tickSpeechAlignment()); }
   catch(error) {console.error("[字幕时间校准] 队列推进出错",error);}
   finally {subtitleSpeechBusy=false;}
 },tickMs);
@@ -648,7 +680,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   if (assemblySubtitleBusy) return;
   assemblySubtitleBusy = true;
   try {
-    const result = await tickAssemblySubtitleRender();
+    const result = await tickEveryWorkspace("assembly-subtitle", () => tickAssemblySubtitleRender());
     if (result.did) console.log("[字幕] 渲染推进", result);
   } catch (error) {
     console.error("[字幕] 渲染推进出错", error);
@@ -663,7 +695,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   if (recapBusy) return;
   recapBusy = true;
   try {
-    const result = await tickRecapRender();
+    const result = await tickEveryWorkspace("recap-render", () => tickRecapRender());
     if (result.did) console.log("[回顾/预告] 渲染推进", result);
   } catch (error) { console.error("[回顾/预告] 渲染推进出错", error); }
   finally { recapBusy = false; }
@@ -695,7 +727,7 @@ if (backgroundAutomationEnabled) setInterval(async () => {
   if (assemblyBusy) return;
   assemblyBusy = true;
   try {
-    const result = await tickAssemblyRender();
+    const result = await tickEveryWorkspace("assembly-render", () => tickAssemblyRender());
     if (result.did) console.log("[总装] 渲染推进", result);
   } catch (error) {
     console.error("[总装] 渲染推进出错", error);

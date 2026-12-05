@@ -120,7 +120,9 @@ export async function withRequestAuth<T>(auth: RequestAuth, work: () => Promise<
 /** 会话白名单：登录相关接口在匿名状态下也必须可达。 */
 export function isAuthWhitelisted(path: string): boolean {
   const normalized = String(path ?? "").replace(/^\/api(?=\/|$)/u, "").replace(/\/+$/u, "");
-  return /^\/(?:health|auth\/(?:login|register|status|me|logout))$/u.test(normalized);
+  if (/^\/(?:health|local-token|auth\/(?:login|register|status|me|logout))$/u.test(normalized)) return true;
+  // 即梦页面用任务自带随机令牌回调，浏览器里没有用户会话；处理器会校验任务令牌。
+  return /^\/browser-automation\/jimeng\/tasks\/[^/]+\/result-callback$/u.test(normalized);
 }
 
 export function bootstrapAccounts(): void {
@@ -138,3 +140,26 @@ export function bootstrapInvite(): string | null {
 }
 
 export { createSession };
+
+/** 所有需要后台推进的工作区：默认工作区 + 每个账号（按 key 去重）。 */
+export function activeWorkspaces(): WorkspaceState[] {
+  const seen = new Map<string, WorkspaceState>();
+  seen.set("", openWorkspace("", DATA_DIR));
+  try {
+    const rows = accounts().prepare("SELECT id, workspace FROM users").all() as Array<{ id: string; workspace: string }>;
+    for (const row of rows) {
+      const key = row.workspace && row.workspace !== "legacy" ? row.workspace : "";
+      if (!key || seen.has(key)) continue;
+      seen.set(key, openWorkspace(key, join(DATA_DIR, "users", key)));
+    }
+  } catch { /* 账号库暂不可用时只跑默认工作区 */ }
+  return [...seen.values()];
+}
+
+/** 内部子进程用它声明自己属于哪个工作区；只接受系统生成的 key。 */
+export function workspaceByKey(key: string | null | undefined): WorkspaceState {
+  const clean = String(key ?? "").trim();
+  if (!clean || clean === "legacy") return openWorkspace("", DATA_DIR);
+  if (!/^usr_[a-z0-9]+$/u.test(clean)) throw Object.assign(new Error("工作区标识无效"), { code: "INVALID_WORKSPACE" });
+  return openWorkspace(clean, join(DATA_DIR, "users", clean));
+}

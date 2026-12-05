@@ -21,7 +21,7 @@ test("邀请码注册：只能用一次，邮箱不可重复，密码加盐哈�
     const user = registerWithInvite(db, { email: "A@Example.com", password: "password123", invite: code });
     assert.equal(user.email, "a@example.com");
     assert.equal(user.role, "admin");
-    assert.equal(user.workspace, user.id, "默认工作区使用用户 id");
+    assert.equal(user.workspace, "legacy", "第一个账号接管既有数据");
     assert.throws(() => registerWithInvite(db, { email: "b@example.com", password: "password123", invite: code }),
       /已被使用/);
     const second = createInvite(db, { role: "member" });

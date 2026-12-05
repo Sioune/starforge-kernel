@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { storeSession } from "./runtime-config.ts";
+import { requestAuthHeaders } from "./api.ts";
 
 type Mode = "login" | "register";
 
@@ -24,7 +25,7 @@ export function AuthScreen({ requireAuth, bootstrapInvite, onSignedIn }: {
     try {
       const endpoint = mode === "login" ? "/api/auth/login" : "/api/auth/register";
       const body = mode === "login" ? { email, password } : { email, password, displayName, invite };
-      const response = await fetch(endpoint, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      const response = await fetch(endpoint, { method: "POST", headers: requestAuthHeaders({ "content-type": "application/json" }), body: JSON.stringify(body) });
       const payload = await response.json().catch(() => null) as { ok?: boolean; token?: string; error?: { message?: string } } | null;
       if (!response.ok || !payload?.token) throw new Error(payload?.error?.message ?? `请求失败 ${response.status}`);
       storeSession(payload.token);

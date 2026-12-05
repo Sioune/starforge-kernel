@@ -89,8 +89,14 @@ function args() {
   return values;
 }
 
-async function jsonFetch(url, init) {
-  const response = await fetch(url, init);
+function internalAuthHeaders(extra = {}) {
+  const token = process.env.KERNEL_INTERNAL_TOKEN;
+  const workspace = process.env.KERNEL_WORKSPACE_KEY;
+  return { ...(token ? { "x-starforge-session": token } : {}), ...(workspace ? { "x-starforge-workspace": workspace } : {}), ...extra };
+}
+
+async function jsonFetch(url, init = {}) {
+  const response = await fetch(url, { ...init, headers: internalAuthHeaders(init.headers ?? {}) });
   const text = await response.text();
   let body;
   try { body = JSON.parse(text); } catch { body = { raw: text }; }
@@ -109,7 +115,7 @@ async function getTask(kernelApi, jobId) {
 async function claimTask(kernelApi, jobId) {
   return jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/claim`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: internalAuthHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ owner: workerOwner, workerSlot, leaseSeconds: 600 }),
   });
 }
@@ -124,7 +130,7 @@ async function acquireLease(kernelApi, jobId, task) {
 async function patchTask(kernelApi, jobId, leaseToken, patch) {
   return jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}`, {
     method: "PATCH",
-    headers: { "content-type": "application/json" },
+    headers: internalAuthHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ ...patch, leaseToken }),
   });
 }
@@ -1138,7 +1144,7 @@ async function releaseLease(kernelApi, jobId, leaseToken) {
   if (!leaseToken) return "";
   await jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/release`, {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: internalAuthHeaders({ "content-type": "application/json" }),
     body: JSON.stringify({ leaseToken }),
   }).catch(() => {});
   return "";
@@ -1535,7 +1541,7 @@ async function main() {
       await assertPreparedSubmissionContext(page, task, { isCurrent: isCurrentUpload });
       const submissionNonce = randomUUID();
       const submissionPreflight = () => jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/submission-preflight`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ leaseToken, nonce: submissionNonce }),
+        method: "POST", headers: internalAuthHeaders({ "content-type": "application/json" }), body: JSON.stringify({ leaseToken, nonce: submissionNonce }),
       });
       const submissionAttempt = await beginGenerationSubmission({ task, baselineRecordKeys, pageUrl: page.url(), workspaceName, nonce: submissionNonce, workspaceNames: beforeSubmissionNames,
         getTask: () => getTask(kernelApi, jobId),
@@ -1673,7 +1679,7 @@ const workspaceUrl = await persistSubmittedWorkspaceUrl(page, task, kernelApi, j
       const heartbeat = setInterval(() => {
         void jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/heartbeat`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: internalAuthHeaders({ "content-type": "application/json" }),
           body: JSON.stringify({ leaseToken, leaseSeconds: 600 }),
         }).catch(() => {});
       }, 60_000);
@@ -1796,7 +1802,7 @@ const workspaceUrl = await persistSubmittedWorkspaceUrl(page, task, kernelApi, j
           try {
             await jsonFetch(task.resultCallback.url, {
               method: "POST",
-              headers: { "content-type": "application/json" },
+              headers: internalAuthHeaders({ "content-type": "application/json" }),
               body: JSON.stringify({ token: task.resultCallback.token, localPath: targetPath }),
             });
           } catch (error) {
@@ -1861,7 +1867,7 @@ const workspaceUrl = await persistSubmittedWorkspaceUrl(page, task, kernelApi, j
     leaseToken = claimed.leaseToken;
     preparationHeartbeat = setInterval(() => {
       if (leaseToken) jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/heartbeat`, {
-        method: "POST", headers: { "content-type": "application/json" },
+        method: "POST", headers: internalAuthHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({ leaseToken, leaseSeconds: 600 }),
       }).catch(() => {});
     }, 60_000);
@@ -2007,7 +2013,7 @@ const workspaceUrl = await persistSubmittedWorkspaceUrl(page, task, kernelApi, j
       try {
         await jsonFetch(`${kernelApi}/api/browser-automation/jimeng/tasks/${encodeURIComponent(jobId)}/release`, {
           method: "POST",
-          headers: { "content-type": "application/json" },
+          headers: internalAuthHeaders({ "content-type": "application/json" }),
           body: JSON.stringify({ leaseToken }),
         });
       } catch {}

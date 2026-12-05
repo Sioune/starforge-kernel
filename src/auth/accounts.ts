@@ -204,7 +204,10 @@ export function registerWithInvite(db: AccountDatabase, input: { email: string; 
   if (findUserByEmail(db, input.email)) throw Object.assign(new Error("该邮箱已注册"), { code: "EMAIL_TAKEN" });
   db.exec("BEGIN IMMEDIATE");
   try {
-    const user = createUser(db, { email: input.email, password: input.password, displayName: input.displayName, role: invite.role });
+    // 第一个账号接管既有数据（默认工作区），之后的账号各自独立。
+    const firstUser = countUsers(db) === 0;
+    const user = createUser(db, { email: input.email, password: input.password, displayName: input.displayName,
+      role: invite.role, workspace: firstUser ? "legacy" : undefined });
     const changed = db.prepare(`UPDATE invites SET used_by = ?, used_at = ? WHERE code = ? AND used_by IS NULL`)
       .run(user.id, new Date().toISOString(), invite.code);
     if (!Number(changed.changes)) throw Object.assign(new Error("邀请码已被使用"), { code: "INVITE_USED" });
