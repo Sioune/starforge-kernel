@@ -34,11 +34,13 @@ export function tokenMatches(headers: { authorization?: string | null; "x-starfo
   return diff === 0;
 }
 
-/** 匿名可访问的只有只读健康检查与同源本地令牌端点；其余一律需要令牌。 */
+/** 匿名可访问的只有只读健康检查、本地令牌端点，以及自带令牌的即梦结果回调。 */
 export function protectedApiPath(path: string, method: string): boolean {
   const normalized = String(path ?? "").replace(/\/+$/u, "").replace(/^\/api(?=\/|$)/u, "");
   if (method === "OPTIONS") return false;
   if (normalized === "/local-token") return false;
+  // 即梦页面用任务自带的随机令牌回调；它无法携带内核访问令牌，由处理器自行校验。
+  if (/^\/browser-automation\/jimeng\/tasks\/[^/]+\/result-callback$/u.test(normalized)) return false;
   const health = normalized === "/health";
   if (method === "HEAD") return health ? false : true;
   if (method === "GET" && health) return false;

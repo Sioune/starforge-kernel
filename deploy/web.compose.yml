@@ -1,0 +1,35 @@
+# 星火内核 · 页面编排（页面在服务器，执行在本机）
+#
+# 用法（仓库根目录执行）：
+#   cp deploy/env.web.example .env.web
+#   # 填入执行机地址与令牌
+#   docker compose --env-file .env.web -f deploy/web.compose.yml up -d --build
+#
+# 这个编排只跑 nginx 页面容器，不跑内核；真正的生成/渲染/即梦都在你电脑上。
+name: starforge-kernel-web
+
+services:
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+    image: starforge-kernel-web:latest
+    container_name: starforge-kernel-web
+    environment:
+      KERNEL_UPSTREAM_URL: ${KERNEL_UPSTREAM_URL:?请设置执行机地址，例如 https://xxx.trycloudflare.com}
+      KERNEL_UPSTREAM_TOKEN: ${KERNEL_UPSTREAM_TOKEN:?请填入执行机 production.env 里的 KERNEL_PUBLIC_TOKEN}
+    # 与共享 nginx 同网络，由共享 nginx 反代到 8080；也可直接发布端口
+    # ports:
+    #   - "8080:8080"
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - webnet
+
+networks:
+  webnet:
+    external: true

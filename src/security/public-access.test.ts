@@ -37,6 +37,9 @@ test("健康检查可匿名，其余接口必须带令牌", () => {
   assert.equal(protectedApiPath("/api/health", "POST"), true);
   assert.equal(protectedApiPath("/api/dramas", "OPTIONS"), false);
   assert.equal(protectedApiPath("/api/local-token", "GET"), false);
+  // 即梦结果回调自带任务随机令牌，不能被内核令牌挡住
+  assert.equal(protectedApiPath("/api/browser-automation/jimeng/tasks/job_1/result-callback", "POST"), false);
+  assert.equal(protectedApiPath("/api/browser-automation/jimeng/tasks/job_1/heartbeat", "POST"), true);
 });
 
 test("只有回环地址的本机页面能取本地令牌", () => {
