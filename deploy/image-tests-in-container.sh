@@ -36,7 +36,10 @@ run_one() {
   key=${f//\//_}
   log="$OUT/logs/$key.log"
   s=$(date +%s)
-  timeout 300 node --import ./scripts/test-runtime-isolation.mjs --import "$KEEPALIVE" --test --test-force-exit --test-timeout=150000 "$f" </dev/null >"$log" 2>&1
+  # 全局超时放宽到 600 秒：Node 的测试框架把整个测试文件也算一个测试，最慢的一个文件在 x86_64 上约 90 秒、
+  # 在服务器的 ARM64 上约 150 秒，按单个用例的量级给（比如 150 秒）会把它误报成超时。项目自己的发布验证
+  # 也不设全局超时，个别用例自带超时。外层的 timeout 只比它略长，防止进程挂死时一直等。
+  timeout 660 node --import ./scripts/test-runtime-isolation.mjs --import "$KEEPALIVE" --test --test-force-exit --test-timeout=600000 "$f" </dev/null >"$log" 2>&1
   code=$?
   pass=$(awk '$1=="#" && $2=="pass" {print $3}' "$log"); fail=$(awk '$1=="#" && $2=="fail" {print $3}' "$log")
   e=$(date +%s)

@@ -156,7 +156,11 @@ if [ "${SKIP_BUILD:-0}" = "1" ]; then
   [ -n "$BUNDLE" ] || { echo "错误：dist/ 没有现成包；去掉 SKIP_BUILD 全新打包，或先跑 deploy/build-bundle.sh"; exit 1; }
   echo "复用现有包：$BUNDLE"
 else
-  BUNDLE=$(deploy/build-bundle.sh | tee /dev/stderr | tail -n 1)
+  # 打包脚本的输出照常显示，同时取最后一行（部署包的路径）。不用 tee /dev/stderr：
+  # 把本次发布的输出重定向到文件（留发布日志）时，它会清空文件里在这之前的内容
+  build_output=$(deploy/build-bundle.sh 2>&1) || { printf '%s\n' "$build_output" >&2; exit 1; }
+  printf '%s\n' "$build_output" >&2
+  BUNDLE=$(printf '%s\n' "$build_output" | tail -n 1)
   [ -n "$BUNDLE" ] || exit 1
 fi
 BASENAME=$(basename "$BUNDLE")

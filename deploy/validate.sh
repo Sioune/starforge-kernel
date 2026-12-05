@@ -325,6 +325,8 @@ else
 fi
 check '容器内脚本：渲染与建表相关的测试不在跳过清单里（它们正是这道检查要守的）' "$IN_IMAGE" '^    (src/assembly|src/db|src/pipeline/(delivery-checkpoint-closure|identity-decisions))' invert=1
 check '容器内脚本：测试进程跑完即退出' "$IN_IMAGE" '--test-force-exit'
+check '容器内脚本：全局超时是 600 秒（Node 把整个测试文件也算一个测试，最慢的文件在 ARM64 上约 150 秒，给短了会误报超时）' "$IN_IMAGE" '--test-timeout=600000'
+check '发布日志重定向到文件时不会被清空（打包输出不接 tee /dev/stderr）' "$REL" '[|] *tee /dev/stderr' invert=1
 check '容器内脚本：有必须通过的测试失败时退出码为 1' "$IN_IMAGE" '^\[ "\$failed" -eq 0 \]$'
 
 echo
