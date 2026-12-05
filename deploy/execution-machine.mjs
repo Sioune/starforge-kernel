@@ -252,8 +252,11 @@ function syncTunnel() {
   });
 }
 
-const supervisorAlive = kernel => Date.now() - Date.parse(kernel.heartbeat?.at ?? "") < HEARTBEAT_MAX_AGE_MS;
-const RELAUNCH_REASON = "内核保活进程没有心跳，已拉起";
+// 保活进程正常退出时会把 supervisor 这一项清空，所以它为空就是肯定没在运行（光看心跳不行：刚停止完紧接着启动时，
+// 上一个保活进程的心跳还新鲜）。它为空之外，还要心跳新鲜——保活进程被强行结束时这一项来不及清空，只能靠心跳发现
+const supervisorAlive = kernel => Boolean(kernel.supervisor)
+  && Date.now() - Date.parse(kernel.heartbeat?.at ?? "") < HEARTBEAT_MAX_AGE_MS;
+const RELAUNCH_REASON = "内核保活进程没有在运行，已拉起";
 const STOPPING_REASON = "内核处于维护停止状态，已拉起保活进程：它会结束还在运行的内核，然后自己退出";
 
 let probes = 0;
