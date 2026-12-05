@@ -22,7 +22,9 @@
 # 服务器侧日常运维（看状态/日志/重启/冒烟/换隧道地址）用 deploy/server.sh。
 #
 # 服务器一次性输入（都不入 Git、不进部署包）——本机有就自动上传，本机没有就沿用服务器上现有的：
-#   .env.web          执行机地址与令牌（模板 deploy/env.web.example）
+#   .env.web          执行机地址与令牌（模板 deploy/env.web.example）。令牌以本机这份为准；隧道地址以服务器上现有的为准：
+#                     执行机的隧道地址一变，那边的守护脚本就更新服务器上的这份，本机的多半是旧的，
+#                     所以发布时会先把服务器上的地址抄回本机这份，再上传
 #   deploy/certs/     证书与私钥，沿用证书商原文件名；用其中哪两个文件以 deploy/nginx/starforge-kernel.conf 为准
 # 续证书＝用同名新文件覆盖本机 deploy/certs/ 下的旧文件，重跑本脚本。
 set -euo pipefail
@@ -75,8 +77,31 @@ if [ "${REMOTE_DIR:0:1}" = "/" ]; then APP_PATH="$REMOTE_DIR"; else APP_PATH="$H
 mkdir -p "$APP_PATH/deploy/certs"
 REMOTE
 if [ -f "$ENV_FILE" ]; then
+  # 隧道地址以服务器上现有的为准，令牌以本机这份为准。临时隧道的地址一变，执行机上的守护脚本就把服务器上的
+  # .env.web 改成新地址（deploy/server.sh upstream），本机这份多半还是旧的：照传上去会把服务器上的改成失效的地址，
+  # 接着远端前置检查失败，服务器上就留下一个坏的 .env.web。所以还是同一台执行机（令牌相同）时，先把服务器上的
+  # 地址抄回本机这份再上传；换了执行机（令牌跟着变）时本机这份整个作数，原样上传，由远端前置检查去验
+  server_values=$("${SSH[@]}" "REMOTE_DIR=$REMOTE_DIR ENV_FILE=$ENV_FILE bash -s" <<'REMOTE'
+set -euo pipefail
+if [ "${REMOTE_DIR:0:1}" = "/" ]; then APP_PATH="$REMOTE_DIR"; else APP_PATH="$HOME/$REMOTE_DIR"; fi
+# 只取这两个值，不回显别的行
+env_value() { grep -E "^$1=" "$APP_PATH/$ENV_FILE" 2>/dev/null | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e 's/\r$//' || true; }
+echo "$(env_value KERNEL_UPSTREAM_URL) $(env_value KERNEL_UPSTREAM_TOKEN)"
+REMOTE
+  ) || { echo "错误：读不到服务器上的 $ENV_FILE"; exit 1; }
+  read -r server_upstream server_token <<< "$server_values"
+  if [ -n "$server_upstream" ] && [ "$server_token" = "$web_token" ] && [ "$server_upstream" != "$web_upstream" ]; then
+    printf '%s' "$server_upstream" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$' \
+      || { echo "错误：服务器上的 $ENV_FILE 里执行机地址的格式不对：$server_upstream；核对后用 deploy/server.sh upstream <地址> 改正再发布"; exit 1; }
+    awk -v url="$server_upstream" '
+      /^KERNEL_UPSTREAM_URL=/ { if (!done) { print "KERNEL_UPSTREAM_URL=" url; done = 1 }; next }
+      { print }
+      END { if (!done) print "KERNEL_UPSTREAM_URL=" url }' "$ENV_FILE" > "$ENV_FILE.new" && mv "$ENV_FILE.new" "$ENV_FILE"
+    echo "   ℹ 本机 $ENV_FILE 里的执行机地址是旧的，已按服务器上现在的地址改好：$web_upstream → $server_upstream"
+    web_upstream=$server_upstream
+  fi
   scp -q -i "$SSH_KEY" "$ENV_FILE" "$REMOTE:$REMOTE_DIR/$ENV_FILE"
-  echo "   ✓ 已上传 $ENV_FILE"
+  echo "   ✓ 已上传 $ENV_FILE（执行机 $web_upstream；令牌不回显）"
 else
   echo "   本机没有 $ENV_FILE，沿用服务器上现有的"
 fi

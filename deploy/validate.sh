@@ -226,6 +226,12 @@ check '要发布的编排是页面容器 deploy/web.compose.yml' "$REL" '^COMPOS
 check '前置检查含共享 nginx 健康' "$REL" 'semgravio-nginx'
 check '前置检查含 webnet' "$REL" 'docker network inspect webnet'
 check '环境值文件会上传（本机有才上传）' "$REL" 'scp -q -i "\$SSH_KEY" "\$ENV_FILE"'
+# 隧道地址只在该服务器上保持最新（执行机的守护脚本一直在更新它）：本机这份过期时照传上去，前置检查会失败，
+# 服务器上还会留下一个失效的地址
+check '.env.web：令牌以本机的为准，隧道地址以服务器上现有的为准' "$REL" '^  # 隧道地址以服务器上现有的为准，令牌以本机这份为准'
+check '.env.web：本机的执行机地址过期时，先按服务器上的改好再上传' "$REL" '已按服务器上现在的地址改好'
+check '.env.web：只有令牌相同（还是同一台执行机）且地址不同时才沿用服务器上的地址；换了执行机时本机这份整个作数' "$REL" '\[ "\$server_token" = "\$web_token" \] && \[ "\$server_upstream" != "\$web_upstream" \]'
+check '.env.web：服务器上的地址格式不对就中止，不去改服务器上的文件' "$REL" '服务器上的 \$ENV_FILE 里执行机地址的格式不对'
 check '.env.web 在服务器上只给属主读写' "$REL" 'chmod 600 "\$APP_PATH/\.env\.web"'
 check '前置检查含执行机地址与令牌的格式（值会原样进页面容器的 nginx 配置）' "$REL" 'KERNEL_UPSTREAM_URL 要填执行机内核的根地址'
 check '前置检查含执行机内核在线（从服务器访问执行机的 /api/health）' "$REL" '执行机内核在线：\$upstream'
