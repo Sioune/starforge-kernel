@@ -1,0 +1,15 @@
+# 构建上下文＝仓库根。白名单：只放行 deploy/app.Dockerfile 构建用得到的路径，其余一律不进上下文
+# （含本机 node_modules——里面是 Windows 二进制，混进 Linux 镜像会出错；.env* 带密钥；
+# data/ 是本地数据；deploy/certs/ 是证书私钥）。
+# tools 要放行：src 运行时直接 import tools/jimeng/scripts 下的模块，缺了应用起不来。
+# 与 deploy/build-bundle.sh 的打包清单保持一致（deploy/validate.sh 校验），改这里要两处一起改。
+*
+!package.json
+!package-lock.json
+!vite.config.ts
+!src
+!web
+!scripts
+!tools
+!requirements-face-grid.txt
+!requirements-reference-upload.txt
