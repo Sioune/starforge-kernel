@@ -101,6 +101,13 @@ if [ "$health_code" = "200" ]; then
       miss "外部运行时 $tool 不可用（/api/health 的 systemTools.$tool 不是 available:true，查构建日志里 apt-get 与 pip 两步）"
     fi
   done
+  # FFmpeg 的主版本：成片渲染用到 FFmpeg 7 起才支持的参数，版本过低时启动和页面全都正常，只有渲染成片才失败
+  ffmpeg_major=$(grep -oE '"ffmpeg":\{[^}]{0,600}\}' <<< "$health_body" | head -1 | grep -oE '"version":"ffmpeg version [0-9]+' | grep -oE '[0-9]+$')
+  if [ -n "$ffmpeg_major" ] && [ "$ffmpeg_major" -ge 7 ]; then
+    pass "FFmpeg 主版本：$ffmpeg_major（不低于 7）"
+  else
+    miss "FFmpeg 版本断言失败：读到 ${ffmpeg_major:-不到版本}（期望不低于 7；镜像不是按当前的 deploy/app.Dockerfile 构建的，见部署文档 §5.2）"
+  fi
 fi
 
 # 6. 公开图床路由：/ref/* 不需要登录（供应商的下载器不带凭据），不存在的文件由应用回 404

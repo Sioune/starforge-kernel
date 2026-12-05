@@ -59,9 +59,10 @@ LOCAL='deploy/local.sh'
 LOCAL_APP='deploy/app-local.compose.yml'
 
 echo '== A. 镜像与生产编排 =='
-check 'Dockerfile deps 阶段（按锁文件装依赖）' "$DOCKERFILE" '^FROM node:22-bookworm-slim AS deps$'
-check 'Dockerfile builder 阶段（前端构建）' "$DOCKERFILE" '^FROM node:22-bookworm-slim AS builder$'
-check 'Dockerfile runtime 阶段只留生产依赖与产物' "$DOCKERFILE" '^FROM node:22-bookworm-slim AS runner$'
+check 'Dockerfile deps 阶段（按锁文件装依赖）' "$DOCKERFILE" '^FROM node:22-trixie-slim AS deps$'
+check 'Dockerfile builder 阶段（前端构建）' "$DOCKERFILE" '^FROM node:22-trixie-slim AS builder$'
+check 'Dockerfile runtime 阶段只留生产依赖与产物' "$DOCKERFILE" '^FROM node:22-trixie-slim AS runner$'
+check 'Dockerfile 不再使用 Debian 12 基础镜像（自带 FFmpeg 5.1，不认代码用的 -enc_time_base filter）' "$DOCKERFILE" 'bookworm' invert=1
 check 'Dockerfile 固化 NODE_ENV=production' "$DOCKERFILE" 'ENV NODE_ENV=production'
 check 'Dockerfile 以非 root 用户运行' "$DOCKERFILE" '^USER node$'
 check 'Dockerfile 不要求登录相关的构建参数（本版本没有登录）' "$DOCKERFILE" 'CLERK' invert=1
@@ -70,8 +71,16 @@ check 'Dockerfile 字体映射自检（Microsoft YaHei → Noto Sans CJK SC）' 
 check 'Dockerfile 字体映射自检（SimSun → Noto Serif CJK SC）' "$DOCKERFILE" "fc-match .*'SimSun' \| grep -q '\^Noto Serif CJK SC'"
 check 'Dockerfile 字体映射自检（KaiTi → AR PL UKai CN）' "$DOCKERFILE" "fc-match .*'KaiTi' \| grep -q '\^AR PL UKai CN'"
 check 'Dockerfile 思源宋体文件自检（前情回顾、下集预告的包装模板按绝对路径用它）' "$DOCKERFILE" 'test -f /usr/share/fonts/opentype/noto/NotoSerifCJK-Bold\.ttc'
+check 'Dockerfile DejaVu 字体文件自检（质检缩略图的时间标签按绝对路径用它）' "$DOCKERFILE" 'test -f /usr/share/fonts/truetype/dejavu/DejaVuSans\.ttf'
+# 构建自检是防止「环境又出问题」的第一道保险：基础镜像里的工具不满足代码要求时，构建直接失败，带不到线上
+check 'Dockerfile FFmpeg 自检：实际用 -enc_time_base filter 编码一段（FFmpeg 7 起才支持，成片渲染在用）' "$DOCKERFILE" '-enc_time_base:v filter'
+check 'Dockerfile FFmpeg 自检：代码点名用到的编码器逐项确认' "$DOCKERFILE" 'encoder=libx264 encoder=libx265 encoder=aac encoder=flac encoder=alac encoder=pcm_s16le encoder=libwebp'
+check 'Dockerfile FFmpeg 自检：字幕烧录与文字滤镜逐项确认' "$DOCKERFILE" 'filter=ass filter=drawtext'
+check 'Dockerfile FFmpeg 自检：缺任何一项就构建失败' "$DOCKERFILE" 'FFmpeg 缺少 \$item.*>&2; exit 1'
+check 'Dockerfile apt 源可用构建参数替换，默认官方源（服务器不变；本地网络不通时换镜像）' "$DOCKERFILE" '^ARG DEBIAN_MIRROR=http://deb\.debian\.org$'
 check 'Dockerfile 装 Python 依赖清单' "$DOCKERFILE" '-r requirements-face-grid.txt -r requirements-reference-upload.txt'
 check 'Dockerfile 把 tools 带进镜像（src 运行时直接 import tools/jimeng/scripts）' "$DOCKERFILE" '^COPY --from=builder --chown=node:node /app/tools \./tools$'
+check 'Dockerfile 把 web 源码带进镜像（发布前的镜像内测试要用：web 下的测试、服务端测试 import 的共享模块与样图）' "$DOCKERFILE" '^COPY --from=builder --chown=node:node /app/web \./web$'
 check 'Dockerfile 数据目录沿用线上数据卷的路径且归 node' "$DOCKERFILE" 'chown node:node /home/runner/starforge-data'
 check 'Dockerfile Codex 沙箱改用 Landlock（默认安全设置的容器里 bubblewrap 起不来）' "$DOCKERFILE" 'use_legacy_landlock = true'
 check 'Dockerfile 启动命令：node scripts/start-production.mjs' "$DOCKERFILE" '^CMD \["node", "scripts/start-production\.mjs"\]$'
@@ -212,6 +221,8 @@ check '服务器构建带 --env-file' "$REL" 'docker compose --env-file \.env\.p
 check 'conf 与证书只经门禁安装' "$REL" 'install-nginx-conf\.sh" "\$SERVICE"'
 check '发布含上传步骤（scp）' "$REL" 'scp -q -i'
 check 'SKIP_BUILD=1 复用现有包开关' "$REL" 'SKIP_BUILD'
+check '发布前在要上线的镜像里跑测试（第二道保险，部署层面的检查发现不了工具链与代码不匹配）' "$REL" 'deploy/verify-image\.sh'
+check '跳过镜像内测试必须显式写 SKIP_IMAGE_TESTS=1' "$REL" 'SKIP_IMAGE_TESTS:-0'
 check '发布冒烟走共用脚本 deploy/smoke-remote.sh' "$REL" 'bash deploy/smoke-remote\.sh'
 # 门禁 reload 的瞬间旧 nginx 进程还在应答；就绪探测若带 -k，别的站点会替本站回 200，冒烟就会打到旧配置
 check '就绪探测不带 -k（必须由本站证书应答，别的站点冒充不了）' "$REL" "until \[ \"\\\$\(curl -s -o /dev/null -w '%\{http_code\}' --resolve"
@@ -225,6 +236,8 @@ check '冒烟断言后台自动化开关与环境值一致' "$SMOKE" 'json_bool 
 check '冒烟断言发行自动化关闭' "$SMOKE" 'json_bool distributionAutomationEnabled'
 check '冒烟断言即梦浏览器接管关闭' "$SMOKE" 'json_bool jimengAutoTakeoverEnabled'
 check '冒烟断言镜像里的外部运行时可用（ffmpeg / ffprobe / python）' "$SMOKE" 'for tool in ffmpeg ffprobe python; do'
+check '冒烟断言 FFmpeg 主版本不低于 7（成片渲染的要求，版本过低时只有渲染才失败）' "$SMOKE" '^\s*ffmpeg_major=.*"version":"ffmpeg version \[0-9\]+'
+check '冒烟的 FFmpeg 版本断言在线上不满足时判失败' "$SMOKE" '"\$ffmpeg_major" -ge 7'
 check '冒烟断言公开图床路由 /ref/*' "$SMOKE" '/ref/'
 check '冒烟断言前端入口脚本取得到' "$SMOKE" '/assets/index-'
 check '冒烟的域名由调用方传入（脚本内不重复写）' "$SMOKE" 'siounexzhao\.com|semgravio\.com' invert=1
@@ -292,6 +305,27 @@ check '恢复脚本：先取到临时目录并校验数据库，通过了才替�
 check '恢复脚本：校验不过时带走临时目录' "$RESTORE" "trap 'rm -rf \"\\\$WORK\"' EXIT"
 check '恢复脚本：换上之后取消清除，旧数据留在 old/ 供人工确认' "$RESTORE" '^trap - EXIT$'
 check '恢复脚本：只恢复数据库时媒体文件不动' "$RESTORE" 'for entry in "\$DATA"/kernel\.sqlite\*; do mv'
+
+echo '== L. 发布前在镜像里跑测试 =='
+VERIFY='deploy/verify-image.sh'
+IN_IMAGE='deploy/image-tests-in-container.sh'
+check '宿主机脚本：本机没有 docker 或 docker 没运行时明确报错，不静默通过' "$VERIFY" '本机没有 docker'
+check '宿主机脚本：构建用的是服务器上同一份 Dockerfile' "$VERIFY" 'docker build .*-f deploy/app\.Dockerfile'
+check '宿主机脚本：镜像构建失败即中止' "$VERIFY" '镜像构建失败'
+check '宿主机脚本：容器内脚本经标准输入传入（测的是镜像自带的代码，不挂载本机源码）' "$VERIFY" '<deploy/image-tests-in-container\.sh'
+check '宿主机脚本：测试数据目录指到容器内临时目录（不写镜像的数据目录）' "$VERIFY" 'KERNEL_DATA_DIR=/tmp/kernel-test-data'
+check '宿主机脚本：镜像内测试有失败即非零退出' "$VERIFY" '^exit "\$code"$'
+check '容器内脚本：遍历镜像里的全部测试文件（新增的测试自动纳入）' "$IN_IMAGE" 'src/\*\*/\*\.test\.ts web/\*\*/\*\.test\.ts scripts/\*\.test\.mjs tools/\*\*/\*\.test\.mjs'
+check '容器内脚本：跳过清单每条都写明原因（单行写法）' "$IN_IMAGE" '^    [^ ].*\) echo "[^"]+" ;;$'
+# 多行写法：模式行的下一行必须是带原因的 echo，不能只登记文件不写原因
+if awk '/^skip_reason\(\) \{/ { in_list = 1; next } in_list && /^}/ { in_list = 0 } in_list && /^    [^ ].*\)$/ { if (getline != 1 || $0 !~ /^      echo "[^"]+" ;;$/) bad = 1 } END { exit bad + 0 }' "$IN_IMAGE"; then
+  ok '容器内脚本：跳过清单每条都写明原因（多行写法）'
+else
+  bad '容器内脚本的跳过清单里有条目没写原因'
+fi
+check '容器内脚本：渲染与建表相关的测试不在跳过清单里（它们正是这道检查要守的）' "$IN_IMAGE" '^    (src/assembly|src/db|src/pipeline/(delivery-checkpoint-closure|identity-decisions))' invert=1
+check '容器内脚本：测试进程跑完即退出' "$IN_IMAGE" '--test-force-exit'
+check '容器内脚本：有必须通过的测试失败时退出码为 1' "$IN_IMAGE" '^\[ "\$failed" -eq 0 \]$'
 
 echo
 if [ "$fail" -eq 0 ]; then
