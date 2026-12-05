@@ -20,9 +20,10 @@ export default defineConfig(({ command }) => {
       },
       {
         name: "starforge-precompressed-chunks",
-        async closeBundle() {
+        async writeBundle() {
           if (command !== "build") return;
           const dir = join(process.cwd(), "dist", "web", "assets");
+          try { await readdir(dir); } catch { return; }
           for (const name of await readdir(dir)) {
             if (!/\.(js|css)$/.test(name)) continue;
             const bytes=await readFile(join(dir,name));

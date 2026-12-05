@@ -1,5 +1,5 @@
 import { Component, startTransition, useCallback, useEffect, useMemo, useRef, useState, type ErrorInfo, type ReactNode } from "react";
-import { type AssetNavOverview, type PipelineExecutionItem } from "./api.ts";
+import { type AssetNavOverview, type PipelineExecutionItem, currentApiBase } from "./api.ts";
 import { pipelineTaskEntries, pipelineTaskPresentation } from "./pipeline-task-entries.ts";
 import { pipelineAttentionNotices, readAttentionAcknowledgements, PIPELINE_ATTENTION_ACK_KEY } from "./pipeline-attention.ts";
 import {PipelineMessage} from "./pipeline-message.tsx";
@@ -1502,7 +1502,7 @@ export default function App() {
 
         <footer className="sidebar-footer">
           {lastDramaId && <a href={`#/drama/${lastDramaId}`}><span>↗</span><span>继续上次漫剧</span></a>}
-          <span className="sidebar-local-status"><i />本机工作区已连接</span>
+          <span className="sidebar-local-status"><i />{currentApiBase() ? "已连接执行机" : "本机工作区已连接"}</span>
         </footer>
       </aside>
       <main className="main">
@@ -1537,7 +1537,7 @@ export default function App() {
                 </select>
               </label>
             )}
-            <div className="workspace-status"><span />{activeDrama?.title ?? "本机内核"}</div>
+            <div className="workspace-status"><span />{activeDrama?.title ?? (currentApiBase() ? "远程执行机" : "本机内核")}</div>
           </div>
         </header>
         {unavailableSystemTools.length > 0 && (

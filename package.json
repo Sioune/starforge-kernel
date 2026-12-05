@@ -25,7 +25,8 @@
     "benchmark:tasks": "node scripts/benchmark-task-feed.mjs",
     "backup:db": "node scripts/backup-database.mjs",
     "data:relocate": "node scripts/relocate-data-paths.mjs",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "web:public": "node scripts/public-web.mjs"
   },
   "dependencies": {
     "@hono/node-server": "^1.14.0",

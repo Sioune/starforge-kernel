@@ -1,0 +1,94 @@
+# 远程界面部署：页面在公网，执行在本机
+
+## 为什么要这样
+
+星火内核原本是"本机应用"：SQLite、素材文件、PowerShell、FFmpeg、Python、即梦浏览器都在执行机上。
+把整套内核搬到一台普通云主机上并不现实——那台机器没有你的浏览器登录态、没有 GPU/媒体工具链，
+也不该由它来支付生图/生视频费用。
+
+所以生产形态定为：
+
+```
+浏览器（任何地方）
+      │  HTTPS
+      ▼
+静态页面（Cloudflare Pages / Vercel / 任意静态托管）   ← 只有 web 构建产物
+      │  HTTPS + Bearer 令牌
+      ▼
+隧道（cloudflared 等）→ 本机内核 http://127.0.0.1:8788   ← 真正执行
+```
+
+页面只是界面；生成、渲染、字幕、即梦提交全部在本机执行。
+
+## 一、执行机（本机）
+
+1. 在 `C:\Starforge\shared\production.env` 增加：
+
+```ini
+KERNEL_PUBLIC_TOKEN=换成一串足够长的随机值
+# 可选：只允许指定页面来源；不写则允许任意来源（仍由令牌把关）
+KERNEL_PUBLIC_ORIGINS=https://你的页面域名
+```
+
+2. 重启内核服务（supervisor），确认：
+
+```powershell
+# 健康检查匿名可访问
+curl.exe http://127.0.0.1:8788/api/health
+# 其它接口需要令牌
+curl.exe -H "Authorization: Bearer <令牌>" http://127.0.0.1:8788/api/dramas
+```
+
+未设置 `KERNEL_PUBLIC_TOKEN` 时行为与以前完全一致（本机直连、不需要令牌）。
+
+## 二、构建页面
+
+必须从**真实路径**构建（`C:\Starforge\current` 是 junction，Vite 会算错相对路径）：
+
+```powershell
+cd C:\Starforge\releases\<当前发布目录>
+npm run build:web        # 产物：dist/web
+```
+
+`dist/web/config.json` 默认是：
+
+```json
+{ "apiBase": "", "requireToken": true }
+```
+
+- `apiBase` 为空：页面与内核同源（本机直接打开 `http://127.0.0.1:8788`）；
+- `apiBase` 指向隧道地址：页面托管在外部时使用。
+
+## 三、建隧道并写入页面配置
+
+```powershell
+node scripts/public-web.mjs --web-dir dist/web
+```
+
+脚本会：确认本机内核在线 → 启动 cloudflared 临时隧道 → 把
+`https://xxxx.trycloudflare.com` 写进 `dist/web/config.json`。
+
+注意：临时隧道地址每次启动都会变；要固定地址请用 cloudflared 命名隧道并自己维护 `config.json`。
+
+## 四、上传静态页面
+
+把 `dist/web` 整个目录上传到静态托管（Cloudflare Pages / Vercel / 对象存储 + CDN 均可）。
+页面打开后会要求"连接执行机"，粘贴 `KERNEL_PUBLIC_TOKEN` 即可；令牌只保存在该浏览器的 localStorage。
+
+## 五、安全边界
+
+- 令牌只放在执行机的 `production.env` 和浏览器 localStorage，不写进 `config.json`；
+- 除 `GET /api/health` 外所有 `/api/*` 默认要求令牌，未配置令牌时不启用；
+- `KERNEL_PUBLIC_ORIGINS` 可进一步限制允许的页面来源；
+- 页面能力与执行机能力一致：页面上看到"缺少 powershell / worker 已关闭"说明连错了机器——
+  这是执行机（本机）的健康状态，不是页面服务器的问题。
+
+## 六、常见问题
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| 页面提示 `UNAUTHORIZED` | 令牌缺失或与执行机不一致 | 重新粘贴；确认执行机已设置并重启 |
+| 页面提示 `ORIGIN_NOT_ALLOWED` | `KERNEL_PUBLIC_ORIGINS` 不含该域名 | 补上来源或留空 |
+| 页面能打开但数据全空 | `config.json` 的 `apiBase` 指到了错误的机器 | 改成隧道地址并重新上传 |
+| 提示缺少 powershell / worker 关闭 | 连到了一个"没有执行能力"的内核实例 | 把 `apiBase` 指回本机内核；不要在其他机器上再跑一份内核 |
+| 隧道地址失效 | 临时隧道重启 | 重跑 `scripts/public-web.mjs` 并重传 `config.json` |

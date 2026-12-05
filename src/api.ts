@@ -1,4 +1,5 @@
 ﻿import { Hono, type Context } from "hono";
+import { localTokenRequestAllowed, originAllowed, protectedApiPath, resolvePublicAccess, tokenMatches } from "./security/public-access.ts";
 import { manualAssetRefConflict } from "./assets/asset-coverage-basis.ts";
 import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./engine/job-business-owner.ts";
 import { jimengPreparationIssue, installJimengKeyframeEligibility } from "./engine/jimeng-input-eligibility.ts";
@@ -225,6 +226,39 @@ installJimengKeyframeEligibility(assetId => {
   return !qc || keyframeQcAccepted(qc);
 });
 export const api = new Hono();
+
+// 公网界面模式：页面托管在外部（如 Cloudflare Pages / Vercel），执行仍在本机内核。
+// 只有配置了 KERNEL_PUBLIC_TOKEN 才启用；健康检查保持匿名，其余接口一律校验令牌。
+const publicAccess = resolvePublicAccess();
+if (publicAccess) {
+  api.use("*", async (c, next) => {
+    const origin = c.req.header("origin") ?? "";
+    if (origin && !originAllowed(origin, publicAccess.origins)) {
+      return c.json({ ok: false, error: { code: "ORIGIN_NOT_ALLOWED", message: "该页面来源未被允许访问本机内核" } }, 403);
+    }
+    if (origin) {
+      c.header("access-control-allow-origin", origin);
+      c.header("vary", "origin");
+      c.header("access-control-allow-headers", "content-type,authorization,x-starforge-token,x-starforge-request-started-at");
+      c.header("access-control-allow-methods", "GET,HEAD,POST,PATCH,PUT,DELETE,OPTIONS");
+      c.header("access-control-max-age", "600");
+    }
+    if (c.req.method === "OPTIONS") return c.body(null, 204);
+    if (protectedApiPath(c.req.path, c.req.method)
+      && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") }, publicAccess.token)) {
+      return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "需要访问令牌；请在页面「连接设置」填入本机内核令牌" } }, 401);
+    }
+    await next();
+  });
+  // 本机直接打开页面时自动取令牌，避免本地界面被自己的鉴权挡住。
+  // 只有 Host 是回环地址且没有外部 Origin 才返回；隧道域名访问一律 403。
+  api.get("/local-token", c => {
+    if (!localTokenRequestAllowed(c.req.header("host"), c.req.header("origin")))
+      return c.json({ ok: false, error: { code: "LOCAL_TOKEN_DENIED", message: "只能在本机通过回环地址获取访问令牌" } }, 403);
+    return c.json({ ok: true, token: publicAccess.token });
+  });
+  console.log("[内核] 公网界面模式已启用：健康检查匿名，其余接口需要令牌");
+}
 api.use("*", (c, next) => {
   const pipelineId = c.req.header("x-kernel-pipeline-id"), runId = c.req.header("x-kernel-pipeline-run");
   if (c.req.method === "GET" || c.req.method === "HEAD" || (!pipelineId && !runId)) return next();

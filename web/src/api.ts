@@ -6,7 +6,16 @@ import { ApiReadDependencies } from "./api-invalidation.ts";
 import { notifyPipelineSave } from "./pipeline-save-events.ts";
 import type { PropState } from "../../src/shots/prop-state-evidence.ts";
 import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
-const base = "";
+let base = "";
+let publicToken = "";
+
+/** 由启动引导脚本注入：外部托管页面把 base 指向本机内核，并附带访问令牌。 */
+export function configureApi(options: { base?: string; token?: string } = {}): void {
+  base = String(options.base ?? "").replace(/\/+$/u, "");
+  publicToken = String(options.token ?? "").trim();
+}
+
+export function currentApiBase(): string { return base; }
 
 const reads = new SharedReadPool();
 const dependencies = new ApiReadDependencies();
@@ -35,7 +44,7 @@ export class WriteResultUnknownError extends Error {
 async function request<T>(method: string, path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const multipart = typeof FormData !== "undefined" && body instanceof FormData;
   const res = await fetch(base + path, { method,
-    headers: { "x-starforge-request-started-at": String(Date.now()), ...(body === undefined || multipart ? {} : { "content-type": "application/json" }) },
+    headers: { "x-starforge-request-started-at": String(Date.now()), ...(publicToken ? { authorization: `Bearer ${publicToken}` } : {}), ...(body === undefined || multipart ? {} : { "content-type": "application/json" }) },
     body: multipart ? body : body === undefined ? undefined : JSON.stringify(body), signal });
   const text = await res.text();
   let parsed: unknown = null;
