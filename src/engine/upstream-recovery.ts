@@ -38,16 +38,6 @@ export function upstreamBackoffMs(attempts: number): number {
   return UPSTREAM_BACKOFF_MS[Math.min(Math.max(0, attempts), UPSTREAM_BACKOFF_MS.length - 1)]!;
 }
 
-function ensureTable(): void {
-  run(`CREATE TABLE IF NOT EXISTS upstream_recovery (
-    target_id TEXT PRIMARY KEY,
-    attempts INTEGER NOT NULL,
-    next_at TEXT NOT NULL,
-    last_code TEXT,
-    last_message TEXT,
-    updated_at TEXT NOT NULL)`);
-}
-
 type RecoveryRow = { target_id: string; attempts: number; next_at: string };
 
 function bookkeeping(targetId: string): RecoveryRow | undefined {
@@ -88,7 +78,6 @@ function shotBusy(shotId: string): boolean {
 export async function tickUpstreamRecovery(resumeShot: (episodeId: string, shotId: string,
   options: { runId: string; checkpointId: string; checkpointUpdatedAt: string }) => Promise<unknown>,
   now = Date.now()): Promise<number> {
-  ensureTable();
   let resumed = 0;
   for (const shot of attentionShots()) {
     let error: unknown = null;
@@ -124,7 +113,6 @@ export async function tickUpstreamRecovery(resumeShot: (episodeId: string, shotI
  */
 export async function tickUpstreamRecoveryParent(resumePipeline: (episodeId: string) => unknown,
   now = Date.now()): Promise<number> {
-  ensureTable();
   const rows = all<{ id: string; episode_id: string; run_id: string; error_json: string | null; message: string | null }>(
     "SELECT id, episode_id, run_id, error_json, message FROM episode_pipelines WHERE status='attention'");
   let resumed = 0;
@@ -225,7 +213,6 @@ export function clearQuotaBlockers(checkpointId: string, message: string, now = 
 
 /** 供状态接口/日志使用：当前等待上游恢复的检查点数。 */
 export function upstreamRecoveryPending(): number {
-  ensureTable();
   return Number(get<{ n: number }>("SELECT COUNT(*) n FROM upstream_recovery WHERE next_at > ?", nowIso())?.n ?? 0);
 }
 

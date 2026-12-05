@@ -19,26 +19,10 @@ const ownerBirthCache = new Map<number, { value: ProcessBirth | null; checkedAt:
 const ownerBirthPending = new Map<number, Promise<void>>();
 const OWNER_PROBE_CACHE_MS = 5_000;
 
-export function ensureProviderAccountLeaseSchema(): void {
+/** Registers this process as a provider account lease owner. Runs with the first lease
+ * operation or an explicit invocation, so a status page read never registers an owner. */
+export function registerProviderProcessOwner(): void {
   if (initialized) return;
-  db.exec(`CREATE TABLE IF NOT EXISTS provider_account_leases (
-    id TEXT PRIMARY KEY, account_key TEXT NOT NULL, owner_id TEXT NOT NULL, task_id TEXT NOT NULL,
-    process_id INTEGER NOT NULL, process_token TEXT, capacity INTEGER NOT NULL, acquired_at INTEGER NOT NULL,
-    heartbeat_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
-  ); CREATE INDEX IF NOT EXISTS idx_provider_account_leases_account ON provider_account_leases(account_key);
-  CREATE TABLE IF NOT EXISTS provider_process_owners (process_id INTEGER PRIMARY KEY, process_token TEXT NOT NULL, registered_at INTEGER NOT NULL, os_birth TEXT);
-  CREATE TABLE IF NOT EXISTS provider_account_waiters (
-    sequence INTEGER PRIMARY KEY AUTOINCREMENT, account_key TEXT NOT NULL, task_id TEXT NOT NULL, owner_id TEXT NOT NULL,
-    task_kind TEXT NOT NULL, process_id INTEGER NOT NULL, process_token TEXT NOT NULL, capacity INTEGER NOT NULL,
-    requested_at INTEGER NOT NULL, heartbeat_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-    UNIQUE(account_key,task_id)
-  ); CREATE INDEX IF NOT EXISTS idx_provider_waiters_fifo ON provider_account_waiters(account_key,sequence);`);
-  if (!all<{ name: string }>("PRAGMA table_info(provider_account_leases)").some((column) => column.name === "process_token")) {
-    db.exec("ALTER TABLE provider_account_leases ADD COLUMN process_token TEXT");
-  }
-  if (!all<{ name: string }>("PRAGMA table_info(provider_process_owners)").some((column) => column.name === "os_birth")) {
-    db.exec("ALTER TABLE provider_process_owners ADD COLUMN os_birth TEXT");
-  }
   run("INSERT INTO provider_process_owners(process_id,process_token,registered_at,os_birth) VALUES (?,?,?,NULL) ON CONFLICT(process_id) DO UPDATE SET process_token=excluded.process_token,registered_at=excluded.registered_at,os_birth=NULL",
     process.pid, PROCESS_TOKEN, Date.now());
   initialized = true;
@@ -69,7 +53,7 @@ export function providerAccountConcurrency(profile: ProviderProfile): number {
     positiveInt(process.env[codex ? "KERNEL_CODEX_ACCOUNT_CONCURRENCY" : "KERNEL_EXTERNAL_ACCOUNT_CONCURRENCY"], 2));
 }
 
-export function providerProcessToken(): string { ensureProviderAccountLeaseSchema(); return PROCESS_TOKEN; }
+export function providerProcessToken(): string { registerProviderProcessOwner(); return PROCESS_TOKEN; }
 
 function refreshOwnerBirth(processId: number, force = false): Promise<void> {
   const pending = ownerBirthPending.get(processId);
@@ -91,7 +75,7 @@ function refreshOwnerBirth(processId: number, force = false): Promise<void> {
 
 /** Await once before startup orphan recovery. All normal scheduling only consults this asynchronous cache. */
 export async function refreshProviderOwnerIdentities(): Promise<void> {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   const owners = all<{ process_id: number }>("SELECT process_id FROM provider_process_owners");
   // Bound OS probes even if a long-lived database contains many historical owners.
   const alive = owners.filter(({ process_id }) => {
@@ -105,7 +89,7 @@ export async function refreshProviderOwnerIdentities(): Promise<void> {
 
 export function isProviderOwnerAlive(processId: number, processToken?: string | null): boolean {
   if (!Number.isInteger(processId) || processId <= 0) return false;
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   const registered = get<{ process_token: string; os_birth: string | null; registered_at: number }>(
     "SELECT process_token,os_birth,registered_at FROM provider_process_owners WHERE process_id=?", processId);
   if (processToken) {
@@ -125,7 +109,7 @@ export function isProviderOwnerAlive(processId: number, processToken?: string | 
 
 /** Expiry alone is NOT permission to overlap a live provider call. A stalled owner must abort first. */
 export function recoverDeadProviderLeases(): number {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   let recovered = 0;
   for (const row of all<{ id: string; process_id: number; process_token: string | null }>("SELECT id,process_id,process_token FROM provider_account_leases")) {
     if (!isProviderOwnerAlive(row.process_id, row.process_token)) recovered += Number(run("DELETE FROM provider_account_leases WHERE id=? AND process_id=?", row.id, row.process_id).changes);
@@ -146,7 +130,6 @@ function requestStillEligible(row: LeaseRequest, now: number): boolean {
       { type: job.target_type, id: job.target_id }) === "runnable";
   }
   if (row.task_kind === "text-invocation") {
-    if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='durable_text_invocations'")) return false;
     const call = get<{ status: string; request_json: string; scope_json: string; queue_deadline_at: number; deadline_at: number }>(
       "SELECT status,request_json,scope_json,queue_deadline_at,deadline_at FROM durable_text_invocations WHERE id=?", row.task_id);
     if (!call || call.status !== "queued" || Math.min(call.queue_deadline_at, call.deadline_at) <= now) return false;
@@ -159,7 +142,7 @@ function requestStillEligible(row: LeaseRequest, now: number): boolean {
 
 /** A waiter is a short renewable interest, not an executing lease. Expired/paused/dead requests can be removed safely. */
 export function recoverProviderLeaseRequests(accountKey?: string): number {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   const now = Date.now(); let removed = 0;
   for (const row of all<LeaseRequest>(`SELECT * FROM provider_account_waiters${accountKey ? " WHERE account_key=?" : ""}`,
     ...(accountKey ? [accountKey] : []))) {
@@ -171,12 +154,12 @@ export function recoverProviderLeaseRequests(accountKey?: string): number {
 
 /** Withdraw only waiting interest. Never releases an executing adapter's lease. */
 export function cancelProviderLeaseRequest(taskId: string): void {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   run("DELETE FROM provider_account_waiters WHERE task_id=?", taskId);
 }
 
 export function listProviderLeaseRequests() {
-  ensureProviderAccountLeaseSchema(); recoverProviderLeaseRequests();
+  registerProviderProcessOwner(); recoverProviderLeaseRequests();
   return all<LeaseRequest>("SELECT * FROM provider_account_waiters ORDER BY sequence");
 }
 
@@ -184,7 +167,7 @@ export function listProviderLeaseRequests() {
 export function tryAcquireProviderLease(profile: ProviderProfile, input: {
   ownerId: string; taskId: string; ttlMs?: number; taskKind?: LeaseTaskKind;
 }): ProviderLease | null {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   recoverDeadProviderLeases();
   const accountKey = providerAccountKey(profile), capacity = providerAccountConcurrency(profile);
   const existing = get<{ id: string; process_id: number }>(
@@ -230,7 +213,7 @@ export function tryAcquireProviderLease(profile: ProviderProfile, input: {
 }
 
 export function renewProviderLease(lease: ProviderLease, ttlMs = 30_000): boolean {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   const now = Date.now();
   return Number(run("UPDATE provider_account_leases SET heartbeat_at=?,expires_at=? WHERE id=? AND owner_id=? AND process_id=?",
     now, now + ttlMs, lease.id, lease.ownerId, lease.processId).changes) === 1;
@@ -238,7 +221,7 @@ export function renewProviderLease(lease: ProviderLease, ttlMs = 30_000): boolea
 
 /** Release only AFTER adapter.run settles, including cancellation/timeout. */
 export function releaseProviderLease(lease: ProviderLease): void {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   run("DELETE FROM provider_account_leases WHERE id=? AND owner_id=? AND process_id=?", lease.id, lease.ownerId, lease.processId);
 }
 
@@ -249,7 +232,7 @@ export function withProviderLeaseContext<T>(lease: ProviderLease, operation: () 
 export function currentProviderLease(): ProviderLease | undefined { return executionContext.getStore(); }
 
 export function listProviderLeases() {
-  ensureProviderAccountLeaseSchema();
+  registerProviderProcessOwner();
   return all<{ id: string; account_key: string; task_id: string; process_id: number; heartbeat_at: number; expires_at: number }>(
     "SELECT id,account_key,task_id,process_id,heartbeat_at,expires_at FROM provider_account_leases ORDER BY acquired_at");
 }

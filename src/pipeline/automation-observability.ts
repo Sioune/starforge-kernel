@@ -1,12 +1,7 @@
-import { all, db, get, run, toJson, fromJson } from "../db.ts";
+import { all, get, run, toJson, fromJson } from "../db.ts";
 import type { RecoveryIssue } from "./recovery-policy.ts";
 import {isTransientTechnicalFailure} from "./recovery-policy.ts";
 import {shortMessage} from "./checkpoint-messages.ts";
-
-db.exec(`CREATE TABLE IF NOT EXISTS automation_runtime_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id TEXT NOT NULL, run_id TEXT NOT NULL,
-  target_id TEXT, kind TEXT NOT NULL, detail_json TEXT NOT NULL, created_at TEXT NOT NULL
-); CREATE INDEX IF NOT EXISTS idx_automation_events_run ON automation_runtime_events(run_id,created_at);`);
 
 export function recordAutomationEvent(input: { episodeId: string; runId: string; targetId?: string;
   kind: "progress" | "recovery" | "manual-pause" | "manual-resume" | "manual-cancel" | "manual-start";
@@ -22,13 +17,12 @@ export function automationRuntimeSnapshot(dramaId?: string,summary=false) {
     SELECT p.id,p.episode_id,p.run_id,p.status,p.stage,p.state_json,p.message,p.created_at,p.updated_at,
       e.drama_id,e.code,d.title FROM episode_pipelines p JOIN episodes e ON e.id=p.episode_id
     JOIN dramas d ON d.id=e.drama_id ${dramaId ? "WHERE e.drama_id=?" : ""} ORDER BY p.updated_at DESC LIMIT 200`, ...(dramaId ? [dramaId] : []));
-  const hasShotTable = Boolean(get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'"));
   type Child = { id: string; parent_pipeline_id: string; scope_shot_id: string; shot_code: string; status: string;
     stage: string; active_job_id: string | null; state_json: string; error_json: string | null; message: string; updated_at: string };
   // The parent window is bounded at 200. Read current children and their codes in
   // one join instead of 200 parent queries plus one query per checkpoint. The
   // join also excludes stale runs, deleted shots and corrupt cross-episode rows.
-  const children = hasShotTable && rows.length ? all<Child>(`
+  const children = rows.length ? all<Child>(`
     SELECT c.id,c.parent_pipeline_id,c.scope_shot_id,s.code shot_code,c.status,c.stage,c.active_job_id,
       c.state_json,c.error_json,c.message,c.updated_at
     FROM episode_shot_pipelines c JOIN episode_pipelines p ON p.id=c.parent_pipeline_id AND p.run_id=c.run_id

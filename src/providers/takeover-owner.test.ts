@@ -12,9 +12,8 @@ process.env.KERNEL_DATA_DIR = directory;
 const { db, run } = await import("../db.ts");
 const { reserveJimengTakeover, bindJimengTakeoverProcess, finishJimengTakeover, recoverJimengTakeoverOwners,
   jimengTakeoverAction, hasJimengSubmission, recordJimengWorkerHealth, jimengWorkerHealth,
-  listJimengTakeoverOwners, ensureTakeoverOwnerSchema, validateJimengTakeoverWorkers, probeTakeoverProcess } = await import("./takeover-owner.ts");
+  listJimengTakeoverOwners, validateJimengTakeoverWorkers, probeTakeoverProcess } = await import("./takeover-owner.ts");
 const { patchJimengSubmissionGuards } = await import("./jimeng-submission-guard-patch.ts");
-ensureTakeoverOwnerSchema();
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 beforeEach(() => { run("DELETE FROM jimeng_takeover_attempts"); run("DELETE FROM jimeng_takeover_worker_health"); });
 

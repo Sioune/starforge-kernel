@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { extname, join } from "node:path";
 import type { ThreadEvent } from "@openai/codex-sdk";
-import { all, db, get, run, toJson } from "../db.ts";
+import { all, get, run, toJson } from "../db.ts";
 import type { AdapterContext, AdapterResult, SyncOutput, WorkerRequest } from "../providers/types.ts";
 import { isSelfHarmExecutionImageRefusal } from "../providers/image-safety-refusal.ts";
 import { codexConfigurationError } from "../providers/codex-output-schema.ts";
@@ -26,23 +26,6 @@ export type CodexThreadProbe = typeof probeOriginalCodexThread;
 export type CodexImageRateLimitRetryProof = { receiptAttempt: number; attempts: number; model: string };
 type RateJobSnapshot = { status: string; attempt: number; input_json: string; profile_snapshot_json: string;
   error_json: string | null; remote_task_id: string | null };
-let initialized = false;
-export function ensureCodexImageReceiptSchema(): void {
-  if (initialized) return;
-  db.exec(`CREATE TABLE IF NOT EXISTS codex_image_receipts (
-    job_id TEXT NOT NULL, attempt INTEGER NOT NULL, input_key TEXT NOT NULL, thread_id TEXT,
-    started_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, tool_completed INTEGER NOT NULL DEFAULT 0,
-    turn_completed INTEGER NOT NULL DEFAULT 0, blocked_reason TEXT, output_json TEXT,
-    PRIMARY KEY(job_id,attempt)
-  )`);
-  const columns = new Set((db.prepare("PRAGMA table_info(codex_image_receipts)").all() as { name: string }[]).map(row => row.name));
-  for (const [name, definition] of Object.entries({ tool_started: "INTEGER NOT NULL DEFAULT 0", turn_status: "TEXT",
-    terminal_error: "TEXT", runtime_key: "TEXT", requested_model: "TEXT", probe_at: "INTEGER",
-    execution_error: "TEXT", last_stream_error: "TEXT", reconnect_count: "INTEGER NOT NULL DEFAULT 0" })) {
-    if (!columns.has(name)) db.exec(`ALTER TABLE codex_image_receipts ADD COLUMN ${name} ${definition}`);
-  }
-  initialized = true;
-}
 
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
@@ -61,7 +44,6 @@ function scope(ctx: AdapterContext): CodexImageReceiptHandle | null {
   return ctx.jobId && Number.isInteger(ctx.jobAttempt) && ctx.jobAttempt! >= 1 ? { jobId: ctx.jobId, attempt: ctx.jobAttempt! } : null;
 }
 function latest(jobId: string): Receipt | undefined {
-  ensureCodexImageReceiptSchema();
   return get<Receipt>("SELECT * FROM codex_image_receipts WHERE job_id=? ORDER BY attempt DESC LIMIT 1", jobId);
 }
 const unresolved = (code: string, message: string): AdapterResult<SyncOutput> => ({ ok: false, error: { code, message, retryable: false } });
@@ -76,7 +58,6 @@ function runtimeKey(ctx: AdapterContext): string | null {
 
 export function beginCodexImageReceipt(ctx: AdapterContext, request: WorkerRequest, requestedModel?: string): CodexImageReceiptHandle | null {
   const handle = scope(ctx); if (!handle) return null;
-  ensureCodexImageReceiptSchema();
   run("INSERT INTO codex_image_receipts(job_id,attempt,input_key,started_at,updated_at,runtime_key,requested_model) VALUES (?,?,?,?,?,?,?)",
     handle.jobId, handle.attempt, inputKey(ctx, request), Date.now(), Date.now(), runtimeKey(ctx), requestedModel || null);
   return handle;
@@ -229,15 +210,14 @@ const hasUnstartedNetworkInterruption = (row: Receipt) => {
 };
 
 /** Historical diagnosis only, never retry authorization. Restricted to the old
- * no-reference asset shape so a GET cannot pack files, inspect a live thread,
- * initialize schema or silently substitute a different prepared request. */
+ * no-reference asset shape so a GET cannot pack files, inspect a live thread
+ * or silently substitute a different prepared request. */
 export function storedCodexImageRateLimitDiagnostic(
   context: Pick<AdapterContext, "profile" | "jobId" | "jobAttempt">, request: WorkerRequest,
 ): "HTTP_429" | null {
   if (!context.jobId || !Number.isSafeInteger(context.jobAttempt) || context.jobAttempt! < 1
     || context.profile.adapter !== "codex-image-agent"
-    || request.referenceImages !== undefined && !Array.isArray(request.referenceImages) || request.referenceImages?.length
-    || !get("SELECT name FROM sqlite_master WHERE type='table' AND name='codex_image_receipts'")) return null;
+    || request.referenceImages !== undefined && !Array.isArray(request.referenceImages) || request.referenceImages?.length) return null;
   const row = get<Receipt>("SELECT * FROM codex_image_receipts WHERE job_id=? ORDER BY attempt DESC LIMIT 1", context.jobId);
   const configured = typeof context.profile.config.model === "string" ? context.profile.config.model.trim() : "";
   if (!row || row.attempt !== context.jobAttempt || !row.thread_id || !/^[\w-]+$/u.test(row.thread_id)

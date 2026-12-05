@@ -1,11 +1,8 @@
 import { createHash } from "node:crypto";
-import { db, get, all, run, toJson, fromJson } from "../db.ts";
+import { get, all, run, toJson, fromJson } from "../db.ts";
 
 // Result advancement is a command. GET reads this receipt and never creates retries,
 // approves designs, edits prompts, mounts assets or invokes a model.
-db.exec(`CREATE TABLE IF NOT EXISTS job_result_receipts (
-  job_id TEXT PRIMARY KEY, version TEXT NOT NULL, response_json TEXT NOT NULL, updated_at TEXT NOT NULL
-);`);
 const active = new Map<string, Promise<Response>>();
 export function resultReceiptVersion(jobId: string): string {
   const job = get<{ status: string; output_json: string | null; error_json: string | null; target_type: string; target_id: string }>(

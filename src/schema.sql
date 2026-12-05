@@ -204,6 +204,31 @@ CREATE TABLE IF NOT EXISTS episode_pipeline_archives (
 CREATE INDEX IF NOT EXISTS idx_episode_pipeline_archives_episode
   ON episode_pipeline_archives (episode_id, created_at DESC);
 
+-- 分镜级子流水线：一条父流水线下每个分镜一行，随父流水线的运行代次隔离。
+CREATE TABLE IF NOT EXISTS episode_shot_pipelines (
+  id                 TEXT PRIMARY KEY,
+  parent_pipeline_id TEXT NOT NULL,
+  scope_shot_id      TEXT NOT NULL,
+  episode_id         TEXT NOT NULL,
+  run_id             TEXT NOT NULL,
+  status             TEXT NOT NULL,
+  stage              TEXT NOT NULL,
+  config_json        TEXT NOT NULL,
+  state_json         TEXT NOT NULL,
+  active_job_id      TEXT,
+  progress           REAL NOT NULL,
+  message            TEXT NOT NULL,
+  error_json         TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  started_at         TEXT,
+  finished_at        TEXT,
+  UNIQUE(parent_pipeline_id,run_id,scope_shot_id),
+  FOREIGN KEY(parent_pipeline_id) REFERENCES episode_pipelines(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_shot_pipeline_parent_run
+  ON episode_shot_pipelines(parent_pipeline_id,run_id,status);
+
 -- 产物
 CREATE TABLE IF NOT EXISTS assets (
   id          TEXT PRIMARY KEY,
@@ -828,4 +853,181 @@ CREATE TABLE IF NOT EXISTS automation_recovery_observations (
   resolution_evidence TEXT,
   resolution_job_id TEXT,
   PRIMARY KEY(run_id,issue_key,input_version,first_seen_at)
+);
+
+-- ── 调度、恢复与回执 ─────────────────────────────────────────────
+-- 业务表全部在本文件定义，服务启动时一次建好；请求处理和后台任务执行过程中不建表，
+-- 也不判断表是否存在。
+
+-- 上游额度/鉴权恢复后的自动接续记录：每个卡点一行，记尝试次数与下次接续时间。
+CREATE TABLE IF NOT EXISTS upstream_recovery (
+  target_id    TEXT PRIMARY KEY,
+  attempts     INTEGER NOT NULL,
+  next_at      TEXT NOT NULL,
+  last_code    TEXT,
+  last_message TEXT,
+  updated_at   TEXT NOT NULL
+);
+
+-- 人工确认的「人物/场景/道具对应关系」回执，一次决定一行，全部保留。
+CREATE TABLE IF NOT EXISTS shot_identity_decisions (
+  id           TEXT PRIMARY KEY,
+  shot_id      TEXT NOT NULL,
+  token        TEXT NOT NULL UNIQUE,
+  receipt_json TEXT NOT NULL
+);
+
+-- 任务结果推进的回执：GET 读到同一版本时直接复用，不重复对账。
+CREATE TABLE IF NOT EXISTS job_result_receipts (
+  job_id        TEXT PRIMARY KEY,
+  version       TEXT NOT NULL,
+  response_json TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+-- 自动化运行事件（进度、恢复、人工暂停/恢复/取消/启动）。
+CREATE TABLE IF NOT EXISTS automation_runtime_events (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  episode_id  TEXT NOT NULL,
+  run_id      TEXT NOT NULL,
+  target_id   TEXT,
+  kind        TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  created_at  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_automation_events_run
+  ON automation_runtime_events(run_id,created_at);
+
+-- Codex 生图回执：每次尝试一行，只存线程号与执行状态，不存提示词、图片、配置或凭据。
+CREATE TABLE IF NOT EXISTS codex_image_receipts (
+  job_id           TEXT NOT NULL,
+  attempt          INTEGER NOT NULL,
+  input_key        TEXT NOT NULL,
+  thread_id        TEXT,
+  started_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL,
+  tool_completed   INTEGER NOT NULL DEFAULT 0,
+  turn_completed   INTEGER NOT NULL DEFAULT 0,
+  blocked_reason   TEXT,
+  output_json      TEXT,
+  tool_started     INTEGER NOT NULL DEFAULT 0,
+  turn_status      TEXT,
+  terminal_error   TEXT,
+  runtime_key      TEXT,
+  requested_model  TEXT,
+  probe_at         INTEGER,
+  execution_error  TEXT,
+  last_stream_error TEXT,
+  reconnect_count  INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(job_id,attempt)
+);
+
+-- 持久化的文本调用：排队、执行、中断都落库，进程重启后按原输入接续。
+CREATE TABLE IF NOT EXISTS durable_text_invocations (
+  id                  TEXT PRIMARY KEY,
+  request_key         TEXT NOT NULL,
+  account_key         TEXT,
+  idempotency_key     TEXT,
+  scope_json          TEXT NOT NULL,
+  profile_json        TEXT NOT NULL,
+  request_json        TEXT NOT NULL,
+  status              TEXT NOT NULL,
+  attempt             INTEGER NOT NULL DEFAULT 0,
+  owner_id            TEXT,
+  process_id          INTEGER,
+  process_token       TEXT,
+  lease_id            TEXT,
+  created_at          INTEGER NOT NULL,
+  started_at          INTEGER,
+  heartbeat_at        INTEGER,
+  finished_at         INTEGER,
+  queue_deadline_at   INTEGER NOT NULL,
+  execution_deadline_at INTEGER,
+  deadline_at         INTEGER NOT NULL,
+  timeout_ms          INTEGER NOT NULL,
+  max_attempts        INTEGER NOT NULL,
+  result_json         TEXT,
+  adapter_settled_at  INTEGER,
+  retry_authorized_at INTEGER,
+  superseded_by       TEXT,
+  recovery_next_at    INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_durable_text_request
+  ON durable_text_invocations(request_key,status,created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_text_active_request
+  ON durable_text_invocations(request_key) WHERE status IN ('queued','running','interrupted');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_text_idempotency
+  ON durable_text_invocations(idempotency_key) WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_durable_text_activity
+  ON durable_text_invocations(status,process_id,adapter_settled_at);
+
+-- 供应商账号名额：正在占用的租约、排队中的申请，以及各进程的持有者身份。
+CREATE TABLE IF NOT EXISTS provider_account_leases (
+  id            TEXT PRIMARY KEY,
+  account_key   TEXT NOT NULL,
+  owner_id      TEXT NOT NULL,
+  task_id       TEXT NOT NULL,
+  process_id    INTEGER NOT NULL,
+  process_token TEXT,
+  capacity      INTEGER NOT NULL,
+  acquired_at   INTEGER NOT NULL,
+  heartbeat_at  INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_provider_account_leases_account
+  ON provider_account_leases(account_key);
+CREATE TABLE IF NOT EXISTS provider_process_owners (
+  process_id    INTEGER PRIMARY KEY,
+  process_token TEXT NOT NULL,
+  registered_at INTEGER NOT NULL,
+  os_birth      TEXT
+);
+CREATE TABLE IF NOT EXISTS provider_account_waiters (
+  sequence     INTEGER PRIMARY KEY AUTOINCREMENT,
+  account_key  TEXT NOT NULL,
+  task_id      TEXT NOT NULL,
+  owner_id     TEXT NOT NULL,
+  task_kind    TEXT NOT NULL,
+  process_id   INTEGER NOT NULL,
+  process_token TEXT NOT NULL,
+  capacity     INTEGER NOT NULL,
+  requested_at INTEGER NOT NULL,
+  heartbeat_at INTEGER NOT NULL,
+  expires_at   INTEGER NOT NULL,
+  UNIQUE(account_key,task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_provider_waiters_fifo
+  ON provider_account_waiters(account_key,sequence);
+
+-- 即梦网页自动接管：每次接管尝试一行；两张唯一索引保证同一个任务、同一个浏览器工作位
+-- 同时只有一个接管所有者。
+CREATE TABLE IF NOT EXISTS jimeng_takeover_attempts (
+  id             TEXT PRIMARY KEY,
+  task_id        TEXT NOT NULL,
+  slot           TEXT NOT NULL,
+  owner_token    TEXT NOT NULL,
+  worker_json    TEXT NOT NULL,
+  action         TEXT NOT NULL,
+  status         TEXT NOT NULL,
+  parent_pid     INTEGER NOT NULL,
+  parent_birth   TEXT NOT NULL,
+  child_pid      INTEGER,
+  child_birth    TEXT,
+  attempt        INTEGER NOT NULL,
+  failure_streak INTEGER NOT NULL DEFAULT 0,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  finished_at    INTEGER,
+  cooldown_until INTEGER NOT NULL DEFAULT 0,
+  exit_code      INTEGER,
+  error          TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jimeng_takeover_active_task
+  ON jimeng_takeover_attempts(task_id) WHERE status IN ('reserved','running');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jimeng_takeover_active_slot
+  ON jimeng_takeover_attempts(slot) WHERE status IN ('reserved','running');
+CREATE TABLE IF NOT EXISTS jimeng_takeover_worker_health (
+  slot        TEXT PRIMARY KEY,
+  worker_json TEXT NOT NULL,
+  health_json TEXT NOT NULL
 );

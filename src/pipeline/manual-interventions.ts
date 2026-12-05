@@ -57,7 +57,7 @@ function episodesFor(target: InterventionTarget): string[] {
     const row = get<{ target_type: string; target_id: string }>(`SELECT target_type,target_id FROM ${type === "job" ? "jobs" : "asset_rejections"} WHERE id=?`, id);
     return row && !["job", "rejection"].includes(row.target_type) ? episodesFor({ type: row.target_type, id: row.target_id }) : [];
   }
-  if (type === "invocation" && get("SELECT name FROM sqlite_master WHERE type='table' AND name='durable_text_invocations'")) {
+  if (type === "invocation") {
     const row = get<{ scope_json: string }>("SELECT scope_json FROM durable_text_invocations WHERE id=?", id);
     const scope = fromJson<{ targetType?: string; targetId?: string; dramaId?: string }>(row?.scope_json ?? "{}", {});
     return scope.targetId && scope.targetType && scope.targetType !== "invocation" ? episodesFor({ type: scope.targetType, id: scope.targetId })

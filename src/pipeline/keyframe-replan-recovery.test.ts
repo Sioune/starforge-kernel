@@ -468,7 +468,6 @@ test("历史计数修正拒绝换稿、换运行、外来归属、重复/缺失�
     { profileId: "different-provider" }, { activeJobId: f.jobId }, { hasRemediation: true }, { hasRecoveryRecord: true }])
     assert.equal(legacyKeyframeReplanReceipt({ ...base, ...patch }), undefined);
   const original = get<any>("SELECT input_json,output_json,error_json FROM jobs WHERE id=?", f.jobId);
-  (await import("../engine/durable-invoke.ts")).ensureDurableInvokeSchema();
   run(`INSERT INTO durable_text_invocations (id,request_key,scope_json,profile_json,request_json,status,created_at,
     queue_deadline_at,deadline_at,timeout_ms,max_attempts) VALUES (?,?,?,?,?,'queued',0,0,0,1000,2)`,
     "inflight-review", "inflight-review", toJson({ targetType: "shot", targetId: f.shot.id }), "{}", "{}");

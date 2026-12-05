@@ -18,9 +18,8 @@ export function jobBusinessOwnerDisposition(owner: unknown, target?: { type: str
   let disposition: JobOwnerDisposition = !parent || parent.run_id !== runId || ["cancelled", "completed"].includes(parent.status)
     ? "cancelled" : parent.status === "running" ? "runnable" : "waiting";
   if (disposition === "runnable" && shotNodeId) {
-    const table = get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'");
-    const child = table ? get<{ status: string }>(`SELECT status FROM episode_shot_pipelines
-      WHERE id=? AND parent_pipeline_id=? AND run_id=?`, shotNodeId, pipelineId, runId) : undefined;
+    const child = get<{ status: string }>(`SELECT status FROM episode_shot_pipelines
+      WHERE id=? AND parent_pipeline_id=? AND run_id=?`, shotNodeId, pipelineId, runId);
     disposition = !child || ["cancelled", "completed"].includes(child.status) ? "cancelled"
       : child.status === "running" ? "runnable" : "waiting";
     if (disposition === "runnable" && !shotResumeScopeAllows(fromJson(parent!.state_json, {}), runId, shotNodeId)) disposition = "waiting";

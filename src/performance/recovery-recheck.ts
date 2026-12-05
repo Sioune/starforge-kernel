@@ -17,7 +17,7 @@ const fields: Record<string, string[]> = {
 };
 
 /** Metadata only. Input/receipt changes wake passive checks; progress and heartbeats do not.
- * Lazy business tables install their hooks when created. Revisions share the caller's transaction. */
+ * Hooks are installed at startup for every table that exists. Revisions share the caller's transaction. */
 export function installRecoveryRevision(db: DatabaseSync): void {
   let tables = installed.get(db);
   if (!tables) {

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { all, db, get, run, toJson, fromJson } from "../db.ts";
+import { all, get, run, toJson, fromJson } from "../db.ts";
 import { powershellExecutable } from "../system-tools.ts";
 import type { JimengBrowserTask, JimengWorkerSlot } from "./adapters/jimeng-browser.ts";
 import { jimengPreparationIssue } from "../engine/jimeng-input-eligibility.ts";
@@ -35,30 +35,9 @@ export type TakeoverWorkerHealth = {
   worker: TakeoverWorker; status: "ready" | "offline" | "login-required" | "unknown";
   detail: string; observedAt: number; retryAfter: number;
 };
-let schemaReady = false;
-let selfIdentity: Promise<TakeoverProcessProbe> | undefined;
 const ACTIVE = "('reserved','running')";
 const nowFor = (deps: TakeoverDependencies) => deps.now?.() ?? Date.now();
-
-export function ensureTakeoverOwnerSchema(): void {
-  if (schemaReady) return;
-  db.exec(`CREATE TABLE IF NOT EXISTS jimeng_takeover_attempts (
-    id TEXT PRIMARY KEY, task_id TEXT NOT NULL, slot TEXT NOT NULL, owner_token TEXT NOT NULL,
-    worker_json TEXT NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL,
-    parent_pid INTEGER NOT NULL, parent_birth TEXT NOT NULL, child_pid INTEGER, child_birth TEXT,
-    attempt INTEGER NOT NULL, failure_streak INTEGER NOT NULL DEFAULT 0,
-    created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, finished_at INTEGER,
-    cooldown_until INTEGER NOT NULL DEFAULT 0, exit_code INTEGER, error TEXT
-  );
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_jimeng_takeover_active_task ON jimeng_takeover_attempts(task_id)
-    WHERE status IN ('reserved','running');
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_jimeng_takeover_active_slot ON jimeng_takeover_attempts(slot)
-    WHERE status IN ('reserved','running');
-  CREATE TABLE IF NOT EXISTS jimeng_takeover_worker_health (
-    slot TEXT PRIMARY KEY, worker_json TEXT NOT NULL, health_json TEXT NOT NULL
-  );`);
-  schemaReady = true;
-}
+let selfIdentity: Promise<TakeoverProcessProbe> | undefined;
 
 /** PID alone is not ownership: a recycled PID with a different OS creation timestamp is dead to us.
  * Access failures are unknown, never permission to launch a second browser controller. */
@@ -119,7 +98,6 @@ const backoff = (failureStreak: number, action: TakeoverAction) => action === "p
 /** A finished attempt's retry deadline belongs to its task, not its Chrome
  * slot. Inspecting it neither releases an owner nor changes the original task. */
 export function isJimengTakeoverTaskCoolingDown(taskId: string, now = Date.now()): boolean {
-  ensureTakeoverOwnerSchema();
   const previous = get<{ cooldown_until: number }>(
     "SELECT cooldown_until FROM jimeng_takeover_attempts WHERE task_id=? ORDER BY attempt DESC LIMIT 1", taskId);
   return Boolean(previous && previous.cooldown_until > now);
@@ -127,7 +105,6 @@ export function isJimengTakeoverTaskCoolingDown(taskId: string, now = Date.now()
 
 /** Only the captured attempt token may finish this record; late exits cannot unlock a newer owner. */
 export function finishJimengTakeover(reservation: TakeoverReservation, outcome: { exitCode: number | null; error?: string }, deps: TakeoverDependencies = {}): boolean {
-  ensureTakeoverOwnerSchema();
   const row = get<AttemptRow>(`SELECT * FROM jimeng_takeover_attempts WHERE id=? AND owner_token=? AND status IN ${ACTIVE}`,
     reservation.attemptId, reservation.ownerToken);
   if (!row) return false;
@@ -141,7 +118,6 @@ export function finishJimengTakeover(reservation: TakeoverReservation, outcome: 
 /** No timeout can evict a living or unreadable process. Before binding a child, the parent owns a
  * stdin-gated wrapper; parent death closes that pipe, so an unregistered wrapper cannot touch Chrome. */
 export async function recoverJimengTakeoverOwners(deps: TakeoverDependencies = {}, scope?: { taskId: string; slot: JimengWorkerSlot }): Promise<number> {
-  ensureTakeoverOwnerSchema();
   let recovered = 0;
   const probe = deps.probeProcess ?? probeTakeoverProcess;
   // A free slot must not wait on another slot's OS probe. A full diagnostic recovery
@@ -164,7 +140,6 @@ export async function recoverJimengTakeoverOwners(deps: TakeoverDependencies = {
 }
 
 export function recordJimengWorkerHealth(worker: TakeoverWorker, input: Omit<TakeoverWorkerHealth, "worker" | "observedAt" | "retryAfter"> & { retryAfterMs?: number }, deps: TakeoverDependencies = {}): TakeoverWorkerHealth {
-  ensureTakeoverOwnerSchema();
   const at = nowFor(deps);
   const health: TakeoverWorkerHealth = { worker, status: input.status, detail: input.detail, observedAt: at,
     retryAfter: input.status === "ready" ? 0 : at + Math.max(0, Math.min(30 * 60_000, input.retryAfterMs ?? 60_000)) };
@@ -174,14 +149,12 @@ export function recordJimengWorkerHealth(worker: TakeoverWorker, input: Omit<Tak
 }
 
 export function jimengWorkerHealth(worker: TakeoverWorker): TakeoverWorkerHealth | null {
-  ensureTakeoverOwnerSchema();
   const row = get<{ worker_json: string; health_json: string }>("SELECT * FROM jimeng_takeover_worker_health WHERE slot=?", worker.slot);
   return row && sameWorker(fromJson(row.worker_json, {} as TakeoverWorker), worker) ? fromJson(row.health_json, null) : null;
 }
 
 /** Uses two unique indexes: concurrent pumps cannot reserve the same task OR the same Chrome slot. */
 export async function reserveJimengTakeover(task: TakeoverTask, worker: TakeoverWorker, deps: TakeoverDependencies = {}): Promise<TakeoverReservationResult> {
-  ensureTakeoverOwnerSchema();
   const action = jimengTakeoverAction(task);
   if (validateJimengTakeoverWorkers([worker])) return { ok: false, reason: "worker_config_conflict", detail: "工作位端口或 Profile 配置无效" };
   if (!action) return { ok: false, reason: "ineligible", detail: "任务已终止、暂停或等待人工，不能启动接管" };
@@ -218,7 +191,6 @@ export async function reserveJimengTakeover(task: TakeoverTask, worker: Takeover
 /** Call after spawn, BEFORE writing anything to wrapper stdin. Failure must close stdin/kill only
  * this unstarted wrapper. Do not send the READY line until the durable PID+birth bind succeeds. */
 export async function bindJimengTakeoverProcess(reservation: TakeoverReservation, pid: number, deps: TakeoverDependencies = {}): Promise<{ ok: true; identity: TakeoverProcessIdentity; startupLine: string } | { ok: false; reason: string }> {
-  ensureTakeoverOwnerSchema();
   const probe = await (deps.probeProcess ?? probeTakeoverProcess)(pid);
   if (probe.state !== "alive") return { ok: false, reason: "接管子进程尚未取得可核对的 PID+创建时间，禁止打开浏览器" };
   const changed = run(`UPDATE jimeng_takeover_attempts SET status='running',child_pid=?,child_birth=?,updated_at=?
@@ -231,7 +203,6 @@ export async function bindJimengTakeoverProcess(reservation: TakeoverReservation
 
 /** Read-only diagnostics; never expose owner tokens. */
 export function listJimengTakeoverOwners() {
-  ensureTakeoverOwnerSchema();
   return all<AttemptRow>(`SELECT * FROM jimeng_takeover_attempts WHERE status IN ${ACTIVE} ORDER BY created_at`)
     .map((row) => ({ attemptId: row.id, taskId: row.task_id, worker: fromJson(row.worker_json, {} as TakeoverWorker),
       action: row.action, status: row.status, attempt: row.attempt,

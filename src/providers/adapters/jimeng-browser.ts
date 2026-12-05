@@ -431,8 +431,7 @@ export function resumeJimengBrowserTask(id: string, expectedUpdatedAt?: string, 
   if (current.state !== "paused" && !preparation) return { ok: false, reason: "not_paused", task: current };
   if (userConfirmedNoLibraryUploads && (!preparation || !/JIMENG_LIBRARY_MATCH_UNCERTAIN/u.test(current.error ?? ''))) return { ok: false, reason: 'not_paused', task: current };
   if (preparation && (!expectedUpdatedAt || current.updatedAt !== expectedUpdatedAt)) return { ok: false, reason: "stale", task: current };
-  if (isJimengLeaseActive(current) || (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
-    && get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", current.id, current.workerSlot ?? '')))
+  if (isJimengLeaseActive(current) || get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", current.id, current.workerSlot ?? ''))
     return { ok: false, reason: "locked", task: current };
   const resumeState = current.pausedFromState && !JIMENG_TERMINAL_STATES.includes(current.pausedFromState)
     ? current.pausedFromState
@@ -469,8 +468,7 @@ function repairJimengPreparationVersion(id: string, kind: 'upload' | 'submission
   const eligible = kind === 'upload' ? canRepairJimengUploadPreparation : canRepairJimengSubmissionPreparation;
   if (!isJimengAutoTakeoverEnabled() || !current || !eligible(current) || isJimengLeaseActive(current)) return false;
   if (jimengPreparationIssue(id, 'repair')) return false;
-  if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
-    && get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", id, current.workerSlot ?? '')) return false;
+  if (get("SELECT id FROM jimeng_takeover_attempts WHERE (task_id=? OR slot=?) AND status IN ('reserved','running')", id, current.workerSlot ?? '')) return false;
   const now = new Date().toISOString();
   const repair = { version: kind === 'upload' ? JIMENG_UPLOAD_REPAIR_VERSION : JIMENG_SUBMISSION_REPAIR_VERSION,
     at: now, previousError: current.error ?? '', previousAttempts: current.automation.stageAttempt };
@@ -490,8 +488,7 @@ export function suspendObsoleteJimengPreparation(id: string): boolean {
   // for a quality decision. Those dependencies can become ready again; only
   // permanently replaced input is retired here.
   if (!issue || !/^JIMENG_(INPUT_SUPERSEDED|INPUT_CHANGED):/.test(issue)) return false;
-  if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
-    && get("SELECT id FROM jimeng_takeover_attempts WHERE task_id=? AND status IN ('reserved','running')", id)) return false;
+  if (get("SELECT id FROM jimeng_takeover_attempts WHERE task_id=? AND status IN ('reserved','running')", id)) return false;
   saveTask({ ...task, state: 'awaiting_manual', error: issue, updatedAt: new Date().toISOString() });
   return true;
 }

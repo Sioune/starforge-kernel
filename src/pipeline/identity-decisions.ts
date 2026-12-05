@@ -70,7 +70,6 @@ function identityGate(node: Node | undefined): Node | undefined {
 export function getShotIdentityDecision(episodeId: string, shotId: string): IdentityDecisionCard | null {
   const shot = getShot(shotId), episode = getEpisode(episodeId);
   if (!shot || !episode || shot.episodeId !== episode.id) return null;
-  if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'")) return null;
   const parent = get<{ id: string; run_id: string; status: string; stage: string; state_json: string; config_json: string }>("SELECT * FROM episode_pipelines WHERE episode_id=?", episode.id);
   if (!parent || !["attention", "running"].includes(parent.status)
     || !["prepare-assets", "write-keyframe-prompts", "generate-keyframes", "write-video-prompts", "generate-videos"].includes(parent.stage)
@@ -213,9 +212,7 @@ export function resolveShotIdentityDecision(episodeId: string, shotId: string, b
       submittedChoices: body.choices,
       originalInputSignature: originalState.assetDiscovery!.input.inputSignature,
       originalFailureSignature: originalState.blockedInputSignature ?? originalState.assetDiscovery!.input.inputSignature };
-    // Lazy schema belongs to the explicit decision transaction, never a read,
-    // boot migration or automatic blanket approval. Retain every prior receipt.
-    db.exec("CREATE TABLE IF NOT EXISTS shot_identity_decisions (id TEXT PRIMARY KEY,shot_id TEXT NOT NULL,token TEXT UNIQUE NOT NULL,receipt_json TEXT NOT NULL)");
+    // Only the explicit decision writes here, never a read or an automatic blanket approval. Retain every prior receipt.
     run("INSERT INTO shot_identity_decisions(id,shot_id,token,receipt_json) VALUES(?,?,?,?)", receipt.id, shotId, receipt.token, JSON.stringify(receipt));
     const currentSpec = fromJson<Record<string, unknown>>(getShot(shotId)!.specJson, {});
     const history = Array.isArray(oldSpec.humanEntityDecisionHistory) ? oldSpec.humanEntityDecisionHistory : [];

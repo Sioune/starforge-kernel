@@ -1307,8 +1307,7 @@ export async function reconcileOriginalCodexImageJob(jobId: string, options: { p
   if (!recovered) return { status: "blocked", jobId, code: "CODEX_IMAGE_RECOVERY_UNCERTAIN",
     message: "缺少可核验的原任务回执，未重新生成。" };
   if (!recovered.ok) {
-    const activeOwner = () => Boolean(get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'"))
-      && Boolean(get(`SELECT c.id FROM episode_shot_pipelines c
+    const activeOwner = () => Boolean(get(`SELECT c.id FROM episode_shot_pipelines c
       JOIN episode_pipelines p ON p.id=c.parent_pipeline_id
       WHERE c.active_job_id=? AND c.status='running' AND p.status='running' AND c.run_id=p.run_id
       AND (json_extract(c.state_json,'$.activeTargetId') IS NULL OR json_extract(c.state_json,'$.activeTargetId')=?)`, jobId, job.target_id))
@@ -1404,8 +1403,7 @@ export function reconcileSupersededJimengJob(id: string): boolean {
     || task.resultCollectionStartedAt || task.manualResolution) return false;
   if (existsSync(join(task.dataDir ?? ASSET_DIR, 'jimeng-browser', 'results', id))) return false;
   // A historical takeover is itself uncertain evidence even if its lease expired.
-  if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='jimeng_takeover_attempts'")
-    && get('SELECT id FROM jimeng_takeover_attempts WHERE task_id=? LIMIT 1', id)) return false;
+  if (get('SELECT id FROM jimeng_takeover_attempts WHERE task_id=? LIMIT 1', id)) return false;
   const replacement = get<{path:string; bytes:number}>(`SELECT a.path,a.bytes FROM jobs newer
     JOIN jobs older ON older.id=?
     JOIN assets a ON a.job_id=newer.id AND a.shot_id=older.target_id AND a.kind='video' AND a.selected=1

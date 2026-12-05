@@ -13,7 +13,6 @@ process.env.KERNEL_DATA_DIR = directory;
 const { db, run } = await import("../db.ts");
 const owner = await import("./takeover-owner.ts");
 const { launchReservedJimengTakeover } = await import("./takeover-launch.ts");
-owner.ensureTakeoverOwnerSchema();
 after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
 beforeEach(() => { run("DELETE FROM jimeng_takeover_attempts"); run("DELETE FROM jimeng_takeover_worker_health"); });
 const A = { slot: "A" as const, cdpPort: 9222, profileDir: "fixture-a" };

@@ -7,8 +7,7 @@ type Row = {id:string;parent_pipeline_id:string;episode_id:string;scope_shot_id:
 type Job = {id:string;status:string;attempt:number;capability:string;target_type:string;target_id:string;drama_id:string;input_json:string;output_json:string|null;profile_snapshot_json:string;remote_task_id:string|null};
 type Receipt = {job_id:string;attempt:number;thread_id:string|null;tool_started:number;tool_completed:number;turn_completed:number;turn_status:string|null;blocked_reason:string|null;output_json:string|null;requested_model:string|null};
 type State = {keyframeRounds?:Record<string,KeyframeRound[]>;manualShotHold?:unknown;episodeCancellation?:unknown;activeAction?:string;activeTargetId?:string;[key:string]:unknown};
-const hasLease=(jobId:string)=>Boolean(get("SELECT name FROM sqlite_master WHERE type='table' AND name='provider_account_leases'")
-  && get("SELECT id FROM provider_account_leases WHERE task_id=?",jobId));
+const hasLease=(jobId:string)=>Boolean(get("SELECT id FROM provider_account_leases WHERE task_id=?",jobId));
 
 /** Explicitly reconcile one original image request, after a fresh full-thread proof.
  * No image is submitted here; the original ledger and receipt remain intact. */

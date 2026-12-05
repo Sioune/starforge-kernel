@@ -12,7 +12,7 @@ const { getAdapter } = await import("../providers/adapters/index.ts");
 const { invokeText } = await import("./invoke.ts");
 const { withJobBusinessOwner } = await import("./job-business-owner.ts");
 const { createDrama, createEpisode } = await import("../domain.ts");
-const { ensureDurableInvokeSchema, invokeDurableText, listDurableTextInvocations, getDurableTextInvocationResult,
+const { invokeDurableText, listDurableTextInvocations, getDurableTextInvocationResult,
   recoverInterruptedTextInvocations, cancelDurableTextInvocation, authorizeDurableTextRetry } = await import("./durable-invoke.ts");
 const { providerAccountKey, tryAcquireProviderLease, releaseProviderLease, renewProviderLease, listProviderLeases,
   recoverDeadProviderLeases, withProviderLeaseContext } = await import("./provider-account-lease.ts");
@@ -22,7 +22,6 @@ process.env.DURABLE_TEST_SECRET = "only-in-memory-secret";
 const external = upsertProfile({ id: "durable-deepseek", label: "外部审核", capability: "text", adapter: "deepseek-chat",
   secretRef: "DURABLE_TEST_SECRET", config: { timeoutMs: 1000, accountConcurrency: 1 } });
 const adapter = getAdapter("codex-agent")!, original = adapter.run;
-ensureDurableInvokeSchema();
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 function deferred<T>() {
   let resolve!: (value: T) => void;

@@ -51,7 +51,8 @@ test("200 parents / 2400 checkpoints use a bounded joined read, preserving paren
   assert.equal("privatePrompt" in result.shotCheckpoints[0], false);
   assert.deepEqual(result.shotCheckpoints[0].dependencyWait, { shotId: "upstream", reason: "等参考" });
   const metric = performanceSnapshot().api.find(row => row.route === "automation-display-scaled")!;
-  assert.equal(metric.sqlP95, 6, "query count must not grow with checkpoint count");
+  // 固定 5 条查询：业务表随启动建好，读取前不再有「表是否存在」的检查
+  assert.equal(metric.sqlP95, 5, "query count must not grow with checkpoint count");
   assert.equal(db.prepare("SELECT total_changes() n").get()!.n, before, "display GET must not write");
 });
 

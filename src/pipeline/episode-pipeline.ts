@@ -7,7 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync } from "node:fs";
 import { all, db, fromJson, get, newId, nowIso, run, toJson, withReadContext } from "../db.ts";
 import { schedulingRead, schedulingYield } from "./scheduling-reads.ts";
-import { createRecoveryRecheck, installRecoveryRevision, recoveryInputVersion } from "../performance/recovery-recheck.ts";
+import { createRecoveryRecheck, recoveryInputVersion } from "../performance/recovery-recheck.ts";
 import { shotSchedulingDependencies, episodeSchedulingDependencies, videoReadDependencies } from "./scheduling-dependencies.ts";
 import { measureBackground, measureSyncWork } from "../performance/metrics.ts";
 import { getAsset, getDrama, getEpisode, getShot, listShots, preferredKeyframeShotIds, selectAsset, selectedAssets, updateShot, type Shot } from "../domain.ts";
@@ -538,25 +538,7 @@ function pipelineState(row: PipelineRow): PipelineState {
   return fromJson<PipelineState>(row.state_json, {});
 }
 
-let shotPipelineTableReady = false;
-function ensureShotPipelineTable(): void {
-  if (shotPipelineTableReady) return;
-  run(`CREATE TABLE IF NOT EXISTS episode_shot_pipelines (
-    id TEXT PRIMARY KEY, parent_pipeline_id TEXT NOT NULL, scope_shot_id TEXT NOT NULL,
-    episode_id TEXT NOT NULL, run_id TEXT NOT NULL, status TEXT NOT NULL, stage TEXT NOT NULL,
-    config_json TEXT NOT NULL, state_json TEXT NOT NULL, active_job_id TEXT,
-    progress REAL NOT NULL, message TEXT NOT NULL, error_json TEXT,
-    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, started_at TEXT, finished_at TEXT,
-    UNIQUE(parent_pipeline_id,run_id,scope_shot_id),
-    FOREIGN KEY(parent_pipeline_id) REFERENCES episode_pipelines(id) ON DELETE CASCADE
-  )`);
-  run("CREATE INDEX IF NOT EXISTS idx_shot_pipeline_parent_run ON episode_shot_pipelines(parent_pipeline_id,run_id,status)");
-  installRecoveryRevision(db);
-  shotPipelineTableReady = true;
-}
-
 function shotRows(parent: PipelineRow): PipelineRow[] {
-  ensureShotPipelineTable();
   return all<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND run_id=? ORDER BY updated_at,id", parent.id, parent.run_id);
 }
 
@@ -932,7 +914,6 @@ function assetReviewPolicyCheckpoint(child: PipelineRow, parent: PipelineRow) {
 }
 
 function synchronizeShotPipelines(parent: PipelineRow, onlyShotIds?: Set<string>): PipelineRow[] {
-  ensureShotPipelineTable();
   const shots = listShots(parent.episode_id);
   const old = new Map(shotRows(parent).map((child) => [child.scope_shot_id!, child]));
   const state = pipelineState(parent);
@@ -2749,7 +2730,6 @@ function ensureSucceededJob(job: PipelineJob): void {
 }
 
 function dependencyRepairForShot(shotId: string): PipelineState["dependencyKeyframeRepair"] {
-  if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'")) return;
   const row = get<{ state_json: string }>(`SELECT c.state_json FROM episode_shot_pipelines c
     JOIN episode_pipelines p ON p.id=c.parent_pipeline_id AND p.run_id=c.run_id
     WHERE c.scope_shot_id=? AND json_extract(c.state_json,'$.dependencyKeyframeRepair.status')='repairing'`, shotId);
@@ -4314,7 +4294,6 @@ async function reconnectAssetPreparationBranches(yieldIfBusy:()=>Promise<void>|u
 /** Increasing the configured ceiling resumes only the same owned, evidence-backed image round. */
 export async function reconcileImageLimitChanges(yieldIfBusy:()=>Promise<void>|undefined = () => undefined) {
   let resumed = 0;
-  ensureShotPipelineTable();
   for (const parentSnapshot of all<PipelineRow>(`SELECT * FROM episode_pipelines p WHERE status IN ('running','attention')
     AND (json_extract(error_json,'$.code')='KEYFRAME_IMAGE_ROUND_EXHAUSTED' OR EXISTS(
       SELECT 1 FROM episode_shot_pipelines s WHERE s.parent_pipeline_id=p.id AND s.run_id=p.run_id
@@ -9192,7 +9171,6 @@ export async function tickEpisodePipelines(baseUrl: string, options: PipelineTic
 }
 
 async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOptions): Promise<{ did: boolean; pipelineId?: string; detail?: string }> {
-  ensureShotPipelineTable();
   const yieldIfBusy = schedulingYield();
   const recoveryVersion = recoveryInputVersion(db);
   if (recoverySweep.needed("passive-recovery", recoveryVersion)) {

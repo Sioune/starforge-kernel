@@ -75,13 +75,14 @@ test("旧大画布切换480P：人工模式、自动检查点与显式总装都�
 
 test("480P长句完整烧录且左右不裁切，720P缩放保持安全边界；超长文字不丢末句",{timeout:90_000},async()=>{
   const f=await fixture(),track=getAssemblySubtitleTrack(f.id)!;
-  const line="磁轨已放开，按账本分区走，别挤。";
+  // 每条字幕结尾不显示标点：烧录与保存的文字都是原句去掉结尾标点，其余字符一个不少。
+  const line="磁轨已放开，按账本分区走，别挤。",shown="磁轨已放开，按账本分区走，别挤";
   assert.ok(saveAssemblySubtitles(f.id,{cues:track.cues.map(c=>({...c,text:line}))}).ok);
   assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
   const rendered=getAssemblySubtitleTrack(f.id)!;
   const ass=readFileSync(get<{ass_path:string}>("SELECT ass_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.ass_path,"utf8");
   const event=ass.split(/\r?\n/).find(l=>l.startsWith("Dialogue: 0,"))!;
-  const text=event.split(",").slice(9).join(",");assert.equal(text.replaceAll("\\N",""),line);assert.ok(text.includes("\\N"));
+  const text=event.split(",").slice(9).join(",");assert.equal(text.replaceAll("\\N",""),shown);assert.ok(text.includes("\\N"));
   const feature=readUpscaleState(f.id).feature!,upscaled=join(dir,"safe-subtitles-720.mp4");
   await ff(["-i",feature.path,"-vf","scale=720:960","-c:v","libx264","-an",upscaled]);
   for(const [path,width,height] of [[feature.path,480,640],[upscaled,720,960]] as const) {
@@ -94,7 +95,7 @@ test("480P长句完整烧录且左右不裁切，720P缩放保持安全边界；
   assert.ok(saveAssemblySubtitles(f.id,{cues:rendered.cues.map(c=>({...c,text:long}))}).ok);
   const savedAss=readFileSync(get<{ass_path:string}>("SELECT ass_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.ass_path,"utf8");
   const savedText=savedAss.split(/\r?\n/).find(l=>l.startsWith("Dialogue: 0,"))!.split(",").slice(9).join(",");
-  assert.equal(savedText.replaceAll("\\N",""),long);
+  assert.equal(savedText.replaceAll("\\N",""),long.slice(0,-1));
 });
 async function ff(args:string[]) {return captureObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y",...args],{timeoutMs:60_000});}
 async function probe(path:string) {return JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,["-v","error","-show_streams","-show_format","-of","json",path],{timeoutMs:30_000})).stdout);}
@@ -128,7 +129,8 @@ test("回传后明确更换自选BGM：移除旧配乐、保留对白和720P编�
   assert.ok(await spectrum(output,1,440)>100,"original dialogue survives");
   const music=await spectrum(output,1,880);assert.ok(music>30);
   assert.ok(await spectrum(output,1,220)<music/20,"old music must not be layered into the replacement");
-  assert.equal((await probe(output)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"flac");
+  // 回传正片的正式成片交付 AAC（Windows、浏览器、手机都能出声）；无损 FLAC 只留给内部母版。
+  assert.equal((await probe(output)).streams.find((s:{codec_type:string})=>s.codec_type==="audio").codec_name,"aac");
   const quieter=await api.request(`/assemblies/${f.id}/recap-options`,{method:"PATCH",headers:{"content-type":"application/json"},body:JSON.stringify({bgmVolumeDb:-30})});
   assert.equal(quieter.status,200);assert.equal(getAssemblySubtitleTrack(f.id)?.files.video,false);
   assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
@@ -224,7 +226,9 @@ test("已回传后的待超分下载独立更新配乐：旧音轨不可误下�
   assert.equal(readUpscaleState(f.id).uploadFeature,undefined);
   assert.ok(queueAssemblySubtitleRender(f.id).ok);assert.equal((await tickAssemblySubtitleRender()).status,"succeeded");
   const output=get<{output_path:string}>("SELECT output_path FROM assembly_subtitle_tracks WHERE id=?",f.trackId)!.output_path;
-  assert.deepEqual(await packetHashes(output,"a:0"),await packetHashes(next,"a:0"));
+  // 交付音轨会重编码成 AAC，不能逐包比对；改为验证声音确实来自新下载：新配乐在、旧配乐不在。
+  const delivered=await spectrum(output,1,880);
+  assert.ok(delivered>music/2,"audio comes from the new download's soundtrack");assert.ok(await spectrum(output,1,220)<delivered/20,"no old frozen audio");
 });
 
 test("手动与自动通道都能在超分前更新音量或关闭BGM；缺失对白母版和暂停任务保留原记录",{timeout:180_000},async()=>{

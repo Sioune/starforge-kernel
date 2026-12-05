@@ -10,10 +10,9 @@ export type LegacyReplanReceipt = {
 export function hasInFlightKeyframeWork(shotId: string): boolean {
   if (get("SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND status IN ('queued','running') LIMIT 1", shotId)
     || get("SELECT asset_id FROM keyframe_image_qc WHERE shot_id=? AND status='running' LIMIT 1", shotId)) return true;
-  return Boolean(get("SELECT name FROM sqlite_master WHERE type='table' AND name='durable_text_invocations'")
-    && get(`SELECT id FROM durable_text_invocations WHERE (status IN ('queued','running')
-      OR (status='cancelled' AND process_id IS NOT NULL AND adapter_settled_at IS NULL)) AND json_valid(scope_json)
-      AND json_extract(scope_json,'$.targetType')='shot' AND json_extract(scope_json,'$.targetId')=? LIMIT 1`, shotId));
+  return Boolean(get(`SELECT id FROM durable_text_invocations WHERE (status IN ('queued','running')
+    OR (status='cancelled' AND process_id IS NOT NULL AND adapter_settled_at IS NULL)) AND json_valid(scope_json)
+    AND json_extract(scope_json,'$.targetType')='shot' AND json_extract(scope_json,'$.targetId')=? LIMIT 1`, shotId));
 }
 
 /** Only an explicit resume may reconnect this lost TEXT checkpoint. This is evidence

@@ -8,7 +8,6 @@ const {db,get,run,toJson,newId,nowIso}=await import("../db.ts");
 const {createDrama,createEpisode,createShot}=await import("../domain.ts");
 const {startEpisodePipeline,getEpisodePipeline}=await import("./episode-pipeline.ts");
 const {reconcileUnsubmittedImageAttempt}=await import("./unsubmitted-image-recovery.ts");
-const {ensureCodexImageReceiptSchema}=await import("../engine/codex-image-receipt.ts");ensureCodexImageReceiptSchema();
 const {keyframeImageAttempts,recordKeyframeGeneration,canReplanKeyframe}=await import("./keyframe-round.ts");
 after(()=>{db.close();rmSync(directory,{recursive:true,force:true});});
 function fixture(){

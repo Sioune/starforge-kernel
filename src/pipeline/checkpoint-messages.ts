@@ -86,7 +86,6 @@ export function checkpointMessageFields(row:Row){
  * never appended to another status or copied into every feed response. */
 export function checkpointMessagePage(episodeId:string,checkpointId:string,offset=0,version?:string){
   const parent=get<Row>("SELECT * FROM episode_pipelines WHERE episode_id=?",episodeId);if(!parent)return null;
-  if(checkpointId!==parent.id&&!get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'"))return null;
   const row=checkpointId===parent.id?parent:get<Row>("SELECT * FROM episode_shot_pipelines WHERE id=? AND episode_id=? AND run_id=? AND parent_pipeline_id=?",
     checkpointId,episodeId,parent.run_id,parent.id);if(!row)return null;
   if(checkpointId!==parent.id&&(!row.scope_shot_id||getShot(row.scope_shot_id)?.episodeId!==episodeId))return null;

@@ -5,11 +5,10 @@ import { getAdapter } from "../providers/adapters/index.ts";
 import { getProfile, resolveSecretValue } from "../providers/registry.ts";
 import { automationModeForDramaId, profileAllowedForMode } from "../workflow/automation-mode.ts";
 import type { AdapterResult, ProviderProfile, SyncOutput, WorkerRequest } from "../providers/types.ts";
-import { currentProviderLease, ensureProviderAccountLeaseSchema, isProviderOwnerAlive, providerAccountKey,
+import { currentProviderLease, isProviderOwnerAlive, providerAccountKey,
   recoverDeadProviderLeases, releaseProviderLease, renewProviderLease, tryAcquireProviderLease,
   withProviderLeaseContext, providerProcessToken, cancelProviderLeaseRequest } from "./provider-account-lease.ts";
 import { currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./job-business-owner.ts";
-import { installRecoveryRevision } from "../performance/recovery-recheck.ts";
 
 export type DurableInvokeScope = { dramaId?: string; targetType?: string; targetId?: string; taskRole?: string; idempotencyKey?: string };
 export type DurableInvokeResult =
@@ -29,37 +28,9 @@ type CallRow = {
 const OWNER = randomUUID();
 const activeControllers = new Map<string, AbortController>();
 const activeExecutions = new Map<string, Promise<void>>();
-let initialized = false;
 const POLL_MS = 100;
 const HEARTBEAT_MS = 5_000;
 const MAX_ATTEMPTS = 2;
-
-export function ensureDurableInvokeSchema(): void {
-  if (initialized) return;
-  ensureProviderAccountLeaseSchema();
-  db.exec(`CREATE TABLE IF NOT EXISTS durable_text_invocations (
-    id TEXT PRIMARY KEY, request_key TEXT NOT NULL, account_key TEXT, idempotency_key TEXT, scope_json TEXT NOT NULL,
-    profile_json TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 0,
-    owner_id TEXT, process_id INTEGER, process_token TEXT, lease_id TEXT, created_at INTEGER NOT NULL, started_at INTEGER,
-    heartbeat_at INTEGER, finished_at INTEGER, queue_deadline_at INTEGER NOT NULL, execution_deadline_at INTEGER,
-    deadline_at INTEGER NOT NULL, timeout_ms INTEGER NOT NULL, max_attempts INTEGER NOT NULL,
-    result_json TEXT, adapter_settled_at INTEGER, retry_authorized_at INTEGER, superseded_by TEXT
-  );
-  CREATE INDEX IF NOT EXISTS idx_durable_text_request ON durable_text_invocations(request_key,status,created_at);
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_text_active_request ON durable_text_invocations(request_key)
-    WHERE status IN ('queued','running','interrupted');
-  CREATE UNIQUE INDEX IF NOT EXISTS idx_durable_text_idempotency ON durable_text_invocations(idempotency_key) WHERE idempotency_key IS NOT NULL;`);
-  const columns = all<{ name: string }>("PRAGMA table_info(durable_text_invocations)");
-  for (const name of ["account_key", "process_token"]) {
-    if (!columns.some((column) => column.name === name)) db.exec(`ALTER TABLE durable_text_invocations ADD COLUMN ${name} TEXT`);
-  }
-  if (!columns.some((column) => column.name === "retry_authorized_at")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN retry_authorized_at INTEGER");
-  if (!columns.some((column) => column.name === "superseded_by")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN superseded_by TEXT");
-  if (!columns.some((column) => column.name === "recovery_next_at")) db.exec("ALTER TABLE durable_text_invocations ADD COLUMN recovery_next_at INTEGER");
-  db.exec("CREATE INDEX IF NOT EXISTS idx_durable_text_activity ON durable_text_invocations(status,process_id,adapter_settled_at)");
-  installRecoveryRevision(db);
-  initialized = true;
-}
 
 const failure = (code: string, message: string, retryable = true): DurableInvokeResult => ({ ok: false, error: { code, message, retryable } });
 /** Preserve the public adapter error taxonomy used by existing retry/review callers. */
@@ -103,7 +74,6 @@ function finish(id: string, result: DurableInvokeResult, owner?: string, status:
 
 /** Record interruption, don't replay orphan model work at server startup. Only matching callers may reattach. */
 export function recoverInterruptedTextInvocations(): number {
-  ensureDurableInvokeSchema();
   recoverDeadProviderLeases();
   let recovered = 0;
   for (const row of all<CallRow>("SELECT * FROM durable_text_invocations WHERE status='running'")) {
@@ -117,9 +87,8 @@ export function recoverInterruptedTextInvocations(): number {
 }
 
 export function listDurableTextInvocations(options: { limit?: number; activeOnly?: boolean; dramaId?: string } = {}) {
-  // Initialization/recovery belongs to server startup or an explicit invocation,
-  // not the status page (which would otherwise register a provider lease owner).
-  if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='durable_text_invocations'")) return [];
+  // The status page only reads. Recovery belongs to server startup or an explicit
+  // invocation, which is also what registers a provider lease owner.
   const clauses = [options.activeOnly ? "status IN ('queued','running','interrupted')" : "",
     options.dramaId ? "json_extract(scope_json,'$.dramaId')=?" : ""].filter(Boolean);
   const rows = all<CallRow>(`SELECT id,status,attempt,scope_json,created_at,started_at,heartbeat_at,finished_at,
@@ -139,14 +108,12 @@ export function listDurableTextInvocations(options: { limit?: number; activeOnly
 }
 
 export function getDurableTextInvocationResult(id: string): DurableInvokeResult | null {
-  ensureDurableInvokeSchema();
   const row = rowFor(id);
   return row?.result_json && (row.status === "succeeded" || row.status === "failed" || row.status === "cancelled")
     ? { ...json<DurableInvokeResult>(row.result_json), callId: row.id } : null;
 }
 
 export function cancelDurableTextInvocation(id: string): boolean {
-  ensureDurableInvokeSchema();
   const result = failure("TEXT_INVOKE_CANCELLED", "文本调用已取消，保留已有业务产物。", false);
   const changed = run(`UPDATE durable_text_invocations SET status='cancelled',result_json=?,finished_at=?
     WHERE id=? AND status IN ('queued','running','interrupted')`, toJson(result), Date.now(), id);
@@ -157,7 +124,6 @@ export function cancelDurableTextInvocation(id: string): boolean {
 
 /** Explicit user action only: permit one new business invocation, without executing or reviving the cancelled call. */
 export function authorizeDurableTextRetry(id: string): boolean {
-  ensureDurableInvokeSchema();
   return Number(run(`UPDATE durable_text_invocations SET retry_authorized_at=COALESCE(retry_authorized_at,?)
     WHERE id=? AND status='cancelled' AND superseded_by IS NULL`, Date.now(), id).changes) === 1;
 }
@@ -242,7 +208,6 @@ function execute(row: CallRow, profile: ProviderProfile): boolean {
 /** Compatible await facade. This is persistent local invocation, NOT a normal jobs worker. */
 export async function invokeDurableText(input: { profile: ProviderProfile; request: WorkerRequest; timeoutMs: number;
   queueTimeoutMs?: number; scope?: DurableInvokeScope; signal?: AbortSignal }): Promise<DurableInvokeResult> {
-  ensureDurableInvokeSchema();
   const businessOwner = currentJobBusinessOwner();
   if (businessOwner) input = { ...input, request: { ...input.request,
     options: { ...input.request.options, pipelineOwner: businessOwner } } };

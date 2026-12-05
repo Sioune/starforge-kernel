@@ -29,7 +29,7 @@ async function waitDead(identity: TakeoverProcessIdentity) {
 
 for (const phase of ["reserved", "spawned", "bound", "ready", "survivor"] as const) {
   test(`真实父进程在${phase}时退出，新内核仅按原提交任务恢复且B可推进`, { timeout: 45_000 }, async () => {
-    owner.ensureTakeoverOwnerSchema(); run("DELETE FROM jimeng_takeover_attempts"); run("DELETE FROM jimeng_takeover_worker_health");
+    run("DELETE FROM jimeng_takeover_attempts"); run("DELETE FROM jimeng_takeover_worker_health");
     const jobId = `job_crash_${phase}`;
     const pack = await api.jimengBrowserAdapter.submit!({
       profile: { id: "test-browser", label: "隔离任务包", capability: "video", adapter: "jimeng-browser", enabled: true,

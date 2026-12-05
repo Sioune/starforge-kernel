@@ -408,6 +408,20 @@ ensureColumn("distribution_tasks", "prioritized_at", "prioritized_at TEXT");
 ensureColumn("distribution_tasks", "cover_landscape_path", "cover_landscape_path TEXT");
 ensureColumn("distribution_tasks", "platform_options_json", "platform_options_json TEXT NOT NULL DEFAULT '{}'");
 
+// 调度、恢复与回执这几张表曾经是「用到时才创建」，现在随 schema.sql 在启动时建好。
+// 旧版本建过的库可能缺后来补的列，启动时补齐；全新库直接就是最终结构。
+for (const [column, ddl] of [
+  ["tool_started", "INTEGER NOT NULL DEFAULT 0"], ["turn_status", "TEXT"], ["terminal_error", "TEXT"],
+  ["runtime_key", "TEXT"], ["requested_model", "TEXT"], ["probe_at", "INTEGER"], ["execution_error", "TEXT"],
+  ["last_stream_error", "TEXT"], ["reconnect_count", "INTEGER NOT NULL DEFAULT 0"],
+] as const) ensureColumn("codex_image_receipts", column, `${column} ${ddl}`);
+for (const [column, ddl] of [
+  ["account_key", "TEXT"], ["process_token", "TEXT"], ["retry_authorized_at", "INTEGER"],
+  ["superseded_by", "TEXT"], ["recovery_next_at", "INTEGER"],
+] as const) ensureColumn("durable_text_invocations", column, `${column} ${ddl}`);
+ensureColumn("provider_account_leases", "process_token", "process_token TEXT");
+ensureColumn("provider_process_owners", "os_birth", "os_birth TEXT");
+
 installInputRevision(db);
 installRecoveryRevision(db);
 installPendingAuditIndex(db);

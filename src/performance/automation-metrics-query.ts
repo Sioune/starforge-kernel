@@ -58,11 +58,10 @@ export function queryExecutionMetrics(read: StatisticsReader, dramaId?: string, 
   const recoveries = read.all<{ category: string; status: string; resolution_evidence: string | null; count: number }>(`SELECT x.category,x.status,x.resolution_evidence,COUNT(*) count
     FROM automation_recovery_observations x JOIN automation_run_observations r ON r.run_id=x.run_id
     ${filter} GROUP BY x.category,x.status,x.resolution_evidence`, ...args);
-  const manualControls = read.get("SELECT name FROM sqlite_master WHERE type='table' AND name='automation_runtime_events'")
-    ? read.all<{ kind: string; count: number }>(`SELECT e.kind,COUNT(*) count FROM automation_runtime_events e
-      JOIN automation_run_observations r ON r.run_id=e.run_id AND r.episode_id=e.episode_id
-      WHERE e.kind IN ('manual-pause','manual-resume','manual-cancel') ${dramaId ? "AND r.drama_id=?" : ""}
-      GROUP BY e.kind`, ...args) : [];
+  const manualControls = read.all<{ kind: string; count: number }>(`SELECT e.kind,COUNT(*) count FROM automation_runtime_events e
+    JOIN automation_run_observations r ON r.run_id=e.run_id AND r.episode_id=e.episode_id
+    WHERE e.kind IN ('manual-pause','manual-resume','manual-cancel') ${dramaId ? "AND r.drama_id=?" : ""}
+    GROUP BY e.kind`, ...args);
   const waits: Record<string, Record<string, number>> = { episode: {}, shot: {} };
   const interventions = read.all<{ action: string; outcome: string; count: number }>(`SELECT x.action,x.outcome,COUNT(*) count
     FROM automation_manual_interventions x JOIN automation_run_observations r ON r.run_id=x.run_id ${filter}

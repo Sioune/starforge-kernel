@@ -41,7 +41,6 @@ export function reconcileDeliveredShotCheckpoints(pipelineId: string, isExecutin
 function closeDeliveredChildren(pipelineId: string, isExecuting: (id: string) => boolean): string[] {
   const parent = get<Parent>("SELECT * FROM episode_pipelines WHERE id=?", pipelineId);
   if (!parent || parent.status !== "completed" || parent.stage !== "completed" || parent.active_job_id || isExecuting(parent.id)) return [];
-  if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='episode_shot_pipelines'")) return [];
   const state = fromJson<State>(parent.state_json, {}), qc = state.deliveryQc;
   if (state.completionTarget !== "subtitled-final" || !qc?.checkedAt || !Number.isFinite(Date.parse(qc.checkedAt))
     || qc.masterReady !== true || qc.subtitleReady !== true || qc.subtitleStale !== false
@@ -78,9 +77,8 @@ function closeDeliveredChildren(pipelineId: string, isExecuting: (id: string) =>
     } catch { continue; }
     // A lost pointer is not evidence that the original execution has stopped.
     if (get("SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND status IN ('queued','running') LIMIT 1", shot.id)) continue;
-    if (get("SELECT name FROM sqlite_master WHERE type='table' AND name='durable_text_invocations'")
-      && get(`SELECT id FROM durable_text_invocations WHERE status IN ('queued','running') AND json_valid(scope_json)
-        AND json_extract(scope_json,'$.targetType')='shot' AND json_extract(scope_json,'$.targetId')=? LIMIT 1`, shot.id)) continue;
+    if (get(`SELECT id FROM durable_text_invocations WHERE status IN ('queued','running') AND json_valid(scope_json)
+      AND json_extract(scope_json,'$.targetType')='shot' AND json_extract(scope_json,'$.targetId')=? LIMIT 1`, shot.id)) continue;
     const oldState = fromJson<State>(child.state_json, {}), next = { ...oldState };
     const archived: Record<string, unknown> = { status: child.status, stage: child.stage, error: fromJson(child.error_json ?? "null", null) };
     // Archive obsolete warnings rather than erase their reasons or retry budgets.

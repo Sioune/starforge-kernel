@@ -41,7 +41,6 @@ export function currentHumanEntityDecisions(shotId: string): HumanEntityDecision
   if (!shot || !episode) return;
   const receipt = fromJson<{ humanEntityDecision?: HumanEntityDecisionReceipt }>(shot.specJson, {}).humanEntityDecision;
   if (!receipt || receipt.confirmed !== confirmedAssetStory(shot) || !receipt.decisions?.length) return;
-  if (!get("SELECT name FROM sqlite_master WHERE type='table' AND name='shot_identity_decisions'")) return;
   const saved = get<{ receipt_json: string }>("SELECT receipt_json FROM shot_identity_decisions WHERE id=? AND shot_id=?", receipt.id, shotId);
   if (!saved || saved.receipt_json !== JSON.stringify(receipt)) return;
   const current = all<{ id: string; run_id: string }>("SELECT id,run_id FROM episode_shot_pipelines WHERE scope_shot_id=? AND episode_id=?", shotId, episode.id);
