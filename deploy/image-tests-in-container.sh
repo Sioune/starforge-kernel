@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# 在生产镜像里运行（由 deploy/verify-image.sh 调起，不在宿主机直接执行）：
+# 在内核镜像里运行（由 deploy/verify-image.sh 调起，不在宿主机直接执行）：
 #   逐个运行镜像里 src、web、scripts、tools 下的全部 Node 测试文件，输出失败与跳过的明细和汇总；
 #   有必须通过的测试失败时退出码 1。
 # 镜像里没有 git，测试文件靠目录遍历发现，新增的测试自动纳入。
-# 唯一的 Python 测试（scripts/subtitle-speech.test.py）不在范围内：语音校准依赖的 Python 包没有装进镜像，
-# 这个功能在服务器上本来就不可用（部署文档 §7.6）。
+# 唯一的 Python 测试（scripts/subtitle-speech.test.py）不在范围内：语音校准依赖的 Python 包没有装进镜像。
 set -u
 cd /app
 shopt -s globstar nullglob
@@ -13,23 +12,23 @@ JOBS="${IMAGE_TEST_JOBS:-4}"
 VERBOSE="${IMAGE_TEST_VERBOSE:-0}"
 rm -rf "$OUT"; mkdir -p "$OUT/results" "$OUT/logs"
 
-# 不在生产镜像里跑的测试，以及原因。
-# 只收「在这台 Linux 服务器镜像里本来就跑不了」的，不收「现在挂了」的：测试失败应该修，而不是登记在这里。
+# 不在镜像里跑的测试，以及原因。
+# 只收「在这个 Linux 镜像里本来就跑不了」的，不收「现在挂了」的：测试失败应该修，而不是登记在这里。
 skip_reason() {
   case "$1" in
     src/providers/takeover-crash-runtime.test.ts|src/providers/takeover-launch.test.ts|src/providers/takeover-owner.test.ts|src/providers/takeover-wrapper.test.ts|src/providers/codex-runtime-env.test.ts)
-      echo "需要 Windows 的 PowerShell（浏览器接管只在开发机上跑，线上明确关闭）" ;;
+      echo "需要 Windows 的 PowerShell（浏览器接管只在 Windows 上跑，这个 Linux 镜像里没有）" ;;
     tools/jimeng/scripts/generation-credits.test.mjs|tools/jimeng/scripts/generation-identity.test.mjs|tools/jimeng/scripts/platform-failure.test.mjs|tools/jimeng/scripts/reference-fingerprint.test.mjs|tools/jimeng/scripts/reference-upload-current-ui.test.mjs|tools/jimeng/scripts/reference-upload.test.mjs|tools/jimeng/scripts/renamed-conversation-recovery.test.mjs|tools/jimeng/scripts/result-collection.test.mjs|tools/jimeng/scripts/submission-context.test.mjs|tools/jimeng/scripts/task-conversation.test.mjs)
       echo "写死了另一台开发机 C 盘上的依赖路径（playwright-core），换台机器或进容器都加载不了" ;;
-    src/providers/codex-output-schema.test.ts|web/src/review-evidence.test.ts) echo "需要开发依赖 typescript 或 react（生产镜像只装运行依赖）" ;;
-    scripts/release-source-fingerprint.test.mjs) echo "需要 git（生产镜像不带）" ;;
+    src/providers/codex-output-schema.test.ts|web/src/review-evidence.test.ts) echo "需要开发依赖 typescript 或 react（镜像只装运行依赖）" ;;
+    scripts/release-source-fingerprint.test.mjs) echo "需要 git（镜像不带）" ;;
     src/pipeline/manual-keyframe-qc-runtime.test.ts) echo "断言按 Windows 写的（Linux 上进程身份模块会先调一次 getconf 取时钟频率）" ;;
   esac
 }
 
-# 生产里服务一直在监听端口，事件循环不会空转。统计读取线程被设计成「不阻止进程退出」，
+# 服务运行时一直在监听端口，事件循环不会空转。统计读取线程被设计成「不阻止进程退出」，
 # 只读统计的测试进程里没有别的东西维持事件循环时，线程还没回结果进程就结束了（Node 22 的测试进程如此）。
-# 这个预加载只给测试进程加一个定时器，等于替它模拟出线上的情形；测试跑完由 --test-force-exit 退出。
+# 这个预加载只给测试进程加一个定时器，等于替它模拟出服务运行时的情形；测试跑完由 --test-force-exit 退出。
 KEEPALIVE='data:text/javascript,setInterval%28%28%29%3D%3E%7B%7D%2C1000%29'
 run_one() {
   f=$1

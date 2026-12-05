@@ -45,20 +45,19 @@ check_lf() {
   fi
 }
 
-APP='deploy/app.compose.yml'
 DOCKERFILE='deploy/app.Dockerfile'
+WEB_COMPOSE='deploy/web.compose.yml'
+WEB_DOCKERFILE='deploy/web.Dockerfile'
+WEB_TEMPLATE='deploy/web/nginx.conf.template'
 CONF='deploy/nginx/starforge-kernel.conf'
-ENVX='deploy/env.app.example'
+ENV_WEB='deploy/env.web.example'
+WEB_VERIFY='deploy/verify-web-image.sh'
 BUNDLE_SH='deploy/build-bundle.sh'
 REL='deploy/release.sh'
 OPS='deploy/server.sh'
 SMOKE='deploy/smoke-remote.sh'
-IMPORT='deploy/import-data.sh'
-IMPORT_IN='deploy/import-data-in-container.sh'
-LOCAL='deploy/local.sh'
-LOCAL_APP='deploy/app-local.compose.yml'
 
-echo '== A. 镜像与生产编排 =='
+echo '== A. 内核镜像（只在本机构建、用来跑项目的测试；不上线） =='
 check 'Dockerfile deps 阶段（按锁文件装依赖）' "$DOCKERFILE" '^FROM node:22-trixie-slim AS deps$'
 check 'Dockerfile builder 阶段（前端构建）' "$DOCKERFILE" '^FROM node:22-trixie-slim AS builder$'
 check 'Dockerfile runtime 阶段只留生产依赖与产物' "$DOCKERFILE" '^FROM node:22-trixie-slim AS runner$'
@@ -72,16 +71,16 @@ check 'Dockerfile 字体映射自检（SimSun → Noto Serif CJK SC）' "$DOCKER
 check 'Dockerfile 字体映射自检（KaiTi → AR PL UKai CN）' "$DOCKERFILE" "fc-match .*'KaiTi' \| grep -q '\^AR PL UKai CN'"
 check 'Dockerfile 思源宋体文件自检（前情回顾、下集预告的包装模板按绝对路径用它）' "$DOCKERFILE" 'test -f /usr/share/fonts/opentype/noto/NotoSerifCJK-Bold\.ttc'
 check 'Dockerfile DejaVu 字体文件自检（质检缩略图的时间标签按绝对路径用它）' "$DOCKERFILE" 'test -f /usr/share/fonts/truetype/dejavu/DejaVuSans\.ttf'
-# 构建自检是防止「环境又出问题」的第一道保险：基础镜像里的工具不满足代码要求时，构建直接失败，带不到线上
+# 构建自检是防止「测试环境又出问题」的第一道保险：镜像里的工具不满足代码要求时，构建直接失败，测试结果才可信
 check 'Dockerfile FFmpeg 自检：实际用 -enc_time_base filter 编码一段（FFmpeg 7 起才支持，成片渲染在用）' "$DOCKERFILE" '-enc_time_base:v filter'
 check 'Dockerfile FFmpeg 自检：代码点名用到的编码器逐项确认' "$DOCKERFILE" 'encoder=libx264 encoder=libx265 encoder=aac encoder=flac encoder=alac encoder=pcm_s16le encoder=libwebp'
 check 'Dockerfile FFmpeg 自检：字幕烧录与文字滤镜逐项确认' "$DOCKERFILE" 'filter=ass filter=drawtext'
 check 'Dockerfile FFmpeg 自检：缺任何一项就构建失败' "$DOCKERFILE" 'FFmpeg 缺少 \$item.*>&2; exit 1'
-check 'Dockerfile apt 源可用构建参数替换，默认官方源（服务器不变；本地网络不通时换镜像）' "$DOCKERFILE" '^ARG DEBIAN_MIRROR=http://deb\.debian\.org$'
+check 'Dockerfile apt 源可用构建参数替换，默认官方源（本地网络不通时换镜像）' "$DOCKERFILE" '^ARG DEBIAN_MIRROR=http://deb\.debian\.org$'
 check 'Dockerfile 装 Python 依赖清单' "$DOCKERFILE" '-r requirements-face-grid.txt -r requirements-reference-upload.txt'
 check 'Dockerfile 把 tools 带进镜像（src 运行时直接 import tools/jimeng/scripts）' "$DOCKERFILE" '^COPY --from=builder --chown=node:node /app/tools \./tools$'
-check 'Dockerfile 把 web 源码带进镜像（发布前的镜像内测试要用：web 下的测试、服务端测试 import 的共享模块与样图）' "$DOCKERFILE" '^COPY --from=builder --chown=node:node /app/web \./web$'
-check 'Dockerfile 数据目录沿用线上数据卷的路径且归 node' "$DOCKERFILE" 'chown node:node /home/runner/starforge-data'
+check 'Dockerfile 把 web 源码带进镜像（镜像内测试要用：web 下的测试、服务端测试 import 的共享模块与样图）' "$DOCKERFILE" '^COPY --from=builder --chown=node:node /app/web \./web$'
+check 'Dockerfile 数据目录归 node' "$DOCKERFILE" 'chown node:node /home/runner/starforge-data'
 check 'Dockerfile Codex 沙箱改用 Landlock（默认安全设置的容器里 bubblewrap 起不来）' "$DOCKERFILE" 'use_legacy_landlock = true'
 check 'Dockerfile 启动命令：node scripts/start-production.mjs' "$DOCKERFILE" '^CMD \["node", "scripts/start-production\.mjs"\]$'
 # package.json 有 postinstall，npm ci 会执行它：脚本要在同一个构建阶段内先于 npm ci 就位，否则构建直接失败
@@ -92,31 +91,45 @@ if grep -q '"postinstall"' package.json; then
     bad 'package.json 有 postinstall，但 Dockerfile 里的 npm ci 之前没 COPY scripts/patch-codex-windows-hide.mjs'
   fi
 fi
-check 'compose 显式项目名（防同目录多 compose 撞默认项目名）' "$APP" '^name: starforge-kernel$'
-check 'compose 显式镜像名（防构建产物同名互相覆盖）' "$APP" '^[[:space:]]+image: starforge-kernel:'
-check 'compose 容器名 starforge-kernel（即 nginx 配置里的上游名）' "$APP" '^[[:space:]]+container_name: starforge-kernel$'
-check 'compose 不要求登录相关的构建参数' "$APP" 'CLERK' invert=1
-check 'compose 仅接入 external webnet' "$APP" '^[[:space:]]+external: true$'
-check 'compose 不映射宿主端口（对外只经共享 nginx）' "$APP" '^[[:space:]]+ports:' invert=1
-check 'compose 经 env_file 注入环境值（../.env.production，相对 compose 文件解析）' "$APP" '^[[:space:]]+- \.\./\.env\.production$'
-check 'compose 配有健康检查' "$APP" '^[[:space:]]+healthcheck:'
-check 'compose 健康检查读 /api/health 的正文（应用没有登录，要看到 ok 才算健康）' "$APP" "String\(await r\.text\(\)\)\.includes\("
-check 'compose 健康检查不再把 401 当健康（本版本没有登录）' "$APP" 'status === 401' invert=1
-check 'compose 重启策略 unless-stopped' "$APP" '^[[:space:]]+restart: unless-stopped$'
-data_dir=$(grep -E '^[[:space:]]+KERNEL_DATA_DIR: ' "$APP" | awk '{print $2}')
-if [ -n "$data_dir" ] && grep -Eq -- "^      - data:${data_dir}\$" "$APP"; then
-  ok "compose 数据卷挂载点与 KERNEL_DATA_DIR 一致（$data_dir）"
+
+echo '== A2. 页面镜像与页面容器编排（线上唯一的容器） =='
+check '页面镜像：按锁文件装依赖，安装时跳过安装脚本（内核的 postinstall 只为 Windows 服务，页面构建用不到）' "$WEB_DOCKERFILE" '^RUN npm ci --ignore-scripts$'
+check '页面镜像：构建前端' "$WEB_DOCKERFILE" '^RUN npm run build:web$'
+check '页面镜像：nginx 模板放进官方镜像的模板目录（入口脚本启动时渲染）' "$WEB_DOCKERFILE" '^COPY deploy/web/nginx\.conf\.template /etc/nginx/templates/default\.conf\.template$'
+check '页面镜像：只带前端构建产物，不带内核与数据' "$WEB_DOCKERFILE" '^COPY --from=build /src/dist/web /usr/share/nginx/html$'
+check '页面镜像：监听 8080' "$WEB_DOCKERFILE" '^EXPOSE 8080$'
+check '页面编排显式项目名' "$WEB_COMPOSE" '^name: starforge-kernel-web$'
+check '页面编排显式镜像名' "$WEB_COMPOSE" '^[[:space:]]+image: starforge-kernel-web:'
+check '页面编排容器名 starforge-kernel-web（即站点配置里的上游名）' "$WEB_COMPOSE" '^[[:space:]]+container_name: starforge-kernel-web$'
+check '页面编排用 deploy/web.Dockerfile 构建' "$WEB_COMPOSE" 'dockerfile: deploy/web\.Dockerfile'
+check '页面编排：执行机地址必填（缺了不起容器）' "$WEB_COMPOSE" 'KERNEL_UPSTREAM_URL: \$\{KERNEL_UPSTREAM_URL:\?'
+check '页面编排：令牌必填（缺了不起容器）' "$WEB_COMPOSE" 'KERNEL_UPSTREAM_TOKEN: \$\{KERNEL_UPSTREAM_TOKEN:\?'
+check '页面编排仅接入 external webnet' "$WEB_COMPOSE" '^[[:space:]]+external: true$'
+check '页面编排不映射宿主端口（对外只经共享 nginx）' "$WEB_COMPOSE" '^[[:space:]]+ports:' invert=1
+check '页面编排重启策略 unless-stopped' "$WEB_COMPOSE" '^[[:space:]]+restart: unless-stopped$'
+check '页面容器模板：/api 转发到执行机' "$WEB_TEMPLATE" '^    location /api/ \{$'
+check '页面容器模板：/ref 转发到执行机（自建图床，匿名可读）' "$WEB_TEMPLATE" '^    location /ref/ \{$'
+# 两条数量断言：转发到执行机的恰好是 /api 与 /ref；带令牌的恰好只有 /api（/ref 不能带，令牌不能漏给图床的访问方）
+if [ -f "$WEB_TEMPLATE" ] && [ "$(grep -c 'proxy_pass ${KERNEL_UPSTREAM_URL};' "$WEB_TEMPLATE")" = 2 ]; then
+  ok '页面容器模板：转发到执行机地址的恰好是 /api 与 /ref 两处'
 else
-  bad 'compose 数据卷挂载点必须等于 KERNEL_DATA_DIR（数据库里的媒体路径靠它）'
+  bad '页面容器模板里转发到执行机地址（proxy_pass ${KERNEL_UPSTREAM_URL}）的地方应当恰好是 /api 与 /ref 两处'
 fi
-check 'compose 数据卷用固定名（down 不删数据）' "$APP" '^[[:space:]]+name: starforge-kernel_data$'
+if [ -f "$WEB_TEMPLATE" ] && [ "$(grep -c 'proxy_set_header Authorization' "$WEB_TEMPLATE")" = 1 ]; then
+  ok '页面容器模板：注入访问令牌的只有 /api 一处'
+else
+  bad '页面容器模板里注入访问令牌（proxy_set_header Authorization）的地方应当只有 /api 一处'
+fi
+check '页面容器模板：请求体上限与外层站点配置一致（nginx 默认只允许 1MB，上传图片会 413）' "$WEB_TEMPLATE" 'client_max_body_size 300m;'
+check '页面容器模板：隧道域名在运行时解析（proxy_pass 用变量，走 Docker 内置 DNS）' "$WEB_TEMPLATE" '^resolver 127\.0\.0\.11 '
+check '页面容器模板：监听端口与站点配置里的上游端口一致' "$WEB_TEMPLATE" '^    listen 8080;$'
 
 echo '== B. 构建上下文与打包清单一致 =='
 check '.dockerignore 是白名单（先整体忽略）' .dockerignore '^\*$'
 check '.dockerignore 不放行 node_modules（本机是 Windows 二进制，不能进 Linux 镜像）' .dockerignore '^!node_modules' invert=1
 check '.dockerignore 不放行 .env*（密钥不进镜像）' .dockerignore '^!\.env' invert=1
 check '.dockerignore 不放行证书目录（私钥不进镜像）' .dockerignore '^!deploy/certs' invert=1
-# 打包白名单里的构建输入，.dockerignore 必须逐项放行——服务器构建与本地试运行才用同一份内容；
+# 打包白名单里的构建输入，.dockerignore 必须逐项放行——本机的页面镜像检查与服务器构建才用同一份内容；
 # 反过来 .dockerignore 放行的路径也必须在打包清单里，否则服务器上会缺文件
 include_block=$(sed -n '/^INCLUDE=(/,/^)/p' "$BUNDLE_SH")
 n_total=0; n_ok=0
@@ -126,15 +139,18 @@ for p in $(printf '%s\n' "$include_block" | grep -oE '^  [a-zA-Z0-9._-]+$' | tr 
 done
 if [ "$n_total" -eq 0 ]; then bad '读不出 build-bundle.sh 的 INCLUDE 清单'; fi
 if [ "$n_ok" -gt 0 ] && [ "$n_ok" -eq "$n_total" ]; then ok "打包清单里的 $n_total 项构建输入 .dockerignore 全部放行"; fi
-for p in $(grep -oE '^![a-zA-Z0-9._-]+' .dockerignore | tr -d '!'); do
-  if printf '%s\n' "$include_block" | grep -qx -- "  $p"; then ok ".dockerignore 放行的 $p 在打包清单里"; else bad ".dockerignore 放行的 $p 不在打包清单里（服务器上会缺这个文件）"; fi
+for p in $(grep -oE '^![a-zA-Z0-9._/-]+' .dockerignore | tr -d '!'); do
+  top=${p%%/*}
+  if printf '%s\n' "$include_block" | grep -qx -- "  $top"; then ok ".dockerignore 放行的 $p 在打包清单里"; else bad ".dockerignore 放行的 $p 不在打包清单里（服务器上会缺这个文件）"; fi
 done
-# src 运行时直接 import tools/jimeng/scripts 下的模块：tools 不进包，镜像里的应用起不来
+# 页面镜像要拷贝 nginx 模板：.dockerignore 是白名单，没放行时页面镜像构建直接失败（出过一次）
+check '.dockerignore 放行页面镜像要拷贝的 nginx 模板（deploy/web/nginx.conf.template）' .dockerignore '^!deploy/web/nginx\.conf\.template$'
+# src 运行时直接 import tools/jimeng/scripts 下的模块：tools 不进包，前端构建与服务端都会缺模块
 if grep -rqE "tools/jimeng/scripts/[A-Za-z0-9.-]+\.mjs['\"]" src --include='*.ts' --exclude='*.test.ts' --exclude-dir=fixtures; then
   if printf '%s\n' "$include_block" | grep -qx -- '  tools'; then
     ok 'src 运行时引用 tools/jimeng/scripts，tools 在打包清单里'
   else
-    bad 'src 运行时 import 了 tools/jimeng/scripts 下的模块，但 tools 不在打包清单里（镜像里的应用起不来）'
+    bad 'src 运行时 import 了 tools/jimeng/scripts 下的模块，但 tools 不在打包清单里（前端构建与服务端都会缺模块）'
   fi
 fi
 
@@ -152,8 +168,8 @@ check '代理传递客户端 IP' "$CONF" 'proxy_set_header X-Real-IP \$remote_ad
 check '代理传递转发链' "$CONF" 'proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;'
 check '代理传递协议头' "$CONF" 'proxy_set_header X-Forwarded-Proto \$scheme;'
 check 'resolver 收在 server 块内（http 层已有 aiplatform.conf 的 resolver，同层重复会启动失败）' "$CONF" '^[[:space:]]+resolver 127\.0\.0\.11 '
-check '上游用变量形式 proxy_pass（容器重建后重新解析）' "$CONF" 'proxy_pass http://\$upstream_app:5000;'
-check '上游名等于应用容器名' "$CONF" 'set \$upstream_app starforge-kernel;'
+check '上游用变量形式 proxy_pass（容器重建后重新解析）' "$CONF" 'proxy_pass http://\$upstream_app:8080;'
+check '上游名等于页面容器名' "$CONF" 'set \$upstream_app starforge-kernel-web;'
 check '请求体上限 300m（应用侧回传视频单文件 250MB）' "$CONF" 'client_max_body_size 300m;'
 check '大响应不落盘缓冲（视频 Range 读取）' "$CONF" 'proxy_buffering off;'
 check '长请求读超时（同步型 AI 任务，对齐应用侧 30 分钟）' "$CONF" 'proxy_read_timeout 1800s;'
@@ -177,20 +193,17 @@ else
 fi
 check '后端没有登录中间件（本版本没有登录，冒烟与健康检查按无登录设计）' src/server.ts 'clerkMiddleware|@hono/clerk-auth' invert=1
 check '前端入口不依赖登录组件（本版本没有登录）' web/src/main.tsx 'clerk' invert=1
+# 内核的令牌校验：除健康检查外都要求令牌；页面容器靠它保护执行机，冒烟按这个行为断言
+check '内核的令牌校验只在配置了 KERNEL_PUBLIC_TOKEN 时启用' src/security/public-access.ts 'KERNEL_PUBLIC_TOKEN'
+check '内核的令牌校验：健康检查匿名、其余接口都校验' src/api.ts 'protectedApiPath\(c\.req\.path, c\.req\.method\)'
 
-echo '== E. 服务器环境变量模板 =='
-check '模板默认后台自动化关闭（验收模式启动，验收后再开）' "$ENVX" '^KERNEL_BACKGROUND_AUTOMATION_ENABLED=0$'
-check '模板默认关闭发行自动化（依赖 Windows 浏览器）' "$ENVX" '^KERNEL_DISTRIBUTION_AUTOMATION_ENABLED=0$'
-check '模板不打开即梦浏览器接管（依赖 Windows 浏览器；不写即关闭）' "$ENVX" '^KERNEL_JIMENG_AUTO_TAKEOVER=1$' invert=1
-check '模板不含登录相关的变量（本版本没有登录）' "$ENVX" 'CLERK' invert=1
-check '模板里的可选供应商密钥一律留空（真实值不进 Git）' "$ENVX" '^(DEEPSEEK|IMAGE2|ARK|VIDU)_API_KEY=.+$' invert=1
-check '模板不含任何真实密钥' "$ENVX" '=(sk|pk)_(test|live)_[A-Za-z0-9._+/=-]{16,}' invert=1
+echo '== E. 页面容器的环境值模板 =='
+check '模板：有执行机地址一项，留空' "$ENV_WEB" '^KERNEL_UPSTREAM_URL=$'
+check '模板：有令牌一项，留空（真实值不进 Git）' "$ENV_WEB" '^KERNEL_UPSTREAM_TOKEN=$'
+check '模板不含任何真实密钥' "$ENV_WEB" '=(sk|pk)_(test|live)_[A-Za-z0-9._+/=-]{16,}' invert=1
 
 echo '== F. 全部脚本语法 =='
 for f in deploy/*.sh; do check_sh "$f 语法（bash -n）" "$f"; done
-if command -v node >/dev/null 2>&1; then
-  if node --check deploy/inspect-data.mjs 2>/dev/null; then ok 'deploy/inspect-data.mjs 语法（node --check）'; else bad 'deploy/inspect-data.mjs 语法（node --check）'; fi
-fi
 
 echo '== G. 一键发布链路 =='
 check '打包拒绝脏工作区' "$BUNDLE_SH" '工作区有未提交改动'
@@ -208,109 +221,95 @@ check '默认密钥沿用 aiplatform（semgravio-eu-1.pem）' "$REL" 'semgravio-
 check '远端应用目录 starforge-kernel（可覆盖）' "$REL" 'REMOTE_DIR="\$\{REMOTE_DIR:-starforge-kernel\}"'
 check 'infra 目录 semgravio-infra（可覆盖）' "$REL" 'INFRA_DIR="\$\{INFRA_DIR:-semgravio-infra\}"'
 check '域名与证书文件名取自站点配置（换域名不用改脚本）' "$REL" 'server_name.*"\$CONF"|"\$CONF".*server_name'
+check '环境值文件是 .env.web' "$REL" '^ENV_FILE=\.env\.web$'
+check '要发布的编排是页面容器 deploy/web.compose.yml' "$REL" '^COMPOSE_FILE=deploy/web\.compose\.yml$'
 check '前置检查含共享 nginx 健康' "$REL" 'semgravio-nginx'
 check '前置检查含 webnet' "$REL" 'docker network inspect webnet'
-check '前置检查含后台自动化开关取值（必须显式 0 或 1）' "$REL" 'KERNEL_BACKGROUND_AUTOMATION_ENABLED 必须显式写 0 或 1'
-check '前置检查含发行自动化必须为 0' "$REL" 'KERNEL_DISTRIBUTION_AUTOMATION_ENABLED 必须是 0'
-check '前置检查含即梦浏览器接管不能为 1' "$REL" 'KERNEL_JIMENG_AUTO_TAKEOVER 不能是 1'
+check '环境值文件会上传（本机有才上传）' "$REL" 'scp -q -i "\$SSH_KEY" "\$ENV_FILE"'
+check '.env.web 在服务器上只给属主读写' "$REL" 'chmod 600 "\$APP_PATH/\.env\.web"'
+check '前置检查含执行机地址与令牌的格式（值会原样进页面容器的 nginx 配置）' "$REL" 'KERNEL_UPSTREAM_URL 要填执行机内核的根地址'
+check '前置检查含执行机内核在线（从服务器访问执行机的 /api/health）' "$REL" '执行机内核在线：\$upstream'
+check '前置检查含执行机内核要求令牌（隧道地址本身是公网入口）' "$REL" '执行机内核要求令牌'
+check '前置检查含令牌与执行机一致' "$REL" '令牌与执行机一致'
 check '前置检查含证书文件在场（文件名取自站点配置）' "$REL" 'CERT_NAMES'
 check '前置检查含门禁脚本在场' "$REL" 'install-nginx-conf\.sh'
 check '解包不覆盖现网 env 与证书（git archive 产物＋解包后现网输入复核）' "$REL" '解包后 .* 丢失'
-check '构建前另存上一版镜像（构建后旧镜像没有标签，会被镜像清理带走）' "$REL" 'docker tag "\$SERVICE:latest" "\$SERVICE:previous"'
-check '服务器构建带 --env-file' "$REL" 'docker compose --env-file \.env\.production -f deploy/app\.compose\.yml up -d --build'
+check '构建前另存上一版镜像（构建后旧镜像没有标签，会被镜像清理带走）' "$REL" 'docker tag "\$UNIT:latest" "\$UNIT:previous"'
+check '服务器构建带 --env-file' "$REL" 'docker compose --env-file "\$ENV_FILE" -f "\$COMPOSE_FILE" up -d --build'
+check '切流量之前做页面容器自检（页面可访问，且经隧道取到执行机的 /api/health）' "$REL" '页面容器自检（切流量之前'
+check '页面容器自检查的是执行机的健康检查正文' "$REL" 'wget -q -O - -T 20 http://127\.0\.0\.1:8080/api/health'
 check 'conf 与证书只经门禁安装' "$REL" 'install-nginx-conf\.sh" "\$SERVICE"'
 check '发布含上传步骤（scp）' "$REL" 'scp -q -i'
 check 'SKIP_BUILD=1 复用现有包开关' "$REL" 'SKIP_BUILD'
-check '发布前在要上线的镜像里跑测试（第二道保险，部署层面的检查发现不了工具链与代码不匹配）' "$REL" 'deploy/verify-image\.sh'
+check '发布前在内核镜像里跑测试（部署层面的检查发现不了工具链与代码不匹配）' "$REL" 'deploy/verify-image\.sh'
 check '跳过镜像内测试必须显式写 SKIP_IMAGE_TESTS=1' "$REL" 'SKIP_IMAGE_TESTS:-0'
+check '发布前检查页面镜像（deploy/verify-web-image.sh）' "$REL" 'deploy/verify-web-image\.sh'
 check '发布冒烟走共用脚本 deploy/smoke-remote.sh' "$REL" 'bash deploy/smoke-remote\.sh'
 # 门禁 reload 的瞬间旧 nginx 进程还在应答；就绪探测若带 -k，别的站点会替本站回 200，冒烟就会打到旧配置
 check '就绪探测不带 -k（必须由本站证书应答，别的站点冒充不了）' "$REL" "until \[ \"\\\$\(curl -s -o /dev/null -w '%\{http_code\}' --resolve"
+# 切过来之前跑的全量内核容器要停掉，但必须在门禁安装与就绪等待之后：前面任何一步失败时现网还是原样
+if [ -f "$REL" ] \
+   && [ -n "$(grep -n 'docker stop starforge-kernel' "$REL" | head -1)" ] \
+   && [ "$(grep -n 'docker stop starforge-kernel' "$REL" | head -1 | cut -d: -f1)" -gt "$(grep -n 'install-nginx-conf.sh" "\$SERVICE"' "$REL" | head -1 | cut -d: -f1)" ] \
+   && [ "$(grep -n 'docker stop starforge-kernel' "$REL" | head -1 | cut -d: -f1)" -gt "$(grep -n '^until \[ "\$(curl -s -o /dev/null' "$REL" | head -1 | cut -d: -f1)" ]; then
+  ok '停掉旧的全量内核容器（如果还在运行）发生在门禁安装与就绪等待之后'
+else
+  bad 'deploy/release.sh 里停掉旧的全量内核容器（docker stop starforge-kernel）必须排在门禁安装与就绪等待之后'
+fi
 check '运维冒烟与发布冒烟共用同一脚本（运维入口侧）' "$OPS" 'smoke-remote\.sh'
 check '运维冒烟的域名同样取自站点配置' "$OPS" 'server_name.*"\$CONF"'
 check '冒烟走真实 SNI（--resolve，不依赖隐式 443 兜底）' "$SMOKE" 'resolve'
 check '冒烟断言 HTTP→HTTPS 301' "$SMOKE" '"301"'
 check '冒烟默认用系统信任库校验证书链（只有声明自签证书才加 -k）' "$SMOKE" '^\[ "\$\{SELF_SIGNED_CERT:-0\}" = "1" \] && INSECURE="-k"$'
-check '冒烟断言 /api/health 200 且 ok（应用没有登录，接口无需凭据）' "$SMOKE" "\"\\\$health_code\" = \"200\" \\] && grep -qF '\"ok\":true'"
-check '冒烟断言后台自动化开关与环境值一致' "$SMOKE" 'json_bool backgroundAutomationEnabled'
-check '冒烟断言发行自动化关闭' "$SMOKE" 'json_bool distributionAutomationEnabled'
-check '冒烟断言即梦浏览器接管关闭' "$SMOKE" 'json_bool jimengAutoTakeoverEnabled'
-check '冒烟断言镜像里的外部运行时可用（ffmpeg / ffprobe / python）' "$SMOKE" 'for tool in ffmpeg ffprobe python; do'
-check '冒烟断言 FFmpeg 主版本不低于 7（成片渲染的要求，版本过低时只有渲染才失败）' "$SMOKE" '^\s*ffmpeg_major=.*"version":"ffmpeg version \[0-9\]+'
-check '冒烟的 FFmpeg 版本断言在线上不满足时判失败' "$SMOKE" '"\$ffmpeg_major" -ge 7'
+check '冒烟断言 /api/health 200 且 ok（健康检查不需要凭据）' "$SMOKE" "\"\\\$health_code\" = \"200\" \\] && grep -qF '\"ok\":true'"
+check '冒烟断言页面容器带令牌转发（/api/dramas）' "$SMOKE" 'https_code "/api/dramas"'
+check '冒烟断言页面配置 config.json 同源（apiBase 为空）' "$SMOKE" '"apiBase":\[\[:space:\]\]\*""'
+check '冒烟断言执行机对隧道地址要求令牌（不带令牌 401，带令牌 200）' "$SMOKE" '执行机对隧道地址要求令牌'
 check '冒烟断言公开图床路由 /ref/*' "$SMOKE" '/ref/'
 check '冒烟断言前端入口脚本取得到' "$SMOKE" '/assets/index-'
 check '冒烟的域名由调用方传入（脚本内不重复写）' "$SMOKE" 'siounexzhao\.com|semgravio\.com' invert=1
-check '数据导入上传后校验 sha256' "$IMPORT" 'sha256sum'
 # 变量名后面直接跟下划线加字母时，bash 会把整个串当成另一个变量名（$SERVICE_data ≠ ${SERVICE}_data）；
 # 这类错误只在服务器上执行到那一行才暴露
 for f in deploy/*.sh; do
   [ "$f" = deploy/validate.sh ] && continue    # 本文件自己的注释里就有这个反例
   check "$f 没有把变量名与后缀直接拼在一起" "$f" '\$[A-Z]+_(data|codex|db|name|path|file)[[:space:]":]' invert=1
 done
-check '数据导入失败时现有数据保留并重启应用' "$IMPORT" '现有数据原样保留'
-check '数据导入删除服务器上的数据包副本' "$IMPORT" 'rm -f "\$HOME/\$PKG_NAME"'
-check '数据导入经辅助容器执行' "$IMPORT" '/deploy/import-data-in-container\.sh'
-check '数据导入先解到临时目录、校验通过才替换' "$IMPORT_IN" 'inspect-data\.mjs'
-check '数据导入校验失败时带走临时目录' "$IMPORT_IN" "trap 'rm -rf \"\\\$INCOMING\"' EXIT"
-check '旧数据挪进 .prev-* 而不是直接删' "$IMPORT_IN" '\.prev-\$\(date'
 
 echo '== H. 秘密值不入仓、不进镜像 =='
 check '.gitignore 忽略 .env' .gitignore '^\.env$'
-check '.gitignore 忽略 .env.*（含 .env.production）' .gitignore '^\.env\.\*$'
+check '.gitignore 忽略 .env.*（含 .env.web）' .gitignore '^\.env\.\*$'
 check '.gitignore 放行模板 .env.example' .gitignore '^!\.env\.example$'
 check '.gitignore 忽略证书目录 deploy/certs/' .gitignore '^deploy/certs/$'
-check '.gitignore 忽略本地试运行的自签证书 deploy/local/certs/' .gitignore '^deploy/local/certs/$'
 check '.gitignore 忽略 SQLite 数据库' .gitignore '^\*\.sqlite$'
 if command -v git >/dev/null 2>&1; then
-  tracked=$(git ls-files -- deploy/certs deploy/local/certs .env .env.production '*.sqlite' 2>/dev/null || true)
+  tracked=$(git ls-files -- deploy/certs .env .env.production .env.web '*.sqlite' 2>/dev/null || true)
   if [ -z "$tracked" ]; then ok '证书、私钥、环境值文件、数据库均未被 git 跟踪'; else bad "以下文件被 git 跟踪：$(printf '%s\n' "$tracked" | tr '\n' ' ')"; fi
+  # .env.web 里是执行机内核的访问令牌：确认它确实被忽略，而不只是「现在碰巧没被跟踪」
+  if git check-ignore -q .env.web 2>/dev/null; then ok '.gitignore 忽略 .env.web（执行机地址与令牌）'; else bad '.gitignore 没有忽略 .env.web（执行机令牌会进 Git）'; fi
 fi
 
-echo '== I. 本地运行 =='
-check '本地编排存在' "$LOCAL_APP" '^name: starforge-kernel-local$'
-check '本地应用容器与生产同名（站点配置可原样使用）' "$LOCAL_APP" '^[[:space:]]+container_name: starforge-kernel$'
-check '本地应用用同一个 Dockerfile 构建' "$LOCAL_APP" 'dockerfile: deploy/app\.Dockerfile'
-check '本地编排不要求登录相关的构建参数' "$LOCAL_APP" 'CLERK' invert=1
-check '本地 nginx 用与共享 nginx 相同的镜像' "$LOCAL_APP" 'image: nginx:1\.30\.6-alpine'
-check '本地 nginx 挂载的就是生产站点配置' "$LOCAL_APP" '\.\./deploy/nginx/starforge-kernel\.conf:/etc/nginx/conf\.d/starforge-kernel\.conf:ro'
-check '本地 nginx 只绑回环地址' "$LOCAL_APP" '"127\.0\.0\.1:\$\{LOCAL_HTTPS_PORT:-8453\}:443"'
-check '本地默认不开后台任务与依赖浏览器的自动化（避免真的去调付费接口）' "$LOCAL_APP" '^[[:space:]]+KERNEL_JIMENG_AUTO_TAKEOVER: 0$'
-check '本地 nginx 主体存在' deploy/local/nginx.conf 'include /etc/nginx/conf\.d/\*\.conf;'
-check 'local.sh 的 up / import-data / smoke 子命令' "$LOCAL" 'import-data\)|smoke\)|up\)'
-check 'local.sh 的证书文件名取自站点配置' "$LOCAL" 'conf_cert_name'
-check '本地冒烟声明自签证书（只跳过证书链校验）' "$LOCAL" 'SELF_SIGNED_CERT=1'
-# 本地的后台自动化开关由 local.sh 注入容器，不一定写在 .env 里：冒烟的期望值要跟着同一个值走
-check '本地冒烟的后台自动化期望值与注入容器的是同一个' "$LOCAL" 'BACKGROUND_AUTOMATION="\$\{KERNEL_BACKGROUND_AUTOMATION_ENABLED:-0\}"'
-
-echo '== J. 换行符（部署物恒 LF） =='
-for f in deploy/*.sh deploy/*.yml deploy/*.Dockerfile deploy/*.example deploy/nginx/*.conf deploy/local/nginx.conf .dockerignore; do
+echo '== I. 换行符（部署物恒 LF） =='
+for f in deploy/*.sh deploy/*.yml deploy/*.Dockerfile deploy/*.example deploy/nginx/*.conf deploy/web/nginx.conf.template .dockerignore; do
   check_lf "$f 恒 LF" "$f"
 done
 
-echo '== K. 运维入口 =='
-for c in 'status\)' 'logs\)' 'restart\)' 'smoke\)' 'dump\)' 'dump-all\)' 'restore-db|restore-all\)' 'codex-login\)' 'sh\)'; do
+echo '== J. 运维入口 =='
+for c in 'status\)' 'logs\)' 'restart\)' 'smoke\)' 'upstream\)' 'sh\)'; do
   check "运维入口子命令 $c" "$OPS" "^  $c"
 done
 check '未知子命令用法＋非零退出' "$OPS" 'exit 64'
-check '数据库备份用应用自带的一致性快照脚本' "$OPS" 'scripts/backup-database\.mjs'
-check '数据库备份直接取快照子目录，备份目录下就是 kernel.sqlite（不多一层时间戳目录）' "$OPS" '^docker cp "\$SERVICE:\$root/\$\(docker exec .*"\$HOME/\$name"$'
-check '数据库备份在容器里的中转目录每次唯一（上次中断的残留不会让这次取到两个子目录）' "$OPS" '^root="/tmp/kernel-backup-\$\(date \+%Y%m%d-%H%M%S\)"$'
-check '完整备份无论成败都把应用拉起来' "$OPS" "trap 'docker start"
-check '完整备份不含历次导入、恢复留在卷内的旧数据目录' "$OPS" "--exclude='\./\.restore-\*'"
-RESTORE='deploy/restore-in-container.sh'
-check '恢复经辅助容器执行 deploy/restore-in-container.sh' "$OPS" '/deploy/restore-in-container\.sh'
-check '恢复失败时现有数据保留并重启应用' "$OPS" '现有数据原样保留'
-check '恢复脚本：先取到临时目录并校验数据库，通过了才替换' "$RESTORE" 'inspect-data\.mjs "\$WORK/new/kernel\.sqlite" "\$DATA"'
-check '恢复脚本：校验不过时带走临时目录' "$RESTORE" "trap 'rm -rf \"\\\$WORK\"' EXIT"
-check '恢复脚本：换上之后取消清除，旧数据留在 old/ 供人工确认' "$RESTORE" '^trap - EXIT$'
-check '恢复脚本：只恢复数据库时媒体文件不动' "$RESTORE" 'for entry in "\$DATA"/kernel\.sqlite\*; do mv'
+check '运维入口作用的容器是页面容器 starforge-kernel-web' "$OPS" '^SERVICE=starforge-kernel-web$'
+check '证书有效期从本机的证书正本读' "$OPS" 'openssl x509 -in "\$f" -noout -enddate'
+check '换隧道地址：地址格式在本地先卡住（它会原样渲染进页面容器的 nginx 配置）' "$OPS" 'upstream <执行机内核的根地址>'
+check '换隧道地址：新地址先验后改（执行机在线、要求令牌、令牌对得上）' "$OPS" '先验新地址'
+check '换隧道地址后重建页面容器，不重建镜像' "$OPS" 'docker compose --env-file \.env\.web -f deploy/web\.compose\.yml up -d$'
+check '换隧道地址后冒烟' "$OPS" '^    run_smoke$'
 
-echo '== L. 发布前在镜像里跑测试 =='
+echo '== K. 发布前在内核镜像里跑测试 =='
 VERIFY='deploy/verify-image.sh'
 IN_IMAGE='deploy/image-tests-in-container.sh'
 check '宿主机脚本：本机没有 docker 或 docker 没运行时明确报错，不静默通过' "$VERIFY" '本机没有 docker'
-check '宿主机脚本：构建用的是服务器上同一份 Dockerfile' "$VERIFY" 'docker build .*-f deploy/app\.Dockerfile'
+check '宿主机脚本：构建用的是 deploy/app.Dockerfile' "$VERIFY" 'docker build .*-f deploy/app\.Dockerfile'
 check '宿主机脚本：镜像构建失败即中止' "$VERIFY" '镜像构建失败'
 check '宿主机脚本：容器内脚本经标准输入传入（测的是镜像自带的代码，不挂载本机源码）' "$VERIFY" '<deploy/image-tests-in-container\.sh'
 check '宿主机脚本：测试数据目录指到容器内临时目录（不写镜像的数据目录）' "$VERIFY" 'KERNEL_DATA_DIR=/tmp/kernel-test-data'
@@ -325,9 +324,20 @@ else
 fi
 check '容器内脚本：渲染与建表相关的测试不在跳过清单里（它们正是这道检查要守的）' "$IN_IMAGE" '^    (src/assembly|src/db|src/pipeline/(delivery-checkpoint-closure|identity-decisions))' invert=1
 check '容器内脚本：测试进程跑完即退出' "$IN_IMAGE" '--test-force-exit'
-check '容器内脚本：全局超时是 600 秒（Node 把整个测试文件也算一个测试，最慢的文件在 ARM64 上约 150 秒，给短了会误报超时）' "$IN_IMAGE" '--test-timeout=600000'
+check '容器内脚本：全局超时是 600 秒（Node 把整个测试文件也算一个测试，最慢的文件在慢机器上要一分多钟，给短了会误报超时）' "$IN_IMAGE" '--test-timeout=600000'
 check '发布日志重定向到文件时不会被清空（打包输出不接 tee /dev/stderr）' "$REL" '[|] *tee /dev/stderr' invert=1
 check '容器内脚本：有必须通过的测试失败时退出码为 1' "$IN_IMAGE" '^\[ "\$failed" -eq 0 \]$'
+
+echo '== L. 发布前检查页面镜像（要上线的就是这个镜像） =='
+check '页面镜像检查：本机没有 docker 或 docker 没运行时明确报错，不静默通过' "$WEB_VERIFY" '本机没有 docker'
+check '页面镜像检查：构建用的是服务器上同一份 Dockerfile' "$WEB_VERIFY" 'docker build .*-f deploy/web\.Dockerfile'
+check '页面镜像检查：镜像构建失败即中止' "$WEB_VERIFY" '页面镜像构建失败'
+check '页面镜像检查：配置用 .env.web 的实际值渲染后过 nginx -t' "$WEB_VERIFY" '"\$IMAGE_TAG" nginx -t'
+check '页面镜像检查：渲染或语法检查不过即中止' "$WEB_VERIFY" 'nginx 配置渲染或语法检查没过'
+check '页面镜像检查：页面容器起得来、首页取得到' "$WEB_VERIFY" 'id="root"'
+check '页面镜像检查：config.json 同源' "$WEB_VERIFY" '"apiBase":\[\[:space:\]\]\*""'
+check '页面镜像检查：测试容器用完即删' "$WEB_VERIFY" 'cleanup\(\) \{ docker rm -f'
+check '页面镜像检查：有断言不过即非零退出' "$WEB_VERIFY" '^exit "\$fail"$'
 
 echo
 if [ "$fail" -eq 0 ]; then

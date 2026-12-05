@@ -103,16 +103,21 @@ cp deploy/env.web.example .env.web
 docker compose --env-file .env.web -f deploy/web.compose.yml up -d --build
 ```
 
+接入共享 nginx（semgravio-infra，例如 siounex 那套部署）的服务器**不要手工执行上面的命令**：手工启动的页面容器
+要经共享 nginx 的站点配置才对外服务。那类服务器走仓库自己的发布脚本 `deploy/release.sh`
+（会连同站点配置切换、停掉原来的全量内核容器和冒烟一起做），步骤、访问控制的现状与注意事项见 `deploy/部署文档.md`。
+
 容器只做两件事：托管 `dist/web` 静态页面；把 `/api`、`/ref` 反向代理到执行机，并自动注入
 `Authorization: Bearer <token>`。浏览器面对的是同源页面，因此不需要 CORS，也不需要手动粘贴令牌。
 
-与原来的全量内核容器（`deploy/app.compose.yml`）相比：
+与把整个内核跑在服务器上的做法（本仓最初接入服务器时这么部署过，编排文件 `deploy/app.compose.yml` 已在改用页面容器时移除）相比：
 
-| | 全量内核容器（app.compose.yml） | 页面容器（web.compose.yml） |
+| | 整个内核跑在服务器上 | 页面容器（web.compose.yml） |
 |---|---|---|
 | 运行内容 | Node + 内核 + SQLite + 渲染 | 只有 nginx + 静态页面 |
 | 需要 PowerShell/浏览器/FFmpeg | 需要（Linux 上基本不可用） | 不需要 |
 | 生成/即梦提交 | 在服务器（没有登录态与工具链） | 在你电脑上 |
+| 数据存在哪 | 服务器的数据卷 | 你电脑上 |
 | 适合 | 有完整 Windows 执行环境的服务器 | 任意服务器/CDN |
 
 切换到页面容器后，页面上不会再出现「缺少 powershell / 后台任务 worker 已关闭」——因为执行能力来自你本机的内核。

@@ -1,12 +1,12 @@
-# 星火内核 - 生产镜像
+# 星火内核 - 带完整工具链的内核镜像
+# 这个镜像只在本机用来跑项目的测试（deploy/verify-image.sh），不上线：线上只有页面容器（deploy/web.Dockerfile），
+# 内核运行在执行机（Windows）上。留着它的原因：开发机没有 FFmpeg、PowerShell 这些工具，项目的测试在开发机上跑不全，
+# 要在带齐工具的环境里跑，结果才能用来判断代码好坏。
 # 多阶段：deps 按锁文件装全部依赖 → builder 生产构建前端（npm run build:web＝vite build）
 # → runner 只留生产依赖＋源码（含测试）＋前端产物，并带上 FFmpeg 与 Python，以非 root 的 node 用户运行。
 # 服务端 TypeScript 由 Node 直接执行（内置类型擦除，不需要编译），所以没有服务端构建阶段。
-# 镜像在服务器侧构建（服务器是 ARM64，开发机构建的 x86_64 镜像不能拿来直接用）。
-# 构建上下文＝仓库根，白名单见仓库根 .dockerignore。
-# 只用经典构建器也支持的写法：服务器上的 Docker 不一定有 buildx。
+# 只在本机构建，不在服务器上构建。构建上下文＝仓库根，白名单见仓库根 .dockerignore。
 # 环境要求（代码决定的，换基础镜像前先看）：Node ≥ 22.18；Debian 13 起（FFmpeg 7，原因见 runner 阶段的自检）。
-# 本机构建并在镜像里跑测试：deploy/verify-image.sh。
 
 # ---- deps：安装依赖（只有锁文件变动才重装）----
 FROM node:22-trixie-slim AS deps
@@ -30,10 +30,10 @@ RUN npm run build:web
 # Debian 12 的 FFmpeg 5.1 不认（表现是启动、页面、健康检查全都正常，只有真正渲染成片才失败）。
 # 换回旧基础镜像时，下面的「FFmpeg 自检」会让构建直接失败，不会带着问题上线。
 # 国内网络到 deb.debian.org 不稳时，本机构建可带 --build-arg DEBIAN_MIRROR=http://mirrors.aliyun.com 换 apt 源；
-# 默认值是官方源，服务器上不用改。
+# 默认值是官方源。
 FROM node:22-trixie-slim AS runner
 ARG DEBIAN_MIRROR=http://deb.debian.org
-# 监听 0.0.0.0:5000；共享 nginx 的站点配置反代到这个端口
+# 监听 0.0.0.0:5000（在镜像里直接启动内核时用的地址与端口；跑测试时用不到）
 ENV NODE_ENV=production \
     HOST=0.0.0.0 \
     PORT=5000
@@ -125,11 +125,10 @@ COPY --from=builder --chown=node:node /app/tools ./tools
 # 要跑 web 下的测试，服务端的测试也会 import web/src 里的共享模块、拿 web/public 下的图当样图。
 COPY --from=builder --chown=node:node /app/web ./web
 COPY --from=builder --chown=node:node /app/dist ./dist
-# 数据目录沿用线上数据卷一直用的绝对路径（最初来自 Replit 上的目录）：数据库里保存的媒体路径都是这个前缀，
-# 路径不变就不用改写数据库。
+# 数据目录（路径最初来自 Replit 上的目录，沿用至今）：数据库里保存的媒体路径都是这个前缀。
 # 这两个目录要挂命名卷；先把属主设成 node，新卷初始化时会继承这个属主。
 # Codex 默认的 bubblewrap 沙箱要创建用户命名空间，默认安全设置的容器里起不来；改用它自带的 Landlock 沙箱
-# （同样只读、禁网，已实测），容器因此不需要任何额外权限。登录卷首次创建时会带上这份配置。
+# （同样只读、禁网），容器因此不需要任何额外权限。镜像里带着这份配置。
 RUN mkdir -p /home/runner/starforge-data /home/node/.codex \
     && chown node:node /home/runner/starforge-data /home/node/.codex \
     && printf '%s\n' '[features]' 'use_legacy_landlock = true' > /home/node/.codex/config.toml \

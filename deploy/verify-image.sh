@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
-# 发布前在「要上线的镜像」里跑测试（本机执行，不连服务器）：
-#   用与服务器同一份 deploy/app.Dockerfile 在本机构建生产镜像 → 在镜像里运行项目自己的全部测试 → 有失败即非零退出。
+# 发布前在「带完整工具链的内核镜像」里跑项目的测试（本机执行，不连服务器）：
+#   用 deploy/app.Dockerfile 在本机构建内核镜像 → 在镜像里运行项目自己的全部测试 → 有失败即非零退出。
 # 仓库根执行：deploy/verify-image.sh            （PowerShell 里：bash deploy/verify-image.sh）
 # deploy/release.sh 发布前会自动跑一遍；确实要跳过：SKIP_IMAGE_TESTS=1 deploy/release.sh
 #
-# 为什么需要：镜像里的系统工具（FFmpeg、字体、Python 依赖）与代码的要求不匹配时，启动、页面、健康检查
-#   全都正常，只有真正渲染成片、处理参考图时才失败，部署层面的检查发现不了。这里用的是镜像里真实的工具链。
-# 两道保险，一起把环境固定下来：
-#   ① deploy/app.Dockerfile 里的构建自检——FFmpeg 版本与代码点名用到的编码器、滤镜、字体，不满足就构建失败
-#      （服务器上构建时同样生效）；
+# 这个镜像只用来测试，不上线：线上只有页面容器，内核运行在执行机上。发布前照跑，是因为执行机运行的应当是同一版代码。
+#
+# 为什么需要在镜像里跑：开发机没有 FFmpeg、PowerShell 和一部分 Python 依赖，项目的测试在开发机上有一大半本来就跑不了，
+#   结果没法用来判断代码好坏；镜像里是带齐了的工具链。而工具与代码的要求不匹配时，启动、页面、健康检查
+#   全都正常，只有真正渲染成片、处理参考图时才失败，靠启动检查发现不了。这里用的是镜像里真实的工具链。
+# 两道保险，一起把测试环境固定下来：
+#   ① deploy/app.Dockerfile 里的构建自检——FFmpeg 版本与代码点名用到的编码器、滤镜、字体，不满足就构建失败；
 #   ② 本脚本——运行项目测试，能发现自检清单之外的新需求（以后代码用到新的 FFmpeg 能力、字体或 Python 库）。
 #
 # 覆盖范围：镜像里 src、web、scripts、tools 下的全部测试文件，新增的自动纳入；
@@ -16,7 +18,7 @@
 # 测的是当前工作区的代码：发布时工作区必须干净（打包脚本本来就要求），测的才是要上线的那一版。
 # 可覆盖变量：
 #   DEBIAN_MIRROR=http://deb.debian.org   构建镜像用的 apt 源。国内网络到官方源不稳时换镜像，如 http://mirrors.aliyun.com
-#   IMAGE_TAG=starforge-kernel:verify     构建出的本地镜像标签（不占用线上的 latest / previous）
+#   IMAGE_TAG=starforge-kernel:verify     构建出的本地镜像标签
 #   IMAGE_TEST_JOBS=4                     同时运行的测试文件数
 #   VERBOSE=1                             连通过的测试文件也逐个列出
 #   KEEP_LOGS=1                           把每个测试文件的完整输出留到 dist/image-test-logs/
@@ -36,7 +38,7 @@ state=""
 if [ -n "$(git status --porcelain 2>/dev/null)" ]; then state="（工作区有未提交改动：测的是当前文件，不是这个提交）"; fi
 echo "== 测的代码：$revision$state"
 
-echo "== 1/2 构建生产镜像 $IMAGE_TAG（与服务器同一份 deploy/app.Dockerfile；依赖没变时走缓存）"
+echo "== 1/2 构建内核镜像 $IMAGE_TAG（deploy/app.Dockerfile；依赖没变时走缓存）"
 build_log=$(mktemp)
 trap 'rm -f "$build_log"' EXIT
 if ! docker build -q -f deploy/app.Dockerfile -t "$IMAGE_TAG" \

@@ -3,14 +3,15 @@
 # 在开发机仓库根执行：deploy/build-bundle.sh；末行打印包路径（deploy/release.sh 依赖该约定）。
 # 产物结构（scp 到服务器 ~/starforge-kernel 解包，deploy/release.sh 一键链路自动完成）：
 #   <源码与部署物>  git archive HEAD 导出，只含白名单路径（见 INCLUDE）：deploy/ 全部部署物
-#                  ＋ deploy/app.Dockerfile 构建所需的源码。镜像在服务器侧多阶段构建
-#                  （npm ci ＋ 前端构建），开发机零构建依赖
+#                  ＋ 页面镜像（deploy/web.Dockerfile）构建所需的源码。页面镜像在服务器侧多阶段构建
+#                  （npm ci ＋ 前端构建），开发机零构建依赖。白名单与仓库根 .dockerignore 一致，
+#                  所以它也是 deploy/app.Dockerfile（只在本机构建、用来跑测试的内核镜像）的构建输入
 #   REVISION        打包时的 git HEAD revision
 #
 # 为什么是白名单、而不是整仓 git archive HEAD：
 #   本仓跟踪着与运行无关、不该上服务器的文件——docs/（文档与设计稿）、diagnostics/（诊断脚本）、
 #   大量只在本机 Windows 上用的脚本与测试夹具。白名单保证以后再提交这类文件也不会悄悄进包。
-#   白名单与仓库根 .dockerignore 的放行清单一致（deploy/validate.sh 校验），本地试运行与服务器构建用的是同一份内容。
+#   白名单与仓库根 .dockerignore 的放行清单一致（deploy/validate.sh 校验），本机的页面镜像检查与服务器构建用的是同一份内容。
 #   tools 必须在清单里：src 运行时直接 import tools/jimeng/scripts 下的模块，缺了应用起不来。
 #
 # 仍然用 git archive 导出，理由同 aiplatform / SiounexPP：

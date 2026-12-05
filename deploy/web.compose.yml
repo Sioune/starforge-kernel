@@ -4,6 +4,8 @@
 #   cp deploy/env.web.example .env.web
 #   # 填入执行机地址与令牌
 #   docker compose --env-file .env.web -f deploy/web.compose.yml up -d --build
+#   接入共享 nginx（semgravio-infra）的服务器不手工执行这条命令：页面容器要经共享 nginx 的站点配置才对外服务，
+#   那类服务器走 deploy/release.sh（连同站点配置切换与冒烟一起做），见 deploy/部署文档.md。
 #
 # 这个编排只跑 nginx 页面容器，不跑内核；真正的生成/渲染/即梦都在你电脑上。
 name: starforge-kernel-web

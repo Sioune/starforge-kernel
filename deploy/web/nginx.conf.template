@@ -19,6 +19,9 @@ server {
     root /usr/share/nginx/html;
     index index.html;
 
+    # 上传图片、回传视频的请求体上限，与外层反向代理一致（nginx 默认只允许 1MB，超过直接回 413）
+    client_max_body_size 300m;
+
     # 前端静态资源：带内容哈希的长缓存
     location /assets/ {
         try_files $uri =404;
