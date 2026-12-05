@@ -1,10 +1,11 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App.tsx";
-import { configureApi } from "./api.ts";
+import { configureApi, configureSession, requestAuthHeaders } from "./api.ts";
+import { AuthScreen } from "./AuthScreen.tsx";
 import { ConnectionGate } from "./ConnectionGate.tsx";
 import { APP_ENVIRONMENT, APP_PAGE_TITLE } from "./environment.ts";
-import { fetchLocalToken, loadRuntimeConfig, readStoredToken } from "./runtime-config.ts";
+import { clearStoredSession, fetchLocalToken, loadRuntimeConfig, readStoredSession, readStoredToken } from "./runtime-config.ts";
 import "./styles.css";
 
 document.title = APP_PAGE_TITLE;
@@ -12,27 +13,63 @@ document.documentElement.dataset.environment = APP_ENVIRONMENT;
 
 const root = createRoot(document.getElementById("root")!);
 
+type AuthStatus = { requireAuth: boolean; hasUsers: boolean; bootstrapInvite: string | null };
+
+async function authStatus(): Promise<AuthStatus> {
+  try {
+    const response = await fetch("/api/auth/status", { cache: "no-store", headers: requestAuthHeaders() });
+    const body = await response.json();
+    return { requireAuth: Boolean(body?.requireAuth), hasUsers: Boolean(body?.hasUsers),
+      bootstrapInvite: typeof body?.bootstrapInvite === "string" ? body.bootstrapInvite : null };
+  } catch {
+    return { requireAuth: false, hasUsers: true, bootstrapInvite: null };
+  }
+}
+
+async function sessionValid(): Promise<boolean> {
+  try {
+    const response = await fetch("/api/auth/me", { cache: "no-store", headers: requestAuthHeaders() });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * 启动引导：先读 config.json 决定接口地址与令牌，再挂载界面。
- *  - 内核自己托管页面：没有 config.json → 同源 + 无需令牌；
- *  - 页面托管在外部：config.json 写 apiBase，首次访问先让用户粘贴令牌。
+ * 启动引导：
+ *  1. 读取运行配置（外部托管时 apiBase 指向执行机）与令牌；
+ *  2. 本机页面自动取回环令牌；外部页面需要手动粘贴一次；
+ *  3. 需要登录时先渲染登录/邀请码注册，成功后进入工作台。
  */
 async function bootstrap(): Promise<void> {
   const config = await loadRuntimeConfig();
   const remote = Boolean(config.apiBase?.trim());
-  let token = readStoredToken();
-  // 本机直接打开页面时自动取回环令牌；外部托管页面没有这个端点。
-  if (!remote && !token) token = await fetchLocalToken();
-  configureApi({ base: config.apiBase, token });
-  const needsGate = remote && !token && config.requireToken !== false;
+  let transportToken = readStoredToken();
+  if (!remote && !transportToken) transportToken = await fetchLocalToken();
+  configureApi({ base: config.apiBase, token: transportToken });
+  configureSession(readStoredSession());
+  const needsGate = remote && !transportToken && config.requireToken !== false;
 
-  root.render(
-    <StrictMode>
-      {needsGate
-        ? <ConnectionGate apiBase={config.apiBase!} onConnected={() => window.location.reload()} />
-        : <App />}
-    </StrictMode>,
-  );
+  const status = await authStatus();
+  let session = readStoredSession();
+  if (session && !(await sessionValid())) {
+    clearStoredSession();
+    configureSession("");
+    session = "";
+  }
+
+  const render = (node: React.ReactNode) => root.render(<StrictMode>{node}</StrictMode>);
+
+  if (needsGate) {
+    render(<ConnectionGate apiBase={config.apiBase!} onConnected={() => window.location.reload()} />);
+    return;
+  }
+  if (status.requireAuth && !session) {
+    render(<AuthScreen requireAuth={status.requireAuth} bootstrapInvite={status.bootstrapInvite}
+      onSignedIn={() => window.location.reload()} />);
+    return;
+  }
+  render(<App />);
 }
 
 void bootstrap();

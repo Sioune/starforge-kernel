@@ -36,7 +36,7 @@ function checkedDramaId(dramaId: string): string {
 
 /** 第二阶段起的新产物按项目物理隔离；历史 data/assets 仍保持可读。 */
 export function projectDataDir(dramaId: string): string {
-  return join(PROJECTS_DIR, checkedDramaId(dramaId));
+  return join(currentWorkspace().dataDir, "projects", checkedDramaId(dramaId));
 }
 
 export function projectAssetDir(dramaId: string): string {
@@ -58,13 +58,97 @@ export function ensureProjectDirectories(dramaId: string) {
   return paths;
 }
 
-export const db = new DatabaseSync(join(DATA_DIR, "kernel.sqlite"));
-// Startup has not accepted requests yet. A second process may still be committing
-// a checkpoint: allow a bounded wait before treating migration as failed.
-db.exec("PRAGMA busy_timeout = 5000");
-db.exec("PRAGMA journal_mode = WAL");
-db.exec("PRAGMA foreign_keys = ON");
-db.exec(readFileSync(join(here, "schema.sql"), "utf8"));
+const schemaSql = readFileSync(join(here, "schema.sql"), "utf8");
+
+/**
+ * 一个工作区 = 一套独立的 SQLite 与数据目录。
+ * 请求级通过 runInWorkspace 切换；后台任务按工作区逐个执行。
+ * 没有工作区上下文时回落到默认工作区（旧版单用户数据），保证既有行为不变。
+ */
+export type WorkspaceState = {
+  key: string;
+  dataDir: string;
+  db: DatabaseSync;
+  statements: Map<string, ReturnType<DatabaseSync["prepare"]>>;
+};
+
+const workspaceScope = new AsyncLocalStorage<WorkspaceState>();
+
+function openWorkspaceConnection(dataDir: string, cloneSchemaFrom?: DatabaseSync): DatabaseSync {
+  mkdirSync(join(dataDir, "projects"), { recursive: true });
+  mkdirSync(join(dataDir, "assets"), { recursive: true });
+  const connection = new DatabaseSync(join(dataDir, "kernel.sqlite"));
+  // Startup has not accepted requests yet. A second process may still be committing
+  // a checkpoint: allow a bounded wait before treating migration as failed.
+  connection.exec("PRAGMA busy_timeout = 5000");
+  connection.exec("PRAGMA journal_mode = WAL");
+  connection.exec("PRAGMA foreign_keys = ON");
+  connection.exec(schemaSql);
+  // 新工作区必须与主库结构一致：schema.sql 只是基线，运行期迁移/性能索引/触发器
+  // 都只写进了主库的 sqlite_master，所以按对象类型逐个补齐。
+  if (cloneSchemaFrom) {
+    const sourceObjects = cloneSchemaFrom
+      .prepare("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'")
+      .all() as Array<{ type: string; name: string; sql: string }>;
+    const hasObject = (type: string, name: string) => Boolean(connection
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type=? AND name=? LIMIT 1").get(type, name));
+    // 1) 缺的表整表补建
+    for (const object of sourceObjects) {
+      if (object.type !== "table" || hasObject("table", object.name)) continue;
+      try { connection.exec(object.sql); } catch { /* 依赖顺序导致的失败在下一轮补齐 */ }
+    }
+    // 2) 已存在的表补列
+    for (const object of sourceObjects) {
+      if (object.type !== "table") continue;
+      const columns = cloneSchemaFrom.prepare(`PRAGMA table_info("${object.name}")`).all() as
+        Array<{ name: string; type: string; notnull: number; dflt_value: string | null }>;
+      const existing = new Set((connection.prepare(`PRAGMA table_info("${object.name}")`).all() as Array<{ name: string }>)
+        .map(column => column.name));
+      for (const column of columns) {
+        if (existing.has(column.name)) continue;
+        const ddl = `"${column.name}" ${column.type || "TEXT"}${column.notnull ? " NOT NULL" : ""}${column.dflt_value !== null ? ` DEFAULT ${column.dflt_value}` : ""}`;
+        try { connection.exec(`ALTER TABLE "${object.name}" ADD COLUMN ${ddl}`); } catch { /* 保留基线定义 */ }
+      }
+    }
+    // 3) 索引/触发器/视图
+    for (const type of ["index", "trigger", "view"]) {
+      for (const object of sourceObjects) {
+        if (object.type !== type || hasObject(type, object.name)) continue;
+        try { connection.exec(object.sql); } catch { /* 已有对象 */ }
+      }
+    }
+  }
+  return connection;
+}
+
+const defaultWorkspace: WorkspaceState = { key: "", dataDir: DATA_DIR, db: openWorkspaceConnection(DATA_DIR), statements: new Map() };
+
+export function currentWorkspace(): WorkspaceState {
+  return workspaceScope.getStore() ?? defaultWorkspace;
+}
+
+export function runInWorkspace<T>(workspace: WorkspaceState, work: () => T): T {
+  return workspaceScope.run(workspace, work);
+}
+
+/** 打开（或复用）一个用户工作区；同一个 key 只保留一个连接。 */
+const workspaceCache = new Map<string, WorkspaceState>();
+export function openWorkspace(key: string, dataDir: string): WorkspaceState {
+  const cached = workspaceCache.get(key);
+  if (cached) return cached;
+  const state: WorkspaceState = { key, dataDir, db: openWorkspaceConnection(dataDir, defaultWorkspace.db), statements: new Map() };
+  workspaceCache.set(key, state);
+  return state;
+}
+
+/** 所有既有 db.prepare/db.exec 调用都自动落到当前请求的工作区。 */
+export const db = new Proxy({} as DatabaseSync, {
+  get(_target, property) {
+    const connection = currentWorkspace().db;
+    const value = (connection as unknown as Record<string | symbol, unknown>)[property];
+    return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(connection) : value;
+  },
+});
 
 /**
  * 二进制产物与任务的项目归属回填。
@@ -475,20 +559,20 @@ export function requestMemo<T>(key: string, work: () => T): T {
   scope.set(`context:${key}`, { version: databaseVersion(), value: structuredClone(value) });
   return value;
 }
-const statements = new Map<string, ReturnType<typeof db.prepare>>();
 function statement(sql: string) {
-  let value = statements.get(sql);
+  const workspace = currentWorkspace();
+  let value = workspace.statements.get(sql);
   if (!value) {
-    value = db.prepare(sql);
-    if (statements.size >= 512) statements.delete(statements.keys().next().value!);
-    statements.set(sql, value);
+    value = workspace.db.prepare(sql);
+    if (workspace.statements.size >= 512) workspace.statements.delete(workspace.statements.keys().next().value!);
+    workspace.statements.set(sql, value);
   }
   return value;
 }
-const changesStatement = db.prepare("SELECT total_changes() AS n");
-const dataVersionStatement = db.prepare("PRAGMA data_version");
 export function databaseVersion(): string {
-  return `${(dataVersionStatement.get() as { data_version: number }).data_version}:${(changesStatement.get() as { n: number }).n}`;
+  const version = statement("PRAGMA data_version").get() as { data_version: number };
+  const changes = statement("SELECT total_changes() AS n").get() as { n: number };
+  return `${version.data_version}:${changes.n}`;
 }
 /** SQLite result cells are immutable scalars or byte arrays, never nested parsed
  * JSON. Copy row containers and blobs; share immutable strings instead of
@@ -524,5 +608,5 @@ export function get<T>(sql: string, ...params: unknown[]): T | undefined {
 /** 执行写入，返回 changes 信息 */
 export function run(sql: string, ...params: unknown[]) {
   readScope.getStore()?.clear();
-  return measuredSql(() => db.prepare(sql).run(...(params as never[])), sql);
+  return measuredSql(() => currentWorkspace().db.prepare(sql).run(...(params as never[])), sql);
 }

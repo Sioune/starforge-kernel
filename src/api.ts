@@ -1,5 +1,7 @@
 ﻿import { Hono, type Context } from "hono";
 import { localTokenRequestAllowed, originAllowed, protectedApiPath, resolvePublicAccess, tokenMatches } from "./security/public-access.ts";
+import { accounts, authRequired, bootstrapInvite, createSession, currentUser, isAuthWhitelisted, resolveRequestAuth, withRequestAuth } from "./auth/service.ts";
+import { authenticate, createInvite, publicUserView, registerWithInvite, revokeSession } from "./auth/accounts.ts";
 import { manualAssetRefConflict } from "./assets/asset-coverage-basis.ts";
 import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./engine/job-business-owner.ts";
 import { jimengPreparationIssue, installJimengKeyframeEligibility } from "./engine/jimeng-input-eligibility.ts";
@@ -239,7 +241,7 @@ if (publicAccess) {
     if (origin) {
       c.header("access-control-allow-origin", origin);
       c.header("vary", "origin");
-      c.header("access-control-allow-headers", "content-type,authorization,x-starforge-token,x-starforge-request-started-at");
+      c.header("access-control-allow-headers", "content-type,authorization,x-starforge-token,x-starforge-session,x-starforge-request-started-at");
       c.header("access-control-allow-methods", "GET,HEAD,POST,PATCH,PUT,DELETE,OPTIONS");
       c.header("access-control-max-age", "600");
     }
@@ -259,6 +261,99 @@ if (publicAccess) {
   });
   console.log("[内核] 公网界面模式已启用：健康检查匿名，其余接口需要令牌");
 }
+
+// 用户会话：x-starforge-session（公网页面）或 Authorization（本机直连）。
+// 解析出身份后立刻切到该用户的工作区，后续所有 db 访问都在自己的工作区里。
+api.use("*", async (c, next) => {
+  const auth = resolveRequestAuth({
+    authorization: c.req.header("authorization"),
+    "x-starforge-token": c.req.header("x-starforge-token"),
+    "x-starforge-session": c.req.header("x-starforge-session"),
+    origin: c.req.header("origin"),
+  });
+  if (auth.kind === "anonymous" && !isAuthWhitelisted(c.req.path)) {
+    return c.json({ ok: false, error: { code: "AUTH_REQUIRED", message: "请先登录后再操作" } }, 401);
+  }
+  await withRequestAuth(auth, async () => { await next(); });
+});
+
+const loginFailures = new Map<string, { count: number; first: number }>();
+function loginBlocked(key: string): boolean {
+  const entry = loginFailures.get(key);
+  if (!entry) return false;
+  if (Date.now() - entry.first > 10 * 60_000) { loginFailures.delete(key); return false; }
+  return entry.count >= 10;
+}
+function noteLoginFailure(key: string): void {
+  const entry = loginFailures.get(key);
+  if (!entry) loginFailures.set(key, { count: 1, first: Date.now() });
+  else entry.count += 1;
+}
+
+api.get("/auth/status", (c) => {
+  const db = accounts();
+  const hasUsers = Number((db.prepare("SELECT COUNT(*) AS n FROM users").get() as { n: number }).n) > 0;
+  const host = c.req.header("host") ?? "";
+  const loopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/iu.test(host);
+  return c.json({ ok: true, requireAuth: authRequired(), hasUsers,
+    bootstrapInvite: hasUsers || !loopbackHost ? null : bootstrapInvite() });
+});
+
+api.post("/auth/register", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { email?: string; password?: string; displayName?: string; invite?: string };
+  try {
+    const user = registerWithInvite(accounts(), { email: String(body.email ?? ""), password: String(body.password ?? ""),
+      displayName: body.displayName, invite: String(body.invite ?? "") });
+    const session = createSession(accounts(), user.id);
+    return c.json({ ok: true, user: publicUserView(user), token: session.token, expiresAt: session.expiresAt }, 201);
+  } catch (error) {
+    const code = String((error as { code?: string }).code ?? "REGISTER_FAILED");
+    const status = ["INVITE_INVALID", "INVITE_USED", "INVITE_EXPIRED", "EMAIL_TAKEN", "INVALID_CREDENTIALS"].includes(code) ? 400 : 500;
+    return c.json({ ok: false, error: { code, message: error instanceof Error ? error.message : String(error) } }, status);
+  }
+});
+
+api.post("/auth/login", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { email?: string; password?: string };
+  const email = String(body.email ?? "").trim().toLowerCase();
+  const key = email + "|" + (c.req.header("x-forwarded-for") ?? "");
+  if (loginBlocked(key)) return c.json({ ok: false, error: { code: "TOO_MANY_ATTEMPTS", message: "登录失败次数过多，请稍后再试" } }, 429);
+  const user = authenticate(accounts(), email, String(body.password ?? ""));
+  if (!user) { noteLoginFailure(key); return c.json({ ok: false, error: { code: "INVALID_LOGIN", message: "邮箱或密码不正确" } }, 401); }
+  loginFailures.delete(key);
+  const session = createSession(accounts(), user.id);
+  return c.json({ ok: true, user: publicUserView(user), token: session.token, expiresAt: session.expiresAt });
+});
+
+api.get("/auth/me", (c) => {
+  const user = currentUser();
+  if (!user) return c.json({ ok: false, error: { code: "AUTH_REQUIRED", message: "未登录" } }, 401);
+  return c.json({ ok: true, user: publicUserView(user) });
+});
+
+api.post("/auth/logout", (c) => {
+  const token = (c.req.header("x-starforge-session") ?? "").trim()
+    || (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
+  if (token) revokeSession(accounts(), token);
+  return c.json({ ok: true });
+});
+
+api.post("/auth/invites", async (c) => {
+  const user = currentUser();
+  if (!user || user.role !== "admin") return c.json({ ok: false, error: { code: "ADMIN_ONLY", message: "只有管理员能生成邀请码" } }, 403);
+  const body = (await c.req.json().catch(() => ({}))) as { role?: "admin" | "member"; expiresInDays?: number };
+  const days = Math.min(90, Math.max(1, Number(body.expiresInDays ?? 7)));
+  const code = createInvite(accounts(), { role: body.role === "admin" ? "admin" : "member", createdBy: user.id,
+    expiresAt: new Date(Date.now() + days * 24 * 60 * 60_000).toISOString() });
+  return c.json({ ok: true, invite: { code, role: body.role === "admin" ? "admin" : "member", expiresInDays: days } }, 201);
+});
+
+api.get("/auth/invites", (c) => {
+  const user = currentUser();
+  if (!user || user.role !== "admin") return c.json({ ok: false, error: { code: "ADMIN_ONLY", message: "只有管理员能查看邀请码" } }, 403);
+  const rows = accounts().prepare("SELECT code, role, created_at, used_by, used_at, expires_at FROM invites ORDER BY created_at DESC LIMIT 100").all();
+  return c.json({ ok: true, invites: rows });
+});
 api.use("*", (c, next) => {
   const pipelineId = c.req.header("x-kernel-pipeline-id"), runId = c.req.header("x-kernel-pipeline-run");
   if (c.req.method === "GET" || c.req.method === "HEAD" || (!pipelineId && !runId)) return next();

@@ -57,3 +57,17 @@ export function storeToken(token: string): void {
 export function clearStoredToken(): void {
   try { localStorage.removeItem(TOKEN_STORAGE_KEY); } catch { /* 忽略 */ }
 }
+
+const SESSION_STORAGE_KEY = "starforge.session";
+
+export function readStoredSession(): string {
+  try { return localStorage.getItem(SESSION_STORAGE_KEY) ?? ""; } catch { return ""; }
+}
+
+export function storeSession(token: string): void {
+  try { localStorage.setItem(SESSION_STORAGE_KEY, token.trim()); } catch { /* 隐私模式 */ }
+}
+
+export function clearStoredSession(): void {
+  try { localStorage.removeItem(SESSION_STORAGE_KEY); } catch { /* 忽略 */ }
+}

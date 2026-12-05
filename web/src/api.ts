@@ -8,6 +8,7 @@ import type { PropState } from "../../src/shots/prop-state-evidence.ts";
 import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
 let base = "";
 let publicToken = "";
+let sessionToken = "";
 
 /** 由启动引导脚本注入：外部托管页面把 base 指向本机内核，并附带访问令牌。 */
 export function configureApi(options: { base?: string; token?: string } = {}): void {
@@ -16,6 +17,14 @@ export function configureApi(options: { base?: string; token?: string } = {}): v
 }
 
 export function currentApiBase(): string { return base; }
+
+export function configureSession(token: string): void { sessionToken = String(token ?? "").trim(); }
+
+/** 启动引导里的裸 fetch 也要带上传输令牌与会话，否则会被网关/鉴权拦掉。 */
+export function requestAuthHeaders(extra: Record<string, string> = {}): Record<string, string> {
+  return { ...(publicToken ? { authorization: `Bearer ${publicToken}` } : {}),
+    ...(sessionToken ? { "x-starforge-session": sessionToken } : {}), ...extra };
+}
 
 const reads = new SharedReadPool();
 const dependencies = new ApiReadDependencies();
@@ -44,7 +53,7 @@ export class WriteResultUnknownError extends Error {
 async function request<T>(method: string, path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const multipart = typeof FormData !== "undefined" && body instanceof FormData;
   const res = await fetch(base + path, { method,
-    headers: { "x-starforge-request-started-at": String(Date.now()), ...(publicToken ? { authorization: `Bearer ${publicToken}` } : {}), ...(body === undefined || multipart ? {} : { "content-type": "application/json" }) },
+    headers: { "x-starforge-request-started-at": String(Date.now()), ...(publicToken ? { authorization: `Bearer ${publicToken}` } : {}), ...(sessionToken ? { "x-starforge-session": sessionToken } : {}), ...(body === undefined || multipart ? {} : { "content-type": "application/json" }) },
     body: multipart ? body : body === undefined ? undefined : JSON.stringify(body), signal });
   const text = await res.text();
   let parsed: unknown = null;

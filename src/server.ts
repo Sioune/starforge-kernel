@@ -90,7 +90,9 @@ if (migratedXiaohongshuTasks > 0) {
 const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "127.0.0.1";
 const internalApiBaseUrl = localKernelApiBaseUrl();
+import { bootstrapAccounts } from "./auth/service.ts";
 const backgroundAutomationEnabled = isBackgroundAutomationEnabled();
+bootstrapAccounts();
 const distributionAutomationEnabled = isDistributionAutomationEnabled();
 const serveWeb = process.env.KERNEL_SERVE_WEB === "1" || process.env.NODE_ENV === "production";
 const webDistDir = resolve(process.env.KERNEL_WEB_DIST_DIR ?? join(ROOT, "dist", "web"));
