@@ -248,9 +248,10 @@ if (publicAccess) {
     }
     if (c.req.method === "OPTIONS") return c.body(null, 204);
     // 本机子进程与已登录会话携带 x-starforge-session；传输令牌由会话层另行校验。
+    const transportCookie = /(?:^|;\s*)starforge_token=([^;]+)/u.exec(c.req.header("cookie") ?? "")?.[1] ?? "";
     const hasSession = Boolean(c.req.header("x-starforge-session"));
     if (!hasSession && protectedApiPath(c.req.path, c.req.method)
-      && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") }, publicAccess.token)) {
+      && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") ?? decodeURIComponent(transportCookie) }, publicAccess.token)) {
       return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "需要访问令牌；请在页面「连接设置」填入本机内核令牌" } }, 401);
     }
     await next();

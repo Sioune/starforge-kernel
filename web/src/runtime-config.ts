@@ -64,6 +64,14 @@ export function readStoredSession(): string {
   try { return localStorage.getItem(SESSION_STORAGE_KEY) ?? ""; } catch { return ""; }
 }
 
+/** 传输令牌也放一份 cookie：浏览器原生媒体请求带不了自定义头。 */
+export function storeTransportCookie(token: string): void {
+  try {
+    if (!token.trim()) return;
+    document.cookie = `starforge_token=${encodeURIComponent(token.trim())}; Path=/; SameSite=Lax`;
+  } catch { /* 隐私模式忽略 */ }
+}
+
 export function storeSession(token: string): void {
   try { localStorage.setItem(SESSION_STORAGE_KEY, token.trim()); } catch { /* 隐私模式 */ }
 }
