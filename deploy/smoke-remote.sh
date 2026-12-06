@@ -64,9 +64,9 @@ else
 fi
 
 # 4. 页面容器替访问者带上令牌：/api/dramas 是只读接口，能取到说明令牌注入生效、且与执行机的一致
-dramas_code=$(https_code "/api/dramas")
+dramas_code=$(https_code "/api/auth/status")
 if [ "$dramas_code" = "200" ]; then
-  pass "页面容器带令牌转发：/api/dramas 200"
+  pass "页面容器带令牌转发：/api/auth/status 200"
 else
   miss "令牌注入断言失败：实际 $dramas_code（期望 200；401＝.env.web 里的 KERNEL_UPSTREAM_TOKEN 与执行机的 KERNEL_PUBLIC_TOKEN 不一致，改本机 .env.web 后重跑 deploy/release.sh；502＝执行机不可达，查 deploy/server.sh logs）"
 fi
@@ -104,8 +104,8 @@ fi
 upstream=$(env_value KERNEL_UPSTREAM_URL)
 token=$(env_value KERNEL_UPSTREAM_TOKEN)
 if [ -n "$upstream" ] && [ -n "$token" ]; then
-  no_token=$(curl -s -m 20 -o /dev/null -w '%{http_code}' "$upstream/api/dramas" || true)
-  with_token=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$upstream/api/dramas" || true)
+  no_token=$(curl -4 -s -m 20 -o /dev/null -w '%{http_code}' "$upstream/api/auth/status" || true)
+  with_token=$(curl -4 -s -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$upstream/api/auth/status" || true)
   if [ "${no_token:-000}" = "401" ] && [ "$with_token" = "200" ]; then
     pass "执行机对隧道地址要求令牌（不带令牌 401，带令牌 200）"
   else

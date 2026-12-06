@@ -19,9 +19,13 @@ cd "$(dirname "$0")/.."
 SERVER_HOST="${SERVER_HOST:-3.70.172.160}"
 SERVER_USER="${SERVER_USER:-ubuntu}"
 SSH_KEY="${SSH_KEY:-$HOME/ssh/semgravio-eu-1.pem}"
+SSH_KNOWN_HOSTS="${SSH_KNOWN_HOSTS:-C:/Starforge/shared/ssh/known_hosts}"
+# Git Bash 的 $HOME 含非 ASCII 时，其 OpenSSH 无法创建 ~/.ssh；优先用 ASCII 路径的密钥与 known_hosts
+if [ ! -f "$SSH_KEY" ] && [ -f "C:/Starforge/shared/ssh/semgravio-eu-1.pem" ]; then SSH_KEY="C:/Starforge/shared/ssh/semgravio-eu-1.pem"; fi
+mkdir -p "$(dirname "$SSH_KNOWN_HOSTS")" 2>/dev/null || true
 REMOTE="${SERVER_USER}@${SERVER_HOST}"
 REMOTE_DIR="${REMOTE_DIR:-starforge-kernel}"
-SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes "$REMOTE")
+SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=accept-new "$REMOTE")
 SERVICE=starforge-kernel-web
 CONF=deploy/nginx/starforge-kernel.conf
 
@@ -99,12 +103,19 @@ cd "$APP_PATH"
 [ -f .env.web ] || { echo "✗ 服务器上没有 .env.web：先 deploy/release.sh 发布一次"; exit 1; }
 old=$(grep -E '^KERNEL_UPSTREAM_URL=' .env.web | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e 's/\r$//' || true)
 token=$(grep -E '^KERNEL_UPSTREAM_TOKEN=' .env.web | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e 's/\r$//' || true)
-# 先验新地址，三条都过才改文件。只报结果，不回显令牌
-code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' "$SAFE_URL/api/health" || true)
+# 先验新地址，三条都过才改文件。只报结果，不回显令牌。令牌校验用 /api/auth/status：
+# 启用登录后 /api/dramas 需要用户会话，带令牌也会 401，那是会话边界而不是令牌错误。
+# 新隧道域名在服务器上可能被 systemd-resolved 负缓存成 NXDOMAIN：先 flush 再重试几轮
+for attempt in 1 2 3 4 5 6; do
+  code=$(curl -4 -s -m 20 -o /dev/null -w '%{http_code}' "$SAFE_URL/api/health" || true)
+  [ "$code" = "200" ] && break
+  sudo -n resolvectl flush-caches >/dev/null 2>&1 || true
+  sleep 10
+done
 [ "$code" = "200" ] || { echo "✗ 从服务器访问不到新地址上的内核：$SAFE_URL/api/health 返回 ${code:-000}；.env.web 没有改动"; exit 1; }
-code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' "$SAFE_URL/api/dramas" || true)
+code=$(curl -4 -s -m 20 -o /dev/null -w '%{http_code}' "$SAFE_URL/api/dramas" || true)
 [ "${code:-000}" = "401" ] || { echo "✗ 新地址上的内核没有要求令牌（不带令牌返回 ${code:-000}，期望 401）：执行机要设置 KERNEL_PUBLIC_TOKEN 并重启内核；.env.web 没有改动"; exit 1; }
-code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$SAFE_URL/api/dramas" || true)
+code=$(curl -4 -s -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$SAFE_URL/api/auth/status" || true)
 [ "$code" = "200" ] || { echo "✗ 新地址上的内核不接受现有的 KERNEL_UPSTREAM_TOKEN（带令牌返回 ${code:-000}，期望 200）；.env.web 没有改动。令牌也变了：改本机 .env.web 后重跑 deploy/release.sh"; exit 1; }
 # 值已校验，这里只替换地址那一行（其它行原样保留），先写临时文件再覆盖，权限保持 600
 umask 077

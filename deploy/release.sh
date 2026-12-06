@@ -33,6 +33,10 @@ cd "$(dirname "$0")/.."
 SERVER_HOST="${SERVER_HOST:-3.70.172.160}"
 SERVER_USER="${SERVER_USER:-ubuntu}"
 SSH_KEY="${SSH_KEY:-$HOME/ssh/semgravio-eu-1.pem}"
+SSH_KNOWN_HOSTS="${SSH_KNOWN_HOSTS:-C:/Starforge/shared/ssh/known_hosts}"
+# Git Bash 的 $HOME 含非 ASCII 时，其 OpenSSH 无法创建 ~/.ssh；优先用 ASCII 路径的密钥与 known_hosts
+if [ ! -f "$SSH_KEY" ] && [ -f "C:/Starforge/shared/ssh/semgravio-eu-1.pem" ]; then SSH_KEY="C:/Starforge/shared/ssh/semgravio-eu-1.pem"; fi
+mkdir -p "$(dirname "$SSH_KNOWN_HOSTS")" 2>/dev/null || true
 REMOTE_DIR="${REMOTE_DIR:-starforge-kernel}"
 INFRA_DIR="${INFRA_DIR:-semgravio-infra}"
 # SERVICE 是共享 nginx 里的站点名（门禁按它写 conf.d/<服务名>.conf 与 certs/<服务名>/）；
@@ -43,7 +47,7 @@ COMPOSE_FILE=deploy/web.compose.yml
 ENV_FILE=.env.web
 CONF=deploy/nginx/starforge-kernel.conf
 REMOTE="${SERVER_USER}@${SERVER_HOST}"
-SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$REMOTE")
+SSH=(ssh -i "$SSH_KEY" -o BatchMode=yes -o UserKnownHostsFile="$SSH_KNOWN_HOSTS" -o StrictHostKeyChecking=accept-new -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$REMOTE")
 
 echo "== 0/8 本地前置：密钥与站点配置 =="
 [ -f "$SSH_KEY" ] || { echo "错误：找不到密钥 $SSH_KEY（可用 SSH_KEY=... 覆盖）"; exit 1; }
