@@ -45,7 +45,9 @@ async function bootstrap(): Promise<void> {
   const config = await loadRuntimeConfig();
   const remote = Boolean(config.apiBase?.trim());
   let transportToken = readStoredToken();
-  if (!remote && !transportToken) transportToken = await fetchLocalToken();
+  // 只有在本机回环地址打开页面时才自动取传输令牌；公网页面由页面容器在服务端注入。
+  const loopbackHost = /^(?:127\.0\.0\.1|localhost|\[::1\])$/u.test(window.location.hostname);
+  if (!remote && loopbackHost && !transportToken) transportToken = await fetchLocalToken();
   configureApi({ base: config.apiBase, token: transportToken });
   configureSession(readStoredSession());
   const needsGate = remote && !transportToken && config.requireToken !== false;
