@@ -117,6 +117,7 @@ function startTunnel() {
   if (stopping) return;
   if (!kernelHealthy()) log("本机内核暂不可用，仍然建立映射（内核恢复后自动可用）");
   tunnel = spawn(SSH, [
+    "-C",
     "-i", KEY,
     "-o", "BatchMode=yes",
     "-o", `UserKnownHostsFile=${KNOWN_HOSTS}`,

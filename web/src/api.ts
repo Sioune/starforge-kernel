@@ -78,7 +78,7 @@ async function call<T>(method: string, path: string, body?: unknown, options: Ca
   if (method === "GET") {
     const subscriber = options.signal ?? pageReadSignal;
     return reads.read(path, signal => request<T>(method, path, body,
-      AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 30_000)])),
+      AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 60_000)])),
       { signal: subscriber, cacheMs: options.cacheMs });
   }
   const affected = dependencies.affected(path);
