@@ -106,7 +106,7 @@ token=$(grep -E '^KERNEL_UPSTREAM_TOKEN=' .env.web | tail -1 | cut -d= -f2- | se
 # 先验新地址，三条都过才改文件。只报结果，不回显令牌。令牌校验用 /api/auth/status：
 # 启用登录后 /api/dramas 需要用户会话，带令牌也会 401，那是会话边界而不是令牌错误。
 # 新隧道域名在服务器上可能被 systemd-resolved 负缓存成 NXDOMAIN：先 flush 再重试几轮
-for attempt in 1 2 3 4 5 6; do
+for attempt in $(seq 1 24); do
   code=$(curl -4 -s -m 20 -o /dev/null -w '%{http_code}' "$SAFE_URL/api/health" || true)
   [ "$code" = "200" ] && break
   sudo -n resolvectl flush-caches >/dev/null 2>&1 || true

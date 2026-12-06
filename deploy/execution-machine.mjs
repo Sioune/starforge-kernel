@@ -80,7 +80,8 @@ const TASKKILL = join(SYSTEM32, "taskkill.exe");
 const DAEMON_MARKER = "execution-machine.mjs";
 // 隧道进程按「程序路径 ＋ 参数」认，不会误伤这台电脑上别的 cloudflared
 const TUNNEL_MARKER = `${CLOUDFLARED} tunnel --url ${API}`;
-const TUNNEL_ADDRESS = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/u;
+// 临时隧道创建失败时日志里会出现 api.trycloudflare.com；只认真正的随机隧道域名
+const TUNNEL_ADDRESS = /https:\/\/(?!(?:api|www)\.)[a-z0-9-]{6,}\.trycloudflare\.com/u;
 
 mkdirSync(join(SHARED, "logs"), { recursive: true });
 mkdirSync(join(SHARED, "state"), { recursive: true });
