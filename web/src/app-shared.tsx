@@ -1,4 +1,5 @@
 import { type DistributionTask } from "./api.ts";
+import { mediaUrl } from "./media-source.ts";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { withPageReads } from "./api.ts";
 import { api, type Asset, type AssetCategory, type AssetItem, type Job, type Profile, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type ReferencePackingResponse, type Rejection, type RejectionRemediationCycle } from "./api.ts";
@@ -689,7 +690,7 @@ export function AssetCard({
   const [manualSignature, setManualSignature] = useState("");
   const [manualBusy, setManualBusy] = useState(false);
   const [manualError, setManualError] = useState("");
-  const url = `/api/assets/${asset.id}/file`;
+  const url = mediaUrl(`/api/assets/${asset.id}/file`);
   const rejected = Boolean(rejectedReason);
   const manual = asset.keyframeQc?.manualReview;
   const qcRetry = keyframeQcRetryPresentation(asset.keyframeQc);
@@ -727,7 +728,7 @@ export function AssetCard({
               preload="metadata"
               onLoadedMetadata={(event) => { event.currentTarget.muted = false; }}
             />
-          : <img src={`/api/assets/${asset.id}/thumbnail?size=512`} alt="" title="点击查看全图" loading="lazy" decoding="async" onClick={() => setViewing(true)} />}
+          : <img src={mediaUrl(`/api/assets/${asset.id}/thumbnail?size=512`)} alt="" title="点击查看全图" loading="lazy" decoding="async" onClick={() => setViewing(true)} />}
         <div className="bar">
           <span>
             {asset.kind} · {asset.width}×{asset.height}

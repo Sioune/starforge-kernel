@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { mediaUrl } from "./media-source.ts";
 import { startPolling } from "./polling.ts";
 import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
 import { assetStoryControls, assetStoryIssueFromError, type AssetStoryIssue } from "./asset-story-controls.ts";
@@ -875,7 +876,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
             const rejected = rejections.length > 0;
             return (
             <div className={`asset clickable${c.selected ? " selected" : ""}${rejected ? " rejected" : ""}`} key={c.id}>
-              <img src={`/api/assets/${c.id}/thumbnail?size=512`} alt="" title="点击查看原图" loading="lazy" decoding="async"
+              <img src={mediaUrl(`/api/assets/${c.id}/thumbnail?size=512`)} alt="" title="点击查看原图" loading="lazy" decoding="async"
                 onClick={() => setViewing(c)} />
               <div className="bar">
                 <span>
@@ -913,7 +914,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
 
         {viewing && (
           <Lightbox
-            url={`/api/assets/${viewing.id}/file`}
+            url={mediaUrl(`/api/assets/${viewing.id}/file`)}
             kind="image"
             title={item.title}
             meta={`${viewing.width}×${viewing.height} · ${(viewing.bytes / 1024 / 1024).toFixed(2)}MB · ${viewing.selected ? "当前正式版" : "候选"}`}

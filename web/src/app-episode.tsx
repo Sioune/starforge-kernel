@@ -1,4 +1,5 @@
 import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { mediaUrl } from "./media-source.ts";
 import { startPolling } from "./polling.ts";
 import { PipelineContentReadTracker } from "./pipeline-content-refresh.ts";
 import { IdentityDecisionCard } from "./identity-decision-card.tsx";
@@ -900,8 +901,8 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
               <span>{item.status === "applied-risk" ? "已自动修改 · 待人工验收" : item.status === "regenerating" ? "正在自动重生成" : item.status === "regenerated" ? "已重生成并替换 · 待人工验收" : item.status === "failed" ? "自动执行失败 · 保留原片" : "无法定位执行目标"}：{item.reason}</span>
               {item.originalAssetId && <details><summary>对比原片{item.newAssetId ? "与新片" : ""}</summary>
                 <div className="row">
-                  <div><span>原优选视频</span><video controls preload="none" style={{ maxWidth: 280, display: "block" }} src={`/api/assets/${item.originalAssetId}/file`} /></div>
-                  {item.newAssetId && <div><span>导演返工新视频</span><video controls preload="none" style={{ maxWidth: 280, display: "block" }} src={`/api/assets/${item.newAssetId}/file`} /></div>}
+                  <div><span>原优选视频</span><video controls preload="none" style={{ maxWidth: 280, display: "block" }} src={mediaUrl(`/api/assets/${item.originalAssetId}/file`)} /></div>
+                  {item.newAssetId && <div><span>导演返工新视频</span><video controls preload="none" style={{ maxWidth: 280, display: "block" }} src={mediaUrl(`/api/assets/${item.newAssetId}/file`)} /></div>}
                 </div>
               </details>}
             </div>)}
@@ -1830,7 +1831,7 @@ export function AssetRefPanel({ shotId, onChanged }: { shotId: string; onChanged
               }}
             >
               {r.resolvedAssetId
-                ? <img src={`/api/assets/${r.resolvedAssetId}/thumbnail?size=256`} alt="" loading="lazy" decoding="async" />
+                ? <img src={mediaUrl(`/api/assets/${r.resolvedAssetId}/thumbnail?size=256`)} alt="" loading="lazy" decoding="async" />
                 : <div style={{ height: 120, background: "#1a1614", display: "flex", alignItems: "center",
                     justifyContent: "center", color: "#e5b567", fontSize: 12, padding: 8, textAlign: "center" }}>
                     ⚠ 未就绪
@@ -2004,7 +2005,7 @@ export function ReferencePanel({ shotId, onChanged }: { shotId: string; onChange
           {refs.map((r: ShotReference) => (
             <div className="asset" key={r.id}>
               {r.assetId
-                ? <img src={`/api/assets/${r.assetId}/thumbnail?size=256`} alt="" loading="lazy" decoding="async" />
+                ? <img src={mediaUrl(`/api/assets/${r.assetId}/thumbnail?size=256`)} alt="" loading="lazy" decoding="async" />
                 : <div style={{ height: 160, background: "#0a0c10" }} />}
               <div className="bar">
                 <span className="tag accent">{roleLabel(r.role)}</span>

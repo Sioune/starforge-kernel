@@ -228,6 +228,13 @@ installJimengKeyframeEligibility(assetId => {
   const qc = getKeyframeImageQc(assetId);
   return !qc || keyframeQcAccepted(qc);
 });
+// 本机页面（公网域名）播放视频时，直接找 127.0.0.1 的内核取文件：地址里带会话令牌，
+// 因为 <video>/<img> 发不了自定义请求头，只能靠查询参数。
+const MEDIA_PATH = /^\/api\/(?:assets\/[^/]+\/(?:file|thumbnail)|assembly-(?:renders|subtitles)\/[^/]+\/file|assemblies\/[^/]+\/(?:bgm\/file|recaps\/[^/]+\/file|director-evidence\/[^/]+\/[^/]+))$/u;
+function isMediaPath(path: string): boolean {
+  return MEDIA_PATH.test(String(path ?? "").split("?")[0]);
+}
+
 export const api = new Hono();
 
 // 公网界面模式：页面托管在外部（如 Cloudflare Pages / Vercel），执行仍在本机内核。
@@ -249,7 +256,8 @@ if (publicAccess) {
     if (c.req.method === "OPTIONS") return c.body(null, 204);
     // 本机子进程与已登录会话携带 x-starforge-session；传输令牌由会话层另行校验。
     const transportCookie = /(?:^|;\s*)starforge_token=([^;]+)/u.exec(c.req.header("cookie") ?? "")?.[1] ?? "";
-    const hasSession = Boolean(c.req.header("x-starforge-session"));
+    const querySession = isMediaPath(c.req.path) ? String(c.req.query("session") ?? "").trim() : "";
+    const hasSession = Boolean(c.req.header("x-starforge-session") ?? querySession);
     if (!hasSession && protectedApiPath(c.req.path, c.req.method)
       && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") ?? decodeURIComponent(transportCookie) }, publicAccess.token)) {
       return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "需要访问令牌；请在页面「连接设置」填入本机内核令牌" } }, 401);
@@ -269,10 +277,11 @@ if (publicAccess) {
 // 用户会话：x-starforge-session（公网页面）或 Authorization（本机直连）。
 // 解析出身份后立刻切到该用户的工作区，后续所有 db 访问都在自己的工作区里。
 api.use("*", async (c, next) => {
+  const mediaQuerySession = isMediaPath(c.req.path) ? String(c.req.query("session") ?? "").trim() : "";
   const auth = resolveRequestAuth({
     authorization: c.req.header("authorization"),
     "x-starforge-token": c.req.header("x-starforge-token"),
-    "x-starforge-session": c.req.header("x-starforge-session"),
+    "x-starforge-session": c.req.header("x-starforge-session") ?? mediaQuerySession,
     cookie: c.req.header("cookie"),
     origin: c.req.header("origin"),
   });

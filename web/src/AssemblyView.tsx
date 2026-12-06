@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { mediaUrl } from "./media-source.ts";
 import { startPolling } from "./polling.ts";
 import type { AssemblyUpscaleInfo } from "./api.ts";
 import { useLatestRead } from "./use-latest-read.ts";
@@ -1562,7 +1563,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                 <video
                   ref={videoRef}
                   key={selected.assetId}
-                  src={`/api/assets/${selected.assetId}/file`}
+                  src={mediaUrl(`/api/assets/${selected.assetId}/file`)}
                   controls
                   preload="auto"
                 onTimeUpdate={(event) => {
@@ -2160,7 +2161,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
           <span className="hint">MP3 / WAV / M4A / AAC / OGG / FLAC，最大 100MB；自动循环到正片长度并淡出，前情回顾与下集预告保留各自配乐。</span>
           {(recapOptions.bgmMode === "custom" ? bgmInfo?.customAvailable : bgmInfo?.defaultFileName) &&
             <audio aria-label="试听正片 BGM" controls preload="none" key={recapOptions.bgmMode + bgmInfo?.activeFileName}
-              src={`/api/assemblies/${assemblyId}/bgm/file?mode=${recapOptions.bgmMode}`} />}
+              src={mediaUrl(`/api/assemblies/${assemblyId}/bgm/file?mode=${recapOptions.bgmMode}`)} />}
           {recapOptions.includeBgm && bgmInfo && !bgmInfo.available && <span className="err-box">当前 BGM 文件未就绪，请上传自选文件或补齐默认文件后再合成。</span>}
         </div>
       </div>
@@ -2418,7 +2419,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
             </div>
             {render.status === "succeeded" && (
               <span className="row">
-                <a className="assembly-download" href={`/api/assembly-renders/${render.id}/file`} target="_blank" rel="noreferrer">打开成片</a>
+                <a className="assembly-download" href={mediaUrl(`/api/assembly-renders/${render.id}/file`)} target="_blank" rel="noreferrer">打开成片</a>
                 <a className="assembly-download" href={`/api/assembly-renders/${render.id}/file?download=1`} download>下载</a>
               </span>
             )}
@@ -2426,7 +2427,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
         ))}
         {assembly.renders.find((render) => render.status === "succeeded") && (
           <video style={{ marginTop: 12, width: "100%", maxHeight: 520 }} controls
-            src={`/api/assembly-renders/${assembly.renders.find((render) => render.status === "succeeded")!.id}/file`} preload="metadata" />
+            src={mediaUrl(`/api/assembly-renders/${assembly.renders.find((render) => render.status === "succeeded")!.id}/file`)} preload="metadata" />
         )}
       </div>
     </>

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { mediaUrl } from "./media-source.ts";
 import { startPolling } from "./polling.ts";
 import { api, type Asset, type ManualVideoEdit, type ManualVideoSegment } from "./api.ts";
 
@@ -175,7 +176,7 @@ export function ShotVideoClipEditor({ shotId, assets, onCreated }: {
           </div>
           <div className="shot-video-edit__preview">
             {activeAsset && <video ref={player} key={activeAsset.id} controls preload="metadata"
-              src={`/api/assets/${activeAsset.id}/file`}
+              src={mediaUrl(`/api/assets/${activeAsset.id}/file`)}
               onTimeUpdate={(event) => {
                 if (!active || event.currentTarget.currentTime * 1000 < active.endMs - 50) return;
                 event.currentTarget.pause();

@@ -6,6 +6,7 @@ import { AuthScreen } from "./AuthScreen.tsx";
 import { ConnectionGate } from "./ConnectionGate.tsx";
 import { APP_ENVIRONMENT, APP_PAGE_TITLE } from "./environment.ts";
 import { clearStoredSession, fetchLocalToken, loadRuntimeConfig, readStoredSession, readStoredToken , storeTransportCookie } from "./runtime-config.ts";
+import { detectLocalMedia } from "./media-source.ts";
 import "./styles.css";
 
 document.title = APP_PAGE_TITLE;
@@ -72,6 +73,8 @@ async function bootstrap(): Promise<void> {
       onSignedIn={() => window.location.reload()} />);
     return;
   }
+  // 公网页面：探测本机内核，视频/图片直连本机，避免大文件走窄带宽
+  if (!loopbackHost) await detectLocalMedia();
   render(<App />);
 }
 

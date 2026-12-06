@@ -1,4 +1,5 @@
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { mediaUrl } from "./media-source.ts";
 import { createDraftReadFence, type DraftReadToken } from "./draft-read-fence.ts";
 import { restorablePromptJob } from "./prompt-result-tracking.ts";
 import { keyframeSelectionState } from "./keyframe-selection-state.ts";
@@ -1705,7 +1706,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
               {continuity.data.continuity.firstFrame.sourceAssetId && <details style={{ marginTop: 10 }}>
                 <summary>查看来源：{continuity.data.continuity.firstFrame.previousShotCode} 优选总图的右下 Last</summary>
                 <img style={{ display: "block", maxWidth: 300, width: "100%", marginTop: 8 }}
-                  src={`/api/assets/${continuity.data.continuity.firstFrame.sourceAssetId}/file`} alt="承接来源：取右下格" />
+                  src={mediaUrl(`/api/assets/${continuity.data.continuity.firstFrame.sourceAssetId}/file`)} alt="承接来源：取右下格" />
               </details>}
             </div>
           )}
@@ -1716,7 +1717,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
               <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "flex-start" }}>
                 {continuity.data?.continuity.comparisons.map((comparison) => <div key={comparison.assetId} style={{ flex: "1 1 240px", maxWidth: 360 }}>
                   <span className="hint">{comparison.shot} · {comparison.entities.join("、")}{comparison.adjacent ? "（紧邻）" : "（上次入镜）"}</span>
-                  <img style={{ display: "block", width: "100%", marginTop: 6 }} src={`/api/assets/${comparison.assetId}/file`} alt={`${comparison.shot}关键帧总图`} />
+                  <img style={{ display: "block", width: "100%", marginTop: 6 }} src={mediaUrl(`/api/assets/${comparison.assetId}/file`)} alt={`${comparison.shot}关键帧总图`} />
                 </div>)}
                 {preferredKeyframe && <div style={{ flex: "1 1 240px", maxWidth: 360 }}><span className="hint">本镜已优选</span><img style={{ display: "block", width: "100%", marginTop: 6 }} src={`/api/assets/${preferredKeyframe.id}/file`} alt="本镜关键帧总图" /></div>}
               </div>

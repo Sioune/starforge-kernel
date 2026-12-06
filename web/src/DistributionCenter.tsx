@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { mediaUrl } from "./media-source.ts";
 import { startPolling } from "./polling.ts";
 import { useLatestRead } from "./use-latest-read.ts";
 import { createDraftReadFence } from "./draft-read-fence.ts";
@@ -354,7 +355,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                         <img src={`/api/distribution/renders/${item.renderId}/cover?platform=bilibili&kind=16x9`} alt={`${item.episodeCode} B站 16:9 封面`} />
                       </div>
                     : <img src={`/api/distribution/renders/${item.renderId}/cover?platform=${platform}`} alt={`${item.episodeCode} ${platformCopy.label}封面`} />
-                  : <video src={`/api/assembly-subtitles/${item.subtitleTrackId}/file?kind=video`} muted preload="metadata" />}
+                  : <video src={mediaUrl(`/api/assembly-subtitles/${item.subtitleTrackId}/file?kind=video`)} muted preload="metadata" />}
                 <span>{candidateCoversReady(item) ? platform === "bilibili" ? "B站双封面" : `${platformCopy.label} 3:4` : platform === "bilibili" ? "缺少双封面" : "缺少 3:4 封面"}</span>
               </div>
               <div className="candidate-body">
