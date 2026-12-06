@@ -1,6 +1,6 @@
 ﻿import { Hono, type Context } from "hono";
 import { localTokenRequestAllowed, originAllowed, protectedApiPath, resolvePublicAccess, tokenMatches } from "./security/public-access.ts";
-import { accounts, authRequired, bootstrapInvite, createSession, currentUser, isAuthWhitelisted, resolveRequestAuth, withRequestAuth, workspaceByKey } from "./auth/service.ts";
+import { accounts, authRequired, bootstrapInvite, clearedSessionCookie, createSession, currentUser, isAuthWhitelisted, resolveRequestAuth, sessionCookie, SESSION_COOKIE_NAME, sessionTokenFrom, withRequestAuth, workspaceByKey } from "./auth/service.ts";
 import { runInWorkspace } from "./db.ts";
 import { authenticate, createInvite, publicUserView, registerWithInvite, revokeSession } from "./auth/accounts.ts";
 import { manualAssetRefConflict } from "./assets/asset-coverage-basis.ts";
@@ -272,6 +272,7 @@ api.use("*", async (c, next) => {
     authorization: c.req.header("authorization"),
     "x-starforge-token": c.req.header("x-starforge-token"),
     "x-starforge-session": c.req.header("x-starforge-session"),
+    cookie: c.req.header("cookie"),
     origin: c.req.header("origin"),
   });
   // 内部子进程（即梦接管等）可以声明自己服务的工作区；只接受 usr_ 形式的 key。
@@ -317,6 +318,7 @@ api.post("/auth/register", async (c) => {
     const user = registerWithInvite(accounts(), { email: String(body.email ?? ""), password: String(body.password ?? ""),
       displayName: body.displayName, invite: String(body.invite ?? "") });
     const session = createSession(accounts(), user.id);
+    c.header("set-cookie", sessionCookie(session.token, Math.floor((Date.parse(session.expiresAt) - Date.now()) / 1000)));
     return c.json({ ok: true, user: publicUserView(user), token: session.token, expiresAt: session.expiresAt }, 201);
   } catch (error) {
     const code = String((error as { code?: string }).code ?? "REGISTER_FAILED");
@@ -334,19 +336,26 @@ api.post("/auth/login", async (c) => {
   if (!user) { noteLoginFailure(key); return c.json({ ok: false, error: { code: "INVALID_LOGIN", message: "邮箱或密码不正确" } }, 401); }
   loginFailures.delete(key);
   const session = createSession(accounts(), user.id);
+    c.header("set-cookie", sessionCookie(session.token, Math.floor((Date.parse(session.expiresAt) - Date.now()) / 1000)));
   return c.json({ ok: true, user: publicUserView(user), token: session.token, expiresAt: session.expiresAt });
 });
 
 api.get("/auth/me", (c) => {
   const user = currentUser();
   if (!user) return c.json({ ok: false, error: { code: "AUTH_REQUIRED", message: "未登录" } }, 401);
+  // 老会话只有请求头、没有 cookie：这里补发，<video>/<img> 才能跟着带上身份
+  const token = sessionTokenFrom({ "x-starforge-session": c.req.header("x-starforge-session"), cookie: c.req.header("cookie") });
+  if (token && token !== process.env.KERNEL_PUBLIC_TOKEN?.trim()) {
+    c.header("set-cookie", sessionCookie(token, 7 * 24 * 60 * 60));
+  }
   return c.json({ ok: true, user: publicUserView(user) });
 });
 
 api.post("/auth/logout", (c) => {
-  const token = (c.req.header("x-starforge-session") ?? "").trim()
-    || (c.req.header("authorization") ?? "").replace(/^Bearer\s+/i, "").trim();
-  if (token) revokeSession(accounts(), token);
+  const token = sessionTokenFrom({ "x-starforge-session": c.req.header("x-starforge-session"),
+    authorization: c.req.header("authorization"), cookie: c.req.header("cookie") });
+  if (token && token !== process.env.KERNEL_PUBLIC_TOKEN?.trim()) revokeSession(accounts(), token);
+  c.header("set-cookie", clearedSessionCookie());
   return c.json({ ok: true });
 });
 

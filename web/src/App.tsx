@@ -6,6 +6,8 @@ import {PipelineMessage} from "./pipeline-message.tsx";
 import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { FloatingTaskCenter } from "./floating-task-center.tsx";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTaskSummary, type ShotNav } from "./api.ts";
+import { requestAuthHeaders } from "./api.ts";
+import { clearStoredSession } from "./runtime-config.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode, type AutomationMode } from "../../src/shared/automation-mode.ts";
 import { ProjectWriteFence } from "./project-write-fence.ts";
@@ -1207,6 +1209,29 @@ function AssetNavTree({ route, dramaId }: { route: Route; dramaId: string }) {
   );
 }
 
+function UserChip() {
+  const [me, setMe] = useState<{ email: string; displayName?: string | null; role?: string } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void fetch("/api/auth/me", { headers: requestAuthHeaders() })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((body) => { if (!cancelled && body?.ok) setMe(body.user); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, []);
+  if (!me) return null;
+  const label = (me.displayName ?? "").trim() || me.email;
+  return (
+    <div className="workspace-user" title={me.email}>
+      <span className="workspace-user-label">{label}{me.role === "admin" ? " · 管理员" : ""}</span>
+      <button type="button" className="workspace-user-logout" onClick={() => {
+        void fetch("/api/auth/logout", { method: "POST", headers: requestAuthHeaders() }).catch(() => undefined)
+          .finally(() => { clearStoredSession(); window.location.reload(); });
+      }}>退出</button>
+    </div>
+  );
+}
+
 function workspaceTitle(route: Route): string {
   switch (route.name) {
     case "dramas": return "漫剧项目";
@@ -1537,6 +1562,7 @@ export default function App() {
                 </select>
               </label>
             )}
+            <UserChip />
             <div className="workspace-status"><span />{activeDrama?.title ?? (currentApiBase() ? "远程执行机" : "本机内核")}</div>
           </div>
         </header>

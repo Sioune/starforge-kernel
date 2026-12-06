@@ -676,6 +676,10 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); box-sha
 .workspace-header { position: sticky; top: 0; z-index: 30; display: flex; min-height: 76px; align-items: center; justify-content: space-between; margin: 0 -34px; padding: 0 34px; border-bottom: 1px solid rgba(65, 77, 90, .72); background: rgba(16, 20, 25, .86); backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px); }
 .workspace-header strong { display: block; color: #f4f6f8; font-size: 15px; letter-spacing: .02em; }
 .workspace-kicker { display: block; margin-bottom: 1px; color: #8492a0; font-size: 10px; font-weight: 700; letter-spacing: .11em; }
+.workspace-user { display: inline-flex; align-items: center; gap: 8px; padding: 5px 6px 5px 12px; border: 1px solid rgba(255, 255, 255, .10); border-radius: 999px; background: rgba(255, 255, 255, .03); }
+.workspace-user-label { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); font-size: 12px; }
+.workspace-user-logout { height: 26px; padding: 0 12px; border: 1px solid rgba(232, 136, 91, .34); border-radius: 999px; background: rgba(232, 136, 91, .12); color: #f0b48f; font-size: 12px; cursor: pointer; }
+.workspace-user-logout:hover { border-color: rgba(232, 136, 91, .60); background: rgba(232, 136, 91, .20); }
 .workspace-status { display: inline-flex; align-items: center; gap: 7px; color: #8d9aa8; font-size: 12px; }
 .workspace-status span { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 0 3px rgba(106, 201, 152, .10); }
 .workspace-project-switcher { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11px; white-space: nowrap; }

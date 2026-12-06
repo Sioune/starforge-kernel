@@ -87,9 +87,31 @@ export type RequestAuth =
   | { kind: "user"; user: AuthenticatedUser }
   | { kind: "anonymous" };
 
+export const SESSION_COOKIE_NAME = "starforge_session";
+
+/** 会话 cookie：<video>/<img> 这类浏览器原生请求带不了自定义头，只能靠 cookie。 */
+export function sessionCookie(token: string, maxAgeSeconds: number): string {
+  return `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`;
+}
+
+export function clearedSessionCookie(): string {
+  return `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+}
+
+function cookieValue(cookieHeader: string | null | undefined, name: string): string {
+  for (const part of String(cookieHeader ?? "").split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    if (part.slice(0, index).trim() === name) return decodeURIComponent(part.slice(index + 1).trim());
+  }
+  return "";
+}
+
 export function sessionTokenFrom(headers: Record<string, string | null | undefined>): string {
   const explicit = String(headers["x-starforge-session"] ?? "").trim();
   if (explicit) return explicit;
+  const fromCookie = cookieValue(headers.cookie, SESSION_COOKIE_NAME);
+  if (fromCookie) return fromCookie;
   const bearer = String(headers.authorization ?? "").replace(/^Bearer\s+/i, "").trim();
   // 公网传输令牌不能当会话令牌用
   if (bearer && bearer !== process.env.KERNEL_PUBLIC_TOKEN?.trim()) return bearer;
