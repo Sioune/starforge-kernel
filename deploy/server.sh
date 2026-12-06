@@ -91,7 +91,7 @@ REMOTE
   upstream)
     url="${2:-}"
     # 地址会原样渲染进页面容器的 nginx 配置：格式在这里就卡住，不让带空格或引号的值进服务器
-    if [ "$#" -ne 2 ] || ! printf '%s' "$url" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+    if [ "$#" -ne 2 ] || ! printf '%s' "$url" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
       usage >&2
       echo "用法：deploy/server.sh upstream <执行机内核的根地址>（https://主机名，不带路径和结尾斜杠；退出码 64）" >&2
       exit 64

@@ -121,3 +121,25 @@ docker compose --env-file .env.web -f deploy/web.compose.yml up -d --build
 | 适合 | 有完整 Windows 执行环境的服务器 | 任意服务器/CDN |
 
 切换到页面容器后，页面上不会再出现「缺少 powershell / 后台任务 worker 已关闭」——因为执行能力来自你本机的内核。
+
+## 八、稳定地址：反向 SSH 隧道（推荐用于自有域名不在 Cloudflare 的情况）
+
+域名 DNS 不在 Cloudflare 时无法使用命名隧道。改用反向 SSH，把本机内核映射到服务器 Docker 网桥地址：
+
+```
+浏览器 → 共享 nginx(443) → 页面容器 → http://172.18.0.1:18788
+                                                    │ 反向 SSH（执行机主动连出）
+                                                    ▼
+                                       本机 127.0.0.1:8788（星火内核）
+```
+
+**服务器一次配置**（已由本次部署完成）：`/etc/ssh/sshd_config.d/10-starforge-gatewayports.conf` 写
+`GatewayPorts clientspecified` 并 `systemctl reload ssh`，允许执行机把远端端口绑到 `172.18.0.1`。
+
+**执行机**：`node scripts/reverse-tunnel.mjs run` 常驻（登录启动项 + 每 5 分钟看门狗），
+断线 5 秒后自动重连，状态与日志在 `C:\Starforge\shared\state|logs\reverse-tunnel*`。
+
+**页面容器**：`.env.web` 的 `KERNEL_UPSTREAM_URL=http://172.18.0.1:18788`（内网地址，仅 Docker 网桥可达），
+改完 `docker compose -f deploy/web.compose.yml up -d` 重建即可；域名、证书、共享 nginx 都不需要动。
+
+切换后临时隧道守护（`StarforgeExecutionMachine*` 计划任务）保持停用，避免它覆盖上游地址。

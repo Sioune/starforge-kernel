@@ -62,7 +62,7 @@ if [ -f "$ENV_FILE" ]; then
   env_value() { grep -E "^$1=" "$ENV_FILE" | tail -1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e 's/\r$//' || true; }
   web_upstream=$(env_value KERNEL_UPSTREAM_URL)
   web_token=$(env_value KERNEL_UPSTREAM_TOKEN)
-  printf '%s' "$web_upstream" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$' \
+  printf '%s' "$web_upstream" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' \
     || { echo "错误：$ENV_FILE 的 KERNEL_UPSTREAM_URL 要填执行机内核的根地址（https://主机名，不带路径和结尾斜杠），现在是：${web_upstream:-空}"; exit 1; }
   printf '%s' "$web_token" | grep -Eq '^[A-Za-z0-9._~+/=-]{16,}$' \
     || { echo "错误：$ENV_FILE 的 KERNEL_UPSTREAM_TOKEN 缺失、太短（至少 16 位）或含不能用的字符（只用字母、数字和 . _ ~ + / = -）；它是执行机上的 KERNEL_PUBLIC_TOKEN"; exit 1; }
@@ -95,7 +95,7 @@ REMOTE
   ) || { echo "错误：读不到服务器上的 $ENV_FILE"; exit 1; }
   read -r server_upstream server_token <<< "$server_values"
   if [ -n "$server_upstream" ] && [ "$server_token" = "$web_token" ] && [ "$server_upstream" != "$web_upstream" ]; then
-    printf '%s' "$server_upstream" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$' \
+    printf '%s' "$server_upstream" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$' \
       || { echo "错误：服务器上的 $ENV_FILE 里执行机地址的格式不对：$server_upstream；核对后用 deploy/server.sh upstream <地址> 改正再发布"; exit 1; }
     awk -v url="$server_upstream" '
       /^KERNEL_UPSTREAM_URL=/ { if (!done) { print "KERNEL_UPSTREAM_URL=" url; done = 1 }; next }
@@ -160,7 +160,7 @@ if [ ! -f "$ENV_FILE" ]; then
 else
   upstream=$(env_value KERNEL_UPSTREAM_URL)
   token=$(env_value KERNEL_UPSTREAM_TOKEN)
-  if ! printf '%s' "$upstream" | grep -Eq '^https://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
+  if ! printf '%s' "$upstream" | grep -Eq '^https?://[A-Za-z0-9.-]+(:[0-9]+)?$'; then
     echo "   ✗ KERNEL_UPSTREAM_URL 要填执行机内核的根地址（https://主机名，不带路径和结尾斜杠），现在是：${upstream:-空}"
     bad=1
   elif ! printf '%s' "$token" | grep -Eq '^[A-Za-z0-9._~+/=-]{16,}$'; then
