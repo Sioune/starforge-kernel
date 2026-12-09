@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { spawn } from "node:child_process";
 import { join, resolve } from "node:path";
 import { DATA_DIR, ROOT, currentWorkspace, runInWorkspace } from "./db.ts";
+import { internalApiHeaders } from "./internal-api.ts";
 import { activeWorkspaces, internalToken } from "./auth/service.ts";
 import { selfHostedReferenceResponse, cleanupSelfHostedRefs } from "./reference-host.ts";
 import { api } from "./api.ts";
@@ -613,7 +614,7 @@ if (distributionAutomationEnabled) {
 // Ordinary writers also hand off their original result with the page closed.
 const promptResults = createPromptResultHandoff(async (shotId, jobId) => {
   const response = await fetch(`${internalApiBaseUrl}/api/shots/${encodeURIComponent(shotId)}/write-prompt/codex/${encodeURIComponent(jobId)}`,
-    { method: "POST", headers: { "x-kernel-prompt-handoff": "1" }, signal: AbortSignal.timeout(30 * 60_000) });
+    { method: "POST", headers: { ...internalApiHeaders(), "x-kernel-prompt-handoff": "1" }, signal: AbortSignal.timeout(30 * 60_000) });
   if (!response.ok && response.status !== 409) throw new Error(`提示词结果交接失败 ${response.status}`);
 });
 if (backgroundAutomationEnabled) setInterval(() => {
@@ -627,7 +628,7 @@ const remediationReviews = createFairWorkPump<ReturnType<typeof listPendingRejec
   work: async item => {
       const response = await fetch(
         `${internalApiBaseUrl}/api/shots/${encodeURIComponent(item.shotId)}/write-prompt/codex/${encodeURIComponent(item.jobId)}`,
-        { method: "POST", signal: AbortSignal.timeout(30 * 60_000) },
+        { method: "POST", headers: internalApiHeaders(), signal: AbortSignal.timeout(30 * 60_000) },
       );
       if (!response.ok) throw new Error(`自动审计请求失败 ${response.status}`);
   }, onError: (error, item) => console.error("[驳回修复] 自动审计出错", item.jobId, error),

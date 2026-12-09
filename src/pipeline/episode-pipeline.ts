@@ -1,6 +1,7 @@
 import { KEYFRAME_ROUND_REPLANS, keyframeImageLimit, newKeyframeRound, canReplanKeyframe,
   recordKeyframeGeneration, recordKeyframeQc, keyframeRoundFailed, canRetryKeyframeExecution, keyframeImageAttempts, type KeyframeRound } from "./keyframe-round.ts";
 import { createHash } from "node:crypto";
+import { internalApiHeaders } from "../internal-api.ts";
 
 /** 同一输入下自动重规划的上限；达到后停止自动重试，等待人工接受或修改提示词。 */
 const KEYFRAME_TEXT_REPLAN_LIMIT = 3;
@@ -1641,7 +1642,7 @@ async function apiCall<T>(
       throw new PipelineApiError("PIPELINE_JOB_CANCELLED", "父流水线已暂停、取消或更换运行代次；不再发出后续写入或提交");
   }
   const timeoutMs = Math.max(5_000, options.timeoutMs ?? 90_000);
-  const headers: Record<string, string> = body === undefined ? {} : { "content-type": "application/json" };
+  const headers: Record<string, string> = { ...internalApiHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }) };
   if (method !== "GET" && owner) {
     headers["x-kernel-pipeline-id"] = owner.parent_pipeline_id ?? owner.id;
     headers["x-kernel-pipeline-run"] = owner.run_id;

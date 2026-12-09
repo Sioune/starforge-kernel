@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { internalApiHeaders } from "../internal-api.ts";
 import { all, nowIso } from "../db.ts";
 import { checkAssetBriefForGeneration, getAssetItem, listAssetsByItem, listRejections } from "../assets/asset-items.ts";
 import { getShot } from "../domain.ts";
@@ -42,7 +43,7 @@ async function apiCall<T>(baseUrl: string, method: "GET" | "POST", path: string,
     if (jobBusinessOwnerDisposition(owner) !== "runnable") throw new RecoveryError("RECOVERY_OWNER_WAIT", "原流水线已暂停、取消或换轮次");
     const response = await fetch(`${baseUrl}${path}`, {
       method, signal: AbortSignal.timeout(timeoutMs),
-      headers: { ...(body === undefined ? {} : { "content-type": "application/json" }),
+      headers: { ...internalApiHeaders(), ...(body === undefined ? {} : { "content-type": "application/json" }),
         ...(owner ? { "x-kernel-pipeline-id": owner.pipelineId, "x-kernel-pipeline-run": owner.runId,
           ...(owner.shotNodeId ? { "x-kernel-shot-node-id": owner.shotNodeId } : {}) } : {}) },
       body: body === undefined ? undefined : JSON.stringify(body),
