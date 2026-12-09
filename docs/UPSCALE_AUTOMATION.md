@@ -60,3 +60,29 @@ KERNEL_UPSCALE_COMMAND=ffmpeg -y -i "{input}" -vf "scale=720:-2" -c:v libx264 -c
 
 每次运行写入 `assembly_upscale_runs`（状态、命令、输入/输出路径、退出码、错误与日志尾部），
 页面通过 `GET /api/assemblies/:id/upscale/auto` 读取。
+
+## 本机 VideoSRStudio（当前生产使用的软件）
+
+VideoSRStudio 自带「超分服务站」：配置一个输入目录和一个输出目录，服务扫描输入目录里带 `.ready` 标记的文件，处理完把 720P 结果写进输出目录。
+
+本项目的桥接脚本 `scripts/upscale-videosr.mjs` 负责：
+
+1. 读取 `%LOCALAPPDATA%\VideoSRStudio\station\config.json` 的输入/输出目录；
+2. 如果后台服务没在跑，就用 `VideoSRStudio.exe --station` 拉起来；
+3. 把待超分文件复制进输入目录并写入官方格式的 `.ready` 标记；
+4. 轮询输出目录里的 `<文件名>_720p_*.mp4` 和 `.done.json`；
+5. 把结果复制到内核要求的输出路径，并清理本次产生的临时文件。
+
+生产环境配置（`C:\Starforge\shared\production.env`）：
+
+```bash
+KERNEL_UPSCALE_COMMAND=& "C:\Program Files\nodejs\node.exe" "C:\Starforge\current\scripts\upscale-videosr.mjs" --input "{input}" --output "{output}"
+KERNEL_UPSCALE_TIMEOUT_MS=7200000
+VIDEO_SR_EXE=C:\Users\赵元章\Desktop\清晰视频超分_Windows试用源码\VideoSR-Windows\dist\v1.5.4\VideoSRStudio\VideoSRStudio.exe
+VIDEO_SR_TIMEOUT_MS=7200000
+```
+
+> 命令以 PowerShell 执行，开头需要 `&` 调用运算符。
+> 另外注册了登录启动任务 `StarforgeVideoSRStation`，登录后自动拉起后台超分服务；桥接脚本在服务缺失时也会自行拉起。
+
+实测：70 秒、195MB 的 480P 待超分正片经服务站处理后输出 720×960，自动回传并通过校验，正式总装自动排队。
