@@ -1164,6 +1164,8 @@ export const api = {
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${episodeId}/pipeline/director-advice/${adviceId}/resolve`, { choice, note }),
   retrySkippedKeyframe: (episodeId: string, shotId: string) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${episodeId}/pipeline/skipped-keyframes/${shotId}/retry`),
+  acceptKeyframeBlock: (episodeId: string, shotId: string) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${episodeId}/pipeline/keyframe-blocks/${shotId}/accept`),
   resetEpisodePipeline: (id: string, body: {
     mode: "current-shots" | "from-script";
     reason?: string;

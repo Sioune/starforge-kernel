@@ -118,6 +118,7 @@ import { assemblyBgmSettings, rememberUpscaleSoundtrackEdit } from "./assembly/u
 import { clampBgmVolumeDb, DEFAULT_BGM_VOLUME_DB } from "./shared/bgm-volume.ts";
 import { assemblyFeatureFile, assemblyUpscaleInfo, refreshAssemblyFeatureSoundtrack, exportLatestAssemblyFeature, setAssemblyDeliveryMode, uploadAssemblyUpscale, UpscaleError } from "./assembly/upscale.ts";
 import { UpscaleAutoError, autoUpscaleStatus, cancelAutoUpscale, startAutoUpscale } from "./assembly/upscale-auto.ts";
+import { acceptKeyframeBlock } from "./pipeline/episode-pipeline.ts";
 import { resumeAwaitingAssemblyUpscale } from "./pipeline/episode-pipeline.ts";
 import { dramaRecapTemplate, setDramaRecapTemplate, RecapTemplateError } from "./assembly/recap-template.ts";
 import {
@@ -1194,6 +1195,13 @@ api.post("/episodes/:id/pipeline/shots/:shotId/reconcile-unsubmitted-image", asy
       {runId:body.runId as string,checkpointId:body.checkpointId as string,checkpointUpdatedAt:body.checkpointUpdatedAt as string});
     return c.json({ok:true,...result});
   }catch(error){const e=error as Error & {code?:string};return fail(c as never,409,e.code??"UNSUBMITTED_IMAGE_FAILED",e.message);}
+});
+
+api.post("/episodes/:id/pipeline/keyframe-blocks/:shotId/accept", (c) => {
+  try { return c.json({ ok: true, pipeline: acceptKeyframeBlock(c.req.param("id"), c.req.param("shotId")) }); }
+  catch (error) {
+    return fail(c as never, 409, "KEYFRAME_ACCEPT_FAILED", error instanceof Error ? error.message : String(error));
+  }
 });
 
 api.post("/episodes/:id/pipeline/shots/:shotId/resume", async (c) => {

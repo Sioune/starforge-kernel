@@ -937,6 +937,14 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
             <b>待修复关键帧 {pipeline.keyframeBlocks.length} 镜 · 未算完成、不会进入生视频</b>
             {pipeline.keyframeBlocks.map((block) => <span key={block.shotId}>
               <a href={`#/shot/${block.shotId}`}>{block.shotCode}</a> · {block.category}：{block.reason}
+              <button className="ghost" style={{ marginLeft: 8 }} disabled={busy !== ""}
+                onClick={() => {
+                  if (!confirm(`确认接受 ${block.shotCode} 的当前提示词？\n将跳过自动重规划并重新生成关键帧。`)) return;
+                  setBusy(`accept-${block.shotId}`); setError("");
+                  void api.acceptKeyframeBlock(episodeId, block.shotId).then(() => pipelineResult.reload())
+                    .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+                    .finally(() => setBusy(""));
+                }}>接受当前提示词并继续</button>
               <small>请修改分镜机位、逐格状态或资产参考；仅追加同一质检意见不会重复付费生图。修改后从检查点继续。</small>
             </span>)}
           </div>}

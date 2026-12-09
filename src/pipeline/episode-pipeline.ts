@@ -1,6 +1,9 @@
 import { KEYFRAME_ROUND_REPLANS, keyframeImageLimit, newKeyframeRound, canReplanKeyframe,
   recordKeyframeGeneration, recordKeyframeQc, keyframeRoundFailed, canRetryKeyframeExecution, keyframeImageAttempts, type KeyframeRound } from "./keyframe-round.ts";
 import { createHash } from "node:crypto";
+
+/** 同一输入下自动重规划的上限；达到后停止自动重试，等待人工接受或修改提示词。 */
+const KEYFRAME_TEXT_REPLAN_LIMIT = 3;
 import { isDeepStrictEqual } from "node:util";
 import { reconcileMediaQueueOwners } from "../runtime/media-queue-owner.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -2532,13 +2535,29 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
     return true;
   }
 
+  const replanBudgetLeft = (block: { shotId: string }) =>
+    (attempts[block.shotId]?.attempts ?? 0) < KEYFRAME_TEXT_REPLAN_LIMIT;
   const target = Object.values(blocks).find((block) =>
     !["资产覆盖", "场景承接"].includes(block.category)
+    && replanBudgetLeft(block)
     && (block.category === IMAGE_SAFETY_CATEGORY
       ? !safetyAttempts[block.shotId]?.requiresHuman
         && canReplanKeyframe(currentKeyframeRound(state, block.shotId), attempts[block.shotId]?.attempts ?? 0)
       : canReplanKeyframe(currentKeyframeRound(state, block.shotId), attempts[block.shotId]?.attempts ?? 0)));
-  if (!target) return false;
+  if (!target) {
+    // 自动重规划有上限：达到上限后不再反复调用文本模型，改为等待人工接受或修改提示词。
+    const capped = Object.values(blocks).filter((block) =>
+      !["资产覆盖", "场景承接"].includes(block.category)
+      && !replanBudgetLeft(block)
+      && !block.reason.includes("自动重规划已达上限"));
+    if (capped.length) {
+      const nextBlocks = { ...blocks };
+      for (const block of capped) nextBlocks[block.shotId] = { ...block,
+        reason: `${block.reason}；自动重规划已达上限（${KEYFRAME_TEXT_REPLAN_LIMIT} 次），请接受当前提示词或人工修改` };
+      updatePipeline(row, { state: { ...state, keyframeBlocks: nextBlocks }, message: "关键帧自动重规划已达上限，等待人工接受或修改提示词" });
+    }
+    return false;
+  }
   const shot = getShot(target.shotId);
   if (!shot) return false;
   const prepared = prepareShotPromptRequest(shot.id, "keyframe");
@@ -9334,4 +9353,44 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
 export function listRunningEpisodePipelines() {
   return all<PipelineRow>("SELECT * FROM episode_pipelines WHERE status='running' ORDER BY updated_at ASC")
     .map((row) => getEpisodePipeline(row.episode_id));
+}
+/** 人工接受当前关键帧提示词：清除阻断、补足关键帧轮次预算，并恢复自动推进。 */
+export function acceptKeyframeBlock(episodeId: string, shotId: string) {
+  const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE episode_id=?", episodeId);
+  if (!parent) throw new Error("EPISODE_PIPELINE_NOT_FOUND：这一集没有自动化流水线");
+  const state = pipelineState(parent);
+  if (!state.keyframeBlocks?.[shotId]) throw new Error("KEYFRAME_BLOCK_NOT_FOUND：该分镜没有待修复的关键帧阻断");
+  const shot = getShot(shotId);
+  const code = shot?.code ?? shotId;
+
+  const nextBlocks = { ...(state.keyframeBlocks ?? {}) };
+  delete nextBlocks[shotId];
+  const nextAttempts = { ...(state.keyframeRemediationAttempts ?? {}) };
+  delete nextAttempts[shotId];
+  let nextState: PipelineState = { ...state, keyframeBlocks: nextBlocks, keyframeRemediationAttempts: nextAttempts,
+    keyframeRemediationJob: state.keyframeRemediationJob?.shotId === shotId ? undefined : state.keyframeRemediationJob,
+    keyframeHardFailure: state.keyframeHardFailure?.shotId === shotId ? undefined : state.keyframeHardFailure };
+  const round = currentKeyframeRound(nextState, shotId);
+  if (shot && (!round || keyframeImageAttempts(round) >= keyframeImageLimit(round))) {
+    nextState = withKeyframeRound(nextState, shotId, newKeyframeRound(newId("kround"), nowIso(),
+      nextState.keyframeRemediationAttempts?.[shotId]?.attempts ?? 0, imageAttemptLimitForShot(shotId)));
+  }
+  updatePipeline(parent, { status: "running", stage: "generate-keyframes", activeJobId: null,
+    state: nextState, error: null, finishedAt: null,
+    message: `${code} 已接受当前关键帧提示词，跳过自动重规划，继续生成关键帧` });
+
+  for (const child of all<PipelineRow>(
+    "SELECT * FROM episode_shot_pipelines WHERE parent_pipeline_id=? AND scope_shot_id=?", parent.id, shotId)) {
+    const childState = pipelineState(child);
+    const childBlocks = { ...(childState.keyframeBlocks ?? {}) };
+    delete childBlocks[shotId];
+    const childAttempts = { ...(childState.keyframeRemediationAttempts ?? {}) };
+    delete childAttempts[shotId];
+    updatePipeline(child, { status: "running", stage: "generate-keyframes", activeJobId: null, error: null,
+      state: { ...childState, keyframeBlocks: childBlocks, keyframeRemediationAttempts: childAttempts,
+        keyframeRemediationJob: childState.keyframeRemediationJob?.shotId === shotId ? undefined : childState.keyframeRemediationJob,
+        keyframeHardFailure: childState.keyframeHardFailure?.shotId === shotId ? undefined : childState.keyframeHardFailure },
+      message: `${code} 已接受当前提示词，继续生成关键帧` });
+  }
+  return getEpisodePipeline(episodeId);
 }
