@@ -1478,6 +1478,9 @@ export const api = {
     return call<{ok:true; bgm:AssemblyBgmInfo}>("POST", `/api/assemblies/${assemblyId}/bgm/upload`, form);
   },
   assemblyUpscale: (id: string) => call<{upscale:AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/upscale`),
+  assemblyAutoUpscale: (id: string) => call<{configured:boolean;running:boolean;run:{id:string;status:string;error:string|null;output_path:string|null;started_at:string;finished_at:string|null}|null}>("GET", `/api/assemblies/${id}/upscale/auto`),
+  startAssemblyAutoUpscale: (id: string) => call<{configured:boolean;running:boolean;run:{id:string;status:string;error:string|null}|null}>("POST", `/api/assemblies/${id}/upscale/auto`),
+  cancelAssemblyAutoUpscale: (id: string) => call<{configured:boolean;running:boolean;run:unknown|null}>("POST", `/api/assemblies/${id}/upscale/auto/cancel`),
   assemblyStatus: (id: string) => call<{subtitles: AssemblySubtitleTrack | null; upscale: AssemblyUpscaleInfo}>("GET", `/api/assemblies/${id}/status`),
   refreshAssemblyFeatureSoundtrack: (id: string, featureId: string) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/refresh`, {featureId}),
   exportLatestAssemblyFeature: (id: string, preview = false) => call<{upscale:AssemblyUpscaleInfo}>("POST", `/api/assemblies/${id}/upscale/feature/export`, preview?{preview:true}:{}),

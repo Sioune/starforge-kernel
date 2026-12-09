@@ -117,6 +117,7 @@ import { rememberBgmVolumeDb } from "./assembly/bgm-preferences.ts";
 import { assemblyBgmSettings, rememberUpscaleSoundtrackEdit } from "./assembly/upscale-soundtrack.ts";
 import { clampBgmVolumeDb, DEFAULT_BGM_VOLUME_DB } from "./shared/bgm-volume.ts";
 import { assemblyFeatureFile, assemblyUpscaleInfo, refreshAssemblyFeatureSoundtrack, exportLatestAssemblyFeature, setAssemblyDeliveryMode, uploadAssemblyUpscale, UpscaleError } from "./assembly/upscale.ts";
+import { UpscaleAutoError, autoUpscaleStatus, cancelAutoUpscale, startAutoUpscale } from "./assembly/upscale-auto.ts";
 import { resumeAwaitingAssemblyUpscale } from "./pipeline/episode-pipeline.ts";
 import { dramaRecapTemplate, setDramaRecapTemplate, RecapTemplateError } from "./assembly/recap-template.ts";
 import {
@@ -2228,6 +2229,24 @@ api.post("/assemblies/:id/upscale/feature/export",async(c)=>{
     return fail(c as never,409,"UPSCALE_FEATURE_EXPORT_FAILED",error instanceof Error?error.message:String(error));
   }
 });
+// 一键超分：导出待超分正片 → 调用本机超分命令 → 自动接收并续跑正式总装。
+api.get("/assemblies/:id/upscale/auto", (c) => c.json({ ok: true, ...autoUpscaleStatus(c.req.param("id")) }));
+api.post("/assemblies/:id/upscale/auto", async (c) => {
+  try { return c.json({ ok: true, ...(await startAutoUpscale(c.req.param("id"))) }); }
+  catch (error) {
+    if (error instanceof UpscaleAutoError) return fail(c as never, error.status, error.code, error.message);
+    if (error instanceof UpscaleError) return fail(c as never, error.status, error.code, error.message);
+    throw error;
+  }
+});
+api.post("/assemblies/:id/upscale/auto/cancel", (c) => {
+  try { return c.json({ ok: true, ...cancelAutoUpscale(c.req.param("id")) }); }
+  catch (error) {
+    if (error instanceof UpscaleAutoError) return fail(c as never, error.status, error.code, error.message);
+    throw error;
+  }
+});
+
 api.post("/assemblies/:id/upscale/upload", async (c) => {
   const id=c.req.param("id"), body=await c.req.parseBody(), file=body.file;
   if(!(file instanceof File)) return fail(c as never,400,"FILE_REQUIRED","请选择超分后的正片视频");

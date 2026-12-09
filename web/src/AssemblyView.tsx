@@ -329,6 +329,8 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
   const [upscale, setUpscale] = useState<AssemblyUpscaleInfo | null>(null);
   const [upscaleBusy, setUpscaleBusy] = useState(false);
   const [upscaleFeedback, setUpscaleFeedback] = useState("");
+  const [autoUpscale, setAutoUpscale] = useState<{configured:boolean;running:boolean;run:{id:string;status:string;error:string|null}|null}|null>(null);
+  const [autoUpscaleBusy, setAutoUpscaleBusy] = useState(false);
   const [clips, setClips] = useState<AssemblyClip[]>([]);
   const [excludedShotIds, setExcludedShotIds] = useState<string[]>([]);
   const [selectedId, setSelectedId] = useState("");
@@ -451,6 +453,21 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     }, signal);
   };
   useEffect(() => { void loadSubtitles(); }, [assemblyId]);
+  useEffect(() => {
+    let cancelled = false;
+    void api.assemblyAutoUpscale(assemblyId).then(result => { if (!cancelled) setAutoUpscale(result); }).catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [assemblyId]);
+  useEffect(() => {
+    if (!autoUpscale?.running) return;
+    const timer = window.setInterval(() => {
+      void api.assemblyAutoUpscale(assemblyId).then(result => {
+        setAutoUpscale(result);
+        if (result.run?.status === "succeeded") { void load(); void loadSubtitles(); }
+      }).catch(() => undefined);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [autoUpscale?.running, assemblyId]);
   const completedSubtitleSource=assembly?.renders.find(render=>render.status==="succeeded")?.id;
   useEffect(()=>{
     if(!completedSubtitleSource)return;
@@ -805,6 +822,17 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     catch(error) { setUpscaleFeedback(error instanceof Error ? error.message : String(error)); }
     finally { setUpscaleBusy(false); }
   };
+  const startAutoUpscale = async () => {
+    setAutoUpscaleBusy(true); setUpscaleFeedback("");
+    try {
+      const result = await api.startAssemblyAutoUpscale(assemblyId);
+      setAutoUpscale(result);
+      setUpscaleFeedback("已开始自动超分：导出 → 超分 → 回传 → 正式总装，可切换页面等待完成。");
+    } catch (error) {
+      setUpscaleFeedback(error instanceof Error ? error.message : String(error));
+    } finally { setAutoUpscaleBusy(false); }
+  };
+
   const uploadUpscaledFeature = async (file: File) => {
     if(!upscale?.feature) return;
     const featureId=upscale.feature.id;
@@ -2041,6 +2069,15 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
           {(upscale.featureStale || upscale.uploadStale) && <p className="err-box">保存的视频文件不存在或已被替换，请重新上传可用视频；无需重新超分。</p>}
           {upscale.featureConfigStale && <p role="status">点击下载会按当前剪辑、字幕和BGM配置生成完整正片，完成后自动下载。</p>}
           {upscaleBusy && upscale.featureExport?.status === "running" && <p role="status">{upscale.featureExport.phase} · {Math.round(upscale.featureExport.progress*100)}%</p>}
+          <div className="row" style={{flexWrap:"wrap",gap:12,alignItems:"center"}}>
+            <button className="primary" disabled={upscaleBusy || autoUpscaleBusy || Boolean(autoUpscale?.running) || !autoUpscale?.configured}
+              onClick={() => void startAutoUpscale()}>
+              {autoUpscale?.running ? "自动超分进行中…" : "一键超分（导出 → 超分 → 回传 → 总装）"}
+            </button>
+            {!autoUpscale?.configured && <span className="hint">未配置超分命令：在 production.env 设置 KERNEL_UPSCALE_COMMAND（用 {"{input}"}/{"{output}"} 占位）后重启内核</span>}
+            {autoUpscale?.running && <span className="hint">后台运行中，完成后自动回传并续跑正式总装</span>}
+            {autoUpscale?.run?.status === "failed" && <span className="err-box">超分失败：{autoUpscale.run.error}</span>}
+          </div>
           <div className="row" style={{flexWrap:"wrap",gap:12}}>
             <button className="assembly-download" disabled={upscaleBusy || activeSubtitle || recapSaving || bgmBusy || Boolean(busy) || subtitleBusy!==""}
               onClick={()=>void downloadFeature()}>{upscaleBusy ? "正在准备文件…" : "下载待超分正片（原画质母版）"}{upscale.feature ? ` · ${formatDuration(upscale.feature.durationMs)}` : ""}</button>

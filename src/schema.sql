@@ -1031,3 +1031,20 @@ CREATE TABLE IF NOT EXISTS jimeng_takeover_worker_health (
   worker_json TEXT NOT NULL,
   health_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS assembly_upscale_runs (
+  id          TEXT PRIMARY KEY,
+  assembly_id TEXT NOT NULL,
+  feature_id  TEXT NOT NULL,
+  status      TEXT NOT NULL,
+  command     TEXT NOT NULL,
+  input_path  TEXT NOT NULL,
+  output_path TEXT,
+  exit_code   INTEGER,
+  error       TEXT,
+  log_tail    TEXT,
+  started_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_assembly_upscale_runs_lookup ON assembly_upscale_runs(assembly_id, started_at DESC);

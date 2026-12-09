@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import { mkdir, open, unlink } from "node:fs/promises";
 import { get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
@@ -191,7 +192,9 @@ export async function exportLatestAssemblyFeature(id:string, preview = false) {
   },guard);
   return assemblyUpscaleInfo(id);
 }
-export async function uploadAssemblyUpscale(id: string, featureId: string, file: File) {
+export type UpscaleUploadSource = File | { path: string; name: string; size: number };
+
+export async function uploadAssemblyUpscale(id: string, featureId: string, source: UpscaleUploadSource) {
   if (!get("SELECT id FROM assemblies WHERE id=?", id)) throw new UpscaleError("ASSEMBLY_NOT_FOUND", "总装不存在", 404);
   if (assemblyDeliveryMode(id) !== "upscale") throw new UpscaleError("UPSCALE_MODE_REQUIRED", "请先选择正片超分后总装模式");
   const feature = readUpscaleState(id).feature;
@@ -203,19 +206,25 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
       throw new UpscaleError("UPSCALE_FEATURE_STALE", "上传期间已切换正片记录或总装模式，请刷新后重新上传；无需重新超分");
   };
   assertEditable();
-  const ext = extname(file.name).toLowerCase();
+  const ext = extname(source.name).toLowerCase();
   if (![".mp4", ".mov", ".mkv", ".webm"].includes(ext)) throw new UpscaleError("UPSCALE_FORMAT_INVALID", "支持 MP4、MOV、MKV、WebM 视频", 415);
-  if (!file.size || file.size > 2 * 1024 ** 3) throw new UpscaleError("UPSCALE_SIZE_INVALID", "视频不能为空，且不能超过 2GB", 413);
+  if (!source.size || source.size > 2 * 1024 ** 3) throw new UpscaleError("UPSCALE_SIZE_INVALID", "视频不能为空，且不能超过 2GB", 413);
   const row = get<{ drama_id: string }>("SELECT e.drama_id FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?", id)!;
   const dir = join(projectAssetDir(row.drama_id), "assembly-upscale", id), path = join(dir, `${newId("upscale")}${ext}`);
   await mkdir(dir, { recursive: true });
   let created = false, persisted = false;
   try {
-    const handle=await open(path,"wx"), reader=file.stream().getReader(), digest=createHash("sha256");
+    const handle=await open(path,"wx"), digest=createHash("sha256");
     created=true;
     try {
-      while(true) {const chunk=await reader.read();if(chunk.done) break;digest.update(chunk.value);await handle.writeFile(chunk.value);}
-    } finally {reader.releaseLock();await handle.close();}
+      if (source instanceof File) {
+        const reader=source.stream().getReader();
+        try { while(true) {const chunk=await reader.read();if(chunk.done) break;digest.update(chunk.value);await handle.writeFile(chunk.value);} }
+        finally {reader.releaseLock();}
+      } else {
+        for await (const chunk of createReadStream(source.path)) { digest.update(chunk); await handle.writeFile(chunk); }
+      }
+    } finally {await handle.close();}
     const sha256=digest.digest("hex"), previousUpload=acceptedUpscaleUpload(id);
     assertEditable();
     if(previousUpload?.sha256===sha256 && previousUpload.featureId===feature.id) {await unlink(path);return assemblyUpscaleInfo(id);}
@@ -235,7 +244,7 @@ export async function uploadAssemblyUpscale(id: string, featureId: string, file:
     if (previous?.sha256 !== sha256 || previous.featureId !== feature.id || !acceptedUpscaleUpload(id)) {
       writeUpscaleState(id, { ...readUpscaleState(id), feature,uploadFeature:undefined,
       upload: { featureId: feature.id, path, file: mediaInputFileVersion(path), sha256,
-        name: basename(file.name).replace(/[\x00-\x1f]/g, "").slice(0,200), width, height, durationMs, hasAudio, createdAt: nowIso() } });
+        name: basename(source.name).replace(/[\x00-\x1f]/g, "").slice(0,200), width, height, durationMs, hasAudio, createdAt: nowIso() } });
       persisted = true;
     } else await unlink(path);
     return assemblyUpscaleInfo(id);
