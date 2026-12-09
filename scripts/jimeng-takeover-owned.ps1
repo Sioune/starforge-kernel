@@ -11,6 +11,10 @@ param(
   [string]$ProfileDir = 'chrome-profile'
 )
 $ErrorActionPreference = 'Stop'
+# 公网令牌启用后，内核接口需要认证：wrapper 自己也要带内部令牌
+$AuthHeaders = @{}
+if ($env:KERNEL_INTERNAL_TOKEN) { $AuthHeaders["x-starforge-session"] = $env:KERNEL_INTERNAL_TOKEN }
+if ($env:KERNEL_WORKSPACE_KEY) { $AuthHeaders["x-starforge-workspace"] = $env:KERNEL_WORKSPACE_KEY }
 . (Join-Path $PSScriptRoot 'start-no-console-process.ps1')
 
 # Startup handshake: no Chrome, network task mutation or model invocation before durable PID binding.
@@ -39,7 +43,7 @@ function Test-SubmittedTask($CurrentTask) {
 $OriginalScript = (Resolve-Path -LiteralPath $TakeoverScript -ErrorAction Stop).Path
 $ScriptDir = Split-Path -Parent $OriginalScript
 $ProjectRoot = Split-Path -Parent $ScriptDir
-$TaskResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
+$TaskResponse = Invoke-RestMethod -Headers $AuthHeaders -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
 $Task = $TaskResponse.task
 if (-not (Test-ActiveBoundTask $Task)) { exit 0 }
 $Submitted = Test-SubmittedTask $Task
@@ -89,7 +93,7 @@ if ($ControllerJobHandle -eq [IntPtr]::Zero) { throw 'Controller process isolati
 
 # Browser startup and OS isolation may have taken time. Cancellation, binding
 # changes or a newly persisted submission must take precedence over that snapshot.
-$TaskResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
+$TaskResponse = Invoke-RestMethod -Headers $AuthHeaders -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
 $Task = $TaskResponse.task
 if (-not (Test-ActiveBoundTask $Task)) { exit 0 }
 if ($Submitted -and -not (Test-SubmittedTask $Task)) { throw 'Submission evidence disappeared; refusing to prepare again.' }
@@ -113,7 +117,7 @@ if ($DeterministicScript) {
 # A model acknowledgement adds no authority and must not block it on inference.
 
 # Re-read immediately before collection. A user cancellation is never overridden by a stale launch.
-$LatestResponse = Invoke-RestMethod -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
+$LatestResponse = Invoke-RestMethod -Headers $AuthHeaders -Uri "$KernelApi/api/browser-automation/jimeng/tasks/$JobId" -TimeoutSec 10
 if (-not (Test-ActiveBoundTask $LatestResponse.task)) { exit 0 }
 if ($DeterministicScript -and -not (Test-SubmittedTask $LatestResponse.task)) {
   $Action = if ([string]$LatestResponse.task.state -in @('awaiting_confirmation', 'auto_confirming')) { 'submit' } else { 'prepare' }
