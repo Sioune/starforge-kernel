@@ -61,13 +61,12 @@ function storedSecret(id: string): string | undefined {
   return value ? value : undefined;
 }
 
-/** 密钥解析顺序：界面填写（本地库） → 环境变量 */
+/**
+ * 密钥只认账号自己填写的（存在该账号的工作区库里）。
+ * 不再回退到进程环境变量：否则同一台机器上换个账号就能白用别人的密钥。
+ */
 export function resolveSecretValue(profile: ProviderProfile): string | undefined {
-  const stored = storedSecret(profile.id);
-  if (stored) return stored;
-  if (!profile.secretRef) return undefined;
-  const fromEnv = process.env[profile.secretRef]?.trim();
-  return fromEnv ? fromEnv : undefined;
+  return storedSecret(profile.id);
 }
 
 /** 掩码：只用于界面显示，永不回传原值 */
@@ -81,22 +80,19 @@ export type ProfileHealth = {
   ok: boolean;
   problems: string[];
   secretSet: boolean;
-  secretSource: "stored" | "env" | "none";
+  secretSource: "stored" | "none";
   secretHint: string;
 };
 
 /** 组合是否真的可用：适配器配置齐全 + 密钥存在 */
 export function profileHealth(profile: ProviderProfile): ProfileHealth {
-  const stored = storedSecret(profile.id);
-  const fromEnv = profile.secretRef ? process.env[profile.secretRef]?.trim() : undefined;
-  const value = stored ?? (fromEnv || undefined);
-  const secretSource: ProfileHealth["secretSource"] = stored ? "stored" : fromEnv ? "env" : "none";
+  const value = storedSecret(profile.id);
   const validation = validateProfile(profile, { secretConfigured: Boolean(value) });
   return {
     ok: validation.ok,
     problems: validation.problems,
     secretSet: Boolean(value),
-    secretSource: profile.secretRef ? secretSource : "none",
+    secretSource: value ? "stored" : "none",
     secretHint: maskSecret(value),
   };
 }

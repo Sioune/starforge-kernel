@@ -312,6 +312,13 @@ function jimengController(task: JimengBrowserTask): JimengTakeoverController {
  * Codex 模式使用 Codex 智能体，DeepSeek 模式使用已验证的确定性 CDP/Playwright 流程，
  * 后者不调用 Codex，从而继续遵守项目大模式的边界。
  */
+// 即梦浏览器按工作区隔离：默认工作区沿用本机已登录的 profile，其他账号各自一份，互不共用登录态。
+function jimengWorkerProfileDir(worker: { slot: JimengWorkerSlot; profileDir: string }): string {
+  const key = currentWorkspace().key;
+  if (!key) return worker.profileDir;
+  return join(DATA_DIR, "users", key, "browser-profiles", `jimeng-${worker.slot.toLowerCase()}`);
+}
+
 async function startJimengTakeover(
   task: JimengBrowserTask,
   worker: { slot: JimengWorkerSlot; cdpPort: number; profileDir: string },
@@ -349,7 +356,7 @@ async function startJimengTakeover(
         "-KernelApi", internalApiBaseUrl,
         "-CdpPort", String(worker.cdpPort),
         "-WorkerSlot", worker.slot,
-        "-ProfileDir", worker.profileDir,
+        "-ProfileDir", jimengWorkerProfileDir(worker),
       ];
       const powershell = powershellExecutable("KERNEL_JIMENG_POWERSHELL");
       const child = spawn(powershell, args, {

@@ -321,7 +321,7 @@ export function ProfileEditor({ profile, onSaved }: { profile: Profile; onSaved:
           </div>
           {health?.secretSet && (
             <p className="hint" style={{ color: "#3ecf8e" }}>
-              已设置 {health.secretHint} · 来源：{health.secretSource === "stored" ? "本地库（界面填写）" : "环境变量"}
+              已设置 {health.secretHint} · 来源：当前账号的本地库
             </p>
           )}
         </div>
@@ -529,6 +529,65 @@ export function ReferenceHostCard() {
 
 export function ProfilesView() {
   const { data, error, reload } = useAsync(() => api.profiles(), []);
+  const [showCreate, setShowCreate] = useState(false);
+  const [adapterList, setAdapterList] = useState<Array<{ id: string; label: string; capability: string }>>([]);
+  const [createCapability, setCreateCapability] = useState("text");
+  const [createAdapter, setCreateAdapter] = useState("");
+  const [createLabel, setCreateLabel] = useState("");
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createError, setCreateError] = useState("");
+
+  useEffect(() => {
+    void api.adapters().then((response) => {
+      setAdapterList(response.adapters);
+      setCreateAdapter((current) => current || response.adapters.find((item) => item.capability === "text")?.id || "");
+    }).catch(() => undefined);
+  }, []);
+
+  const capabilities = Array.from(new Set(adapterList.map((item) => item.capability)));
+  const adaptersForCapability = adapterList.filter((item) => item.capability === createCapability);
+
+  async function createProfileFromForm() {
+    if (!createAdapter || createBusy) return;
+    setCreateBusy(true); setCreateError("");
+    try {
+      const adapter = adaptersForCapability.find((item) => item.id === createAdapter);
+      await api.createProfile({
+        label: createLabel.trim() || adapter?.label || "新组合",
+        capability: createCapability,
+        adapter: createAdapter,
+        enabled: true,
+        priority: 50,
+        config: {},
+      });
+      setShowCreate(false); setCreateLabel("");
+      reload();
+    } catch (cause) {
+      setCreateError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setCreateBusy(false);
+    }
+  }
+
+  async function quickAddCodex(capability: "text" | "image") {
+    if (createBusy) return;
+    setCreateBusy(true); setCreateError("");
+    try {
+      await api.createProfile({
+        label: capability === "text" ? "本机 Codex（无需密钥）" : "本机 Codex 生图（无需密钥）",
+        capability,
+        adapter: capability === "text" ? "codex-agent" : "codex-image-agent",
+        enabled: true,
+        priority: 5,
+        config: {},
+      });
+      reload();
+    } catch (cause) {
+      setCreateError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      setCreateBusy(false);
+    }
+  }
   const byCapability = useMemo(() => {
     const map = new Map<string, Profile[]>();
     for (const p of data?.profiles ?? []) {
@@ -548,6 +607,49 @@ export function ProfilesView() {
         填好地址和密钥后点「测试连接」可以验证并拉取模型列表；保存下来就是一组固化模式，
         以后直接选用，不用再重填。同能力域可以存多组，优先级小的会被自动选中。
       </p>
+      <div className="create-panel" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", margin: "12px 0" }}>
+        <button className="primary" disabled={createBusy} onClick={() => setShowCreate((value) => !value)}>新增组合</button>
+        <button className="ghost" disabled={createBusy} onClick={() => void quickAddCodex("text")}>添加本机 Codex（无需密钥）</button>
+        <button className="ghost" disabled={createBusy} onClick={() => void quickAddCodex("image")}>添加本机 Codex 生图</button>
+        <small style={{ color: "var(--muted)" }}>每个账号的组合与密钥只属于自己；非管理员也可以用自己的组合（含本机 Codex）工作。</small>
+      </div>
+      {createError && <ErrorLine text={createError} />}
+      {showCreate && (
+        <div className="create-panel" style={{ display: "flex", gap: 10, alignItems: "flex-end", flexWrap: "wrap", padding: "12px 14px", border: "1px solid rgba(255,255,255,.10)", borderRadius: 10, marginBottom: 14 }}>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <span style={{ fontSize: 11, color: "var(--muted)" }}>能力域</span>
+            <select value={createCapability} onChange={(event) => {
+              const next = event.target.value;
+              setCreateCapability(next);
+              setCreateAdapter(adapterList.find((item) => item.capability === next)?.id ?? "");
+            }}>
+              {(capabilities.length ? capabilities : ["text", "image", "video", "voice"]).map((capability) => (
+                <option key={capability} value={capability}>{label[capability] ?? capability}</option>
+              ))}
+            </select>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 220 }}>
+            <span style={{ fontSize: 11, color: "var(--muted)" }}>适配器</span>
+            <select value={createAdapter} onChange={(event) => setCreateAdapter(event.target.value)}>
+              {adaptersForCapability.map((adapter) => (
+                <option key={adapter.id} value={adapter.id}>{adapter.label}（{adapter.id}）</option>
+              ))}
+            </select>
+          </label>
+          <label style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 200, flex: 1 }}>
+            <span style={{ fontSize: 11, color: "var(--muted)" }}>名称</span>
+            <input value={createLabel} placeholder={adaptersForCapability.find((item) => item.id === createAdapter)?.label ?? "组合名称"}
+              onChange={(event) => setCreateLabel(event.target.value)} />
+          </label>
+          <button className="primary" disabled={!createAdapter || createBusy} onClick={() => void createProfileFromForm()}>
+            {createBusy ? "创建中…" : "创建"}
+          </button>
+          <button className="ghost" disabled={createBusy} onClick={() => setShowCreate(false)}>取消</button>
+        </div>
+      )}
+      {(data?.profiles?.length ?? 0) === 0 && !showCreate && (
+        <p className="hint">这个账号还没有任何组合：点「新增组合」自己配置，或点「添加本机 Codex」直接使用本机 Codex（不需要密钥）。</p>
+      )}
       <ErrorLine text={error} />
       <CostSummaryCard />
       <ReferenceHostCard />

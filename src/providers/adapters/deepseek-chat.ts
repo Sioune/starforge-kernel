@@ -125,7 +125,7 @@ export const deepseekChatAdapter: ProviderAdapter = {
     const missing: string[] = [];
     if (!cfg(profile, "baseUrl", "https://api.deepseek.com/v1")) missing.push("config.baseUrl");
     if (!cfg(profile, "model", "deepseek-chat")) missing.push("config.model");
-    if (!profile.secretRef) missing.push("secretRef（密钥环境变量名）");
+    if (!profile.secretRef) missing.push("secretRef（密钥标识，仅用于提示）");
     return missing;
   },
   estimate(profile) {

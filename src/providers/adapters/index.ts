@@ -62,7 +62,7 @@ export function validateProfile(
     options.secretConfigured ??
     (profile.secretRef ? Boolean(process.env[profile.secretRef]?.trim()) : true);
   if (profile.secretRef && !secretConfigured) {
-    problems.push(`密钥未配置（变量名 ${profile.secretRef}）`);
+    problems.push(`密钥未配置（请在组合里填写密钥）`);
   }
   // 模板占位地址视为未配置，避免拿着示例地址去发真实请求
   for (const [key, value] of Object.entries(profile.config ?? {})) {

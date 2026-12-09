@@ -1314,6 +1314,7 @@ export const api = {
       "POST", `/api/shots/${shotId}/rejection-remediation/retry`, { profileId },
     ),
   profiles: () => call<{ profiles: Profile[] }>("GET", "/api/profiles", undefined, { cacheMs: 15_000 }),
+  adapters: () => call<{ adapters: Array<{ id: string; label: string; capability: string; execution: string }> }>("GET", "/api/adapters"),
   costs: () => call<{ summary: CostSummary }>("GET", "/api/costs"),
   updateProfile: (id: string, patch: Partial<Profile>) =>
     call<{ profile: Profile; health: ProfileHealth }>("PATCH", `/api/profiles/${id}`, patch),

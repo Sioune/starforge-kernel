@@ -346,7 +346,7 @@ export const gptsApiImageAdapter: ProviderAdapter = {
     const problems: string[] = [];
     if (!cfg(profile, "baseUrl", DEFAULT_BASE)) problems.push("config.baseUrl");
     if (!cfg(profile, "model", "gpt-image-2")) problems.push("config.model");
-    if (!profile.secretRef) problems.push("secretRef（密钥环境变量名）");
+    if (!profile.secretRef) problems.push("secretRef（密钥标识，仅用于提示）");
     return problems;
   },
   estimate(profile) {

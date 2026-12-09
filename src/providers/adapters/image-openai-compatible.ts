@@ -175,7 +175,7 @@ export const imageOpenAiCompatibleAdapter: ProviderAdapter = {
     const missing: string[] = [];
     if (!cfg(profile, "baseUrl", "https://api.openai.com/v1")) missing.push("config.baseUrl");
     if (!cfg(profile, "model", "gpt-image-1")) missing.push("config.model");
-    if (!profile.secretRef) missing.push("secretRef（密钥环境变量名）");
+    if (!profile.secretRef) missing.push("secretRef（密钥标识，仅用于提示）");
     const usesReference = profile.transfer.dataClasses.includes("referenceImage");
     if (usesReference && !profile.transfer.payloadShape.startsWith("multipart") && profile.transfer.payloadShape !== "two-phase-upload") {
       missing.push("声明了 referenceImage 时，transfer.payloadShape 应为 multipart 或 two-phase-upload");

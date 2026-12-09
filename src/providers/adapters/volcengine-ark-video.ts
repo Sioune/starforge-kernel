@@ -419,7 +419,7 @@ export const volcengineArkVideoAdapter: ProviderAdapter = {
     const missing: string[] = [];
     if (!cfg(profile, "baseUrl", DEFAULT_BASE)) missing.push("config.baseUrl");
     if (!cfg(profile, "model", "doubao-seedance-1-0-pro-250528")) missing.push("config.model");
-    if (!profile.secretRef) missing.push("secretRef（密钥环境变量名）");
+    if (!profile.secretRef) missing.push("secretRef（密钥标识，仅用于提示）");
     return missing;
   },
   estimate(profile, request) {
