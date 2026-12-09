@@ -18,6 +18,7 @@ export type Route =
   | { name: "distribution" }
   | { name: "tasks" }
   | { name: "profiles" }
+  | { name: "admin" }
   | { name: "assets" }
   | { name: "asset"; id: string; reviewJobId?: string }
   | { name: "entity"; kind: string; code: string; dramaId?: string };

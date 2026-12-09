@@ -3,6 +3,7 @@ import { localTokenRequestAllowed, originAllowed, protectedApiPath, resolvePubli
 import { accounts, authRequired, bootstrapInvite, clearedSessionCookie, createSession, currentUser, isAuthWhitelisted, resolveRequestAuth, sessionCookie, SESSION_COOKIE_NAME, sessionTokenFrom, withRequestAuth, workspaceByKey } from "./auth/service.ts";
 import { runInWorkspace } from "./db.ts";
 import { authenticate, createInvite, publicUserView, registerWithInvite, revokeSession } from "./auth/accounts.ts";
+import { adminOverview } from "./admin/overview.ts";
 import { manualAssetRefConflict } from "./assets/asset-coverage-basis.ts";
 import { withJobBusinessOwner, currentJobBusinessOwner, jobBusinessOwnerDisposition } from "./engine/job-business-owner.ts";
 import { jimengPreparationIssue, installJimengKeyframeEligibility } from "./engine/jimeng-input-eligibility.ts";
@@ -348,6 +349,15 @@ api.post("/auth/login", async (c) => {
   const session = createSession(accounts(), user.id);
     c.header("set-cookie", sessionCookie(session.token, Math.floor((Date.parse(session.expiresAt) - Date.now()) / 1000)));
   return c.json({ ok: true, user: publicUserView(user), token: session.token, expiresAt: session.expiresAt });
+});
+
+// 管理后台：只有管理员能看全局账号与制作统计；接口只返回计数，不含内容正文。
+api.get("/admin/overview", (c) => {
+  const user = currentUser();
+  if (!user || user.role !== "admin") {
+    return c.json({ ok: false, error: { code: "ADMIN_ONLY", message: "只有管理员能查看管理后台" } }, 403);
+  }
+  return c.json(adminOverview());
 });
 
 api.get("/auth/me", (c) => {

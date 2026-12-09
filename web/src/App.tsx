@@ -7,6 +7,7 @@ import { readTaskJobSnapshots } from "./task-job-snapshots.ts";
 import { FloatingTaskCenter } from "./floating-task-center.tsx";
 import { api, type AssetCategory, type EpisodeSummary, type Job, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type DistributionTaskSummary, type ShotNav } from "./api.ts";
 import { requestAuthHeaders } from "./api.ts";
+import { useCurrentUser, isAdmin } from "./current-user.ts";
 import { clearStoredSession } from "./runtime-config.ts";
 import { APP_ENVIRONMENT, APP_ENVIRONMENT_LABEL, APP_ENVIRONMENT_LABEL_EN } from "./environment.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode, type AutomationMode } from "../../src/shared/automation-mode.ts";
@@ -23,6 +24,7 @@ const AssetItemDetail=lazy(()=>import("./app-assets.tsx").then(m=>({default:m.As
 const EpisodeView=lazy(()=>import("./app-episode.tsx").then(m=>({default:m.EpisodeView})));
 const ShotWorkbench=lazy(()=>import("./app-shots.tsx").then(m=>({default:m.ShotWorkbench})));
 const ProfilesView=lazy(()=>import("./app-profiles.tsx").then(m=>({default:m.ProfilesView})));
+const AdminView=lazy(()=>import("./app-admin.tsx").then(m=>({default:m.AdminView})));
 const TaskCenterView=lazy(()=>import("./app-tasks.tsx").then(m=>({default:m.TaskCenterView})));
 const AssemblyOverview=lazy(()=>import("./AssemblyView.tsx").then(m=>({default:m.AssemblyOverview})));
 const AssemblyDetailView=lazy(()=>import("./AssemblyView.tsx").then(m=>({default:m.AssemblyDetailView})));
@@ -40,6 +42,7 @@ function parseHash(): Route {
     };
   }
   if (parts[0] === "tasks") return { name: "tasks" };
+  if (parts[0] === "admin") return { name: "admin" };
   if (parts[0] === "profiles") return { name: "profiles" };
   if (parts[0] === "assembly" && parts[1]) return { name: "assemblyDetail", id: parts[1] };
   if (parts[0] === "assembly") return { name: "assembly" };
@@ -1245,12 +1248,14 @@ function workspaceTitle(route: Route): string {
     case "assets": return "资产库";
     case "asset": return "资产审核";
     case "entity": return "资产实体";
+    case "admin": return "管理后台";
     case "profiles": return "供应商组合";
   }
 }
 
 export default function App() {
   const route = useRoute();
+  const { user: currentUser } = useCurrentUser();
   const sidebarRef = useRef<HTMLElement>(null);
   const routeLocatorKey = sidebarRouteKey(route);
   const runtimeHealth = useAsync(() => api.health(), []);
@@ -1500,7 +1505,12 @@ export default function App() {
             <a href="#/tasks" className={inTasks ? "active" : ""} title="后台任务 · Alt+5">
               <span className="nav-glyph">任</span><span className="nav-copy"><strong>后台任务</strong><small>进度、记录与审核</small></span><kbd>Alt+5</kbd>
             </a>
-            <a href="#/distribution" className={inDistribution ? "active" : ""} title="发行中心 · Alt+6">
+                        {isAdmin(currentUser) && (
+              <a href="#/admin" className={route.name === "admin" ? "active" : ""} title="管理后台 · Alt+7">
+                <span className="nav-glyph">管</span><span className="nav-copy"><strong>管理后台</strong><small>用户与制作统计</small></span><kbd>Alt+7</kbd>
+              </a>
+            )}
+<a href="#/distribution" className={inDistribution ? "active" : ""} title="发行中心 · Alt+6">
               <span className="nav-glyph">发</span><span className="nav-copy"><strong>发行中心</strong><small>平台发布与回执</small></span><kbd>Alt+6</kbd>
             </a>
           </nav>
@@ -1614,6 +1624,7 @@ export default function App() {
           {route.name === "assemblyDetail" && <AssemblyDetailView assemblyId={route.id} automationMode={automationMode} defaultDirectorProfileId={AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.assembly-director.text"]} />}
           {route.name === "distribution" && <DistributionCenter dramaId={activeDramaId || undefined} />}
           {route.name === "profiles" && <ProfilesView />}
+            {route.name === "admin" && <AdminView />}
           {route.name === "tasks" && <TaskCenterView dramaId={activeDramaId || undefined} />}
           {route.name === "assets" && <AssetLibraryView dramaId={activeDramaId} onDramaChange={activateDrama} />}
           {route.name === "asset" && (
