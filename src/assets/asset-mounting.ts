@@ -11,6 +11,7 @@ import { assertSceneBindingApproval, type SceneBindingApproval } from "./scene-a
 import { readAssetContinuity, resolveRegisteredEntityName, unresolvedPossibleRoleAlias } from "./continuity-contract.ts";
 import { recordAssetCoverageBasis } from "./asset-coverage-basis.ts";
 import { isShotAssetRefExcluded, listShotAssetRefExclusions } from "./asset-ref-exclusions.ts";
+import { hasVisibleCharacterMention } from "./character-mentions.ts";
 
 /**
  * 从分镜内容推导需要哪些资产，并挂载到分镜上。
@@ -660,6 +661,9 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
   }
   const currentLibrary = listAssetItems({ dramaId: episode.dramaId });
   const normalize = (value: string) => value.replace(/\s+/g, "").trim();
+  // 重规划/资产发现只挂“可见动作里出场”的角色引用：台词、梗概、旁白里提到但不入画的人物
+  // 不建立可见角色引用，避免关键帧阶段被 KEYFRAME_UNDECLARED_NEW_CAST 拦下。
+  filterInvisibleCharacterMounts(plan, normalize);
   for (const shotPlan of plan.shots) for (const entity of shotPlan.entities) {
     const canonical = resolveRegisteredEntityName(currentLibrary, entity.kind, entity.name) ?? entity.name;
     const itemType = entity.itemType ?? ITEM_TYPE_BY_KIND[entity.kind];
@@ -792,4 +796,37 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
   if (plan.coverageScope !== "delta" && !skipped.length)
     for (const shot of plan.shots) recordAssetCoverageBasis(shot.shotId, "mounting-plan");
   return { createdItems: createdByKey.size, addedRefs, createdUids, skipped };
+}
+/** 可见动作文字：First / Last / 动作节拍 / 分格描述，与生图接口 KEYFRAME_UNDECLARED_NEW_CAST 校验同口径。 */
+function shotVisibleText(shotId: string): string {
+  const shot = getShot(shotId);
+  if (!shot) return "";
+  let spec: Record<string, unknown> = {};
+  try { spec = JSON.parse(shot.specJson || "{}"); } catch { /* legacy narrative */ }
+  const beats = Array.isArray(spec.beats) ? spec.beats : [];
+  const panels = Array.isArray(shot.keyframePanels) ? shot.keyframePanels : [];
+  return [
+    spec.firstFrame,
+    spec.lastFrame,
+    ...beats.map((beat) => (beat && typeof beat === "object" ? (beat as { action?: unknown }).action : undefined)),
+    ...panels.map((panel) => (panel && typeof panel === "object" ? (panel as { description?: unknown }).description : panel)),
+  ].filter((value): value is string => typeof value === "string" && Boolean(value.trim())).join("\n");
+}
+
+/** 只挂可见角色：台词/梗概/旁白里提到但不入画的人物不建立可见引用，也不为其新建资产草稿。 */
+function filterInvisibleCharacterMounts(plan: EpisodeMountPlan, normalize: (value: string) => string): void {
+  const boundItemIds = new Set(plan.sceneBindingApproval?.bindings.flatMap((binding) => binding.itemIds) ?? []);
+  const visibleByShot = new Map(plan.shots.map((shotPlan) => [shotPlan.shotId, shotVisibleText(shotPlan.shotId)]));
+  for (const shotPlan of plan.shots) {
+    const text = visibleByShot.get(shotPlan.shotId) ?? "";
+    if (!text) continue; // 旧数据没有可见文字时无从判断，保持原方案
+    shotPlan.entities = shotPlan.entities.filter((entity) => entity.kind !== "character"
+      || Boolean(entity.matchedItemId && boundItemIds.has(entity.matchedItemId))
+      || hasVisibleCharacterMention(entity.name, text));
+  }
+  const usedCharacterKeys = new Set(plan.shots.flatMap((shotPlan) => shotPlan.entities
+    .filter((entity) => entity.kind === "character")
+    .map((entity) => `${entity.kind}:${normalize(entity.name)}:${entity.itemType ?? ITEM_TYPE_BY_KIND[entity.kind]}`)));
+  plan.newEntities = plan.newEntities.filter((entity) => entity.kind !== "character"
+    || usedCharacterKeys.has(`${entity.kind}:${normalize(entity.name)}:${entity.itemType}`));
 }
