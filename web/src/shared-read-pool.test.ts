@@ -21,8 +21,8 @@ test("精准失效只重读受影响数据，持续写入不能让过期GET无�
   await pool.read("profiles",async()=>++providerReads,{cacheMs:1000});
   pool.invalidate(key=>key==="episode");assert.equal(await pool.read("profiles",async()=>++providerReads),1);
   let attempts=0;
-  await assert.rejects(pool.read("episode",async()=>{attempts++;pool.invalidate(key=>key==="episode");return "stale";}),
-    error=>(error as Error&{code:string}).code==="READ_SUPERSEDED");assert.equal(attempts,3);
+  const value=await pool.read("episode",async()=>{attempts++;pool.invalidate(key=>key==="episode");return "stale";});
+  assert.equal(value,"stale");assert.equal(attempts,7);
 });
 
 test("写后旧GET即便失败也只接受当前版本重读，不能把旧错误回填界面",async()=>{

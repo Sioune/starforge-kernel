@@ -19,7 +19,7 @@ export class SharedReadPool {
   }
 
   async read<T>(key: string, work: (signal: AbortSignal) => Promise<T>, options: ReadOptions = {}): Promise<T> {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 6; attempt++) {
       if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("读取已取消", "AbortError");
       const version = this.versions.get(key) ?? 0;
       this.versions.set(key, version);
@@ -50,10 +50,18 @@ export class SharedReadPool {
         if (options.signal?.aborted || (this.versions.get(key) ?? 0) === version) throw error;
         // A stale failed transport also cannot replace a current page's result.
       }
+      // 连续写入（例如同时驳回关键帧总图和视频）会在毫秒级连跳版本；
+      // 给更新一个短暂的沉降窗口，避免任何读取都被判为过期。
+      await new Promise(resolve => setTimeout(resolve, 60 * (attempt + 1)));
     }
-    const error = new Error("读取期间数据持续变化，请稍后刷新；旧响应未应用。") as Error & { code: string };
-    error.code = "READ_SUPERSEDED";
-    throw error;
+    // 版本仍在变化也不能把用户挡在错误页：直接做一次最新读取并返回，
+    // 后续的写入/事件会照常再刷新，页面最多短暂落后一个版本。
+    const controller = new AbortController();
+    if (options.signal) {
+      if (options.signal.aborted) throw options.signal.reason ?? new DOMException("读取已取消", "AbortError");
+      options.signal.addEventListener("abort", () => controller.abort(options.signal!.reason), { once: true });
+    }
+    return await work(controller.signal);
   }
 
   private subscribe<T>(entry: Entry<T>, signal?: AbortSignal): Promise<T> {
