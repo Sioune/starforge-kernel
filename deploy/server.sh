@@ -96,6 +96,20 @@ REMOTE
       echo "用法：deploy/server.sh upstream <执行机内核的根地址>（https://主机名，不带路径和结尾斜杠；退出码 64）" >&2
       exit 64
     fi
+    # 临时隧道（trycloudflare）每次重启都会换地址，且常常存活不到下一次登录；
+    # 2026-12-11 就曾把上游改成临时隧道，公网页面因此连到旧内核：没有登录框、/api/auth/* 全 404。
+    # 生产上游必须是固定的反向隧道地址；确实要用临时隧道时才显式放行。
+    case "$url" in
+      *.trycloudflare.com*)
+        if [ "${STARFORGE_ALLOW_EPHEMERAL_UPSTREAM:-0}" != "1" ]; then
+          echo "✗ 拒绝把上游改成临时隧道地址：$url" >&2
+          echo "  临时隧道重启即失效，会让公网界面连到旧内核（登录框消失、接口 404）。" >&2
+          echo "  生产请用固定反向隧道：deploy/server.sh upstream http://172.18.0.1:18788" >&2
+          echo "  确实需要临时隧道时：STARFORGE_ALLOW_EPHEMERAL_UPSTREAM=1 deploy/server.sh upstream <地址>" >&2
+          exit 65
+        fi
+        ;;
+    esac
     "${SSH[@]}" "REMOTE_DIR=$REMOTE_DIR SAFE_URL=$url bash -s" <<'REMOTE'
 set -euo pipefail
 if [ "${REMOTE_DIR:0:1}" = "/" ]; then APP_PATH="$REMOTE_DIR"; else APP_PATH="$HOME/$REMOTE_DIR"; fi
