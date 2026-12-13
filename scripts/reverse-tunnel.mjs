@@ -113,6 +113,18 @@ saveState({ daemon: process.pid, tunnel: null });
 let tunnel = null;
 let stopping = false;
 
+/** 上一次隧道异常断开时，服务端的 sshd 可能仍占着远端端口，新隧道会一直报
+ * remote port forwarding failed。用第二条 SSH 清掉那个残留监听者再重试。 */
+function cleanupStaleForward() {
+  const result = spawnSync(SSH, [
+    "-i", KEY, "-o", "BatchMode=yes", "-o", `UserKnownHostsFile=${KNOWN_HOSTS}`,
+    "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10",
+    `${USER}@${HOST}`,
+    `for p in $(ss -ltnp 2>/dev/null | grep '${BIND}' | grep -o 'pid=[0-9]*' | cut -d= -f2); do kill $p 2>/dev/null || true; done; true`,
+  ], { encoding: "utf8", windowsHide: true, timeout: 20_000 });
+  log(`清理远端残留转发：${String(result.stdout ?? "").trim().slice(0, 200) || "完成"}`);
+}
+
 function startTunnel() {
   if (stopping) return;
   if (!kernelHealthy()) log("本机内核暂不可用，仍然建立映射（内核恢复后自动可用）");
@@ -139,6 +151,9 @@ function startTunnel() {
     if (stopping) return;
     saveState({ tunnel: null });
     log(`隧道进程退出（退出码 ${code ?? "unknown"}）：${output.trim().split("\n").slice(-2).join(" | ")}；${RETRY_MS / 1000}s 后重连`);
+    if (/remote port forwarding failed/iu.test(output)) {
+      try { cleanupStaleForward(); } catch (error) { log(`清理远端残留转发失败：${error.message}`); }
+    }
     setTimeout(startTunnel, RETRY_MS);
   });
   saveState({ tunnel: tunnel.pid });
