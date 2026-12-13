@@ -893,6 +893,24 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
       setRejectReason("");
       reload();
     } catch (e) {
+      // 回执丢失但写入可能已经生效：重读该镜核对一次，已生效就按成功收尾，
+      // 不再用“结果尚未确认”把用户挡在错误页（刷新后驳回记录确实在）。
+      if ((e as { code?: string }).code === "WRITE_RESULT_UNKNOWN") {
+        try {
+          const fresh = await api.shot(shotId);
+          const applied = fresh.rejections.some((rejection) => !rejection.resolved
+            && rejection.assetId === rejectingAsset.id && rejection.reason === rejectReason.trim());
+          if (applied) {
+            const target = rejectingAsset.kind === "video" ? "video" : "keyframe";
+            (target === "video" ? setVideoWriteNote : setKeyframeWriteNote)("驳回已生效（回执丢失，已按最新数据核对）");
+            window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+            setRejectingAsset(null);
+            setRejectReason("");
+            reload();
+            return;
+          }
+        } catch { /* 核对失败时保留原始错误 */ }
+      }
       setRejectError(e instanceof Error ? e.message : String(e));
     } finally {
       setRejectBusy(false);
