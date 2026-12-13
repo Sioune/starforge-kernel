@@ -895,6 +895,30 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     } catch (e) {
       // 回执丢失但写入可能已经生效：重读该镜核对一次，已生效就按成功收尾，
       // 不再用“结果尚未确认”把用户挡在错误页（刷新后驳回记录确实在）。
+      // 未知回执先做一次幂等重试（服务端对相同资产+理由复用已有驳回），
+      // 仍失败再按最新数据核对是否已生效。
+      if ((e as { code?: string }).code === "WRITE_RESULT_UNKNOWN") {
+        try {
+          const retried = await api.rejectShotAsset(shotId, rejectingAsset.id, rejectReason.trim(),
+            (rejectingAsset.kind === "video" && videoRepairScope === "motion" ? videoPromptProfileId : keyframePromptProfileId) || undefined,
+            rejectingAsset.kind === "video" ? videoRepairScope : undefined);
+          const target = rejectingAsset.kind === "video" ? "video" : "keyframe";
+          if (retried.remediation && "job" in retried.remediation) {
+            setCodexPromptJob({ id: retried.remediation.job.id, target: retried.remediation.target ?? target, draftRead: reads[target] });
+            setActiveReviewTarget(target);
+            (target === "video" ? setVideoWriteNote : setKeyframeWriteNote)(target === "video"
+              ? "驳回已记录：保留关键帧，只重写视频动态提示词。"
+              : "驳回已记录：修复关键帧提示词并进行独立审计。");
+          } else {
+            (target === "video" ? setVideoWriteNote : setKeyframeWriteNote)("驳回已生效（回执丢失，已重试核对）");
+          }
+          window.dispatchEvent(new Event("starforge:shot-nav-changed"));
+          setRejectingAsset(null);
+          setRejectReason("");
+          reload();
+          return;
+        } catch { /* 重试也失败：继续按最新数据核对 */ }
+      }
       if ((e as { code?: string }).code === "WRITE_RESULT_UNKNOWN") {
         try {
           const fresh = await api.shot(shotId);

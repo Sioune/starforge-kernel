@@ -2826,6 +2826,10 @@ api.post("/shots/:id/assets/:assetId/reject", async (c) => {
   if (body.repairScope !== undefined && !validVideoRepairScope(body.repairScope)) {
     return fail(c as never, 400, "INVALID_REPAIR_SCOPE", "修复类型只能为 motion/reference/story/technical");
   }
+  // 同一资产 + 同一理由的重复提交复用已有驳回：网络重试和双击都不会写出两条记录。
+  const prior = listRejections("shot", shot.id).find((rejection) => !rejection.resolved
+    && rejection.assetId === asset.id && rejection.reason === (body.reason ?? ""));
+  if (prior) return c.json({ ok: true, rejection: prior, remediation: null, alreadyApplied: true }, 200);
   const result = addRejection({ targetType: "shot", targetId: shot.id, assetId: asset.id, reason: body.reason ?? "" });
   if (!result.ok) return fail(c as never, 400, "REASON_REQUIRED", result.error);
   const scope: VideoRepairScope = validVideoRepairScope(body.repairScope) ? body.repairScope : "motion";
