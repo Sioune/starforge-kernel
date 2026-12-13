@@ -184,7 +184,8 @@ else
       bad=1
     fi
     # 令牌与执行机的一致
-    code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$upstream/api/dramas" || true)
+    # 登录启用后 /api/dramas 需要用户会话，带传输令牌也会 401；令牌一致性用登录白的 /api/auth/status 验证
+    code=$(curl -s -m 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" "$upstream/api/auth/status" || true)
     if [ "$code" = "200" ]; then
       echo "   ✓ 令牌与执行机一致"
     else
