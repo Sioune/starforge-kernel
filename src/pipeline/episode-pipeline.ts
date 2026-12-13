@@ -8154,8 +8154,8 @@ function pipelineFailureView(row: PipelineRow): PipelineRow {
  */
 export function repairZombieShotPipelines(): number {
   const now = Date.now();
-  const rows = all<{ id: string; active_job_id: string | null; message: string; updated_at: string }>(
-    "SELECT id, active_job_id, message, updated_at FROM episode_shot_pipelines WHERE status='running'");
+  const rows = all<{ id: string; active_job_id: string | null; message: string; updated_at: string; state_json: string | null }>(
+    "SELECT id, active_job_id, message, updated_at, state_json FROM episode_shot_pipelines WHERE status='running'");
   let repaired = 0;
   for (const row of rows) {
     if (row.active_job_id) {
@@ -8172,6 +8172,23 @@ export function repairZombieShotPipelines(): number {
     }
     // 没有活动任务却一直 running：等待前镜是合法状态，其余超过 45 分钟就是僵尸。
     if (/^等待前镜/u.test(String(row.message ?? ""))) continue;
+    // 已经有明确的“需要人工”卡点却没有任务在跑：立即收敛为 attention，
+    // 不要让界面继续显示“运行中”，否则自动化会静默停在这里。
+    const state = fromJson<{ activeRecoveryKey?: string; recoveryIssues?: Record<string, { status?: string; message?: string; code?: string }> }>(row.state_json ?? "", {});
+    const issues = state.recoveryIssues ?? {};
+    const pendingKey = state.activeRecoveryKey && issues[state.activeRecoveryKey]?.status === "needs_decision"
+      ? state.activeRecoveryKey
+      : Object.keys(issues).find((key) => issues[key]?.status === "needs_decision");
+    const pending = pendingKey ? issues[pendingKey] : undefined;
+    if (pending) {
+      const changed = run(
+        "UPDATE episode_shot_pipelines SET status='attention', message=?, error_json=COALESCE(error_json, ?), updated_at=? WHERE id=? AND status='running' AND active_job_id IS NULL",
+        String(pending.message ?? "检查点等待人工处理"),
+        toJson({ code: pending.code ?? "NEEDS_DECISION", message: String(pending.message ?? "") }),
+        nowIso(), row.id);
+      repaired += Number(changed.changes ?? 0);
+      continue;
+    }
     if (now - Date.parse(row.updated_at) < 45 * 60_000) continue;
     const changed = run(
       "UPDATE episode_shot_pipelines SET status='attention', message=?, error_json=COALESCE(error_json, ?), updated_at=? WHERE id=? AND status='running' AND active_job_id IS NULL",
