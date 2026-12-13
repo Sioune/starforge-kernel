@@ -62,9 +62,15 @@ export function codexRunError(error: unknown, timedOut: boolean) {
     code: "CODEX_INVALID_OUTPUT_SCHEMA", retryable: false,
     message: `Codex 输出格式定义无效（程序配置错误），重复执行不会修复；请修正 schema 后再续跑：${message}`,
   };
-  if (!timedOut && ["AUTHENTICATION", "QUOTA"].includes(codexTextDiagnostic(error))) return {
+  // 账号/凭据被拒绝：需要人工检查登录与账号，自动重试只会重复失败。
+  if (!timedOut && codexTextDiagnostic(error) === "AUTHENTICATION") return {
     code: "CODEX_RUN_FAILED", retryable: false,
-    message: `Codex 当前账号或额度明确拒绝本次请求；保留原任务，不自动重复执行：${message}`,
+    message: `Codex 登录或账号凭据被拒绝，需要人工检查账号；保留原任务，不自动重复执行：${message}`,
+  };
+  // 额度用尽：技术性限额，恢复后应自动接续，不应把整条自动化按成需要人工。
+  if (!timedOut && codexTextDiagnostic(error) === "QUOTA") return {
+    code: "CODEX_RUN_FAILED", retryable: true,
+    message: `Codex 本次额度已用尽；保留原任务，将按退避自动重试（额度恢复后自动继续，无需人工）：${message}`,
   };
   if (!timedOut && codexTextDiagnostic(error) === "HTTP_429") return {
     code: "CODEX_RUN_FAILED", retryable: true,
