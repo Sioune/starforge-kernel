@@ -13,7 +13,7 @@ import { captureMediaQueueOwner, reconcileMediaQueueOwners, settleMediaQueueCont
 import { hasAssemblyQcReport } from "../shared/assembly-qc.ts";
 import { assemblyRenderInputVersion, assemblyRenderInputCurrent } from "./render-input-version.ts";
 import { assertAssemblyStreamCoverage } from "./render-coverage.ts";
-import { assemblyDeliveryMode, episodeUsesSampleVideo } from "./upscale-state.ts";
+import { assemblyDeliveryMode, episodeUsesSampleVideo, invalidateUpscaleUpload } from "./upscale-state.ts";
 import { concatFileEntry, losslessVideoArgs, sourcePreservingCanvas, sourcePreservingPixelFormat } from "./video-quality.ts";
 import { resizeAssemblyCanvas } from "./subtitle-layout.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
@@ -344,6 +344,12 @@ export async function createAssemblyFromEpisode(episodeId: string) {
   if (!episode) return { ok: false as const, error: "剧集不存在" };
   const existing = get<AssemblyRow>("SELECT * FROM assemblies WHERE episode_id=?", episodeId);
   if (existing) {
+    // 重新总装必须先从每个分镜的最新优选视频刷新剪辑；内容变化后旧的 720P 回传正片
+    // 不再对应当前剪辑，撤销其权威性，让流水线按最新内容重新出片。
+    const beforeEdl = existing.edl_json;
+    await resyncAssembly(existing.id);
+    const afterEdl = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", existing.id)?.edl_json;
+    if (afterEdl && afterEdl !== beforeEdl) invalidateUpscaleUpload(existing.id);
     if (episodeUsesSampleVideo(episodeId)
       && !get("SELECT id FROM assembly_renders WHERE assembly_id=? AND status IN ('queued','running','succeeded') LIMIT 1", existing.id)
       && !get("SELECT id FROM assembly_subtitle_tracks WHERE assembly_id=? AND status IN ('queued','running','succeeded','paused','cancelled') LIMIT 1", existing.id)) {

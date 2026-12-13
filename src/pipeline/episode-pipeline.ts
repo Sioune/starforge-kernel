@@ -128,7 +128,7 @@ import {
 } from "../assembly/recap.ts";
 import { assemblyBgmInfo } from "../assembly/feature-bgm.ts";
 import { assemblyUpscaleInfo, assemblyFormalDeliveryReady } from "../assembly/upscale.ts";
-import { acceptedUpscaleUpload } from "../assembly/upscale-state.ts";
+import {acceptedUpscaleUpload, invalidateUpscaleUpload } from "../assembly/upscale-state.ts";
 import { ensureSampleAssemblyDeliveryRoute } from "../assembly/upscale-state.ts";
 import { assemblyDeliveryMode } from "../assembly/upscale-state.ts";
 import {
@@ -6929,6 +6929,8 @@ export function startAssemblyAutomation(
   }
   const current = rowForEpisode(episodeId);
   if (current?.status === "running") throw new PipelineApiError("PIPELINE_ALREADY_RUNNING", "当前仍有自动化在运行，请先暂停或等待完成");
+  // 明确重新总装：旧的 720P 回传正片对应的是上一版剪辑，必须先撤销，按最新分镜重新出片。
+  if (existingAssembly) invalidateUpscaleUpload(existingAssembly.id);
   const cancelUnstarted = current ? guardCheckpointReplacement(current, "切换到新的总装运行") : () => {};
   const activeDelivery = get<{ kind: string }>(
     `SELECT kind FROM (

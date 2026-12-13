@@ -76,6 +76,16 @@ export function acceptedUpscaleUpload(id: string): UpscaleReceipt | undefined {
   return feature && upload?.featureId === feature.id && receiptFileCurrent(upload) ? upload : undefined;
 }
 
+/** 重新自动总装会刷新分镜内容：旧的 720P 回传正片不再对应当前剪辑。
+ * 保留文件便于追溯，但撤销其权威性，让流水线按最新内容重新出片并重新等待超分回传。 */
+export function invalidateUpscaleUpload(id: string): boolean {
+  if (assemblyDeliveryMode(id) !== "upscale" && !readUpscaleState(id).upload) return false;
+  const state = readUpscaleState(id);
+  writeUpscaleState(id, { ...state, upload: undefined, uploadFeature: undefined });
+  run("UPDATE assemblies SET delivery_mode='direct', updated_at=? WHERE id=?", nowIso(), id);
+  return true;
+}
+
 export function upscaleUploadFeature(id: string): FeatureReceipt | undefined {
   const state = readUpscaleState(id), feature = state.uploadFeature ?? state.feature;
   return feature?.id === state.upload?.featureId ? feature : undefined;
