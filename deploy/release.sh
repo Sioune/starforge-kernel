@@ -251,7 +251,8 @@ fi
 BASENAME=$(basename "$BUNDLE")
 
 echo "== 6/8 上传（$(du -h "$BUNDLE" | cut -f1) → $REMOTE） =="
-scp -q -i "$SSH_KEY" "$BUNDLE" "$REMOTE:"
+# 部分服务器的 SFTP 子系统受限或极慢，scp 会卡住；用同一条 SSH 通道直接串流上传
+"${SSH[@]}" "cat > ~/$BASENAME" < "$BUNDLE"
 
 echo "== 7/8 服务器：解包 → 构建启动 → 自检 → 门禁安装 → 就绪等待 → 冒烟 =="
 "${SSH[@]}" \
