@@ -2773,6 +2773,31 @@ function usableSelectedAsset(shotId: string, kind: "image" | "video") {
   return asset && asset.path && existsSync(asset.path) ? asset : undefined;
 }
 
+/** 自动总装前先把每个分镜的最新视频结果采集为优选：有在途视频任务就先等它结束，
+ * 最新已产出且未被驳回的视频自动设为优选，避免总装使用上一版旧片。 */
+function collectLatestShotVideosForAssembly(shots: Shot[]): { pending: Shot[]; collected: number; ready: boolean } {
+  const pending: Shot[] = [];
+  let collected = 0;
+  let ready = true;
+  for (const shot of shots) {
+    const active = get<{ id: string }>(
+      "SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' AND status IN ('queued','running') ORDER BY created_at DESC, rowid DESC LIMIT 1",
+      shot.id);
+    if (active) { pending.push(shot); ready = false; continue; }
+    const latest = get<{ id: string }>(
+      `SELECT a.id FROM assets a WHERE a.shot_id=? AND a.kind='video'
+         AND NOT EXISTS (SELECT 1 FROM asset_rejections r WHERE r.target_id=a.shot_id AND r.asset_id=a.id AND r.resolved=0)
+       ORDER BY a.created_at DESC, a.rowid DESC LIMIT 1`, shot.id);
+    if (!latest) { ready = false; continue; }
+    if (dependencyRepairForShot(shot.id)?.sourceVideoId === latest.id) { ready = false; continue; }
+    const current = selectedAssets(shot.id, "video");
+    if (current?.id === latest.id) continue;
+    if (!selectAsset(shot.id, latest.id)) { ready = false; continue; }
+    collected += 1;
+  }
+  return { pending, collected, ready };
+}
+
 function usableKeyframeCandidate(state: PipelineState, shotId: string) {
   const assetId = state.keyframeCandidates?.[shotId];
   const asset = assetId ? getAsset(assetId) : undefined;
@@ -4631,7 +4656,18 @@ function resolvedAssetPreparationState(row:PipelineRow,state:PipelineState,itemI
 async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
   const pendingShots = pipelineShots(row).filter((shot) => !usableSelectedAsset(shot.id, "video"));
   if (pendingShots.length === 0) {
-    advance(row, "create-assembly", "现有优选视频已经覆盖全镜；跳过上游补全，继续安全自动总装");
+    const readiness = collectLatestShotVideosForAssembly(pipelineShots(row));
+    if (readiness.pending.length > 0) {
+      updatePipeline(row, { message: `等待 ${readiness.pending.length} 个分镜的最新视频结果后再总装：${readiness.pending.slice(0, 6).map((candidate) => candidate.code).join("、")}` });
+      return;
+    }
+    if (!readiness.ready) {
+      updatePipeline(row, { message: "最新视频结果尚未全部采集完成，暂不进入总装" });
+      return;
+    }
+    advance(row, "create-assembly", readiness.collected > 0
+      ? `已先采集 ${readiness.collected} 个分镜的最新视频；现有优选视频已经覆盖全镜，继续安全自动总装`
+      : "现有优选视频已经覆盖全镜；跳过上游补全，继续安全自动总装");
     return;
   }
   let state = pipelineState(row);
@@ -5550,7 +5586,18 @@ async function tickGenerationStage(
         advance(row, "write-video-prompts", "全镜关键帧已生成并优选；开始编写视频提示词");
       }
     } else {
-      advance(row, "create-assembly", `本集 ${shots.length} 个分镜均已有优选视频；开始安全自动总装`);
+      const readiness = collectLatestShotVideosForAssembly(shots);
+      if (readiness.pending.length > 0) {
+        updatePipeline(row, { message: `等待 ${readiness.pending.length} 个分镜的最新视频结果后再总装：${readiness.pending.slice(0, 6).map((candidate) => candidate.code).join("、")}` });
+        return;
+      }
+      if (!readiness.ready) {
+        updatePipeline(row, { message: "最新视频结果尚未全部采集完成，暂不进入总装" });
+        return;
+      }
+      advance(row, "create-assembly", readiness.collected > 0
+        ? `已先采集 ${readiness.collected} 个分镜的最新视频；本集 ${shots.length} 个分镜均已有优选视频，开始安全自动总装`
+        : `本集 ${shots.length} 个分镜均已有优选视频；开始安全自动总装`);
     }
     return;
   }
@@ -6869,6 +6916,10 @@ export function startAssemblyAutomation(
   const existingAssembly = get<{ id: string }>("SELECT id FROM assemblies WHERE episode_id=?", episodeId);
   const required = assemblyRequiredShots(shots, "assembly", existingAssembly ? getAssembly(existingAssembly.id)?.excludedShotIds : []);
   if (!required.length) throw new PipelineApiError("ASSEMBLY_SHOTS_MISSING", "全部分镜已移出总装，不能交付空成片；请先恢复需要的片段");
+  const readiness = collectLatestShotVideosForAssembly(required);
+  if (readiness.pending.length > 0) throw new PipelineApiError("ASSEMBLY_VIDEOS_PENDING",
+    `还有 ${readiness.pending.length} 个分镜的视频在生成中（${readiness.pending.slice(0, 6).map((shot) => shot.code).join("、")}），请等待最新结果回收后再启动总装。`);
+  if (!readiness.ready) throw new PipelineApiError("ASSEMBLY_VIDEOS_PENDING", "最新视频结果尚未全部采集完成，请稍后再启动总装。");
   const missingVideos = required.filter((shot) => !usableSelectedAsset(shot.id, "video"));
   if (missingVideos.length > 0) {
     throw new PipelineApiError(

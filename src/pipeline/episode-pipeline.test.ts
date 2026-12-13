@@ -772,3 +772,37 @@ test('明确平台拒绝显示原拒绝原因，停止空回收且不新建付�
   assert.ok(stopped.error?.message.includes(error));assert.equal(get<{count:number}>("SELECT COUNT(*) AS count FROM jobs WHERE target_id=? AND capability='video'",shot.id)?.count,1);
   }
 });
+
+test("自动总装启动前先采集每个分镜的最新视频结果", () => {
+  const { drama, episode, shot } = fixture("总装前采集最新视频测试");
+  const olderPath = join(testDataDir, "assembly-collect-older.mp4");
+  writeFileSync(olderPath, "older");
+  const older = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path: olderPath, bytes: 5, durationMs: 10_000, sha256: "assembly-collect-older" });
+  selectAsset(shot.id, older.id);
+  const latestPath = join(testDataDir, "assembly-collect-latest.mp4");
+  writeFileSync(latestPath, "latest");
+  const latest = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path: latestPath, bytes: 6, durationMs: 11_000, sha256: "assembly-collect-latest" });
+  assert.equal(selectedAssets(shot.id, "video")?.id, older.id);
+
+  const pipeline = startAssemblyAutomation(episode.id);
+  assert.equal(pipeline?.stage, "create-assembly");
+  assert.equal(selectedAssets(shot.id, "video")?.id, latest.id);
+  run("UPDATE episode_pipelines SET status='paused' WHERE episode_id=?", episode.id);
+});
+
+test("自动总装等待在途视频结果，不先用旧片总装", () => {
+  const { drama, episode, shot } = fixture("总装等待在途视频测试");
+  const path = join(testDataDir, "assembly-pending-video.mp4");
+  writeFileSync(path, "video");
+  const older = createShotAsset({ dramaId: drama.id, shotId: shot.id, kind: "video", mime: "video/mp4",
+    path, bytes: 5, durationMs: 10_000, sha256: "assembly-pending-old" });
+  selectAsset(shot.id, older.id);
+  run(`INSERT INTO jobs (id,drama_id,capability,profile_id,profile_snapshot_json,target_type,target_id,input_json,status,created_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?)`, "job_assembly_pending_video", drama.id, "video", "video-jimeng-browser", "{}",
+    "shot", shot.id, "{}", "running", new Date().toISOString());
+
+  assert.throws(() => startAssemblyAutomation(episode.id), /在生成/);
+  run("UPDATE jobs SET status='succeeded' WHERE id='job_assembly_pending_video'");
+});
