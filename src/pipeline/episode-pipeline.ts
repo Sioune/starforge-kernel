@@ -292,7 +292,7 @@ type PipelineState = {
   directorApplied?: number;
   directorSkipped?: number;
   directorWarnings?: Array<{ shotCode: string; action: string; instruction: string; reason: string;
-    status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved" | "resolved";
+    status: "applied-risk" | "regenerating" | "regenerated" | "failed" | "unresolved" | "resolved" | "manual";
     originalAssetId?: string; newAssetId?: string; failureCode?: string; jobId?: string }>;
   directorRegeneration?: {
     tasks: Array<{ shotId: string; shotCode: string; instructions: string[]; originalAssetId: string; jobId?: string;
@@ -6193,6 +6193,11 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
       warnings.push({ ...item, status: "unresolved" });
       continue;
     }
+    // 人工听验/逐帧核对等建议不是视频重生成：留在待人工确认，不自动发起付费生成。
+    if (item.action !== "regenerate") {
+      warnings.push({ ...item, status: "manual", originalAssetId: original.id });
+      continue;
+    }
     const task = tasks.get(clip.shotId) ?? { shotId: clip.shotId, shotCode: item.shotCode,
       instructions: [], originalAssetId: original.id };
     task.instructions.push(item.instruction);
@@ -6206,9 +6211,11 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
       message: `AI 导演已应用 ${result.summary.applied.length} 项；${tasks.size} 镜无法直接剪辑，正在限次自动重生成，风险留待人工验收。` });
     return;
   }
-  if (warnings.some(item => item.status === "unresolved")) {
+  const manualPending = warnings.filter(item => item.status === "unresolved" || item.status === "manual");
+  if (manualPending.length) {
     updatePipeline(row, { state: nextState });
-    throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE", "导演要求补修的原镜或素材不存在；保留建议，不以总装终检冒充已修复", false);
+    throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE",
+      `导演建议中有 ${manualPending.length} 项需人工核对或补素材（${manualPending.map(item => item.shotCode).join("、")}）；确认后继续，不自动发起付费生成。`, false);
   }
   advance(
     row,
@@ -6220,7 +6227,7 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
 
 function assertDirectorRepairsComplete(state: PipelineState): void {
   const unresolved = state.directorWarnings?.filter(item =>
-    ["failed", "unresolved", "regenerating"].includes(item.status)) ?? [];
+    ["failed", "unresolved", "regenerating", "manual"].includes(item.status)) ?? [];
   if (unresolved.length || state.directorRegeneration) throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE",
     "导演必需返工尚未完成；原建议、素材和检查点保留，不能用结构或文件终检替代内容修复。", false);
 }
@@ -7747,7 +7754,7 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
   if (completedRepairs) {
     updatePipeline(row, { status: "running", stage: "director-review", activeJobId: null, error: null, finishedAt: null,
       state: { ...originalState, directorRegeneration: completedRepairs, directorWarnings: originalState.directorWarnings?.map(item =>
-        completedRepairs.tasks.some(task => task.shotCode === item.shotCode) && ["failed", "unresolved"].includes(item.status)
+        completedRepairs.tasks.some(task => task.shotCode === item.shotCode) && ["failed", "unresolved", "manual"].includes(item.status)
           ? { ...item, status: "regenerating", failureCode: undefined } : item) },
       message: "已接回原导演返工的过期质检检查点；保留原运行和剪辑，先重审原图再继续，不重复提交历史任务" });
     run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?", toJson(nextConfig), row.id, row.run_id);
@@ -8110,7 +8117,7 @@ export function reconcileDirectorRepairAttention(): number {
         reason: `${item.reason}；已换新片（${current.id}），自动对账完成` };
     });
     if (!changed) continue;
-    const remaining = updated.filter(item => ["failed", "unresolved", "regenerating"].includes(item.status));
+    const remaining = updated.filter(item => ["failed", "unresolved", "regenerating", "manual"].includes(item.status));
     if (remaining.length || state.directorRegeneration) {
       run("UPDATE episode_pipelines SET state_json=?, updated_at=? WHERE id=? AND run_id=? AND status='attention'",
         toJson({ ...state, directorWarnings: updated }), nowIso(), row.id, row.run_id);
@@ -8141,9 +8148,9 @@ export function resolveDirectorWarnings(episodeId: string, shotCodes: string[], 
   const known = new Set(warnings.map(item => item.shotCode.toUpperCase()));
   for (const code of wanted) if (!known.has(code))
     throw new PipelineApiError("DIRECTOR_REPAIR_TARGET_UNKNOWN", `分镜 ${code} 不在返工清单里`, false);
-  const updated = warnings.map(item => wanted.has(item.shotCode.toUpperCase()) && ["failed", "unresolved"].includes(item.status)
+  const updated = warnings.map(item => wanted.has(item.shotCode.toUpperCase()) && ["failed", "unresolved", "manual"].includes(item.status)
     ? { ...item, status: "resolved" as const, reason: `${item.reason}；人工确认已处理` } : item);
-  const remaining = updated.filter(item => ["failed", "unresolved", "regenerating"].includes(item.status));
+  const remaining = updated.filter(item => ["failed", "unresolved", "regenerating", "manual"].includes(item.status));
   if (remaining.length) throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE",
     `还有 ${remaining.length} 项导演返工未完成（${remaining.map(item => item.shotCode).join("、")}）`, false);
   advance(row, "assembly-qc", "导演返工已人工确认完成，继续总装 QC",

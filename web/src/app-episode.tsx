@@ -898,7 +898,15 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
             <span>自动化不会因此暂停。请在成片验收时对照原视频，特别核对对白、节奏、剧情因果和重生成镜头；未成功的项目明确保留原片，不会伪称已执行。</span>
             {pipeline.directorWarnings.map((item, index) => <div key={`${item.shotCode}-${item.action}-${index}`} className="pipeline-resume-audit">
               <b>{item.shotCode} · {item.instruction}</b>
-              <span>{item.status === "applied-risk" ? "已自动修改 · 待人工验收" : item.status === "regenerating" ? "正在自动重生成" : item.status === "regenerated" ? "已重生成并替换 · 待人工验收" : item.status === "failed" ? "自动执行失败 · 保留原片" : "无法定位执行目标"}：{item.reason}</span>
+              <span>{item.status === "applied-risk" ? "已自动修改 · 待人工验收" : item.status === "regenerating" ? "正在自动重生成" : item.status === "regenerated" ? "已重生成并替换 · 待人工验收" : item.status === "manual" ? "需人工核对 · 确认后继续" : item.status === "failed" ? "自动执行失败 · 保留原片" : "无法定位执行目标"}：{item.reason}</span>
+  {(item.status === "manual" || item.status === "failed" || item.status === "unresolved") && <button className="ghost" disabled={busy !== ""}
+    onClick={() => {
+      setBusy(`director-warning-${item.shotCode}`); setError("");
+      void api.resolveDirectorWarnings(episodeId, [item.shotCode])
+        .then(() => pipelineResult.reload())
+        .catch((err) => setError(err instanceof Error ? err.message : String(err)))
+        .finally(() => setBusy(""));
+    }}>确认已处理</button>}
               {item.originalAssetId && <details><summary>对比原片{item.newAssetId ? "与新片" : ""}</summary>
                 <div className="row">
                   <div><span>原优选视频</span><video controls preload="none" style={{ maxWidth: 280, display: "block" }} src={mediaUrl(`/api/assets/${item.originalAssetId}/file`)} /></div>

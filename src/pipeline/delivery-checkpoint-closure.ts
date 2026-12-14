@@ -44,7 +44,7 @@ function closeDeliveredChildren(pipelineId: string, isExecuting: (id: string) =>
   const state = fromJson<State>(parent.state_json, {}), qc = state.deliveryQc;
   if (state.completionTarget !== "subtitled-final" || !qc?.checkedAt || !Number.isFinite(Date.parse(qc.checkedAt))
     || qc.masterReady !== true || qc.subtitleReady !== true || qc.subtitleStale !== false
-    || state.directorRegeneration || state.directorWarnings?.some(item => ["failed", "unresolved", "regenerating"].includes(item.status))
+    || state.directorRegeneration || state.directorWarnings?.some(item => ["failed", "unresolved", "regenerating", "manual"].includes(item.status))
     || !state.assemblyId || !state.masterRenderId || !state.subtitleTrackId) return [];
   const assembly = getAssembly(state.assemblyId), master = getAssemblyRender(state.masterRenderId);
   if (!assemblyFormalDeliveryReady(state.assemblyId)) return [];
