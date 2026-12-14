@@ -76,6 +76,7 @@ export async function startFreshTaskConversation(page, task, { isCurrent = async
   const createCount = await create.count();
   if (createCount !== 1) throw new Error(`JIMENG_CREATE_ENTRY_UNCERTAIN: 创作按钮匹配 ${createCount} 个，未唯一定位截图确认的创作入口`);
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
+  const beforeCreateWorkspace = new URL(page.url()).searchParams.get('workspace') || '';
   await clickThroughModal(page, create.first(), { timeoutMs: 8000, label: "创作" });
   await page.locator("[contenteditable='true']:visible").last().waitFor({ state: 'visible', timeout: 20000 });
   // Blank creation pages may not materialize a sidebar conversation until the
@@ -85,6 +86,12 @@ export async function startFreshTaskConversation(page, task, { isCurrent = async
   await page.waitForFunction(currentRenderedRecordKeys, true, { timeout: freshnessTimeout }).catch(() => {
       throw new Error('JIMENG_CREATE_NOT_FRESH: 创作入口仍展示历史生成记录');
     });
+  // 2026-12-13 事故：E46SH005 的“新对话”没有产生新工作区，提交进了 E48SH003 尚未回收的同一 workspace，覆盖了上一任务的结果记录。
+  // 新建后若仍带着与进入前完全相同的工作区地址，就拒绝继续准备/提交。
+  const afterCreateWorkspace = new URL(page.url()).searchParams.get('workspace') || '';
+  if (beforeCreateWorkspace && afterCreateWorkspace === beforeCreateWorkspace) {
+    throw new Error('JIMENG_CREATE_REUSED_WORKSPACE: 创作入口没有产生新的会话工作区，仍停留在上一任务的工作区地址，拒绝继续');
+  }
   if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
   return { version: 1, jobId: task.id, beforeNames, createdAt: new Date().toISOString(), desiredName, reused: false };
 }
