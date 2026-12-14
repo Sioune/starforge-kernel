@@ -73,6 +73,18 @@ export function videoFeedbackContext(shot: Shot): string {
   ].join("\n");
 }
 
+/** 本镜内容输入：已确认分镜、优选参考图、关键帧与有效视频驳回。
+ * 全局制作规范/画幅变化不改变这些输入，不应让已核验的视频提示词失效。 */
+export function videoContentSignature(shot: Shot, model = "", manifest = ""): string {
+  const plan = planShotReferences(shot.id, "video");
+  return hash({ version: VIDEO_PROMPT_VERSION, story: videoStory(shot), model, manifest,
+    references: plan.references.map((ref) => ({ role: ref.role, uid: ref.uid, title: ref.title, path: ref.path, url: ref.url,
+      sha256: ref.path ? get<{ sha256: string }>("SELECT sha256 FROM assets WHERE path=? ORDER BY created_at DESC LIMIT 1", ref.path)?.sha256 : undefined })),
+    keyframe: plan.keyframe ? { id: plan.keyframe.id, sha256: plan.keyframe.sha256 } : null,
+    feedback: activeVideoFeedback(shot).filter((item) => item.scope === "motion" && !item.outdated).map((item) => [item.id, item.reason, item.scope]),
+  });
+}
+
 /** Capture actual selected bytes and bounded roles, not keyframe prompt text or panel descriptions. */
 export function videoSourceSignature(shot: Shot, model = "", manifest = ""): string {
   const episode = getEpisode(shot.episodeId);
@@ -90,7 +102,7 @@ export function videoSourceSignature(shot: Shot, model = "", manifest = ""): str
 export function videoPromptStamp(shot: Shot, sourceSignature: string, model = "", manifest = ""): string {
   const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
   return JSON.stringify({ ...spec, videoPromptContract: { version: VIDEO_PROMPT_VERSION,
-    sourceSignature, model, manifest, writtenAt: new Date().toISOString() } });
+    sourceSignature, contentSignature: videoContentSignature(shot, model, manifest), model, manifest, writtenAt: new Date().toISOString() } });
 }
 
 export function videoPromptReadiness(shot: Shot): { ready: boolean; legacy: boolean; reason: string } {
@@ -98,7 +110,7 @@ export function videoPromptReadiness(shot: Shot): { ready: boolean; legacy: bool
   if (blockers.length) return { ready: false, legacy: false,
     reason: "视频驳回涉及参考图或剧情；请先修复并验收对应依据、标记问题已解决，不能只改视频动作后付费提交。" };
   const spec = fromJson<Record<string, unknown>>(shot.specJson, {});
-  const stamp = spec.videoPromptContract as { sourceSignature?: string; model?: string; manifest?: string } | undefined;
+  const stamp = spec.videoPromptContract as { sourceSignature?: string; contentSignature?: string; model?: string; manifest?: string } | undefined;
   // Existing prompts remain legacy, not silently rewritten. New prompts have strict revision checks.
   if (!stamp?.sourceSignature) {
     if (activeVideoFeedback(shot).some((item) => item.scope === "motion" && !item.outdated)) {
@@ -107,6 +119,11 @@ export function videoPromptReadiness(shot: Shot): { ready: boolean; legacy: bool
     return { ready: true, legacy: true, reason: "旧版提示词；下次重新写作将采用独立精简机制" };
   }
   if (stamp.sourceSignature !== videoSourceSignature(shot, stamp.model, stamp.manifest)) {
+    // 全局制作规范或画幅更新不改变本镜的剧情/参考图/关键帧输入；旧版标记没有
+    // contentSignature，保守地仍按失效处理，重新核验保存一次即可升级。
+    if (stamp.contentSignature && stamp.contentSignature === videoContentSignature(shot, stamp.model, stamp.manifest)) {
+      return { ready: true, legacy: false, reason: "全局制作规范或画幅已更新，但分镜剧情、参考图与关键帧未变；视频提示词继续有效" };
+    }
     return { ready: false, legacy: false, reason: "已确认分镜、优选参考图或有效视频驳回已变化，请重新核验并保存或重写视频提示词。仅生图提示词文字变化不会使视频提示词失效。" };
   }
   const review = (spec.autoReview as Record<string, { status?: string }> | undefined)?.video;

@@ -679,3 +679,21 @@ test("新运行代次不接回旧审核；无归属的人工审核不继承后�
   assert.equal(getShot(owned.shot.id)!.videoPrompt, "");
   assert.equal(get<{ n: number }>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", owned.shot.id)!.n, 2);
 });
+
+test("全局制作规范或画幅更新不让已核验的视频提示词失效，分镜内容变化仍然失效", () => {
+  const { drama, shot } = fixture("全局规范更新视频提示词测试");
+  const request = prepareShotPromptRequest(shot.id, "video");
+  assert.equal(request.ok, true);
+  if (!request.ok) return;
+  const opts = { videoSourceSignature: request.request.videoSourceSignature, videoReferenceManifest: request.request.videoReferenceManifest };
+  assert.equal(applyShotPromptResult(shot.id, "video", JSON.stringify({ prompt: output }), opts).ok, true);
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, true);
+  const contract = JSON.parse(get<{ production_contract_json: string }>(
+    "SELECT production_contract_json FROM dramas WHERE id=?", drama.id)!.production_contract_json);
+  updateDrama(drama.id, { productionContract: { ...contract, genre: "新制作规范" } });
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, true);
+  updateDrama(drama.id, { aspectRatio: "16:9" });
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, true);
+  updateShot(shot.id, { prompt: "剧情被改写，动作与对白都变化" });
+  assert.equal(videoPromptReadiness(getShot(shot.id)!).ready, false);
+});
