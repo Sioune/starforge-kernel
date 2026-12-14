@@ -285,7 +285,7 @@ const JIMENG_AUTOMATION_PROJECT = process.env.KERNEL_JIMENG_AUTOMATION_PROJECT
   ?? join(process.env.USERPROFILE ?? "C:\\Users\\赵元章", "Documents", "codex", "2026-09-14", "jimeng-browser-automation");
 const JIMENG_CODEX_TAKEOVER_MODEL = process.env.KERNEL_JIMENG_CODEX_TAKEOVER_MODEL
   ?? process.env.KERNEL_JIMENG_TAKEOVER_MODEL
-  ?? "gpt-5.6-sol";
+  ?? "gpt-6.3-astra";
 // 即梦确认同账号最多允许两个并发。这里硬限制为 1..2，环境变量不能突破上限。
 const JIMENG_WORKER_COUNT = Math.min(2, Math.max(1, Number(process.env.KERNEL_JIMENG_WORKER_COUNT ?? 2) || 2));
 const JIMENG_TAKEOVER_CDP_PORT = Number(process.env.KERNEL_JIMENG_CDP_PORT ?? 9222) || 9222;

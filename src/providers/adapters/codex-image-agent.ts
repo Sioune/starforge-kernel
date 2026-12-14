@@ -447,7 +447,7 @@ export const codexImageAgentAdapter: ProviderAdapter = {
     // 使用当前 Codex 桌面/CLI 登录态，不需要也不会保存 API Key。
     return [];
   },
-  modelSuggestions: ["gpt-5.6-sol", "gpt-6-astra", "gpt-5.6-terra"],
+  modelSuggestions: ["gpt-6.3-astra", "gpt-6-astra", "gpt-6.1-terra"],
   configFields: [
     { key: "model", label: "Codex 主智能体模型", placeholder: "留空则使用 Codex 默认模型" },
     { key: "codexExecutable", label: "Codex 图像 CLI 绝对路径", help: "仅填写已验证同账号、同模型生图的运行时；留空使用图像运行时环境配置，不继承文本组合。" },

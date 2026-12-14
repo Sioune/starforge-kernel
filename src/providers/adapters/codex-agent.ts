@@ -152,7 +152,7 @@ export const codexAgentAdapter: ProviderAdapter = {
     // Codex 使用当前桌面/CLI 登录态，不接收也不存储第三方 API 密钥。
     return [];
   },
-  modelSuggestions: ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-6-astra"],
+  modelSuggestions: ["gpt-6.3-astra", "gpt-6-astra", "gpt-6.1-terra"],
   configFields: [
     { key: "codexExecutable", label: "Codex CLI 绝对路径", help: "留空使用服务配置或 SDK 内置 CLI；仅更换已验证的运行时，不更换模型或供应商" },
     { key: "model", label: "Codex 模型", placeholder: "留空则使用 Codex 默认模型" },

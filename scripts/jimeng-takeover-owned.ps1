@@ -4,7 +4,7 @@ param(
   [string]$DeterministicScript = '',
   [Parameter(Mandatory = $true)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$JobId,
   [ValidateSet('Codex', 'DeepSeekCompatible')][string]$ControllerMode = 'Codex',
-  [string]$Model = 'gpt-5.6-sol',
+  [string]$Model = 'gpt-6.3-astra',
   [Parameter(Mandatory = $true)][string]$KernelApi,
   [int]$CdpPort = 9222,
   [ValidateSet('A', 'B')][string]$WorkerSlot = 'A',
