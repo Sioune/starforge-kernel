@@ -372,7 +372,7 @@ export function planEpisodeMountingFromOutput(
     if (possibleExisting) {
       return { ok: false, error: {
         code: "ALIAS_REVIEW_REQUIRED",
-        message: `分镜称呼「${name}」可能就是现有角色「${possibleExisting.entityName}」，但尚无正式别名绑定。请先在角色资产中登记别名，或把分镜改为明确身份，再重新分析；不会自动建立重复人物资产。`,
+        message: `分镜称呼「${name}」可能就是现有角色「${possibleExisting.entityName}」，但尚无正式别名绑定。请到「资产库 → 该角色条目 → 跨镜头身份与固定属性」登记别名，或填写「明确不是同一实体」；也可以把分镜改为明确身份，然后重新分析。系统不会自动建立重复人物资产。`,
       } };
     }
   }
@@ -381,7 +381,7 @@ export function planEpisodeMountingFromOutput(
       if (unresolvedPossibleRoleAlias(library, characterNames[i]!, characterNames[j]!)) {
         return { ok: false, error: {
           code: "ALIAS_REVIEW_REQUIRED",
-          message: `人物称呼「${characterNames[i]}」与「${characterNames[j]}」可能指同一人。请先在资产库明确主资产并登记别名，再重新分析；系统不会据此自动创建两个身份。`,
+          message: `人物称呼「${characterNames[i]}」与「${characterNames[j]}」可能指同一人。请到「资产库 → 角色条目 → 跨镜头身份与固定属性」明确主资产并登记别名或「明确不是同一实体」，然后重新分析；系统不会据此自动创建两个身份。`,
         } };
       }
     }
@@ -689,14 +689,14 @@ function applyEpisodeMountingAtomic(original: EpisodeMountPlan): {
   for (let i = 0; i < names.length; i += 1) {
     for (let j = i + 1; j < names.length; j += 1) {
       if (unresolvedPossibleRoleAlias(currentLibrary, names[i]!, names[j]!)) {
-        throw new Error(`人物「${names[i]}」和「${names[j]}」可能为同一人；请先登记别名并重跑资产分析。`);
+        throw new Error(`人物「${names[i]}」和「${names[j]}」可能为同一人；请到「资产库 → 角色条目 → 跨镜头身份与固定属性」登记别名或填写「明确不是同一实体」，然后重跑资产分析。`);
       }
     }
   }
   for (const name of names) {
     const possibleExisting = currentLibrary.find((item) => item.kind === "character"
       && unresolvedPossibleRoleAlias(currentLibrary, name, item.entityName));
-    if (possibleExisting) throw new Error(`「${name}」可能是现有角色「${possibleExisting.entityName}」。请先绑定别名并重新分析。`);
+    if (possibleExisting) throw new Error(`「${name}」可能是现有角色「${possibleExisting.entityName}」。请到「资产库 → 该角色条目 → 跨镜头身份与固定属性」绑定别名或填写「明确不是同一实体」，然后重新分析。`);
   }
 
   const norm = (s: string) => s.replace(/\s+/g, "").trim();
