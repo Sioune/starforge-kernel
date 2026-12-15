@@ -120,7 +120,7 @@ function cleanupStaleForward() {
     "-i", KEY, "-o", "BatchMode=yes", "-o", `UserKnownHostsFile=${KNOWN_HOSTS}`,
     "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10",
     `${USER}@${HOST}`,
-    `for p in $(ss -ltnp 2>/dev/null | grep '${BIND}' | grep -o 'pid=[0-9]*' | cut -d= -f2); do kill $p 2>/dev/null || true; done; true`,
+    `for p in $(sudo -n ss -ltnp 2>/dev/null | grep '${BIND}' | grep -o 'pid=[0-9]*' | cut -d= -f2); do sudo -n kill $p 2>/dev/null || true; done; true`,
   ], { encoding: "utf8", windowsHide: true, timeout: 20_000 });
   log(`清理远端残留转发：${String(result.stdout ?? "").trim().slice(0, 200) || "完成"}`);
 }
