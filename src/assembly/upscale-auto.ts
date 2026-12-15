@@ -10,7 +10,7 @@
  * 超分软件不绑定具体厂商：Topaz Video AI 的 ffmpeg、Real-ESRGAN、Video2X 等
  * 只要能通过命令行读入一个文件、写出一个文件即可。
  */
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { existsSync, statSync } from "node:fs";
 import { mkdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -113,6 +113,14 @@ export async function startAutoUpscale(assemblyId: string) {
   const info = await exportLatestAssemblyFeature(assemblyId, false);
   const feature = info.feature ?? readUpscaleState(assemblyId).feature;
   if (!feature) throw new UpscaleAutoError("UPSCALE_FEATURE_UNAVAILABLE", "待超分正片导出失败，请刷新后重试");
+
+  // 同一版待超分正片已成功回传时不再重复超分。VideoSRStudio 按输入哈希去重：
+  // 同一文件再次送入不会创建新任务，包装脚本只会等到超时（2026-12-15 E46 卡点）。
+  const uploaded = readUpscaleState(assemblyId).upload;
+  if (uploaded?.featureId === feature.id) {
+    throw new UpscaleAutoError("UPSCALE_ALREADY_UPLOADED",
+      `本版正片已完成超分并回传（${uploaded.name} · ${uploaded.width}×${uploaded.height}），无需再次超分`, 409);
+  }
   const inputPath = assemblyFeatureFile(assemblyId, feature.id, false);
   const dramaId = get<{ drama_id: string }>(
     "SELECT e.drama_id FROM assemblies a JOIN episodes e ON e.id=a.episode_id WHERE a.id=?",
@@ -157,6 +165,9 @@ export async function startAutoUpscale(assemblyId: string) {
   });
   child.on("close", code => {
     clearTimeout(timer);
+    // 取消会杀掉整个进程树并已把记录标为 cancelled；这里的 close 回调不能把它改写成 failed。
+    const latestStatus = get<{ status?: string }>("SELECT status FROM assembly_upscale_runs WHERE id=?", id)?.status;
+    if (latestStatus === "cancelled") { RUNNING.delete(assemblyId); return; }
     if (code !== 0) {
       finish("failed", code, `超分命令退出码 ${code ?? "unknown"}${tail ? `：${tail.trim().split("\n").slice(-2).join(" | ")}` : ""}`);
       return;
@@ -193,7 +204,13 @@ export async function startAutoUpscale(assemblyId: string) {
 export function cancelAutoUpscale(assemblyId: string) {
   const running = RUNNING.get(assemblyId);
   if (!running) throw new UpscaleAutoError("UPSCALE_AUTO_NOT_RUNNING", "自动超分没有在跑", 404);
-  try { running.child.kill(); } catch { /* 已退出 */ }
+  const pid = running.child.pid;
+  if (pid) {
+    // powershell 下面还有 node upscale-videosr 子进程；只 kill powershell 会让它成为孤儿继续等待，
+    // close 事件也因管道未关闭而不触发，前端就一直显示"自动超分进行中"。
+    try { execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); }
+    catch { try { running.child.kill(); } catch { /* 已退出 */ } }
+  } else { try { running.child.kill(); } catch { /* 已退出 */ } }
   const latest = latestRun(assemblyId);
   if (latest?.status === "running") markRun(latest.id, { status: "cancelled", finished_at: nowIso() }, "");
   return autoUpscaleStatus(assemblyId);
