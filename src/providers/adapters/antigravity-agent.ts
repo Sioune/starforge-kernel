@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -114,6 +114,17 @@ function conversationStatus(conversationId: string): string | null {
       const row = db.prepare("SELECT status FROM conversation_summaries WHERE conversation_id=?").get(conversationId) as
         { status?: string } | undefined;
       return row?.status ?? null;
+    } finally { db.close(); }
+  } catch { return null; }
+}
+
+function conversationSummary(conversationId: string): { status?: string; notFullyIdle?: number } | null {
+  try {
+    const db = new DatabaseSync(join(AGY_HOME(), "conversation_summaries.db"), { readOnly: true });
+    try {
+      const row = db.prepare("SELECT status, not_fully_idle AS notFullyIdle FROM conversation_summaries WHERE conversation_id=?")
+        .get(conversationId) as { status?: string; notFullyIdle?: number } | undefined;
+      return row ?? null;
     } finally { db.close(); }
   } catch { return null; }
 }
@@ -267,46 +278,76 @@ function recentPngFiles(root: string, since: number): string[] {
   return found.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
 }
 
+/** Antigravity 的沙盒不允许它往内核目录写文件；从它回答的路径里取回生成的图片。 */
+function imagePathFromAnswer(text: string): string | null {
+  const matches = text.match(/[A-Za-z]:\\[^\r\n"'<>|]+?\.(?:png|jpe?g|webp)/gi) ?? [];
+  for (const raw of [...matches].reverse()) {
+    const path = raw.trim().replace(/[.)\]}>。，]+$/u, "");
+    try { if (existsSync(path) && statSync(path).size > 1000) return path; } catch { /* try next */ }
+  }
+  return null;
+}
+
 async function runImage(ctx: AdapterContext, request: WorkerRequest): Promise<AdapterResult<SyncOutput>> {
   const dir = join(ctx.dataDir, "antigravity-images");
   mkdirSync(dir, { recursive: true });
-  const target = join(dir, `${ctx.jobId ?? randomUUID()}.png`);
   const startedAt = Date.now() - 1000;
+  const totalTimeout = Math.max(30_000, Number(configText(ctx, "timeoutMs")) || 1_800_000);
   const references = (request.referenceImages ?? []).filter(ref => ref.path && existsSync(String(ref.path)))
     .map(ref => ({ path: String(ref.path), title: ref.title || ref.role || "reference" }));
   const prompt = [
     "你是 Starforge Kernel 的关键帧生图后端，只负责「生成图片」，不要写代码或做别的事情。",
-    "请使用 generate_image 工具生成一张图片，随后把工具生成的图片文件原样写入下面这个绝对路径：",
-    target,
-    "（若工具结果里是图片附件而不是文件，请把它保存为这个路径；可用 run_command 执行复制。）",
+    "请用你的 image-generator 子代理（Nano Banana 生图能力）生成下面描述的图片；如当前环境只能通过 invoke_subagent 调用，请直接调用它，不需要先读技能文档。",
+    "不要把文件复制到你的工作区之外——内核会自己从你的回答/工作区读取成品；把图片保存在你能写入的工作区（例如 brain/<会话>/scratch/）即可。",
+    "不要向用户提问；直接完成生图并回复。",
     "## 图片提示词",
     request.prompt,
     request.negativePrompt?.trim() ? `## 负面提示词（必须避开）\n${request.negativePrompt}` : "",
     references.length ? `## 参考图片（本机绝对路径）\n${references.map((ref, i) => `${i + 1}. ${ref.title}：${ref.path}`).join("\n")}` +
       "\n请在 generate_image 的 image_paths 里使用这些参考图（最多 3 张，取最关键的 3 张），保持人物/场景身份一致。" : "",
     "## 输出",
-    "完成后只回复写入的绝对路径。全程不要修改或删除参考图。",
+    "完成后只回复最终图片文件的本机绝对路径（.png/.jpg/.jpeg/.webp）。全程不要修改或删除参考图。",
   ].filter(Boolean).join("\n\n");
   const outcome = await converse(ctx, prompt, `Starforge-${(ctx.jobId ?? "image").slice(-12)}`);
   if (!outcome.ok) return failure(outcome.code, outcome.message, outcome.retryable, { conversationId: outcome.conversationId });
-  let actual = target;
-  if (!existsSync(actual) || statSync(actual).size < 1000) {
-    // generate_image 可能把结果放在 brain/<conversationId>/ 下；只接受本次会话之后新产生的图片。
-    const candidates = recentPngFiles(join(AGY_HOME(), "brain", outcome.conversationId), startedAt);
-    if (candidates.length) {
-      try { readFileSync(candidates[0]!); actual = candidates[0]!; } catch { /* ignore */ }
-    }
+  let actual = imagePathFromAnswer(outcome.text);
+  const brainDir = join(AGY_HOME(), "brain", outcome.conversationId);
+  const bestBrainImage = () => recentPngFiles(brainDir, startedAt)
+    .filter(path => !/[\\/]\.system_generated[\\/]/.test(path))
+    .filter(path => { try { return statSync(path).size > 1000; } catch { return false; } })
+    .sort((a, b) => statSync(b).size - statSync(a).size)[0] ?? null;
+  // 生图通常交给 image-generator 子代理：主会话会先回一句"正在生成图片，请稍候。"
+  // 然后进入可空闲但 not_fully_idle=1 的状态；converse 在首条回答时就返回了，这里继续等成品。
+  let idleSince = 0;
+  while (!actual && Date.now() - startedAt < totalTimeout) {
+    if (ctx.signal.aborted) break;
+    await sleep(2_000);
+    const latest = transcriptAnswer(outcome.conversationId);
+    if (latest) actual = imagePathFromAnswer(latest);
+    if (!actual) actual = bestBrainImage();
+    if (actual) break;
+    const summary = conversationSummary(outcome.conversationId);
+    if (summary?.status === "CASCADE_RUN_STATUS_IDLE" && !summary.notFullyIdle) {
+      if (!idleSince) idleSince = Date.now();
+      if (Date.now() - idleSince > 8_000) break;
+    } else idleSince = 0;
   }
-  if (!existsSync(actual) || statSync(actual).size < 1000) {
-    return failure("ANTIGRAVITY_IMAGE_MISSING", "Antigravity 会话已成功结束，但没有在约定路径找到生成的图片。", true,
-      { conversationId: outcome.conversationId, target });
+  if (!actual || !existsSync(actual)) {
+    return failure("ANTIGRAVITY_IMAGE_MISSING", "Antigravity 会话已成功结束，但没有找到生成的图片。", true,
+      { conversationId: outcome.conversationId, answer: String(transcriptAnswer(outcome.conversationId) ?? outcome.text).slice(0, 400) });
   }
   const bytes = readFileSync(actual);
   const size = imageSize(bytes);
+  // 内核自己的资产目录；由内核复制（Antigravity 沙盒对内核目录没有写权限）。
+  const extension = actual.toLowerCase().endsWith(".png") ? ".png"
+    : /\.webp$/i.test(actual) ? ".webp" : ".jpg";
+  const stored = join(dir, `${ctx.jobId ?? randomUUID()}-${randomUUID().slice(0, 8)}${extension}`);
+  copyFileSync(actual, stored);
   return { ok: true, output: {
-    kind: "file", path: actual, mime: mimeForPath(actual, "image/png"), bytes: bytes.length,
+    kind: "file", path: stored, mime: mimeForPath(stored, "image/png"), bytes: bytes.length,
     ...(size?.width && size?.height ? { width: size.width, height: size.height } : {}),
-  }, meta: { antigravityConversationId: outcome.conversationId, antigravityModel: configText(ctx, "model") || "pro" } };
+  }, meta: { antigravityConversationId: outcome.conversationId, antigravityModel: configText(ctx, "model") || "pro",
+    antigravitySourceImage: actual } };
 }
 
 async function testConnection(ctx: AdapterContext): Promise<AdapterResult<{ models: string[]; note?: string }>> {
