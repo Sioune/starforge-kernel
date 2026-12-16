@@ -40,8 +40,7 @@ export function AuthScreen({ requireAuth, bootstrapInvite, onSignedIn }: {
   return (
     <div style={{ minHeight: "100vh", display: "grid", placeItems: "center", background: "#08090c", color: "#e8e6e1", padding: 24 }}>
       <div style={{ width: "min(420px, 100%)", border: "1px solid #2a2c33", borderRadius: 14, padding: 28, background: "#101116" }}>
-        <div style={{ fontSize: 12, letterSpacing: 2, color: "#8b8f98" }}>STARFORGE KERNEL</div>
-        <h1 style={{ fontSize: 22, margin: "10px 0 4px" }}>星火内核</h1>
+        <img src="/logo-dark.svg" alt="星火内核 · STARFORGE KERNEL" width={210} style={{ display: "block", height: "auto", margin: "0 0 8px" }} />
         <p style={{ color: "#9a9ea7", fontSize: 13, margin: "0 0 6px" }}>
           {requireAuth ? "每个账号拥有独立工作区，项目、素材与任务互不可见。" : "当前未开启强制登录，注册后即可使用独立工作区。"}
         </p>

@@ -1475,7 +1475,7 @@ export default function App() {
       <aside ref={sidebarRef} className="sidebar">
         <header className="sidebar-brand-row">
           <a className="brand" href="#/dramas" title="返回项目首页">
-            <span className="brand-mark" aria-hidden="true">SF</span>
+            <img className="brand-mark" src="/logo.svg" alt="" width={44} height={44} aria-hidden="true" />
             <span className="brand-copy">
               <span>星火内核 <b className={`environment-badge ${APP_ENVIRONMENT}`}>{APP_ENVIRONMENT_LABEL}</b></span>
               <small>STARFORGE KERNEL · {APP_ENVIRONMENT_LABEL_EN}</small>
