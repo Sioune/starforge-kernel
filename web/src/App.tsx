@@ -1552,8 +1552,9 @@ export default function App() {
               <label className="workspace-mode-switcher">
                 <span>运行模式</span>
                 <select value={automationMode} disabled={modeSaveState === "saving"}
-                  onChange={(event) => void changeAutomationMode(event.target.value as "codex" | "deepseek")}>
+                  onChange={(event) => void changeAutomationMode(event.target.value as "codex" | "deepseek" | "gemini")}>
                   <option value="codex">Codex 纯血</option>
+                  <option value="gemini">Gemini纯血</option>
                   <option value="deepseek">DeepSeek 模式</option>
                 </select>
                 {modeSaveState === "saving" && <small>保存中…</small>}

@@ -470,7 +470,7 @@ function assertPipelineTextRoute(config: EpisodePipelineConfig): AutomationMode 
   if (!profile || !modeAllowsAdapter(mode, "text", profile.adapter)) {
     throw new PipelineApiError(
       "PIPELINE_MODE_ROUTE_MISMATCH",
-      `${mode === "codex" ? "Codex" : "DeepSeek"} 模式不能使用文本通路 ${config.textProfileId}；请按当前模式恢复流水线。`,
+      `${mode === "codex" ? "Codex" : mode === "gemini" ? "Gemini" : "DeepSeek"} 模式不能使用文本通路 ${config.textProfileId}；请按当前模式恢复流水线。`,
     );
   }
   return mode;
@@ -6828,7 +6828,7 @@ function startFreshEpisodePipeline(
   config.automationMode = automationMode;
   config.textProfileId = modeDefaults["kernel.engine.pipeline.text"];
   config.imageProfileId = modeDefaults["kernel.engine.pipeline.image"];
-  config.reviewProfileId = automationMode === "codex" ? "text-codex-local" : "text-deepseek";
+  config.reviewProfileId = modeDefaults["kernel.engine.pipeline.text"];
   if (automationMode === "deepseek" || config.executionMode === "end-to-end") {
     // 一站到底直接优选已回收视频；DeepSeek 也不能暗中回退到 Codex 做视觉 QC。
     config.videoIdentityQcEnabled = false;
@@ -6966,7 +6966,7 @@ export function startAssemblyAutomation(
     automationMode,
     textProfileId: input.textProfileId ?? modeDefaults["kernel.engine.pipeline.text"],
     imageProfileId: input.imageProfileId ?? modeDefaults["kernel.engine.pipeline.image"],
-    reviewProfileId: input.reviewProfileId ?? input.textProfileId ?? (automationMode === "codex" ? "text-codex-local" : "text-deepseek"),
+    reviewProfileId: input.reviewProfileId ?? input.textProfileId ?? modeDefaults["kernel.engine.pipeline.text"],
     runScope: "assembly",
     executionMode: normalizePipelineExecutionMode(input.executionMode ?? base.executionMode),
     finishTarget: "subtitled-final",

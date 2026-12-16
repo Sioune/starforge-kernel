@@ -21,7 +21,7 @@ import { getEpisode, getShot } from "../domain.ts";
 import { createJob, getJobExecution, type PublicJob } from "../engine/runner.ts";
 import { invokeText } from "../engine/invoke.ts";
 import { getProfile, listProfiles } from "../providers/registry.ts";
-import { automationModeForShotId, workflowProfileForMode } from "../workflow/automation-mode.ts";
+import { automationModeForShotId, workflowProfileForMode, type AutomationMode } from "../workflow/automation-mode.ts";
 import {
   KEYFRAME_PROMPT_OUTPUT_SCHEMA,
   parseShotPromptOutput,
@@ -342,8 +342,8 @@ function setCycle(
   return getRejectionRemediationCycle(id);
 }
 
-function resolveAutoPromptProfileId(requested: string | undefined, mode: "codex" | "deepseek"): string {
-  if (mode === "deepseek") {
+function resolveAutoPromptProfileId(requested: string | undefined, mode: AutomationMode): string {
+  if (mode !== "codex") {
     return workflowProfileForMode({
       mode,
       key: "kernel.engine.keyframe-prompt.text",

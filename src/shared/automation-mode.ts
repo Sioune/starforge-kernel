@@ -6,7 +6,7 @@
  *
  * 这里只保留纯常量，前端和服务端共同读取，避免两边默认组合漂移。
  */
-export type AutomationMode = "codex" | "deepseek";
+export type AutomationMode = "codex" | "deepseek" | "gemini";
 
 export type WorkflowPreferenceKey =
   | "kernel.engine.asset-brief.text"
@@ -23,6 +23,7 @@ export type WorkflowPreferenceKey =
 export const AUTOMATION_MODE_LABELS: Record<AutomationMode, string> = {
   codex: "Codex 纯血",
   deepseek: "DeepSeek 模式",
+  gemini: "Gemini纯血",
 };
 
 export const AUTOMATION_MODE_DEFAULTS: Record<AutomationMode, Record<WorkflowPreferenceKey, string>> = {
@@ -50,12 +51,24 @@ export const AUTOMATION_MODE_DEFAULTS: Record<AutomationMode, Record<WorkflowPre
     "kernel.engine.pipeline.image": "image-image2",
     "kernel.engine.assembly-director.text": "text-deepseek",
   },
+  gemini: {
+    "kernel.engine.asset-brief.text": "text-antigravity-local",
+    "kernel.engine.asset-candidate.image": "image-antigravity-local",
+    "kernel.engine.asset-mount.text": "text-antigravity-local",
+    "kernel.engine.episode-resplit.text": "text-antigravity-local",
+    "kernel.engine.keyframe-prompt.text": "text-antigravity-local",
+    "kernel.engine.keyframe.image": "image-antigravity-local",
+    "kernel.engine.video-prompt.text": "text-antigravity-local",
+    "kernel.engine.pipeline.text": "text-antigravity-local",
+    "kernel.engine.pipeline.image": "image-antigravity-local",
+    "kernel.engine.assembly-director.text": "text-antigravity-local",
+  },
 };
 
 export function resolveAutomationMode(preferences: Record<string, string> | undefined): AutomationMode {
   // 新版项目以显式 automationMode 为唯一真相。pipeline.text 只用于兼容
   // 尚未写入 automationMode 的历史项目，不能反过来覆盖用户刚选择的模式。
-  if (preferences?.automationMode === "codex" || preferences?.automationMode === "deepseek") {
+  if (preferences?.automationMode === "codex" || preferences?.automationMode === "deepseek" || preferences?.automationMode === "gemini") {
     return preferences.automationMode;
   }
   return preferences?.["kernel.engine.pipeline.text"] === "text-deepseek" ? "deepseek" : "codex";
@@ -67,10 +80,10 @@ export function modeAllowsAdapter(
   adapter: string,
 ): boolean {
   if (capability === "text") {
-    return mode === "codex" ? adapter === "codex-agent" : adapter !== "codex-agent";
+    return mode === "codex" ? adapter === "codex-agent" : mode === "gemini" ? adapter === "antigravity-agent" : adapter !== "codex-agent";
   }
   if (capability === "image") {
-    return mode === "codex" ? adapter === "codex-image-agent" : adapter !== "codex-image-agent";
+    return mode === "codex" ? adapter === "codex-image-agent" : mode === "gemini" ? adapter === "antigravity-image-agent" : adapter !== "codex-image-agent";
   }
   return true;
 }

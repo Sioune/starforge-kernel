@@ -117,7 +117,7 @@ export function assertWorkflowProfileAllowed(input: {
       ok: false,
       error: {
         code: "AUTOMATION_MODE_PROFILE_MISMATCH",
-        message: `当前项目运行模式为「${input.mode === "codex" ? "Codex 纯血" : "DeepSeek 模式"}」，${input.channelLabel}不能使用 ${profile.label}。`,
+        message: `当前项目运行模式为「${input.mode === "codex" ? "Codex 纯血" : input.mode === "gemini" ? "Gemini纯血" : "DeepSeek 模式"}」，${input.channelLabel}不能使用 ${profile.label}。`,
       },
     };
   }

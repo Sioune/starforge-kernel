@@ -488,7 +488,7 @@ export type JimengBrowserTask = {
   pageUrl: string;
   browserModel: string;
   controller?: {
-    mode: "codex" | "deepseek";
+    mode: "codex" | "deepseek" | "gemini";
     kind: "codex-agent" | "deepseek-compatible";
     label: string;
     frozenAt: string;
@@ -1097,7 +1097,7 @@ export const api = {
     call<{ drama: Drama }>("POST", "/api/dramas", body),
   updateDrama: (id: string, patch: { title?: string; description?: string; aspectRatio?: string; faceGridEnabled?: boolean; enginePreferences?: Record<string, string>; productionContract?: ProductionContract }) =>
     call<{ drama: Drama }>("PATCH", `/api/dramas/${id}`, patch),
-  updateDramaAutomationMode: (id: string, mode: "codex" | "deepseek") =>
+  updateDramaAutomationMode: (id: string, mode: "codex" | "deepseek" | "gemini") =>
     call<{ drama: Drama }>("PATCH", `/api/dramas/${id}/automation-mode`, { mode }),
   updateDramaEnginePreferences: (id: string, patch: Record<string, string>) =>
     call<{ drama: Drama }>("PATCH", `/api/dramas/${id}/engine-preferences`, { patch }),

@@ -845,8 +845,8 @@ api.patch("/dramas/:id/automation-mode", async (c) => {
   const drama = getDrama(c.req.param("id"));
   if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
   const body = (await c.req.json().catch(() => ({}))) as { mode?: AutomationMode };
-  if (body.mode !== "codex" && body.mode !== "deepseek") {
-    return fail(c as never, 400, "AUTOMATION_MODE_INVALID", "运行模式只能是 codex 或 deepseek");
+  if (body.mode !== "codex" && body.mode !== "deepseek" && body.mode !== "gemini") {
+    return fail(c as never, 400, "AUTOMATION_MODE_INVALID", "运行模式只能是 codex、deepseek 或 gemini");
   }
   const updated = updateDrama(drama.id, {
     enginePreferences: switchAutomationPreferences(drama.enginePreferences, body.mode),
