@@ -268,6 +268,8 @@ const laneLimits: Record<WorkerLane, number> = {
     readConcurrency("KERNEL_CODEX_ANALYSIS_CONCURRENCY", 1),
   ),
   "codex-analysis": readConcurrency("KERNEL_CODEX_ANALYSIS_CONCURRENCY", 1),
+  "antigravity-text": readConcurrency("KERNEL_ANTIGRAVITY_TEXT_CONCURRENCY", 1),
+  "antigravity-image": readConcurrency("KERNEL_ANTIGRAVITY_IMAGE_CONCURRENCY", 1),
   "browser-automation": readConcurrency("KERNEL_BROWSER_AUTOMATION_CONCURRENCY", 1),
   "external-text": readConcurrency("KERNEL_EXTERNAL_TEXT_CONCURRENCY", 4),
   "external-image": readConcurrency("KERNEL_EXTERNAL_IMAGE_CONCURRENCY", 4),

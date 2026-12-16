@@ -61,6 +61,8 @@ export type WorkerLane =
   | "codex-episode-resplit"
   | "codex-asset-mount"
   | "codex-analysis"
+  | "antigravity-text"
+  | "antigravity-image"
   | "browser-automation"
   | "external-text"
   | "external-image"
@@ -78,6 +80,8 @@ export const WORKER_LANES: WorkerLane[] = [
   "codex-episode-resplit",
   "codex-asset-mount",
   "codex-analysis",
+  "antigravity-text",
+  "antigravity-image",
   "browser-automation",
   "external-text",
   "external-image",
@@ -96,6 +100,8 @@ export const WORKER_LANE_LABELS: Record<WorkerLane, string> = {
   "codex-episode-resplit": "剧集拆镜智能体",
   "codex-asset-mount": "资产挂载智能体",
   "codex-analysis": "通用分析智能体",
+  "antigravity-text": "Gemini 纯血 · 文本智能体",
+  "antigravity-image": "Gemini 纯血 · 生图智能体",
   "browser-automation": "网页自动化队列",
   "external-text": "外部文本 API 队列",
   "external-image": "外部生图 API 队列",
@@ -179,6 +185,8 @@ export function classifyWorkerLane(
       ? "codex-asset-image"
       : "codex-keyframe-image";
   }
+  if (profile?.adapter === "antigravity-agent") return "antigravity-text";
+  if (profile?.adapter === "antigravity-image-agent") return "antigravity-image";
   if (profile?.adapter === "jimeng-browser") return "browser-automation";
   if (profile?.adapter !== "codex-agent") {
     if (profile?.capability === "text") return "external-text";
