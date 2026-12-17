@@ -91,7 +91,11 @@ function agentapi(hub: AgyHub, args: string[]): AgentApiReply {
 }
 
 function transcriptEntries(conversationId: string): AgyEntry[] {
-  const file = join(AGY_HOME(), "brain", conversationId, ".system_generated", "logs", "transcript.jsonl");
+  // transcript.jsonl 会在回答较长时插入 "<truncated N bytes>" 标记（拆镜大 JSON 必被截断）；
+  // transcript_full.jsonl 保存完整内容，必须优先读它。
+  const logsDir = join(AGY_HOME(), "brain", conversationId, ".system_generated", "logs");
+  const fullLog = join(logsDir, "transcript_full.jsonl");
+  const file = existsSync(fullLog) ? fullLog : join(logsDir, "transcript.jsonl");
   try {
     return readFileSync(file, "utf8").split(/\r?\n/).map(line => {
       try { return JSON.parse(line) as AgyEntry; } catch { return null; }
