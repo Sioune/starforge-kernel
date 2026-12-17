@@ -112,7 +112,7 @@ import {checkpointMessageInfo,checkpointMessageFields,independentAssetStatusMess
 import type { ManualShotHold } from "./manual-shot-hold.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
 import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
-import { AUTOMATION_MODE_DEFAULTS, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
+import { AUTOMATION_MODE_DEFAULTS, isLocalTextAdapter, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
   generateAssemblySubtitles,
   assemblySubtitleRenderInputVersion,
@@ -3530,7 +3530,7 @@ function startRuntimeAssetDiscovery(row: PipelineRow, config: EpisodePipelineCon
   const manualConflict = manualAssetRefConflict(shot.id);
   if (manualConflict) throw new PipelineApiError("REF_MANUALLY_REMOVED", manualConflict, false);
   assertPipelineTextRoute(config);
-  const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, getProfile(config.textProfileId)?.adapter === "codex-agent",
+  const input = assetDiscoveryInput(shot.id, trigger, purpose, candidateAssetId, isLocalTextAdapter(getProfile(config.textProfileId)?.adapter),
     purpose === "mounted" ? mountedTargetIds??mountedStoryTargets(shot) : undefined);
   const lineage = `asset-discovery:${row.run_id}:${shot.id}:`;
   // Permanent idempotency also finds cancelled jobs. A→B→A route changes, or
@@ -3554,7 +3554,7 @@ function startPropAppearance(row: PipelineRow, config: EpisodePipelineConfig, sh
   const profileId = reviewProfileFor(config, true) ?? config.textProfileId;
   // A text-only adapter cannot inspect a shape reference. Existing visual QC
   // remains in force; never fabricate a visual approval from a text-only call.
-  if (getProfile(profileId)?.adapter !== "codex-agent") return false;
+  if (!isLocalTextAdapter(getProfile(profileId)?.adapter)) return false;
   for (const shot of shots) {
     if (usableSelectedAsset(shot.id, "image") || usableSelectedAsset(shot.id, "video")
       || propContinuityApproval(shot.id).approved || hasInFlightKeyframeWork(shot.id)) continue;
@@ -4128,7 +4128,7 @@ async function auditShotPrompt(
       : { code: shot.code, title: shot.title, prompt: shot.prompt, durationMs: shot.durationMs }, prompt,
       panels: target === "keyframe" ? panels : undefined, references: refs,
       videoFeedback: target === "video" ? videoFeedbackContext(shot) : undefined }, null, 2),
-    imagePaths: target === "video" && getProfile(reviewProfileFor(config))?.adapter === "codex-agent"
+    imagePaths: target === "video" && isLocalTextAdapter(getProfile(reviewProfileFor(config))?.adapter)
       ? planShotReferences(shot.id, "video").references.flatMap((ref) => ref.path ? [ref.path] : []) : undefined,
     rubric: target === "keyframe"
       ? [
@@ -4158,7 +4158,7 @@ export async function auditAssetImage(config: EpisodePipelineConfig, item: NonNu
   }
   const contract = buildAssetReviewContract(item, assetReviewContext(item));
   const reviewProfileId = reviewProfileFor(config, true);
-  if (isFormalCorrection(item) && getProfile(reviewProfileId)?.adapter !== "codex-agent")
+  if (isFormalCorrection(item) && !isLocalTextAdapter(getProfile(reviewProfileId)?.adapter))
     throw new PipelineApiError("FORMAL_ASSET_VISUAL_REQUIRED", "正式资产纠形必须对原问题进行图片复核；当前通道没有视觉能力，保留候选等待可用通道", false);
   if (!reviewProfileId) {
     return skippedAutoReview("not-capable", "DeepSeek 模式没有图片视觉审核通道，按既定模式政策跳过 AI 图片审核");
@@ -4741,7 +4741,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
 
   const phases = { ...(state.assetPhases ?? {}) };
   if (acceptFinalAssetCandidate(row,target)) return;
-  if (isFormalCorrection(target) && getProfile(reviewProfileFor(config, true))?.adapter !== "codex-agent")
+  if (isFormalCorrection(target) && !isLocalTextAdapter(getProfile(reviewProfileFor(config, true))?.adapter))
     throw new PipelineApiError("FORMAL_ASSET_VISUAL_REQUIRED", "正式资产修订需要视觉验收；当前通道不具备该能力，不先付费生成无法验收的修订图", false);
   if (target.status === "archived") throw new PipelineApiError("ASSET_PREPARATION_EXHAUSTED", `「${target.title}」已经作废，请先修正挂载；自动化不会恢复作废资产。`);
   const rejected = new Set(listRejections("asset-item", target.id).filter((entry) => !entry.resolved).map((entry) => entry.assetId));

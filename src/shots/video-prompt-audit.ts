@@ -125,7 +125,7 @@ export function videoPromptAuditTask(parentId: string, shotId: string, prompt: s
     evidenceFollowup: state.evidenceFollowup,
     content: toJson({ story: videoStory(shot), prompt, feedback: videoFeedbackContext(shot),
       references: refs.references.map(({ title, role }) => ({ title, role })) }),
-    imagePaths: profile.adapter === "codex-agent"
+    imagePaths: profile.adapter === "codex-agent" || profile.adapter === "antigravity-agent"
       ? [...new Set(refs.references.flatMap((ref) => ref.path ? [ref.path] : []))] : undefined,
     rubric: [
       sceneBackgroundPrompt("video"),

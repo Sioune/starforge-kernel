@@ -119,7 +119,7 @@ export function applyFormalCorrections(shotId: string, context: FormalContext, c
   const expected = formalCorrectionAuditRequest(context, corrections);
   if (!job || job.status !== "succeeded" || job.target_id !== shotId
     || job.target_type !== "shot" || job.capability !== "text"
-    || fromJson<{ adapter?: string }>(job.profile_snapshot_json, {}).adapter !== "codex-agent"
+    || (fromJson<{ adapter?: string }>(job.profile_snapshot_json, {}).adapter !== "codex-agent" && fromJson<{ adapter?: string }>(job.profile_snapshot_json, {}).adapter !== "antigravity-agent")
     || request?.prompt !== expected.prompt || digest(request?.referenceImages) !== digest(expected.referenceImages)
     || request?.options?.taskRole !== expected.options?.taskRole) return invalid("没有匹配当前修订的独立复核成功回执");
   const output = fromJson<{ kind?: string; text?: string }>(job.output_json, {});

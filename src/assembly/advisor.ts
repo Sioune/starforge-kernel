@@ -296,9 +296,10 @@ async function locateRemoveRange(
   });
   if (!clip.assetPath || !clip.assetExists) return fail("源视频不存在，无法进行视觉定位");
   const assembly = getAssembly(assemblyId);
-  if (automationModeForDramaId(assembly?.dramaId) !== "codex") return fail("当前为 DeepSeek 模式，未启用 Codex 视觉定位；请手动设置切除入点/出点");
-  const profile = getProfile("text-codex-local");
-  if (!profile?.enabled || profile.adapter !== "codex-agent") return fail("Codex 视觉定位通路未启用");
+  const visualMode = automationModeForDramaId(assembly?.dramaId);
+  if (visualMode === "deepseek") return fail("当前为 DeepSeek 模式，未启用本机智能体视觉定位；请手动设置切除入点/出点");
+  const profile = getProfile(workflowProfileForMode({ mode: visualMode, key: "kernel.engine.assembly-director.text", capability: "text" }));
+  if (!profile?.enabled || (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent")) return fail("本机智能体视觉定位通路未启用");
 
   const analysisId = newId("avl");
   const directory = join(ASSET_DIR, "assembly-director", assemblyId, analysisId);
@@ -560,10 +561,10 @@ export async function askAssemblyAdvisor(
 
   let profileLabel: string | undefined;
   let parsedAnswer: AssemblyAdvisorAnswer;
-  if (directVisualIntent && directVisualClip && automationModeForDramaId(assembly.dramaId) === "codex") {
+  if (directVisualIntent && directVisualClip && automationModeForDramaId(assembly.dramaId) !== "deepseek") {
     // 用户已经明确指出分镜与“切中段”意图，不再浪费一次通用大模型分类；
     // 直接把原句作为视觉查询交给专属 Codex 视觉定位任务。
-    profileLabel = "Codex · 总装视觉定位智能体";
+    profileLabel = "本机智能体 · 总装视觉定位";
     parsedAnswer = {
       reply: `正在读取 ${directVisualClip.shotCode} 的真实视频画面，定位要切除的中段并检查对白/旁白冲突。`,
       severity: "warning",

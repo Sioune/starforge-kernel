@@ -203,7 +203,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
   const effectiveProfileId = allowedProfiles.some((profile) => profile.id === profileId)
     ? profileId
     : modeDefaultProfileId;
-  const usesCodex = automationMode === "codex";
+  const usesCodex = automationMode !== "deepseek";
   const effectiveTargetSeconds = targetSeconds.trim()
     ? Number(targetSeconds)
     : 90;
@@ -263,12 +263,12 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
     setCodexJobId(null);
     try {
       const body = submitted.settings;
-      if (automationMode === "codex") {
+      if (automationMode !== "deepseek") {
         const queued = await api.queueCodexResplit(episodeId, body);
         if (!draftFence.isActiveWrite(submitted.tokens)) return;
         setCodexJobId(queued.job.id);
         setBusy("codex");
-        setNote("已交给本机 Codex，任务正在后台队列中等待执行。你可以继续浏览页面。")
+        setNote("已交给本机智能体，任务正在后台队列中等待执行。你可以继续浏览页面。")
         return;
       }
       const res = await api.resplitPreview(episodeId, body);
@@ -276,7 +276,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
     } catch (e) {
       if (draftFence.isActiveWrite(submitted.tokens)) { setError(e instanceof Error ? e.message : String(e)); setBusy(""); }
     } finally {
-      if (automationMode !== "codex" && draftFence.isActiveWrite(submitted.tokens)) setBusy("");
+      if (automationMode === "deepseek" && draftFence.isActiveWrite(submitted.tokens)) setBusy("");
     }
   };
 
@@ -425,7 +425,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
 
       {usesCodex && (
         <p className="hint" style={{ margin: "10px 0 0", color: "var(--accent-bright)" }}>
-          将以本机 Codex 创建只读后台任务，输出先经过 EP 校验，再交由你决定是否应用。
+          将以本机智能体（Codex纯血 / Gemini纯血）创建只读后台任务，输出先经过 EP 校验，再交由你决定是否应用。
         </p>
       )}
       {!usesCodex && (
@@ -1487,7 +1487,7 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
   const allowedProfiles = profilesForMode(profiles.data?.profiles ?? [], automationMode, "text");
   const effectiveProfileId = allowedProfiles.some(profile => profile.id === profileId) ? profileId
     : AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.asset-mount.text"];
-  const usesCodex = automationMode === "codex";
+  const usesCodex = automationMode !== "deepseek";
 
   // 审核链接必须从项目任务记录重建方案，不能依赖用户发起任务时所在页面的组件内存。
   useEffect(() => {
@@ -1519,7 +1519,7 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
         if (!draftFence.isActiveWrite(submitted)) return;
         setCodexJobId(queued.job.id);
         setBusy("codex");
-        setNote("已交给本机 Codex 分析本集实体与资产库匹配关系。任务在后台执行，不会自动改动资产库。");
+        setNote("已交给本机智能体分析本集实体与资产库匹配关系。任务在后台执行，不会自动改动资产库。");
         return;
       }
       const res = await api.mountPreview(episodeId, { profileId: effectiveProfileId });
@@ -1652,7 +1652,7 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
       </div>
       {usesCodex && (
         <p className="hint" style={{ margin: "8px 0 0", color: "var(--accent-bright)" }}>
-          Codex 只会输出结构化的资产分析方案；新建资产和建立引用仍须由你确认。
+          本机智能体只会输出结构化的资产分析方案；新建资产和建立引用仍须由你确认。
         </p>
       )}
 

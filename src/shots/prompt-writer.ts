@@ -871,7 +871,7 @@ export async function writeShotPrompt(
   if (!prepared.ok) return prepared;
   const request = prepared.request;
   const profile = resolveProfile({ capability: "text", profileId: options.profileId });
-  const imagePaths = profile.ok && profile.profile.adapter === "codex-agent" ? request.localImagePaths : undefined;
+  const imagePaths = profile.ok && (profile.profile.adapter === "codex-agent" || profile.profile.adapter === "antigravity-agent") ? request.localImagePaths : undefined;
   const shot = getShot(shotId)!;
   let issue = "";
   for (let attempt = 0; attempt < 2; attempt++) {

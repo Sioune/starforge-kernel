@@ -140,7 +140,7 @@ import {
   normalizeAutomationPreferences, patchAutomationPreferences, resolveAutomationMode, switchAutomationPreferences,
   workflowProfileForMode,
 } from "./workflow/automation-mode.ts";
-import type { AutomationMode } from "./shared/automation-mode.ts";
+import { isLocalAgentMode, type AutomationMode } from "./shared/automation-mode.ts";
 import { AUTOMATIC_IMAGE_LIMIT_KEY, parseAutomaticImageLimit } from "./shared/automatic-image-limit.ts";
 import { planReferencePacking } from "./shots/reference-packer.ts";
 import { inspectKeyframeReadiness } from "./shots/keyframe-readiness.ts";
@@ -467,7 +467,7 @@ for (const path of ["/shots/:id/write-prompt/codex/:jobId", "/asset-items/:id/de
   const matchesTaskRole = (jobId: string) => {
     if (!taskRole) return true;
     const stored = getJobExecution(jobId), options = stored?.request.options;
-    if (stored?.job.adapter !== "codex-agent" || stored.job.capability !== "text") return false;
+    if (stored?.job.adapter !== "codex-agent" && stored?.job.adapter !== "antigravity-agent" || stored.job.capability !== "text") return false;
     if (options?.taskRole) return options.taskRole === taskRole;
     // Old jobs predate taskRole, but their distinct structured options still prove the workflow.
     return taskRole === "asset-mount" ? options?.mountingAttempt !== undefined : options?.resplit !== undefined;
@@ -1308,12 +1308,13 @@ function repairCodexMountingPrompt(issue: string): string {
 api.post("/episodes/:id/mount-assets/codex", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
-  if (automationModeForEpisodeId(episode.id) !== "codex") return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是 Codex 纯血，不能创建 Codex 资产分析任务。");
+  const mountMode = automationModeForEpisodeId(episode.id);
+  if (!isLocalAgentMode(mountMode)) return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是本机智能体模式（Codex纯血 / Gemini纯血），不能创建资产分析任务。");
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
-  const profileId = body.profileId ?? "text-codex-local";
+  const profileId = workflowProfileForMode({ mode: mountMode, key: "kernel.engine.asset-mount.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
   if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
-  if (profile.adapter !== "codex-agent" || profile.capability !== "text") {
+  if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" || profile.capability !== "text") {
     return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
   }
   const shots = listShots(episode.id);
@@ -1352,7 +1353,7 @@ api.post("/episodes/:id/mount-assets/codex/:jobId", (c) => {
   if (job.status === "cancelled") return c.json({ ok: true, status: "cancelled", job, error: job.error });
   if (jobBusinessOwnerDisposition(stored.request.options?.pipelineOwner) !== "runnable")
     return fail(c as never, 409, "PIPELINE_OWNER_NOT_RUNNING", "原流水线已暂停、取消或换轮次；不会从旧资产分析结果创建返工任务");
-  if (job.adapter !== "codex-agent") {
+  if (job.adapter !== "codex-agent" && job.adapter !== "antigravity-agent") {
     return fail(c as never, 400, "JOB_NOT_CODEX_MOUNTING", "该任务不是 Codex 资产分析任务");
   }
   if (job.status === "queued" || job.status === "running") {
@@ -1454,12 +1455,12 @@ api.post("/episodes/:id/resplit/preview", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
   const automationMode = automationModeForEpisodeId(episode.id);
-  if (automationMode !== "deepseek") {
+  if (automationMode === "codex") {
     return fail(
       c as never,
       409,
       "AUTOMATION_MODE_EXTERNAL_DISABLED",
-      "当前项目处于 Codex 模式，正式拆镜必须进入 Codex 后台智能体通路，不能调用 DeepSeek/API 预览通路。",
+      "Codex纯血模式正式拆镜必须进入 Codex 后台智能体通路，不能调用外部 API 预览通路。",
     );
   }
   const body = (await c.req.json().catch(() => ({}))) as {
@@ -1532,14 +1533,15 @@ function repairCodexResplitPrompt(issues: string[]): string {
 api.post("/episodes/:id/resplit/codex", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
-  if (automationModeForEpisodeId(episode.id) !== "codex") return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是 Codex 纯血，不能创建 Codex 拆镜任务。");
+  const resplitMode = automationModeForEpisodeId(episode.id);
+  if (!isLocalAgentMode(resplitMode)) return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是本机智能体模式（Codex纯血 / Gemini纯血），不能创建拆镜任务。");
   const body = (await c.req.json().catch(() => ({}))) as {
     minSeconds?: number; maxSeconds?: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean;
   };
-  const profileId = body.profileId ?? "text-codex-local";
+  const profileId = workflowProfileForMode({ mode: resplitMode, key: "kernel.engine.episode-resplit.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
   if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
-  if (profile.adapter !== "codex-agent" || profile.capability !== "text") {
+  if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" || profile.capability !== "text") {
     return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
   }
   const project = episodeProductionDefaults(episode);
@@ -1599,7 +1601,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
   if (job.status === "cancelled") return c.json({ ok: true, status: "cancelled", job, error: job.error });
   if (jobBusinessOwnerDisposition(stored.request.options?.pipelineOwner) !== "runnable")
     return fail(c as never, 409, "PIPELINE_OWNER_NOT_RUNNING", "原流水线已暂停、取消或换轮次；不会从旧拆镜结果创建返工任务");
-  if (job.adapter !== "codex-agent") {
+  if (job.adapter !== "codex-agent" && job.adapter !== "antigravity-agent") {
     return fail(c as never, 400, "JOB_NOT_CODEX_RESPLIT", "该任务不是 Codex 拆镜任务");
   }
   const currentSource = resplitSourceFor(episode);
@@ -1963,7 +1965,7 @@ api.post("/assemblies/:id/director-run", async (c) => {
   const assemblyId = c.req.param("id");
   const assembly = assemblyIdentity(assemblyId);
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
-  if (automationModeForDramaId(assembly.dramaId) !== "codex") {
+  if (automationModeForDramaId(assembly.dramaId) === "deepseek") {
     return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视觉审片通道；请使用人工精修，或切换 Codex 纯血模式。");
   }
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
@@ -2737,11 +2739,11 @@ api.post("/shots/:id/assets/:assetId/keyframe-qc", async (c) => {
   if (!shot || !asset || asset.shotId !== shot.id || asset.kind !== "image") {
     return fail(c as never, 404, "KEYFRAME_NOT_FOUND", "找不到这个分镜的关键帧候选");
   }
-  if (automationModeForShotId(shot.id) !== "codex") {
+  if (automationModeForShotId(shot.id) === "deepseek") {
     return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的图片视觉 QC 通道；候选图会保留，但不能自动判为通过。");
   }
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string; force?: boolean };
-  const qc = await runKeyframeImageQc(shot.id, asset.id, { profileId: body.profileId, force: body.force });
+  const qc = await runKeyframeImageQc(shot.id, asset.id, { profileId: body.profileId ?? workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: "kernel.engine.pipeline.text", capability: "text" }), force: body.force });
   // A saved QC error is a complete business receipt. Network/unknown write
   // handling must not hide it as an ambiguous upstream HTTP failure.
   return c.json({ ok: true, qc });
@@ -2753,9 +2755,9 @@ api.post("/shots/:id/assets/:assetId/identity-qc", async (c) => {
   if (!shot || !asset || asset.shotId !== shot.id || asset.kind !== "video") {
     return fail(c as never, 404, "VIDEO_NOT_FOUND", "找不到这个分镜的视频候选");
   }
-  if (automationModeForShotId(shot.id) !== "codex") return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视频视觉 QC 通道；请使用人工审核或切换 Codex 纯血模式。");
+  if (automationModeForShotId(shot.id) === "deepseek") return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视频视觉 QC 通道；请使用人工审核或切换 Codex 纯血模式。");
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string; force?: boolean };
-  const qc = await runVideoIdentityQc(shot.id, asset.id, { profileId: body.profileId, force: body.force });
+  const qc = await runVideoIdentityQc(shot.id, asset.id, { profileId: body.profileId ?? workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: "kernel.engine.pipeline.text", capability: "text" }), force: body.force });
   return c.json({ ok: qc.status !== "error", qc }, qc.status === "error" ? 502 : 200);
 });
 
@@ -3077,7 +3079,7 @@ api.post("/asset-items/:id/design-brief", async (c) => {
   if (!selection.ok) return c.json({ ok: false, error: selection.error }, 400);
   const profile = selection.profile;
 
-  if (profile.adapter !== "codex-agent" && body.autoApprove !== false) {
+  if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" && body.autoApprove !== false) {
     const written = await writeAssetBrief(item.id, profile.id);
     if (!written.ok) return c.json({ ok: false, error: written.error }, 502);
     if (!approveAssetDesignBrief(item.id, written.result, { approvedBy: "daily-workflow", feedbackSignature: written.feedbackSignature })) {
@@ -3645,7 +3647,7 @@ function queueVideoPromptRepair(shotId: string, requestedProfileId?: string) {
   return createJob({ capability: "text", targetType: "shot", targetId: shotId, profileId,
     activeTaskKey: ["video-repair", shotId, profileId, request.videoSourceSignature].join(":"),
     request: { prompt: request.prompt,
-      referenceImages: profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
+      referenceImages: (profile.adapter === "codex-agent" || profile.adapter === "antigravity-agent") ? request.videoReferencePlan?.references : undefined,
       options: { taskRole: "video-prompt-writing", promptTarget: "video", promptAttempt: 0,
         codexSystemPrompt: request.systemPrompt, codexOutputSchema: request.outputSchema,
         autoApplyPrompt: false, videoFeedbackAudit: true, videoSourceSignature: request.videoSourceSignature,
@@ -3665,7 +3667,7 @@ api.post("/shots/:id/write-prompt", async (c) => {
   const profileId = workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: target === "keyframe" ? "kernel.engine.keyframe-prompt.text" : "kernel.engine.video-prompt.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
   if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "供应商组合不存在");
-  if (profile.adapter === "codex-agent" && target === "keyframe") {
+  if ((profile.adapter === "codex-agent" || profile.adapter === "antigravity-agent") && target === "keyframe") {
     // 本机 Codex 仍走同步等待；真正的后台通道是 /write-prompt/codex。
     const result = await writeShotPrompt(shot.id, target, {
       profileId,
@@ -3700,7 +3702,7 @@ api.post("/shots/:id/write-prompt", async (c) => {
       ? `pipeline-video-prompt:${body.videoPromptWorkflowId}:${profileId}:${promptRevision}` : undefined,
     request: {
       prompt: request.prompt,
-      referenceImages: target === "video" && profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
+      referenceImages: target === "video" && (profile.adapter === "codex-agent" || profile.adapter === "antigravity-agent") ? request.videoReferencePlan?.references : undefined,
       options: {
         taskRole: target === "keyframe" ? "keyframe-prompt-writing" : "video-prompt-writing",
         codexSystemPrompt: request.systemPrompt,
@@ -3765,16 +3767,17 @@ function stripLegacyImageReferenceContract(prompt: string): string {
 api.post("/shots/:id/write-prompt/codex", async (c) => {
   const shot = getShot(c.req.param("id"));
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
-  if (automationModeForShotId(shot.id) !== "codex") return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是 Codex 纯血，不能创建 Codex 提示词任务；请使用 DeepSeek 提示词通路。");
+  const promptMode = automationModeForShotId(shot.id);
+  if (!isLocalAgentMode(promptMode)) return fail(c as never, 409, "AUTOMATION_MODE_CODEX_DISABLED", "当前项目运行模式不是本机智能体模式（Codex纯血 / Gemini纯血），不能创建本机提示词任务。");
   const body = (await c.req.json().catch(() => ({}))) as {
     target?: string; profileId?: string; videoModel?: string; videoProfileId?: string; reviewFeedback?: string; pipelineTextReview?: boolean; videoPromptWorkflowId?: string; promptResumeId?: string;
   };
   const target: PromptTarget | null = body.target === "video" ? "video" : body.target === "keyframe" ? "keyframe" : null;
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
-  const profileId = body.profileId ?? "text-codex-local";
+  const profileId = workflowProfileForMode({ mode: promptMode, key: target === "keyframe" ? "kernel.engine.keyframe-prompt.text" : "kernel.engine.video-prompt.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
   if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
-  if (profile.adapter !== "codex-agent" || profile.capability !== "text") {
+  if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" || profile.capability !== "text") {
     return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
   }
   const prepared = prepareShotPromptRequest(shot.id, target, {
@@ -3805,7 +3808,7 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
         ? `pipeline-keyframe-prompt-resume:${body.promptResumeId}:${profileId}:${promptRevision}` : undefined,
     request: {
       prompt: request.prompt,
-      referenceImages: target === "video" && profile.adapter === "codex-agent" ? request.videoReferencePlan?.references : undefined,
+      referenceImages: target === "video" && (profile.adapter === "codex-agent" || profile.adapter === "antigravity-agent") ? request.videoReferencePlan?.references : undefined,
       options: {
         taskRole: target === "keyframe" ? "keyframe-prompt-writing" : "video-prompt-writing",
         codexSystemPrompt: request.systemPrompt,
@@ -3855,7 +3858,7 @@ api.post("/shots/:id/write-prompt/codex/:jobId", async (c) => {
   }
   const job = stored.job;
   const promptJobOptions = stored.request.options as CodexPromptJobOptions | undefined;
-  if (job.adapter !== "codex-agent" && !promptJobOptions?.remediationCycleId && !promptJobOptions?.promptTarget) {
+  if (job.adapter !== "codex-agent" && job.adapter !== "antigravity-agent" && !promptJobOptions?.remediationCycleId && !promptJobOptions?.promptTarget) {
     return fail(c as never, 400, "JOB_NOT_CODEX_PROMPT", "该任务不是 Codex 提示词任务");
   }
   const requestOptions = (stored.request.options ?? {}) as CodexPromptJobOptions;

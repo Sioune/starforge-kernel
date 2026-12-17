@@ -327,9 +327,9 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
 
   const item = data?.item;
   const selectedImageProfile = (imageProfiles.data?.profiles ?? []).find((profile) => profile.id === imageProfileId);
-  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || imageProfileId === "image-codex-local";
+  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || selectedImageProfile?.adapter === "antigravity-image-agent" || imageProfileId === "image-codex-local";
   const selectedBriefProfile = (textProfiles.data?.profiles ?? []).find((profile) => profile.id === briefProfileId);
-  const briefUsesCodex = selectedBriefProfile?.adapter === "codex-agent" || briefProfileId === "text-codex-local";
+  const briefUsesCodex = selectedBriefProfile?.adapter === "codex-agent" || selectedBriefProfile?.adapter === "antigravity-agent" || briefProfileId === "text-codex-local";
   const hasActiveJob = data?.candidates.some(() => false) ?? false;
   useEffect(() => {
     if (item?.status === "generating" || hasActiveJob) {
@@ -728,7 +728,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
             {briefJob
               ? "后台完善中…"
               : busy === "brief"
-                ? (briefUsesCodex ? "Codex 分析中…" : "AI 分析中…")
+                ? (briefUsesCodex ? "AI 分析中…" : "AI 分析中…")
                 : "AI 完善并自动批准"}
           </button>
         </section>
@@ -779,10 +779,10 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
             </label>
             <button className="primary" disabled={candidateSetupLocked || busy !== "" || briefJob !== null || !genOk || item.status === "generating" || hasUnsavedDesign || hasUnsavedContinuity} onClick={() => void generate()}>
               {item.status === "generating"
-                ? (imageUsesCodex ? "Codex 任务执行中…" : "候选生成中…")
+                ? (imageUsesCodex ? "任务执行中…" : "候选生成中…")
                 : busy === "gen"
-                ? (imageUsesCodex ? "Codex 生图中…" : "生成中…")
-                : (imageUsesCodex ? "Codex 生成候选" : "生成候选（1 张）")}
+                ? (imageUsesCodex ? "生图中…" : "生成中…")
+                : (imageUsesCodex ? "本机智能体生成候选" : "生成候选（1 张）")}
             </button>
           </div>
         </div>

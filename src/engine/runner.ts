@@ -1583,7 +1583,7 @@ export async function tick(
     if (startedNow && (profile.capability === "text" || profile.capability === "image")) {
       const mode = automationModeForDramaId(job.drama_id);
       if (!profileAllowedForMode(mode, profile.capability, profile)) {
-        failJob(job, "AUTOMATION_MODE_CHANGED", `项目已切换到 ${mode === "codex" ? "Codex 纯血" : "DeepSeek 模式"}，该任务使用的 ${profile.label} 已不再属于当前通道组合。`);
+        failJob(job, "AUTOMATION_MODE_CHANGED", `项目已切换到 ${mode === "codex" ? "Codex 纯血" : mode === "gemini" ? "Gemini纯血" : "DeepSeek 模式"}，该任务使用的 ${profile.label} 已不再属于当前通道组合。`);
         return { did: true, jobId: job.id, status: "failed", detail: "运行模式已变更" };
       }
     }

@@ -1911,10 +1911,10 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
               </select>
             </label>
             {aiBusy && <span className="tag warn">正在逐镜审片并核验应用…</span>}
-            {automationMode === "codex" && <button className="primary" disabled={aiBusy || dirty} onClick={() => void runDirector()}>
+            {automationMode !== "deepseek" && <button className="primary" disabled={aiBusy || dirty} onClick={() => void runDirector()}>
               {aiBusy ? "全剧审片中…" : "全剧审片并安全应用"}
             </button>}
-            {automationMode !== "codex" && <span className="hint">DeepSeek 模式不使用 Codex 视觉审片；可继续对话分析，或手动精修。</span>}
+            {automationMode === "deepseek" && <span className="hint">DeepSeek 模式不使用本机智能体视觉审片；可继续对话分析，或手动精修。</span>}
           </div>
         </div>
         <div className="assembly-ai-quick">

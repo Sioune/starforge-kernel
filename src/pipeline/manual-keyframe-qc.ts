@@ -45,14 +45,15 @@ function firstReceiptRow(): number {
  * This context authorizes QC only; it never selects a picture or resumes work. */
 export function manualKeyframeQcContext(shotId: string): ManualKeyframeQcContext | undefined {
   const shot = getShot(shotId);
-  if (!shot || automationModeForShotId(shotId) !== "codex") return;
+  const automationMode = shot ? automationModeForShotId(shotId) : "deepseek";
+  if (!shot || automationMode === "deepseek") return;
   const parent = get<{ id: string; run_id: string; config_json: string }>(
     "SELECT id,run_id,config_json FROM episode_pipelines WHERE episode_id=?", shot.episodeId);
   const config = fromJson<{ reviewProfileId?: string; autoReviewEnabled?: boolean }>(parent?.config_json, {});
   if (config.autoReviewEnabled === false) return;
-  const profileId = config.reviewProfileId ?? "text-codex-local";
+  const profileId = config.reviewProfileId ?? (automationMode === "gemini" ? "text-antigravity-local" : "text-codex-local");
   const profile = getProfile(profileId);
-  if (!profile?.enabled || profile.capability !== "text" || !modeAllowsAdapter("codex", "text", profile.adapter)) return;
+  if (!profile?.enabled || profile.capability !== "text" || !modeAllowsAdapter(automationMode, "text", profile.adapter)) return;
   return { shotId, sourceSignature: keyframeInputSignature(shot), profileId,
     ...(parent ? { pipelineId: parent.id, runId: parent.run_id } : {}),
     preferredAssetId: selectedAssets(shotId, "image")?.id ?? null };

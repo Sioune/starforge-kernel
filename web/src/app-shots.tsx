@@ -138,10 +138,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const videoProfiles = useAsync(() => api.profilesByCapability("video"), []);
   const selectedKeyframePromptProfile = (promptProfiles.data?.profiles ?? []).find((profile) => profile.id === keyframePromptProfileId);
   const selectedVideoPromptProfile = (promptProfiles.data?.profiles ?? []).find((profile) => profile.id === videoPromptProfileId);
-  const keyframePromptUsesCodex = selectedKeyframePromptProfile?.adapter === "codex-agent" || keyframePromptProfileId === "text-codex-local";
-  const videoPromptUsesCodex = selectedVideoPromptProfile?.adapter === "codex-agent" || videoPromptProfileId === "text-codex-local";
+  const keyframePromptUsesCodex = selectedKeyframePromptProfile?.adapter === "codex-agent" || selectedKeyframePromptProfile?.adapter === "antigravity-agent" || keyframePromptProfileId === "text-codex-local";
+  const videoPromptUsesCodex = selectedVideoPromptProfile?.adapter === "codex-agent" || selectedVideoPromptProfile?.adapter === "antigravity-agent" || videoPromptProfileId === "text-codex-local";
   const selectedImageProfile = (imageProfiles.data?.profiles ?? []).find((profile) => profile.id === imageProfileId);
-  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || imageProfileId === "image-codex-local";
+  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || selectedImageProfile?.adapter === "antigravity-image-agent" || imageProfileId === "image-codex-local";
   const selectedVideoProfile = (videoProfiles.data?.profiles ?? []).find((profile) => profile.id === videoProfileId);
   const videoUsesJimeng = selectedVideoProfile?.adapter === "jimeng-browser" || videoProfileId === "video-jimeng-browser";
   const selectedJimengVideoModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengVideoModel)
@@ -467,7 +467,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           target === "video" ? videoProfileId : undefined,
         );
         setCodexPromptJob({ id: queued.job.id, target, videoModel, draftRead });
-        setCurrentNote(`已交给本机 Codex 编写${target === "keyframe" ? "关键帧" : "视频"}提示词，正在后台执行。`);
+        setCurrentNote(`已交给本机智能体编写${target === "keyframe" ? "关键帧" : "视频"}提示词，正在后台执行。`);
         return;
       }
       const videoModel = target === "video" ? currentVideoModel : undefined;

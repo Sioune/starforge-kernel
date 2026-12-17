@@ -148,7 +148,7 @@ export async function runAutoReview(input: AutoReviewInput): Promise<AutoReviewR
   if ((input.kind === "asset-image" || input.kind === "keyframe-image") && !input.imagePaths?.length) {
     return skippedAutoReview("technical", "图片审核缺少图片证据，未执行审核", { errorCode: "AUTO_REVIEW_IMAGE_MISSING", retryable: false, profileLabel: profile.label });
   }
-  if ((input.imagePaths?.length ?? 0) > 0 && profile.adapter !== "codex-agent") {
+  if ((input.imagePaths?.length ?? 0) > 0 && profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent") {
     return skippedAutoReview("not-capable", "当前审核组合不支持图片视觉审核，未执行图片 AI 审核", { profileLabel: profile.label });
   }
   if (jobBusinessOwnerDisposition(currentJobBusinessOwner()) !== "runnable")

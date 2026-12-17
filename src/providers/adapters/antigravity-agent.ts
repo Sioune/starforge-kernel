@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -224,11 +224,32 @@ async function converse(ctx: AdapterContext, prompt: string, title: string): Pro
     message: `Antigravity 在 ${Math.round(timeoutMs / 1000)} 秒内没有返回结果。` };
 }
 
+type StagedReference = { path: string; title: string; role?: string };
+
+/** Antigravity 的 read_file 只对自身目录内的文件免询问；把参考图复制到它自己的 scratch 目录再给路径。 */
+function stageReferences(referenceImages: WorkerRequest["referenceImages"]): StagedReference[] {
+  const staged: StagedReference[] = [];
+  const dir = join(AGY_HOME(), "scratch", "kernel-refs");
+  for (const ref of referenceImages ?? []) {
+    const source = ref.path ? String(ref.path) : "";
+    if (!source || !existsSync(source)) continue;
+    let path = source;
+    try {
+      mkdirSync(dir, { recursive: true });
+      const extension = (source.match(/\.[A-Za-z0-9]{1,8}$/)?.[0] ?? ".png").toLowerCase();
+      const target = join(dir, `${createHash("sha1").update(source).digest("hex")}${extension}`);
+      copyFileSync(source, target);
+      path = target;
+    } catch { /* fall back to the original path */ }
+    staged.push({ path, title: ref.title || ref.role || "reference", role: ref.role });
+  }
+  return staged;
+}
 function outputContract(request: WorkerRequest): string {
   const options = (request.options ?? {}) as { codexOutputSchema?: unknown; codexSystemPrompt?: string };
   const system = typeof options.codexSystemPrompt === "string" ? options.codexSystemPrompt.trim() : "";
   let prompt = system ? `# 任务规则\n${system}\n\n# 本次任务\n${request.prompt}` : request.prompt;
-  const references = (request.referenceImages ?? []).filter(ref => ref.path && existsSync(String(ref.path)));
+  const references = stageReferences(request.referenceImages ?? []);
   if (references.length) {
     prompt += `\n\n# 本机参考图片\n${references.map((ref, index) =>
       `图片${index + 1}：${ref.title || ref.role || "参考图"}（本机绝对路径：${ref.path}）`).join("\n")}\n` +
@@ -293,8 +314,7 @@ async function runImage(ctx: AdapterContext, request: WorkerRequest): Promise<Ad
   mkdirSync(dir, { recursive: true });
   const startedAt = Date.now() - 1000;
   const totalTimeout = Math.max(30_000, Number(configText(ctx, "timeoutMs")) || 1_800_000);
-  const references = (request.referenceImages ?? []).filter(ref => ref.path && existsSync(String(ref.path)))
-    .map(ref => ({ path: String(ref.path), title: ref.title || ref.role || "reference" }));
+  const references = stageReferences(request.referenceImages ?? []);
   const prompt = [
     "你是 Starforge Kernel 的关键帧生图后端，只负责「生成图片」，不要写代码或做别的事情。",
     "请用你的 image-generator 子代理（Nano Banana 生图能力）生成下面描述的图片；如当前环境只能通过 invoke_subagent 调用，请直接调用它，不需要先读技能文档。",

@@ -291,6 +291,30 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
     },
     features: { aspectRatios: ["3:4", "9:16", "16:9", "1:1", "4:3"], durationRange: [1, 30] },
   },
+  // ── 文本：Antigravity 本机智能体（Gemini纯血） ──
+  {
+    id: "text-antigravity-local",
+    label: "Gemini纯血 · 本机智能体",
+    capability: "text",
+    adapter: "antigravity-agent",
+    enabled: true,
+    priority: 35,
+    config: { model: "pro", timeoutMs: 1_800_000 },
+    transfer: { dataClasses: ["prompt"], payloadShape: "json-inline", note: "任务在本机 Antigravity language_server 的 agentapi 会话里执行，复用 Antigravity 当前 Google/Gemini 登录态；不存储第三方 API key。" },
+    features: { localAgent: true, structuredOutput: true },
+  },
+  // ── 生图：Antigravity 内置 generate_image（Nano Banana） ──
+  {
+    id: "image-antigravity-local",
+    label: "Gemini纯血 · 关键帧生图",
+    capability: "image",
+    adapter: "antigravity-image-agent",
+    enabled: true,
+    priority: 35,
+    config: { model: "pro", timeoutMs: 1_800_000 },
+    transfer: { dataClasses: ["prompt", "referenceImage"], payloadShape: "json-inline", note: "任务由本机 Antigravity 智能体调用内置 generate_image（Nano Banana）；参考图从本机路径交给 Antigravity 读取。" },
+    features: { localAgent: true, builtInImageGeneration: true, supportsTextOnly: true, supportsMultiReference: true, aspectRatios: ["1:1", "2:3", "3:2", "9:16", "16:9", "4:3", "3:4"] },
+  },
 ];
 
 /** 写入缺失的默认组合，不覆盖用户已经修改过的组合。 */

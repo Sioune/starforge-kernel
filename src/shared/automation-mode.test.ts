@@ -68,3 +68,15 @@ test("两种模式的整条默认工作流保持纯净且映射完整", () => {
     Object.keys(AUTOMATION_MODE_DEFAULTS.deepseek).sort(),
   );
 });
+
+test("Gemini纯血只允许 antigravity 文本和图片适配器并默认使用它们", () => {
+  assert.equal(resolveAutomationMode({ automationMode: "gemini" }), "gemini");
+  assert.equal(modeAllowsAdapter("gemini", "text", "antigravity-agent"), true);
+  assert.equal(modeAllowsAdapter("gemini", "text", "codex-agent"), false);
+  assert.equal(modeAllowsAdapter("gemini", "text", "openai-compatible"), false);
+  assert.equal(modeAllowsAdapter("gemini", "image", "antigravity-image-agent"), true);
+  assert.equal(modeAllowsAdapter("gemini", "image", "codex-image-agent"), false);
+  assert.equal(modeAllowsAdapter("gemini", "video", "jimeng-browser"), true);
+  for (const key of TEXT_KEYS) assert.equal(modeDefaultProfile("gemini", key), "text-antigravity-local");
+  for (const key of IMAGE_KEYS) assert.equal(modeDefaultProfile("gemini", key), "image-antigravity-local");
+});

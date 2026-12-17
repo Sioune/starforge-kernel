@@ -42,6 +42,9 @@ export function providerAccountKey(profile: ProviderProfile): string {
   if (profile.adapter === "codex-agent" || profile.adapter === "codex-image-agent") {
     return `codex-local:${digest(process.env.CODEX_HOME ?? "default")}`;
   }
+  if (profile.adapter === "antigravity-agent" || profile.adapter === "antigravity-image-agent") {
+    return `antigravity-local:${digest(process.env.USERPROFILE ?? "default")}`;
+  }
   const endpoint = String(profile.config.baseUrl ?? "default").replace(/\/+$/u, "");
   const credential = resolveSecretValue(profile);
   return `provider:${digest(JSON.stringify([profile.adapter, endpoint, credential ? digest(credential) : profile.secretRef ?? "unconfigured"]))}`;
@@ -49,8 +52,9 @@ export function providerAccountKey(profile: ProviderProfile): string {
 
 export function providerAccountConcurrency(profile: ProviderProfile): number {
   const codex = profile.adapter === "codex-agent" || profile.adapter === "codex-image-agent";
+  const antigravity = profile.adapter === "antigravity-agent" || profile.adapter === "antigravity-image-agent";
   return positiveInt(profile.config.accountConcurrency,
-    positiveInt(process.env[codex ? "KERNEL_CODEX_ACCOUNT_CONCURRENCY" : "KERNEL_EXTERNAL_ACCOUNT_CONCURRENCY"], 2));
+    positiveInt(process.env[codex ? "KERNEL_CODEX_ACCOUNT_CONCURRENCY" : antigravity ? "KERNEL_ANTIGRAVITY_ACCOUNT_CONCURRENCY" : "KERNEL_EXTERNAL_ACCOUNT_CONCURRENCY"], antigravity ? 1 : 2));
 }
 
 export function providerProcessToken(): string { registerProviderProcessOwner(); return PROCESS_TOKEN; }

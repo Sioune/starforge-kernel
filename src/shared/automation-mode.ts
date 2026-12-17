@@ -2,6 +2,7 @@
  * 运行模式是项目级的生产通道契约。
  *
  * - codex：文本与图像内部工作流只允许 Codex 本机智能体。
+ * - gemini：文本走 Antigravity 本机智能体（Gemini），图像走 Antigravity 内置生图；只允许 antigravity 适配器。
  * - deepseek：文本走 DeepSeek 等外部 API，图像走外部 API；禁止任何 Codex 智能体。
  *
  * 这里只保留纯常量，前端和服务端共同读取，避免两边默认组合漂移。
@@ -87,6 +88,10 @@ export function modeAllowsAdapter(
   }
   return true;
 }
+
+export function isLocalAgentMode(mode: AutomationMode): boolean { return mode === "codex" || mode === "gemini"; }
+export function isLocalTextAdapter(adapter: string | undefined): boolean { return adapter === "codex-agent" || adapter === "antigravity-agent"; }
+export function isLocalImageAdapter(adapter: string | undefined): boolean { return adapter === "codex-image-agent" || adapter === "antigravity-image-agent"; }
 
 export function modeDefaultProfile(mode: AutomationMode, key: WorkflowPreferenceKey): string {
   return AUTOMATION_MODE_DEFAULTS[mode][key];
