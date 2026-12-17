@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -180,12 +180,27 @@ async function converse(ctx: AdapterContext, prompt: string, title: string): Pro
     message: "未发现正在运行的 Antigravity 语言服务；请先打开 Antigravity 并完成登录，再重试。" };
   const model = configText(ctx, "model") || "pro";
   const timeoutMs = Math.max(30_000, Number(configText(ctx, "timeoutMs")) || 1_800_000);
-  // Windows 命令行上限 32767 字符；agentapi new-conversation 只接受位置参数形式的 prompt。
-  if (prompt.length > 24_000) {
-    return { ok: false, code: "ANTIGRAVITY_PROMPT_TOO_LONG", retryable: false,
-      message: `提示词长度 ${prompt.length} 超过 Antigravity agentapi 的命令行承载上限（24000 字符）；请换用 Codex/API 通路或缩短提示词。` };
+  // Windows 命令行上限 32767 字符；超长提示词写到 Antigravity 自己的 scratch，会话里只传一个文件指针。
+  let taskPrompt = prompt;
+  if (prompt.length > 12_000) {
+    try {
+      const dir = join(AGY_HOME(), "scratch", "kernel-prompts");
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `${createHash("sha1").update(prompt).digest("hex")}.txt`);
+      writeFileSync(file, prompt, "utf8");
+      taskPrompt = [
+        "本次任务的完整说明较长，已保存为本机文本文件：",
+        file,
+        "请先用 read_file 读取该文件的全部内容，然后严格按其中的要求完成本次任务并给出最终答案。",
+        "不要修改这个文件；不要向用户提问；不要复述文件内容。",
+      ].join("\n");
+    } catch { /* 失败就按原长度走下面的限制检查 */ }
   }
-  const reply = agentapi(hub, ["new-conversation", `--model=${model}`, `--title=${title.slice(0, 80)}`, prompt]);
+  if (taskPrompt.length > 24_000) {
+    return { ok: false, code: "ANTIGRAVITY_PROMPT_TOO_LONG", retryable: false,
+      message: `提示词长度 ${prompt.length} 超过 Antigravity agentapi 的命令行承载上限（24000 字符），且写临时文件失败。` };
+  }
+  const reply = agentapi(hub, ["new-conversation", `--model=${model}`, `--title=${title.slice(0, 80)}`, taskPrompt]);
   type AgentApiEnvelope = { response?: { newConversation?: { conversationId?: string } }; error?: string };
   let parsed: AgentApiEnvelope | null = null;
   if (reply.ok) parsed = reply.json as AgentApiEnvelope;
