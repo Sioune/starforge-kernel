@@ -1295,7 +1295,7 @@ type CodexMountJobOptions = {
 
 function repairCodexMountingPrompt(issue: string): string {
   return [
-    "# 上一次 Codex 资产分析结果需要修正",
+    "# 上一次资产分析结果需要修正",
     "请重新输出完整 JSON，不要解释、不要 Markdown 代码围栏。",
     "每个分镜必须从 1 起连续出现一次，并且必须同时给出 shots 与 newEntities 数组。",
     `- 校验问题：${issue}`,
@@ -1313,9 +1313,9 @@ api.post("/episodes/:id/mount-assets/codex", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
   const profileId = workflowProfileForMode({ mode: mountMode, key: "kernel.engine.asset-mount.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
-  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "本机智能体组合不存在");
   if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" || profile.capability !== "text") {
-    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
+    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择本机智能体组合");
   }
   const shots = listShots(episode.id);
   if (shots.length === 0) return fail(c as never, 400, "NO_SHOTS", "该集还没有分镜，无法分析。");
@@ -1347,14 +1347,14 @@ api.post("/episodes/:id/mount-assets/codex/:jobId", (c) => {
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
   const stored = getJobExecution(c.req.param("jobId"));
   if (!stored || stored.job.targetId !== episode.id) {
-    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这集的 Codex 资产分析任务");
+    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这集的本机智能体资产分析任务");
   }
   const job = stored.job;
   if (job.status === "cancelled") return c.json({ ok: true, status: "cancelled", job, error: job.error });
   if (jobBusinessOwnerDisposition(stored.request.options?.pipelineOwner) !== "runnable")
     return fail(c as never, 409, "PIPELINE_OWNER_NOT_RUNNING", "原流水线已暂停、取消或换轮次；不会从旧资产分析结果创建返工任务");
   if (job.adapter !== "codex-agent" && job.adapter !== "antigravity-agent") {
-    return fail(c as never, 400, "JOB_NOT_CODEX_MOUNTING", "该任务不是 Codex 资产分析任务");
+    return fail(c as never, 400, "JOB_NOT_CODEX_MOUNTING", "该任务不是本机智能体资产分析任务");
   }
   if (job.status === "queued" || job.status === "running") {
     return c.json({ ok: true, status: job.status, job });
@@ -1386,14 +1386,14 @@ api.post("/episodes/:id/mount-assets/codex/:jobId", (c) => {
         },
       });
       if (retry.ok) {
-        return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮资产分析未通过校验，已自动交给 Codex 修正一次。" });
+        return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮资产分析未通过校验，已自动交给本机智能体修正一次。" });
       }
     }
     return c.json({
       ok: true,
       status: "failed",
       job,
-      error: { code: "CODEX_MOUNT_PLAN_INVALID", message: `Codex 资产分析结果无效：${planned.error.message}` },
+      error: { code: "CODEX_MOUNT_PLAN_INVALID", message: `本机智能体资产分析结果无效：${planned.error.message}` },
     });
   }
   return c.json({ ok: true, status: "succeeded", job, plan: planned.plan });
@@ -1521,7 +1521,7 @@ function resplitSourceFor(episode: ReturnType<typeof getEpisode>) {
 
 function repairCodexResplitPrompt(issues: string[]): string {
   return [
-    "# 上一次 Codex 拆镜结果需要修正",
+    "# 上一次拆镜结果需要修正",
     "请保留原剧本所有台词，并重新输出完整 JSON。不要解释，也不要只给局部修改。",
     ...issues.slice(0, 20).map((issue) => `- ${issue}`),
   ].join("\n");
@@ -1540,9 +1540,9 @@ api.post("/episodes/:id/resplit/codex", async (c) => {
   };
   const profileId = workflowProfileForMode({ mode: resplitMode, key: "kernel.engine.episode-resplit.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
-  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "本机智能体组合不存在");
   if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" || profile.capability !== "text") {
-    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
+    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择本机智能体组合");
   }
   const project = episodeProductionDefaults(episode);
   const minSeconds = Math.max(1, Number(body.minSeconds ?? project.minSeconds));
@@ -1595,14 +1595,14 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
   const stored = getJobExecution(c.req.param("jobId"));
   if (!stored || stored.job.targetId !== episode.id) {
-    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这集的 Codex 拆镜任务");
+    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这集的本机智能体拆镜任务");
   }
   const job = stored.job;
   if (job.status === "cancelled") return c.json({ ok: true, status: "cancelled", job, error: job.error });
   if (jobBusinessOwnerDisposition(stored.request.options?.pipelineOwner) !== "runnable")
     return fail(c as never, 409, "PIPELINE_OWNER_NOT_RUNNING", "原流水线已暂停、取消或换轮次；不会从旧拆镜结果创建返工任务");
   if (job.adapter !== "codex-agent" && job.adapter !== "antigravity-agent") {
-    return fail(c as never, 400, "JOB_NOT_CODEX_RESPLIT", "该任务不是 Codex 拆镜任务");
+    return fail(c as never, 400, "JOB_NOT_CODEX_RESPLIT", "该任务不是本机智能体拆镜任务");
   }
   const currentSource = resplitSourceFor(episode);
   const sourceIssue = resplitSourceProblem(currentSource);
@@ -1624,7 +1624,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
   const requestOptions = (stored.request.options ?? {}) as CodexResplitJobOptions;
   const options = requestOptions.resplit;
   if (!options) {
-    return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_JOB_INPUT_MISSING", message: "Codex 任务缺少拆镜约束" } });
+    return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_JOB_INPUT_MISSING", message: "本机智能体任务缺少拆镜约束" } });
   }
   const text = job.output?.kind === "text" ? job.output.text : "";
   let parsed: unknown;
@@ -1633,7 +1633,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
     parsed = extractJson(text ?? "");
   } catch (error) {
     parsed = null;
-    const message = `Codex 输出不是合法 JSON：${String(error)}`;
+    const message = `本机智能体输出不是合法 JSON：${String(error)}`;
     if ((requestOptions.resplitAttempt ?? 0) < 1) {
       const retry = createJob({
         capability: "text", targetType: "episode", targetId: episode.id, profileId: job.profileId,
@@ -1645,7 +1645,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
           options: { ...requestOptions, resplitAttempt: 1 },
         },
       });
-      if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮输出格式不合格，已自动交给 Codex 修正一次。" });
+      if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: "首轮输出格式不合格，已自动交给本机智能体修正一次。" });
     }
     parseError = message;
   }
@@ -1668,7 +1668,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
       },
     });
     if (retry.ok) return c.json({ ok: true, status: "retrying", job: retry.job, note: validated.problems.length || !validated.shots.length
-      ? "首轮结果未通过 EP 校验，已自动交给 Codex 修正一次。" : "首轮硬性校验已通过，正在优化对白自然度；合格原方案保留。" });
+      ? "首轮结果未通过 EP 校验，已自动交给本机智能体修正一次。" : "首轮硬性校验已通过，正在优化对白自然度；合格原方案保留。" });
   }
   if ((validated.problems.length > 0 || validated.shots.length === 0) && typeof requestOptions.retryOfJobId === "string") {
     const original = getJobExecution(requestOptions.retryOfJobId);
@@ -1966,7 +1966,7 @@ api.post("/assemblies/:id/director-run", async (c) => {
   const assembly = assemblyIdentity(assemblyId);
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   if (automationModeForDramaId(assembly.dramaId) === "deepseek") {
-    return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视觉审片通道；请使用人工精修，或切换 Codex 纯血模式。");
+    return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视觉审片通道；请使用人工精修，或切换 Codex 纯血或 Gemini纯血模式。");
   }
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string };
   const runKey = `manual:safe-director-v2:${newId("adr")}`;
@@ -2755,7 +2755,7 @@ api.post("/shots/:id/assets/:assetId/identity-qc", async (c) => {
   if (!shot || !asset || asset.shotId !== shot.id || asset.kind !== "video") {
     return fail(c as never, 404, "VIDEO_NOT_FOUND", "找不到这个分镜的视频候选");
   }
-  if (automationModeForShotId(shot.id) === "deepseek") return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视频视觉 QC 通道；请使用人工审核或切换 Codex 纯血模式。");
+  if (automationModeForShotId(shot.id) === "deepseek") return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的视频视觉 QC 通道；请使用人工审核或切换 Codex 纯血或 Gemini纯血模式。");
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string; force?: boolean };
   const qc = await runVideoIdentityQc(shot.id, asset.id, { profileId: body.profileId ?? workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: "kernel.engine.pipeline.text", capability: "text" }), force: body.force });
   return c.json({ ok: qc.status !== "error", qc }, qc.status === "error" ? 502 : 200);
@@ -3776,9 +3776,9 @@ api.post("/shots/:id/write-prompt/codex", async (c) => {
   if (!target) return fail(c as never, 400, "INVALID_TARGET", "target 只能是 keyframe / video");
   const profileId = workflowProfileForMode({ mode: promptMode, key: target === "keyframe" ? "kernel.engine.keyframe-prompt.text" : "kernel.engine.video-prompt.text", capability: "text", requestedProfileId: body.profileId });
   const profile = getProfile(profileId);
-  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "Codex 供应商组合不存在");
+  if (!profile) return fail(c as never, 404, "PROFILE_NOT_FOUND", "本机智能体组合不存在");
   if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" || profile.capability !== "text") {
-    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择 Codex 本机智能体组合");
+    return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择本机智能体组合");
   }
   const prepared = prepareShotPromptRequest(shot.id, target, {
     videoModel: target === "video" ? body.videoModel : undefined,
@@ -3854,12 +3854,12 @@ api.post("/shots/:id/write-prompt/codex/:jobId", async (c) => {
   if (!shot) return fail(c as never, 404, "SHOT_NOT_FOUND", "分镜不存在");
   const stored = promptResultExecution(c.req.param("jobId"), shot.id);
   if (!stored || stored.job.targetId !== shot.id) {
-    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这个分镜的 Codex 提示词任务");
+    return fail(c as never, 404, "CODEX_JOB_NOT_FOUND", "找不到这个分镜的本机智能体提示词任务");
   }
   const job = stored.job;
   const promptJobOptions = stored.request.options as CodexPromptJobOptions | undefined;
   if (job.adapter !== "codex-agent" && job.adapter !== "antigravity-agent" && !promptJobOptions?.remediationCycleId && !promptJobOptions?.promptTarget) {
-    return fail(c as never, 400, "JOB_NOT_CODEX_PROMPT", "该任务不是 Codex 提示词任务");
+    return fail(c as never, 400, "JOB_NOT_CODEX_PROMPT", "该任务不是本机智能体提示词任务");
   }
   const requestOptions = (stored.request.options ?? {}) as CodexPromptJobOptions;
   const target = requestOptions.promptTarget;
@@ -3895,7 +3895,7 @@ api.post("/shots/:id/write-prompt/codex/:jobId", async (c) => {
     if (remediation) {
       remediation = setRejectionRemediationStatus(remediation.id, "failed", {
         ...remediation.audit,
-        summary: job.error?.message ?? "Codex 提示词任务失败",
+        summary: job.error?.message ?? "本机智能体提示词任务失败",
         checkedAt: new Date().toISOString(),
       }) ?? remediation;
     }

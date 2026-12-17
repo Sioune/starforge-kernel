@@ -3073,7 +3073,7 @@ async function tickResplit(baseUrl: string, row: PipelineRow, config: EpisodePip
       narrativeEnhancement: true,
       profileId: config.textProfileId,
     });
-    setActiveJob(row, activeJobIdFrom(queued), "resplit", row.episode_id, `Codex 正在按正式对白优先规则拆分${episode?.code ?? "本集"}`);
+    setActiveJob(row, activeJobIdFrom(queued), "resplit", row.episode_id, `本机智能体正在按正式对白优先规则拆分${episode?.code ?? "本集"}`);
     return;
   }
   const task = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/resplit/codex/${row.active_job_id}`);
@@ -3134,7 +3134,7 @@ async function tickMountCurrent(baseUrl: string, row: PipelineRow, config: Episo
     const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/episodes/${row.episode_id}/mount-assets/codex`, {
       profileId: config.textProfileId,
     });
-    setActiveJob(row, activeJobIdFrom(queued), "mount-assets", row.episode_id, "Codex 正在逐镜分析人物、场景和道具");
+    setActiveJob(row, activeJobIdFrom(queued), "mount-assets", row.episode_id, "本机智能体正在逐镜分析人物、场景和道具");
     return;
   }
   const task = await apiCall<any>(baseUrl, "POST", `/api/episodes/${row.episode_id}/mount-assets/codex/${row.active_job_id}`);
@@ -6149,7 +6149,7 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
   if (!state.assemblyId) throw new PipelineApiError("ASSEMBLY_ID_MISSING", "流水线缺少总装编号");
   if (state.directorRegeneration) return tickDirectorRegeneration(baseUrl, row, config);
   if (pipelineConfig(row).automationMode === "deepseek") {
-    advance(row, "assembly-qc", "DeepSeek 模式不启用需要视觉证据的 Codex 总装导演；已跳过 AI 审片并继续总装 QC。", state);
+    advance(row, "assembly-qc", "DeepSeek 模式不启用需要视觉证据的本机智能体总装导演；已跳过 AI 审片并继续总装 QC。", state);
     return;
   }
   const inputVersion = assemblyDirectorInputVersion(state.assemblyId);
@@ -6164,7 +6164,7 @@ async function tickDirectorReview(baseUrl: string, row: PipelineRow, config: Epi
     // A changed manual edit/story/original file requires fresh evidence. A successful
     // run's own applied edit keeps its old key, so a crash cannot apply it twice.
     state = { ...state, directorRunKey: expectedKey };
-    updatePipeline(row, { state, message: "已建立幂等导演审片任务，等待 Codex 安全分析" });
+    updatePipeline(row, { state, message: "已建立幂等导演审片任务，等待本机智能体安全分析" });
     return;
   }
   updatePipeline(row, { message: "AI 总装导演正在逐镜检查连贯性、节奏拖沓、精神重复与语音保护" });

@@ -266,7 +266,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           setCurrentError("");
           setCodexPromptJob({ id: task.job.id, target, draftRead: reads[target], readOnly: true });
           setBusyKind(target === "keyframe" ? "write-kf" : "write-video");
-          setCurrentNote(task.note ?? "已恢复 Codex 审核任务，正在等待最终结果。");
+          setCurrentNote(task.note ?? "已恢复本机智能体审核任务，正在等待最终结果。");
           focusResult();
           return;
         }
@@ -279,13 +279,13 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         if (task.status === "succeeded" && task.result) {
           setCurrentError("");
           if (acceptPromptResult(target, task.result, reads[target])) {
-            setCurrentNote(task.note ?? "已恢复 Codex 完成结果。请在下方复核，确认后点击“保存提示词”。");
+            setCurrentNote(task.note ?? "已恢复本机智能体完成结果。请在下方复核，确认后点击“保存提示词”。");
           }
           reload();
           focusResult();
           return;
         }
-        setCurrentError(task.error?.message ?? "Codex 提示词任务没有返回可审核结果");
+        setCurrentError(task.error?.message ?? "本机智能体提示词任务没有返回可审核结果");
         if (target === "video") setVideoAuditRetryJobId(task.auditRetryJobId ?? "");
         reload();
         focusResult();
@@ -528,14 +528,14 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         if (task.status === "queued" || task.status === "running") {
           setCurrentError("");
           setCurrentNote(task.note ?? (task.status === "queued"
-            ? "Codex 提示词任务已入队，等待本机执行。"
-            : `Codex 正在读取分镜、资产引用与历史驳回要求，编写${target === "keyframe" ? "关键帧" : "视频"}提示词。`));
+            ? "本机智能体提示词任务已入队，等待本机执行。"
+            : `本机智能体正在读取分镜、资产引用与历史驳回要求，编写${target === "keyframe" ? "关键帧" : "视频"}提示词。`));
           return;
         }
         if (task.status === "retrying") {
           setCurrentError("");
           setCodexPromptJob({ id: task.job.id, target, videoModel: codexPromptJob.videoModel, draftRead, readOnly: codexPromptJob.readOnly });
-          setCurrentNote(task.note ?? "Codex 正在根据校验结果修正提示词。");
+          setCurrentNote(task.note ?? "本机智能体正在根据校验结果修正提示词。");
           return;
         }
         if (task.status === "assets_pending") {
@@ -553,16 +553,16 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         if (task.status === "succeeded" && task.result) {
           setCurrentError("");
           const applied = acceptPromptResult(target, task.result, draftRead, codexPromptJob.videoModel ?? currentVideoModel);
-          const externalPromptJob = task.job?.adapter !== "codex-agent";
+          const externalPromptJob = task.job?.adapter !== "codex-agent" && task.job?.adapter !== "antigravity-agent";
           if (applied) setCurrentNote(task.note ?? (target === "video"
             ? `「${task.job?.profileLabel ?? "模型"}」已完成独立写作和复审。请复核后点击“保存提示词”。`
             : externalPromptJob
             ? `「${task.job?.profileLabel ?? "外部模型"}」已完成并通过校验，结果已自动写回本分镜。`
-            : "Codex 已完成并通过校验。请复核后点击“保存提示词”。"));
+            : "本机智能体已完成并通过校验。请复核后点击“保存提示词”。"));
           reload();
           return;
         }
-        setCurrentError(task.error?.message ?? "Codex 提示词任务没有返回可用结果");
+        setCurrentError(task.error?.message ?? "本机智能体提示词任务没有返回可用结果");
         if (target === "video") setVideoAuditRetryJobId(task.auditRetryJobId ?? "");
         reload();
       } catch (e) {
@@ -1283,8 +1283,8 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
             </label>
             <button disabled={busyKind !== ""} onClick={() => void writePrompt("keyframe")}>
               {busyKind === "write-kf"
-                ? (keyframePromptUsesCodex ? "Codex 写作中…" : "AI 写作中…")
-                : (keyframePromptUsesCodex ? "Codex 写关键帧提示词" : "AI 写关键帧提示词")}
+                ? (keyframePromptUsesCodex ? "本机智能体写作中…" : "AI 写作中…")
+                : (keyframePromptUsesCodex ? "本机智能体写关键帧提示词" : "AI 写关键帧提示词")}
             </button>
           </div>
         </div>
@@ -1362,8 +1362,8 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
           <button className="primary" disabled={busyKind !== "" || !keyframePrompt.trim() || imageReferenceBlocked || remediationBlocksKeyframe}
             onClick={() => void generate("image", keyframePrompt, { aspectRatio: data?.dramaAspect ?? "3:4" }, imageProfileId)}>
             {busyKind === "image"
-              ? (imageUsesCodex ? "Codex 生图中…" : "生成中…")
-              : (imageUsesCodex ? "Codex 生成关键帧总图" : "生成关键帧总图")}
+              ? (imageUsesCodex ? "本机智能体生图中…" : "生成中…")
+              : (imageUsesCodex ? "本机智能体生成关键帧总图" : "生成关键帧总图")}
           </button>
           <span className="hint">画幅 {data?.dramaAspect ?? "3:4"} · 2×2 四宫格 · 与成片同比例</span>
         </div>
@@ -1396,8 +1396,8 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
             </label>
             <button disabled={busyKind !== ""} onClick={() => void writePrompt("video")}>
               {busyKind === "write-video"
-                ? (videoPromptUsesCodex ? "Codex 写作中…" : "AI 写作中…")
-                : (videoPromptUsesCodex ? "Codex 写视频提示词" : "AI 写视频提示词")}
+                ? (videoPromptUsesCodex ? "本机智能体写作中…" : "AI 写作中…")
+                : (videoPromptUsesCodex ? "本机智能体写视频提示词" : "AI 写视频提示词")}
             </button>
           </div>
         </div>

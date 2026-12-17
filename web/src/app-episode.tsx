@@ -297,12 +297,12 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
         }
         setPendingTaskResult(null);
         if (task.status === "queued" || task.status === "running") {
-          setNote(task.status === "queued" ? "Codex 任务已入队，等待本机执行。" : "Codex 正在阅读剧本并按 EP 约束拆分镜。")
+          setNote(task.status === "queued" ? "本机智能体任务已入队，等待本机执行。" : "本机智能体正在阅读剧本并按 EP 约束拆分镜。")
           return;
         }
         if (task.status === "retrying") {
           setCodexJobId(task.job.id);
-          setNote(task.note ?? "Codex 正在根据校验结果修正拆镜方案。")
+          setNote(task.note ?? "本机智能体正在根据校验结果修正拆镜方案。")
           return;
         }
         setBusy("");
@@ -316,7 +316,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
             narrativeEnhancement: task.options?.narrativeEnhancement === true } }, submitted.tokens);
           return;
         }
-        setError(task.error?.message ?? "Codex 拆镜任务没有返回可用方案");
+        setError(task.error?.message ?? "本机智能体拆镜任务没有返回可用方案");
       } catch (e) {
         if (!active || !draftFence.isActiveWrite(submitted.tokens)) return;
         setBusy("");
@@ -430,13 +430,13 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
       )}
       {!usesCodex && (
         <p className="hint" style={{ margin: "10px 0 0", color: "#79b8ff" }}>
-          当前为 DeepSeek 模式：正式拆镜只走外部 API 与普通 JSON 校验，不会创建 Codex 任务，也不会携带 Codex 严格 Schema。
+          当前为 DeepSeek 模式：正式拆镜只走外部 API 与普通 JSON 校验，不会创建本机智能体任务，也不会携带其严格 Schema。
         </p>
       )}
 
       <div className="row" style={{ marginTop: 12 }}>
         <button className="primary" disabled={busy !== ""} onClick={() => void run()}>
-          {busy === "codex" ? "Codex 生成正式分镜中…" : busy === "preview" ? "生成正式分镜中…（可能需 1 分钟）" : "生成正式拆镜方案"}
+          {busy === "codex" ? "本机智能体生成正式分镜中…" : busy === "preview" ? "生成正式分镜中…（可能需 1 分钟）" : "生成正式拆镜方案"}
         </button>
         {plan && blocked === null && (
           <button disabled={busy !== ""} onClick={() => void apply()}>
@@ -490,7 +490,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
       {(busy === "preview" || busy === "codex") && (
         <p className="hint" style={{ marginTop: 8 }}>
           {busy === "codex"
-            ? "Codex 在后台按 EP 规则重排分镜；首轮结果不合格时会自动修正一次。"
+            ? "本机智能体在后台按 EP 规则重排分镜；首轮结果不合格时会自动修正一次。"
             : "正在调用模型按 EP 规则重排分镜，并校验时长与分段连续性；不合格会自动重试一次。"}
         </p>
       )}
@@ -1546,13 +1546,13 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
         setPendingTaskResult(null);
         if (task.status === "queued" || task.status === "running") {
           setNote(task.status === "queued"
-            ? "Codex 资产分析任务已入队，等待本机执行。"
-            : "Codex 正在读取本集分镜、核对资产库，并生成待确认的挂载方案。");
+            ? "本机智能体资产分析任务已入队，等待本机执行。"
+            : "本机智能体正在读取本集分镜、核对资产库，并生成待确认的挂载方案。");
           return;
         }
         if (task.status === "retrying") {
           setCodexJobId(task.job.id);
-          setNote(task.note ?? "Codex 正在修正资产分析结果。");
+          setNote(task.note ?? "本机智能体正在修正资产分析结果。");
           return;
         }
         setBusy("");
@@ -1563,10 +1563,10 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
         }
         if (task.status === "succeeded" && task.plan) {
           setPlan(task.plan);
-          setNote("Codex 资产分析已完成并通过校验。请逐项复核后，再确认挂载。");
+          setNote("本机智能体资产分析已完成并通过校验。请逐项复核后，再确认挂载。");
           return;
         }
-        setError(task.error?.message ?? "Codex 资产分析任务没有返回可用方案");
+        setError(task.error?.message ?? "本机智能体资产分析任务没有返回可用方案");
       } catch (e) {
         if (!active || !draftFence.isCurrentWrite(submitted)) return;
         setBusy("");
@@ -1631,7 +1631,7 @@ export function MountAssetsPanel({ episodeId, onApplied, initialReviewJobId }: {
       <div className="between">
         <h2 style={{ margin: 0 }}>AI 分析并挂载资产</h2>
         <button className="primary" disabled={busy !== ""} onClick={() => void analyze()}>
-          {busy === "codex" ? "Codex 分析中…" : busy === "analyze" ? "分析中…" : "分析本集"}
+          {busy === "codex" ? "本机智能体分析中…" : busy === "analyze" ? "分析中…" : "分析本集"}
         </button>
       </div>
       <p className="hint" style={{ marginTop: 6 }}>

@@ -143,13 +143,19 @@ export const ENGINE_TASK_ROLE_LABEL: Record<EngineTaskRole, string> = {
   "video-generation": "视频生成通道",
 };
 
+export function localAgentBrand(adapter: string | undefined): "Codex" | "Gemini纯血" | undefined {
+  if (adapter === "codex-agent" || adapter === "codex-image-agent") return "Codex";
+  if (adapter === "antigravity-agent" || adapter === "antigravity-image-agent") return "Gemini纯血";
+  return undefined;
+}
+
 export function engineProfileLabel(profile: Profile, role: EngineTaskRole): string {
-  const isCodex = profile.adapter === "codex-agent" || profile.adapter === "codex-image-agent";
-  if (isCodex) {
+  const brand = localAgentBrand(profile.adapter);
+  if (brand) {
     const model = typeof profile.config.model === "string" && profile.config.model.trim()
       ? profile.config.model.trim()
       : "当前默认模型";
-    return `Codex · ${ENGINE_TASK_ROLE_LABEL[role]}（${model}）`;
+    return `${brand} · ${ENGINE_TASK_ROLE_LABEL[role]}（${model}）`;
   }
   if (profile.adapter === "jimeng-browser") return `网页自动化 · ${profile.label}`;
   if (profile.adapter.startsWith("local-")) return profile.label;
@@ -302,14 +308,17 @@ export type SubtitleNotice = {
 
 export function jobResultLabel(job: Job): string {
   if (job.reviewKind === "keyframe-prompt") return "关键帧提示词写作（不是生图）";
-  if (job.reviewKind === "video-prompt") return "Codex 视频提示词";
+  if (job.reviewKind === "video-prompt") { const brand = localAgentBrand(job.adapter); return brand ? `${brand} 视频提示词` : "视频提示词"; }
   if (job.reviewKind === "asset-brief") return "AI 资产设定";
   if (job.reviewKind === "episode-resplit") return "正式分镜 · 对白优先";
   if (job.reviewKind === "asset-mount") return "AI 分析并挂载资产";
   if (job.targetType === "asset-item" && job.adapter === "codex-image-agent") return "Codex 资产候选";
+  if (job.targetType === "asset-item" && job.adapter === "antigravity-image-agent") return "Gemini纯血 资产候选";
   if (job.targetType === "asset-item") return "资产候选";
   if (job.adapter === "codex-image-agent") return "Codex 关键帧总图生成";
+  if (job.adapter === "antigravity-image-agent") return "Gemini纯血 关键帧总图生成";
   if (job.adapter === "codex-agent") return "Codex 智能体方案";
+  if (job.adapter === "antigravity-agent") return "Gemini纯血 智能体方案";
   if (job.capability === "video") return "视频";
   if (job.capability === "image") return "关键帧总图";
   return "生成结果";

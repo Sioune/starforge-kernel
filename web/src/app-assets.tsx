@@ -791,7 +791,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
           {candidateSetupLocked
             ? "候选生成尚未启用：请先点击上方「AI 完善并自动批准」。完成后自动开放候选图引擎与生成按钮。"
             : imageUsesCodex
-            ? "使用当前 Codex 登录态和内置生图能力，任务在本机后台执行，结果自动回写候选区。"
+            ? "使用本机智能体的内置生图能力，任务在本机后台执行，结果自动回写候选区。"
             : imageProfileId
               ? "使用指定 API 生图组合，原有参考图、历史规避与候选审核机制保持不变。"
               : "由系统按优先级自动选择可用生图组合，保持原有生成机制。"}
