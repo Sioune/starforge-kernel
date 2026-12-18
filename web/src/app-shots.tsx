@@ -141,7 +141,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const keyframePromptUsesCodex = selectedKeyframePromptProfile?.adapter === "codex-agent" || selectedKeyframePromptProfile?.adapter === "antigravity-agent" || keyframePromptProfileId === "text-codex-local";
   const videoPromptUsesCodex = selectedVideoPromptProfile?.adapter === "codex-agent" || selectedVideoPromptProfile?.adapter === "antigravity-agent" || videoPromptProfileId === "text-codex-local";
   const selectedImageProfile = (imageProfiles.data?.profiles ?? []).find((profile) => profile.id === imageProfileId);
-  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || selectedImageProfile?.adapter === "antigravity-image-agent" || imageProfileId === "image-codex-local";
+  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || selectedImageProfile?.adapter === "antigravity-image-agent" || selectedImageProfile?.adapter === "gemini-app-image-agent" || imageProfileId === "image-codex-local";
   const selectedVideoProfile = (videoProfiles.data?.profiles ?? []).find((profile) => profile.id === videoProfileId);
   const videoUsesJimeng = selectedVideoProfile?.adapter === "jimeng-browser" || videoProfileId === "video-jimeng-browser";
   const selectedJimengVideoModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengVideoModel)

@@ -45,6 +45,9 @@ export function providerAccountKey(profile: ProviderProfile): string {
   if (profile.adapter === "antigravity-agent" || profile.adapter === "antigravity-image-agent") {
     return `antigravity-local:${digest(process.env.USERPROFILE ?? "default")}`;
   }
+  if (profile.adapter === "gemini-app-image-agent") {
+    return `gemini-app-local:${digest(process.env.USERPROFILE ?? "default")}`;
+  }
   const endpoint = String(profile.config.baseUrl ?? "default").replace(/\/+$/u, "");
   const credential = resolveSecretValue(profile);
   return `provider:${digest(JSON.stringify([profile.adapter, endpoint, credential ? digest(credential) : profile.secretRef ?? "unconfigured"]))}`;
@@ -53,8 +56,12 @@ export function providerAccountKey(profile: ProviderProfile): string {
 export function providerAccountConcurrency(profile: ProviderProfile): number {
   const codex = profile.adapter === "codex-agent" || profile.adapter === "codex-image-agent";
   const antigravity = profile.adapter === "antigravity-agent" || profile.adapter === "antigravity-image-agent";
+  const geminiApp = profile.adapter === "gemini-app-image-agent";
   return positiveInt(profile.config.accountConcurrency,
-    positiveInt(process.env[codex ? "KERNEL_CODEX_ACCOUNT_CONCURRENCY" : antigravity ? "KERNEL_ANTIGRAVITY_ACCOUNT_CONCURRENCY" : "KERNEL_EXTERNAL_ACCOUNT_CONCURRENCY"], antigravity ? 1 : 2));
+    positiveInt(process.env[codex ? "KERNEL_CODEX_ACCOUNT_CONCURRENCY"
+      : antigravity ? "KERNEL_ANTIGRAVITY_ACCOUNT_CONCURRENCY"
+        : geminiApp ? "KERNEL_GEMINI_APP_ACCOUNT_CONCURRENCY" : "KERNEL_EXTERNAL_ACCOUNT_CONCURRENCY"],
+    antigravity || geminiApp ? 1 : 2));
 }
 
 export function providerProcessToken(): string { registerProviderProcessOwner(); return PROCESS_TOKEN; }

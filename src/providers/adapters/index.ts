@@ -7,6 +7,7 @@ import { mockImageAdapter, mockTextAdapter, mockVideoAdapter } from "./mock.ts";
 import { codexAgentAdapter } from "./codex-agent.ts";
 import { codexImageAgentAdapter } from "./codex-image-agent.ts";
 import { antigravityAgentAdapter, antigravityImageAgentAdapter } from "./antigravity-agent.ts";
+import { geminiAppImageAgentAdapter } from "./gemini-app-image-agent.ts";
 import { jimengBrowserAdapter } from "./jimeng-browser.ts";
 import { viduVideoAdapter } from "./vidu-video.ts";
 
@@ -21,6 +22,7 @@ const adapters: ProviderAdapter[] = [
   codexImageAgentAdapter,
   antigravityAgentAdapter,
   antigravityImageAgentAdapter,
+  geminiAppImageAgentAdapter,
   imageOpenAiCompatibleAdapter,
   gptsApiImageAdapter,
   volcengineArkVideoAdapter,

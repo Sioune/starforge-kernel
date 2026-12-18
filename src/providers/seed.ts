@@ -315,6 +315,18 @@ export const DEFAULT_PROFILES: (Omit<ProviderProfile, "id"> & { id: string })[] 
     transfer: { dataClasses: ["prompt", "referenceImage"], payloadShape: "json-inline", note: "任务由本机 Antigravity 智能体调用内置 generate_image（Nano Banana）；参考图从本机路径交给 Antigravity 读取。" },
     features: { localAgent: true, builtInImageGeneration: true, supportsTextOnly: true, supportsMultiReference: true, aspectRatios: ["1:1", "2:3", "3:2", "9:16", "16:9", "4:3", "3:4"] },
   },
+  // ── 生图：Gemini 桌面 App（Windows UI 自动化，独立生图额度） ──
+  {
+    id: "image-gemini-app-local",
+    label: "Gemini纯血 · Gemini App 生图",
+    capability: "image",
+    adapter: "gemini-app-image-agent",
+    enabled: true,
+    priority: 30,
+    config: { model: "Neon 高", timeoutMs: 1_800_000, maxReferences: 4 },
+    transfer: { dataClasses: ["prompt", "referenceImage"], payloadShape: "json-inline", note: "由本机 Windows UI 自动化驱动可见的 Gemini 桌面 App：新对话、发送提示词、下载图片。参考图通过 App 文件选择器上传；不使用第三方 API key。" },
+    features: { localAgent: true, builtInImageGeneration: true, supportsTextOnly: true, supportsMultiReference: true, aspectRatios: ["1:1", "2:3", "3:2", "9:16", "16:9", "4:3", "3:4"] },
+  },
 ];
 
 /** 写入缺失的默认组合，不覆盖用户已经修改过的组合。 */

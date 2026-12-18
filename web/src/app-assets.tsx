@@ -327,7 +327,7 @@ export function AssetItemDetail({ itemId, reviewJobId }: { itemId: string; revie
 
   const item = data?.item;
   const selectedImageProfile = (imageProfiles.data?.profiles ?? []).find((profile) => profile.id === imageProfileId);
-  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || selectedImageProfile?.adapter === "antigravity-image-agent" || imageProfileId === "image-codex-local";
+  const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || selectedImageProfile?.adapter === "antigravity-image-agent" || selectedImageProfile?.adapter === "gemini-app-image-agent" || imageProfileId === "image-codex-local";
   const selectedBriefProfile = (textProfiles.data?.profiles ?? []).find((profile) => profile.id === briefProfileId);
   const briefUsesCodex = selectedBriefProfile?.adapter === "codex-agent" || selectedBriefProfile?.adapter === "antigravity-agent" || briefProfileId === "text-codex-local";
   const hasActiveJob = data?.candidates.some(() => false) ?? false;

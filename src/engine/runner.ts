@@ -63,6 +63,7 @@ export type WorkerLane =
   | "codex-analysis"
   | "antigravity-text"
   | "antigravity-image"
+  | "gemini-app-image"
   | "browser-automation"
   | "external-text"
   | "external-image"
@@ -82,6 +83,7 @@ export const WORKER_LANES: WorkerLane[] = [
   "codex-analysis",
   "antigravity-text",
   "antigravity-image",
+  "gemini-app-image",
   "browser-automation",
   "external-text",
   "external-image",
@@ -102,6 +104,7 @@ export const WORKER_LANE_LABELS: Record<WorkerLane, string> = {
   "codex-analysis": "通用分析智能体",
   "antigravity-text": "Gemini 纯血 · 文本智能体",
   "antigravity-image": "Gemini 纯血 · 生图智能体",
+  "gemini-app-image": "Gemini 纯血 · Gemini App 生图队列",
   "browser-automation": "网页自动化队列",
   "external-text": "外部文本 API 队列",
   "external-image": "外部生图 API 队列",
@@ -187,6 +190,7 @@ export function classifyWorkerLane(
   }
   if (profile?.adapter === "antigravity-agent") return "antigravity-text";
   if (profile?.adapter === "antigravity-image-agent") return "antigravity-image";
+  if (profile?.adapter === "gemini-app-image-agent") return "gemini-app-image";
   if (profile?.adapter === "jimeng-browser") return "browser-automation";
   if (profile?.adapter !== "codex-agent") {
     if (profile?.capability === "text") return "external-text";
