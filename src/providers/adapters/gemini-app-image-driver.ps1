@@ -288,7 +288,16 @@ try {
 
   # Restoring a previously minimized Gemini window is required: its Chromium
   # accessibility tree is blank until the window has been shown at least once.
+  # Gemini 1.28.1 sometimes ignores WindowPattern.SetWindowVisualState while the
+  # window is minimized (causing NEW_CHAT_TIMEOUT), so call Win32 ShowWindow too.
   try {
+    $null = Get-ForegroundWindowTitle
+    $windowHandle = [IntPtr]$win.Current.NativeWindowHandle
+    if ($windowHandle -ne [IntPtr]::Zero) {
+      [void][GeminiAppWin32]::ShowWindow($windowHandle, 9)
+      [void][GeminiAppWin32]::ShowWindow($windowHandle, 3)
+      Start-Sleep -Milliseconds 500
+    }
     $wp = $win.GetCurrentPattern([System.Windows.Automation.WindowPattern]::Pattern)
     $wp.SetWindowVisualState([System.Windows.Automation.WindowVisualState]::Maximized)
     Start-Sleep -Milliseconds 700
