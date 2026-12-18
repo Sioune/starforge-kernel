@@ -162,6 +162,11 @@ export function engineProfileLabel(profile: Profile, role: EngineTaskRole): stri
   return `API · ${profile.label}`;
 }
 
+export function displayErrorCode(code: string | undefined): string {
+  // Internal legacy error codes keep the CODEX_ prefix for compatibility; show a neutral name in the UI.
+  return (code ?? "").replace(/^CODEX_/, "LOCAL_AGENT_");
+}
+
 export function ErrorLine({ text }: { text: string }) {
   if (!text) return null;
   return <div className="err-box">{text}</div>;

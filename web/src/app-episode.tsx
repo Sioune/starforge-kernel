@@ -10,7 +10,7 @@ import { api, type EpisodePipeline, type Job, type EpisodeMountPlan, type Mounte
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode } from "../../src/shared/automation-mode.ts";
 import { PIPELINE_EXECUTION_MODE_LABELS, type PipelineExecutionMode } from "../../src/shared/pipeline-mode.ts";
 import { PROP_STATES, PROP_STATE_LABELS, type PropState } from "../../src/shots/prop-state-evidence.ts";
-import { stripClientReferenceManifests, ErrorLine, useEnginePreference, ProjectScopeContext, useAsync, profilesForMode, engineProfileLabel, JIMENG_VIDEO_MODELS, Crumbs, categoryLabel, ITEM_TYPE_LABEL, STATUS_LABEL, KIND_LABEL, categoryOptionsFor, ASSET_CATEGORY_META } from "./app-shared.tsx";
+import { stripClientReferenceManifests, ErrorLine, useEnginePreference, ProjectScopeContext, useAsync, profilesForMode, engineProfileLabel, displayErrorCode, JIMENG_VIDEO_MODELS, Crumbs, categoryLabel, ITEM_TYPE_LABEL, STATUS_LABEL, KIND_LABEL, categoryOptionsFor, ASSET_CATEGORY_META } from "./app-shared.tsx";
 
 export function ScriptBody({ text }: { text: string }) {
   const blocks = useMemo(() => {
@@ -892,7 +892,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
             <span>字幕成片 <b>{pipeline.finalComplete ? "已完成" : pipeline.outputs.subtitleTrackId ? "处理中" : "待生成"}</b></span>
           </div>
           {pipeline.outputs.assemblyId && <a className="assembly-download" href={`#/assembly/${pipeline.outputs.assemblyId}`}>打开本集总装 ›</a>}
-          {pipeline.error && <div className="pipeline-error"><b>{pipeline.error.code}</b>{pipeline.error.message}</div>}
+          {pipeline.error && <div className="pipeline-error"><b>{displayErrorCode(pipeline.error.code)}</b>{pipeline.error.message}</div>}
           {pipeline.directorWarnings?.length > 0 && <div className="pipeline-resume-audit">
             <strong>AI 总装导演 · 自动执行与人工验收提醒 {pipeline.directorWarnings.length} 项</strong>
             <span>自动化不会因此暂停。请在成片验收时对照原视频，特别核对对白、节奏、剧情因果和重生成镜头；未成功的项目明确保留原片，不会伪称已执行。</span>
