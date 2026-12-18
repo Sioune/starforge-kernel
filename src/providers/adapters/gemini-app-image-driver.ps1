@@ -165,6 +165,21 @@ public static class GeminiAppWin32 {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  public static bool ForceForeground(IntPtr hWnd) {
+    for (int i = 0; i < 5; i++) {
+      ShowWindow(hWnd, 9);
+      SetForegroundWindow(hWnd);
+      if (GetForegroundWindow() == hWnd) return true;
+      keybd_event(0x12, 0, 0, UIntPtr.Zero);
+      SetForegroundWindow(hWnd);
+      keybd_event(0x12, 0, 2, UIntPtr.Zero);
+      System.Threading.Thread.Sleep(150);
+      if (GetForegroundWindow() == hWnd) return true;
+    }
+    return GetForegroundWindow() == hWnd;
+  }
   public static string ForegroundTitle() {
     var buffer = new StringBuilder(1024);
     GetWindowText(GetForegroundWindow(), buffer, buffer.Capacity);
@@ -192,6 +207,18 @@ public static class GeminiAppWin32 {
     }, IntPtr.Zero);
     return found;
   }
+  public static int CloseWindowsStartingWith(string prefix) {
+    int count = 0;
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      if (!IsWindowVisible(hWnd)) return true;
+      var buffer = new StringBuilder(1024);
+      GetWindowText(hWnd, buffer, buffer.Capacity);
+      if (buffer.ToString().StartsWith(prefix)) { PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero); count += 1; }
+      return true;
+    }, IntPtr.Zero);
+    return count;
+  }
+
   public static int CloseWindowsTitled(string title) {
     int count = 0;
     EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
@@ -213,7 +240,8 @@ function Close-StrayOpenDialogs {
   $null = Get-ForegroundWindowTitle
   for ($i = 0; $i -lt 4; $i++) {
     $closed = 0
-    try { $closed = [GeminiAppWin32]::CloseWindowsTitled("打开") } catch { $closed = 0 }
+    try { $closed += [GeminiAppWin32]::CloseWindowsTitled("打开") } catch { }
+    try { $closed += [GeminiAppWin32]::CloseWindowsStartingWith("blob:") } catch { }
     if ($closed -le 0) { break }
     Start-Sleep -Milliseconds 350
   }
@@ -365,9 +393,8 @@ try {
       Write-Result @{ ok = $false; code = "GEMINI_APP_UPLOAD_DIALOG_MISSING"; message = "点击上传文件后 20 秒内没有出现文件选择对话框。"; retryable = $true }
       exit 0
     }
-    [void][GeminiAppWin32]::SetForegroundWindow($dialogHwnd)
-    Start-Sleep -Milliseconds 500
-    if ((Get-ForegroundWindowTitle) -ne "打开") {
+    if (-not [GeminiAppWin32]::ForceForeground($dialogHwnd)) {
+      try { Close-StrayOpenDialogs } catch { }
       Write-Result @{ ok = $false; code = "GEMINI_APP_UPLOAD_DIALOG_NOT_FOCUSED"; message = "参考图文件对话框已打开但无法取得前台焦点。"; retryable = $true }
       exit 0
     }
@@ -464,6 +491,12 @@ try {
     Write-Result @{ ok = $false; code = "GEMINI_APP_DOWNLOAD_MENU_NOT_FOUND"; message = "Gemini App 图片菜单里找不到「下载」。"; retryable = $false }
     exit 0
   }
+  # A failed previous attempt can leave a blob save dialog open. Accepting that
+  # stale dialog would return the previous job's image (wrong retrieval). Clean
+  # stale dialogs and require a fresh blob window for this download.
+  Close-StrayOpenDialogs
+  $staleBlob = [GeminiAppWin32]::FindWindowStartingWith("blob:")
+  if ($staleBlob -ne [IntPtr]::Zero) { Close-StrayOpenDialogs }
   $downloadItem.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
 
   # The image is prepared asynchronously; a native save dialog titled
@@ -478,9 +511,8 @@ try {
     Write-Result @{ ok = $false; code = "GEMINI_APP_DOWNLOAD_DIALOG_MISSING"; message = "点击「下载」后 30 秒内没有出现保存对话框。"; retryable = $true }
     exit 0
   }
-  [void][GeminiAppWin32]::SetForegroundWindow($dialogHwnd)
-  Start-Sleep -Milliseconds 500
-  if ((Get-ForegroundWindowTitle) -notlike "blob:*") {
+  if (-not [GeminiAppWin32]::ForceForeground($dialogHwnd)) {
+    try { Close-StrayOpenDialogs } catch { }
     Write-Result @{ ok = $false; code = "GEMINI_APP_DOWNLOAD_DIALOG_NOT_FOCUSED"; message = "保存对话框已打开但无法取得前台焦点。"; retryable = $true }
     exit 0
   }
