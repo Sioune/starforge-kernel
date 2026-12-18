@@ -158,17 +158,65 @@ using System;
 using System.Text;
 using System.Runtime.InteropServices;
 public static class GeminiAppWin32 {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
   public static string ForegroundTitle() {
     var buffer = new StringBuilder(1024);
     GetWindowText(GetForegroundWindow(), buffer, buffer.Capacity);
     return buffer.ToString();
   }
+  public static IntPtr FindWindowTitled(string title) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      if (!IsWindowVisible(hWnd)) return true;
+      var buffer = new StringBuilder(1024);
+      GetWindowText(hWnd, buffer, buffer.Capacity);
+      if (buffer.ToString() == title) { found = hWnd; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static IntPtr FindWindowStartingWith(string prefix) {
+    IntPtr found = IntPtr.Zero;
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      if (!IsWindowVisible(hWnd)) return true;
+      var buffer = new StringBuilder(1024);
+      GetWindowText(hWnd, buffer, buffer.Capacity);
+      if (buffer.ToString().StartsWith(prefix)) { found = hWnd; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static int CloseWindowsTitled(string title) {
+    int count = 0;
+    EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+      if (!IsWindowVisible(hWnd)) return true;
+      var buffer = new StringBuilder(1024);
+      GetWindowText(hWnd, buffer, buffer.Capacity);
+      if (buffer.ToString() == title) { PostMessage(hWnd, 0x0010, IntPtr.Zero, IntPtr.Zero); count += 1; }
+      return true;
+    }, IntPtr.Zero);
+    return count;
+  }
 }
 "@ -ErrorAction SilentlyContinue
     return [GeminiAppWin32]::ForegroundTitle()
   } catch { return "" }
+}
+
+function Close-StrayOpenDialogs {
+  $null = Get-ForegroundWindowTitle
+  for ($i = 0; $i -lt 4; $i++) {
+    $closed = 0
+    try { $closed = [GeminiAppWin32]::CloseWindowsTitled("打开") } catch { $closed = 0 }
+    if ($closed -le 0) { break }
+    Start-Sleep -Milliseconds 350
+  }
 }
 
 function Find-NewGeminiDownload {
@@ -207,6 +255,8 @@ try {
     Write-Result @{ ok = $false; code = "GEMINI_APP_NOT_RUNNING"; message = "未找到 Gemini 桌面 App 窗口。请打开并登录 Gemini App 后重试。"; retryable = $false }
     exit 0
   }
+
+  Close-StrayOpenDialogs
 
   # Restoring a previously minimized Gemini window is required: its Chromium
   # accessibility tree is blank until the window has been shown at least once.
@@ -294,13 +344,33 @@ try {
       exit 0
     }
     $uploadItem.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    Start-Sleep -Milliseconds 1000
+    $dialogHwnd = Wait-Until {
+      $h = [GeminiAppWin32]::FindWindowTitled("打开")
+      if ($h -ne [IntPtr]::Zero) { return $h }
+      return $null
+    } -Seconds 20 -IntervalMs 250
+    if ($null -eq $dialogHwnd) {
+      Write-Result @{ ok = $false; code = "GEMINI_APP_UPLOAD_DIALOG_MISSING"; message = "点击上传文件后 20 秒内没有出现文件选择对话框。"; retryable = $true }
+      exit 0
+    }
+    [void][GeminiAppWin32]::SetForegroundWindow($dialogHwnd)
+    Start-Sleep -Milliseconds 500
+    if ((Get-ForegroundWindowTitle) -ne "打开") {
+      Write-Result @{ ok = $false; code = "GEMINI_APP_UPLOAD_DIALOG_NOT_FOCUSED"; message = "参考图文件对话框已打开但无法取得前台焦点。"; retryable = $true }
+      exit 0
+    }
     try { [System.Windows.Forms.Clipboard]::SetText($refPath) } catch { }
-    Start-Sleep -Milliseconds 200
+    Start-Sleep -Milliseconds 250
     [System.Windows.Forms.SendKeys]::SendWait("^v")
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 500
     [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
-    Start-Sleep -Milliseconds 1500
+    $dialogClosed = Wait-Until { [GeminiAppWin32]::FindWindowTitled("打开") -eq [IntPtr]::Zero } -Seconds 15 -IntervalMs 300
+    if (-not $dialogClosed) {
+      try { Close-StrayOpenDialogs } catch { }
+      Write-Result @{ ok = $false; code = "GEMINI_APP_REFERENCE_UPLOAD_FAILED"; message = "参考图文件对话框没有关闭（文件名可能无效）；未提交生图任务。"; retryable = $false }
+      exit 0
+    }
+    Start-Sleep -Milliseconds 1200
     $uploaded += 1
   }
 
@@ -387,18 +457,21 @@ try {
   # The image is prepared asynchronously; a native save dialog titled
   # "blob:null/..." opens a few seconds later and becomes foreground.  Accept
   # its default filename in Downloads (the app chooses a unique suffix itself).
-  $dialogSeen = $false
-  $dialogDeadline = (Get-Date).AddSeconds(30)
-  while ((Get-Date) -lt $dialogDeadline) {
-    $ft = Get-ForegroundWindowTitle
-    if ($ft -like "blob:*") { $dialogSeen = $true; break }
-    Start-Sleep -Milliseconds 500
-  }
-  if (-not $dialogSeen) {
+  $dialogHwnd = Wait-Until {
+    $h = [GeminiAppWin32]::FindWindowStartingWith("blob:")
+    if ($h -ne [IntPtr]::Zero) { return $h }
+    return $null
+  } -Seconds 30 -IntervalMs 500
+  if ($null -eq $dialogHwnd) {
     Write-Result @{ ok = $false; code = "GEMINI_APP_DOWNLOAD_DIALOG_MISSING"; message = "点击「下载」后 30 秒内没有出现保存对话框。"; retryable = $true }
     exit 0
   }
-  Start-Sleep -Milliseconds 400
+  [void][GeminiAppWin32]::SetForegroundWindow($dialogHwnd)
+  Start-Sleep -Milliseconds 500
+  if ((Get-ForegroundWindowTitle) -notlike "blob:*") {
+    Write-Result @{ ok = $false; code = "GEMINI_APP_DOWNLOAD_DIALOG_NOT_FOCUSED"; message = "保存对话框已打开但无法取得前台焦点。"; retryable = $true }
+    exit 0
+  }
   [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
 
   $newFile = Wait-Until { Find-NewGeminiDownload $before } -Seconds 30 -IntervalMs 500
