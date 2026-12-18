@@ -305,6 +305,15 @@ try {
     Write-Result @{ ok = $false; code = "GEMINI_APP_PROMPT_FILE_MISSING"; message = "找不到 Gemini App 提示词临时文件。"; retryable = true }
     exit 0
   }
+  # A previous failed driver run may still have a generation running in its
+  # conversation.  Stop it before creating the next chat; otherwise the new
+  # generation can sit queued and the stop button may appear much later.
+  $oldStop = Find-ElementByName $win ([System.Windows.Automation.ControlType]::Button) "停止回答"
+  if ($null -ne $oldStop) {
+    try { $oldStop.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+    Start-Sleep -Milliseconds 600
+  }
+
   $promptText = [System.IO.File]::ReadAllText($PromptFile, [System.Text.Encoding]::UTF8)
   $references = @()
   if ($ReferenceListFile -and (Test-Path -LiteralPath $ReferenceListFile)) {
@@ -447,7 +456,7 @@ try {
       $failure = @{ ok = $false; code = "GEMINI_APP_IMAGE_UNAVAILABLE"; message = "Gemini App 没有生成图片：" + (ShortText $response 500); retryable = $false }
       break
     }
-    if (-not $hasStop -and $noStopPolls -ge 3 -and ($stopSeen -or ((Get-Date) - $sentAt).TotalSeconds -gt 15)) {
+    if (-not $hasStop -and $noStopPolls -ge 3 -and $stopSeen) {
       Start-Sleep -Milliseconds 800
       $recheckNames = Get-ButtonNames $win
       if ($recheckNames.Contains("停止回答")) { $noStopPolls = 0; continue }
