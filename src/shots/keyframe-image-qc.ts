@@ -649,7 +649,8 @@ async function executeKeyframeImageQc(
     `本次实际参考图清单：\n${evidence.manifest}`,
     `另输出图1中以下已知道具的逐格可见状态 propStates：${propNames.length ? propNames.join("、") : "无，返回空数组"}。只依据候选图1，不得用提示词、参考图或前镜推断当前实际状态。`,
     "每条记录 propName、panel(first/transition-1/transition-2/last)、state、holder、note、confidence(clear/uncertain)。state：worn佩戴、held持有、in-container在容器内、released已释放、airborne在空中飞散、falling正在下落、on-ground已在地上、visible仅可见无法判定归属、absent明确未出现。记录容器时 note 写清容器和位置；佩戴/持有必须指明 holder。模糊或看不清标 uncertain，不得凭预期补齐。仅记录真实可辨状态，空中到落地是合法状态变化，不要求前后格状态相同。",
-    "只输出符合 schema 的 JSON。hardIssues 只能填写上述硬门禁；其余问题全部放入 warnings。",
+    "输出 JSON 对象必须包含所有这些顶层字段，不得省略：overall（pass|warning|fail）、score（0-100 的数字）、summary（一句话结论）、hardIssues、warnings、feedback、findings、propStates。hardIssues 只能填写上述硬门禁；它与 findings 中 severity=error 的 message 逐字一致，warnings 与 severity=warning 的 message 逐字一致，feedback 仅汇总 error 的 repair.instruction。",
+    "只输出符合 schema 的 JSON，不要 Markdown 代码围栏或 JSON 之外的说明。hardIssues 只能填写上述硬门禁；其余问题全部放入 warnings。",
   ].join("\n");
   const invoked = await invokeText({
     prompt,
