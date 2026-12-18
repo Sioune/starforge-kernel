@@ -371,9 +371,17 @@ async function runImage(ctx: AdapterContext, request: WorkerRequest): Promise<Ad
       if (Date.now() - idleSince > 8_000) break;
     } else idleSince = 0;
   }
+  const finalAnswer = String(transcriptAnswer(outcome.conversationId) ?? outcome.text);
   if (!actual || !existsSync(actual)) {
+    // 会话本身成功结束、但 image-generator 的 generate_image 被配额挡住时，主会话会回复一段说明文字而不会产出图片。
+    // 明确归类成配额错误并停止自动重试，避免把真正原因误报为“没有找到生成的图片”并反复重试消耗配额。
+    if (/RESOURCE_EXHAUSTED|exhausted your capacity|image generation quota exceeded|配额.{0,12}(?:耗尽|已用完|不足)|配额.{0,24}重置/i.test(finalAnswer)) {
+      const quotaLine = finalAnswer.split(/\r?\n/).find(line => /配额|quota|RESOURCE_EXHAUSTED|exhausted/i.test(line))?.trim().slice(0, 400) ?? finalAnswer.trim().slice(0, 400);
+      return failure("ANTIGRAVITY_IMAGE_QUOTA_EXHAUSTED", `Antigravity 生图配额已耗尽（Nano Banana generate_image）：${quotaLine}`, false,
+        { conversationId: outcome.conversationId, answer: finalAnswer.slice(0, 600) });
+    }
     return failure("ANTIGRAVITY_IMAGE_MISSING", "Antigravity 会话已成功结束，但没有找到生成的图片。", true,
-      { conversationId: outcome.conversationId, answer: String(transcriptAnswer(outcome.conversationId) ?? outcome.text).slice(0, 400) });
+      { conversationId: outcome.conversationId, answer: finalAnswer.slice(0, 400) });
   }
   const bytes = readFileSync(actual);
   const size = imageSize(bytes);
