@@ -145,16 +145,22 @@ export function parseReviewFindings(value: unknown, context: { kind: ReviewKind;
       || !nonempty(f.condition) || !nonempty(f.message) || !nonempty(f.expected)
       || !f.repair || !REPAIR_ACTIONS.includes(f.repair.action) || typeof f.repair.instruction !== "string")
       throw new Error("审核发现缺少适用依据、严重性、期望状态或修复动作");
-    if (!Array.isArray(f.evidence) || !f.evidence.length || f.evidence.some(e =>
+    // DeepSeek JSON mode sometimes returns a single evidence object instead of the 
+    // one-element array required by the schema.  Accept exactly that shape after 
+    // validating every field below; arrays and all other invalid shapes stay as-is.
+    const rawEvidence = (f as { evidence?: unknown }).evidence;
+    const evidence = Array.isArray(rawEvidence) ? rawEvidence
+      : rawEvidence && typeof rawEvidence === "object" ? [rawEvidence] : rawEvidence;
+    if (!Array.isArray(evidence) || !evidence.length || evidence.some(e =>
       !e || !sources.has(e.sourceId) || !nonempty(e.location) || !nonempty(e.observation)))
       throw new Error("审核证据缺失或引用了未提供的来源");
     if (f.severity === "error" && (rule.severity !== "error" || f.applicability !== "applicable"
-      || !nonempty(f.repair.instruction) || !f.evidence.some(e => e.sourceId !== "rubric")))
+      || !nonempty(f.repair.instruction) || !evidence.some(e => e.sourceId !== "rubric")))
       throw new Error("审核把提醒、适用性不确定或没有产物证据的问题升为硬门禁");
     if (f.applicability === "not-applicable" && f.severity !== "info") throw new Error("不适用规则不能成为审核问题");
     return { ruleId: f.ruleId, applicability: f.applicability, condition: f.condition.trim(), severity: f.severity,
       ...(legacyCameraWarning ? { sourceRuleId: original.ruleId } : {}),
-      message: f.message.trim(), evidence: f.evidence.map(e => ({ sourceId: e.sourceId, location: e.location.trim(), observation: e.observation.trim() })),
+      message: f.message.trim(), evidence: evidence.map(e => ({ sourceId: e.sourceId, location: e.location.trim(), observation: e.observation.trim() })),
       expected: f.expected.trim(), repair: { action: f.repair.action, instruction: f.repair.instruction.trim() } };
   });
 }
