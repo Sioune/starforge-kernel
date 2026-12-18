@@ -292,7 +292,16 @@ try {
 
   $newChat = Find-ElementByName $win ([System.Windows.Automation.ControlType]::Hyperlink) "发起新对话"
   if ($null -eq $newChat) {
-    Write-Result @{ ok = $false; code = "GEMINI_APP_NEW_CHAT_NOT_FOUND"; message = "Gemini App 界面上找不到「发起新对话」按钮，界面可能已更新。"; retryable = $false }
+    # Gemini desktop 1.28.1 启动后会折叠侧边栏。此时先点「主菜单」展开，
+    # 「发起新对话」才会出现在无障碍树里。
+    $mainMenu = Find-ElementByName $win ([System.Windows.Automation.ControlType]::Button) "主菜单"
+    if ($null -ne $mainMenu) {
+      try { $mainMenu.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+      $newChat = Wait-Until { Find-ElementByName $win ([System.Windows.Automation.ControlType]::Hyperlink) "发起新对话" } -Seconds 15 -IntervalMs 300
+    }
+  }
+  if ($null -eq $newChat) {
+    Write-Result @{ ok = $false; code = "GEMINI_APP_NEW_CHAT_NOT_FOUND"; message = "Gemini App 界面上找不到「发起新对话」按钮（已尝试展开主菜单侧边栏），界面可能已更新。"; retryable = $false }
     exit 0
   }
   $newChat.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -300,7 +309,10 @@ try {
   $fresh = Wait-Until {
     $doc = Get-Document $win
     if ($null -ne $doc) {
-      try { if ([string]$doc.Current.Name -eq "Google Gemini") { return $true } } catch { }
+      try {
+        $normalizedTitle = (([string]$doc.Current.Name -replace '\p{Cf}', '').Trim())
+        if ($normalizedTitle -eq "Google Gemini") { return $true }
+      } catch { }
     }
     return $false
   } -Seconds 20 -IntervalMs 500
