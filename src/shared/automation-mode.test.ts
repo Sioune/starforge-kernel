@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   AUTOMATION_MODE_DEFAULTS,
+  keyframeReviewProfileIdForMode,
   modeAllowsAdapter,
   modeDefaultProfile,
   resolveAutomationMode,
@@ -80,4 +81,11 @@ test("Gemini纯血文本走 antigravity，图片默认走 Gemini App 并兼容 a
   assert.equal(modeAllowsAdapter("gemini", "video", "jimeng-browser"), true);
   for (const key of TEXT_KEYS) assert.equal(modeDefaultProfile("gemini", key), "text-antigravity-local");
   for (const key of IMAGE_KEYS) assert.equal(modeDefaultProfile("gemini", key), "image-gemini-app-local");
+});
+
+
+test("Gemini keyframe-total-image review routes to DeepSeek without changing other modes", () => {
+  assert.equal(keyframeReviewProfileIdForMode("gemini", "text-antigravity-local"), "text-deepseek");
+  assert.equal(keyframeReviewProfileIdForMode("codex", "text-codex-local"), "text-codex-local");
+  assert.equal(keyframeReviewProfileIdForMode("deepseek", ""), "");
 });

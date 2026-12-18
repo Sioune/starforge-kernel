@@ -112,7 +112,7 @@ import {checkpointMessageInfo,checkpointMessageFields,independentAssetStatusMess
 import type { ManualShotHold } from "./manual-shot-hold.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
 import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
-import { AUTOMATION_MODE_DEFAULTS, isLocalTextAdapter, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
+import { AUTOMATION_MODE_DEFAULTS, isLocalTextAdapter, keyframeReviewProfileIdForMode, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
   generateAssemblySubtitles,
   assemblySubtitleRenderInputVersion,
@@ -1910,7 +1910,7 @@ function invalidateManualKeyframeReview(snapshot: PipelineRow): void {
 async function reviewManualKeyframeContinuation(row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
   let current = currentManualKeyframeReview(row);
   if (!current) { invalidateManualKeyframeReview(row); return; }
-  const profileId = reviewProfileFor(config, true);
+  const profileId = keyframeReviewProfileFor(config);
   if (!profileId) throw new PipelineApiError("KEYFRAME_IMAGE_QC_UNAVAILABLE", "人工候选保留；需配置图片审核通道，不重新生图", false);
   const retry = current.state.activeRecoveryKey ? current.state.recoveryIssues?.[current.state.activeRecoveryKey] : undefined;
   const configuredTimeout = Number(getProfile(profileId)?.config.timeoutMs) || 20 * 60_000;
@@ -3179,6 +3179,10 @@ function reviewProfileFor(config: EpisodePipelineConfig, visual = false): string
   }
   if (mode === "codex") return "text-codex-local";
   return config.textProfileId;
+}
+/** Keyframe-total-image QC uses DeepSeek in Gemini-pure mode; other visual/text reviews are unchanged. */
+function keyframeReviewProfileFor(config: EpisodePipelineConfig): string {
+  return keyframeReviewProfileIdForMode(config.automationMode ?? "codex", reviewProfileFor(config, true));
 }
 function reviewedPrompt(base: string, review: AutoReviewResult, label = "自动审核修正要求"): string {
   if (review.status !== "fail") return base;
@@ -5235,7 +5239,7 @@ async function reviewCompletedKeyframeDependency(row: PipelineRow, config: Episo
     throw block(qc.report?.summary ?? "原关键帧质检未通过，请在前镜候选中处理");
   }
   if (qc?.status === "error" && qc.error?.retryable === false) throw block(qc.error.message);
-  const profileId = config.autoReviewEnabled !== false ? reviewProfileFor(config, true) : undefined;
+  const profileId = config.autoReviewEnabled !== false ? keyframeReviewProfileFor(config) : undefined;
   if (!profileId) throw block("没有启用可用的图片复审通道，请配置审核或人工复核前镜");
   const record = { shotId, assetId: image.id, inputSignature: qc?.reviewSignature, status: "running", checkedAt: nowIso() };
   const state = pipelineState(row);
@@ -5304,7 +5308,7 @@ async function tickGenerationStage(
       const next = { ...state }; delete next.resumedSelectedKeyframe;
       updatePipeline(row, { state: next, message: "续跑期间优选图已变化，按当前原检查点重新核对" }); return;
     }
-    const profileId = reviewProfileFor(config, true);
+    const profileId = keyframeReviewProfileFor(config);
     if (!profileId) throw new PipelineApiError("KEYFRAME_IMAGE_QC_UNAVAILABLE", "原优选图跨镜质检已过期，需配置审核通道或人工复核；不重新生图");
     updatePipeline(row, { message: `${shot.code} 正在更新原优选图跨镜质检；不重放旧生图或资产发现任务` });
     const qc = await runKeyframeImageQc(shot.id, image.id, { profileId });
@@ -5407,7 +5411,7 @@ async function tickGenerationStage(
       updatePipeline(row, { state: { ...state, activeAction: "prop-evidence-audit", activeTargetId: evidence.shotId,
         propEvidenceAudits: { ...state.propEvidenceAudits, [evidence.assetId]: { inputSignature: evidence.inputSignature, attempts, status: "running" } } },
         message: `正在从已优选图核验 ${evidence.propNames.join("、")} 的真实状态；不重新生图` });
-      const qc = await runKeyframeImageQc(evidence.shotId, evidence.assetId, { profileId: reviewProfileFor(config, true), force: true });
+      const qc = await runKeyframeImageQc(evidence.shotId, evidence.assetId, { profileId: keyframeReviewProfileFor(config), force: true });
       const current = reloadPipeline(row);
       if (!current || current.run_id !== row.run_id || current.status !== "running") return;
       const fresh = pipelineState(current);
@@ -5691,7 +5695,7 @@ async function tickGenerationStage(
     }
     if (capability === "video" && config.autoReviewEnabled !== false) {
       const keyframe = selectedAssets(shot.id, "image");
-      const reviewProfileId = reviewProfileFor(config, true);
+      const reviewProfileId = keyframeReviewProfileFor(config);
       if (keyframe && reviewProfileId) {
         const currentQc = getKeyframeImageQc(keyframe.id);
         if (!currentQc?.manualReview?.valid && (!currentQc || ["stale", "error", "pending", "running"].includes(currentQc.status) || currentQc.report?.version !== "keyframe-image-qc-v3")) {
@@ -5817,7 +5821,7 @@ async function tickGenerationStage(
       }
     }
     if (config.autoReviewEnabled !== false) {
-      const reviewProfileId = reviewProfileFor(config, true);
+      const reviewProfileId = keyframeReviewProfileFor(config);
       if (!reviewProfileId) {
         if (keyframePolicyWithoutVisualReview(config.executionMode ?? "end-to-end", config.runScope ?? "production") === "manual-gate") {
           updatePipeline(row, {
@@ -6038,7 +6042,7 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
         updatePipeline(row, { state: { ...pipelineState(row), activeAction: "director-keyframe-qc", activeTargetId: shot.id },
           message: `${task.shotCode} 正在重新核验原关键帧，只重审、不重新付费生图` });
         const prior = pipelineState(row), issue = prior.activeRecoveryKey ? prior.recoveryIssues?.[prior.activeRecoveryKey] : undefined;
-        qc = await runKeyframeImageQc(shot.id, image.id, { profileId: reviewProfileFor(config, true) ?? config.textProfileId });
+        qc = await runKeyframeImageQc(shot.id, image.id, { profileId: keyframeReviewProfileFor(config) ?? config.textProfileId });
         const owner = reloadPipeline(row);
         if (!owner || owner.status !== "running" || owner.run_id !== row.run_id) return;
         row = owner;

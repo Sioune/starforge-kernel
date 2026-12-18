@@ -5,7 +5,7 @@ import { listRejections } from "../assets/asset-items.ts";
 import { getJobExecution } from "../engine/runner.ts";
 import { withJobBusinessOwner } from "../engine/job-business-owner.ts";
 import { getProfile } from "../providers/registry.ts";
-import { modeAllowsAdapter } from "../shared/automation-mode.ts";
+import { GEMINI_KEYFRAME_REVIEW_PROFILE_ID, keyframeReviewProfileIdForMode, modeAllowsAdapter } from "../shared/automation-mode.ts";
 import { automationModeForShotId } from "../workflow/automation-mode.ts";
 import { getKeyframeImageQc, runKeyframeImageQc } from "../shots/keyframe-image-qc.ts";
 import { keyframeInputSignature } from "./episode-pipeline.ts";
@@ -51,9 +51,12 @@ export function manualKeyframeQcContext(shotId: string): ManualKeyframeQcContext
     "SELECT id,run_id,config_json FROM episode_pipelines WHERE episode_id=?", shot.episodeId);
   const config = fromJson<{ reviewProfileId?: string; autoReviewEnabled?: boolean }>(parent?.config_json, {});
   if (config.autoReviewEnabled === false) return;
-  const profileId = config.reviewProfileId ?? (automationMode === "gemini" ? "text-antigravity-local" : "text-codex-local");
+  const fallbackProfileId = config.reviewProfileId ?? (automationMode === "gemini" ? "text-antigravity-local" : "text-codex-local");
+  const profileId = keyframeReviewProfileIdForMode(automationMode, fallbackProfileId);
   const profile = getProfile(profileId);
-  if (!profile?.enabled || profile.capability !== "text" || !modeAllowsAdapter(automationMode, "text", profile.adapter)) return;
+  const geminiDeepSeekReview = automationMode === "gemini" && profileId === GEMINI_KEYFRAME_REVIEW_PROFILE_ID;
+  if (!profile?.enabled || profile.capability !== "text"
+    || (!geminiDeepSeekReview && !modeAllowsAdapter(automationMode, "text", profile.adapter))) return;
   return { shotId, sourceSignature: keyframeInputSignature(shot), profileId,
     ...(parent ? { pipelineId: parent.id, runId: parent.run_id } : {}),
     preferredAssetId: selectedAssets(shotId, "image")?.id ?? null };

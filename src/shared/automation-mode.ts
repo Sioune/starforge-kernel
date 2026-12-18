@@ -28,6 +28,12 @@ export const AUTOMATION_MODE_LABELS: Record<AutomationMode, string> = {
   gemini: "Gemini纯血",
 };
 
+/** Gemini纯血把“关键帧总图审核”单独交给 DeepSeek；其他文本/图像工作流保持原通道。 */
+export const GEMINI_KEYFRAME_REVIEW_PROFILE_ID = "text-deepseek";
+export function keyframeReviewProfileIdForMode(mode: AutomationMode, fallback: string): string {
+  return mode === "gemini" ? GEMINI_KEYFRAME_REVIEW_PROFILE_ID : fallback;
+}
+
 export const AUTOMATION_MODE_DEFAULTS: Record<AutomationMode, Record<WorkflowPreferenceKey, string>> = {
   codex: {
     "kernel.engine.asset-brief.text": "text-codex-local",

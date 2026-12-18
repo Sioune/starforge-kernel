@@ -140,7 +140,7 @@ import {
   normalizeAutomationPreferences, patchAutomationPreferences, resolveAutomationMode, switchAutomationPreferences,
   workflowProfileForMode,
 } from "./workflow/automation-mode.ts";
-import { isLocalAgentMode, type AutomationMode } from "./shared/automation-mode.ts";
+import { isLocalAgentMode, keyframeReviewProfileIdForMode, type AutomationMode } from "./shared/automation-mode.ts";
 import { AUTOMATIC_IMAGE_LIMIT_KEY, parseAutomaticImageLimit } from "./shared/automatic-image-limit.ts";
 import { planReferencePacking } from "./shots/reference-packer.ts";
 import { inspectKeyframeReadiness } from "./shots/keyframe-readiness.ts";
@@ -2743,7 +2743,11 @@ api.post("/shots/:id/assets/:assetId/keyframe-qc", async (c) => {
     return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的图片视觉 QC 通道；候选图会保留，但不能自动判为通过。");
   }
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string; force?: boolean };
-  const qc = await runKeyframeImageQc(shot.id, asset.id, { profileId: body.profileId ?? workflowProfileForMode({ mode: automationModeForShotId(shot.id), key: "kernel.engine.pipeline.text", capability: "text" }), force: body.force });
+  const qcMode = automationModeForShotId(shot.id);
+  const defaultQcProfile = workflowProfileForMode({ mode: qcMode, key: "kernel.engine.pipeline.text", capability: "text" });
+  const qc = await runKeyframeImageQc(shot.id, asset.id, {
+    profileId: body.profileId?.trim() || keyframeReviewProfileIdForMode(qcMode, defaultQcProfile), force: body.force,
+  });
   // A saved QC error is a complete business receipt. Network/unknown write
   // handling must not hide it as an ambiguous upstream HTTP failure.
   return c.json({ ok: true, qc });
