@@ -428,6 +428,7 @@ try {
   $sentAt = Get-Date
   $deadline = $sentAt.AddSeconds($TimeoutSeconds)
   $stopSeen = $false
+  $noStopPolls = 0
   $completed = $false
   $failure = $null
   while ((Get-Date) -lt $deadline) {
@@ -435,7 +436,7 @@ try {
     $names = Get-ButtonNames $win
     if ($names.Contains("分享图片")) { $completed = $true; break }
     $hasStop = $names.Contains("停止回答")
-    if ($hasStop) { $stopSeen = $true }
+    if ($hasStop) { $stopSeen = $true; $noStopPolls = 0 } else { $noStopPolls += 1 }
 
     $response = Get-ResponseText $win
     if ($response -match "RESOURCE_EXHAUSTED|exhausted your capacity|image generation quota exceeded|quota.{0,20}(reset|exceeded)|配额.{0,12}(耗尽|不足|已用完|达到上限)|配额.{0,20}重置") {
@@ -446,9 +447,11 @@ try {
       $failure = @{ ok = $false; code = "GEMINI_APP_IMAGE_UNAVAILABLE"; message = "Gemini App 没有生成图片：" + (ShortText $response 500); retryable = $false }
       break
     }
-    if (-not $hasStop -and ($stopSeen -or ((Get-Date) - $sentAt).TotalSeconds -gt 15)) {
+    if (-not $hasStop -and $noStopPolls -ge 3 -and ($stopSeen -or ((Get-Date) - $sentAt).TotalSeconds -gt 15)) {
       Start-Sleep -Milliseconds 800
-      if ((Get-ButtonNames $win).Contains("分享图片")) { $completed = $true; break }
+      $recheckNames = Get-ButtonNames $win
+      if ($recheckNames.Contains("停止回答")) { $noStopPolls = 0; continue }
+      if ($recheckNames.Contains("分享图片")) { $completed = $true; break }
       $late = Get-ResponseText $win
       if ($late -match "RESOURCE_EXHAUSTED|exhausted your capacity|image generation quota exceeded|quota.{0,20}(reset|exceeded)|配额.{0,12}(耗尽|不足|已用完|达到上限)") {
         $failure = @{ ok = $false; code = "GEMINI_APP_IMAGE_QUOTA_EXHAUSTED"; message = "Gemini App 生图配额已耗尽（或达到上限）：" + (ShortText $late 500); retryable = $false }
