@@ -1413,6 +1413,65 @@ async function main() {
       console.log(JSON.stringify({ ok: true, jobId, taskState: task.state, configuredSettings, settingsDebug, durationDebug, ...snapshot }, null, 2));
       return;
     }
+    if (command === "prepare") {
+      const claimed = await acquireLease(kernelApi, jobId, task);
+      leaseToken = claimed.leaseToken;
+      await openGeneratePage(page, task);
+      const conversation = await ensureNewConversation(page, task, kernelApi, jobId);
+      Object.assign(task, (await patchTask(kernelApi, jobId, leaseToken, { conversationWitness: conversation.witness })).task);
+      const selectedMode = await selectMode(page);
+      const modelAudit = await selectModel(page, task.browserModel);
+      await configureSettings(page, task);
+      await waitForPageStable(page);
+      await nameTaskConversation(page, task, kernelApi, jobId, leaseToken);
+      await waitForPageStable(page);
+      const uploadResult = await uploadReferences(page, task, {
+        isCurrent: isCurrentUpload,
+        onProgress: async (progress) => console.log(JSON.stringify({ jobId, referenceUpload: progress })),
+      });
+      const promptResult = await fillPrompt(page, task.prompt);
+      // Jimeng may recompute duration after the prompt body changes. Re-apply
+      // settings at the final prepared-state boundary, then prove that doing so
+      // did not disturb the already uploaded references or prompt.
+      const finalSettings = await configureSettings(page, task);
+      const finalUploadAudit = await remoteReferenceAudit(page, task.referenceImages.length);
+      if (finalUploadAudit.receivedCount !== task.referenceImages.length
+        || finalUploadAudit.uniqueCount !== task.referenceImages.length
+        || finalUploadAudit.duplicateCount !== 0) {
+        throw new Error(`最终参数复核后参考图审计失败：期望 ${task.referenceImages.length}，实际 ${finalUploadAudit.receivedCount}，唯一 ${finalUploadAudit.uniqueCount}`);
+      }
+      const finalPromptAudit = await auditPrompt(page, task.prompt);
+      if (!finalPromptAudit.canonicalMatch || finalPromptAudit.expectedSha256 !== task.promptSha256) {
+        throw new Error(`最终参数复核后提示词全文审计失败：${JSON.stringify(finalPromptAudit)}`);
+      }
+      const readiness = await submitReadiness(page);
+      await patchTask(kernelApi, jobId, leaseToken, {
+        state: "awaiting_confirmation",
+        uploadedReferenceCount: finalUploadAudit.receivedCount,
+        uploadAudit: finalUploadAudit,
+        generationSettingsAudit: finalSettings,
+        promptHash: task.promptSha256,
+        automationCheckpoint: "prompt_filled",
+        error: "",
+      });
+      leaseToken = await releaseLease(kernelApi, jobId, leaseToken);
+      console.log(JSON.stringify({
+        ok: true,
+        jobId,
+        command: "prepare",
+        conversation,
+        selectedMode,
+        modelAudit,
+        uploadResult,
+        promptResult,
+        finalUploadAudit,
+        finalSettings,
+        finalPromptAudit,
+        submitReadiness: readiness,
+        checkpoint: "prompt_filled",
+      }, null, 2));
+      return;
+    }
     if (command === "resume-prompt") {
       const claimed = await acquireLease(kernelApi, jobId, task);
       leaseToken = claimed.leaseToken;
