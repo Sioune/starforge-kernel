@@ -28,10 +28,10 @@ export const AUTOMATION_MODE_LABELS: Record<AutomationMode, string> = {
   gemini: "Gemini纯血",
 };
 
-/** Gemini纯血把“关键帧总图审核”单独交给 DeepSeek；其他文本/图像工作流保持原通道。 */
+/** 关键帧总图审核使用 DeepSeek 多模态；Gemini纯血与 DeepSeek 模式都走这个独立审核通道，其他文本/图像工作流保持原通道。 */
 export const GEMINI_KEYFRAME_REVIEW_PROFILE_ID = "text-deepseek";
 export function keyframeReviewProfileIdForMode(mode: AutomationMode, fallback: string): string {
-  return mode === "gemini" ? GEMINI_KEYFRAME_REVIEW_PROFILE_ID : fallback;
+  return mode === "codex" ? fallback : GEMINI_KEYFRAME_REVIEW_PROFILE_ID;
 }
 
 export const AUTOMATION_MODE_DEFAULTS: Record<AutomationMode, Record<WorkflowPreferenceKey, string>> = {

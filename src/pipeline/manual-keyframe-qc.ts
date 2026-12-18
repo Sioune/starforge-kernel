@@ -46,7 +46,7 @@ function firstReceiptRow(): number {
 export function manualKeyframeQcContext(shotId: string): ManualKeyframeQcContext | undefined {
   const shot = getShot(shotId);
   const automationMode = shot ? automationModeForShotId(shotId) : "deepseek";
-  if (!shot || automationMode === "deepseek") return;
+  if (!shot) return;
   const parent = get<{ id: string; run_id: string; config_json: string }>(
     "SELECT id,run_id,config_json FROM episode_pipelines WHERE episode_id=?", shot.episodeId);
   const config = fromJson<{ reviewProfileId?: string; autoReviewEnabled?: boolean }>(parent?.config_json, {});

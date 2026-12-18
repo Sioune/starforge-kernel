@@ -2739,9 +2739,6 @@ api.post("/shots/:id/assets/:assetId/keyframe-qc", async (c) => {
   if (!shot || !asset || asset.shotId !== shot.id || asset.kind !== "image") {
     return fail(c as never, 404, "KEYFRAME_NOT_FOUND", "找不到这个分镜的关键帧候选");
   }
-  if (automationModeForShotId(shot.id) === "deepseek") {
-    return fail(c as never, 409, "AUTOMATION_MODE_VISUAL_CHANNEL_DISABLED", "当前为 DeepSeek 模式，没有可用的图片视觉 QC 通道；候选图会保留，但不能自动判为通过。");
-  }
   const body = (await c.req.json().catch(() => ({}))) as { profileId?: string; force?: boolean };
   const qcMode = automationModeForShotId(shot.id);
   const defaultQcProfile = workflowProfileForMode({ mode: qcMode, key: "kernel.engine.pipeline.text", capability: "text" });

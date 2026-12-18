@@ -84,8 +84,8 @@ test("Gemini纯血文本走 antigravity，图片默认走 Gemini App 并兼容 a
 });
 
 
-test("Gemini keyframe-total-image review routes to DeepSeek without changing other modes", () => {
+test("Gemini/DeepSeek keyframe-total-image review routes to DeepSeek; Codex keeps its review profile", () => {
   assert.equal(keyframeReviewProfileIdForMode("gemini", "text-antigravity-local"), "text-deepseek");
   assert.equal(keyframeReviewProfileIdForMode("codex", "text-codex-local"), "text-codex-local");
-  assert.equal(keyframeReviewProfileIdForMode("deepseek", ""), "");
+  assert.equal(keyframeReviewProfileIdForMode("deepseek", ""), "text-deepseek");
 });
