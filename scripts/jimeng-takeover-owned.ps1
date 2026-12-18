@@ -17,6 +17,19 @@ if ($env:KERNEL_INTERNAL_TOKEN) { $AuthHeaders["x-starforge-session"] = $env:KER
 if ($env:KERNEL_WORKSPACE_KEY) { $AuthHeaders["x-starforge-workspace"] = $env:KERNEL_WORKSPACE_KEY }
 . (Join-Path $PSScriptRoot 'start-no-console-process.ps1')
 
+# The service is launched with an absolute node path, not necessarily with node on PATH.
+# The deterministic DeepSeek-compatible takeover must use the same node executable.
+function Resolve-NodeExecutable {
+  $candidates = @($env:KERNEL_NODE_EXECUTABLE, $env:STARFORGE_TEST_NODE, (Get-Command node -ErrorAction SilentlyContinue).Source)
+  if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'nodejs\node.exe') }
+  $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
+  if ($programFilesX86) { $candidates += (Join-Path $programFilesX86 'nodejs\node.exe') }
+  foreach ($candidate in $candidates) {
+    if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
+  }
+  throw 'node.exe not found for the Jimeng deterministic takeover; set KERNEL_NODE_EXECUTABLE.'
+}
+
 # Startup handshake: no Chrome, network task mutation or model invocation before durable PID binding.
 # A server crash before the READY line closes stdin: an unregistered wrapper exits harmlessly.
 $ReadyLine = [Console]::ReadLine()
@@ -121,11 +134,11 @@ $LatestResponse = Invoke-RestMethod -Headers $AuthHeaders -Uri "$KernelApi/api/b
 if (-not (Test-ActiveBoundTask $LatestResponse.task)) { exit 0 }
 if ($DeterministicScript -and -not (Test-SubmittedTask $LatestResponse.task)) {
   $Action = if ([string]$LatestResponse.task.state -in @('awaiting_confirmation', 'auto_confirming')) { 'submit' } else { 'prepare' }
-  $Node = (Get-Command node -ErrorAction Stop).Source
+  $Node = Resolve-NodeExecutable
   & $Node $WatchScript $Action --jobId $JobId --kernelApi $KernelApi --cdpUrl $CdpUrl --workerSlot $WorkerSlot --profileDir $ProfileDir
   exit $LASTEXITCODE
 }
 if (-not (Test-SubmittedTask $LatestResponse.task)) { throw 'Submission evidence disappeared; refusing collection on an unverified task.' }
-$Node = (Get-Command node -ErrorAction Stop).Source
+$Node = Resolve-NodeExecutable
 & $Node $WatchScript watch --jobId $JobId --kernelApi $KernelApi --cdpUrl $CdpUrl --workerSlot $WorkerSlot --profileDir $ProfileDir
 exit $LASTEXITCODE

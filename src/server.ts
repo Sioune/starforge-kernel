@@ -366,7 +366,8 @@ async function startJimengTakeover(
       const child = spawn(powershell, args, {
         cwd: projectDir,
         windowsHide: true,
-        env: { ...jimengControllerEnv(controller.kind), KERNEL_INTERNAL_TOKEN: internalToken(), KERNEL_WORKSPACE_KEY: currentWorkspace().key },
+        env: { ...jimengControllerEnv(controller.kind), KERNEL_NODE_EXECUTABLE: process.execPath,
+          KERNEL_INTERNAL_TOKEN: internalToken(), KERNEL_WORKSPACE_KEY: currentWorkspace().key },
         stdio: ["pipe", "pipe", "pipe"],
       });
       jimengActiveChildren += 1;
