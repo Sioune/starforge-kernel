@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import type {
   AdapterContext,
   AdapterResult,
@@ -5,7 +6,7 @@ import type {
   SyncOutput,
   WorkerRequest,
 } from "../types.ts";
-import { cfg, cfgNumber, fetchOpenAiModelList, joinUrl } from "./shared.ts";
+import { cfg, cfgNumber, fetchOpenAiModelList, joinUrl, mimeForPath } from "./shared.ts";
 
 /**
  * DeepSeek 文本适配器。
@@ -19,9 +20,28 @@ async function run(ctx: AdapterContext, request: WorkerRequest): Promise<Adapter
   const path = cfg(ctx.profile, "chatPath", "/chat/completions");
   const systemPrompt = String(request.options?.codexSystemPrompt ?? cfg(ctx.profile, "systemPrompt", ""));
 
-  const messages: { role: string; content: string }[] = [];
+  type ImagePart = { type: "image_url"; image_url: { url: string; detail: "high" } };
+  type TextPart = { type: "text"; text: string };
+  const images: ImagePart[] = [];
+  for (const [index, reference] of (request.referenceImages ?? []).entries()) {
+    let url = "";
+    if (reference.path) {
+      if (!existsSync(reference.path)) {
+        return { ok: false, error: { code: "VISION_INPUT_MISSING", message: `视觉证据 ${index + 1} 文件不存在：${reference.title ?? reference.path}`, retryable: false } };
+      }
+      const mime = mimeForPath(reference.path, "");
+      if (!["image/jpeg", "image/png", "image/gif", "image/webp"].includes(mime)) {
+        return { ok: false, error: { code: "VISION_INPUT_TYPE_UNSUPPORTED", message: `视觉证据 ${index + 1} 不是支持的图片格式：${mime || reference.path}`, retryable: false } };
+      }
+      url = `data:${mime};base64,${readFileSync(reference.path).toString("base64")}`;
+    } else if (reference.url && /^https?:\/\//u.test(reference.url)) {
+      url = reference.url;
+    }
+    if (url) images.push({ type: "image_url", image_url: { url, detail: "high" } });
+  }
+  const messages: { role: string; content: string | Array<TextPart | ImagePart> }[] = [];
   if (systemPrompt) messages.push({ role: "system", content: systemPrompt });
-  messages.push({ role: "user", content: request.prompt });
+  messages.push({ role: "user", content: images.length ? [{ type: "text", text: request.prompt }, ...images] : request.prompt });
 
   let response: Response;
   try {

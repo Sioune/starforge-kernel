@@ -41,3 +41,31 @@ test("未截断的 DeepSeek 回答保持正常返回", async () => {
   assert.equal(result.ok, true);
   if (result.ok) assert.deepEqual(result.output, { kind: "text", text: "完整答复" });
 });
+
+
+test("DeepSeek Flash 多模态：referenceImages 按顺序编码为 image_url data URL", async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "deepseek-vision-test-"));
+  const a = join(dir, "candidate.png"), b = join(dir, "reference.jpg");
+  writeFileSync(a, Buffer.from([0x89, 0x50, 0x4e, 0x47])); writeFileSync(b, Buffer.from([0xff, 0xd8, 0xff]));
+  try {
+    let captured: any;
+    const ctx: AdapterContext = { ...context("完整答复", "stop"), fetch: async (_url, init) => {
+      captured = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "完整答复" } }] }), { status: 200 });
+    } };
+    const result = await deepseekChatAdapter.run!(ctx, { prompt: "审核关键帧", referenceImages: [
+      { role: "visual-evidence", path: a, title: "候选图" }, { role: "visual-evidence", path: b, title: "参考图" },
+    ] });
+    assert.equal(result.ok, true);
+    const content = captured.messages.find((m: any) => m.role === "user").content;
+    assert.ok(Array.isArray(content));
+    assert.equal(content.length, 3);
+    assert.equal(content[0].type, "text");
+    assert.match(content[1].image_url.url, /^data:image\/png;base64,/);
+    assert.match(content[2].image_url.url, /^data:image\/jpeg;base64,/);
+    assert.equal(content[1].image_url.detail, "high");
+  } finally { rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); }
+});

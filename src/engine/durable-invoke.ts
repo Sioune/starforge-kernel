@@ -153,7 +153,12 @@ function execute(row: CallRow, profile: ProviderProfile): boolean {
     return false;
   }
   if (ownerState() === "waiting") { cancelProviderLeaseRequest(row.id); return false; }
-  if (scope.dramaId && !profileAllowedForMode(automationModeForDramaId(scope.dramaId), "text", profile)) {
+  // Gemini-pure mode deliberately delegates keyframe-total-image QC to DeepSeek
+  // (deepseek-flash is multimodal).  This narrow exception does not open other
+  // text work to cross-mode profiles.
+  const keyframeReviewCrossMode = scope.taskRole === "keyframe-image-qc" && profile.id === "text-deepseek"
+    && automationModeForDramaId(scope.dramaId ?? "") === "gemini";
+  if (scope.dramaId && !keyframeReviewCrossMode && !profileAllowedForMode(automationModeForDramaId(scope.dramaId), "text", profile)) {
     finish(row.id, failure("AUTOMATION_MODE_CHANGED", "项目运行模式已改变；原文本组合不属于当前模式，不执行也不跨模式回退。", false));
     return false;
   }
