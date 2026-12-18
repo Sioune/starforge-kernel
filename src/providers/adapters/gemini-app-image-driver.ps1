@@ -438,6 +438,7 @@ try {
   $deadline = $sentAt.AddSeconds($TimeoutSeconds)
   $stopSeen = $false
   $noStopPolls = 0
+  $followUps = 0
   $completed = $false
   $failure = $null
   while ((Get-Date) -lt $deadline) {
@@ -462,6 +463,31 @@ try {
       if ($recheckNames.Contains("停止回答")) { $noStopPolls = 0; continue }
       if ($recheckNames.Contains("分享图片")) { $completed = $true; break }
       $late = Get-ResponseText $win
+      if ($late -match "工具调用.{0,20}(?:额度|上限)|工具调用.{0,20}耗尽|tool[ -]?call.{0,20}(?:limit|quota)") {
+        if ($followUps -lt 1) {
+          $followComposer = Wait-Until {
+            foreach ($e in (Get-ElementsByType $win ([System.Windows.Automation.ControlType]::Edit))) {
+              try { if (([string]$e.Current.Name) -like "*Gemini 输入提示*") { return $e } } catch { }
+            }
+            return $null
+          } -Seconds 10 -IntervalMs 300
+          if ($null -ne $followComposer) {
+            $followComposer.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern).SetValue("需要，请继续按原提示词生成完整图片。")
+            Start-Sleep -Milliseconds 300
+            $followSend = Wait-Until { Find-ElementByName $win ([System.Windows.Automation.ControlType]::Button) "发送" } -Seconds 10 -IntervalMs 250
+            if ($null -ne $followSend) {
+              $followSend.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+              $followUps += 1
+              $sentAt = Get-Date
+              $stopSeen = $false
+              $noStopPolls = 0
+              continue
+            }
+          }
+        }
+        $failure = @{ ok = $false; code = "GEMINI_APP_TOOL_CALL_LIMIT"; message = "Gemini App 单次回复的工具调用额度已耗尽：" + (ShortText $late 500); retryable = $true }
+        break
+      }
       if ($late -match "RESOURCE_EXHAUSTED|exhausted your capacity|image generation quota exceeded|quota.{0,20}(reset|exceeded)|配额.{0,12}(耗尽|不足|已用完|达到上限)") {
         $failure = @{ ok = $false; code = "GEMINI_APP_IMAGE_QUOTA_EXHAUSTED"; message = "Gemini App 生图配额已耗尽（或达到上限）：" + (ShortText $late 500); retryable = $false }
       } else {

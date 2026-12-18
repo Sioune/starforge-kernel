@@ -92,6 +92,9 @@ export function buildGeminiAppPrompt(
   }
   const ratio = request.options?.aspectRatio;
   if (typeof ratio === "string" && ratio.trim()) parts.push(`画幅比例：${ratio.trim()}`);
+  if (request.prompt.includes("实际参考附件映射")) {
+    parts.push("附件编号说明：正文若仍使用合并前的「参考图N」编号，以文末「实际参考附件映射」和已上传的拼版参考图为准（人物身份板的 FACE/OUTFIT 分区、场景、关键道具、补充板的 S01/S02… 分区）。不要因为编号不一致停下或要求重新上传，直接按映射生成。");
+  }
   parts.push("只生成一张最终图片，并直接显示图片；不要写代码、不要提问、不要只给文字说明。");
   return parts.join("\n\n");
 }
