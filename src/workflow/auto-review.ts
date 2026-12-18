@@ -91,6 +91,7 @@ export function autoReviewRequest(input: AutoReviewInput): WorkerRequest {
       input.kind === "video-prompt"
         ? "只输出 JSON：status=pass/fail，score=0-100，issues 为明确硬性问题字符串数组，warnings 为非阻断提醒字符串数组，feedback 为针对硬性问题可融入正文改写的中文动态修正指令；不得追加旧生图修正或投诉，无硬性问题时 feedback 为空字符串。"
         : "只输出 JSON：status=pass/fail，score=0-100，issues 为明确硬性问题字符串数组，warnings 为非阻断提醒字符串数组，feedback 为针对硬性问题可融入生成提示词正文的中文修正要求；无硬性问题时 feedback 为空字符串。",
+      "输出 JSON 必须包含 status、score、issues、warnings、feedback、findings 六项；findings 必须存在并为逐项发现数组（无发现时返回 []），每项字段和证据须符合上文规则。issues 必须逐字等于 findings 中 severity=error 的 message 数组；warnings 必须逐字等于 severity=warning 的 message 数组。",
     ].join("\n"),
     referenceImages: input.imagePaths?.map((path, index) => ({ role: "visual-evidence", path, title: `视觉证据 ${index + 1}` })),
     options: { codexOutputSchema: { ...AUTO_REVIEW_SCHEMA, properties: { ...AUTO_REVIEW_SCHEMA.properties,
