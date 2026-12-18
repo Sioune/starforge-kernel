@@ -3843,7 +3843,11 @@ api.post("/shots/:id/write-prompt/codex/:jobId/retry-audit", (c) => {
   const parsed = parseShotPromptOutput(shot.id, "video", stored.job.output?.text ?? "", stored.job.profileLabel,
     options.videoReferenceManifest, options.videoPromptModel, undefined, options.videoSourceSignature);
   if (!parsed.ok) return c.json({ ok: false, error: parsed.error }, 409);
-  const audit = videoPromptAuditTask(stored.job.id, shot.id, parsed.result.prompt, stored.job.profileId, { restart: true });
+  const retryMode = automationModeForShotId(shot.id);
+  const retryProfileId = retryMode === "deepseek"
+    ? workflowProfileForMode({ mode: retryMode, key: "kernel.engine.pipeline.text", capability: "text" })
+    : stored.job.profileId;
+  const audit = videoPromptAuditTask(stored.job.id, shot.id, parsed.result.prompt, retryProfileId, { restart: true });
   return c.json({ ok: true, job: stored.job, note: audit.status === "pending" ? audit.note : "审核已有有效结论，不重复执行。" });
 });
 
