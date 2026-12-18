@@ -78,9 +78,20 @@ export async function openBoundResultDownload(page, record, targetVideo, click) 
   }
   if (!card) throw new Error("JIMENG_RESULT_NOT_READY: 本任务原视频卡尚未挂载，等待刷新后再回收");
   const video = card.locator("video:visible").first();
-  await click((await video.count()) ? video : card);
   const dialog = page.locator('[role="dialog"]:visible, [class*="modal-wrapper-"]:visible').filter({ has: page.locator("video") }).last();
-  await dialog.waitFor({ state: "visible", timeout: 30000 });
+  const clicked = (await video.count()) ? video : card;
+  // Jimeng occasionally consumes the first click as play/pause and does not
+  // open the detail modal. Click again briefly if the modal did not appear;
+  // never proceed unless the verified detail actually becomes visible.
+  await click(clicked);
+  try {
+    await dialog.waitFor({ state: "visible", timeout: 5000 });
+  } catch {
+    await page.waitForTimeout(300);
+    await click(clicked);
+    await dialog.waitFor({ state: "visible", timeout: 30000 });
+  }
+
   // Preview/detail use different transcoded objects and signed URLs on Jimeng.
   // Validate the detail's active record key, not its CDN host or URL signature.
   // Only inspect props on the video's local component chain inside this dialog;
