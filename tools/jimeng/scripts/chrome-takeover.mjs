@@ -1,4 +1,4 @@
-﻿import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { selectGenerationRecord, captureBoundResultDownload, beginGenerationSubmission } from "./generation-identity.mjs";
 import { readTaskGenerationRecords, readSubmissionWorkspaceName, readSubmissionWorkspaceNames, restoreGenerationWorkspace, captureSubmittedConversation } from "./result-collection.mjs";
@@ -554,6 +554,7 @@ async function selectModel(page, model) {
     const value = String(text ?? "").replace(/\s+/g, " ").trim();
     return value.match(/即梦\s*Seedance\s*2\.5\s*[（(]\s*样片模式\s*[）)]/iu)?.[0]
       ?? value.match(/即梦\s*Seedance\s*2\.0\s*mini/iu)?.[0]
+      ?? value.match(/即梦\s*Seedance\s*2\.6\s*Flash/iu)?.[0]
       ?? value.match(/即梦\s*Seedance\s*2\.5(?!\s*[（(]\s*样片模式)/iu)?.[0]
       ?? "";
   };

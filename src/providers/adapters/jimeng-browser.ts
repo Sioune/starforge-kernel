@@ -1,4 +1,4 @@
-﻿import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -112,7 +112,7 @@ export type JimengConversationLocator = {
 };
 
 export const DEFAULT_JIMENG_AUTO_CONFIRM_MAX_CREDITS = 300;
-export const JIMENG_BROWSER_MODELS = ["Seedance 2.0 mini", "Seedance 2.5", "Seedance 2.5 (样片模式)"] as const;
+export const JIMENG_BROWSER_MODELS = ["Seedance 2.0 mini", "Seedance 2.5", "Seedance 2.6 Flash", "Seedance 2.5 (样片模式)"] as const;
 export type JimengBrowserModel = typeof JIMENG_BROWSER_MODELS[number];
 export const JIMENG_UPLOAD_CONTROL_SELECTOR = '[data-content-generator-references="true"] [id*="-reference-upload-"]';
 export const JIMENG_UPLOAD_BRIDGE_MARKER_SELECTOR = 'html[data-starforge-jimeng-upload-bridge="input-file-v1"]';

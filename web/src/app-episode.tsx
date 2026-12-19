@@ -1008,7 +1008,8 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
           </select></label>
           {usesJimeng && <label><span>即梦模型</span><select value={chosenJimengModel} onChange={(event) => setJimengModel(event.target.value)}>
             {JIMENG_VIDEO_MODELS.map((model) => <option key={model} value={model}>{model}</option>)}
-          </select>{chosenJimengModel === "Seedance 2.5 (样片模式)" && <small>总装自动输出带字幕与 BGM 的 480P 纯正片；外部超分至 720P 后上传，再加入片头片尾正式交付。</small>}</label>}
+          </select>{chosenJimengModel === "Seedance 2.5 (样片模式)" && <small>总装自动输出带字幕与 BGM 的 480P 纯正片；外部超分至 720P 后上传，再加入片头片尾正式交付。</small>}
+          {chosenJimengModel === "Seedance 2.6 Flash" && <small>默认生成 720P；无需超分，直接进入正式总装。</small>}</label>}
           <label className="pipeline-force-resplit">
             <input type="checkbox" checked={forceResplit} onChange={(event) => setForceResplit(event.target.checked)} />
             <span>忽略现有分镜并重新拆分</span>

@@ -1480,6 +1480,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
                 {JIMENG_VIDEO_MODELS.map((model) => <option key={model} value={model}>{model}</option>)}
               </select>
               {selectedJimengVideoModel === "Seedance 2.5 (样片模式)" && <small>本次生成 480P 样片；总装先输出带字幕与 BGM 的纯正片，外部超分后上传，再加入片头片尾。</small>}
+              {selectedJimengVideoModel === "Seedance 2.6 Flash" && <small>本次生成默认 720P；不需要超分，生成后可直接进入正式总装。</small>}
             </label>
           )}
           <button className="primary" disabled={busyKind !== "" || !videoPrompt.trim() || !preferredKeyframe || keyframeSelection.blocked || videoReferenceBlocked || (videoUsesJimeng && jimengTaskActive) || (remediationNeedsVideoRewrite && remediationBlocksKeyframe)}

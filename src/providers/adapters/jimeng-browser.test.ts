@@ -157,6 +157,8 @@ test("样片模式与普通 2.5 严格区分，兼容网页半角和中文全角
   assert.equal(normalizeJimengBrowserModel("即梦 Seedance 2.5（样片模式）"), "Seedance 2.5 (样片模式)");
   assert.equal(normalizeJimengBrowserModel("选择模型： 即梦 Seedance 2.5 (样片模式) by Seed"), "Seedance 2.5 (样片模式)");
   assert.equal(normalizeJimengBrowserModel("即梦 Seedance 2.5"), "Seedance 2.5");
+  assert.equal(normalizeJimengBrowserModel("即梦 Seedance 2.6 Flash"), "Seedance 2.6 Flash");
+  assert.equal(jimengResolutionForModel("Seedance 2.6 Flash"), "720P");
   assert.notEqual(jimengVisibleModelKey("即梦 Seedance 2.5"), jimengVisibleModelKey("即梦 Seedance 2.5 (样片模式)"));
   assert.equal(jimengResolutionForModel("Seedance 2.5 (样片模式)"), "480P");
   assert.equal(jimengResolutionForModel("Seedance 2.5"), "720P");

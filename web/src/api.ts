@@ -152,7 +152,7 @@ export type EpisodePipeline = {
   stageLabel: string;
   config: {
     textProfileId: string; imageProfileId: string; videoProfileId: string;
-    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)";
+    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.6 Flash" | "Seedance 2.5 (样片模式)";
     minSeconds: number; maxSeconds: number; targetSeconds: number;
     resplitPolicy?: "continue" | "rebuild";
     executionMode?: "end-to-end" | "keyframe-gated";
@@ -1131,7 +1131,7 @@ export const api = {
     }>("GET", `/api/episodes/${id}/pipeline/preview?resplitPolicy=${resplitPolicy}`),
   startEpisodePipeline: (id: string, body: {
     textProfileId: string; imageProfileId: string; videoProfileId: string;
-    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)";
+    jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.6 Flash" | "Seedance 2.5 (样片模式)";
     minSeconds?: number; maxSeconds?: number; targetSeconds?: number;
     resplitPolicy?: "continue" | "rebuild";
     executionMode?: "end-to-end" | "keyframe-gated";
@@ -1171,7 +1171,7 @@ export const api = {
   resetEpisodePipeline: (id: string, body: {
     mode: "current-shots" | "from-script";
     reason?: string;
-    config?: Partial<EpisodePipeline["config"]> & { videoProfileId?: string; jimengModel?: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)" };
+    config?: Partial<EpisodePipeline["config"]> & { videoProfileId?: string; jimengModel?: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.6 Flash" | "Seedance 2.5 (样片模式)" };
   }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/reset`, body),
   updateEpisode: (id: string, patch: { title?: string; code?: string; ord?: number; synopsis?: string; sourceScript?: string }) =>
     call<{ episode: Episode }>("PATCH", `/api/episodes/${id}`, patch),

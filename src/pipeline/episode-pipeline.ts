@@ -174,7 +174,7 @@ export type EpisodePipelineConfig = {
   textProfileId: string;
   imageProfileId: string;
   videoProfileId: string;
-  jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.5 (样片模式)";
+  jimengModel: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.6 Flash" | "Seedance 2.5 (样片模式)";
   minSeconds: number;
   maxSeconds: number;
   targetSeconds: number;
@@ -521,7 +521,7 @@ function resumeConfig(episodeId: string, stored: EpisodePipelineConfig, options:
     throw new PipelineApiError("PIPELINE_EXECUTION_MODE_INVALID", "未知的自动化方式");
   const model = normalizeJimengBrowserModel(options.jimengModel ?? preferences["kernel.engine.pipeline.jimeng-model"]
     ?? preferences["kernel.engine.video.jimeng-model"] ?? stored.jimengModel);
-  if (!model) throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "即梦模型只能选择 Seedance 2.0 mini、Seedance 2.5 或 Seedance 2.5 (样片模式)");
+  if (!model) throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "即梦模型只能选择 Seedance 2.0 mini、Seedance 2.5、Seedance 2.6 Flash 或 Seedance 2.5 (样片模式)");
   next.jimengModel = model;
   for (const capability of ["text", "image", "video"] as const) {
     const id = next[`${capability}ProfileId`];
@@ -6837,8 +6837,8 @@ function startFreshEpisodePipeline(
     // 一站到底直接优选已回收视频；DeepSeek 也不能暗中回退到 Codex 做视觉 QC。
     config.videoIdentityQcEnabled = false;
   }
-  if (config.jimengModel !== "Seedance 2.0 mini" && config.jimengModel !== "Seedance 2.5" && config.jimengModel !== "Seedance 2.5 (样片模式)") {
-    throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "即梦模型只能选择 Seedance 2.0 mini、Seedance 2.5 或 Seedance 2.5 (样片模式)");
+  if (config.jimengModel !== "Seedance 2.0 mini" && config.jimengModel !== "Seedance 2.5" && config.jimengModel !== "Seedance 2.6 Flash" && config.jimengModel !== "Seedance 2.5 (样片模式)") {
+    throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "即梦模型只能选择 Seedance 2.0 mini、Seedance 2.5、Seedance 2.6 Flash 或 Seedance 2.5 (样片模式)");
   }
   const now = nowIso();
   const runId = newId("prun");

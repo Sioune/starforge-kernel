@@ -129,7 +129,7 @@ export type EngineTaskRole =
   | "asset-candidate-image"
   | "video-generation";
 
-export const JIMENG_VIDEO_MODELS = ["Seedance 2.0 mini", "Seedance 2.5", "Seedance 2.5 (样片模式)"] as const;
+export const JIMENG_VIDEO_MODELS = ["Seedance 2.0 mini", "Seedance 2.5", "Seedance 2.6 Flash", "Seedance 2.5 (样片模式)"] as const;
 
 export const ENGINE_TASK_ROLE_LABEL: Record<EngineTaskRole, string> = {
   "episode-resplit": "剧集拆镜智能体",
