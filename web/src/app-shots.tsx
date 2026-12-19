@@ -755,15 +755,26 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const runKeyframeQc = async (asset: Asset) => {
     setKeyframeQcBusy(asset.id);
     setKeyframeAssetError("");
+    let wake: ReturnType<typeof setTimeout> | undefined;
     try {
-      const { qc } = await api.runKeyframeImageQc(shotId, asset.id, true);
+      const request = api.runKeyframeImageQc(shotId, asset.id, true);
+      // The endpoint holds its HTTP response until the full audit finishes (often
+      // >100s) and a proxy may cut that response. Refresh after the durable
+      // 'running' claim so the existing active-QC poller shows live progress
+      // and still settles on the saved result without another click.
+      wake = setTimeout(() => { void reload(); }, 800);
+      const { qc } = await request;
       if (!qc.manualReview?.valid && (qc.status === "failed" || qc.status === "error")) {
         setKeyframeAssetError(keyframeQcRetryPresentation(qc)?.message || qc.report?.summary || qc.error?.message || "关键帧自动质检未通过，请查看硬门禁问题。");
       }
-      reload();
+      void reload();
     } catch (e) {
+      // A dropped long response does not cancel the server-side audit. Refresh
+      // the running row so polling can pick up its eventual verdict.
       setKeyframeAssetError(e instanceof Error ? e.message : String(e));
+      void reload();
     } finally {
+      if (wake !== undefined) clearTimeout(wake);
       setKeyframeQcBusy("");
     }
   };
