@@ -9,20 +9,6 @@
     <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <script>
-      (function () {
-        if (location.hostname !== "starforgek.siounexzhao.com") return;
-        var target = new URL(location.href);
-        target.protocol = "http:";
-        target.hostname = "127.0.0.1";
-        target.port = "8788";
-        try {
-          var session = localStorage.getItem("starforge.session");
-          if (session) target.searchParams.set("starforge_local_session", session);
-        } catch (e) {}
-        location.replace(target.toString());
-      })();
-    </script>
   </head>
   <body>
     <div id="root"></div>

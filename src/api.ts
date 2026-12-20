@@ -265,17 +265,6 @@ if (publicAccess) {
       && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") ?? decodeURIComponent(transportCookie) }, publicAccess.token)) {
       return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "需要访问令牌；请在页面「连接设置」填入本机内核令牌" } }, 401);
     }
-    // The public hostname is only a redirect shell now. Never proxy business
-    // APIs or media through it: the browser must use the execution machine's
-    // loopback origin (http://127.0.0.1:8788). Keep only the two lightweight
-    // probes used by deployment health checks publicly reachable.
-    let requestHost = "";
-    try { requestHost = new URL(c.req.url).host; } catch { requestHost = c.req.header("host") ?? ""; }
-    if (!localTokenRequestAllowed(requestHost, origin)
-      && !["/api/health", "/api/auth/status"].includes(c.req.path)) {
-      return c.json({ ok: false, error: { code: "LOCAL_ONLY",
-        message: "服务器公网转发已停用。请在这台执行机打开 http://127.0.0.1:8788 使用系统；所有数据和媒体只走本机。" } }, 403);
-    }
     await next();
   });
   // 本机直接打开页面时自动取令牌，避免本地界面被自己的鉴权挡住。
@@ -615,7 +604,7 @@ async function serveMediaRange(c: Context, filePath: string, mime: string, downl
 }
 
 const LOCAL_DOWNLOAD_ONLY_MESSAGE =
-  "为防止占用服务器公网流量，成品下载仅允许在其所在的执行机本机直连：请在这台电脑打开 http://127.0.0.1:8788 后从本机页面下载；公网页面仍可正常预览。";
+  "成品下载必须走执行机本机直连。当前请求仍经过公网；请刷新页面让下载链接改走本机（或直接打开 http://127.0.0.1:8788）。";
 
 /** Keep finished-file downloads off the public server/tunnel path. Inline media previews stay available. */
 function publicDownloadDenied(c: Context, downloadRequested: boolean): Response | null {
@@ -626,6 +615,11 @@ function publicDownloadDenied(c: Context, downloadRequested: boolean): Response 
   let host = c.req.header("host") ?? "";
   try { host = new URL(c.req.url).host || host; } catch { /* use Host header fallback */ }
   if (localTokenRequestAllowed(host, c.req.header("origin"))) return null;
+  // Downloads initiated from the public page now navigate to a localhost media
+  // URL (the session is in the query for media paths). A browser may send the
+  // public Origin on that navigation; the loopback host plus the kernel's own
+  // session check is the boundary. Never allow a non-loopback request here.
+  if (localTokenRequestAllowed(host, "")) return null;
   return c.json({ ok: false, error: { code: "LOCAL_DOWNLOAD_ONLY", message: LOCAL_DOWNLOAD_ONLY_MESSAGE } }, 403);
 }
 
