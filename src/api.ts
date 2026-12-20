@@ -257,6 +257,14 @@ if (publicAccess) {
       c.header("access-control-max-age", "600");
     }
     if (c.req.method === "OPTIONS") return c.body(null, 204);
+    // 本机子进程与已登录会话携带 x-starforge-session；传输令牌由会话层另行校验。
+    const transportCookie = /(?:^|;\s*)starforge_token=([^;]+)/u.exec(c.req.header("cookie") ?? "")?.[1] ?? "";
+    const querySession = isMediaPath(c.req.path) ? String(c.req.query("session") ?? "").trim() : "";
+    const hasSession = Boolean(c.req.header("x-starforge-session") ?? querySession);
+    if (!hasSession && protectedApiPath(c.req.path, c.req.method)
+      && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") ?? decodeURIComponent(transportCookie) }, publicAccess.token)) {
+      return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "需要访问令牌；请在页面「连接设置」填入本机内核令牌" } }, 401);
+    }
     // The public hostname is only a redirect shell now. Never proxy business
     // APIs or media through it: the browser must use the execution machine's
     // loopback origin (http://127.0.0.1:8788). Keep only the two lightweight
@@ -267,14 +275,6 @@ if (publicAccess) {
       && !["/api/health", "/api/auth/status"].includes(c.req.path)) {
       return c.json({ ok: false, error: { code: "LOCAL_ONLY",
         message: "服务器公网转发已停用。请在这台执行机打开 http://127.0.0.1:8788 使用系统；所有数据和媒体只走本机。" } }, 403);
-    }
-    // 本机子进程与已登录会话携带 x-starforge-session；传输令牌由会话层另行校验。
-    const transportCookie = /(?:^|;\s*)starforge_token=([^;]+)/u.exec(c.req.header("cookie") ?? "")?.[1] ?? "";
-    const querySession = isMediaPath(c.req.path) ? String(c.req.query("session") ?? "").trim() : "";
-    const hasSession = Boolean(c.req.header("x-starforge-session") ?? querySession);
-    if (!hasSession && protectedApiPath(c.req.path, c.req.method)
-      && !tokenMatches({ authorization: c.req.header("authorization"), "x-starforge-token": c.req.header("x-starforge-token") ?? decodeURIComponent(transportCookie) }, publicAccess.token)) {
-      return c.json({ ok: false, error: { code: "UNAUTHORIZED", message: "需要访问令牌；请在页面「连接设置」填入本机内核令牌" } }, 401);
     }
     await next();
   });
