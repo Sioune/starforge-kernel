@@ -373,6 +373,8 @@ type PipelineState = {
   skippedTasks?: Record<string, { targetId: string; label: string; stage: string; action: string; code: string; message: string; attempts: number; skippedAt: string }>;
   legacyDependencySkipRecoveries?: Record<string, { original: NonNullable<PipelineState["skippedTasks"]>[string]; runId: string; recoveredAt: string }>;
   partialCompletion?: boolean;
+  /** Episode-level video-only regeneration: older video jobs are superseded. */
+  videoRegeneration?: { startedAt: string; model: string; shotIds: string[] };
 };
 
 type PipelineRow = {
@@ -589,6 +591,10 @@ const SHOT_WORK_STAGES = new Set<EpisodePipelineStage>(["prepare-assets", "write
   "keyframe-review", "write-video-prompts", "generate-videos"]);
 
 function shotFrontier(parent: PipelineRow, shot: Shot, state: PipelineState): EpisodePipelineStage {
+  if (state.videoRegeneration && !usableSelectedAsset(shot.id, "video")) {
+    if (!usableSelectedAsset(shot.id, "image")) return "generate-keyframes";
+    return videoPromptReadiness(shot).ready ? "generate-videos" : "write-video-prompts";
+  }
   if (state.dependencyKeyframeRepair?.status === "repairing" && !usableSelectedAsset(shot.id, "video")) {
     if (!usableSelectedAsset(shot.id, "image")) return "generate-keyframes";
     return videoPromptReadiness(shot).ready ? "generate-videos" : "write-video-prompts";
@@ -2642,13 +2648,16 @@ export function submittedJimengJobWithoutVideo(shotId: string): string | undefin
   if (usableSelectedAsset(shotId, "video")) return undefined;
   const repair = dependencyRepairForShot(shotId);
   const supersededJobId = repair?.sourceVideoJobId;
-  const startedAt = repair?.status === "repairing" ? Date.parse(repair.startedAt) : NaN;
+  const repairStartedAt = repair?.status === "repairing" ? Date.parse(repair.startedAt) : NaN;
+  const regeneration = videoRegenerationForShot(shotId);
+  const regenerationStartedAt = regeneration ? Date.parse(regeneration.startedAt) : NaN;
   const jobs = all<{ id: string; created_at: string }>(
     "SELECT id,created_at FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC, rowid DESC",
     shotId,
   );
   return jobs.find(({ id, created_at }) => id !== supersededJobId
-    && (!Number.isFinite(startedAt) || Date.parse(created_at) >= startedAt)
+    && (!Number.isFinite(repairStartedAt) || Date.parse(created_at) >= repairStartedAt)
+    && (!Number.isFinite(regenerationStartedAt) || Date.parse(created_at) >= regenerationStartedAt)
     && Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
 }
 
@@ -2760,12 +2769,24 @@ function dependencyRepairForShot(shotId: string): PipelineState["dependencyKeyfr
   return row ? pipelineState(row as PipelineRow).dependencyKeyframeRepair : undefined;
 }
 
+/** A whole-episode video-model regeneration also supersedes every old video
+ * job for the shot before the recorded start time, including legacy episodes
+ * whose child rows belong to older runs (or have no child rows at all). */
+function videoRegenerationForShot(shotId: string): PipelineState["videoRegeneration"] {
+  const row = get<{ state_json: string }>(
+    "SELECT p.state_json FROM episode_pipelines p JOIN shots s ON s.episode_id=p.episode_id WHERE s.id=?", shotId);
+  return row ? fromJson<PipelineState>(row.state_json, {}).videoRegeneration : undefined;
+}
+
 function existingVideoJob(shotId: string): string | undefined {
   const repair = dependencyRepairForShot(shotId);
   const id = findExistingVideoJob(shotId, repair?.sourceVideoJobId);
-  if (!id || repair?.status !== "repairing") return id;
+  if (!id) return id;
   const job = get<{ created_at: string }>("SELECT created_at FROM jobs WHERE id=?", id);
-  return job && Date.parse(job.created_at) < Date.parse(repair.startedAt) ? undefined : id;
+  if (job && repair?.status === "repairing" && Date.parse(job.created_at) < Date.parse(repair.startedAt)) return undefined;
+  const regeneration = videoRegenerationForShot(shotId);
+  if (job && regeneration && Date.parse(job.created_at) < Date.parse(regeneration.startedAt)) return undefined;
+  return id;
 }
 
 function usableSelectedAsset(shotId: string, kind: "image" | "video") {
@@ -7197,11 +7218,12 @@ export function regenerateEpisodeVideos(
     return { shot, image, video };
   });
   const batchId = newId("vreg"), now = nowIso();
+  const regeneration: NonNullable<PipelineState["videoRegeneration"]> = { startedAt: now, model, shotIds: shots.map((shot) => shot.id) };
   const children = shotRows(row);
   const clearForFreshVideo = (inputState: PipelineState): PipelineState => {
     const next = { ...clearActiveState(row, inputState) } as PipelineState & Record<string, unknown>;
     for (const key of ["assemblyRepairVersions", "assemblyQcRecovery", "assemblyId", "blockedInputSignature", "blockedJobReceipt",
-      "completionTarget", "deliveryQc", "dependencyWait", "directorApplied", "directorReview", "directorRegeneration", "directorRunKey",
+      "completionTarget", "deliveryQc", "dependencyKeyframeRepair", "dependencyWait", "directorApplied", "directorReview", "directorRegeneration", "directorRunKey",
       "directorSkipped", "directorWarnings", "episodeCancellation", "keyframeBlocks", "keyframeHardFailure", "keyframeGateSignature",
       "keyframeRemediationJob", "manualKeyframeContinuation", "manualShotHold", "masterRenderId", "packaging", "partialCompletion",
       "propContinuityBlocks", "recoveryIssues", "renderAttempts", "resumeAudit", "resumedSelectedKeyframe", "shotResumeFence",
@@ -7216,6 +7238,7 @@ export function regenerateEpisodeVideos(
     // its parent is running. Writing children first failed the EXISTS guard,
     // leaving old selected videos and old child states in place.
     const next = clearForFreshVideo(state);
+    next.videoRegeneration = regeneration;
     run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
       toJson({ ...config, jimengModel: model }), row.id, row.run_id);
     updatePipeline(row, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
@@ -7226,9 +7249,7 @@ export function regenerateEpisodeVideos(
       const child = children.find((candidate) => candidate.scope_shot_id === shot.id);
       if (child) {
         const next = clearForFreshVideo(pipelineState(child));
-        next.dependencyKeyframeRepair = { status: "repairing", requesterId: `video-model-regeneration:${batchId}`,
-          sourceImageId: image.id, sourceVideoId: video.id, sourceVideoJobId: video.jobId!, reviewSignature: `video-model-regeneration:${batchId}:${shot.id}`,
-          startedAt: now };
+        next.videoRegeneration = regeneration;
         run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
           toJson({ ...pipelineConfig(child), jimengModel: model }), child.id, row.run_id);
         updatePipeline(child, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
