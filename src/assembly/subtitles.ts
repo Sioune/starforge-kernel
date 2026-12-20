@@ -1328,7 +1328,11 @@ export async function prepareAssemblySubtitlePlayback(id: string): Promise<{ ok:
           "-pix_fmt", "yuv420p", "-vf", `pad=${width}:${height}:0:0`]),
         ...(audioOk ? ["-c:a", "copy"] : ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "320k"]),
         ...(videoOk ? [] : ["-threads", "2"]),
-        "-movflags", "+faststart", temp], { timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000 });
+        // Emit progress so the process watchdog sees activity during a
+        // multi-minute transcode. With -v error alone, a healthy conversion
+        // prints nothing for >2 minutes and was wrongly killed as idle.
+        "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", temp],
+        { timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000 });
       const outputInfo = await inspect(temp);
       const outputVideo = outputInfo.streams?.find(stream => stream.codec_type === "video");
       const outputAudio = outputInfo.streams?.find(stream => stream.codec_type === "audio");
