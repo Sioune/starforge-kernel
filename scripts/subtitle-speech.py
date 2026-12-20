@@ -113,8 +113,14 @@ def main(argv=None):
             piece = samples[start:start + chunk]
             if len(piece) < rate * 0.2:
                 continue
+            # Do not seed Whisper with the full subtitle text as initial_prompt.
+            # On quiet/BGM-heavy stretches it echoes cue sentences and emits
+            # repeated or multilingual hallucinations, which destroys the word
+            # timestamps we need for alignment. Bias-free recognition still gets
+            # homophones and common ASR slips, which the fuzzy cue matcher
+            # handles; those are much cheaper than fabricated sentences.
             segments, _info = model.transcribe(piece, language="zh", word_timestamps=True, vad_filter=True,
-                                               beam_size=5, initial_prompt=prompt, condition_on_previous_text=False,
+                                               beam_size=5, condition_on_previous_text=False,
                                                hallucination_silence_threshold=1.0)
             offset = start / float(rate)
             # 后一片与前一片重叠：跳过落在重叠区里的重复词。

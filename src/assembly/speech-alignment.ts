@@ -121,6 +121,9 @@ async function execute(row:AlignmentRow):Promise<void> {
         mkdirSync(folder,{recursive:true});
         const audio=join(folder,"audio.wav"),output=join(folder,"words.json"),prompt=join(folder,"prompt.txt");
         const cues=fromJson<TimedCue[]>(row.cues_json,[]);
+        // Kept for CLI compatibility only. Do not turn this into Whisper's
+        // initial_prompt: full cue text is echoed as hallucinated sentences on
+        // quiet/BGM-heavy audio and corrupts the word timeline.
         writeFileSync(prompt,"请用简体中文转写。的"+cues.filter(c=>c.kind!=="character").map(c=>c.text).join(" ").slice(0,1600),"utf8");
         const report=(phase:string,value:number)=>{progress(phase,value);run("UPDATE assembly_subtitle_alignments SET progress=?,phase=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",value,phase,nowIso(),row.id,startedAt);};
         const model=process.env.KERNEL_SPEECH_MODEL_PATH?.trim();
