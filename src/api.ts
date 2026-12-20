@@ -1,4 +1,4 @@
-﻿import { Hono, type Context } from "hono";
+import { Hono, type Context } from "hono";
 import { localTokenRequestAllowed, originAllowed, protectedApiPath, resolvePublicAccess, tokenMatches } from "./security/public-access.ts";
 import { accounts, authRequired, bootstrapInvite, clearedSessionCookie, createSession, currentUser, isAuthWhitelisted, resolveRequestAuth, sessionCookie, SESSION_COOKIE_NAME, sessionTokenFrom, withRequestAuth, workspaceByKey } from "./auth/service.ts";
 import { runInWorkspace } from "./db.ts";
@@ -601,6 +601,21 @@ async function probeUploadedVideo(filePath: string): Promise<{
 /** 视频必须支持 HTTP Range，否则浏览器修改 currentTime 后无法取得目标帧。 */
 async function serveMediaRange(c: Context, filePath: string, mime: string, downloadName?: string): Promise<Response> {
   return mediaResponse(c.req.raw, filePath, mime, downloadName);
+}
+
+const LOCAL_DOWNLOAD_ONLY_MESSAGE =
+  "为防止占用服务器公网流量，成品下载仅允许在其所在的执行机本机直连：请在这台电脑打开 http://127.0.0.1:8788 后从本机页面下载；公网页面仍可正常预览。";
+
+/** Keep finished-file downloads off the public server/tunnel path. Inline media previews stay available. */
+function publicDownloadDenied(c: Context, downloadRequested: boolean): Response | null {
+  if (!downloadRequested) return null;
+  // In-process api.request() tests have no Host header; their absolute URL
+  // still carries localhost. Real server requests get the same host from
+  // both the URL and Host header.
+  let host = c.req.header("host") ?? "";
+  try { host = new URL(c.req.url).host || host; } catch { /* use Host header fallback */ }
+  if (localTokenRequestAllowed(host, c.req.header("origin"))) return null;
+  return c.json({ ok: false, error: { code: "LOCAL_DOWNLOAD_ONLY", message: LOCAL_DOWNLOAD_ONLY_MESSAGE } }, 403);
 }
 
 const systemTools = inspectSystemTools();
@@ -2054,6 +2069,8 @@ api.get("/assemblies/:id/renders", (c) => {
 });
 
 api.get("/assembly-renders/:id/file", async (c) => {
+  const blocked = publicDownloadDenied(c, Boolean(c.req.query("download")));
+  if (blocked) return blocked;
   const render = getAssemblyRender(c.req.param("id"));
   if (!render?.outputPath) return fail(c as never, 404, "RENDER_FILE_NOT_FOUND", "成片文件不存在");
   return serveMediaRange(
@@ -2233,6 +2250,8 @@ api.patch("/assemblies/:id/delivery-mode", async (c) => {
 });
 api.get("/assemblies/:id/upscale/feature", async (c) => {
   try {
+    const blocked = publicDownloadDenied(c, c.req.query("download") === "1");
+    if (blocked) return blocked;
     const preview=c.req.query("variant")==="preview";
     const path=assemblyFeatureFile(c.req.param("id"),c.req.query("featureId") ?? "",preview);
     const response=await serveMediaRange(c,path,"video/mp4");
@@ -2528,6 +2547,8 @@ api.get("/assembly-subtitles/:id/file", async (c) => {
   if (rawKind !== "video" && rawKind !== "srt" && rawKind !== "ass") {
     return fail(c as never, 400, "SUBTITLE_FILE_KIND_INVALID", "字幕文件类型只支持 video、srt 或 ass");
   }
+  const blocked = publicDownloadDenied(c, rawKind !== "video" || Boolean(c.req.query("download")));
+  if (blocked) return blocked;
   const file = assemblySubtitleFile(c.req.param("id"), rawKind);
   if (!file) return fail(c as never, 404, "SUBTITLE_FILE_NOT_FOUND", "字幕文件不存在");
   const downloadName = assemblySubtitleDownloadName(c.req.param("id"), rawKind);

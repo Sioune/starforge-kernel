@@ -15,6 +15,12 @@ import { ANCIENT_CHARACTER_STYLE_IDS, ANCIENT_CHARACTER_THEMES, ancientCharacter
 import { CharacterLabelCard, LiveCharacterLabelCard } from "./CharacterLabelCard.tsx";
 import { mergeCharacterLabelCues } from "../../src/shared/character-label-cues.ts";
 import { characterLabelChanges, reconcileCharacterLabelSave, reconcileCharacterLabelRead, missingCharacterLabelDraftIds, discardDeletedCharacterLabelDraft } from "./character-label-draft.ts";
+const LOCAL_DOWNLOAD_HINT =
+  "成品下载只允许从执行机本机直连。请在这台电脑打开 http://127.0.0.1:8788 后从本机页面下载；公网页面仍可正常预览和操作。";
+function isLocalDownloadOrigin(): boolean {
+  return typeof window !== "undefined" && /^(?:127\.0\.0\.1|localhost|\[::1\])$/u.test(window.location.hostname);
+}
+
 
 function statusLabel(status: string): string {
   return {
@@ -789,6 +795,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
     if (statusOptionWrites.current) { statusOptionWrites.current = false; void loadSubtitles(); }
   }, [assemblyId, recapSaving, bgmBusy]);
   const downloadFeature = async (preview = false) => {
+    if (!isLocalDownloadOrigin()) { setUpscaleFeedback(LOCAL_DOWNLOAD_HINT); return; }
     setUpscaleBusy(true); setUpscaleFeedback(preview?"正在准备兼容播放预览版（不用于超分）…":"正在按当前剪辑、字幕和BGM配置准备待超分母版，不额外压缩画面…");
     try {
       let editRevision=draftRevision.current, cueRevision=subtitleRevision.current;
@@ -2435,7 +2442,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
             {subtitle.status === "succeeded" && subtitle.files.video && (
               <span className="row">
                 <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=video`} target="_blank" rel="noreferrer">打开成片</a>
-                <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=video&download=1`} download>下载</a>
+                <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=video&download=1`} download
+                  title={isLocalDownloadOrigin() ? undefined : "仅限本机直连下载"}
+                  onClick={(event) => { if (!isLocalDownloadOrigin()) { event.preventDefault(); window.alert(LOCAL_DOWNLOAD_HINT); } }}>下载</a>
               </span>
             )}
           </div>
@@ -2457,7 +2466,9 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
             {render.status === "succeeded" && (
               <span className="row">
                 <a className="assembly-download" href={mediaUrl(`/api/assembly-renders/${render.id}/file`)} target="_blank" rel="noreferrer">打开成片</a>
-                <a className="assembly-download" href={`/api/assembly-renders/${render.id}/file?download=1`} download>下载</a>
+                <a className="assembly-download" href={`/api/assembly-renders/${render.id}/file?download=1`} download
+                  title={isLocalDownloadOrigin() ? undefined : "仅限本机直连下载"}
+                  onClick={(event) => { if (!isLocalDownloadOrigin()) { event.preventDefault(); window.alert(LOCAL_DOWNLOAD_HINT); } }}>下载</a>
               </span>
             )}
           </div>
