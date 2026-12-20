@@ -1,4 +1,4 @@
-﻿import { createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { basename, dirname, extname, join } from "node:path";
 import { existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from "node:fs";
 import { all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
@@ -1049,7 +1049,14 @@ async function burnSubtitleTrack(row: SubtitleRow, featureExport?: { progress: (
   }
   const { width, height } = sourcePreservingCanvas(assembly.canvas_width, assembly.canvas_height, sourceVideos);
   const pixelFormat = sourcePreservingPixelFormat(sourceVideos.map(v => v.pix_fmt));
-  const copyAudio = !merge.bgmPath && audioCopyCompatible(sourceAudios);
+  // The direct-delivery subtitle file is the finished, user-facing MP4.
+  // FLAC is great for the internal upscale master, but Windows Media Player
+  // and several mobile players cannot decode it. Deliver AAC-LC when this
+  // file is final; keep the lossless master for the upscale route only.
+  const deliveryAudioAsAac = !featureExport && assemblyDeliveryMode(assembly.id) !== "upscale";
+  const sourceAudioAlreadyAac = sourceAudios.every((audio) => audio?.codec_name === "aac" && audio.profile === "LC");
+  const copyAudio = !merge.bgmPath && audioCopyCompatible(sourceAudios)
+    && (!deliveryAudioAsAac || sourceAudioAlreadyAac);
   const addSegment = (segmentPath: string, withSubtitles: boolean, originalAudio?: string) => {
     inputs.push("-i", segmentPath);
     const i = inputIndex++;
@@ -1100,7 +1107,9 @@ async function burnSubtitleTrack(row: SubtitleRow, featureExport?: { progress: (
     "-filter_complex", filters.join(";"),
     "-map", "[vcat]", "-map", copyAudio ? audioLabel : `[${audioLabel}]`,
     ...losslessVideoArgs(pixelFormat),
-    ...(copyAudio ? ["-c:a", "copy"] : losslessAudioArgs()), "-movflags", "+faststart",
+    ...(copyAudio ? ["-c:a", "copy"]
+      : deliveryAudioAsAac ? ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "320k"]
+        : losslessAudioArgs()), "-movflags", "+faststart",
     "-progress", "pipe:1", "-nostats", outputPath,
   ];
   let featurePublished=false;
@@ -1125,7 +1134,7 @@ async function burnSubtitleTrack(row: SubtitleRow, featureExport?: { progress: (
     "-v", "error", "-show_streams", "-show_format", "-of", "json", outputPath,
   ], { timeoutMs: 30_000 });
   const metadata = JSON.parse(probe.stdout || "{}") as {
-    streams?: { codec_type?: string; width?: number; height?: number; duration?: string }[];
+    streams?: { codec_type?: string; codec_name?: string; profile?: string; width?: number; height?: number; duration?: string }[];
     format?: { duration?: string };
   };
   const video = metadata.streams?.find((stream) => stream.codec_type === "video");
@@ -1141,6 +1150,9 @@ async function burnSubtitleTrack(row: SubtitleRow, featureExport?: { progress: (
     throw new Error(`成片时长 ${durationMs}ms 与预期 ${outputDurationMs}ms（母版 + 片头片尾）不一致`);
   }
   if (!audio) throw new Error("字幕版成片缺少音轨");
+  if (deliveryAudioAsAac && audio.codec_name !== "aac") {
+    throw new Error(`字幕版成片的最终播放音轨不是 AAC（实际 ${audio.codec_name || "未知"}），拒绝交付不兼容文件`);
+  }
   // Burning an existing master preserves the frame/AAC boundaries of its
   // original edit. Do not shrink the master's per-clip allowance to one body
   // segment. An externally returned upscale is a single new input instead.
