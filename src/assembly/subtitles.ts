@@ -1325,7 +1325,11 @@ export async function prepareAssemblySubtitlePlayback(id: string): Promise<{ ok:
       await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-nostdin", "-y", "-i", source,
         "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0",
         ...(videoOk ? ["-c:v", "copy"] : ["-c:v", "libx264", "-preset", "medium", "-crf", "12", "-profile:v", "high",
-          "-pix_fmt", "yuv420p", "-vf", `pad=${width}:${height}:0:0`]),
+          // A yuvj420p source carries full-range metadata. -pix_fmt alone (and
+          // format=yuv420p) can leave the output tagged yuvj420p; explicitly
+          // convert the range to limited so the result is standard yuv420p
+          // and passes the ordinary-player compatibility check.
+          "-pix_fmt", "yuv420p", "-vf", `pad=${width}:${height}:0:0,scale=out_range=limited,format=yuv420p`]),
         ...(audioOk ? ["-c:a", "copy"] : ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "320k"]),
         ...(videoOk ? [] : ["-threads", "2"]),
         // Emit progress so the process watchdog sees activity during a
