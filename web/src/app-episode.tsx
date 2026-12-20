@@ -774,7 +774,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
 
   const regenerateEpisodeVideos = async () => {
     if (!window.confirm(
-      `将保留全部关键帧、参考图和已审核的视频提示词，解除当前视频优选（旧视频仍保留为候选），`
+      `将保留全部关键帧、参考图和当前视频提示词，解除当前视频优选（旧视频仍保留为候选），`
       + `然后用 ${chosenJimengModel} 重新生成整集所有分镜的视频并重新总装。`
       + "历史的旧成片、任务记录和原视频都会保留。没有流水线的旧集数会先用现有成果建立流水线。是否继续？")) return;
     setBusy("regenerate-videos"); setError("");
@@ -1047,7 +1047,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
         )}
         {!running && usesJimeng && (
           <button className="ghost" disabled={busy !== ""} onClick={() => void regenerateEpisodeVideos()}
-            title="需已有优选关键帧、已审核视频提示词和优选视频；缺少时会指出具体分镜">
+            title="整集重生成只要求每镜已有优选关键帧总图（不要求关键帧人工特批或提示词审核）；没有关键帧时会指出具体分镜">
             {busy === "regenerate-videos" ? "正在重置视频检查点…" : `用 ${chosenJimengModel} 重生成整集视频`}
           </button>
         )}

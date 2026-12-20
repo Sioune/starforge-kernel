@@ -204,7 +204,7 @@ import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
   episodePlanningRunId, recordEpisodePlanningCompletion,
-  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, regenerateEpisodeVideos, resetEpisodePipeline, resolveDirectorAdvice, resolveDirectorWarnings, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, regenerateEpisodeVideos, resetEpisodePipeline, resolveDirectorAdvice, resolveDirectorWarnings, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, activeVideoRegenerationForShot,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
@@ -5080,18 +5080,23 @@ api.post("/shots/:id/generate", async (c) => {
   if (!CAPABILITIES.includes(capability)) {
     return fail(c as never, 400, "INVALID_CAPABILITY", `能力域只能是 ${CAPABILITIES.join(" / ")}`);
   }
+  // Whole-episode Seedance 2.6 regeneration is the special "selected keyframe
+  // board is enough" path. Its pipeline marks the shot with videoRegeneration;
+  // allow that request through the review/manual-approval gates normally
+  // required for a single ordinary generation.
+  const episodeVideoRegeneration = capability === "video" ? activeVideoRegenerationForShot(shot.id) : undefined;
   if (capability === "image") {
     const conflict = manualAssetRefConflict(shot.id);
     if (conflict) return fail(c as never, 409, "REF_MANUALLY_REMOVED", conflict);
   }
   if (capability === "video") {
     const readiness = videoPromptReadiness(shot);
-    if (!readiness.ready) return fail(c as never, 409, "VIDEO_PROMPT_REVIEW_REQUIRED", readiness.reason);
+    if (!episodeVideoRegeneration && !readiness.ready) return fail(c as never, 409, "VIDEO_PROMPT_REVIEW_REQUIRED", readiness.reason);
   }
   if (capability === "image" || capability === "video") {
     const propFindings = inspectPropContinuity(shot.id,
       capability === "image" ? { imagePrompt: body.prompt } : { videoPrompt: body.prompt });
-    if (propFindings.length) return fail(c as never, 409, "PROP_STORY_CONTINUITY_BLOCKED",
+    if (propFindings.length && !episodeVideoRegeneration) return fail(c as never, 409, "PROP_STORY_CONTINUITY_BLOCKED",
       `${shot.code} 道具剧情连续性待确认：${propFindings.map((finding) => finding.reason).join("；")}可在分镜工作台点击「人工特批：按当前方案继续」直接放行，也可自行修改剧情。`);
   }
   let requestedProfile = body.profileId ? getProfile(body.profileId) : undefined;
@@ -5209,7 +5214,7 @@ api.post("/shots/:id/generate", async (c) => {
       409,
     );
   }
-  if (capability === "video" && preferredKeyframe) {
+  if (capability === "video" && preferredKeyframe && !episodeVideoRegeneration) {
     const qc = getKeyframeImageQc(preferredKeyframe.id);
     if (qc && ["stale", "failed", "error"].includes(qc.status) && !keyframeQcAccepted(qc)) {
       return fail(c as never, 409, "KEYFRAME_CONTINUITY_BLOCKED",

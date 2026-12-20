@@ -592,8 +592,10 @@ const SHOT_WORK_STAGES = new Set<EpisodePipelineStage>(["prepare-assets", "write
 
 function shotFrontier(parent: PipelineRow, shot: Shot, state: PipelineState): EpisodePipelineStage {
   if (state.videoRegeneration && !usableSelectedAsset(shot.id, "video")) {
-    if (!usableSelectedAsset(shot.id, "image")) return "generate-keyframes";
-    return videoPromptReadiness(shot).ready ? "generate-videos" : "write-video-prompts";
+    // Special case: whole-episode Seedance 2.6 regeneration only requires the
+    // selected keyframe board. Skip QC/manual approval and prompt-review gates.
+    if (!selectedKeyframeForVideoRegeneration(shot.id)) return "generate-keyframes";
+    return "generate-videos";
   }
   if (state.dependencyKeyframeRepair?.status === "repairing" && !usableSelectedAsset(shot.id, "video")) {
     if (!usableSelectedAsset(shot.id, "image")) return "generate-keyframes";
@@ -2772,10 +2774,21 @@ function dependencyRepairForShot(shotId: string): PipelineState["dependencyKeyfr
 /** A whole-episode video-model regeneration also supersedes every old video
  * job for the shot before the recorded start time, including legacy episodes
  * whose child rows belong to older runs (or have no child rows at all). */
-function videoRegenerationForShot(shotId: string): PipelineState["videoRegeneration"] {
+export function videoRegenerationForShot(shotId: string): PipelineState["videoRegeneration"] {
   const row = get<{ state_json: string }>(
     "SELECT p.state_json FROM episode_pipelines p JOIN shots s ON s.episode_id=p.episode_id WHERE s.id=?", shotId);
   return row ? fromJson<PipelineState>(row.state_json, {}).videoRegeneration : undefined;
+}
+
+/** The special selected-keyframe-only gate applies only while the whole-episode
+ * regeneration pipeline is still active. Completed runs keep videoRegeneration
+ * for old-job isolation, but ordinary later generations must use normal review. */
+export function activeVideoRegenerationForShot(shotId: string): PipelineState["videoRegeneration"] {
+  const row = get<{ status: string; state_json: string }>(
+    "SELECT p.status,p.state_json FROM episode_pipelines p JOIN shots s ON s.episode_id=p.episode_id WHERE s.id=?", shotId);
+  if (!row || !["running", "attention"].includes(row.status)) return undefined;
+  const regeneration = fromJson<PipelineState>(row.state_json, {}).videoRegeneration;
+  return regeneration?.shotIds?.includes(shotId) ? regeneration : undefined;
 }
 
 function existingVideoJob(shotId: string): string | undefined {
@@ -2787,6 +2800,13 @@ function existingVideoJob(shotId: string): string | undefined {
   const regeneration = videoRegenerationForShot(shotId);
   if (job && regeneration && Date.parse(job.created_at) < Date.parse(regeneration.startedAt)) return undefined;
   return id;
+}
+
+/** Special whole-episode video regeneration: a selected keyframe board is enough.
+ * Do not let stale/failed automatic QC or a missing manual special approval block it. */
+function selectedKeyframeForVideoRegeneration(shotId: string) {
+  const asset = selectedAssets(shotId, "image");
+  return asset && asset.path && existsSync(asset.path) ? asset : undefined;
 }
 
 function usableSelectedAsset(shotId: string, kind: "image" | "video") {
@@ -5682,7 +5702,7 @@ async function tickGenerationStage(
       // actual dependency before rewriting video text against unavailable assets.
       // Already-submitted remote jobs above always reconnect first, never resubmit.
       if (routeMountedDependency(row, config, shot)) return;
-      if (!shot.videoPrompt.trim() || !videoPromptReadiness(shot).ready) {
+      if (!state.videoRegeneration && (!shot.videoPrompt.trim() || !videoPromptReadiness(shot).ready)) {
         advance(row, "write-video-prompts", `${shot.code} 视频提示词依据已变化或尚未通过审核，返回独立重写与复审；不提交付费任务`);
         return;
       }
@@ -5722,7 +5742,7 @@ async function tickGenerationStage(
           `${shot.code} 生成前资产覆盖检查未通过：${coverageIssue}。请先补齐挂载资产，再从检查点继续。`);
       }
     }
-    if (capability === "video" && config.autoReviewEnabled !== false) {
+    if (capability === "video" && config.autoReviewEnabled !== false && !state.videoRegeneration) {
       const keyframe = selectedAssets(shot.id, "image");
       const reviewProfileId = keyframeReviewProfileFor(config);
       if (keyframe && reviewProfileId) {
@@ -7203,15 +7223,12 @@ export function regenerateEpisodeVideos(
   );
   if (busy) throw new PipelineApiError("VIDEO_REGENERATION_BUSY", `本集还有视频任务 ${busy.id} 正在执行；等待完成后再重生成`);
   const plan = shots.map((shot) => {
-    const image = usableSelectedAsset(shot.id, "image");
+    const image = selectedKeyframeForVideoRegeneration(shot.id);
     const video = selectedAssets(shot.id, "video");
     if (!image) throw new PipelineApiError("VIDEO_REGENERATION_KEYFRAME_MISSING",
       `${shot.code} 没有可用的优选关键帧；整集重生成视频不会重做关键帧，请先补齐关键帧`);
-    if (!shot.videoPrompt.trim() || !videoPromptReadiness(shot).ready)
-      throw new PipelineApiError("VIDEO_REGENERATION_PROMPT_NOT_READY",
-        `${shot.code} 的视频提示词尚未通过审核或已失效；请先在分镜工作台完成提示词复审`);
-    if (!video?.jobId) throw new PipelineApiError("VIDEO_REGENERATION_VIDEO_MISSING",
-      `${shot.code} 没有原优选视频任务，无法建立生成代次隔离；请用单镜生成一次`);
+    // This is the special 2.6 whole-episode path: having a selected keyframe
+    // board is sufficient. Prompt review state and old video task are not gates.
     return { shot, image, video };
   });
   if (!row) {
@@ -7251,7 +7268,7 @@ export function regenerateEpisodeVideos(
       toJson({ ...config, videoProfileId: "video-jimeng-browser", jimengModel: model }), row.id, row.run_id);
     updatePipeline(row, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
       progress: BASE_PROGRESS["generate-videos"], state: next,
-      message: `已开始用 ${model} 重生成 ${shots.length} 个分镜视频；关键帧、参考、已审核视频提示词与旧成片均保留` });
+      message: `已开始用 ${model} 重生成 ${shots.length} 个分镜视频；关键帧、参考、现有视频提示词与旧成片均保留` });
     for (const { shot, image, video } of plan) {
       run("UPDATE assets SET selected=0 WHERE shot_id=? AND kind='video' AND selected=1", shot.id);
       const child = children.find((candidate) => candidate.scope_shot_id === shot.id);
@@ -7262,7 +7279,7 @@ export function regenerateEpisodeVideos(
           toJson({ ...pipelineConfig(child), videoProfileId: "video-jimeng-browser", jimengModel: model }), child.id, row.run_id);
         updatePipeline(child, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
           progress: BASE_PROGRESS["generate-videos"], state: next,
-          message: `${shot.code} 使用 ${model} 重生成视频（保留关键帧、参考与已审核提示词）` });
+          message: `${shot.code} 使用 ${model} 重生成视频（保留关键帧、参考与现有提示词）` });
       }
     }
     db.exec("COMMIT");
