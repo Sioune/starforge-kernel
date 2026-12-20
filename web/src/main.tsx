@@ -73,6 +73,10 @@ async function bootstrap(): Promise<void> {
     const handoff = incoming.searchParams.get("starforge_local_session");
     if (handoff) {
       storeSession(handoff);
+      // The login cookie was issued for the public origin. Mirror the session
+      // to the local origin too, because native media elements and a few raw
+      // fetch panels rely on the cookie instead of the session header.
+      document.cookie = `starforge_session=${encodeURIComponent(handoff)}; Path=/; SameSite=Lax`;
       incoming.searchParams.delete("starforge_local_session");
       window.history.replaceState(null, "", incoming.pathname + incoming.search + incoming.hash);
     }
