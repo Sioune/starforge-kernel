@@ -101,7 +101,7 @@ import {
   applyDramaDefaultSpeed, deleteAssemblyClip, removeAssemblyClipRange, resyncAssembly, runQc, saveAssembly, splitAssemblyClip, undoAssemblyEdit, type AssemblyClip,
 } from "./assembly/assembly.ts";
 import {
-  assemblySubtitleDownloadName, assemblySubtitleFile, generateAssemblySubtitles, getAssemblySubtitleTrack,
+  assemblySubtitleDownloadName, assemblySubtitleFile, prepareAssemblySubtitlePlayback, generateAssemblySubtitles, getAssemblySubtitleTrack,
   listAssemblySubtitleFeed, prioritizeQueuedAssemblySubtitle, queueAssemblySubtitleRender, saveAssemblySubtitles, syncCharacterLabelCues, type AssemblySubtitleCue, type AssemblySubtitleStyle,
 } from "./assembly/subtitles.ts";
 import {
@@ -2558,7 +2558,9 @@ api.get("/assembly-subtitles/:id/file", async (c) => {
   if (!file) return fail(c as never, 404, "SUBTITLE_FILE_NOT_FOUND", "字幕文件不存在");
   const downloadName = assemblySubtitleDownloadName(c.req.param("id"), rawKind);
   if (rawKind === "video") {
-    return serveMediaRange(c, file.path, file.mime, c.req.query("download") ? downloadName : undefined);
+    const playback = await prepareAssemblySubtitlePlayback(c.req.param("id"));
+    if (!playback.ok) return fail(c as never, 500, "SUBTITLE_PLAYBACK_PREPARE_FAILED", playback.error);
+    return serveMediaRange(c, playback.path, file.mime, c.req.query("download") ? downloadName : undefined);
   }
   return serveMediaRange(c, file.path, file.mime, downloadName);
 });

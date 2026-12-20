@@ -7,7 +7,7 @@ import { receiptFileCurrent, type FeatureReceipt } from "./upscale-state.ts";
 
 export const FEATURE_DOWNLOAD_POLICY = "mp4-h264-aac-v2";
 type VideoStream = {codec_type?: string;codec_name?: string;profile?: string;pix_fmt?: string;level?: number;width?: number;height?: number};
-function compatibleVideo(video: VideoStream | undefined): boolean {
+export function compatiblePlaybackVideo(video: VideoStream | undefined): boolean {
   return video?.codec_name === "h264" && ["Constrained Baseline","Baseline","Main","High"].includes(video.profile ?? "")
     && video.pix_fmt === "yuv420p" && Number.isFinite(video.level) && video.level! <= 51;
 }
@@ -26,7 +26,7 @@ export async function prepareFeatureDownload(feature: FeatureReceipt, outputPath
   const probe = async (path: string) => JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
     ["-v","error","-show_streams","-show_format","-of","json",path], {timeoutMs:30_000})).stdout);
   const source = await probe(feature.path), audio = source.streams?.find((s: {codec_type: string})=>s.codec_type==="audio"),
-    video = source.streams?.find((s: VideoStream)=>s.codec_type==="video"), copyVideo = compatibleVideo(video),
+    video = source.streams?.find((s: VideoStream)=>s.codec_type==="video"), copyVideo = compatiblePlaybackVideo(video),
     copyAudio = !audio || (audio.codec_name === "aac" && audio.profile === "LC");
   if (!video) throw new Error("待超分文件缺少视频流，不能作为兼容下载文件");
   if (copyVideo && copyAudio) {
@@ -50,7 +50,7 @@ export async function prepareFeatureDownload(feature: FeatureReceipt, outputPath
     const result=await probe(outputPath), encodedVideo=result.streams?.find((s:VideoStream)=>s.codec_type==="video"),
       encoded=result.streams?.find((s:{codec_type:string})=>s.codec_type==="audio");
     const durationMs=Number(result.format?.duration)*1000;
-    if((audio && (encoded?.codec_name!=="aac" || encoded.profile!=="LC")) || !compatibleVideo(encodedVideo)
+    if((audio && (encoded?.codec_name!=="aac" || encoded.profile!=="LC")) || !compatiblePlaybackVideo(encodedVideo)
       || encodedVideo?.width!==width || encodedVideo?.height!==height
       || !Number.isFinite(durationMs) || Math.abs(durationMs-feature.durationMs)>200)
       throw new Error("兼容下载文件的视频编码、音轨、画幅或时长核验失败，原母版已保留");

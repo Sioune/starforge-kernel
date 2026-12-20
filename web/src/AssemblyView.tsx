@@ -2415,7 +2415,7 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
 
       <div className="card">
         <h2>成片列表</h2>
-        <p className="hint">新生成的成片保留原镜头画质，不为减小文件而压缩画面，也不缩小原镜头分辨率。剪辑、字幕与转场采用无损画面输出，文件可能较大。</p>
+        <p className="hint">原始字幕母版保留无损画面与原镜头分辨率，不放大小画面。供预览和下载的播放版会按需转为 H.264 High + AAC 并缓存，普通播放器可直接播放；无损母版不会被改写。</p>
         {assembly.renders.length === 0 && !subtitle?.files.video && <div className="hint">还没有渲染记录。</div>}
         {subtitle && (subtitle.files.video || ["queued", "running", "failed", "paused", "cancelled"].includes(subtitle.status)) && (
           <div className="job assembly-output-row subtitle" key={`subtitle-${subtitle.id}`}>

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename, dirname, extname, join } from "node:path";
-import { existsSync, mkdirSync, statSync, writeFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync, unlinkSync, renameSync } from "node:fs";
 import { all, db, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { getEpisode, getShot } from "../domain.ts";
 import type { ResplitShot, ShotDialogue, ShotNarration } from "../import/shot-resplit.ts";
@@ -19,6 +19,7 @@ import { ANCIENT_CHARACTER_THEMES, ancientCharacterCard, ancientCharacterPhase, 
 import { mergeCharacterLabelCues } from "../shared/character-label-cues.ts";
 import { segmentSubtitleCues, stripTrailingPunctuation } from "./subtitle-segmentation.ts";
 import { audioCopyCompatible, losslessAudioArgs, writeMediaConcat, type AudioStream } from "./audio-quality.ts";
+import { compatiblePlaybackVideo } from "./feature-download.ts";
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
 import { assertMediaWorkCurrent } from "../runtime/media-work.ts";
@@ -1285,6 +1286,70 @@ export function assemblySubtitleFile(id: string, kind: "video" | "srt" | "ass") 
   const path = kind === "video" ? row.output_path : kind === "srt" ? row.srt_path : row.ass_path;
   if (!path || !existsSync(path)) return null;
   return { path, mime: kind === "video" ? "video/mp4" : kind === "srt" ? "application/x-subrip; charset=utf-8" : "text/x-ssa; charset=utf-8", kind };
+}
+
+const subtitlePlaybackBuilds = new Map<string, Promise<{ ok: true; path: string } | { ok: false; error: string }>>();
+
+/**
+ * Inline playback and downloads need a broadly decodable MP4. The stored
+ * subtitle track stays lossless; when it is still H.264 High 4:4:4 Predictive
+ * (or carries non-AAC audio), lazily build and cache a compatible copy next to
+ * it: H.264 High / yuv420p CRF12 + AAC-LC. The lossless file is never changed.
+ */
+export async function prepareAssemblySubtitlePlayback(id: string): Promise<{ ok: true; path: string } | { ok: false; error: string }> {
+  const row = get<SubtitleRow>("SELECT * FROM assembly_subtitle_tracks WHERE id=?", id);
+  const source = row?.output_path;
+  if (!source || !existsSync(source)) return { ok: false, error: "字幕版成片文件不存在" };
+  const target = join(dirname(source), `${basename(source, extname(source))}_兼容播放版_v1.mp4`);
+  if (existsSync(target) && statSync(target).size > 1024) return { ok: true, path: target };
+  const inFlight = subtitlePlaybackBuilds.get(source);
+  if (inFlight) return inFlight;
+  const job = (async (): Promise<{ ok: true; path: string } | { ok: false; error: string }> => {
+    const inspect = async (path: string) => JSON.parse((await captureObservedProcess(FFPROBE_EXECUTABLE,
+      ["-v", "error", "-show_streams", "-show_format", "-of", "json", path], { timeoutMs: 30_000 })).stdout || "{}") as {
+      streams?: { codec_type?: string; codec_name?: string; profile?: string; pix_fmt?: string; level?: number; width?: number; height?: number; duration?: string }[];
+      format?: { duration?: string };
+    };
+    let sourceInfo;
+    try { sourceInfo = await inspect(source); }
+    catch { return { ok: true, path: source }; } // non-media test fixture keeps old read-through behavior
+    const video = sourceInfo.streams?.find(stream => stream.codec_type === "video");
+    const audio = sourceInfo.streams?.find(stream => stream.codec_type === "audio");
+    if (!video?.width || !video.height) return { ok: true, path: source };
+    const videoOk = compatiblePlaybackVideo(video);
+    const audioOk = !audio || (audio.codec_name === "aac" && audio.profile === "LC");
+    if (videoOk && audioOk) return { ok: true, path: source };
+    const width = Math.ceil(Number(video.width) / 2) * 2, height = Math.ceil(Number(video.height) / 2) * 2;
+    const temp = join(dirname(source), `.${basename(source, extname(source))}.${newId("playback")}.tmp.mp4`);
+    try {
+      await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-nostdin", "-y", "-i", source,
+        "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0",
+        ...(videoOk ? ["-c:v", "copy"] : ["-c:v", "libx264", "-preset", "medium", "-crf", "12", "-profile:v", "high",
+          "-pix_fmt", "yuv420p", "-vf", `pad=${width}:${height}:0:0`]),
+        ...(audioOk ? ["-c:a", "copy"] : ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "320k"]),
+        ...(videoOk ? [] : ["-threads", "2"]),
+        "-movflags", "+faststart", temp], { timeoutMs: 60 * 60_000, idleTimeoutMs: 2 * 60_000 });
+      const outputInfo = await inspect(temp);
+      const outputVideo = outputInfo.streams?.find(stream => stream.codec_type === "video");
+      const outputAudio = outputInfo.streams?.find(stream => stream.codec_type === "audio");
+      const sourceMs = Number(sourceInfo.format?.duration) * 1000, outputMs = Number(outputInfo.format?.duration) * 1000;
+      if (!compatiblePlaybackVideo(outputVideo) || outputVideo?.width !== width || outputVideo?.height !== height
+        || (audio && (outputAudio?.codec_name !== "aac" || outputAudio.profile !== "LC"))
+        || !Number.isFinite(outputMs) || Math.abs(outputMs - sourceMs) > 500) {
+        throw new Error("兼容播放版视频编码、音轨、画幅或时长校验失败");
+      }
+      await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-nostdin", "-i", temp, "-map", "0:v:0", "-map", "0:a:0?",
+        "-f", "null", process.platform === "win32" ? "NUL" : "/dev/null"], { timeoutMs: 240_000 });
+      renameSync(temp, target);
+      return { ok: true, path: target };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      if (existsSync(temp)) { try { unlinkSync(temp); } catch { /* best-effort cleanup */ } }
+    }
+  })();
+  subtitlePlaybackBuilds.set(source, job);
+  try { return await job; } finally { subtitlePlaybackBuilds.delete(source); }
 }
 
 export function assemblySubtitleDownloadName(id: string, kind: "video" | "srt" | "ass"): string {
