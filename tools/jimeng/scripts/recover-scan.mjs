@@ -1,4 +1,4 @@
-﻿/**
+/**
  * 恢复扫描：给一条"已付费提交但取不回视频"的即梦任务，自动找到它所在的私有会话，
  * 绑定回执并下载登记。全过程只做导航/读取/下载，不会重新提交、不会再次扣费。
  *
@@ -60,8 +60,29 @@ async function scanOne(page, jobId) {
   if (!task.submissionAttempt) return { jobId, status: "no-submission" };
   // dry-run 时即使已经取回过也允许核对（不写任何状态）；--apply 才必须未取回。\n  if (task.resultSource && apply) return { jobId, status: "already-collected" };
 
-  await page.goto("https://jimeng.jianying.com/ai-tool/home?type=video", { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
+  // On bare /home the first sidebar click only mounts the generator and
+  // discards the chosen row. Start from a saved real workspace URL when one
+  // exists so sidebar selection is hydrated; we still enumerate every row.
+  let startUrl = "https://jimeng.jianying.com/ai-tool/home?type=video";
+  if (!explicitWorkspace) {
+    try {
+      const listing = await kernel("/api/browser-automation/jimeng/tasks?active=false&limit=100");
+      const saved = (listing.body?.tasks ?? [])
+        .map(task => task.automation?.conversationLocator?.pageUrl)
+        .find(value => typeof value === "string" && value.includes("/ai-tool/generate?workspace="));
+      if (saved) startUrl = saved;
+    } catch { /* fall back to the home route */ }
+  }
+  await page.goto(startUrl, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
   await page.waitForTimeout(2500);
+  // Expand the sidebar so older unbound submissions are not hidden.
+  for (let expanded = 0; expanded < 4; expanded += 1) {
+    const more = page.locator('button[class*="show-more-"]:visible');
+    const hit = await more.count() === 1 ? more : page.getByText('更多', { exact: true }).and(page.locator(':visible'));
+    if (await hit.count() !== 1 || !await hit.isVisible().catch(() => false)) break;
+    await hit.click({ timeout: 8000, noWaitAfter: true }).catch(() => {});
+    await page.waitForTimeout(450);
+  }
 
   const rows = page.locator('[class*="workspace-row-"]:visible');
   const total = Math.min(await rows.count().catch(() => 0), maxWorkspaces);
@@ -81,22 +102,37 @@ async function scanOne(page, jobId) {
   const matches = [];
   for (const entry of order) {
     if (entry.url) await page.goto(entry.url, { waitUntil: "domcontentloaded", timeout: 60000 }).catch(() => {});
-    else await rows.nth(entry.index).click({ force: true }).catch(() => {});
+    else {
+      // Jimeng nests conversations under collapsible project-section headers.
+      // Playwright's hit-target check gets intercepted by those headers; a
+      // real DOM click activates the row's React handler without hit-testing.
+      const exact = rows.filter({ has: page.getByText(entry.name, { exact: true }) });
+      if (await exact.count() === 1) await exact.first().evaluate(element => element.click()).catch(() => {});
+      else await rows.nth(entry.index).evaluate(element => element.click()).catch(() => {});
+    }
     // 记录卡片和其中的 <video> 都是异步挂载的，等到真的出现视频再打分。
     let info = null;
-    for (let attempt = 0; attempt < 12; attempt += 1) {
+    for (let attempt = 0; attempt < 7; attempt += 1) {
       await page.waitForTimeout(1000);
-      info = await page.evaluate(() => ({
-        url: location.href,
-        records: [...document.querySelectorAll("[data-generated-record-key]")].map(element => ({
-          key: element.getAttribute("data-generated-record-key") || "",
-          videos: element.querySelectorAll("video").length,
-          text: String(element.innerText ?? "").replace(/\s+/g, " ").slice(0, 20000),
-        })),
-      }));
+      try {
+        info = await page.evaluate(() => ({
+          url: location.href,
+          records: [...document.querySelectorAll("[data-generated-record-key]")].map(element => ({
+            key: element.getAttribute("data-generated-record-key") || "",
+            videos: element.querySelectorAll("video").length,
+            text: String(element.innerText ?? "").replace(/\s+/g, " ").slice(0, 20000),
+          })),
+        }));
+      } catch (error) {
+        // A sidebar click triggers a client-side route change; keep polling
+        // through the navigation instead of aborting the whole scan.
+        if (!/Execution context was destroyed|Cannot find context|Target closed|navigation/iu.test(String(error?.message ?? error))) throw error;
+        info = null;
+        continue;
+      }
       if (info.records.some(record => record.videos > 0)) break;
     }
-    if (!info.url.includes("workspace=") || seen.has(info.url)) continue;
+    if (!info?.url.includes("workspace=") || seen.has(info.url)) continue;
     seen.set(info.url, true);
     for (const record of info.records) {
       if (!record.key) continue;

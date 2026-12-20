@@ -1,4 +1,4 @@
-﻿import { selectGenerationRecord } from './generation-identity.mjs';
+import { selectGenerationRecord } from './generation-identity.mjs';
 
 // Home retains the previous workspace query after a SPA navigation. That
 // parameter is not evidence that its fresh composer belongs to that workspace.
@@ -15,7 +15,15 @@ async function openSubmissionWorkspaceRow(page, name, isCurrent = async () => tr
     if (!await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
     if (await row().count() !== 1) throw new Error('JIMENG_CONVERSATION_AMBIGUOUS');
     const title = row().getByText(name, { exact: true });
-    await (await title.count() === 1 ? title : row()).click({ timeout: 8000, noWaitAfter: true });
+    // The sidebar now nests conversations under collapsible project-section
+    // headers. A transparent toggle can intercept Playwright's hit-target
+    // check even though the row is visible; force the DOM click (same event,
+    // no hit-test) so a row inside a transitioning section still opens.
+    // The sidebar now nests conversations under collapsible project-section
+    // headers. A transparent toggle can intercept Playwright's hit-target
+    // check even though the row is visible; dispatch the row's DOM click to
+    // activate its React handler without the hit-test.
+    await (await title.count() === 1 ? title : row()).evaluate(element => element.click());
   };
   const fromHome = new URL(page.url()).pathname === '/ai-tool/home';
   await click();
