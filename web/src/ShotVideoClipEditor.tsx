@@ -204,7 +204,7 @@ export function ShotVideoClipEditor({ shotId, assets, onCreated }: {
       {edits.length > 0 && <div className="shot-video-edit__history">
         {edits.slice(0, 5).map((edit) => <div key={edit.id}>
           <span>{new Date(edit.createdAt).toLocaleString("zh-CN")} · {edit.segments.length} 段 · {edit.status === "succeeded" ? "候选已生成" : edit.status === "failed" ? "失败" : edit.progressText || "等待中"}</span>
-          {edit.status === "succeeded" && <a href={`/api/assets/${edit.outputAssetId}/file`} target="_blank" rel="noreferrer">预览成片</a>}
+          {edit.status === "succeeded" && <a href={mediaUrl(`/api/assets/${edit.outputAssetId}/file`)} target="_blank" rel="noreferrer">预览成片</a>}
           {edit.status === "failed" && <span className="is-error">{edit.errorText}</span>}
         </div>)}
       </div>}

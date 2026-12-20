@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { IdentityDecisionSubmission } from "../../src/assets/human-entity-decisions.ts";
 import { api } from "./api.ts";
+import { mediaUrl } from "./media-source.ts";
 import { ErrorLine, ITEM_TYPE_LABEL, STATUS_LABEL, useAsync } from "./app-shared.tsx";
 
 export function IdentityDecisionCard({ episodeId, shotId, refreshKey = "", onChanged }: {
@@ -73,7 +74,7 @@ export function IdentityDecisionCard({ episodeId, shotId, refreshKey = "", onCha
         </fieldset> : <blockquote>{question.quote}</blockquote>}
         <p className="identity-asset-label">当前挂载资产 · 请与上方原文核对</p>
         <div className="identity-assets">{current.map(item => <a href={`#/asset/${item.id}`} key={item.id}>
-          {item.previewUrl && <img src={item.previewUrl} alt={item.title} loading="lazy" />}
+          {item.previewUrl && <img src={mediaUrl(item.previewUrl)} alt={item.title} loading="lazy" />}
           <span>{item.title}{item.variant && ` · ${item.variant}`}<small>{STATUS_LABEL[item.status] ?? item.status} · 点击查看资产详情</small></span>
         </a>)}</div>
         <div className="row" style={{ flexWrap: "wrap" }}>
@@ -102,7 +103,7 @@ export function IdentityDecisionCard({ episodeId, shotId, refreshKey = "", onCha
         </label>)}
         {replacements.length > 0 && <div><p className="identity-asset-label">已选替换资产</p>
           <div className="identity-assets">{replacements.map(item => <a href={`#/asset/${item.id}`} key={item.id}>
-            {item.previewUrl && <img src={item.previewUrl} alt={item.title} loading="lazy" />}
+            {item.previewUrl && <img src={mediaUrl(item.previewUrl)} alt={item.title} loading="lazy" />}
             <span>{item.title}{item.variant && ` · ${item.variant}`}<small>{STATUS_LABEL[item.status] ?? item.status}</small></span>
           </a>)}</div></div>}
         {selected?.itemIds.some((id,index)=>Boolean(id) && selected.identitySignatures[index]!==question.assets.find(item=>item.id===id)?.identitySignature)

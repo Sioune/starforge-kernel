@@ -233,7 +233,7 @@ installJimengKeyframeEligibility(assetId => {
 });
 // 本机页面（公网域名）播放视频时，直接找 127.0.0.1 的内核取文件：地址里带会话令牌，
 // 因为 <video>/<img> 发不了自定义请求头，只能靠查询参数。
-const MEDIA_PATH = /^\/api\/(?:assets\/[^/]+\/(?:file|thumbnail)|assembly-(?:renders|subtitles)\/[^/]+\/file|assemblies\/[^/]+\/(?:bgm\/file|recaps\/[^/]+\/file|director-evidence\/[^/]+\/[^/]+))$/u;
+const MEDIA_PATH = /^\/api\/(?:assets\/[^/]+\/(?:file|thumbnail)|assembly-(?:renders|subtitles)\/[^/]+\/file|assemblies\/[^/]+\/(?:bgm\/file|recaps\/[^/]+\/file|director-evidence\/[^/]+\/[^/]+)|distribution\/(?:renders|tasks)\/[^/]+\/cover)$/u;
 function isMediaPath(path: string): boolean {
   return MEDIA_PATH.test(String(path ?? "").split("?")[0]);
 }
@@ -257,6 +257,17 @@ if (publicAccess) {
       c.header("access-control-max-age", "600");
     }
     if (c.req.method === "OPTIONS") return c.body(null, 204);
+    // The public hostname is only a redirect shell now. Never proxy business
+    // APIs or media through it: the browser must use the execution machine's
+    // loopback origin (http://127.0.0.1:8788). Keep only the two lightweight
+    // probes used by deployment health checks publicly reachable.
+    let requestHost = "";
+    try { requestHost = new URL(c.req.url).host; } catch { requestHost = c.req.header("host") ?? ""; }
+    if (!localTokenRequestAllowed(requestHost, origin)
+      && !["/api/health", "/api/auth/status"].includes(c.req.path)) {
+      return c.json({ ok: false, error: { code: "LOCAL_ONLY",
+        message: "服务器公网转发已停用。请在这台执行机打开 http://127.0.0.1:8788 使用系统；所有数据和媒体只走本机。" } }, 403);
+    }
     // 本机子进程与已登录会话携带 x-starforge-session；传输令牌由会话层另行校验。
     const transportCookie = /(?:^|;\s*)starforge_token=([^;]+)/u.exec(c.req.header("cookie") ?? "")?.[1] ?? "";
     const querySession = isMediaPath(c.req.path) ? String(c.req.query("session") ?? "").trim() : "";

@@ -351,10 +351,10 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                 {candidateCoversReady(item)
                   ? platform === "bilibili"
                     ? <div className="candidate-poster-pair">
-                        <img src={`/api/distribution/renders/${item.renderId}/cover?platform=bilibili`} alt={`${item.episodeCode} B站 4:3 封面`} />
-                        <img src={`/api/distribution/renders/${item.renderId}/cover?platform=bilibili&kind=16x9`} alt={`${item.episodeCode} B站 16:9 封面`} />
+                        <img src={mediaUrl(`/api/distribution/renders/${item.renderId}/cover?platform=bilibili`)} alt={`${item.episodeCode} B站 4:3 封面`} />
+                        <img src={mediaUrl(`/api/distribution/renders/${item.renderId}/cover?platform=bilibili&kind=16x9`)} alt={`${item.episodeCode} B站 16:9 封面`} />
                       </div>
-                    : <img src={`/api/distribution/renders/${item.renderId}/cover?platform=${platform}`} alt={`${item.episodeCode} ${platformCopy.label}封面`} />
+                    : <img src={mediaUrl(`/api/distribution/renders/${item.renderId}/cover?platform=${platform}`)} alt={`${item.episodeCode} ${platformCopy.label}封面`} />
                   : <video src={mediaUrl(`/api/assembly-subtitles/${item.subtitleTrackId}/file?kind=video`)} muted preload="metadata" />}
                 <span>{candidateCoversReady(item) ? platform === "bilibili" ? "B站双封面" : `${platformCopy.label} 3:4` : platform === "bilibili" ? "缺少双封面" : "缺少 3:4 封面"}</span>
               </div>
@@ -413,7 +413,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
               <div className="distribution-media-line">
                 <div><strong>{selected.media.fileName}</strong><small>{selected.media.exists ? "内嵌字幕版 · 本机文件已核对" : "内嵌字幕版文件缺失"}</small></div>
                 {selected.subtitleTrackId
-                  ? <a href={`/api/assembly-subtitles/${selected.subtitleTrackId}/file?kind=video`} target="_blank" rel="noreferrer">预览字幕成片</a>
+                  ? <a href={mediaUrl(`/api/assembly-subtitles/${selected.subtitleTrackId}/file?kind=video`)} target="_blank" rel="noreferrer">预览字幕成片</a>
                   : <span className="danger-text">字幕版不可预览</span>}
               </div>
               <div className="distribution-media-line distribution-cover-line">
@@ -422,7 +422,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                   <small>{selected.cover?.valid ? `${PLATFORM_COPY[selected.platform].label} ${selected.platform === "bilibili" ? "4:3" : "3:4"} · ${selected.cover.width}×${selected.cover.height} · 本机文件已核对` : `${PLATFORM_COPY[selected.platform].label}发布必须提供 ${selected.platform === "bilibili" ? "4:3" : "3:4"} 封面`}</small>
                 </div>
                 {selected.cover?.valid
-                  ? <a href={`/api/distribution/tasks/${selected.id}/cover`} target="_blank" rel="noreferrer">预览封面</a>
+                  ? <a href={mediaUrl(`/api/distribution/tasks/${selected.id}/cover`)} target="_blank" rel="noreferrer">预览封面</a>
                   : <span className="danger-text">封面不可用</span>}
               </div>
               {selected.platform === "bilibili" && <div className="distribution-media-line distribution-cover-line">
@@ -431,7 +431,7 @@ export function DistributionCenter({ dramaId }: { dramaId?: string }) {
                   <small>{selected.coverLandscape?.valid ? `哔哩哔哩 16:9 · ${selected.coverLandscape.width}×${selected.coverLandscape.height} · 本机文件已核对` : "哔哩哔哩发布必须再提供一张 16:9 封面"}</small>
                 </div>
                 {selected.coverLandscape?.valid
-                  ? <a href={`/api/distribution/tasks/${selected.id}/cover?kind=16x9`} target="_blank" rel="noreferrer">预览 16:9 封面</a>
+                  ? <a href={mediaUrl(`/api/distribution/tasks/${selected.id}/cover?kind=16x9`)} target="_blank" rel="noreferrer">预览 16:9 封面</a>
                   : <span className="danger-text">横版封面不可用</span>}
               </div>}
               {selected.platform === "xiaohongshu" && <section className="distribution-assist-card">

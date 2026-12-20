@@ -1773,7 +1773,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
                   <span className="hint">{comparison.shot} · {comparison.entities.join("、")}{comparison.adjacent ? "（紧邻）" : "（上次入镜）"}</span>
                   <img style={{ display: "block", width: "100%", marginTop: 6 }} src={mediaUrl(`/api/assets/${comparison.assetId}/file`)} alt={`${comparison.shot}关键帧总图`} />
                 </div>)}
-                {preferredKeyframe && <div style={{ flex: "1 1 240px", maxWidth: 360 }}><span className="hint">本镜已优选</span><img style={{ display: "block", width: "100%", marginTop: 6 }} src={`/api/assets/${preferredKeyframe.id}/file`} alt="本镜关键帧总图" /></div>}
+                {preferredKeyframe && <div style={{ flex: "1 1 240px", maxWidth: 360 }}><span className="hint">本镜已优选</span><img style={{ display: "block", width: "100%", marginTop: 6 }} src={mediaUrl(`/api/assets/${preferredKeyframe.id}/file`)} alt="本镜关键帧总图" /></div>}
               </div>
             </>
           )}
