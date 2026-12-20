@@ -7212,6 +7212,15 @@ export function regenerateEpisodeVideos(
   };
   db.exec("BEGIN IMMEDIATE");
   try {
+    // Flip the parent to running first: updatePipeline(child) only writes while
+    // its parent is running. Writing children first failed the EXISTS guard,
+    // leaving old selected videos and old child states in place.
+    const next = clearForFreshVideo(state);
+    run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
+      toJson({ ...config, jimengModel: model }), row.id, row.run_id);
+    updatePipeline(row, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
+      progress: BASE_PROGRESS["generate-videos"], state: next,
+      message: `已开始用 ${model} 重生成 ${shots.length} 个分镜视频；关键帧、参考、已审核视频提示词与旧成片均保留` });
     for (const { shot, image, video } of plan) {
       run("UPDATE assets SET selected=0 WHERE shot_id=? AND kind='video' AND selected=1", shot.id);
       const child = children.find((candidate) => candidate.scope_shot_id === shot.id);
@@ -7227,12 +7236,6 @@ export function regenerateEpisodeVideos(
           message: `${shot.code} 使用 ${model} 重生成视频（保留关键帧、参考与已审核提示词）` });
       }
     }
-    const next = clearForFreshVideo(state);
-    run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
-      toJson({ ...config, jimengModel: model }), row.id, row.run_id);
-    updatePipeline(row, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
-      progress: BASE_PROGRESS["generate-videos"], state: next,
-      message: `已开始用 ${model} 重生成 ${shots.length} 个分镜视频；关键帧、参考、已审核视频提示词与旧成片均保留` });
     db.exec("COMMIT");
   } catch (error) {
     db.exec("ROLLBACK");
