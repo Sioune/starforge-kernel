@@ -2357,8 +2357,12 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
                 <span>{subtitle.alignmentMode === "speech-aligned" ? "语音校准" : "结构化时间轴"}</span>
               </div>
               <div className="row">
-                {subtitle.files.srt && <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=srt`} download>下载 SRT</a>}
-                {subtitle.files.ass && <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=ass`} download>下载 ASS</a>}
+                {subtitle.files.srt && <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=srt`} download
+                  title={isLocalDownloadOrigin() ? undefined : "仅限本机直连下载"}
+                  onClick={(event) => { if (!isLocalDownloadOrigin()) { event.preventDefault(); window.alert(LOCAL_DOWNLOAD_HINT); } }}>下载 SRT</a>}
+                {subtitle.files.ass && <a className="assembly-download" href={`/api/assembly-subtitles/${subtitle.id}/file?kind=ass`} download
+                  title={isLocalDownloadOrigin() ? undefined : "仅限本机直连下载"}
+                  onClick={(event) => { if (!isLocalDownloadOrigin()) { event.preventDefault(); window.alert(LOCAL_DOWNLOAD_HINT); } }}>下载 ASS</a>}
                 <button type="button" onClick={addSubtitleCue} disabled={activeSubtitle}>新增字幕</button>
               </div>
             </div>
