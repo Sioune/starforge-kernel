@@ -13,11 +13,17 @@ export function sourcePreservingCanvas(width: number, height: number,
   return { width: Math.ceil(width * factor / 2) * 2, height: Math.ceil(height * factor / 2) * 2 };
 }
 
-/** A shared filter format must never reduce chroma resolution or bit depth. */
+/**
+ * A shared filter format must never reduce chroma resolution or bit depth.
+ * `yuvj420p` is the same 8-bit 4:2:0 chroma layout as `yuv420p`, just with a
+ * full-range JPEG flag (Seedance 2.6 / recap previews can emit it). Accept it
+ * and let the existing swscale filter normalize it to standard yuv420p;
+ * this is not a chroma/bit-depth downgrade.
+ */
 export function sourcePreservingPixelFormat(formats: (string | undefined)[]): string {
   let chroma = 420, depth = 8;
   for (const format of formats) {
-    const m = /^(?:yuv)(420|422|444)p(?:(10)le)?$/.exec(format ?? "");
+    const m = /^(?:yuv)j?(420|422|444)p(?:(10)le)?$/.exec(format ?? "");
     if (!m) throw new Error(`无损总装暂不支持源像素格式 ${format ?? "未知"}，不会自动降级画质`);
     chroma = Math.max(chroma, Number(m[1])); depth = Math.max(depth, Number(m[2] ?? 8));
   }
