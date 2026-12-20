@@ -33,7 +33,8 @@ export function matchSpeechCues<T extends TimedCue>(cues: T[], words: SpeechWord
       rows[i][j]=Math.min(rows[i-1][j]+1,rows[i][j-1]+1,rows[i-1][j-1]+(needle[i-1]===possible[j-1].char?0:1));
     const candidates: Array<{start:number;end:number;confidence:number;score:number}> = [];
     for(let end=1;end<=m;end++) {
-      if(rows[n][end] > Math.max(0,Math.floor(n*.25))) continue;
+      const maxEdits = Math.max(0, Math.floor(n*.34));
+      if(rows[n][end] > maxEdits) continue;
       let i=n,j=end;
       while(i>0 && j>0) {
         const penalty=needle[i-1]===possible[j-1].char?0:1;
@@ -44,7 +45,11 @@ export function matchSpeechCues<T extends TimedCue>(cues: T[], words: SpeechWord
       if(i!==0 || j===end)continue;
       const confidence=1-rows[n][end]/Math.max(n,end-j);
       const acoustic=possible.slice(j,end).reduce((s,c)=>s+c.probability,0)/(end-j);
-      if(confidence<(n<=4?1:.75) || acoustic<.45)continue;
+      // Short lines stay exact; longer lines allow up to roughly one third
+      // of characters to differ. ASR routinely returns same-sounding names
+      // and rare nouns (e.g. 活性菌→霍兴君) whose pinyin is right but whose
+      // glyphs differ; refusing those leaves a correct spoken line unaligned.
+      if(confidence<(n<=4?1:.65) || acoustic<.45)continue;
       // Do not split an acoustic word shared by adjacent manually split cues.
       if(j>0 && possible[j-1].word===possible[j].word)continue;
       if(end<m && possible[end-1].word===possible[end].word)continue;

@@ -42,3 +42,13 @@ test("a homophone in the final name does not truncate the actual speech end",()=
   const result=matchSpeechCues([original],text.map((t,i)=>word(t,35+i*.2,35+(i+1)*.2)),40000);
   assert.equal(result.matched,1);assert.equal(result.cues[0].endMs,Math.round((35+text.length*.2)*1000));
 });
+
+
+test("accepts same-sounding names in longer lines while requiring exact short lines",()=>{
+  const original=cue("a","活性菌把藻粮稳住了",16000,18000);
+  const words=Array.from("霍兴君把藻粮稳住了").map((t,i)=>word(t,16.43+i*.2,16.43+(i+1)*.2,.9));
+  const result=matchSpeechCues([original],words,80000);
+  assert.equal(result.matched,1);
+  assert.equal(result.cues[0].text,original.text);
+  assert.equal(result.cues[0].startMs,16430);
+});
