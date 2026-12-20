@@ -204,7 +204,7 @@ import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
   episodePlanningRunId, recordEpisodePlanningCompletion,
-  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, resetEpisodePipeline, resolveDirectorAdvice, resolveDirectorWarnings, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
+  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, regenerateEpisodeVideos, resetEpisodePipeline, resolveDirectorAdvice, resolveDirectorWarnings, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
@@ -1283,6 +1283,24 @@ api.post("/episodes/:id/pipeline/reset", async (c) => {
   } catch (error) {
     const coded = error as Error & { code?: string };
     return fail(c as never, coded.code?.includes("ACTIVE") || coded.code?.includes("REQUIRES_PAUSE") ? 409 : 400, coded.code ?? "PIPELINE_RESET_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/pipeline/regenerate-videos", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { jimengModel?: unknown };
+  try {
+    return c.json({
+      ok: true,
+      pipeline: regenerateEpisodeVideos(episode.id, {
+        jimengModel: typeof body.jimengModel === "string" ? body.jimengModel : undefined,
+      }),
+    }, 202);
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code === "PIPELINE_NOT_FOUND" ? 404 : 409,
+      coded.code ?? "VIDEO_REGENERATION_FAILED", coded.message || String(error));
   }
 });
 

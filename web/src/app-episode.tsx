@@ -772,6 +772,21 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
     finally { setBusy(""); }
   };
 
+  const regenerateEpisodeVideos = async () => {
+    if (!pipeline) return;
+    if (!window.confirm(
+      `将保留全部关键帧、参考图和已审核的视频提示词，解除当前视频优选（旧视频仍保留为候选），`
+      + `然后用 ${chosenJimengModel} 重新生成整集所有分镜的视频并重新总装。`
+      + "历史的旧成片、任务记录和原视频都会保留。是否继续？")) return;
+    setBusy("regenerate-videos"); setError("");
+    try {
+      await api.regenerateEpisodeVideos(episodeId, chosenJimengModel);
+      pipelineResult.reload();
+      onChanged();
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(""); }
+  };
+
   const steps=PIPELINE_STEPS.filter(step=>step.stage !== "await-upscale" || pipeline?.outputs.deliveryMode === "upscale" || pipeline?.stage === "await-upscale");
   const currentStep = pipeline
     ? steps.findIndex((step) => step.stage === pipeline.stage)
@@ -1030,6 +1045,11 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
         )}
         {pipeline?.status === "completed" && !pipeline.finalComplete && (
           <button className="primary" disabled={busy !== ""} onClick={() => void resume()}>{busy ? "扫描中…" : legacyVideosReady ? "扫描并继续安全总装" : "扫描缺口并继续"}</button>
+        )}
+        {pipeline && !running && pipeline.status !== "cancelled" && usesJimeng && (
+          <button className="ghost" disabled={busy !== ""} onClick={() => void regenerateEpisodeVideos()}>
+            {busy === "regenerate-videos" ? "正在重置视频检查点…" : `用 ${chosenJimengModel} 重生成整集视频`}
+          </button>
         )}
         {pipeline && !running && (
           <>

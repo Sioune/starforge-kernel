@@ -1173,6 +1173,8 @@ export const api = {
     reason?: string;
     config?: Partial<EpisodePipeline["config"]> & { videoProfileId?: string; jimengModel?: "Seedance 2.0 mini" | "Seedance 2.5" | "Seedance 2.6 Flash" | "Seedance 2.5 (样片模式)" };
   }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/reset`, body),
+  regenerateEpisodeVideos: (id: string, jimengModel: EpisodePipeline["config"]["jimengModel"]) =>
+    call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/regenerate-videos`, { jimengModel }),
   updateEpisode: (id: string, patch: { title?: string; code?: string; ord?: number; synopsis?: string; sourceScript?: string }) =>
     call<{ episode: Episode }>("PATCH", `/api/episodes/${id}`, patch),
   episodeManagementImpact: (id: string) =>

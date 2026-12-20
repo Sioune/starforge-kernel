@@ -2640,12 +2640,16 @@ type PipelineJob = {
 /** A remote submission is a paid side effect. A local timeout does not prove that Jimeng failed. */
 export function submittedJimengJobWithoutVideo(shotId: string): string | undefined {
   if (usableSelectedAsset(shotId, "video")) return undefined;
-  const supersededJobId = dependencyRepairForShot(shotId)?.sourceVideoJobId;
-  const jobs = all<{ id: string }>(
-    "SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC",
+  const repair = dependencyRepairForShot(shotId);
+  const supersededJobId = repair?.sourceVideoJobId;
+  const startedAt = repair?.status === "repairing" ? Date.parse(repair.startedAt) : NaN;
+  const jobs = all<{ id: string; created_at: string }>(
+    "SELECT id,created_at FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC, rowid DESC",
     shotId,
   );
-  return jobs.find(({ id }) => id !== supersededJobId && Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
+  return jobs.find(({ id, created_at }) => id !== supersededJobId
+    && (!Number.isFinite(startedAt) || Date.parse(created_at) >= startedAt)
+    && Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
 }
 
 /** An explicit human preference can retain the original video after a source
@@ -2757,7 +2761,11 @@ function dependencyRepairForShot(shotId: string): PipelineState["dependencyKeyfr
 }
 
 function existingVideoJob(shotId: string): string | undefined {
-  return findExistingVideoJob(shotId, dependencyRepairForShot(shotId)?.sourceVideoJobId);
+  const repair = dependencyRepairForShot(shotId);
+  const id = findExistingVideoJob(shotId, repair?.sourceVideoJobId);
+  if (!id || repair?.status !== "repairing") return id;
+  const job = get<{ created_at: string }>("SELECT created_at FROM jobs WHERE id=?", id);
+  return job && Date.parse(job.created_at) < Date.parse(repair.startedAt) ? undefined : id;
 }
 
 function usableSelectedAsset(shotId: string, kind: "image" | "video") {
@@ -7140,6 +7148,100 @@ export function resetEpisodePipeline(
     ...input,
     resplitPolicy: mode === "from-script" ? "rebuild" : "continue",
   });
+}
+
+/**
+ * Explicit episode-level "regenerate all videos" action. It keeps the
+ * storyboard, mounted assets, selected keyframes and already-reviewed video
+ * prompts, retires only the current video selections, and resumes from
+ * generate-videos with a newly selected Jimeng model.
+ *
+ * Old video files and jobs are retained as candidates. Until the replacement
+ * for a shot is selected, the dependencyKeyframeRepair checkpoint tells the
+ * scheduler that the previous paid video job is a superseded generation, not
+ * an unfinished one to reconnect or resubmit.
+ */
+export function regenerateEpisodeVideos(
+  episodeId: string,
+  input: { jimengModel?: string } = {},
+): ReturnType<typeof getEpisodePipeline> {
+  const row = rowForEpisode(episodeId);
+  if (!row) throw new PipelineApiError("PIPELINE_NOT_FOUND", "这集还没有流水线记录");
+  if (row.status === "running") throw new PipelineApiError("PIPELINE_RUNNING", "流水线正在运行，请等它结束或暂停后再重生成视频");
+  if (row.status === "cancelled") throw new PipelineApiError("PIPELINE_CANCELLED", "流水线已取消，请先恢复或重新开始后再重生成视频");
+  if (pipelineLaneById.has(row.id) || shotRows(row).some((child) => pipelineLaneById.has(child.id)))
+    throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY", "当前检查点正在完成后台更新，请稍后再试");
+  const config = pipelineConfig(row), state = pipelineState(row);
+  if (getProfile(config.videoProfileId)?.adapter !== "jimeng-browser")
+    throw new PipelineApiError("VIDEO_REGENERATION_PROFILE_UNSUPPORTED", "整集视频重生成目前只适用于即梦网页视频通道");
+  const model = normalizeJimengBrowserModel(input.jimengModel ?? "Seedance 2.6 Flash");
+  if (!model) throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "未知的即梦视频模型");
+  const shots = listShots(episodeId);
+  if (!shots.length) throw new PipelineApiError("SHOTS_MISSING", "本集还没有分镜，不能重生成视频");
+  const busy = get<{ id: string }>(
+    `SELECT j.id FROM jobs j JOIN shots s ON s.id=j.target_id
+     WHERE s.episode_id=? AND j.target_type='shot' AND j.capability='video' AND j.status IN ('queued','running') LIMIT 1`,
+    episodeId,
+  );
+  if (busy) throw new PipelineApiError("VIDEO_REGENERATION_BUSY", `本集还有视频任务 ${busy.id} 正在执行；等待完成后再重生成`);
+  const plan = shots.map((shot) => {
+    const image = usableSelectedAsset(shot.id, "image");
+    const video = selectedAssets(shot.id, "video");
+    if (!image) throw new PipelineApiError("VIDEO_REGENERATION_KEYFRAME_MISSING",
+      `${shot.code} 没有可用的优选关键帧；整集重生成视频不会重做关键帧，请先补齐关键帧`);
+    if (!shot.videoPrompt.trim() || !videoPromptReadiness(shot).ready)
+      throw new PipelineApiError("VIDEO_REGENERATION_PROMPT_NOT_READY",
+        `${shot.code} 的视频提示词尚未通过审核或已失效；请先在分镜工作台完成提示词复审`);
+    if (!video?.jobId) throw new PipelineApiError("VIDEO_REGENERATION_VIDEO_MISSING",
+      `${shot.code} 没有原优选视频任务，无法建立生成代次隔离；请用单镜生成一次`);
+    return { shot, image, video };
+  });
+  const batchId = newId("vreg"), now = nowIso();
+  const children = shotRows(row);
+  const clearForFreshVideo = (inputState: PipelineState): PipelineState => {
+    const next = { ...clearActiveState(row, inputState) } as PipelineState & Record<string, unknown>;
+    for (const key of ["assemblyRepairVersions", "assemblyQcRecovery", "assemblyId", "blockedInputSignature", "blockedJobReceipt",
+      "completionTarget", "deliveryQc", "dependencyWait", "directorApplied", "directorReview", "directorRegeneration", "directorRunKey",
+      "directorSkipped", "directorWarnings", "episodeCancellation", "keyframeBlocks", "keyframeHardFailure", "keyframeGateSignature",
+      "keyframeRemediationJob", "manualKeyframeContinuation", "manualShotHold", "masterRenderId", "packaging", "partialCompletion",
+      "propContinuityBlocks", "recoveryIssues", "renderAttempts", "resumeAudit", "resumedSelectedKeyframe", "shotResumeFence",
+      "skippedTasks", "subtitleRenderRetries", "subtitleTrackId", "upscaleWait", "assetDiscovery", "assetRepair"]) delete next[key];
+    next.retryAttempts = {};
+    delete next.stageRetryAttempts;
+    return next;
+  };
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const { shot, image, video } of plan) {
+      run("UPDATE assets SET selected=0 WHERE shot_id=? AND kind='video' AND selected=1", shot.id);
+      const child = children.find((candidate) => candidate.scope_shot_id === shot.id);
+      if (child) {
+        const next = clearForFreshVideo(pipelineState(child));
+        next.dependencyKeyframeRepair = { status: "repairing", requesterId: `video-model-regeneration:${batchId}`,
+          sourceImageId: image.id, sourceVideoId: video.id, sourceVideoJobId: video.jobId!, reviewSignature: `video-model-regeneration:${batchId}:${shot.id}`,
+          startedAt: now };
+        run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
+          toJson({ ...pipelineConfig(child), jimengModel: model }), child.id, row.run_id);
+        updatePipeline(child, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
+          progress: BASE_PROGRESS["generate-videos"], state: next,
+          message: `${shot.code} 使用 ${model} 重生成视频（保留关键帧、参考与已审核提示词）` });
+      }
+    }
+    const next = clearForFreshVideo(state);
+    run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
+      toJson({ ...config, jimengModel: model }), row.id, row.run_id);
+    updatePipeline(row, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
+      progress: BASE_PROGRESS["generate-videos"], state: next,
+      message: `已开始用 ${model} 重生成 ${shots.length} 个分镜视频；关键帧、参考、已审核视频提示词与旧成片均保留` });
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+  recordAutomationEvent({ episodeId, runId: row.run_id, targetId: shots[0].id, kind: "recovery",
+    detail: { action: "video-model-regeneration", model, previousModel: config.jimengModel, shotIds: shots.map((shot) => shot.id),
+      result: "resumed", budget: "new-video-generation" } });
+  return getEpisodePipeline(episodeId);
 }
 
 /** Migrate only a proved pre-submit stale-QC failure of the current director decision.
