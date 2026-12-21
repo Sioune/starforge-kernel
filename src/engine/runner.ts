@@ -1478,6 +1478,15 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
       let task = getJimengBrowserTask(job.id);
       if (task && !inFlightJobIds.has(job.id) && suspendObsoleteJimengPreparation(job.id)) task = getJimengBrowserTask(job.id);
       if (task && reconcileSupersededJimengJob(job.id)) return false;
+      // awaiting_browser is a persistent browser-queue wait, not a remote
+      // execution to poll. The dedicated takeover pump owns it; treating it
+      // as pollable here makes every lane tick scan all queued tasks (and
+      // re-run their owner/lease checks), stealing CPU without doing work.
+      // Keeping it running in the DB also preserves its FIFO place.
+      if (task && task.state === "awaiting_browser") {
+        cancelProviderLeaseRequest(job.id);
+        return false;
+      }
       if (task && job.capability === 'video' && job.target_type === 'shot'
         && businessOwnerDisposition(job) === 'runnable' && !inFlightJobIds.has(job.id)
         && !listProviderLeases().some(lease => lease.task_id === job.id)

@@ -7,6 +7,17 @@ import { jobBusinessOwnerDisposition } from "./job-business-owner.ts";
 let keyframeAccepted: ((assetId: string) => boolean) | undefined;
 export function installJimengKeyframeEligibility(evaluate: (assetId: string) => boolean): void { keyframeAccepted = evaluate; }
 
+/** Whole-episode 2.6 regeneration intentionally uses just the selected
+ * keyframe board; its QC bypass must also apply at the final browser-input
+ * fence, otherwise queued jobs sit in awaiting_browser forever. */
+function activeWholeEpisodeVideoRegeneration(shotId: string): boolean {
+  const row = get<{ status: string; state_json: string }>(
+    "SELECT p.status,p.state_json FROM episode_pipelines p JOIN shots s ON s.episode_id=p.episode_id WHERE s.id=?", shotId);
+  if (!row || !["running", "attention"].includes(row.status)) return false;
+  const state = fromJson<{ videoRegeneration?: { shotIds?: string[] } }>(row.state_json, {});
+  return Boolean(state.videoRegeneration?.shotIds?.includes(shotId));
+}
+
 /** The frozen browser package is not authority to spend after its source or
  * business checkpoint changes. Collection of an existing paid receipt remains
  * independent; this fence applies only BEFORE the first submission intent. */
@@ -49,7 +60,7 @@ export function jimengPreparationIssue(id: string, phase: "execute" | "repair" =
   if (frozen && !selected && get("SELECT id FROM shots WHERE id=?", job.target_id))
     return "JIMENG_INPUT_CHANGED: 本镜已无优选关键帧，需恢复合格参考后继续";
   const qc = selected ? get<{ status: string }>("SELECT status FROM keyframe_image_qc WHERE asset_id=?", selected.id) : null;
-  if (qc && (!keyframeAccepted || !keyframeAccepted(selected!.id))) {
+  if (qc && !activeWholeEpisodeVideoRegeneration(job.target_id) && (!keyframeAccepted || !keyframeAccepted(selected!.id))) {
     // An in-flight audit is a dependency wait, not a failed preparation. Keep
     // the original request queued so normal completion can admit it next round.
     if (['pending','running'].includes(qc.status))
