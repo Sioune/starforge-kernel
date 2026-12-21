@@ -1472,6 +1472,10 @@ function reserveJob(lane?: WorkerLane): ReservedJob | undefined {
   const reservePoll = (): ReservedJob | undefined => {
     const remoteJobs = admissionRows("SELECT * FROM jobs WHERE status='running' AND remote_task_id IS NOT NULL ORDER BY started_at,id");
     const running = remoteJobs.filter(job => {
+      // Lanes are disjoint. Do the expensive per-job reconciliation only on
+      // the lane that can actually poll this job; otherwise all 18 lanes
+      // re-inspect the same browser tasks on every scheduler pass.
+      if (lane && workerLaneForJob(job) !== lane) return false;
       if (reconcileJimengPlatformFailure(job.id)) return false;
       const profile = fromJson<ProviderProfile | null>(job.profile_snapshot_json, null);
       if (profile?.adapter !== 'jimeng-browser' || job.remote_task_id !== job.id) return true;
