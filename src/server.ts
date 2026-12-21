@@ -33,7 +33,7 @@ import { recoverInterruptedTextInvocations } from "./engine/durable-invoke.ts";
 import { recoverInterruptedMediaWork } from "./runtime/media-work.ts";
 import { reconcileMediaQueueOwners } from "./runtime/media-queue-owner.ts";
 import { refreshProviderOwnerIdentities } from "./engine/provider-account-lease.ts";
-import { reserveJimengTakeover, jimengTakeoverAction, recordJimengWorkerHealth } from "./providers/takeover-owner.ts";
+import { reserveJimengTakeover, jimengTakeoverAction, recordJimengWorkerHealth, recoverJimengTakeoverOwners, listJimengTakeoverOwners } from "./providers/takeover-owner.ts";
 import { launchReservedJimengTakeover } from "./providers/takeover-launch.ts";
 import { jimengControllerEnv } from "./providers/codex-runtime-env.ts";
 import { createJimengTakeoverPump } from "./providers/takeover-pump.ts";
@@ -56,6 +56,7 @@ import {
   getJimengBrowserTask,
   freezeJimengTakeoverController,
   listJimengBrowserTasks,
+  releaseJimengBrowserTask,
   type JimengBrowserTask,
   type JimengTakeoverController,
   type JimengWorkerSlot,
@@ -402,6 +403,22 @@ function pumpJimengTakeovers(): void {
 // 先异步核对 OS 进程出生时间，避免 PID 被复用时把失联 owner 当成仍在执行。
 // 核对失败时保守保留租约；各业务恢复器再按原任务证据处理，不批量重新付费提交。
 await refreshProviderOwnerIdentities();
+// A host restart kills the stdin-gated takeover wrapper. Finish attempts whose
+// wrapper was proven dead, then release only task leases with no surviving
+// owner attempt; otherwise a stale 10-minute lease blocks its Chrome slot
+// even though the new host has no takeover child. Living/unreadable owners
+// are never evicted.
+const recoveredTakeoverOwners = await recoverJimengTakeoverOwners();
+const liveTakeoverOwners = new Set(listJimengTakeoverOwners().map(owner => owner.taskId));
+let releasedJimengLeases = 0;
+for (const task of listJimengBrowserTasks(true)) {
+  const lease = task.automation.lease;
+  if (!lease || liveTakeoverOwners.has(task.id)) continue;
+  if (releaseJimengBrowserTask(task.id, lease.token)) releasedJimengLeases += 1;
+}
+if (recoveredTakeoverOwners > 0 || releasedJimengLeases > 0) {
+  console.log(`[即梦接管] 已核对 ${recoveredTakeoverOwners} 个失联接管进程，释放 ${releasedJimengLeases} 个孤儿网页租约`);
+}
 const recoveredJobs = recoverInterruptedLocalJobs();
 const recoveredMedia = await recoverInterruptedMediaWork();
 reconcileMediaQueueOwners();
