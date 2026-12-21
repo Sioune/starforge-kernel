@@ -1320,6 +1320,8 @@ export async function prepareAssemblySubtitlePlayback(id: string): Promise<{ ok:
     const audioOk = !audio || (audio.codec_name === "aac" && audio.profile === "LC");
     if (videoOk && audioOk) return { ok: true, path: source };
     const width = Math.ceil(Number(video.width) / 2) * 2, height = Math.ceil(Number(video.height) / 2) * 2;
+    const assemblyFps = Number(get<{ fps: number }>("SELECT fps FROM assemblies WHERE id=?", row.assembly_id)?.fps);
+    const fps = Number.isFinite(assemblyFps) && assemblyFps >= 1 && assemblyFps <= 60 ? assemblyFps : 24;
     const temp = join(dirname(source), `.${basename(source, extname(source))}.${newId("playback")}.tmp.mp4`);
     try {
       await captureObservedProcess(FFMPEG_EXECUTABLE, ["-v", "error", "-nostdin", "-y", "-i", source,
@@ -1329,7 +1331,14 @@ export async function prepareAssemblySubtitlePlayback(id: string): Promise<{ ok:
           // format=yuv420p) can leave the output tagged yuvj420p; explicitly
           // convert the range to limited so the result is standard yuv420p
           // and passes the ordinary-player compatibility check.
-          "-pix_fmt", "yuv420p", "-vf", `pad=${width}:${height}:0:0,scale=out_range=limited,format=yuv420p`]),
+          "-pix_fmt", "yuv420p", "-vf", `pad=${width}:${height}:0:0,scale=out_range=limited,format=yuv420p`,
+          // The lossless VFR master can carry microsecond timestamps and a
+          // nominal r_frame_rate of 1,000,000. Re-encoding it without a cadence
+          // makes x264 declare High@L6.2, which fails the <=5.1 player check.
+          // The assembly is authored at `fps`; normalize the compatibility
+          // copy to that constant cadence so it stays High@L3.2–4.x and keeps
+          // the same timeline duration within the 500ms tolerance.
+          "-fps_mode", "cfr", "-r", String(fps)]),
         ...(audioOk ? ["-c:a", "copy"] : ["-c:a", "aac", "-profile:a", "aac_low", "-b:a", "320k"]),
         ...(videoOk ? [] : ["-threads", "2"]),
         // Emit progress so the process watchdog sees activity during a
