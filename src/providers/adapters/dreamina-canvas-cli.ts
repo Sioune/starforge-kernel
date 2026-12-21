@@ -405,6 +405,14 @@ async function poll(ctx: AdapterContext, taskId: string): Promise<AdapterResult<
     return { ok: false, error: { code: "DREAMINA_CLI_APPROVAL_PENDING",
       message: `即梦 CLI 视频尚未提交，仍停在积分批准：${cliError(parsed, result.run.stderr, "awaiting_confirmation")}`, retryable: false, raw: parsed } };
   }
+  // operation wait --timeout 0 is a single read. While the remote video is
+  // still rendering the CLI exits 20 with error 40011 ("No final result ...").
+  // That is a normal in-progress observation, not a failure: keep the same
+  // submitId and poll again. Marking this failed would drop a paid result.
+  if (result.run.exitCode === 20
+    || Number((parsed?.error as { code?: unknown } | undefined)?.code) === 40011) {
+    return { ok: true, output: { done: false, progress: /(run|process)/u.test(state) ? 0.65 : 0.45, raw: parsed } };
+  }
   if (!data) {
     return { ok: false, error: cliFailure(parsed, result.run.stderr,
       `${cliTransport(result.run)}：即梦 CLI 状态查询失败`, "DREAMINA_CLI_STATUS_FAILED") };
@@ -489,10 +497,10 @@ export const dreaminaCanvasCliAdapter: ProviderAdapter = {
     if (!Number.isFinite(ceiling) || ceiling < 0) problems.push("config.creditCeiling 必须是非负整数");
     return problems;
   },
-  estimate(profile) {
-    const ceiling = Number(profile.config.creditCeiling ?? 300);
-    return { micros: Number.isFinite(ceiling) ? Math.max(0, ceiling) * 1_000_000 : 0, unit: "credits-ceiling" };
-  },
+  // Browser Jimeng jobs did not record a fiat estimate. The CLI ceiling is
+  // denominated in Jimeng credits, not CNY micros, so do not turn a 300-credit
+  // approval ceiling into a fake ¥300 cost in Starforge reports.
+  estimate() { return { micros: 0, unit: "credits-unreported" }; },
   submit,
   poll,
   async testConnection(ctx) {
