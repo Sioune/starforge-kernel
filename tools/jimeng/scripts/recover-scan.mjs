@@ -80,7 +80,7 @@ async function scanOne(page, jobId) {
     const more = page.locator('button[class*="show-more-"]:visible');
     const hit = await more.count() === 1 ? more : page.getByText('更多', { exact: true }).and(page.locator(':visible'));
     if (await hit.count() !== 1 || !await hit.isVisible().catch(() => false)) break;
-    await hit.click({ timeout: 8000, noWaitAfter: true }).catch(() => {});
+    await hit.evaluate(element => element.click()).catch(() => {});
     await page.waitForTimeout(450);
   }
 

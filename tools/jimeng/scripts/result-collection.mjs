@@ -363,7 +363,9 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
     const more = await sidebarMore.count() === 1 ? sidebarMore : page.getByText('更多', { exact: true }).and(page.locator(':visible'));
     if (await more.count() === 1 && await more.isVisible()) {
       if (isCurrent && !await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-      await more.click({ timeout: 8000, noWaitAfter: true });
+      // New project-section headers can intercept Playwright's pointer hit-test
+      // even while this button is visible; dispatch its DOM click directly.
+      await more.evaluate(element => element.click());
       await page.waitForTimeout(400);
       const historyDeadline = Math.min(Date.now() + 8000, searchDeadline);
       do {
@@ -396,7 +398,7 @@ export async function restoreGenerationWorkspace(page, task, { persist, isCurren
   const historyMore = page.locator('button[class*="show-more-"]:visible');
   if (await historyMore.count() === 1 && await historyMore.isVisible()) {
     if (isCurrent && !await isCurrent()) throw new Error('JIMENG_CONVERSATION_INPUT_CHANGED');
-    await historyMore.click({ timeout: 8000, noWaitAfter: true });
+      await historyMore.evaluate(element => element.click());
     await page.waitForTimeout(400);
   }
   for (const name of [...new Set(await names())].slice(0, 32)) {
