@@ -199,6 +199,7 @@ import {
   type JimengModelAudit,
   type JimengBrowserUploadAudit,
 } from "./providers/adapters/jimeng-browser.ts";
+import { isJimengVideoAdapter } from "./providers/adapters/dreamina-canvas-cli.ts";
 import { clearProfileSecret, deleteProfile, getProfile, listProfiles, profileHealth, resolveProfile, resolveSecretValue, setProfileSecret, upsertProfile } from "./providers/registry.ts";
 import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
@@ -5030,7 +5031,7 @@ api.get("/shots/:id/reference-packing", (c) => {
     : {
         aspectRatio: drama?.aspectRatio ?? "3:4",
         durationSeconds: Math.round(shot.durationMs / 1000),
-        faceGridPreprocess: getProfile(c.req.query("profileId") ?? "")?.adapter === "jimeng-browser" ? false : Boolean(drama?.faceGridEnabled),
+    faceGridPreprocess: isJimengVideoAdapter(getProfile(c.req.query("profileId") ?? "")?.adapter) ? false : Boolean(drama?.faceGridEnabled),
       };
   const selection = resolveProfile({
     capability,
@@ -5100,16 +5101,16 @@ api.post("/shots/:id/generate", async (c) => {
       `${shot.code} 道具剧情连续性待确认：${propFindings.map((finding) => finding.reason).join("；")}可在分镜工作台点击「人工特批：按当前方案继续」直接放行，也可自行修改剧情。`);
   }
   let requestedProfile = body.profileId ? getProfile(body.profileId) : undefined;
-  if (capability === "video" && requestedProfile?.adapter === "jimeng-browser") {
+  if (capability === "video" && isJimengVideoAdapter(requestedProfile?.adapter)) {
     const browserModel = normalizeJimengBrowserModel(
-      body.options?.browserModel ?? requestedProfile.config.model,
+      body.options?.browserModel ?? requestedProfile?.config.model,
     );
     if (!browserModel) {
       return fail(
         c as never,
         400,
         "JIMENG_MODEL_UNSUPPORTED",
-        `即梦网页任务请选择 ${JIMENG_BROWSER_MODELS.join(" 或 ")}`,
+        `即梦视频任务请选择 ${JIMENG_BROWSER_MODELS.join(" 或 ")}`,
       );
     }
     body.options = { ...(body.options ?? {}), browserModel };
@@ -5316,7 +5317,7 @@ api.post("/shots/:id/generate", async (c) => {
           aspectRatio: dramaAspect,
           durationSeconds: Math.round(shot.durationMs / 1000),
           // 即梦网页通道使用原图直传；井字预处理仅用于需要规避供应商真人检测的外部视频 API。
-          faceGridPreprocess: requestedProfile?.adapter === "jimeng-browser" ? false : Boolean(shotDrama?.faceGridEnabled),
+          faceGridPreprocess: isJimengVideoAdapter(requestedProfile?.adapter) ? false : Boolean(shotDrama?.faceGridEnabled),
           omittedCharacterReferenceCount: referencePlan.omittedCharacterReferences.length,
           omittedCharacterReferenceUids: referencePlan.omittedCharacterReferences.map((ref) => ref.uid).filter(Boolean),
           jimengConversationTitle: `${shotDrama?.title ?? ""} ${shotEpisode?.code ?? "未知集"}${shot.code}`.trim(),

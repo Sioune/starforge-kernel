@@ -1,6 +1,7 @@
 import { ASSET_DIR, ROOT, all, db, databaseVersion, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
 import { measureSyncWork } from "../performance/metrics.ts";
 import { cancelJimengBrowserTask, getJimengBrowserTask, repairJimengUploadPreparation, repairJimengSubmissionPreparation, suspendObsoleteJimengPreparation } from "../providers/adapters/jimeng-browser.ts";
+import { isJimengVideoAdapter } from "../providers/adapters/dreamina-canvas-cli.ts";
 import { isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { jimengPlatformFailure } from "../../tools/jimeng/scripts/platform-failure.mjs";
 import { getAdapter } from "../providers/adapters/index.ts";
@@ -191,7 +192,7 @@ export function classifyWorkerLane(
   if (profile?.adapter === "antigravity-agent") return "antigravity-text";
   if (profile?.adapter === "antigravity-image-agent") return "antigravity-image";
   if (profile?.adapter === "gemini-app-image-agent") return "gemini-app-image";
-  if (profile?.adapter === "jimeng-browser") return "browser-automation";
+  if (isJimengVideoAdapter(profile?.adapter)) return "browser-automation";
   if (profile?.adapter !== "codex-agent") {
     if (profile?.capability === "text") return "external-text";
     if (profile?.capability === "image") return "external-image";
@@ -1631,7 +1632,7 @@ export async function tick(
       if (
         profile.capability === "video"
         && request.options?.faceGridPreprocess === true
-        && profile.adapter !== "jimeng-browser"
+        && !isJimengVideoAdapter(profile.adapter)
         && profile.config.faceGridPreprocess !== false
       ) {
         const preprocessed = await applyFaceGridPreprocess(job, request, log, ctx.signal);

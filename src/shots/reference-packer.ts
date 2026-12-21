@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { ASSET_DIR, ROOT } from "../db.ts";
 import { sha256Hex } from "../providers/adapters/shared.ts";
+import { isJimengVideoAdapter } from "../providers/adapters/dreamina-canvas-cli.ts";
 import type { ProviderProfile, WorkerRequest } from "../providers/types.ts";
 import { PYTHON_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess } from "../runtime/process-watchdog.ts";
@@ -250,7 +251,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
     };
     return {
       ...preview,
-      manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件", profile.capability === "video"),
+      manifest: buildReferencePackingManifest(preview, isJimengVideoAdapter(profile.adapter) ? "图片" : "附件", profile.capability === "video"),
       plannedSlots: individual,
     };
   }
@@ -534,7 +535,7 @@ export function planReferencePacking(request: WorkerRequest, profile: ProviderPr
   };
   return {
     ...preview,
-    manifest: buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件", profile.capability === "video"),
+    manifest: buildReferencePackingManifest(preview, isJimengVideoAdapter(profile.adapter) ? "图片" : "附件", profile.capability === "video"),
     plannedSlots: compacted,
   };
 }
@@ -812,7 +813,7 @@ export async function packReferenceBundle(request: WorkerRequest, profile: Provi
       slots: packedSlots,
       warnings: plan.warnings,
     };
-    const referenceTerm = profile.adapter === "jimeng-browser" ? "图片" : "附件";
+    const referenceTerm = isJimengVideoAdapter(profile.adapter) ? "图片" : "附件";
     preview.manifest = buildReferencePackingManifest(preview, referenceTerm, profile.capability === "video");
     const prompt = request.prompt.replace(/\n?【实际参考(?:附件|图片)映射（系统自动编排：[\s\S]*$/u, "")
       + preview.manifest;

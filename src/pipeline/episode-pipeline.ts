@@ -23,6 +23,7 @@ import { shotResumeScopeAllows, type ShotResumeFence } from "../engine/shot-resu
 import { getProfile } from "../providers/registry.ts";
 import type { WorkerRequest } from "../providers/types.ts";
 import { getJimengBrowserTask, normalizeJimengBrowserModel, repairJimengUploadPreparation, repairJimengSubmissionPreparation } from "../providers/adapters/jimeng-browser.ts";
+import { DREAMINA_CLI_PROFILE_ID, isJimengVideoAdapter } from "../providers/adapters/dreamina-canvas-cli.ts";
 import { JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION, canRepairJimengUploadPreparation, canRepairJimengSubmissionPreparation, isJimengPollingDormant } from "../shared/jimeng-recovery.ts";
 import { existingVideoJob as findExistingVideoJob, reconcileVideoResult, supersedeQueuedVideoJobs, videoCandidateIssue, type VideoRecoveryCheckpoint } from "./video-result-recovery.ts";
 import {
@@ -448,7 +449,7 @@ const DEFAULT_CONFIG: EpisodePipelineConfig = {
   runScope: "production",
   textProfileId: "text-codex-local",
   imageProfileId: "image-codex-local",
-  videoProfileId: "video-jimeng-browser",
+  videoProfileId: DREAMINA_CLI_PROFILE_ID,
   jimengModel: "Seedance 2.0 mini",
   minSeconds: 10,
   maxSeconds: 15,
@@ -5770,7 +5771,7 @@ async function tickGenerationStage(
         }
       }
     }
-    const options = capability === "video" && getProfile(config.videoProfileId)?.adapter === "jimeng-browser"
+    const options = capability === "video" && isJimengVideoAdapter(getProfile(config.videoProfileId)?.adapter)
       ? { browserModel: config.jimengModel }
       : capability === "image" ? { enforceKeyframeReadiness: config.executionMode === "keyframe-gated" } : {};
     updatePipeline(row, {
@@ -6119,7 +6120,7 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
       row = reloadPipeline(row)!;
       const queued = await apiCall<{ job: { id: string } }>(baseUrl, "POST", `/api/shots/${shot.id}/generate`, {
         capability: "video", profileId: config.videoProfileId, prompt, idempotencyKey: generationKey,
-        options: getProfile(config.videoProfileId)?.adapter === "jimeng-browser" ? { browserModel: config.jimengModel } : {},
+        options: isJimengVideoAdapter(getProfile(config.videoProfileId)?.adapter) ? { browserModel: config.jimengModel } : {},
       });
       const jobId = activeJobIdFrom(queued);
       updatePipeline(row, { activeJobId: jobId, state: { ...pipelineState(row),
@@ -7210,8 +7211,8 @@ export function regenerateEpisodeVideos(
   if (row?.status === "running") throw new PipelineApiError("PIPELINE_RUNNING", "流水线正在运行，请等它结束或暂停后再重生成视频");
   if (row && (pipelineLaneById.has(row.id) || shotRows(row).some((child) => pipelineLaneById.has(child.id))))
     throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY", "当前检查点正在完成后台更新，请稍后再试");
-  if (getProfile("video-jimeng-browser")?.adapter !== "jimeng-browser")
-    throw new PipelineApiError("VIDEO_REGENERATION_PROFILE_UNSUPPORTED", "整集视频重生成需要用即梦网页视频通道，但该通道当前不可用");
+  if (getProfile(DREAMINA_CLI_PROFILE_ID)?.adapter !== "dreamina-canvas-cli")
+    throw new PipelineApiError("VIDEO_REGENERATION_PROFILE_UNSUPPORTED", "整集视频重生成需要用即梦 CLI 视频通道，但该通道当前不可用");
   const model = normalizeJimengBrowserModel(input.jimengModel ?? "Seedance 2.6 Flash");
   if (!model) throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "未知的即梦视频模型");
   const shots = listShots(episodeId);
@@ -7235,7 +7236,7 @@ export function regenerateEpisodeVideos(
     // Episodes that pre-date the persistent pipeline still get this action:
     // initialize from their already-produced assets, then switch to video-only
     // regeneration below.
-    startEpisodePipeline(episodeId, { jimengModel: model, videoProfileId: "video-jimeng-browser",
+    startEpisodePipeline(episodeId, { jimengModel: model, videoProfileId: DREAMINA_CLI_PROFILE_ID,
       executionMode: "end-to-end", resplitPolicy: "continue" });
     row = rowForEpisode(episodeId);
     if (!row) throw new PipelineApiError("PIPELINE_NOT_FOUND", "无法为这一集建立流水线记录");
@@ -7265,7 +7266,7 @@ export function regenerateEpisodeVideos(
     const next = clearForFreshVideo(state);
     next.videoRegeneration = regeneration;
     run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
-      toJson({ ...config, videoProfileId: "video-jimeng-browser", jimengModel: model }), row.id, row.run_id);
+      toJson({ ...config, videoProfileId: DREAMINA_CLI_PROFILE_ID, jimengModel: model }), row.id, row.run_id);
     updatePipeline(row, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
       progress: BASE_PROGRESS["generate-videos"], state: next,
       message: `已开始用 ${model} 重生成 ${shots.length} 个分镜视频；关键帧、参考、现有视频提示词与旧成片均保留` });
@@ -7276,7 +7277,7 @@ export function regenerateEpisodeVideos(
         const next = clearForFreshVideo(pipelineState(child));
         next.videoRegeneration = regeneration;
         run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
-          toJson({ ...pipelineConfig(child), videoProfileId: "video-jimeng-browser", jimengModel: model }), child.id, row.run_id);
+          toJson({ ...pipelineConfig(child), videoProfileId: DREAMINA_CLI_PROFILE_ID, jimengModel: model }), child.id, row.run_id);
         updatePipeline(child, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
           progress: BASE_PROGRESS["generate-videos"], state: next,
           message: `${shot.code} 使用 ${model} 重生成视频（保留关键帧、参考与现有提示词）` });

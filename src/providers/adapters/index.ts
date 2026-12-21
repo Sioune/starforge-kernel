@@ -9,6 +9,7 @@ import { codexImageAgentAdapter } from "./codex-image-agent.ts";
 import { antigravityAgentAdapter, antigravityImageAgentAdapter } from "./antigravity-agent.ts";
 import { geminiAppImageAgentAdapter } from "./gemini-app-image-agent.ts";
 import { jimengBrowserAdapter } from "./jimeng-browser.ts";
+import { dreaminaCanvasCliAdapter } from "./dreamina-canvas-cli.ts";
 import { viduVideoAdapter } from "./vidu-video.ts";
 
 /**
@@ -28,6 +29,7 @@ const adapters: ProviderAdapter[] = [
   volcengineArkVideoAdapter,
   viduVideoAdapter,
   jimengBrowserAdapter,
+  dreaminaCanvasCliAdapter,
   mockTextAdapter,
   mockImageAdapter,
   mockVideoAdapter,

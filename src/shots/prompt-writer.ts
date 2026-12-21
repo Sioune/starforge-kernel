@@ -5,6 +5,7 @@ import { listShotAssetRefs } from "../assets/shot-refs.ts";
 import { composeAvoidBlock, stripAvoidBlock } from "../assets/asset-items.ts";
 import { buildImageReferenceContract, planShotReferences } from "./reference-plan.ts";
 import { resolveProfile } from "../providers/registry.ts";
+import { isJimengVideoAdapter } from "../providers/adapters/dreamina-canvas-cli.ts";
 import type { ProviderProfile } from "../providers/types.ts";
 import { buildReferencePackingManifest, planReferencePacking } from "./reference-packer.ts";
 import { shotCognitionPromptBlock } from "../cognition/character-cognition.ts";
@@ -596,7 +597,7 @@ function videoReferencePackingManifest(
     referenceImages: referencePlan.references,
     options: videoModel ? { model: videoModel } : {},
   }, profile);
-  return buildReferencePackingManifest(preview, profile.adapter === "jimeng-browser" ? "图片" : "附件", true);
+  return buildReferencePackingManifest(preview, isJimengVideoAdapter(profile.adapter) ? "图片" : "附件", true);
 }
 
 /** 移除系统动态生成的参考图附件清单，避免模型切换后残留旧编号。 */
