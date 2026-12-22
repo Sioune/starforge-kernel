@@ -7897,13 +7897,32 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
     // through the non-retryable poll result. Release only video pointers and
     // let the normal generation path submit a fresh job at this checkpoint.
     let resumedJobId = promptResume.jobId;
+    let releasedFailedVideo = false;
     if (resumedJobId) {
       const pointer = get<{ status: string; capability: string }>("SELECT status,capability FROM jobs WHERE id=?", resumedJobId);
-      if (pointer?.capability === "video" && (pointer.status === "failed" || pointer.status === "cancelled")) resumedJobId = null;
+      if (pointer?.capability === "video" && (pointer.status === "failed" || pointer.status === "cancelled")) {
+        resumedJobId = null;
+        releasedFailedVideo = true;
+      }
+    }
+    let continuingState = { ...promptResume.state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
+      previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } };
+    if (releasedFailedVideo) {
+      // The old attention left a needs_decision recovery issue. repairZombieShotPipelines
+      // would convert a running child with no active job straight back to attention
+      // before the scheduler can submit the new attempt, so settle only this shot's
+      // issue as part of the explicit resume.
+      const prefix = `${child.stage}:${shot.id}:`;
+      const resolvedAt = nowIso();
+      const recoveryIssues = Object.fromEntries(Object.entries(continuingState.recoveryIssues ?? {}).map(([key, issue]) =>
+        key.startsWith(prefix) && issue.runId === parent.run_id && issue.status === "needs_decision"
+          ? [key, { ...issue, status: "resolved" as const, resolvedAt, nextCheckAt: undefined }] : [key, issue]));
+      continuingState = { ...continuingState, recoveryIssues };
+      if (continuingState.activeRecoveryKey && recoveryIssues[continuingState.activeRecoveryKey]?.status === "resolved")
+        delete continuingState.activeRecoveryKey;
     }
     updatePipeline(child, { status: "running", finishedAt: null, error: null, activeJobId: resumedJobId,
-      state: { ...promptResume.state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
-        previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
+      state: continuingState,
       message: freshRound ? `本镜新一轮最多 ${imageAttemptLimitForShot(shot.id)} 次生图并逐次质检；未通过则按证据修正方案，达到上限仍未通过提醒人工介入。历史任务与次数保留。` : "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
     const written = get<PipelineRow>("SELECT * FROM episode_shot_pipelines WHERE id=?", child.id);
     if (written?.run_id !== parent.run_id || written.status !== "running")
