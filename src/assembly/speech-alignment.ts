@@ -143,7 +143,7 @@ async function execute(row:AlignmentRow):Promise<void> {
           const transcript=JSON.parse(readFileSync(output,"utf8")) as {words:SpeechWord[]};
           if(!Array.isArray(transcript.words))throw new Error("语音识别结果缺少实际词时间");
           matched = matchSpeechCues(cues,transcript.words,source.duration_ms);
-          if (matched.matched < matched.total) {
+          if (matched.matched < matched.total || matched.evidence.some(item => item.matched)) {
             // Whisper's whole-file pass can merge a short line (for example a
             // broadcast announcement) into the following speech with a bad
             // timestamp. Re-transcribe ONLY the unresolved cue from a short
@@ -151,44 +151,79 @@ async function execute(row:AlignmentRow):Promise<void> {
             // pass-specific initial_prompt, then feed those words back through
             // the same phonetic local matcher. Never apply the prompt to the
             // whole-episode pass (it causes sentence echo/hallucination).
-            const unresolved = matched.evidence.filter(item => !item.matched);
+            const rechecked = new Set<string>();
+            let nextCueIds = matched.evidence.filter(item => !item.matched).map(item => item.cueId);
             let recovered = 0;
-            for (let index = 0; index < unresolved.length; index += 1) {
-              const cue = matched.cues.find(candidate => candidate.id === unresolved[index].cueId);
-              if (!cue) continue;
-              const windowStartMs = Math.max(0, cue.startMs - 6_000);
-              const windowEndMs = Math.min(source.duration_ms, cue.endMs + 8_000);
-              if (windowEndMs - windowStartMs < 1_000) continue;
-              const cueAudio = join(folder, `cue-${row.id}-${index}.wav`);
-              const cueOutput = join(folder, `cue-${row.id}-${index}.json`);
-              try {
-                report(`局部复核未匹配字幕 ${index + 1}/${unresolved.length}`, .95);
-                await runObservedProcess(FFMPEG_EXECUTABLE,
-                  ["-v","error","-y","-ss",(windowStartMs / 1000).toFixed(3),"-t",((windowEndMs - windowStartMs) / 1000).toFixed(3),
-                    "-i",audio,"-ac","1","-ar","16000","-c:a","pcm_s16le",cueAudio],
-                  {timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
-                await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
-                  [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",cueAudio,
-                    "--output",cueOutput,"--prompt",prompt,"--initial-prompt",cue.text],
-                  {timeoutMs:240000,idleTimeoutMs:120000,resourceUnits:1 });
-                const targeted = JSON.parse(readFileSync(cueOutput,"utf8")) as {words?:SpeechWord[]};
-                if (!Array.isArray(targeted.words)) continue;
-                const localizedWords = targeted.words.map(word => ({ ...word,
-                  start: word.start + windowStartMs / 1000, end: word.end + windowStartMs / 1000 }));
-                const localized = matchSpeechCues([cue],localizedWords,source.duration_ms);
-                const found = localized.matched === 1 ? localized.cues[0] : undefined;
-                if (!found) continue;
-                matched.cues = matched.cues.map(candidate => candidate.id === cue.id ? found : candidate);
-                const evidenceIndex = matched.evidence.findIndex(item => item.cueId === cue.id);
-                if (evidenceIndex >= 0) matched.evidence[evidenceIndex] = localized.evidence[0];
-                matched.matched = matched.evidence.filter(item => item.matched).length;
-                recovered += 1;
-              } catch (error) {
-                // Keep the primary partial result; a failed fallback must not
-                // discard nine correctly aligned cues.
-                console.error("[字幕时间校准] 未匹配字幕局部复核失败", cue.id, error);
-              } finally {
-                rmSync(cueAudio,{force:true});
+            // Pass 1 fixes unresolved cues. Its correction can reveal a second
+            // bad match: E11's "成功了！" had been matched to an ASR hallucination
+            // stretching across the broadcast. Once the broadcast moved to its
+            // real 78.04–81.46s, that old interval overlapped it. Recheck newly
+            // overlapping cues too, keeping their retry window outside the
+            // already-confirmed neighbour.
+            for (let round = 0; round < 3; round += 1) {
+              let queued = nextCueIds.filter(id => !rechecked.has(id));
+              nextCueIds = [];
+              if (!queued.length) {
+                const spoken = matched.cues.filter(cue => cue.kind !== "character")
+                  .slice().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+                const conflicts = new Set<string>();
+                for (let i = 1; i < spoken.length; i += 1) {
+                  const left = spoken[i - 1], right = spoken[i];
+                  if (Math.min(left.endMs, right.endMs) - Math.max(left.startMs, right.startMs) > 120) {
+                    conflicts.add(left.id); conflicts.add(right.id);
+                  }
+                }
+                queued = [...conflicts].filter(id => !rechecked.has(id));
+              }
+              if (!queued.length) break;
+              for (let index = 0; index < queued.length; index += 1) {
+                const cue = matched.cues.find(candidate => candidate.id === queued[index]);
+                if (!cue) continue;
+                const wasMatched = Boolean(matched.evidence.find(item => item.cueId === cue.id)?.matched);
+                rechecked.add(cue.id);
+                let windowStartMs = Math.max(0, cue.startMs - 6_000);
+                let windowEndMs = Math.min(source.duration_ms, cue.endMs + 8_000);
+                if (wasMatched) {
+                  for (const other of matched.cues) {
+                    if (other.id === cue.id || other.kind === "character") continue;
+                    const overlap = Math.min(cue.endMs, other.endMs) - Math.max(cue.startMs, other.startMs);
+                    if (overlap <= 120) continue;
+                    if (other.startMs > cue.startMs) windowEndMs = Math.min(windowEndMs, other.startMs - 40);
+                    else if (other.endMs < cue.endMs) windowStartMs = Math.max(windowStartMs, other.endMs + 40);
+                  }
+                }
+                if (windowEndMs - windowStartMs < 700) continue;
+                const cueAudio = join(folder, `cue-${row.id}-r${round}-${index}.wav`);
+                const cueOutput = join(folder, `cue-${row.id}-r${round}-${index}.json`);
+                try {
+                  report(`局部复核字幕 ${index + 1}/${queued.length}`, .95);
+                  await runObservedProcess(FFMPEG_EXECUTABLE,
+                    ["-v","error","-y","-ss",(windowStartMs / 1000).toFixed(3),"-t",((windowEndMs - windowStartMs) / 1000).toFixed(3),
+                      "-i",audio,"-ac","1","-ar","16000","-c:a","pcm_s16le",cueAudio],
+                    {timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
+                  await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
+                    [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",cueAudio,
+                      "--output",cueOutput,"--prompt",prompt,"--initial-prompt",cue.text],
+                    {timeoutMs:240000,idleTimeoutMs:120000,resourceUnits:1 });
+                  const targeted = JSON.parse(readFileSync(cueOutput,"utf8")) as {words?:SpeechWord[]};
+                  if (!Array.isArray(targeted.words)) continue;
+                  const localizedWords = targeted.words.map(word => ({ ...word,
+                    start: word.start + windowStartMs / 1000, end: word.end + windowStartMs / 1000 }));
+                  const localized = matchSpeechCues([cue],localizedWords,source.duration_ms);
+                  const found = localized.matched === 1 ? localized.cues[0] : undefined;
+                  if (!found) continue;
+                  matched.cues = matched.cues.map(candidate => candidate.id === cue.id ? found : candidate);
+                  const evidenceIndex = matched.evidence.findIndex(item => item.cueId === cue.id);
+                  if (evidenceIndex >= 0) matched.evidence[evidenceIndex] = localized.evidence[0];
+                  matched.matched = matched.evidence.filter(item => item.matched).length;
+                  recovered += 1;
+                } catch (error) {
+                  // Keep the primary partial result; a failed fallback must not
+                  // discard nine correctly aligned cues.
+                  console.error("[字幕时间校准] 未匹配字幕局部复核失败", cue.id, error);
+                } finally {
+                  rmSync(cueAudio,{force:true});
+                }
               }
             }
             if (recovered > 0) report(`局部复核找回 ${recovered} 条字幕`, .96);
