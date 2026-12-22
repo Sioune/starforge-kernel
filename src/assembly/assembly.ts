@@ -1,4 +1,4 @@
-﻿import { createHash } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { all, fromJson, get, newId, nowIso, projectAssetDir, run, toJson } from "../db.ts";
@@ -418,6 +418,46 @@ export async function resyncAssembly(id: string) {
   } catch (error) { run("ROLLBACK"); throw error; }
   await runQc(id);
   return getAssembly(id);
+}
+
+/**
+ * A preferred-video replacement does not normally clear a manual exclusion.
+ * But when the user explicitly selects a video for a production shot that an
+ * older EDL had excluded, that shot can never satisfy the production assembly
+ * gate until it is put back. Reinsert its new clip at the authored shot
+ * position without changing any other manual clip edit. QC runs on the next
+ * resync/tick.
+ */
+export function reincludeSelectedShotInAssembly(assemblyId: string, shotId: string, reason = "人工优选视频后重新纳入总装") {
+  const row = get<AssemblyRow>("SELECT * FROM assemblies WHERE id=?", assemblyId);
+  if (!row) return { ok: false as const, error: "总装不存在" };
+  const edl = readEdl(row);
+  const shots = listShots(row.episode_id);
+  const shot = shots.find(candidate => candidate.id === shotId);
+  const selected = selectedAssets(shotId, "video");
+  if (!shot || !selected || !existsSync(selected.path)) {
+    return { ok: false as const, error: "本镜还没有可用的优选视频，不能重新纳入总装" };
+  }
+  if (edl.clips.some(clip => clip.shotId === shotId)) {
+    if (!(edl.excludedShotIds ?? []).includes(shotId)) return { ok: true as const, assembly: getAssembly(assemblyId)! };
+    const saved = saveAssemblySnapshot(assemblyId, {
+      excludedShotIds: (edl.excludedShotIds ?? []).filter(id => id !== shotId), historyReason: reason,
+    });
+    return saved.ok ? { ok: true as const, assembly: saved.assembly } : saved;
+  }
+  const shotIndex = shots.findIndex(candidate => candidate.id === shotId);
+  const laterShots = new Set(shots.slice(shotIndex + 1).map(candidate => candidate.id));
+  const insertion = edl.clips.findIndex(clip => laterShots.has(clip.shotId));
+  const clips = [...edl.clips];
+  const episode = getEpisode(row.episode_id)!;
+  const defaultSpeed = getDrama(episode.dramaId)?.productionContract.pacing.defaultAssemblySpeed ?? DEFAULT_ASSEMBLY_SPEED;
+  clips.splice(insertion < 0 ? clips.length : insertion, 0, buildClip(shot, selected, defaultSpeed));
+  const saved = saveAssemblySnapshot(assemblyId, {
+    clips,
+    excludedShotIds: (edl.excludedShotIds ?? []).filter(id => id !== shotId),
+    historyReason: reason,
+  });
+  return saved.ok ? { ok: true as const, assembly: saved.assembly } : saved;
 }
 
 type DetectedTrim = {

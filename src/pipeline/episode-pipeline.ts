@@ -51,6 +51,7 @@ import {
   getAssemblyRender,
   queueAssemblyRender,
   resyncAssembly,
+  reincludeSelectedShotInAssembly,
   repairAssemblyOutOfRange,
   runQc,
   saveAssemblySnapshot,
@@ -2680,6 +2681,28 @@ export function selectManualPipelineVideo(shotId: string, assetId: string): bool
     "SELECT id FROM jobs WHERE target_type='shot' AND target_id=? AND status IN ('queued','running') LIMIT 1", shotId))
     throw new PipelineApiError("PIPELINE_CHECKPOINT_BUSY", "本镜原任务仍在执行，请待原任务结束后确认优选；不会重复制作");
   if (!selectAsset(shotId, assetId)) return false;
+  // A user choosing a video answers the "usable preferred video missing"
+  // checkpoint. In a production run every shot is required even if an older
+  // EDL marked it manually excluded (the new 2.6 regeneration reuses that
+  // EDL). Re-include it at its authored shot position, then wake the parent
+  // from ASSEMBLY_SHOTS_MISSING without changing the stored execution mode.
+  if (parent?.status === "attention" && parent.stage === "create-assembly" && parent.error_json) {
+    const error = fromJson<{ code?: string }>(parent.error_json, {});
+    if (error.code === "ASSEMBLY_SHOTS_MISSING" && !pipelineLaneById.has(parent.id)) {
+      const shots = listShots(shot.episodeId);
+      if (shots.every(candidate => usableSelectedAsset(candidate.id, "video"))) {
+        const assemblyRow = get<{ id: string }>(
+          "SELECT id FROM assemblies WHERE episode_id=? ORDER BY updated_at DESC LIMIT 1", shot.episodeId);
+        if (assemblyRow && getAssembly(assemblyRow.id)?.excludedShotIds?.includes(shotId)) {
+          const restored = reincludeSelectedShotInAssembly(assemblyRow.id, shotId,
+            `${shot.code} 人工优选后重新纳入总装`);
+          if (!restored.ok) throw new PipelineApiError("ASSEMBLY_REINCLUDE_FAILED", restored.error);
+        }
+        updatePipeline(parent, { status: "running", activeJobId: null, error: null, finishedAt: null,
+          message: `${shot.code} 已由人工优选并纳入完整总装，自动继续` });
+      }
+    }
+  }
   if (parent && parent.status !== "cancelled" && child && child.status !== "cancelled" && state && repair?.status === "repairing") {
     const at = nowIso();
     const next = clearActiveState(child, state);
@@ -6008,10 +6031,16 @@ async function tickCreateAssembly(row: PipelineRow): Promise<void> {
   const skipped = skippedTargetIds(state);
   const missing = required.filter((shot) => !usableSelectedAsset(shot.id, "video") || !synced.clips.some((clip) => clip.shotId === shot.id));
   if (missing.length) {
-    throw new PipelineApiError(
-      "ASSEMBLY_SHOTS_MISSING",
-      `完整交付仍缺少 ${missing.map((shot) => shot.code).join("、")} 的可用优选视频；历史“跳过”不等于完成，必须修复这些镜头后再总装`,
-    );
+    const noUsable = missing.filter(shot => !usableSelectedAsset(shot.id, "video"));
+    const excluded = missing.filter(shot => usableSelectedAsset(shot.id, "video") && synced.excludedShotIds?.includes(shot.id));
+    const unsynced = missing.filter(shot => !noUsable.includes(shot) && !excluded.includes(shot));
+    const reasons = [
+      noUsable.length ? `缺少可用优选视频：${noUsable.map(shot => shot.code).join("、")}` : "",
+      excluded.length ? `已有优选但被历史“移出总装”：${excluded.map(shot => shot.code).join("、")}` : "",
+      unsynced.length ? `优选视频尚未同步进总装：${unsynced.map(shot => shot.code).join("、")}` : "",
+    ].filter(Boolean);
+    throw new PipelineApiError("ASSEMBLY_SHOTS_MISSING",
+      `完整交付仍缺少镜头（${reasons.join("；")}）；历史“跳过”不等于完成，必须修复这些镜头后再总装`);
   }
   advance(
     row,
