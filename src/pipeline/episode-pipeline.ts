@@ -7294,8 +7294,13 @@ export function regenerateEpisodeVideos(
     // leaving old selected videos and old child states in place.
     const next = clearForFreshVideo(state);
     next.videoRegeneration = regeneration;
+    // Video regeneration always resumes the production pipeline, even if the
+    // previous checkpoint had been narrowed to assembly-only scope. Otherwise
+    // resume takes the assembly shortcut and leaves a failed video job parked.
+    const regenerationConfig = { ...config, runScope: "production" as const,
+      videoProfileId: DREAMINA_CLI_PROFILE_ID, jimengModel: model };
     run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
-      toJson({ ...config, videoProfileId: DREAMINA_CLI_PROFILE_ID, jimengModel: model }), row.id, row.run_id);
+      toJson(regenerationConfig), row.id, row.run_id);
     updatePipeline(row, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
       progress: BASE_PROGRESS["generate-videos"], state: next,
       message: `已开始用 ${model} 重生成 ${shots.length} 个分镜视频；关键帧、参考、现有视频提示词与旧成片均保留` });
@@ -7306,7 +7311,8 @@ export function regenerateEpisodeVideos(
         const next = clearForFreshVideo(pipelineState(child));
         next.videoRegeneration = regeneration;
         run("UPDATE episode_pipelines SET config_json=? WHERE id=? AND run_id=?",
-          toJson({ ...pipelineConfig(child), videoProfileId: DREAMINA_CLI_PROFILE_ID, jimengModel: model }), child.id, row.run_id);
+          toJson({ ...pipelineConfig(child), runScope: "production" as const,
+            videoProfileId: DREAMINA_CLI_PROFILE_ID, jimengModel: model }), child.id, row.run_id);
         updatePipeline(child, { status: "running", stage: "generate-videos", activeJobId: null, error: null, finishedAt: null,
           progress: BASE_PROGRESS["generate-videos"], state: next,
           message: `${shot.code} 使用 ${model} 重生成视频（保留关键帧、参考与现有提示词）` });
@@ -7959,6 +7965,12 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
     }
   }
   if (storedConfig.runScope === "assembly"
+    // An explicit all-video regeneration is a production-scope operation even
+    // when it was started from an older assembly-only checkpoint. Let its
+    // normal resume path clear a failed video job and preserve the active
+    // regeneration marker instead of bouncing the same nonretryable error.
+    && !(originalState.videoRegeneration && row.stage === "generate-videos"
+      && ["attention", "paused"].includes(row.status))
     && !(["attention", "paused"].includes(row.status) && row.stage === "director-review"
       && (pipelineState(row).directorReview || pipelineState(row).directorRegeneration))) {
     if (row.status === "completed") return getEpisodePipeline(episodeId);
@@ -7970,6 +7982,12 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
   }
   let activeJobId = row.active_job_id;
   let reconciledMessage = "";
+  const activeVideoRegeneration = Boolean(originalState.videoRegeneration) && row.stage === "generate-videos"
+    && ["attention", "paused"].includes(row.status);
+  if (activeVideoRegeneration && nextConfig.runScope !== "production") {
+    nextConfig.runScope = "production";
+    reconciledMessage = "整集视频重生成续跑：已恢复为生产范围并接回原检查点。";
+  }
   if (requestedMode !== storedConfig.executionMode) {
     reconciledMessage = `自动化方式已切换为${requestedMode === "keyframe-gated" ? "关键帧分段" : "一站到底"}；从检查点继续。`;
   }
@@ -8219,6 +8237,7 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
     assetDiscoveryReports: state.assetDiscoveryReports,
     keyframeRemediationJob: obsoleteRemediation ? undefined : state.keyframeRemediationJob,
     videoRecovery: state.videoRecovery,
+    ...(activeVideoRegeneration ? { videoRegeneration: state.videoRegeneration ?? originalState.videoRegeneration } : {}),
   };
   if (activeJobId) {
     const active = get<{ status: string; remote_task_id: string | null }>("SELECT status,remote_task_id FROM jobs WHERE id=?", activeJobId);
