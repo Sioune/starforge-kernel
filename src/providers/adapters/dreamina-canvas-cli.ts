@@ -200,7 +200,10 @@ async function cli(ctx: AdapterContext, args: string[], timeoutMs: number): Prom
   const run = await runCliProcess(cliExecutable(ctx.profile),
     [...args, "--profile", profile, "--region", region, "--non-interactive", "--format", "json"],
     { timeoutMs, signal: ctx.signal });
-  return { run, parsed: parseCliJson(run.stdout) };
+  // On a non-zero exit the CLI writes its structured error JSON to stderr
+  // (stdout is empty). Parse the stderr fallback too; otherwise 40012 upload
+  // retries were never reached and the pipeline only saw raw JSON text.
+  return { run, parsed: parseCliJson(run.stdout) ?? parseCliJson(run.stderr) };
 }
 
 function cliTransport(err: { exitCode: number | null; timedOut?: boolean; aborted?: boolean }): string {
