@@ -44,11 +44,62 @@ test("a homophone in the final name does not truncate the actual speech end",()=
 });
 
 
-test("accepts same-sounding names in longer lines while requiring exact short lines",()=>{
+test("accepts same-sounding names without rewriting the author's text",()=>{
   const original=cue("a","活性菌把藻粮稳住了",16000,18000);
   const words=Array.from("霍兴君把藻粮稳住了").map((t,i)=>word(t,16.43+i*.2,16.43+(i+1)*.2,.9));
   const result=matchSpeechCues([original],words,80000);
   assert.equal(result.matched,1);
   assert.equal(result.cues[0].text,original.text);
   assert.equal(result.cues[0].startMs,16430);
+});
+
+test("matches short homophone names and near-homophone syllables",()=>{
+  const original=cue("a","石砾，让开。",53540,55206);
+  const result=matchSpeechCues([original],
+    [word("实力",54.06,54.68,.9),word("让开",54.68,55.28,.9)],60000);
+  assert.equal(result.matched,1);
+  assert.equal(result.cues[0].text,original.text);
+  assert.deepEqual([result.cues[0].startMs,result.cues[0].endMs],[54060,55280]);
+});
+
+test("resolves ASR omissions by suffix or prefix and keeps the spoken time region",()=>{
+  const original=cue("a","三颗都拿到了！",51520,52320);
+  const result=matchSpeechCues([original],[word("到了",47.29,47.47)],60000);
+  assert.equal(result.matched,1);
+  assert.equal(result.cues[0].text,original.text);
+  assert.ok(result.cues[0].startMs<47290 && result.cues[0].startMs>=46000);
+  assert.equal(result.cues[0].endMs,47470);
+  assert.deepEqual(result.evidence.filter(item=>!item.matched),[]);
+});
+
+test("aligns swapped spoken lines locally instead of letting the previous cue consume the next one",()=>{
+  const cues=[cue("duan","段魁，看这边！",14420,15660),
+    cue("scrap","废镜片重构，折射角对准他的瞄准器。",15740,18440),
+    cue("hold","都压住正面，别让他回头！",18480,20000)];
+  const result=matchSpeechCues(cues,[
+    word("段葵看这边",13.06,14.4,.8),
+    word("都压住正面",14.88,15.74,.9),
+    word("费尽片重奏折射调对准她的瞄准器",15.74,18.44,.8),
+  ],60000);
+  assert.equal(result.matched,3);
+  const timed=result.cues.slice().sort((a,b)=>a.startMs-b.startMs);
+  assert.deepEqual(timed.map(item=>item.id),["duan","hold","scrap"]);
+  assert.deepEqual(timed.map(item=>item.startMs),[13060,14880,15740]);
+  assert.deepEqual([timed[0].endMs,timed[2].endMs],[14400,18440]);
+  assert.ok(timed[1].endMs>timed[2].startMs);
+  assert.deepEqual(timed.map(item=>item.text),[
+    "段魁，看这边！","都压住正面，别让他回头！","废镜片重构，折射角对准他的瞄准器。"
+  ]);
+});
+
+test("keeps a following utterance's words for the following cue",()=>{
+  const cues=[cue("thanks","谢谢你的轴承。",63320,65849),cue("done","轴承重构完成。",65889,67125)];
+  const result=matchSpeechCues(cues,[
+    word("谢谢你的周",63.32,64.18,.9),
+    word("周承崇顾完成",67.31,68.35,.7),
+  ],80000);
+  assert.equal(result.matched,2);
+  assert.ok(result.cues[0].endMs>64180 && result.cues[0].endMs<64500);
+  assert.deepEqual([result.cues[1].startMs,result.cues[1].endMs],[67310,68350]);
+  assert.equal(result.cues[1].text,"轴承重构完成。");
 });

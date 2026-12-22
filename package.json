@@ -31,7 +31,8 @@
   "dependencies": {
     "@hono/node-server": "^1.14.0",
     "@openai/codex-sdk": "^0.154.0",
-    "hono": "^4.6.0"
+    "hono": "^4.6.0",
+    "pinyin-pro": "^3.29.5"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
