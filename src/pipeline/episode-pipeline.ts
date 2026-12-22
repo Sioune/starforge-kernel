@@ -7875,7 +7875,16 @@ export function resumeEpisodeShotPipeline(episodeId: string, shotId: string, opt
       throw new PipelineApiError("CODEX_TEXT_RESUME_SOURCE_CHANGED", "原文字检查点在恢复期间已变化；未恢复或重新提交", false);
     const promptResume = resumeCancelledPrompt(child,
       automaticHandoff ? technicalResume : resumeOriginalAssetBriefAudit(child, technicalResume), child.active_job_id);
-    updatePipeline(child, { status: "running", finishedAt: null, error: null, activeJobId: promptResume.jobId,
+    // A failed/cancelled video job is a dead pointer, not an in-flight task.
+    // Keeping it here made the single-shot resume immediately fail again
+    // through the non-retryable poll result. Release only video pointers and
+    // let the normal generation path submit a fresh job at this checkpoint.
+    let resumedJobId = promptResume.jobId;
+    if (resumedJobId) {
+      const pointer = get<{ status: string; capability: string }>("SELECT status,capability FROM jobs WHERE id=?", resumedJobId);
+      if (pointer?.capability === "video" && (pointer.status === "failed" || pointer.status === "cancelled")) resumedJobId = null;
+    }
+    updatePipeline(child, { status: "running", finishedAt: null, error: null, activeJobId: resumedJobId,
       state: { ...promptResume.state, shotCheckpointResume: { ...options, resumedAt: nowIso(),
         previousError: fromJson<{ code: string; message: string } | null>(child.error_json, null) } },
       message: freshRound ? `本镜新一轮最多 ${imageAttemptLimitForShot(shot.id)} 次生图并逐次质检；未通过则按证据修正方案，达到上限仍未通过提醒人工介入。历史任务与次数保留。` : "仅继续本镜原检查点：保留原任务、内容次数及成果，仍须通过原质量和剧情检查" });
