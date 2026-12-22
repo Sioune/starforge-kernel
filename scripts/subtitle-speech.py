@@ -87,6 +87,9 @@ def main(argv=None):
     parser.add_argument("--audio", required=True)
     parser.add_argument("--output", required=True)
     parser.add_argument("--prompt", required=True)
+    # Optional second-pass bias for a single unresolved cue. Never set for the
+    # whole-episode pass: long prompts make Whisper echo sentences.
+    parser.add_argument("--initial-prompt", default="")
     args = parser.parse_args(argv)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["OMP_NUM_THREADS"] = "2"
@@ -121,7 +124,8 @@ def main(argv=None):
             # handles; those are much cheaper than fabricated sentences.
             segments, _info = model.transcribe(piece, language="zh", word_timestamps=True, vad_filter=True,
                                                beam_size=5, condition_on_previous_text=False,
-                                               hallucination_silence_threshold=1.0)
+                                               hallucination_silence_threshold=1.0,
+                                               initial_prompt=args.initial_prompt or None)
             offset = start / float(rate)
             # 后一片与前一片重叠：跳过落在重叠区里的重复词。
             keep_from = offset + (OVERLAP_SECONDS * 0.6 if index else 0.0)

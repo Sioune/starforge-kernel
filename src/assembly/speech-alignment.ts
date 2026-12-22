@@ -6,7 +6,7 @@ import { FFMPEG_EXECUTABLE, PYTHON_EXECUTABLE } from "../system-tools.ts";
 import { captureObservedProcess, runObservedProcess } from "../runtime/process-watchdog.ts";
 import { assertMediaWorkCurrent, withMediaWork } from "../runtime/media-work.ts";
 import { assemblyRenderInputVersion, mediaInputFileVersion } from "./render-input-version.ts";
-import { matchSpeechCues, SPEECH_ALIGNMENT_VERSION, type SpeechWord, type TimedCue } from "./speech-match.ts";
+import { matchSpeechCues, SPEECH_ALIGNMENT_VERSION, type CueAlignment, type SpeechWord, type TimedCue } from "./speech-match.ts";
 import { parseSilencedetect, snapCuesToSpeech } from "./speech-onsets.ts";
 
 type AlignmentRow = { id:string; assembly_id:string; render_id:string; input_version:string; cues_hash:string;
@@ -127,7 +127,7 @@ async function execute(row:AlignmentRow):Promise<void> {
         writeFileSync(prompt,"请用简体中文转写。的"+cues.filter(c=>c.kind!=="character").map(c=>c.text).join(" ").slice(0,1600),"utf8");
         const report=(phase:string,value:number)=>{progress(phase,value);run("UPDATE assembly_subtitle_alignments SET progress=?,phase=?,updated_at=? WHERE id=? AND status='running' AND started_at=?",value,phase,nowIso(),row.id,startedAt);};
         const model=process.env.KERNEL_SPEECH_MODEL_PATH?.trim();
-        let matched: { cues: TimedCue[]; matched: number; total: number } | null = null;
+        let matched: { cues: TimedCue[]; evidence: CueAlignment[]; matched: number; total: number } | null = null;
         if (model && existsSync(join(model,"model.bin"))) {
           report("提取整片声音，保留原视频",.01);
           await runObservedProcess(FFMPEG_EXECUTABLE,["-v","error","-y","-i",source.output_path,"-vn","-ac","1","-ar","16000","-c:a","pcm_s16le",audio],{timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
@@ -143,6 +143,56 @@ async function execute(row:AlignmentRow):Promise<void> {
           const transcript=JSON.parse(readFileSync(output,"utf8")) as {words:SpeechWord[]};
           if(!Array.isArray(transcript.words))throw new Error("语音识别结果缺少实际词时间");
           matched = matchSpeechCues(cues,transcript.words,source.duration_ms);
+          if (matched.matched < matched.total) {
+            // Whisper's whole-file pass can merge a short line (for example a
+            // broadcast announcement) into the following speech with a bad
+            // timestamp. Re-transcribe ONLY the unresolved cue from a short
+            // window around its current time, with that cue's own text as the
+            // pass-specific initial_prompt, then feed those words back through
+            // the same phonetic local matcher. Never apply the prompt to the
+            // whole-episode pass (it causes sentence echo/hallucination).
+            const unresolved = matched.evidence.filter(item => !item.matched);
+            let recovered = 0;
+            for (let index = 0; index < unresolved.length; index += 1) {
+              const cue = matched.cues.find(candidate => candidate.id === unresolved[index].cueId);
+              if (!cue) continue;
+              const windowStartMs = Math.max(0, cue.startMs - 6_000);
+              const windowEndMs = Math.min(source.duration_ms, cue.endMs + 8_000);
+              if (windowEndMs - windowStartMs < 1_000) continue;
+              const cueAudio = join(folder, `cue-${row.id}-${index}.wav`);
+              const cueOutput = join(folder, `cue-${row.id}-${index}.json`);
+              try {
+                report(`局部复核未匹配字幕 ${index + 1}/${unresolved.length}`, .95);
+                await runObservedProcess(FFMPEG_EXECUTABLE,
+                  ["-v","error","-y","-ss",(windowStartMs / 1000).toFixed(3),"-t",((windowEndMs - windowStartMs) / 1000).toFixed(3),
+                    "-i",audio,"-ac","1","-ar","16000","-c:a","pcm_s16le",cueAudio],
+                  {timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
+                await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
+                  [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",cueAudio,
+                    "--output",cueOutput,"--prompt",prompt,"--initial-prompt",cue.text],
+                  {timeoutMs:240000,idleTimeoutMs:120000,resourceUnits:1 });
+                const targeted = JSON.parse(readFileSync(cueOutput,"utf8")) as {words?:SpeechWord[]};
+                if (!Array.isArray(targeted.words)) continue;
+                const localizedWords = targeted.words.map(word => ({ ...word,
+                  start: word.start + windowStartMs / 1000, end: word.end + windowStartMs / 1000 }));
+                const localized = matchSpeechCues([cue],localizedWords,source.duration_ms);
+                const found = localized.matched === 1 ? localized.cues[0] : undefined;
+                if (!found) continue;
+                matched.cues = matched.cues.map(candidate => candidate.id === cue.id ? found : candidate);
+                const evidenceIndex = matched.evidence.findIndex(item => item.cueId === cue.id);
+                if (evidenceIndex >= 0) matched.evidence[evidenceIndex] = localized.evidence[0];
+                matched.matched = matched.evidence.filter(item => item.matched).length;
+                recovered += 1;
+              } catch (error) {
+                // Keep the primary partial result; a failed fallback must not
+                // discard nine correctly aligned cues.
+                console.error("[字幕时间校准] 未匹配字幕局部复核失败", cue.id, error);
+              } finally {
+                rmSync(cueAudio,{force:true});
+              }
+            }
+            if (recovered > 0) report(`局部复核找回 ${recovered} 条字幕`, .96);
+          }
         } else {
           report("没有本地语音模型，改用静音检测校准时间",.5);
         }
