@@ -2655,13 +2655,15 @@ export function submittedJimengJobWithoutVideo(shotId: string): string | undefin
   const repairStartedAt = repair?.status === "repairing" ? Date.parse(repair.startedAt) : NaN;
   const regeneration = videoRegenerationForShot(shotId);
   const regenerationStartedAt = regeneration ? Date.parse(regeneration.startedAt) : NaN;
-  const jobs = all<{ id: string; created_at: string }>(
-    "SELECT id,created_at FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC, rowid DESC",
+  const retryAfter = shotCheckpointResumeAt(shotId);
+  const jobs = all<{ id: string; created_at: string; status: string }>(
+    "SELECT id,created_at,status FROM jobs WHERE target_type='shot' AND target_id=? AND capability='video' ORDER BY created_at DESC, rowid DESC",
     shotId,
   );
-  return jobs.find(({ id, created_at }) => id !== supersededJobId
+  return jobs.find(({ id, created_at, status }) => id !== supersededJobId
     && (!Number.isFinite(repairStartedAt) || Date.parse(created_at) >= repairStartedAt)
     && (!Number.isFinite(regenerationStartedAt) || Date.parse(created_at) >= regenerationStartedAt)
+    && !(status === "failed" && Number.isFinite(retryAfter) && Date.parse(created_at) <= retryAfter)
     && Boolean(getJimengBrowserTask(id)?.submittedAt))?.id;
 }
 
@@ -2804,6 +2806,19 @@ export function videoRegenerationForShot(shotId: string): PipelineState["videoRe
   return row ? fromJson<PipelineState>(row.state_json, {}).videoRegeneration : undefined;
 }
 
+/** After an explicit single-shot resume, older failed video receipts must not
+ * be reconnected as the "current" attempt forever. */
+function shotCheckpointResumeAt(shotId: string): number {
+  const row = get<{ state_json: string }>(
+    `SELECT c.state_json FROM episode_shot_pipelines c
+       JOIN episode_pipelines p ON p.id=c.parent_pipeline_id AND p.run_id=c.run_id
+      WHERE c.scope_shot_id=? ORDER BY c.updated_at DESC LIMIT 1`, shotId);
+  const resumedAt = fromJson<{ shotCheckpointResume?: { resumedAt?: string } }>(row?.state_json ?? "{}", {})
+    .shotCheckpointResume?.resumedAt;
+  const parsed = resumedAt ? Date.parse(resumedAt) : NaN;
+  return Number.isFinite(parsed) ? parsed : NaN;
+}
+
 /** The special selected-keyframe-only gate applies only while the whole-episode
  * regeneration pipeline is still active. Completed runs keep videoRegeneration
  * for old-job isolation, but ordinary later generations must use normal review. */
@@ -2819,10 +2834,12 @@ function existingVideoJob(shotId: string): string | undefined {
   const repair = dependencyRepairForShot(shotId);
   const id = findExistingVideoJob(shotId, repair?.sourceVideoJobId);
   if (!id) return id;
-  const job = get<{ created_at: string }>("SELECT created_at FROM jobs WHERE id=?", id);
+  const job = get<{ created_at: string; status: string }>("SELECT created_at,status FROM jobs WHERE id=?", id);
   if (job && repair?.status === "repairing" && Date.parse(job.created_at) < Date.parse(repair.startedAt)) return undefined;
   const regeneration = videoRegenerationForShot(shotId);
   if (job && regeneration && Date.parse(job.created_at) < Date.parse(regeneration.startedAt)) return undefined;
+  const retryAfter = shotCheckpointResumeAt(shotId);
+  if (job?.status === "failed" && Number.isFinite(retryAfter) && Date.parse(job.created_at) <= retryAfter) return undefined;
   return id;
 }
 
