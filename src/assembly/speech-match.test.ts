@@ -62,6 +62,15 @@ test("matches short homophone names and near-homophone syllables",()=>{
   assert.deepEqual([result.cues[0].startMs,result.cues[0].endMs],[54060,55280]);
 });
 
+test("a one-character cue is not accepted from a merely near-sounding syllable",()=>{
+  const original=cue("a","爹！",10850,11350);
+  const result=matchSpeechCues([original],[word("别",10.9,11.04)],20000);
+  assert.equal(result.matched,0);
+  assert.equal(result.cues[0].startMs,10850);
+  assert.equal(result.cues[0].endMs,11350);
+  assert.ok(result.evidence[0].reason);
+});
+
 test("resolves ASR omissions by suffix or prefix and keeps the spoken time region",()=>{
   const original=cue("a","三颗都拿到了！",51520,52320);
   const result=matchSpeechCues([original],[word("到了",47.29,47.47)],60000);

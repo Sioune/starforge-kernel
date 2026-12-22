@@ -154,6 +154,27 @@ async function execute(row:AlignmentRow):Promise<void> {
             const rechecked = new Set<string>();
             let nextCueIds = matched.evidence.filter(item => !item.matched).map(item => item.cueId);
             let recovered = 0;
+            // A cue's saved time can be wrong by more than the ±12s matcher
+            // window (for example "下一世..." was at 82s while its SH006 shot
+            // audio actually ends at 72s). Use the shot's EDL time range as the
+            // authoritative widened search window for targeted recognition.
+            const shotRanges = new Map<string, { startMs: number; endMs: number }>();
+            try {
+              const assemblyRow = get<{ edl_json: string }>("SELECT edl_json FROM assemblies WHERE id=?", row.assembly_id);
+              const edl = fromJson<{ clips?: Array<{ shotId?: string; sourceInMs?: number; sourceOutMs?: number; speed?: number }> }>(
+                assemblyRow?.edl_json ?? "{}", { clips: [] });
+              let cursorMs = 0;
+              for (const clip of edl.clips ?? []) {
+                const speed = Number(clip.speed) > 0 ? Number(clip.speed) : 1;
+                const duration = Math.max(0, (Number(clip.sourceOutMs ?? 0) - Number(clip.sourceInMs ?? 0)) / speed);
+                if (typeof clip.shotId === "string") {
+                  const previous = shotRanges.get(clip.shotId);
+                  if (previous) previous.endMs = Math.max(previous.endMs, cursorMs + duration);
+                  else shotRanges.set(clip.shotId, { startMs: cursorMs, endMs: cursorMs + duration });
+                }
+                cursorMs += duration;
+              }
+            } catch { /* use the cue-centered window when EDL is unavailable */ }
             // Pass 1 fixes unresolved cues. Its correction can reveal a second
             // bad match: E11's "成功了！" had been matched to an ASR hallucination
             // stretching across the broadcast. Once the broadcast moved to its
@@ -183,6 +204,12 @@ async function execute(row:AlignmentRow):Promise<void> {
                 rechecked.add(cue.id);
                 let windowStartMs = Math.max(0, cue.startMs - 6_000);
                 let windowEndMs = Math.min(source.duration_ms, cue.endMs + 8_000);
+                const cueShotId = (cue as TimedCue & { shotId?: string }).shotId;
+                const shotRange = cueShotId ? shotRanges.get(cueShotId) : undefined;
+                if (shotRange) {
+                  windowStartMs = Math.max(0, shotRange.startMs - 800);
+                  windowEndMs = Math.min(source.duration_ms, shotRange.endMs + 800);
+                }
                 if (wasMatched) {
                   for (const other of matched.cues) {
                     if (other.id === cue.id || other.kind === "character") continue;
@@ -201,17 +228,27 @@ async function execute(row:AlignmentRow):Promise<void> {
                     ["-v","error","-y","-ss",(windowStartMs / 1000).toFixed(3),"-t",((windowEndMs - windowStartMs) / 1000).toFixed(3),
                       "-i",audio,"-ac","1","-ar","16000","-c:a","pcm_s16le",cueAudio],
                     {timeoutMs:120000,idleTimeoutMs:120000,resourceUnits:1});
-                  await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
-                    [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",cueAudio,
-                      "--output",cueOutput,"--prompt",prompt,"--initial-prompt",cue.text],
-                    {timeoutMs:240000,idleTimeoutMs:120000,resourceUnits:1 });
-                  const targeted = JSON.parse(readFileSync(cueOutput,"utf8")) as {words?:SpeechWord[]};
-                  if (!Array.isArray(targeted.words)) continue;
-                  const localizedWords = targeted.words.map(word => ({ ...word,
-                    start: word.start + windowStartMs / 1000, end: word.end + windowStartMs / 1000 }));
-                  const localized = matchSpeechCues([cue],localizedWords,source.duration_ms);
-                  const found = localized.matched === 1 ? localized.cues[0] : undefined;
-                  if (!found) continue;
+                  const recognize = async (noVad: boolean) => {
+                    const targetOutput = noVad ? cueOutput.replace(/\.json$/u, "-novad.json") : cueOutput;
+                    await runObservedProcess(process.env.KERNEL_SPEECH_PYTHON_PATH?.trim()||PYTHON_EXECUTABLE,
+                      [resolve(import.meta.dirname,"../../scripts/subtitle-speech.py"),"--model",model,"--audio",cueAudio,
+                        "--output",targetOutput,"--prompt",prompt,"--initial-prompt",cue.text,
+                        ...(noVad ? ["--no-vad"] : [])],
+                      {timeoutMs:240000,idleTimeoutMs:120000,resourceUnits:1 });
+                    const targeted = JSON.parse(readFileSync(targetOutput,"utf8")) as {words?:SpeechWord[]};
+                    if (!Array.isArray(targeted.words)) return undefined;
+                    const localizedWords = targeted.words.map(word => ({ ...word,
+                      start: word.start + windowStartMs / 1000, end: word.end + windowStartMs / 1000 }));
+                    const localized = matchSpeechCues([cue],localizedWords,source.duration_ms);
+                    return localized.matched === 1 ? localized : undefined;
+                  };
+                  // VAD is good for the whole episode but can delete short
+                  // shouts and soft dying words. Retry the same short window
+                  // with VAD disabled before declaring this cue unresolvable.
+                  let localized = await recognize(false);
+                  if (!localized) localized = await recognize(true);
+                  if (!localized) continue;
+                  const found = localized.cues[0];
                   matched.cues = matched.cues.map(candidate => candidate.id === cue.id ? found : candidate);
                   const evidenceIndex = matched.evidence.findIndex(item => item.cueId === cue.id);
                   if (evidenceIndex >= 0) matched.evidence[evidenceIndex] = localized.evidence[0];

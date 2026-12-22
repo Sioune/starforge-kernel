@@ -158,8 +158,15 @@ function localMatch(needle: string[], group: SpeechToken[]): LocalMatch | undefi
   // Never invent a boundary in the middle of an acoustic word (manual splits
   // of a single recognized word stay unaligned instead of getting fake times).
   if (!group[firstToken].wordStart || !group[lastToken].wordEnd) return undefined;
-  const phoneticMatches = pairs.filter(([needleIndex, tokenIndex]) =>
-    phoneticScore(needle[needleIndex], group[tokenIndex].char) >= NEAR_SCORE).length;
+  const scores = pairs.map(([needleIndex, tokenIndex]) =>
+    phoneticScore(needle[needleIndex], group[tokenIndex].char));
+  const phoneticMatches = scores.filter(score => score >= NEAR_SCORE).length;
+  // Near-homophones help inside a longer sentence, but a one-syllable cue
+  // cannot be allowed to match merely because 爹(die) and 别(bie) differ by one
+  // letter. Require at least one exact/tone-free-homophone match in every
+  // accepted span, including short lines.
+  const exactMatches = scores.filter(score => score === MATCH_SCORE).length;
+  if (exactMatches === 0) return undefined;
   const minimumMatches = n <= 2 ? n : Math.max(2, Math.ceil(n / 3));
   if (phoneticMatches < minimumMatches) return undefined;
   const spanStartMs = group[firstToken].startMs, spanEndMs = group[lastToken].endMs;

@@ -90,6 +90,9 @@ def main(argv=None):
     # Optional second-pass bias for a single unresolved cue. Never set for the
     # whole-episode pass: long prompts make Whisper echo sentences.
     parser.add_argument("--initial-prompt", default="")
+    # Short shouts and soft final lines can be removed by VAD. Targeted second
+    # passes may disable it and retry when the VAD-filtered pass finds nothing.
+    parser.add_argument("--no-vad", action="store_true")
     args = parser.parse_args(argv)
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["OMP_NUM_THREADS"] = "2"
@@ -122,7 +125,8 @@ def main(argv=None):
             # timestamps we need for alignment. Bias-free recognition still gets
             # homophones and common ASR slips, which the fuzzy cue matcher
             # handles; those are much cheaper than fabricated sentences.
-            segments, _info = model.transcribe(piece, language="zh", word_timestamps=True, vad_filter=True,
+            segments, _info = model.transcribe(piece, language="zh", word_timestamps=True,
+                                               vad_filter=not args.no_vad,
                                                beam_size=5, condition_on_previous_text=False,
                                                hallucination_silence_threshold=1.0,
                                                initial_prompt=args.initial_prompt or None)
