@@ -8118,8 +8118,20 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
         updatePipeline(child, { status, stage, state: childState, activeJobId: jobId, error: null,
           finishedAt: status === "completed" ? nowIso() : null,
           message: "用户重启本集：已恢复整集取消的原检查点，保留成果、原回执和质量修复预算" });
-      } else if (child.status === "attention") updatePipeline(child, { status: "running", state: childState, activeJobId: jobId, error: null,
-        finishedAt: null, message: "用户续跑：保留本镜内容修复预算与原任务，从检查点复核" });
+      } else if (child.status === "attention") {
+        // Mirrors the episode-level resume: a failed/cancelled job is a dead
+        // pointer, not an in-flight task. Keeping it here made the next tick
+        // turn the child back to attention before a fresh SH001 upload could
+        // ever be submitted. Releasing it lets the normal generation path
+        // create a new job while preserving the child's state and budgets.
+        if (jobId) {
+          const active = get<{ status: string }>("SELECT status FROM jobs WHERE id=?", jobId);
+          if (!active || active.status === "failed" || active.status === "cancelled") jobId = null;
+        }
+        updatePipeline(child, { status: "running", state: childState, activeJobId: jobId, error: null,
+          finishedAt: null, message: jobId ? "用户续跑：保留本镜内容修复预算与原任务，从检查点复核"
+            : "用户续跑：原失败任务已释放，按当前检查点重新排队" });
+      }
       else if (jobId !== child.active_job_id || childState !== initialChildState)
         updatePipeline(child, { state: childState, activeJobId: jobId });
     }
