@@ -11,7 +11,7 @@ import { api, type Asset, type JimengBrowserTask, type Job, type PromptPanel, ty
 import { ShotVideoClipEditor } from "./ShotVideoClipEditor.tsx";
 import { resolveAutomationMode } from "../../src/shared/automation-mode.ts";
 import { canResumeJimengPreparation } from "../../src/shared/jimeng-recovery.ts";
-import { useManagementConfirmation, useAsync, useEnginePreference, JIMENG_VIDEO_MODELS, ProjectScopeContext, profilesForMode, stripClientReferenceManifests, Crumbs, ErrorLine, engineProfileLabel, RejectionRemediationNotice, ReferencePackingPreviewCard, JobRow, AssetCard, RejectionListCard } from "./app-shared.tsx";
+import { useManagementConfirmation, useAsync, useEnginePreference, JIMENG_VIDEO_MODELS, JIMENG_LATEST_VIDEO_MODEL, isJimengVideoAdapter, isJimengVideoProfileId, ProjectScopeContext, profilesForMode, stripClientReferenceManifests, Crumbs, ErrorLine, engineProfileLabel, RejectionRemediationNotice, ReferencePackingPreviewCard, JobRow, AssetCard, RejectionListCard } from "./app-shared.tsx";
 import { PropContinuityCard, AssetRefPanel, ReferencePanel } from "./app-episode.tsx";
 
 type ShotDraftField = "prompt" | "keyframe" | "video";
@@ -102,7 +102,7 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const [videoProfileId, setVideoProfileId] = useEnginePreference("kernel.engine.video.generate", "video-ark");
   const [jimengVideoModel, setJimengVideoModel] = useEnginePreference(
     "kernel.engine.video.jimeng-model",
-    JIMENG_VIDEO_MODELS[0],
+    JIMENG_LATEST_VIDEO_MODEL,
   );
   type PromptTracking = { id: string; target: "keyframe" | "video"; videoModel?: string; draftRead?: DraftReadToken<ShotDraftField>; readOnly?: boolean };
   const [codexPromptJob, setCodexPromptJob] = useState<PromptTracking | null>(null);
@@ -143,9 +143,10 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
   const selectedImageProfile = (imageProfiles.data?.profiles ?? []).find((profile) => profile.id === imageProfileId);
   const imageUsesCodex = selectedImageProfile?.adapter === "codex-image-agent" || selectedImageProfile?.adapter === "antigravity-image-agent" || selectedImageProfile?.adapter === "gemini-app-image-agent" || imageProfileId === "image-codex-local";
   const selectedVideoProfile = (videoProfiles.data?.profiles ?? []).find((profile) => profile.id === videoProfileId);
-  const videoUsesJimeng = selectedVideoProfile?.adapter === "jimeng-browser" || videoProfileId === "video-jimeng-browser";
+  const videoUsesJimeng = isJimengVideoAdapter(selectedVideoProfile?.adapter) || isJimengVideoProfileId(videoProfileId);
   const selectedJimengVideoModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengVideoModel)
-    ?? JIMENG_VIDEO_MODELS[0];
+    ?? JIMENG_LATEST_VIDEO_MODEL;
+  const jimengUsesCli = selectedVideoProfile?.adapter === "dreamina-canvas-cli" || videoProfileId === "video-jimeng-cli";
   const currentVideoModel = videoUsesJimeng
     ? selectedJimengVideoModel
     : String(selectedVideoProfile?.config.model ?? "");
@@ -153,9 +154,14 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
     videoPromptModelDraft && currentVideoModel && videoPromptModelDraft !== currentVideoModel,
   );
   const videoPromptModelUnknown = Boolean(videoPrompt.trim() && !videoPromptModelDraft && currentVideoModel);
+  // Browser tasks keep their dedicated task-card/poller. CLI jobs are normal
+  // async jobs but still block duplicate submissions while they are active.
   const latestJimengJob = data?.jobs.find((job) => job.adapter === "jimeng-browser");
-  const activeJimengJob = data?.jobs.find((job) =>
+  const activeBrowserJimengJob = data?.jobs.find((job) =>
     job.adapter === "jimeng-browser" && (job.status === "queued" || job.status === "running"),
+  );
+  const activeJimengJob = data?.jobs.find((job) =>
+    isJimengVideoAdapter(job.adapter) && (job.status === "queued" || job.status === "running"),
   );
   const jimengTaskActive = Boolean(
     activeJimengJob
@@ -378,13 +384,13 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
         setJimengTaskError(e instanceof Error ? e.message : String(e));
       }
     };
-    if (!activeJimengJob) { void load(); return () => { active = false; }; }
+    if (!activeBrowserJimengJob) { void load(); return () => { active = false; }; }
     const stop = startPolling(load, 1500);
     return () => {
       active = false;
       stop();
     };
-  }, [latestJimengJob?.id, activeJimengJob?.id]);
+  }, [latestJimengJob?.id, activeBrowserJimengJob?.id]);
 
   const save = async () => {
     const submitted = draftFence.captureWrite(["prompt"]);
@@ -1492,13 +1498,13 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
             {busyKind === "video"
               ? "提交中…"
               : videoUsesJimeng && jimengTaskActive
-                ? "即梦网页任务已创建"
-                : videoUsesJimeng ? "提交即梦网页任务" : "生成视频"}
+                ? jimengUsesCli ? "即梦 CLI 任务运行中" : "即梦网页任务已创建"
+                : videoUsesJimeng ? jimengUsesCli ? "提交即梦 CLI 任务" : "提交即梦网页任务" : "生成视频"}
           </button>
           <span className="hint">
             画幅 {data?.dramaAspect ?? "3:4"} · {(data?.shot.durationMs ?? 0) / 1000} 秒 ·
-            人脸井字预处理：{videoUsesJimeng ? "不适用（即梦原图直传）" : data?.dramaFaceGridEnabled ? "开" : "关"}
-            {videoUsesJimeng ? ` · ${selectedJimengVideoModel} · 创建网页接管任务并回传候选` : ""}
+            人脸井字预处理：{videoUsesJimeng ? "不适用（即梦参考图直传）" : data?.dramaFaceGridEnabled ? "开" : "关"}
+            {videoUsesJimeng ? ` · ${selectedJimengVideoModel} · ${jimengUsesCli ? "由即梦 CLI 异步生成并回传候选" : "创建网页接管任务并回传候选"}` : ""}
           </span>
         </div>
         {jimengTask && jimengStateCopy && (
@@ -1615,14 +1621,14 @@ export function ShotWorkbench({ shotId, reviewJobId }: { shotId: string; reviewJ
             </div>
           </section>
         )}
-        {!jimengTask && jimengTaskPending && activeJimengJob && (
+        {!jimengTask && jimengTaskPending && activeBrowserJimengJob && (
           <section className="jimeng-task-card is-initializing" aria-live="polite">
             <div className="jimeng-task-status-mark" aria-hidden="true"><span /></div>
             <div className="jimeng-task-copy">
               <div className="jimeng-task-kicker">JIMENG BROWSER TASK</div>
               <strong>正在创建即梦任务包</strong>
               <p>视频 Job 已进入网页自动化队列，任务包落盘后会自动交给本机浏览器接管线程；这不是任务丢失。</p>
-              <div className="jimeng-task-meta"><span>{activeJimengJob.id}</span><span>初始化中</span></div>
+              <div className="jimeng-task-meta"><span>{activeBrowserJimengJob.id}</span><span>初始化中</span></div>
             </div>
             <button className="jimeng-task-open" type="button" disabled>请稍候</button>
           </section>

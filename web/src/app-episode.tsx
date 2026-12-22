@@ -10,7 +10,7 @@ import { api, type EpisodePipeline, type Job, type EpisodeMountPlan, type Mounte
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode } from "../../src/shared/automation-mode.ts";
 import { PIPELINE_EXECUTION_MODE_LABELS, type PipelineExecutionMode } from "../../src/shared/pipeline-mode.ts";
 import { PROP_STATES, PROP_STATE_LABELS, type PropState } from "../../src/shots/prop-state-evidence.ts";
-import { stripClientReferenceManifests, ErrorLine, useEnginePreference, ProjectScopeContext, useAsync, profilesForMode, engineProfileLabel, displayErrorCode, JIMENG_VIDEO_MODELS, Crumbs, categoryLabel, ITEM_TYPE_LABEL, STATUS_LABEL, KIND_LABEL, categoryOptionsFor, ASSET_CATEGORY_META } from "./app-shared.tsx";
+import { stripClientReferenceManifests, ErrorLine, useEnginePreference, ProjectScopeContext, useAsync, profilesForMode, engineProfileLabel, displayErrorCode, JIMENG_VIDEO_MODELS, JIMENG_LATEST_VIDEO_MODEL, isJimengVideoAdapter, isJimengVideoProfileId, Crumbs, categoryLabel, ITEM_TYPE_LABEL, STATUS_LABEL, KIND_LABEL, categoryOptionsFor, ASSET_CATEGORY_META } from "./app-shared.tsx";
 
 export function ScriptBody({ text }: { text: string }) {
   const blocks = useMemo(() => {
@@ -617,8 +617,8 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
   const allowedImageProfiles = profilesForMode(imageProfiles.data?.profiles ?? [], automationMode, "image");
   const [textProfileId, setTextProfileId] = useEnginePreference("kernel.engine.pipeline.text", "text-codex-local");
   const [imageProfileId, setImageProfileId] = useEnginePreference("kernel.engine.pipeline.image", "image-codex-local");
-  const [videoProfileId, setVideoProfileId] = useEnginePreference("kernel.engine.pipeline.video", "video-jimeng-browser");
-  const [jimengModel, setJimengModel] = useEnginePreference("kernel.engine.pipeline.jimeng-model", JIMENG_VIDEO_MODELS[0]);
+  const [videoProfileId, setVideoProfileId] = useEnginePreference("kernel.engine.pipeline.video", "video-jimeng-cli");
+  const [jimengModel, setJimengModel] = useEnginePreference("kernel.engine.pipeline.jimeng-model", JIMENG_LATEST_VIDEO_MODEL);
   const [executionMode, setExecutionMode] = useEnginePreference("kernel.engine.pipeline.execution-mode", "keyframe-gated");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -637,9 +637,9 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
   }, [episodeId, contentReads, pipelineResult.data, onContentChanged]);
   const preview = previewResult.data?.preview ?? null;
   const running = pipeline?.status === "running";
-  const chosenJimengModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengModel) ?? JIMENG_VIDEO_MODELS[0];
+  const chosenJimengModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengModel) ?? JIMENG_LATEST_VIDEO_MODEL;
   const selectedVideoProfile = (videoProfiles.data?.profiles ?? []).find((profile) => profile.id === videoProfileId);
-  const usesJimeng = selectedVideoProfile?.adapter === "jimeng-browser" || videoProfileId === "video-jimeng-browser";
+  const usesJimeng = isJimengVideoAdapter(selectedVideoProfile?.adapter) || isJimengVideoProfileId(videoProfileId);
   const chosenExecutionMode: PipelineExecutionMode = executionMode === "end-to-end" ? "end-to-end" : "keyframe-gated";
 
   useEffect(() => {
@@ -661,7 +661,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
       const config = {
         textProfileId: textProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.text"],
         imageProfileId: imageProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.image"],
-        videoProfileId: videoProfileId || "video-jimeng-browser",
+        videoProfileId: videoProfileId || "video-jimeng-cli",
         jimengModel: chosenJimengModel,
         minSeconds: 10,
         maxSeconds: 15,
@@ -720,7 +720,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
         executionMode: chosenExecutionMode,
         textProfileId: textProfileId || "text-codex-local",
         imageProfileId: imageProfileId || "image-codex-local",
-        videoProfileId: videoProfileId || "video-jimeng-browser",
+        videoProfileId: videoProfileId || "video-jimeng-cli",
         jimengModel: chosenJimengModel,
       });
       pipelineResult.reload();
@@ -755,7 +755,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
         config: {
           textProfileId: textProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.text"],
           imageProfileId: imageProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.image"],
-          videoProfileId: videoProfileId || "video-jimeng-browser",
+          videoProfileId: videoProfileId || "video-jimeng-cli",
           jimengModel: chosenJimengModel,
           minSeconds: 10,
           maxSeconds: 15,

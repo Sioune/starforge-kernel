@@ -130,6 +130,18 @@ export type EngineTaskRole =
   | "video-generation";
 
 export const JIMENG_VIDEO_MODELS = ["Seedance 2.0 mini", "Seedance 2.5", "Seedance 2.6 Flash", "Seedance 2.5 (样片模式)"] as const;
+/** The default for a new project. Updating the dropped-in model only needs
+ * changing this and the model catalog/adapter mapping, not the regenerate UI. */
+export const JIMENG_LATEST_VIDEO_MODEL = "Seedance 2.6 Flash" as const;
+/** Both transports share the same Jimeng model selector and whole-episode
+ * regenerate feature. Keep presentation checks adapter-based, not model- or
+ * drama-specific. */
+export function isJimengVideoAdapter(adapter: string | null | undefined): boolean {
+  return adapter === "jimeng-browser" || adapter === "dreamina-canvas-cli";
+}
+export function isJimengVideoProfileId(profileId: string | null | undefined): boolean {
+  return profileId === "video-jimeng-browser" || profileId === "video-jimeng-cli";
+}
 
 export const ENGINE_TASK_ROLE_LABEL: Record<EngineTaskRole, string> = {
   "episode-resplit": "剧集拆镜智能体",
@@ -159,6 +171,8 @@ export function engineProfileLabel(profile: Profile, role: EngineTaskRole): stri
     return `${brand} · ${ENGINE_TASK_ROLE_LABEL[role]}（${model}）`;
   }
   if (profile.adapter === "jimeng-browser") return `网页自动化 · ${profile.label}`;
+  // The seeded CLI label already starts with "即梦 CLI"; do not double-prefix it.
+  if (profile.adapter === "dreamina-canvas-cli") return profile.label;
   if (profile.adapter.startsWith("local-")) return profile.label;
   return `API · ${profile.label}`;
 }
