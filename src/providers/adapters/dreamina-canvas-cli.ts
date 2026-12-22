@@ -249,24 +249,56 @@ async function uploadReference(ctx: AdapterContext, reference: NonNullable<Worke
     return { ok: false, error: { code: "REFERENCE_SOURCE_MISSING", message: `参考图 ${index + 1} 既没有本地文件，也没有可用 URL` } };
   }
   const resourceId = stableUuid(`dreamina-canvas-reference:${projectId}:${hash}`);
-  const result = await cli(ctx, [...args, "--resource-id", resourceId], 180_000);
-  if (result.run.exitCode !== 0) {
-    const error = cliFailure(result.parsed, result.run.stderr, `${cliTransport(result.run)}：参考图 ${index + 1} 上传失败`);
-    if (result.run.timedOut || result.run.aborted) error.retryable = true;
-    return { ok: false, error };
+  const maxAttempts = 3;
+  let lastResult: Awaited<ReturnType<typeof cli>> | undefined;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (ctx.signal.aborted) return { ok: false, error: { code: "DREAMINA_CLI_CANCELLED", message: "视频任务已取消，未提交", retryable: false } };
+    const result = await cli(ctx, [...args, "--resource-id", resourceId], 180_000);
+    lastResult = result;
+    if (result.run.exitCode === 0) {
+      const data = result.parsed?.data as { resourceId?: unknown; mediaType?: unknown } | undefined;
+      const uploadedId = typeof data?.resourceId === "string" ? data.resourceId : "";
+      if (!uploadedId) {
+        return { ok: false, error: { code: "DREAMINA_CLI_UPLOAD_NO_ID",
+          message: `参考图 ${index + 1} 上传成功但 CLI 没有返回 resourceId`, raw: result.parsed } };
+      }
+      if (data?.mediaType && data.mediaType !== "image") {
+        return { ok: false, error: { code: "DREAMINA_CLI_UPLOAD_TYPE_MISMATCH",
+          message: `参考图 ${index + 1} 上传后类型为 ${String(data.mediaType)}，不是图片` } };
+      }
+      ctx.log(`即梦 CLI 参考图 ${index + 1} 已上传`, { resourceId: uploadedId, attempt });
+      return { ok: true, output: uploadedId };
+    }
+    const parsedError = result.parsed?.error as { code?: unknown } | undefined;
+    const unconfirmed = Number(parsedError?.code) === 40012 || result.run.exitCode === 20
+      || Boolean(result.run.timedOut);
+    if (!unconfirmed) break;
+    // An interrupted image upload is not a paid generation receipt. The CLI's
+    // --resource-id is the documented idempotency key: check whether the
+    // object already landed under our stable UUID; otherwise retry the same
+    // upload (never create a new resource UUID or submit a new paid node).
+    const existing = await cli(ctx, ["resource", "get", "--project-id", projectId,
+      "--resource-id", resourceId], 30_000);
+    const existingData = existing.parsed?.data as { type?: unknown; status?: unknown } | undefined;
+    const existingFailed = /fail|error|reject|cancel/iu.test(String(existingData?.status ?? ""));
+    if (existing.run.exitCode === 0 && existingData
+      && (!existingData.type || existingData.type === "image") && !existingFailed) {
+      ctx.log(`即梦 CLI 参考图 ${index + 1} 已按 resourceId 核对到远端素材，复用原上传`, { resourceId, attempt });
+      return { ok: true, output: resourceId };
+    }
+    if (attempt < maxAttempts) {
+      ctx.log(`即梦 CLI 参考图 ${index + 1} 上传结果未确认，复用同一 resourceId 重试`, { resourceId, attempt });
+      await new Promise(resolve => setTimeout(resolve, attempt === 1 ? 1_500 : 4_000));
+    }
   }
-  const data = result.parsed?.data as { resourceId?: unknown; mediaType?: unknown } | undefined;
-  const uploadedId = typeof data?.resourceId === "string" ? data.resourceId : "";
-  if (!uploadedId) {
-    return { ok: false, error: { code: "DREAMINA_CLI_UPLOAD_NO_ID",
-      message: `参考图 ${index + 1} 上传成功但 CLI 没有返回 resourceId`, raw: result.parsed } };
-  }
-  if (data?.mediaType && data.mediaType !== "image") {
-    return { ok: false, error: { code: "DREAMINA_CLI_UPLOAD_TYPE_MISMATCH",
-      message: `参考图 ${index + 1} 上传后类型为 ${String(data.mediaType)}，不是图片` } };
-  }
-  ctx.log(`即梦 CLI 参考图 ${index + 1} 已上传`, { resourceId: uploadedId });
-  return { ok: true, output: uploadedId };
+  const error = cliFailure(lastResult?.parsed, lastResult?.run.stderr ?? "",
+    `${lastResult ? cliTransport(lastResult.run) : "未知错误"}：参考图 ${index + 1} 上传失败`);
+  // A reset network transfer may still have left the stable upload session
+  // open. Marking it retryable lets the normal bounded job retry reconcile it
+  // through the same resourceId instead of parking the whole episode.
+  if (lastResult && (lastResult.run.timedOut || lastResult.run.exitCode === 20
+    || Number((lastResult.parsed?.error as { code?: unknown } | undefined)?.code) === 40012)) error.retryable = true;
+  return { ok: false, error };
 }
 
 async function submit(ctx: AdapterContext, request: WorkerRequest): Promise<AdapterResult<{ taskId: string; raw?: unknown }>> {
