@@ -117,6 +117,7 @@ import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } fr
 import { AUTOMATION_MODE_DEFAULTS, isLocalTextAdapter, keyframeReviewProfileIdForMode, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
 import {
   generateAssemblySubtitles,
+  alignAssemblySubtitles,
   assemblySubtitleRenderInputVersion,
   getAssemblySubtitleTrack,
   queueAssemblySubtitleRender,
@@ -376,7 +377,14 @@ type PipelineState = {
   legacyDependencySkipRecoveries?: Record<string, { original: NonNullable<PipelineState["skippedTasks"]>[string]; runId: string; recoveredAt: string }>;
   partialCompletion?: boolean;
   /** Episode-level video-only regeneration: older video jobs are superseded. */
-  videoRegeneration?: { startedAt: string; model: string; shotIds: string[] };
+  videoRegeneration?: {
+    startedAt: string;
+    model: string;
+    shotIds: string[];
+    /** A whole-episode video redo must not let a previous manual subtitle
+     * timeline skip the mandatory sound-time calibration pass. */
+    requireSpeechAlignment?: boolean;
+  };
 };
 
 type PipelineRow = {
@@ -6679,6 +6687,19 @@ async function tickGenerateSubtitles(row: PipelineRow): Promise<void> {
     state = { ...state, subtitleTrackId: generated.track.id };
     updatePipeline(row, { state, message: `字幕底稿已生成：${generated.track.cues.length} 条` });
   }
+  if (state.videoRegeneration?.requireSpeechAlignment) {
+    // Whole-episode video regeneration explicitly requires the sound-timing
+    // pass. This is not the optional auto-alignment shortcut: manual timing
+    // normally makes queueSpeechAlignment skip, so ask for a true retry here,
+    // which also resets alignment_mode=manual before queueing.
+    const aligned = alignAssemblySubtitles(assemblyId);
+    if (!aligned.ok) {
+      throw new PipelineApiError("SUBTITLE_SOUND_ALIGNMENT_BLOCKED",
+        `整集视频已重做，但按声音时间校准未能进入队列：${aligned.error}`);
+    }
+    state = { ...state, videoRegeneration: { ...state.videoRegeneration, requireSpeechAlignment: false } };
+    updatePipeline(row, { state, message: "已按要求提交按声音时间校准；校准完成后再烧录字幕成片" });
+  }
   const track = getAssemblySubtitleTrack(assemblyId);
   if (!track || track.cues.length === 0) {
     throw new PipelineApiError("SUBTITLE_CUES_EMPTY", "本集没有可烧录的结构化对白或旁白字幕");
@@ -7290,7 +7311,9 @@ export function regenerateEpisodeVideos(
   const config = pipelineConfig(row), state = pipelineState(row);
 
   const batchId = newId("vreg"), now = nowIso();
-  const regeneration: NonNullable<PipelineState["videoRegeneration"]> = { startedAt: now, model, shotIds: shots.map((shot) => shot.id) };
+  const regeneration: NonNullable<PipelineState["videoRegeneration"]> = {
+    startedAt: now, model, shotIds: shots.map((shot) => shot.id), requireSpeechAlignment: true,
+  };
   const children = shotRows(row);
   const clearForFreshVideo = (inputState: PipelineState): PipelineState => {
     const next = { ...clearActiveState(row, inputState) } as PipelineState & Record<string, unknown>;
@@ -7344,6 +7367,82 @@ export function regenerateEpisodeVideos(
     detail: { action: "video-model-regeneration", model, previousModel: config.jimengModel, shotIds: shots.map((shot) => shot.id),
       result: "resumed", budget: "new-video-generation" } });
   return getEpisodePipeline(episodeId);
+}
+
+/**
+ * Start the same video-only regeneration for every episode of one drama.
+ * Preflight the whole drama before changing any episode, so a missing
+ * keyframe or running episode cannot leave a silently half-started series.
+ */
+export function regenerateDramaVideos(dramaId: string, input: { jimengModel?: string } = {}) {
+  const drama = getDrama(dramaId);
+  if (!drama) throw new PipelineApiError("DRAMA_NOT_FOUND", "漫剧项目不存在");
+  const episodes = all<{ id: string; code: string; title: string }>(
+    "SELECT id,code,title FROM episodes WHERE drama_id=? ORDER BY ord,id", dramaId);
+  if (!episodes.length) throw new PipelineApiError("EPISODES_MISSING", "这部剧还没有剧集，不能重做全集");
+  if (getProfile(DREAMINA_CLI_PROFILE_ID)?.adapter !== "dreamina-canvas-cli")
+    throw new PipelineApiError("VIDEO_REGENERATION_PROFILE_UNSUPPORTED", "全集视频重生成需要用即梦 CLI 视频通道，但该通道当前不可用");
+  const model = normalizeJimengBrowserModel(input.jimengModel ?? "Seedance 2.6 Flash");
+  if (!model) throw new PipelineApiError("JIMENG_MODEL_UNSUPPORTED", "未知的即梦视频模型");
+
+  const blockers: string[] = [];
+  for (const episode of episodes) {
+    const row = rowForEpisode(episode.id);
+    if (row?.status === "running") {
+      blockers.push(`${episode.code} 正在运行流水线`);
+      continue;
+    }
+    if (row && (pipelineLaneById.has(row.id) || shotRows(row).some((child) => pipelineLaneById.has(child.id)))) {
+      blockers.push(`${episode.code} 检查点正在完成后台更新`);
+      continue;
+    }
+    const shots = listShots(episode.id);
+    if (!shots.length) {
+      blockers.push(`${episode.code} 还没有分镜`);
+      continue;
+    }
+    const busy = get<{ id: string }>(
+      `SELECT j.id FROM jobs j JOIN shots s ON s.id=j.target_id
+       WHERE s.episode_id=? AND j.target_type='shot' AND j.capability='video'
+         AND j.status IN ('queued','running') LIMIT 1`, episode.id);
+    if (busy) {
+      blockers.push(`${episode.code} 还有视频任务 ${busy.id} 正在执行`);
+      continue;
+    }
+    const missing = shots.find((shot) => !selectedKeyframeForVideoRegeneration(shot.id));
+    if (missing) blockers.push(`${episode.code} ${missing.code} 没有可用的优选关键帧`);
+  }
+  if (blockers.length) {
+    throw new PipelineApiError("DRAMA_VIDEO_REGENERATION_BLOCKED",
+      `还没有重做任何视频。请先处理这些卡点：${blockers.slice(0, 12).join("；")}${blockers.length > 12 ? `；另 ${blockers.length - 12} 项` : ""}`);
+  }
+
+  const started: Array<{ episodeId: string; code: string }> = [];
+  const failures: Array<{ episodeId: string; code: string; error: string }> = [];
+  for (const episode of episodes) {
+    try {
+      regenerateEpisodeVideos(episode.id, { jimengModel: model });
+      started.push({ episodeId: episode.id, code: episode.code });
+    } catch (error) {
+      failures.push({ episodeId: episode.id, code: episode.code,
+        error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  if (!started.length) {
+    throw new PipelineApiError("DRAMA_VIDEO_REGENERATION_FAILED",
+      failures.map((item) => `${item.code}：${item.error}`).join("；") || "没有剧集启动成功");
+  }
+  recordAutomationEvent({ episodeId: started[0].episodeId, runId: rowForEpisode(started[0].episodeId)?.run_id ?? "drama-batch",
+    targetId: started[0].episodeId, kind: "recovery", detail: { action: "drama-video-model-regeneration", dramaId,
+      model, started, failures, requireSpeechAlignment: true, budget: "new-video-generation" } });
+  return {
+    dramaId, model, started: started.length,
+    episodes: episodes.map((episode) => ({
+      episodeId: episode.id, code: episode.code,
+      ok: started.some((item) => item.episodeId === episode.id),
+      error: failures.find((item) => item.episodeId === episode.id)?.error,
+    })),
+  };
 }
 
 /** Migrate only a proved pre-submit stale-QC failure of the current director decision.

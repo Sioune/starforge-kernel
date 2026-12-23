@@ -19,7 +19,7 @@ const { createAssetItem } = await import("../assets/asset-items.ts");
 const { recordAssetCoverageBasis } = await import("../assets/asset-coverage-basis.ts");
 const { hasVisibleCharacterMention } = await import("../assets/character-mentions.ts");
 const { setSceneRelation } = await import("../shots/scene-continuity.ts");
-const { getEpisodePipeline, getPipelineExecutionSnapshot, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, submittedJimengJobWithoutVideo, tickEpisodePipelines } = await import("./episode-pipeline.ts");
+const { getEpisodePipeline, getPipelineExecutionSnapshot, isAutoRepairableKeyframeFailure, keyframeAssetCoverageIssue, keyframeConsecutiveHardFailures, keyframeGenerationInputStale, keyframeInputSignature, keyframeQcTimeoutForRetry, pauseEpisodePipeline, regenerateDramaVideos, resolveDirectorAdvice, resumeEpisodePipeline, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, submittedJimengJobWithoutVideo, tickEpisodePipelines } = await import("./episode-pipeline.ts");
 
 afterEach(async () => {
   // Media work now yields to other lanes. Never close the shared fixture database

@@ -205,7 +205,7 @@ import type { Capability, ProviderProfile } from "./providers/types.ts";
 import {
   cancelEpisodePipeline, getEpisodePipeline, getPipelineExecutionSnapshot, pauseEpisodePipeline, selectManualPipelineVideo, handBackManualIntervention,
   episodePlanningRunId, recordEpisodePlanningCompletion,
-  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, regenerateEpisodeVideos, resetEpisodePipeline, resolveDirectorAdvice, resolveDirectorWarnings, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, activeVideoRegenerationForShot,
+  keyframeInputSignature, manualKeyframeContinuationContext, previewEpisodePipelineResume, regenerateEpisodeVideos, regenerateDramaVideos, resetEpisodePipeline, resolveDirectorAdvice, resolveDirectorWarnings, resumeEpisodePipeline, resumeEpisodeShotPipelineWithQuiescence, retrySkippedKeyframe, startAssemblyAutomation, startEpisodePipeline, activeVideoRegenerationForShot,
   type EpisodePipelineConfig,
   type EpisodePipelineResumeOptions,
 } from "./pipeline/episode-pipeline.ts";
@@ -1322,6 +1322,21 @@ api.post("/episodes/:id/pipeline/regenerate-videos", async (c) => {
     const coded = error as Error & { code?: string };
     return fail(c as never, coded.code === "PIPELINE_NOT_FOUND" ? 404 : 409,
       coded.code ?? "VIDEO_REGENERATION_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/dramas/:id/pipeline/regenerate-videos", async (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧项目不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { jimengModel?: unknown };
+  try {
+    return c.json({ ok: true, result: regenerateDramaVideos(drama.id, {
+      jimengModel: typeof body.jimengModel === "string" ? body.jimengModel : undefined,
+    }) }, 202);
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code === "DRAMA_NOT_FOUND" ? 404 : 409,
+      coded.code ?? "DRAMA_VIDEO_REGENERATION_FAILED", coded.message || String(error));
   }
 });
 

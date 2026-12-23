@@ -388,6 +388,9 @@ export function DramaView({ dramaId }: { dramaId: string }) {
   const [dramaAction, setDramaAction] = useState<"reset" | "delete" | null>(null);
   const [dramaActionError, setDramaActionError] = useState("");
   const [dramaActionNote, setDramaActionNote] = useState("");
+  const [allVideosAction, setAllVideosAction] = useState(false);
+  const [allVideosError, setAllVideosError] = useState("");
+  const [allVideosNote, setAllVideosNote] = useState("");
   const [showImport, setShowImport] = useState(false);
 
   useEffect(() => {
@@ -402,6 +405,35 @@ export function DramaView({ dramaId }: { dramaId: string }) {
     try { await api.createEpisode(dramaId, title.trim()); setTitle(""); reload(); }
     catch (e) { setLocalError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
+  };
+
+  const regenerateAllVideos = async () => {
+    const drama = data?.drama;
+    if (!drama || !data) return;
+    setAllVideosAction(true);
+    setAllVideosError("");
+    setAllVideosNote("");
+    try {
+      const accepted = await requestConfirmation({
+        title: `用 Seedance 2.6 Flash 重做《${drama.title}》全集？`,
+        message: `将保留每集全部关键帧、参考图、现有视频提示词和旧成片，逐集重新生成 ${data.episodes.length} 集的所有分镜视频并重新总装。`
+          + "每集重新总装后会强制按声音时间校准（包括原本带人工字幕时间轴的集），校准完成后再烧录字幕成片。"
+          + "此操作会产生模型积分消耗；只要有一集正在运行、还有视频任务在途或缺少优选关键帧，就不会启动任何一集。是否继续？",
+        confirmLabel: "确认重做全集",
+      });
+      if (!accepted) return;
+      const response = await api.regenerateDramaVideos(drama.id, "Seedance 2.6 Flash");
+      const failed = response.result.episodes.filter((episode) => !episode.ok);
+      setAllVideosNote(`已用 ${response.result.model} 启动全集重做：${response.result.started}/${data.episodes.length} 集。`
+        + "每集都会在重新总装后走按声音时间校准；旧视频保留为候选。"
+        + (failed.length ? ` 未启动：${failed.map((episode) => `${episode.code}（${episode.error || "未知原因"}）`).join("；")}` : ""));
+      reload();
+      window.dispatchEvent(new CustomEvent("starforge:episode-list-changed", { detail: { dramaId: drama.id, operation: "regenerate-videos" } }));
+    } catch (e) {
+      setAllVideosError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAllVideosAction(false);
+    }
   };
 
   const refreshEpisodeLists = (episodeId: string, operation: "reset" | "delete") => {
@@ -590,6 +622,28 @@ export function DramaView({ dramaId }: { dramaId: string }) {
       </div>
 
       {showImport && <EpisodeImportPanel dramaId={dramaId} onDone={reload} />}
+
+      {data?.drama && (
+        <section className="card">
+          <div className="between" style={{ marginBottom: 8 }}>
+            <div>
+              <span className="drama-management-kicker">FULL SERIES · SEEDANCE 2.6 FLASH</span>
+              <h2 style={{ margin: "4px 0 0" }}>重做全集视频</h2>
+            </div>
+            <button className="ghost" disabled={allVideosAction || data.episodes.length === 0}
+              title="每一集都保留关键帧和参考图，逐步重做视频、重新总装；完成后必须按声音时间校准字幕"
+              onClick={() => void regenerateAllVideos()}>
+              {allVideosAction ? "正在启动全集重做…" : "用 Seedance 2.6 Flash 重做全集"}
+            </button>
+          </div>
+          <p className="hint">
+            一次为《{data.drama.title}》全部 {data.episodes.length} 集安排整集视频重做。每集完成后都会强制走“按声音时间校准”，
+            包括原本带人工字幕时间轴的集；校准后的字幕会重新烧录到新成片。运行中、在途视频或缺少优选关键帧时，整批不会启动。
+          </p>
+          {allVideosNote && <p className="episode-management-note">{allVideosNote}</p>}
+          <ErrorLine text={allVideosError} />
+        </section>
+      )}
 
       {data?.drama && (
         <section className="card drama-management-card">

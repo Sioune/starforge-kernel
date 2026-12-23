@@ -1175,6 +1175,10 @@ export const api = {
   }) => call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/reset`, body),
   regenerateEpisodeVideos: (id: string, jimengModel: EpisodePipeline["config"]["jimengModel"]) =>
     call<{ pipeline: EpisodePipeline }>("POST", `/api/episodes/${id}/pipeline/regenerate-videos`, { jimengModel }),
+  regenerateDramaVideos: (id: string, jimengModel: EpisodePipeline["config"]["jimengModel"] = "Seedance 2.6 Flash") =>
+    call<{ result: { dramaId: string; model: string; started: number;
+      episodes: Array<{ episodeId: string; code: string; ok: boolean; error?: string }> } }>(
+      "POST", `/api/dramas/${id}/pipeline/regenerate-videos`, { jimengModel }),
   updateEpisode: (id: string, patch: { title?: string; code?: string; ord?: number; synopsis?: string; sourceScript?: string }) =>
     call<{ episode: Episode }>("PATCH", `/api/episodes/${id}`, patch),
   episodeManagementImpact: (id: string) =>
