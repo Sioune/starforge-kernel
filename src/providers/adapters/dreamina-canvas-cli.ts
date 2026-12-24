@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { captureObservedProcess } from "../../runtime/process-watchdog.ts";
@@ -468,30 +468,62 @@ async function poll(ctx: AdapterContext, taskId: string): Promise<AdapterResult<
     ? join(ctx.dataDir, "dreamina-cli", `${jobId}-${resource.resourceId}.mp4`)
     : assetPath(ctx.dataDir, jobId, ".mp4");
   await mkdir(dirname(outputPath), { recursive: true });
-  let existing = 0;
-  try { existing = (await stat(outputPath)).size; } catch { /* not downloaded yet */ }
-  if (!existing) {
-    const download = await cli(ctx, ["resource", "download", resource.resourceId,
-      "--project-id", projectId, "--output", outputPath], 300_000);
-    if (download.run.exitCode !== 0) {
-      const error = cliFailure(download.parsed, download.run.stderr,
-        `${cliTransport(download.run)}：即梦 CLI 视频下载失败`, "DREAMINA_CLI_DOWNLOAD_FAILED");
-      if (download.run.timedOut || download.run.exitCode === 20) error.retryable = true;
-      return { ok: false, error };
-    }
-  }
-  let bytes: Uint8Array;
-  try { bytes = await readFile(outputPath); }
-  catch (error) { return { ok: false, error: { code: "DREAMINA_CLI_OUTPUT_MISSING",
-    message: `即梦 CLI 下载后找不到本地视频：${String(error)}`, retryable: true } }; }
-  if (bytes.byteLength === 0) return { ok: false, error: { code: "DREAMINA_CLI_OUTPUT_EMPTY",
-    message: "即梦 CLI 下载的视频文件为空", retryable: true } };
+  // `resource download` occasionally fails while copying a successfully
+  // generated resource body to disk. The remote output is already paid for, so
+  // retry only the download of the same resourceId (never the video model).
+  // Also validate any pre-existing file: a partial from an earlier attempt
+  // must be removed and downloaded again rather than treated as complete.
+  let bytes: Uint8Array | undefined;
   let probed: { durationMs?: number; width?: number; height?: number } = {};
-  try {
-    probed = await withMediaWork("video-download-probe", jobId, outputPath,
-      progress => { progress("核验即梦 CLI 原文件尺寸时长"); return probeVideo(outputPath, ctx.signal); });
-  } catch { /* report missing metadata below */ }
-  if (!probed.width || !probed.height || !probed.durationMs)
+  const downloadAttempts = 3;
+  for (let attempt = 1; attempt <= downloadAttempts; attempt += 1) {
+    let existing = 0;
+    try { existing = (await stat(outputPath)).size; } catch { /* not downloaded yet */ }
+    if (!existing) {
+      const download = await cli(ctx, ["resource", "download", resource.resourceId,
+        "--project-id", projectId, "--output", outputPath], 300_000);
+      if (download.run.exitCode !== 0) {
+        await rm(outputPath, { force: true }).catch(() => {});
+        const error = cliFailure(download.parsed, download.run.stderr,
+          `${cliTransport(download.run)}：即梦 CLI 视频下载失败`, "DREAMINA_CLI_DOWNLOAD_FAILED");
+        if (attempt < downloadAttempts) {
+          ctx.log("即梦 CLI 视频下载失败，按同一 resourceId 重新下载", { resourceId: resource.resourceId, attempt,
+            error: error.message.slice(0, 240) });
+          await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+          continue;
+        }
+        if (download.run.timedOut || download.run.exitCode === 20 || download.run.exitCode === 1) error.retryable = true;
+        return { ok: false, error };
+      }
+    }
+    try { bytes = await readFile(outputPath); }
+    catch (error) {
+      await rm(outputPath, { force: true }).catch(() => {});
+      if (attempt < downloadAttempts) continue;
+      return { ok: false, error: { code: "DREAMINA_CLI_OUTPUT_MISSING",
+        message: `即梦 CLI 下载后找不到本地视频：${String(error)}`, retryable: true } };
+    }
+    if (bytes.byteLength === 0) {
+      await rm(outputPath, { force: true }).catch(() => {});
+      if (attempt < downloadAttempts) continue;
+      return { ok: false, error: { code: "DREAMINA_CLI_OUTPUT_EMPTY",
+        message: "即梦 CLI 下载的视频文件为空", retryable: true } };
+    }
+    probed = {};
+    try {
+      probed = await withMediaWork("video-download-probe", jobId, outputPath,
+        progress => { progress("核验即梦 CLI 原文件尺寸时长"); return probeVideo(outputPath, ctx.signal); });
+    } catch { /* report missing metadata below */ }
+    if (probed.width && probed.height && probed.durationMs) break;
+    await rm(outputPath, { force: true }).catch(() => {});
+    if (attempt < downloadAttempts) {
+      ctx.log("即梦 CLI 下载文件尚未完整，按同一 resourceId 重新下载", { resourceId: resource.resourceId, attempt });
+      continue;
+    }
+    return { ok: false, error: { code: "DREAMINA_CLI_VIDEO_METADATA_FAILED",
+      message: "即梦 CLI 原视频无法读取有效尺寸/时长，保留原任务待恢复，不重新提交", retryable: true } };
+  }
+  if (!bytes || !probed.width || !probed.height || !probed.durationMs)
     return { ok: false, error: { code: "DREAMINA_CLI_VIDEO_METADATA_FAILED",
       message: "即梦 CLI 原视频无法读取有效尺寸/时长，保留原任务待恢复，不重新提交", retryable: true } };
   ctx.log("即梦 CLI 视频已下载回项目", { path: outputPath, bytes: bytes.byteLength, ...probed });
