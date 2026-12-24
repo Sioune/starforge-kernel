@@ -425,9 +425,25 @@ function resourceFailure(resources: { state?: unknown; message?: unknown }[]): s
 async function poll(ctx: AdapterContext, taskId: string): Promise<AdapterResult<{ done: boolean; progress?: number; output?: SyncOutput; raw?: unknown }>> {
   const projectId = cfg(ctx.profile, "projectId");
   if (!projectId) return { ok: false, error: { code: "DREAMINA_CLI_PROJECT_MISSING", message: "即梦 CLI 组合缺少 config.projectId", retryable: false } };
-  const result = await cli(ctx, ["operation", "wait", taskId, "--project-id", projectId, "--timeout", "0"], 60_000);
-  const parsed = result.parsed;
-  const data = parsed?.data as { state?: unknown; resources?: { resourceId?: unknown; state?: unknown; message?: unknown; creditsAmount?: unknown }[] } | undefined;
+  type OperationData = { state?: unknown; resources?: { resourceId?: unknown; state?: unknown; message?: unknown; creditsAmount?: unknown }[] };
+  const queryOperation = () => cli(ctx, ["operation", "wait", taskId, "--project-id", projectId, "--timeout", "0"], 45_000);
+  let result = await queryOperation();
+  let parsed = result.parsed;
+  let data = parsed?.data as OperationData | undefined;
+  for (let attempt = 2; attempt <= 3 && !data; attempt += 1) {
+    const errorCode = Number((parsed?.error as { code?: unknown } | undefined)?.code);
+    if (result.run.exitCode === 20 || errorCode === 40011 || result.run.aborted) break;
+    // A structured non-timeout answer is authoritative (including a real
+    // operation failure). Only retry an empty/timed-out local status query:
+    // it says nothing about the already accepted paid remote generation.
+    if (!result.run.timedOut && result.run.exitCode !== null && parsed) break;
+    ctx.log("即梦 CLI 状态查询失败，保留原任务并重试查询", { taskId, attempt: attempt - 1,
+      exitCode: result.run.exitCode, timedOut: result.run.timedOut === true });
+    await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+    result = await queryOperation();
+    parsed = result.parsed;
+    data = parsed?.data as OperationData | undefined;
+  }
   const state = String(data?.state ?? "").toLowerCase();
   const resources = Array.isArray(data?.resources) ? data.resources : [];
   const resourceError = resourceFailure(resources);
@@ -449,8 +465,18 @@ async function poll(ctx: AdapterContext, taskId: string): Promise<AdapterResult<
     return { ok: true, output: { done: false, progress: /(run|process)/u.test(state) ? 0.65 : 0.45, raw: parsed } };
   }
   if (!data) {
+    const transient = !result.run.aborted
+      && (result.run.timedOut || result.run.exitCode === null || !parsed);
+    if (transient) {
+      // Never turn a local status-query timeout into a terminal failure for a
+      // remote task that may still succeed. Keep polling the same submitId.
+      ctx.log("即梦 CLI 状态查询暂不可用，保留原任务继续轮询", { taskId,
+        exitCode: result.run.exitCode, timedOut: result.run.timedOut === true });
+      return { ok: true, output: { done: false, progress: 0.45 } };
+    }
     return { ok: false, error: cliFailure(parsed, result.run.stderr,
-      `${cliTransport(result.run)}：即梦 CLI 状态查询失败`, "DREAMINA_CLI_STATUS_FAILED") };
+      `${cliTransport(result.run)}：即梦 CLI 状态查询失败`, "DREAMINA_CLI_STATUS_FAILED"),
+    };
   }
   const successState = /(complete|success|done|finish|succeed)/u.test(state);
   const resource = resources.find(item => typeof item.resourceId === "string" && item.resourceId)
