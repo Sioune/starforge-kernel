@@ -7,12 +7,14 @@ import type { AutoReviewResult } from "../workflow/auto-review.ts";
 import { REVIEW_CONTRACT_VERSION } from "../workflow/review-rules.ts";
 import { structuredRepairContext } from "../workflow/review-repair.ts";
 import { imageAttemptLimitForDrama } from "./image-attempt-limit.ts";
+import { CONTINUOUS_REPAIR_ATTEMPT_LIMIT, continuousRepairEnabled } from "../shared/continuous-repair.ts";
 
 /** Original plus at most three regenerations; changed input never refills the allowance. */
 export const MAX_ASSET_GENERATIONS_PER_RUN = 4;
 export const ASSET_FINAL_ACCEPTANCE_POLICY = "asset-bounded-acceptance-v1";
 /** An original plus at most three regenerations; smaller explicitly set budgets still apply. */
 export function assetImageAttemptLimit(dramaId: string | null | undefined): number {
+  if (continuousRepairEnabled()) return CONTINUOUS_REPAIR_ATTEMPT_LIMIT;
   return Math.min(MAX_ASSET_GENERATIONS_PER_RUN, imageAttemptLimitForDrama(dramaId));
 }
 export function assetGenerationJobs(itemId: string, pipelineId: string, runId: string) {

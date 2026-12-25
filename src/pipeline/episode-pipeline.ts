@@ -115,6 +115,7 @@ import type { ManualShotHold } from "./manual-shot-hold.ts";
 import { observePipelineExecution, observeRecoverySuccess } from "./execution-metrics.ts";
 import { reconcileDeliveredPipelineBatch, reconcileDeliveredShotCheckpoints } from "./delivery-checkpoint-closure.ts";
 import { AUTOMATION_MODE_DEFAULTS, isLocalTextAdapter, keyframeReviewProfileIdForMode, modeAllowsAdapter, resolveAutomationMode, type AutomationMode } from "../shared/automation-mode.ts";
+import { continuousRepairEnabled } from "../shared/continuous-repair.ts";
 import {
   generateAssemblySubtitles,
   alignAssemblySubtitles,
@@ -2320,7 +2321,7 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
       updatePipeline(row, { activeJobId: null, error: null, state: { ...state,
         keyframeBlocks: nextBlocks, retryAttempts, keyframeRemediationJob: undefined,
         keyframeHardFailure: undefined },
-        message: `${shot.code} 已核验为候选执行偏差；保留原有效四格与正式资产，按质检反馈生成本轮第 ${keyframeImageAttempts(round) + 1}/${keyframeImageLimit(round)} 张，仍须独立质检` });
+         message: `${shot.code} 已核验为候选执行偏差；保留原有效四格与正式资产，按质检反馈生成本轮第 ${keyframeImageAttempts(round) + 1}${continuousRepairEnabled() ? "" : `/${keyframeImageLimit(round)}`} 张，仍须独立质检` });
       return true;
     }
   }
@@ -2556,7 +2557,7 @@ function tickKeyframeStrategyRemediation(row: PipelineRow, config: EpisodePipeli
   }
 
   const replanBudgetLeft = (block: { shotId: string }) =>
-    (attempts[block.shotId]?.attempts ?? 0) < KEYFRAME_TEXT_REPLAN_LIMIT;
+    continuousRepairEnabled() || (attempts[block.shotId]?.attempts ?? 0) < KEYFRAME_TEXT_REPLAN_LIMIT;
   const target = Object.values(blocks).find((block) =>
     !["资产覆盖", "场景承接"].includes(block.category)
     && replanBudgetLeft(block)
@@ -5015,6 +5016,7 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
   const repairs = { ...(state.videoPromptRepairs ?? {}) };
   const sourceOf = (shot: Shot) => videoSourceSignature(shot, config.jimengModel ?? "");
   const exhausted = (shot: Shot) => {
+    if (continuousRepairEnabled()) return false;
     const record = repairs[shot.id];
     return record?.sourceSignature === sourceOf(shot) && record.attempts > MAX_VIDEO_PROMPT_REWRITES && !videoPromptReadiness(shot).ready;
   };
@@ -6641,13 +6643,13 @@ async function tickRenderMaster(row: PipelineRow): Promise<void> {
   }
   if (render.status === "failed") {
     const attempts = state.renderAttempts?.["render-master"] ?? 0;
-    if (attempts >= MAX_TARGET_RETRIES) throw new PipelineApiError("RENDER_RETRY_EXHAUSTED",
+    if (attempts >= MAX_TARGET_RETRIES && !continuousRepairEnabled()) throw new PipelineApiError("RENDER_RETRY_EXHAUSTED",
       `无字幕母版已实际重新渲染 ${attempts} 次仍失败，保留失败记录：${render.error?.message ?? "渲染失败"}`);
     const queued = await queueAssemblyRender(state.assemblyId);
     if (!queued.ok) throw new PipelineApiError("ASSEMBLY_RENDER_BLOCKED", queued.error);
     updatePipeline(row, { state: { ...state, masterRenderId: queued.render.id,
       renderAttempts: { ...state.renderAttempts, "render-master": attempts + 1 } },
-      message: `无字幕母版已重新排队 ${attempts + 1}/${MAX_TARGET_RETRIES}：${queued.render.id}；不再轮询原失败任务` });
+      message: `无字幕母版已重新排队 ${attempts + 1}${continuousRepairEnabled() ? "" : `/${MAX_TARGET_RETRIES}`}：${queued.render.id}；不再轮询原失败任务` });
     return;
   }
   if (render.status === "queued" || render.status === "running") {
@@ -6757,7 +6759,8 @@ function reconcileSubtitleRetryAttention(): void {
     let version: string | undefined;
     try { version = assemblySubtitleRenderInputVersion(state.assemblyId); }
     catch { continue; } // A missing/invalid packaging dependency is not a repaired input.
-    if (!version || version === prior.inputVersion || (prior.attemptsByInput[version] ?? 0) >= MAX_TARGET_RETRIES) continue;
+    if (!version || version === prior.inputVersion
+      || (!continuousRepairEnabled() && (prior.attemptsByInput[version] ?? 0) >= MAX_TARGET_RETRIES)) continue;
     updatePipeline(row, { status: "running", finishedAt: null,
       message: "检测到字幕/母版或包装输入已实际修正，接回原渲染检查点；保留各版本失败次数，不重新生成分镜" });
   }
@@ -6795,7 +6798,7 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
     // Persist even on exhaustion so a later actual repair can be distinguished
     // from saving the same draft or merely restarting this process.
     const attempts = state.renderAttempts?.["render-subtitles"] ?? 0;
-    if (attempts >= MAX_TARGET_RETRIES) {
+    if (attempts >= MAX_TARGET_RETRIES && !continuousRepairEnabled()) {
       updatePipeline(row, { state });
       throw new PipelineApiError("RENDER_RETRY_EXHAUSTED",
         `字幕成片已实际重试 ${attempts} 次仍失败，保留字幕与失败原因：${track.error?.message ?? "渲染失败"}`);
@@ -6808,7 +6811,7 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
     updatePipeline(row, { state: { ...state, renderAttempts: { ...state.renderAttempts,
       "render-subtitles": nextAttempts }, subtitleRenderRetries: { inputVersion,
         attemptsByInput: { ...state.subtitleRenderRetries!.attemptsByInput, [inputVersion]: nextAttempts } } },
-      message: `字幕成片已进入渲染队列：${track.id}${retrying ? `（重试 ${attempts + 1}/${MAX_TARGET_RETRIES}）` : ""}` });
+      message: `字幕成片已进入渲染队列：${track.id}${retrying ? `（重试 ${attempts + 1}${continuousRepairEnabled() ? "" : `/${MAX_TARGET_RETRIES}`}）` : ""}` });
     return;
   }
   if (track.status === "queued" || track.status === "running") {
@@ -9178,7 +9181,7 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
       // Invalid serialized discovery reports have their own finite three-rewrite budget.
       // Do not truncate it with the unrelated service-outage counter.
       const boundedOutputRepair=code==="ASSET_DISCOVERY_INVALID" && Boolean(state.assetDiscovery?.outputRepair);
-      const assetTechnicalExhausted=latest.stage==="prepare-assets" && issue.attempts.technical>=3 && !boundedOutputRepair;
+      const assetTechnicalExhausted=latest.stage==="prepare-assets" && issue.attempts.technical>=3 && !boundedOutputRepair && !continuousRepairEnabled();
       if(assetTechnicalExhausted){issue.status="needs_decision";issue.nextCheckAt=undefined;}
       updatePipeline(latest, { status: state.independentAssetPreparation || assetTechnicalExhausted?"attention":"running",
         state: { ...state, activeRecoveryKey: issueKey, recoveryIssues: { ...state.recoveryIssues, [issueKey]: issue } },
@@ -9229,9 +9232,11 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
 
     const contentRetry = ["ASSET_BRIEF_REVIEW_FAILED", "ASSET_IMAGE_REVIEW_FAILED", "KEYFRAME_IMAGE_REVIEW_FAILED",
       "CODEX_PROMPT_INVALID", "ASSET_BRIEF_INVALID", "PROMPT_INVALID"].includes(code);
-    const contentRetryLimit = code === "ASSET_IMAGE_REVIEW_FAILED"
-      ? Math.max(0, assetImageAttemptLimit(targetId ? getAssetItem(targetId)?.dramaId : undefined) - 1)
-      : MAX_TARGET_RETRIES;
+    const contentRetryLimit = continuousRepairEnabled()
+      ? Number.MAX_SAFE_INTEGER
+      : code === "ASSET_IMAGE_REVIEW_FAILED"
+        ? Math.max(0, assetImageAttemptLimit(targetId ? getAssetItem(targetId)?.dramaId : undefined) - 1)
+        : MAX_TARGET_RETRIES;
     // Clearing an unknown failed image/video job would authorize another paid submission.
     // Only an explicit bounded content repair may create a new generation attempt.
     if (targetId && contentRetry && nextAttempts <= contentRetryLimit) {
@@ -9271,7 +9276,7 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
       return { did: true, pipelineId: latest.id, detail: `asset preparation blocked: ${code}` };
     }
     const stageAttempts = (state.stageRetryAttempts?.[latest.stage] ?? 0) + 1;
-    if (!targetId && contentRetry && stageAttempts <= MAX_TARGET_RETRIES) {
+    if (!targetId && contentRetry && (continuousRepairEnabled() || stageAttempts <= MAX_TARGET_RETRIES)) {
       const nextState = {
         ...state,
         stageRetryAttempts: {
@@ -9283,10 +9288,10 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
         status: "running",
         state: nextState,
         activeJobId: null,
-        message: `${STAGE_LABELS[latest.stage]}失败，正在进行第 ${stageAttempts}/${MAX_TARGET_RETRIES} 次重试：${message}`,
+        message: `${STAGE_LABELS[latest.stage]}失败，正在进行第 ${stageAttempts}${continuousRepairEnabled() ? "" : `/${MAX_TARGET_RETRIES}`} 次重试：${message}`,
         error: null,
       });
-      return { did: true, pipelineId: latest.id, detail: `stage retry ${stageAttempts}/${MAX_TARGET_RETRIES}: ${code}` };
+      return { did: true, pipelineId: latest.id, detail: `stage retry ${stageAttempts}${continuousRepairEnabled() ? "" : `/${MAX_TARGET_RETRIES}`}: ${code}` };
     }
 
     updatePipeline(latest, {

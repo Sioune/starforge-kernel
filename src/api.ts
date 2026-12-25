@@ -634,6 +634,7 @@ api.get("/health", (c) => c.json({
     backgroundAutomationEnabled: isBackgroundAutomationEnabled(),
     distributionAutomationEnabled: isDistributionAutomationEnabled(),
     jimengAutoTakeoverEnabled: isJimengAutoTakeoverEnabled(),
+    pipelineContinuousRepairEnabled: process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR === "1",
   },
   systemTools,
 }));

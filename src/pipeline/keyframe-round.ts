@@ -1,5 +1,6 @@
 /** Paid image attempts and text planning attempts have separate ledgers. */
 import { DEFAULT_AUTOMATIC_IMAGE_LIMIT, parseAutomaticImageLimit } from "../shared/automatic-image-limit.ts";
+import { CONTINUOUS_REPAIR_ATTEMPT_LIMIT, continuousRepairEnabled } from "../shared/continuous-repair.ts";
 export const KEYFRAME_ROUND_IMAGES = DEFAULT_AUTOMATIC_IMAGE_LIMIT;
 export const KEYFRAME_ROUND_REPLANS = 4;
 export type KeyframeRound = {
@@ -30,6 +31,7 @@ export function canRetryKeyframeExecution(round: KeyframeRound | undefined, sign
     && audit.invariants.length === 3 && audit.invariants.every(item => item.status === "preserved"));
 }
 export function keyframeImageLimit(round: KeyframeRound): number {
+  if (continuousRepairEnabled()) return CONTINUOUS_REPAIR_ATTEMPT_LIMIT;
   return parseAutomaticImageLimit(round.imageLimit) ?? KEYFRAME_ROUND_IMAGES;
 }
 export function newKeyframeRound(id: string, at: string, replans: number, imageLimit = KEYFRAME_ROUND_IMAGES): KeyframeRound {
