@@ -328,7 +328,11 @@ export async function ensureSpeechAlignment(assemblyId:string,renderId:string) {
   const deadline=Date.now()+960000;
   while(Date.now()<deadline) {
     const row=get<AlignmentRow>("SELECT * FROM assembly_subtitle_alignments WHERE id=?",queued.id)!;
-    if(["succeeded","partial","failed"].includes(row.status))return;
+    if(row.status==="succeeded")return;
+    if(row.status==="partial"||row.status==="failed") {
+      const error=fromJson<{code?:string;message?:string}|null>(row.error_json,null);
+      throw new Error(`SPEECH_ALIGNMENT_NOT_CERTIFIED：按声音时间校准未全部通过（${row.status}），不会烧录正式字幕成片。${error?.message ?? ""}`);
+    }
     if(row.status==="superseded")throw new Error("校准期间字幕或剪辑已修改，请按当前配置重新导出");
     if(row.status==="queued")await execute(row);
     else await new Promise(resolve=>setTimeout(resolve,500));

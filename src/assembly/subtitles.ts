@@ -654,7 +654,7 @@ function publicTrack(row: SubtitleRow, assembly?: AssemblyRow) {
     outputRole: assemblyDeliveryMode(row.assembly_id) !== "upscale" || uploadedBody ? "final" as const
       : row.source_input_version === featureInputVersion ? "feature" as const : "final" as const,
     sourceRenderId: row.source_render_id,
-    alignmentMode: row.alignment_mode === "speech-aligned" && ["succeeded","partial"].includes(alignment?.status ?? "") ? "speech-aligned" : "structured",
+    alignmentMode: row.alignment_mode === "speech-aligned" && alignment?.status === "succeeded" ? "speech-aligned" : "structured",
     alignment,
     status: row.status,
     progress: row.progress,
@@ -1009,6 +1009,10 @@ async function burnSubtitleTrack(row: SubtitleRow, featureExport?: { progress: (
   if (!assembly) throw new Error("总装不存在");
   const uploadedBody = !featureExport && acceptedUpscaleUpload(assembly.id);
   if (uploadedBody) { await packageUploadedBody(row,assembly,uploadedBody); return; }
+  const speechAlignment = speechAlignmentStatus(assembly.id);
+  if (speechAlignment && speechAlignment.status !== "succeeded" && !hasSavedManualSubtitleTiming(assembly.id)) {
+    throw new Error(`SPEECH_ALIGNMENT_NOT_CERTIFIED：按声音时间校准未全部通过（${speechAlignment.status}），已停止烧录，请重新校准或人工确认；“人工时间轴”或已人工保存的时间轴仍可导出`);
+  }
   const currentEdlHash = edlHash(assembly.edl_json);
   if (row.source_edl_hash !== currentEdlHash) throw new Error("字幕入队后总装剪辑发生变化，已停止烧录；请重新生成字幕底稿");
   const source = row.source_render_id

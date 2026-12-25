@@ -222,17 +222,20 @@ longRunningServer.setTimeout(30 * 60 * 1000);
 const tickMs = Number(process.env.KERNEL_TICK_MS ?? 2000);
 
 // 后台推进按工作区逐个执行：每个用户有独立 SQLite，tick 必须在自己的工作区里跑。
+// Only the same (workspace, tick kind) is exclusive. A slow subtitle render tick
+// must not stop the pipeline/alignment/recovery ticks for the same workspace.
 const workspaceInFlight = new Set<string>();
 async function tickEveryWorkspace(label: string, work: () => Promise<unknown> | unknown): Promise<{ did: boolean }> {
   let did = false;
   for (const workspace of activeWorkspaces()) {
-    if (workspaceInFlight.has(workspace.key)) continue;
-    workspaceInFlight.add(workspace.key);
+    const inFlightKey = `${workspace.key}\u0000${label}`;
+    if (workspaceInFlight.has(inFlightKey)) continue;
+    workspaceInFlight.add(inFlightKey);
     try {
       const result = await runInWorkspace(workspace, async () => work());
       if ((result as { did?: unknown } | undefined)?.did) did = true;
     } catch (error) { console.error(`[多工作区] ${label} 出错`, workspace.key || "default", error); }
-    finally { workspaceInFlight.delete(workspace.key); }
+    finally { workspaceInFlight.delete(inFlightKey); }
   }
   return { did };
 }

@@ -3,11 +3,35 @@ import type { RecoveryIssue } from "./recovery-policy.ts";
 import {isTransientTechnicalFailure} from "./recovery-policy.ts";
 import {shortMessage} from "./checkpoint-messages.ts";
 
+// Recovery polling can observe the same successful handoff on every 2s tick.
+// Keep the first recovery receipt only; it is evidence for a transition, not a
+// heartbeat. (In production three episodes emitted 432k identical events.)
+const recentRecoveryEvents = new Map<string, number>();
+const RECOVERY_EVENT_DEDUPE_MS = 30_000;
+
 export function recordAutomationEvent(input: { episodeId: string; runId: string; targetId?: string;
   kind: "progress" | "recovery" | "manual-pause" | "manual-resume" | "manual-cancel" | "manual-start";
   detail: Record<string, unknown> }): void {
+  const detail = toJson(input.detail);
+  if (input.kind === "recovery") {
+    const now = Date.now();
+    const dedupeKey = [input.episodeId, input.runId, input.targetId ?? "", detail].join("\0");
+    const previous = recentRecoveryEvents.get(dedupeKey);
+    if (previous !== undefined && now - previous < RECOVERY_EVENT_DEDUPE_MS) return;
+    recentRecoveryEvents.set(dedupeKey, now);
+    if (recentRecoveryEvents.size > 10_000) {
+      for (const [key, at] of recentRecoveryEvents) {
+        if (now - at >= RECOVERY_EVENT_DEDUPE_MS) recentRecoveryEvents.delete(key);
+        if (recentRecoveryEvents.size <= 5_000) break;
+      }
+    }
+  }
   run("INSERT INTO automation_runtime_events(episode_id,run_id,target_id,kind,detail_json,created_at) VALUES (?,?,?,?,?,?)",
-    input.episodeId, input.runId, input.targetId ?? null, input.kind, toJson(input.detail), new Date().toISOString());
+    input.episodeId, input.runId, input.targetId ?? null, input.kind, detail, new Date().toISOString());
+}
+
+export function clearRecoveryEventThrottleForTests(): void {
+  recentRecoveryEvents.clear();
 }
 
 /** Counters begin with this release, not estimates of historical intervention rates. */
