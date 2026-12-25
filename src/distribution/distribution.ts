@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { basename } from "node:path";
 import { assemblyFormalDeliveryReady, assemblyUpscaleInfo } from "../assembly/upscale.ts";
 import { assemblyDeliveryMode } from "../assembly/upscale-state.ts";
+import { getAssemblySubtitleTrack } from "../assembly/subtitles.ts";
 import { all, fromJson, get, newId, nowIso, run, toJson } from "../db.ts";
 import { distributionPoster, findBilibiliPosters, findKuaishouPoster } from "./posters.ts";
 import { canCancelDistributionTask, type DistributionTaskStatus } from "./status.ts";
@@ -10,6 +11,40 @@ export type { DistributionTaskStatus } from "./status.ts";
 
 export const DISTRIBUTION_PLATFORMS = ["kuaishou", "xiaohongshu", "douyin", "bilibili"] as const;
 export type DistributionPlatform = typeof DISTRIBUTION_PLATFORMS[number];
+
+/**
+ * Publishing must point at the exact final subtitle render that passed the
+ * latest pipeline delivery QC. This is deliberately stricter than the legacy
+ * "formal upscale ready" check, and can be enabled without breaking old tests
+ * and historical direct exports while production safeguards are rolled out.
+ */
+export function deliveryReceiptCurrent(assemblyId: string): boolean {
+  const pipeline = get<{ status: string; state_json: string }>(
+    `SELECT p.status,p.state_json FROM episode_pipelines p JOIN assemblies a ON a.episode_id=p.episode_id
+     WHERE a.id=? ORDER BY p.updated_at DESC,p.rowid DESC LIMIT 1`, assemblyId);
+  if (!pipeline || pipeline.status !== "completed") return false;
+  const state = fromJson<{
+    completionTarget?: string; assemblyId?: string; subtitleTrackId?: string; deliveryQc?: {
+      checkedAt?: string; masterReady?: boolean; subtitleReady?: boolean; subtitleStale?: boolean;
+    };
+  }>(pipeline.state_json, {});
+  if (state.completionTarget !== "subtitled-final" || state.assemblyId !== assemblyId
+    || !state.deliveryQc?.checkedAt || state.deliveryQc.masterReady !== true
+    || state.deliveryQc.subtitleReady !== true || state.deliveryQc.subtitleStale !== false) return false;
+  const track = getAssemblySubtitleTrack(assemblyId);
+  if (!track || track.id !== state.subtitleTrackId || track.status !== "succeeded"
+    || !track.files.video || track.stale || track.renderStale || track.outputRole === "feature") return false;
+  // The live track computes stale/renderStale from the current EDL, subtitle
+  // input version and packaging inputs; those are the authoritative freshness
+  // fences. Do not use updated_at as a proxy: a harmless metadata write after
+  // delivery used to turn a valid finished film into a false negative.
+  return true;
+}
+
+export function distributionDeliveryReady(assemblyId: string): boolean {
+  if (!assemblyFormalDeliveryReady(assemblyId)) return false;
+  return process.env.KERNEL_DELIVERY_RECEIPT_REQUIRED !== "1" || deliveryReceiptCurrent(assemblyId);
+}
 
 export type DistributionTaskAction =
   | "prepare-assisted"
@@ -201,6 +236,8 @@ function publicTask(row: TaskRow, reads?: TaskListReads) {
   if (row.assembly_id) {
     if (reads?.formal.has(row.assembly_id)) formalReady = reads.formal.get(row.assembly_id)!;
     else {
+      // Existing task history keeps the historical readiness flag; strict
+      // delivery-receipt enforcement applies to choosing/creating new work.
       formalReady = assemblyFormalDeliveryReady(row.assembly_id);
       reads?.formal.set(row.assembly_id, formalReady);
     }
@@ -379,7 +416,7 @@ export function listDistributionCandidates(dramaId: string, platform: Distributi
       ORDER BY e.ord DESC`,
     platform, dramaId,
   );
-  return rows.filter(row => assemblyFormalDeliveryReady(row.assembly_id)).map((row) => {
+  return rows.filter(row => distributionDeliveryReady(row.assembly_id)).map((row) => {
     const final=assemblyDeliveryMode(row.assembly_id)==="upscale" ? assemblyUpscaleInfo(row.assembly_id).final : null;
     const bilibiliCovers = platform === "bilibili" ? findBilibiliPosters(row.episode_code, row.episode_title) : null;
     const cover = bilibiliCovers?.fourByThree ?? findKuaishouPoster(row.episode_code, row.episode_title);
@@ -714,7 +751,7 @@ export function createDistributionTask(input: { dramaId: string; platform: Distr
   );
   if (!render) return { ok: false as const, error: "成片不存在" };
   const owner=get<{ assembly_id: string }>("SELECT assembly_id FROM assembly_renders WHERE id=?",input.renderId);
-  if (owner && !assemblyFormalDeliveryReady(owner.assembly_id)) return {ok:false as const,error:"待超分正片不能发行；请先上传 720P 超分结果并完成正式总装"};
+  if (owner && !distributionDeliveryReady(owner.assembly_id)) return {ok:false as const,error:"成片尚无最新的交付终检凭证，或仍待超分；请先完成当前流程的交付 QC 后再发行"};
   if (render.drama_id !== input.dramaId) return { ok: false as const, error: "不能跨项目创建发行任务" };
   if (render.status !== "succeeded" || !render.output_path || !existsSync(render.output_path)) {
     return { ok: false as const, error: "只能发行文件存在的已完成成片" };
