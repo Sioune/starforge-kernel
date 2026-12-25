@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import type { WorkerRequest } from "../providers/types.ts";
+import { CONTINUOUS_REPAIR_ATTEMPT_LIMIT, continuousRepairEnabled } from "../shared/continuous-repair.ts";
 
 export const MAX_ASSET_OUTPUT_REPAIRS = 3;
+const maxAssetOutputRepairs = () => continuousRepairEnabled() ? CONTINUOUS_REPAIR_ATTEMPT_LIMIT : MAX_ASSET_OUTPUT_REPAIRS;
 const ROLES = new Set(["runtime-asset-discovery", "mounted-asset-evidence-audit",
   "scene-asset-binding-audit", "formal-asset-correction-audit", "mounted-asset-reconciliation", "mounted-asset-reconciliation-audit",
   "prop-appearance", "prop-appearance-audit"]);
@@ -37,7 +39,7 @@ export function assetOutputBaseRequest(request: WorkerRequest): WorkerRequest | 
   if (!value || typeof value !== "object") return;
   const repair = value as AssetOutputRepair;
   if (repair.version !== 1 || !Number.isInteger(repair.attempt) || repair.attempt < 1
-    || repair.attempt > MAX_ASSET_OUTPUT_REPAIRS || !ROLES.has(repair.taskRole)
+    || repair.attempt > maxAssetOutputRepairs() || !ROLES.has(repair.taskRole)
     || request.options?.taskRole !== repair.taskRole
     || [repair.inputSignature, repair.sourceJobId, repair.baseRequestHash, repair.diagnostic, repair.rejectedText]
       .some(text => typeof text !== "string")
@@ -66,7 +68,7 @@ export function assetOutputDiagnostic(request: WorkerRequest, inputSignature: st
 export function assetOutputRepairRequest(request: WorkerRequest, diagnostic: AssetOutputRepair): WorkerRequest {
   const base = assetOutputBaseRequest(request);
   if (!base || hash(base) !== diagnostic.baseRequestHash || base.options?.taskRole !== diagnostic.taskRole
-    || !Number.isInteger(diagnostic.attempt) || diagnostic.attempt < 0 || diagnostic.attempt >= MAX_ASSET_OUTPUT_REPAIRS)
+    || !Number.isInteger(diagnostic.attempt) || diagnostic.attempt < 0 || diagnostic.attempt >= maxAssetOutputRepairs())
     throw new Error("资产报告修复次数耗尽或原请求已变化");
   const repair = { ...diagnostic, attempt: diagnostic.attempt + 1 };
   return { ...base, prompt: base.prompt + context(repair), options: { ...base.options, assetDiscoveryOutputRepair: repair } };

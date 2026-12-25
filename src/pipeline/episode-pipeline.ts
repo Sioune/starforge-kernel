@@ -3510,7 +3510,7 @@ function mountedInventoryRepairJobId(row: PipelineRow): string | undefined {
   // the search; no unrelated historical report or new model call is substituted.
   let candidate=execution;
   const visited=new Set<string>();
-  for(let depth=0;depth<=MAX_ASSET_OUTPUT_REPAIRS;depth++) {
+  for(let depth=0;depth<=(continuousRepairEnabled()?Number.MAX_SAFE_INTEGER:MAX_ASSET_OUTPUT_REPAIRS);depth++) {
     if(visited.has(candidate.job.id)) return;visited.add(candidate.job.id);
     const candidateOwner=candidate.request.options?.pipelineOwner as typeof owner;
     if(candidate.job.status!=="succeeded" || candidate.job.capability!=="text" || candidate.job.targetType!=="shot"
@@ -3864,7 +3864,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
     const message = error instanceof Error ? error.message : String(error);
     const diagnostic = assetOutputDiagnostic(execution.request, pending.input.inputSignature, execution.job.id,
       message, execution.job.output?.kind === "text" ? execution.job.output.text ?? "" : "");
-    if (diagnostic.attempt >= MAX_ASSET_OUTPUT_REPAIRS) {
+    if (!continuousRepairEnabled() && diagnostic.attempt >= MAX_ASSET_OUTPUT_REPAIRS) {
       updatePipeline(row, { state: { ...state, assetDiscovery: { ...pending,
         invalidJobId: execution.job.id, outputRepair: diagnostic } } });
       throw new PipelineApiError("ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED",
@@ -3891,7 +3891,7 @@ function tickRuntimeAssetDiscovery(row: PipelineRow): void {
       if (!retry.ok) throw new PipelineApiError(retry.error.code, retry.error.message);
       updatePipeline(row, { activeJobId: retry.job.id, state: { ...state, activeRecoveryKey: undefined,
         assetDiscovery: { ...pending, invalidJobId: undefined, outputRepair: diagnostic } },
-        message: `${shot.code} 原资产文字报告按具体校验诊断修复 ${diagnostic.attempt + 1}/${MAX_ASSET_OUTPUT_REPAIRS}，不改剧情、不新增资产或付费生成` });
+        message: `${shot.code} 原资产文字报告按具体校验诊断修复 ${diagnostic.attempt + 1}${continuousRepairEnabled()?"":`/${MAX_ASSET_OUTPUT_REPAIRS}`}，不改剧情、不新增资产或付费生成` });
       return;
     }
     updatePipeline(row, { state: { ...state, assetDiscovery: { ...pending, invalidJobId: execution.job.id, outputRepair: diagnostic } } });
