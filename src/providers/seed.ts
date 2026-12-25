@@ -393,5 +393,12 @@ export function seedProfilesIfEmpty(): { seeded: boolean; count: number } {
       },
     });
   }
+  // Approved retirement: keep the legacy row for audit/read-only history, but
+  // never let a fresh install or restart re-offer it as a new-task channel.
+  // The CLI Jimeng profile remains untouched and is the supported path.
+  if (process.env.KERNEL_JIMENG_BROWSER_RETIRED === "1") {
+    const legacy = listProfiles().find(profile => profile.id === "video-jimeng-browser" && profile.adapter === "jimeng-browser");
+    if (legacy?.enabled) upsertProfile({ ...legacy, enabled: false });
+  }
   return { seeded: created > 0, count: listProfiles().length };
 }
