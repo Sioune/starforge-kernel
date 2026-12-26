@@ -68,6 +68,20 @@ export function speechAlignmentStatus(assemblyId:string) {
     matched:result?.matched??0,total:result?.total??0,
     unresolved:result?.evidence.filter(e=>!e.matched)??[],error:fromJson<{code:string;message:string}|null>(row.error_json,null)};
 }
+
+/**
+ * Whether a subtitle render may start now. A still-running alignment is a
+ * WAIT, not a certification failure: an earlier pipeline tick can observe it
+ * while the background alignment worker is legitimately still processing.
+ */
+export function subtitleBurnAlignmentGate(assemblyId: string): "ready" | "waiting" | "blocked" {
+  const alignment = speechAlignmentStatus(assemblyId);
+  if (!alignment) return "ready";
+  if (alignment.status === "succeeded") return "ready";
+  if (alignment.status === "queued" || alignment.status === "running") return "waiting";
+  return hasSavedManualSubtitleTiming(assemblyId) ? "ready" : "blocked";
+}
+
 export function queueSpeechAlignment(assemblyId:string, renderId:string, retry=false) {
   const bound=sourceVersion(renderId);
   const track=get<{cues_json:string;status:string;alignment_mode:string}>("SELECT cues_json,status,alignment_mode FROM assembly_subtitle_tracks WHERE assembly_id=?",assemblyId);

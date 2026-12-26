@@ -123,7 +123,7 @@ import {
   getAssemblySubtitleTrack,
   queueAssemblySubtitleRender,
 } from "../assembly/subtitles.ts";
-import { hasSavedManualSubtitleTiming, speechAlignmentStatus } from "../assembly/speech-alignment.ts";
+import { speechAlignmentStatus, subtitleBurnAlignmentGate } from "../assembly/speech-alignment.ts";
 import { ensureCharacterLabels } from "../assembly/character-labels.ts";
 import {
   getRecapSegment,
@@ -6779,11 +6779,16 @@ async function tickRenderSubtitles(row: PipelineRow): Promise<void> {
   if (refreshChangedPackaging(row, state)) return;
   let track = getAssemblySubtitleTrack(state.assemblyId);
   if (!track || track.id !== state.subtitleTrackId) throw new PipelineApiError("SUBTITLE_TRACK_MISSING", "字幕轨不存在");
-  const soundAlignment = speechAlignmentStatus(state.assemblyId);
-  if (soundAlignment && soundAlignment.status !== "succeeded"
-    && !hasSavedManualSubtitleTiming(state.assemblyId)) {
+  const soundAlignmentGate = subtitleBurnAlignmentGate(state.assemblyId);
+  if (soundAlignmentGate === "waiting") {
+    const soundAlignment = speechAlignmentStatus(state.assemblyId);
+    updatePipeline(row, { message: `正在等待按声音时间校准完成（${soundAlignment?.phase ?? soundAlignment?.status ?? "running"}）；完成后自动继续烧录，不重新提交` });
+    return;
+  }
+  if (soundAlignmentGate === "blocked") {
+    const soundAlignment = speechAlignmentStatus(state.assemblyId);
     throw new PipelineApiError("SUBTITLE_SOUND_ALIGNMENT_NOT_CERTIFIED",
-      `按声音时间校准未全部通过（${soundAlignment.status}），不会继续烧录；请先重新校准，或人工确认/保存时间轴后再导出`);
+      `按声音时间校准未全部通过（${soundAlignment?.status ?? "unknown"}），不会继续烧录；请先重新校准，或人工确认/保存时间轴后再导出`);
   }
   if (["paused", "cancelled"].includes(track.status)) throw new PipelineApiError("MEDIA_QUEUE_OWNER_BLOCKED",
     "字幕任务仍受原流水线暂停/取消约束，未消费失败重试次数；请核对原任务所属运行");

@@ -9,7 +9,7 @@ process.env.KERNEL_DATA_DIR=folder;
 process.env.KERNEL_SPEECH_MODEL_PATH=join(folder,"missing-model");
 const {db,get,run,toJson,nowIso}=await import("../db.ts");
 const {assemblyRenderInputVersion}=await import("./render-input-version.ts");
-const {queueSpeechAlignment,ensureSpeechAlignment,tickSpeechAlignment,recoverInterruptedSpeechAlignments,subtitleCuesHash,speechAlignmentStatus,retainSpeechAlignmentForCharacterUpdate}=await import("./speech-alignment.ts");
+const {queueSpeechAlignment,ensureSpeechAlignment,tickSpeechAlignment,recoverInterruptedSpeechAlignments,subtitleCuesHash,speechAlignmentStatus,subtitleBurnAlignmentGate,retainSpeechAlignmentForCharacterUpdate}=await import("./speech-alignment.ts");
 const {applySpeechAlignedSubtitles,prepareRenderedAssemblySubtitles,saveAssemblySubtitles,alignAssemblySubtitles,getAssemblySubtitleTrack}=await import("./subtitles.ts");
 after(()=>{db.close();rmSync(folder,{recursive:true,force:true});});
 let sequence=0;
@@ -112,16 +112,22 @@ test("changing style after partial timing shifts does not invalidate the speech 
 });
 test("partial or failed sound alignment is not certified for subtitle burn",async()=>{
   const {a,r}=fixture(),q=queueSpeechAlignment(a,r);if(!q.ok)throw new Error(q.error);
+  assert.equal(subtitleBurnAlignmentGate(a),"waiting","queued alignment is a wait, not a failure");
+  run("UPDATE assembly_subtitle_alignments SET status='running' WHERE id=?",q.id);
+  assert.equal(subtitleBurnAlignmentGate(a),"waiting","running alignment is a wait, not a failure");
   const cues=get<{cues_json:string}>("SELECT cues_json FROM assembly_subtitle_tracks WHERE assembly_id=?",a)!.cues_json;
   run("UPDATE assembly_subtitle_tracks SET alignment_mode='speech-aligned' WHERE assembly_id=?",a);
   run("UPDATE assembly_subtitle_alignments SET status='partial',output_cues_hash=? WHERE id=?",subtitleCuesHash(cues),q.id);
   assert.equal(speechAlignmentStatus(a)?.status,"partial");
+  assert.equal(subtitleBurnAlignmentGate(a),"blocked");
   assert.equal(getAssemblySubtitleTrack(a)?.alignmentMode,"structured");
   await assert.rejects(()=>ensureSpeechAlignment(a,r),/SPEECH_ALIGNMENT_NOT_CERTIFIED/);
   run("UPDATE assembly_subtitle_alignments SET status='failed',error_json=? WHERE id=?",toJson({code:"SPEECH_TEST",message:"校准失败样例"}),q.id);
+  assert.equal(subtitleBurnAlignmentGate(a),"blocked");
   await assert.rejects(()=>ensureSpeechAlignment(a,r),/SPEECH_ALIGNMENT_NOT_CERTIFIED/);
   run("UPDATE assembly_subtitle_alignments SET status='succeeded',error_json=NULL,output_cues_hash=? WHERE id=?",subtitleCuesHash(cues),q.id);
   await ensureSpeechAlignment(a,r);
+  assert.equal(subtitleBurnAlignmentGate(a),"ready");
   assert.equal(getAssemblySubtitleTrack(a)?.alignmentMode,"speech-aligned");
 });
 test("card-only alignment reuse retains evidence; changed spoken timing and in-flight results retain their fences",()=>{

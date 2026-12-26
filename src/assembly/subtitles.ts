@@ -23,7 +23,7 @@ import { compatiblePlaybackVideo } from "./feature-download.ts";
 import { renderUpscaledFinal, UPSCALE_FINAL_POLICY } from "./upscale-final-render.ts";
 import { assemblyBgmSettings, upscaleSoundtrackPlan, assertUpscaleSoundtrackPlan } from "./upscale-soundtrack.ts";
 import { assertMediaWorkCurrent } from "../runtime/media-work.ts";
-import { ensureSpeechAlignment, hasSavedManualSubtitleTiming, queueSpeechAlignment, retainSpeechAlignmentForCharacterUpdate, speechAlignmentStatus, subtitleCuesHash } from "./speech-alignment.ts";
+import { ensureSpeechAlignment, hasSavedManualSubtitleTiming, queueSpeechAlignment, retainSpeechAlignmentForCharacterUpdate, speechAlignmentStatus, subtitleBurnAlignmentGate, subtitleCuesHash } from "./speech-alignment.ts";
 import { assemblyStatusMemo, withAssemblyStatusReads } from "./status-read-context.ts";
 
 export type AssemblySubtitleStatus = "draft" | "queued" | "running" | "succeeded" | "failed" | "paused" | "cancelled";
@@ -1009,9 +1009,12 @@ async function burnSubtitleTrack(row: SubtitleRow, featureExport?: { progress: (
   if (!assembly) throw new Error("总装不存在");
   const uploadedBody = !featureExport && acceptedUpscaleUpload(assembly.id);
   if (uploadedBody) { await packageUploadedBody(row,assembly,uploadedBody); return; }
-  const speechAlignment = speechAlignmentStatus(assembly.id);
-  if (speechAlignment && speechAlignment.status !== "succeeded" && !hasSavedManualSubtitleTiming(assembly.id)) {
-    throw new Error(`SPEECH_ALIGNMENT_NOT_CERTIFIED：按声音时间校准未全部通过（${speechAlignment.status}），已停止烧录，请重新校准或人工确认；“人工时间轴”或已人工保存的时间轴仍可导出`);
+  const alignmentGate = subtitleBurnAlignmentGate(assembly.id);
+  if (alignmentGate !== "ready") {
+    const speechAlignment = speechAlignmentStatus(assembly.id);
+    throw new Error(alignmentGate === "waiting"
+      ? `SPEECH_ALIGNMENT_IN_PROGRESS：按声音时间校准仍在执行（${speechAlignment?.status ?? "running"}），请等待完成；未开始烧录`
+      : `SPEECH_ALIGNMENT_NOT_CERTIFIED：按声音时间校准未全部通过（${speechAlignment?.status ?? "unknown"}），已停止烧录，请重新校准或人工确认；“人工时间轴”或已人工保存的时间轴仍可导出`);
   }
   const currentEdlHash = edlHash(assembly.edl_json);
   if (row.source_edl_hash !== currentEdlHash) throw new Error("字幕入队后总装剪辑发生变化，已停止烧录；请重新生成字幕底稿");
