@@ -5012,7 +5012,11 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
 async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
   const state = pipelineState(row);
   if (state.videoPromptTransportRetry && Date.parse(state.videoPromptTransportRetry.retryAt) > Date.now()) return;
-  const shots = pipelineShots(row).filter((shot) => !usableSelectedAsset(shot.id, "video"));
+  // A director regeneration may keep its old selected video while its prompt
+  // is rewritten and re-audited. Normally selected-video shots are skipped.
+  const directorShots = new Set((state.directorRegeneration?.tasks ?? []).map(task => task.shotId));
+  const shots = pipelineShots(row).filter((shot) =>
+    !usableSelectedAsset(shot.id, "video") || directorShots.has(shot.id));
   const repairs = { ...(state.videoPromptRepairs ?? {}) };
   const sourceOf = (shot: Shot) => videoSourceSignature(shot, config.jimengModel ?? "");
   const exhausted = (shot: Shot) => {
@@ -5029,6 +5033,8 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
       updatePipeline(row, { status: "attention", activeJobId: null, state: clearActiveState(row, state),
         error: { code: "VIDEO_PROMPT_REPAIR_REQUIRED", message: "未通过的视频提示词不会提交付费生成，也不会计为完成。" },
         message: `${blocked.map((item) => item.code).join("、")} 视频提示词或剧情依据待修复；其他独立镜头的文字已处理。` });
+    } else if (state.directorRegeneration) {
+      advance(row, "director-review", "导演返工所需的视频提示词已重写并复审通过；回到原返工任务生成视频", state);
     } else advance(row, "generate-videos", "视频独立提示词已完成审核；开始逐镜生成视频");
     return;
   }
@@ -6098,6 +6104,25 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
   const plan = state.directorRegeneration!;
   const task = plan.tasks[plan.index];
   if (!task) {
+    // Old failure receipts from the legacy-prompt gate can be repaired now:
+    // rewrite + review the prompt through write-video-prompts, then resume the
+    // EXACT same director regeneration job key (no duplicate paid submission).
+    if (continuousRepairEnabled()) {
+      const retryCodes = new Set((state.directorWarnings ?? [])
+        .filter(item => item.status === "failed" && item.failureCode === "VIDEO_PROMPT_REVIEW_REQUIRED")
+        .map(item => item.shotCode));
+      const retryIndex = plan.tasks.findIndex(item => retryCodes.has(item.shotCode));
+      if (retryIndex >= 0) {
+        const warnings = (state.directorWarnings ?? []).map(item =>
+          retryCodes.has(item.shotCode) && item.status === "failed"
+            ? { ...item, status: "regenerating" as const, failureCode: undefined }
+            : item);
+        updatePipeline(row, { state: { ...state, directorWarnings: warnings,
+          directorRegeneration: { ...plan, index: retryIndex } },
+        message: "导演返工提示词曾被旧视频驳回拦住；先重写并复审提示词，再自动继续原导演返工任务" });
+        return;
+      }
+    }
     const failed = (state.directorWarnings ?? []).filter((item) => item.status === "failed" || item.status === "unresolved").length;
     if (failed) throw new PipelineApiError("DIRECTOR_REPAIR_INCOMPLETE",
       `还有 ${failed} 项导演返工未完成；原视频和返工检查点保留，不以文件终检通过代替内容修复。请处理已列明的问题后继续。`, false);
@@ -6139,6 +6164,26 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
     if (plan.inputVersion && plan.inputVersion !== assemblyDirectorInputVersion(state.assemblyId)) {
       updatePipeline(row, { state: { ...state, directorRegeneration: undefined, directorRunKey: undefined },
         message: "导演返工输入已被修改，保留当前剪辑并按当前内容重新审片，不执行旧指令" });
+      return;
+    }
+    const promptReadiness = videoPromptReadiness(shot);
+    if (continuousRepairEnabled() && !promptReadiness.ready) {
+      const model = config.jimengModel ?? "";
+      const sourceSignature = videoSourceSignature(shot, model);
+      const prior = state.videoPromptRepairs?.[shot.id];
+      const instruction = [
+        "# AI 总装导演返工指令（必须吸收到新版动态提示词中）",
+        ...task.instructions.map((item, index) => `${index + 1}. ${item}`),
+        "保持原分镜剧情、角色与道具设定，并在新的视频中实际修正上述问题。",
+      ].join("\n");
+      updatePipeline(row, { stage: "write-video-prompts",
+        state: { ...state, videoPromptRepairs: { ...state.videoPromptRepairs, [shot.id]: {
+          sourceSignature,
+          attempts: prior?.sourceSignature === sourceSignature ? prior.attempts : 0,
+          feedback: [prior?.sourceSignature === sourceSignature ? prior.feedback : "", instruction]
+            .filter(Boolean).join("\n\n"),
+        } } },
+        message: `${task.shotCode} 旧视频提示词未通过新版就绪检查（${promptReadiness.reason}）；先自动重写并复审提示词，不绕过审核、不提交付费视频` });
       return;
     }
     const prompt = `${shot.videoPrompt}\n\n【AI 总装导演返工指令｜本次生成必须解决】\n${task.instructions.map((item, index) => `${index + 1}. ${item}`).join("\n")}\n保持原分镜剧情、角色与道具设定，并在新视频中实际修正上述问题。`;

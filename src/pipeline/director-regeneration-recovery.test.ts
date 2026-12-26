@@ -317,3 +317,58 @@ test("导演即梦已付费回收超时接回同一任务，人工取消后不�
   assert.equal(get<any>("SELECT COUNT(*) n FROM jobs WHERE target_id=?", f.shot.id).n, 1);
   assert.equal(get<any>("SELECT status FROM jobs WHERE id=?", made.job.id).status, "cancelled");
 });
+
+test("导演返工遇到未吸收的视频驳回时，先自动改写并复审提示词，不直接付费提交", async () => {
+  const f = await fixture("导演返工先复审提示词");
+  const { addRejection } = await import("../assets/asset-items.ts");
+  const rejected = addRejection({ targetType: "shot", targetId: f.shot.id, assetId: f.asset.id,
+    reason: "末句由林见星说出，特写中的祁野不能对上口型" });
+  assert.ok(rejected.ok);
+  selectAsset(f.shot.id, f.asset.id);
+  const s = f.state();
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson({ ...s,
+    directorRegeneration: { ...s.directorRegeneration, inputVersion: assemblyDirectorInputVersion(f.assembly.id) } }), f.row().id);
+  const previous = process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+  process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = "1";
+  try {
+    await step();
+    assert.equal(f.row().status, "running", f.row().error_json);
+    assert.equal(f.row().stage, "write-video-prompts");
+    const after = f.state();
+    assert.equal(after.directorRegeneration.index, 0);
+    assert.equal(after.directorWarnings[0].status, "regenerating");
+    assert.match(after.videoPromptRepairs[f.shot.id].feedback, /AI 总装导演返工指令/);
+    assert.equal(get<any>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='video'", f.shot.id).n, 0,
+      "routing to prompt rewrite must not submit a paid video job");
+  } finally {
+    if (previous === undefined) delete process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+    else process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = previous;
+  }
+});
+
+test("旧版提示词驳回导致的导演返工失败可自动重排原任务，不新建视频任务", async () => {
+  const f = await fixture("导演返工旧失败自动重排");
+  const { addRejection } = await import("../assets/asset-items.ts");
+  assert.ok(addRejection({ targetType: "shot", targetId: f.shot.id, assetId: f.asset.id,
+    reason: "旧视频口型错配" }).ok);
+  selectAsset(f.shot.id, f.asset.id);
+  const s = f.state();
+  s.directorRegeneration.index = 1;
+  s.directorRegeneration.inputVersion = assemblyDirectorInputVersion(f.assembly.id);
+  s.directorWarnings[0] = { ...s.directorWarnings[0], status: "failed", failureCode: "VIDEO_PROMPT_REVIEW_REQUIRED" };
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson(s), f.row().id);
+  const previous = process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+  process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = "1";
+  try {
+    await step();
+    assert.equal(f.row().status, "running", f.row().error_json);
+    assert.equal(f.state().directorRegeneration.index, 0);
+    assert.equal(f.state().directorWarnings[0].status, "regenerating");
+    assert.equal(f.state().directorWarnings[0].failureCode, undefined);
+    assert.equal(get<any>("SELECT COUNT(*) n FROM jobs WHERE target_id=? AND capability='video'", f.shot.id).n, 0,
+      "re-arming the old director task must not create a new video job");
+  } finally {
+    if (previous === undefined) delete process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+    else process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = previous;
+  }
+});
