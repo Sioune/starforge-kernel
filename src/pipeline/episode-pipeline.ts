@@ -99,7 +99,7 @@ import { mountedEvidenceAuditRequest, mountedEvidenceAuditReceiptMatches, needsM
 import { parseStrategyAudit, strategyAuditRequest, strategyAuditSnapshot, legacyStrategyAuditInput, type StrategyAuditInput, type StrategyAuditReport } from "../shots/keyframe-strategy-audit.ts";
 import { videoPromptAuditTask } from "../shots/video-prompt-audit.ts";
 import { recoverVideoPromptJob, videoPromptWorkflowId } from "./video-prompt-recovery.ts";
-import { isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue, type RecoveryIssue } from "./recovery-policy.ts";
+import { allowsPreSubmissionVideoRetry, isReviewTechnicalFailure, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue, type RecoveryIssue } from "./recovery-policy.ts";
 import { fairShotOrder, shotDependencyWait } from "./shot-scheduler.ts";
 import { aggregateRetryLedger } from "./retry-ledger.ts";
 import { acceptedBriefAfter, freshAssetCandidateAfter, assetGenerationJobs, assetPreparationInputVersion, assetPreparationOrder,
@@ -9186,7 +9186,12 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     const nextAttempts = previousAttempts + 1;
 
     const failedJob = latest.active_job_id ? getJobExecution(latest.active_job_id) : undefined;
-    const retryable = error instanceof PipelineApiError ? error.retryable : undefined;
+    // Some failed-video code paths wrap the adapter error in a new
+    // PipelineApiError without forwarding retryable. The durable job error is
+    // the authoritative classification receipt; use it as the fallback.
+    const retryable = error instanceof PipelineApiError
+      ? (error.retryable ?? failedJob?.job.error?.retryable)
+      : failedJob?.job.error?.retryable;
     if (code === "ASSET_DISCOVERY_OUTPUT_REPAIR_EXHAUSTED") {
       updatePipeline(latest, { status: "attention", error: { code, message },
         message: `${label} 文字报告有界修复仍无有效依据，原检查点和候选保留；未转图片重画或跳过：${message}` });
@@ -9219,6 +9224,31 @@ async function tickOnePipelineOwned(baseUrl: string, row: PipelineRow, options: 
     }
     const replayableTechnical = isTransientTechnicalFailure(code, retryable)
       && (!failedJob || failedJob.job.status !== "failed" || failedJob.job.capability === "text");
+    const retryableUploadFailure = failedJob?.job.id ? get<{
+      remote_task_id: string | null; output_json: string | null;
+    }>("SELECT remote_task_id,output_json FROM jobs WHERE id=?", failedJob.job.id) : undefined;
+    if (allowsPreSubmissionVideoRetry({
+      capability: failedJob?.job.capability,
+      status: failedJob?.job.status,
+      adapter: failedJob?.job.adapter,
+      retryable,
+      remoteTaskId: retryableUploadFailure?.remote_task_id,
+      hasOutput: Boolean(retryableUploadFailure?.output_json && retryableUploadFailure.output_json !== "null"),
+    })) {
+      // DREAMINA_40012 means the image upload was interrupted before any
+      // canvas node was registered. There is no paid remote generation to
+      // reconcile, so release only this failed pointer and let the normal
+      // generation stage submit again using the same stable resourceId.
+      updatePipeline(latest, {
+        status: "running", activeJobId: null, error: null,
+        state: clearActiveState(latest, state),
+        message: `${label} 参考图上传网络中断（${code}），尚未提交付费视频节点；释放失败任务指针，自动用同一上传资源重试，不重复采用别的输入`,
+      });
+      recordAutomationEvent({ episodeId: latest.episode_id, runId: latest.run_id, targetId: targetId,
+        kind: "recovery", detail: { action: "pre-submission-video-retry", code,
+          originalJobId: failedJob!.job.id, sameStableResourceId: true, result: "released-to-retry" } });
+      return { did: true, pipelineId: latest.id, detail: `pre-submission video retry: ${code}` };
+    }
     const originalImageRecovery = Boolean(failedJob?.job.capability === "image"
       && ["CODEX_IMAGE_RECOVERY_PENDING", "CODEX_IMAGE_RECOVERY_IO_FAILED", "CODEX_IMAGE_RECOVERY_INVALID_FILE"].includes(code));
     if ((retryable !== false && isReviewTechnicalFailure(code)) || replayableTechnical || originalImageRecovery

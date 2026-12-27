@@ -47,6 +47,22 @@ export function classifyRecovery(code: string, retryable?: boolean): { category:
   return { category: "decision", action: "request-decision" };
 }
 
+/**
+ * A CLI upload can fail before the provider accepts any video node (e.g.
+ * DREAMINA_40012 after all same-resourceId upload retries). Only that narrow,
+ * explicitly retryable, pre-submission case may be resubmitted automatically.
+ * A failed job with a remote task id or output is a paid receipt and must be
+ * reconciled, never resubmitted.
+ */
+export function allowsPreSubmissionVideoRetry(input: {
+  capability?: string; status?: string; adapter?: string; retryable?: boolean;
+  remoteTaskId?: string | null; hasOutput?: boolean;
+}): boolean {
+  return input.capability === "video" && input.status === "failed"
+    && input.adapter === "dreamina-canvas-cli" && input.retryable === true
+    && !input.remoteTaskId && input.hasOutput !== true;
+}
+
 /** Shared by pipeline reviews and late discovered asset recovery. Never spend content retries on outages. */
 export function technicalRecoveryDelayMs(attempts: number): number {
   return attempts >= 3 ? Math.min(30 * 60_000, 5 * 60_000 * Math.max(1, attempts - 2))

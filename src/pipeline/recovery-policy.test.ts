@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyRecovery, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue } from "./recovery-policy.ts";
+import { allowsPreSubmissionVideoRetry, classifyRecovery, isTransientTechnicalFailure, planRecoveryIssue, recoveryDue } from "./recovery-policy.ts";
 
 test("旧回执只按明确技术码兼容，不靠子串或非布尔标记授权重试", () => {
   for (const code of ["CODEX_QUEUE_TIMEOUT", "CODEX_PROCESS_ERROR", "NETWORK_ERROR", "CODEX_RUN_FAILED", "INVOKE_FAILED", "HTTP_408"]) {
@@ -42,4 +42,15 @@ test("提交后回收只围绕原任务，未知/取消/业务决策不变成付
   for (const code of ["PIPELINE_JOB_CANCELLED", "PROP_STORY_INTRODUCTION_UNCONFIRMED", "UNKNOWN"])
     assert.equal(classifyRecovery(code).action, "request-decision");
   assert.equal(classifyRecovery("ASSET_BRIEF_REVIEW_FAILED").action, "repair-input");
+});
+
+test("只允许未提交付费视频的明确可重试上传失败自动重投", () => {
+  const upload = { capability: "video", status: "failed", adapter: "dreamina-canvas-cli", retryable: true,
+    remoteTaskId: null, hasOutput: false };
+  assert.equal(allowsPreSubmissionVideoRetry(upload), true);
+  assert.equal(allowsPreSubmissionVideoRetry({ ...upload, remoteTaskId: "remote-paid-task" }), false);
+  assert.equal(allowsPreSubmissionVideoRetry({ ...upload, hasOutput: true }), false);
+  assert.equal(allowsPreSubmissionVideoRetry({ ...upload, retryable: false }), false);
+  assert.equal(allowsPreSubmissionVideoRetry({ ...upload, adapter: "jimeng-browser" }), false);
+  assert.equal(allowsPreSubmissionVideoRetry({ ...upload, capability: "image" }), false);
 });
