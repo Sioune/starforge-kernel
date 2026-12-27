@@ -21,7 +21,9 @@ import type { CodexTextAttempt } from "../providers/codex-text-execution.ts";
 import { mimeForPath, sha256Hex } from "../providers/adapters/shared.ts";
 import { getAsset, getDrama, getEpisode, getShot } from "../domain.ts";
 import { buildShotMediaPath } from "../assets/shot-media-naming.ts";
-import { approveAssetDesignBrief, approveAssetItem, assetBriefFeedbackIssue, checkAssetBriefForGeneration, composeAssetDesignFeedback, getAssetItem } from "../assets/asset-items.ts";
+import { approveAssetDesignBrief, approveAssetItem, assetBriefFeedbackIssue, checkAssetBriefForGeneration,
+  checkDependenciesForGeneration, composeAssetDesignFeedback, composeGenerationPrompt, getAssetItem } from "../assets/asset-items.ts";
+import { continuousRepairEnabled } from "../shared/continuous-repair.ts";
 import { parseAssetBriefOutput } from "../assets/brief-writer.ts";
 import { applyShotPromptResult } from "../shots/prompt-writer.ts";
 import { existsSync, mkdirSync, renameSync, statSync } from "node:fs";
@@ -1096,6 +1098,28 @@ function codexImageRetrySourceIssueCurrent(job: JobRecord, request: WorkerReques
   const newest = get<{ id: string }>(`SELECT id FROM jobs WHERE target_type=? AND target_id=? AND capability='image'
     ORDER BY created_at DESC,rowid DESC LIMIT 1`, job.target_type, job.target_id);
   if (newest?.id !== job.id) return sourceChanged("已有更新的生图任务，旧任务不再自动提交");
+  if (job.target_type === "asset-item") {
+    // 资产候选图也使用 codex-image-agent。连续修复模式只做与 shot 相同的
+    // 来源核验：当前条目仍可生成，且提示词、参考依赖与原任务完全一致。
+    // 非连续模式保留原有保守行为（未证明来源时不自动重试）。
+    if (!continuousRepairEnabled()) return sourceMissing("该类请求缺少可核验的原始来源记录；保留原错误和回执，没有自动重新提交生图");
+    const item = getAssetItem(job.target_id);
+    if (!item || item.dramaId !== job.drama_id) return sourceChanged("原资产条目已移除或不再属于当前剧目");
+    if (item.status === "archived") return sourceChanged("原资产条目已停用");
+    if (request.options?.taskRole !== "asset-candidate-image" || request.options?.taskKind !== "asset-candidate")
+      return sourceMissing("原请求不是可核验的资产候选图任务；没有自动重新提交生图");
+    const brief = checkAssetBriefForGeneration(item);
+    if (!brief.ok) return sourceChanged("资产设定或审批已变化，旧任务不再自动提交");
+    const dependencies = checkDependenciesForGeneration(item.id);
+    if (!dependencies.ok) return sourceChanged("资产参考依赖已变化或暂不可用，旧任务不再自动提交");
+    const composed = composeGenerationPrompt(item);
+    if (request.prompt !== composed.prompt || request.negativePrompt !== item.negativePrompt
+      || request.options?.aspectRatio !== item.aspectRatio || request.options?.assetKind !== item.kind
+      || request.options?.assetTitle !== item.title
+      || JSON.stringify(request.referenceImages ?? []) !== JSON.stringify(dependencies.references))
+      return sourceChanged("资产设定、说明或参考图已变化，旧任务不再自动提交");
+    return undefined;
+  }
   if (job.target_type !== "shot") return sourceMissing("该类请求缺少可核验的原始来源记录；保留原错误和回执，没有自动重新提交生图");
   const shot = getShot(job.target_id);
   if (!shot) return sourceChanged("原分镜已被移除");

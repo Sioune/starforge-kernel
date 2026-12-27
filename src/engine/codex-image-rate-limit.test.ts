@@ -427,6 +427,35 @@ test("旧资产queued限流许可缺来源证明时保留原429/计数但转fail
   assert.equal((await assetTick()).did, false); assert.equal(assets(f.id).length, 0);
 });
 
+test("连续修复下资产候选图429只在原输入与参考未变时按持久冷却重试", async () => {
+  const previous = process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+  process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = "1";
+  try {
+    const f = await assetFixture(); await assetTick();
+    const first = getJob(f.id)!;
+    assert.equal(first.status, "queued");
+    assert.equal(first.error?.code, "CODEX_IMAGE_RATE_LIMITED");
+    assert.equal(first.error?.retryable, true);
+    assert.equal(first.error?.rateLimit?.attempts, 1);
+    assert.equal(callsFor(f.id).length, 1);
+    due(f.id); await assetTick();
+    const second = getJob(f.id)!;
+    assert.equal(second.status, "queued");
+    assert.equal(second.error?.rateLimit?.attempts, 2);
+    assert.equal(callsFor(f.id).length, 2);
+    // 输入在冷却等待期间改变后，旧 429 许可不得再执行一次。
+    run("UPDATE asset_items SET prompt=prompt||' 当前编辑' WHERE id=?", f.item.id);
+    due(f.id); await assetTick();
+    const changed = getJob(f.id)!;
+    assert.equal(changed.status, "failed");
+    assert.equal(changed.error?.code, "CODEX_IMAGE_RETRY_SOURCE_CHANGED");
+    assert.equal(callsFor(f.id).length, 2);
+  } finally {
+    if (previous === undefined) delete process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+    else process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = previous;
+  }
+});
+
 test("来源未证明展示不创造倒计时，不把UNKNOWN称429，并保留原3/3上限", () => {
   const recovery = { code: "SOURCE_UNPROVEN" as const, automaticRetryAllowed: false as const };
   const view = (code: string, extra = {}) => nativeImageRetryPresentation({ capability: "image", status: "failed",
