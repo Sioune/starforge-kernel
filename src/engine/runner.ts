@@ -1106,17 +1106,21 @@ function codexImageRetrySourceIssueCurrent(job: JobRecord, request: WorkerReques
     const item = getAssetItem(job.target_id);
     if (!item || item.dramaId !== job.drama_id) return sourceChanged("原资产条目已移除或不再属于当前剧目");
     if (item.status === "archived") return sourceChanged("原资产条目已停用");
-    if (request.options?.taskRole !== "asset-candidate-image" || request.options?.taskKind !== "asset-candidate")
+    // request may already have reference packing applied (manifest appended to
+    // prompt, refs expanded). The immutable stored request is the source the
+    // original submission consumed; compare current item inputs against it.
+    const originalRequest = fromJson<WorkerRequest>(job.input_json, { prompt: "" });
+    if (originalRequest.options?.taskRole !== "asset-candidate-image" || originalRequest.options?.taskKind !== "asset-candidate")
       return sourceMissing("原请求不是可核验的资产候选图任务；没有自动重新提交生图");
     const brief = checkAssetBriefForGeneration(item);
     if (!brief.ok) return sourceChanged("资产设定或审批已变化，旧任务不再自动提交");
     const dependencies = checkDependenciesForGeneration(item.id);
     if (!dependencies.ok) return sourceChanged("资产参考依赖已变化或暂不可用，旧任务不再自动提交");
     const composed = composeGenerationPrompt(item);
-    if (request.prompt !== composed.prompt || request.negativePrompt !== item.negativePrompt
-      || request.options?.aspectRatio !== item.aspectRatio || request.options?.assetKind !== item.kind
-      || request.options?.assetTitle !== item.title
-      || JSON.stringify(request.referenceImages ?? []) !== JSON.stringify(dependencies.references))
+    if (originalRequest.prompt !== composed.prompt || originalRequest.negativePrompt !== item.negativePrompt
+      || originalRequest.options?.aspectRatio !== item.aspectRatio || originalRequest.options?.assetKind !== item.kind
+      || originalRequest.options?.assetTitle !== item.title
+      || JSON.stringify(originalRequest.referenceImages ?? []) !== JSON.stringify(dependencies.references))
       return sourceChanged("资产设定、说明或参考图已变化，旧任务不再自动提交");
     return undefined;
   }
