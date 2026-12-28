@@ -8421,6 +8421,8 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
   // 每次恢复都重新扫描真实产物。上游分镜被替换后，旧的“总装”检查点不再可信，
   // 必须自动回退到最早缺口；这也是安全续跑与主动重置的边界。
   const scanned = auditEpisodeProgress(episodeId, "continue");
+  const directorUnsettled = Boolean(state.directorRegeneration)
+    || (state.directorWarnings ?? []).some(item => ["regenerating", "failed", "unresolved"].includes(item.status));
   const promptResume = resumeCancelledPrompt(row, state, activeJobId);
   state = promptResume.state;
   activeJobId = promptResume.jobId;
@@ -8450,6 +8452,16 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
     stageRetryAttempts: state.stageRetryAttempts,
     skippedTasks: state.skippedTasks,
     partialCompletion: state.partialCompletion,
+    // A progress scan sees existing media, not unresolved director work. A
+    // pause/resume must neither forget the approved regeneration plan nor let
+    // an already-complete EDL skip past it into a render.
+    directorWarnings: state.directorWarnings,
+    directorRegeneration: state.directorRegeneration,
+    directorRunKey: state.directorRunKey,
+    directorApplied: state.directorApplied,
+    directorSkipped: state.directorSkipped,
+    directorReview: state.directorReview,
+    shotSchedulerVersion: state.shotSchedulerVersion,
     videoPromptRepairs: state.videoPromptRepairs,
     cancelledPromptResumes: state.cancelledPromptResumes,
     assetBriefFeedback: state.assetBriefFeedback,
@@ -8489,13 +8501,18 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
     }
   }
   const keepActive = Boolean(activeJobId && scanned.stage === row.stage);
+  const heldDirectorStage = directorUnsettled && !keepActive
+    && BASE_PROGRESS[scanned.stage] > BASE_PROGRESS["director-review"]
+    ? "director-review" as const : undefined;
+  const resumedStage = keepActive ? row.stage : heldDirectorStage ?? scanned.stage;
   updatePipeline(row, {
     status: "running",
-    stage: keepActive ? row.stage : scanned.stage,
+    stage: resumedStage,
     state: keepActive ? { ...state, keyframeBlocks: preservedBlocks } : resumedState,
     activeJobId: keepActive ? activeJobId : null,
-    progress: keepActive ? row.progress : scanned.progress,
-    message: reconciledMessage || (keepActive ? `从检查点继续：${STAGE_LABELS[row.stage]}` : scanned.message),
+    progress: keepActive ? row.progress : heldDirectorStage ? BASE_PROGRESS[resumedStage] : scanned.progress,
+    message: reconciledMessage || (keepActive ? `从检查点继续：${STAGE_LABELS[row.stage]}`
+      : heldDirectorStage ? "检测到尚未完成的导演返工；保留原返工计划并从导演检查点继续，不以已有母版跳过" : scanned.message),
     error: null,
     finishedAt: null,
   });

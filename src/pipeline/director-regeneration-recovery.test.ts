@@ -424,3 +424,17 @@ test("分镜调度器不得在导演返工期间把写提示词直接聚合回�
     else process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = previous;
   }
 });
+
+test("暂停续跑不能因已有素材跳到母版而丢弃未完成的导演返工", async () => {
+  const f = await fixture("暂停续跑保留导演返工");
+  const before = f.state();
+  assert.equal(before.directorRegeneration.index, 0);
+  assert.equal(before.directorWarnings[0].status, "regenerating");
+  run("UPDATE episode_pipelines SET status='paused',stage='render-master',active_job_id=NULL,error_json=NULL WHERE id=?", f.row().id);
+  const resumed = resumeEpisodePipeline(f.episode.id);
+  assert.equal(resumed.status, "running");
+  assert.equal(f.row().stage, "director-review");
+  assert.deepEqual(f.state().directorRegeneration, before.directorRegeneration);
+  assert.deepEqual(f.state().directorWarnings, before.directorWarnings);
+  assert.equal(f.state().directorRunKey, before.directorRunKey);
+});
