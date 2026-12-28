@@ -430,11 +430,14 @@ test("暂停续跑不能因已有素材跳到母版而丢弃未完成的导演�
   const before = f.state();
   assert.equal(before.directorRegeneration.index, 0);
   assert.equal(before.directorWarnings[0].status, "regenerating");
+  run("UPDATE episode_pipelines SET state_json=json_set(state_json,'$.masterRenderId','rnd_private_stale_master') WHERE id=?", f.row().id);
   run("UPDATE episode_pipelines SET status='paused',stage='render-master',active_job_id=NULL,error_json=NULL WHERE id=?", f.row().id);
   const resumed = resumeEpisodePipeline(f.episode.id);
+  assert.ok(resumed);
   assert.equal(resumed.status, "running");
   assert.equal(f.row().stage, "director-review");
   assert.deepEqual(f.state().directorRegeneration, before.directorRegeneration);
   assert.deepEqual(f.state().directorWarnings, before.directorWarnings);
   assert.equal(f.state().directorRunKey, before.directorRunKey);
+  assert.equal(f.state().masterRenderId, undefined, "暂停时从旧扫描产生的过期母版指针必须被解除");
 });

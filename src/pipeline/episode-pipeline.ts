@@ -8504,6 +8504,10 @@ function resumeEpisodePipelineWork(episodeId: string, options: EpisodePipelineRe
   const heldDirectorStage = directorUnsettled && !keepActive
     && BASE_PROGRESS[scanned.stage] > BASE_PROGRESS["director-review"]
     ? "director-review" as const : undefined;
+  // The scan may have found (and queued) a master before we notice pending
+  // director work. It belongs to the superseded EDL and is paused; detach it
+  // so the later render stage cannot reconnect that stale request forever.
+  if (heldDirectorStage) delete resumedState.masterRenderId;
   const resumedStage = keepActive ? row.stage : heldDirectorStage ?? scanned.stage;
   updatePipeline(row, {
     status: "running",
