@@ -372,3 +372,55 @@ test("旧版提示词驳回导致的导演返工失败可自动重排原任务�
     else process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = previous;
   }
 });
+
+test("分镜调度器不得在导演返工期间把写提示词直接聚合回总装，重复反馈也必须收敛", async () => {
+  const f = await fixture("导演返工分镜调度环路");
+  const { addRejection } = await import("../assets/asset-items.ts");
+  assert.ok(addRejection({ targetType: "shot", targetId: f.shot.id, assetId: f.asset.id,
+    reason: "旧版视频提示词尚有未吸收的驳回" }).ok);
+  selectAsset(f.shot.id, f.asset.id);
+  // fixture 使用旧的总装父行；这只测试新分镜调度版本。
+  const initial = { ...f.state(), shotSchedulerVersion: 1 as const };
+  initial.directorRegeneration.inputVersion = assemblyDirectorInputVersion(f.assembly.id);
+  run("UPDATE episode_pipelines SET state_json=? WHERE id=?", toJson(initial), f.row().id);
+  const previous = process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+  process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = "1";
+  const originalFetch = globalThis.fetch;
+  try {
+    await step();
+    assert.equal(f.row().stage, "write-video-prompts");
+    const bad = f.state().videoPromptRepairs[f.shot.id];
+    assert.ok(bad?.feedback);
+    // 复现 E29 在被暂停前积累的重复反馈（原状态有 2474 份）。
+    run("UPDATE episode_pipelines SET state_json=json_set(state_json,?,?) WHERE id=?",
+      `$.videoPromptRepairs.${f.shot.id}.feedback`, Array(20).fill(bad.feedback).join("\n\n"), f.row().id);
+    let writes = 0, createdJobId = "";
+    globalThis.fetch = async (input, init) => {
+      const url = String(input);
+      if (url === `http://fixture.invalid/api/shots/${f.shot.id}/write-prompt/codex`) {
+        writes++;
+        const body = JSON.parse(String(init?.body));
+        assert.equal(body.reviewFeedback.split("AI 总装导演返工指令").length - 1, 1,
+          "重复的导演反馈必须先收敛为一份，不能再次发送数十万字");
+        const made = createJob({ capability: "text", targetType: "shot", targetId: f.shot.id,
+          profileId: "text-codex-local", request: { prompt: "mock prompt-writing fixture" } });
+        assert(made.ok);
+        createdJobId = made.job.id;
+        return new Response(JSON.stringify({ ok: true, job: { id: createdJobId } }),
+          { status: 202, headers: { "content-type": "application/json" } });
+      }
+      throw new Error(`私有环路测试禁止额外请求：${url}`);
+    };
+    await step();
+    assert.equal(f.row().stage, "write-video-prompts");
+    assert.equal(f.row().status, "running", f.row().error_json ?? f.row().message);
+    assert.equal(f.row().active_job_id, createdJobId);
+    assert.equal(writes, 1);
+    assert.equal(f.state().videoPromptRepairs[f.shot.id].feedback.split("AI 总装导演返工指令").length - 1, 1);
+    run("UPDATE jobs SET status='cancelled' WHERE id=?", createdJobId);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previous === undefined) delete process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR;
+    else process.env.KERNEL_PIPELINE_CONTINUOUS_REPAIR = previous;
+  }
+});

@@ -1434,7 +1434,8 @@ export function handBackManualIntervention(requestId: string | undefined) {
 
 function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
   const parent = get<PipelineRow>("SELECT * FROM episode_pipelines WHERE id=?", parentId);
-  if (!parent || parent.status !== "running" || !SHOT_WORK_STAGES.has(parent.stage)) return parent;
+  if (!parent || parent.status !== "running" || !SHOT_WORK_STAGES.has(parent.stage)
+    || Boolean(pipelineState(parent).directorRegeneration)) return parent;
   const shots = listShots(parent.episode_id);
   const children = shotRows(parent).filter((child) => shots.some((shot) => shot.id === child.scope_shot_id));
   if (!children.length) return parent;
@@ -1491,6 +1492,17 @@ function aggregateShotPipelines(parentId: string): PipelineRow | undefined {
       message: `${gated ? `${children.filter(child => usableSelectedAsset(child.scope_shot_id!, "image")).length}/${children.length} 镜关键帧已优选` : `${children.length - incomplete.length}/${children.length} 镜视频完成`}；${independent.length} 镜独立推进，${dependencyWaiting} 镜等待前镜，${blocked.length} 镜待修复，${gateWaiting.length} 镜等待整集关键帧确认${held.length ? `，${held.length} 镜等待重新优选（保存后自动接续）` : ""}${cancelled.length ? `，${cancelled.length} 镜已取消` : ""}。${allBlocked ? "当前无可独立推进工作；解决对应卡点后自动复核并接续，其余阻断保持。" : "按各镜原检查点推进，依赖等待和审核进展见逐镜任务。"}${incomplete.length === 1 ? ` ${incomplete[0].message}` : ""}` });
   }
   return rowForEpisode(parent.episode_id);
+}
+
+/** 导演返工会反复进入写提示词阶段；同一段导演指令只保留一份，避免循环时
+ * 把几十万字重复反馈发送给独立写作任务。保留首次出现顺序，清理既有坏状态。 */
+function dedupeVideoPromptRepairFeedback(feedback: string): string {
+  const seen = new Set<string>();
+  return String(feedback || "").split(/\n{2,}/u).map(block => block.trim()).filter(block => {
+    if (!block || seen.has(block)) return false;
+    seen.add(block);
+    return true;
+  }).join("\n\n");
 }
 
 function updatePipeline(row: PipelineRow, patch: {
@@ -5010,7 +5022,7 @@ async function tickPrepareAssets(baseUrl: string, row: PipelineRow, config: Epis
 
 /** Video text review is a rewrite/review loop, never an append-and-submit shortcut. */
 async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: EpisodePipelineConfig): Promise<void> {
-  const state = pipelineState(row);
+  let state = pipelineState(row);
   if (state.videoPromptTransportRetry && Date.parse(state.videoPromptTransportRetry.retryAt) > Date.now()) return;
   // A director regeneration may keep its old selected video while its prompt
   // is rewritten and re-audited. Normally selected-video shots are skipped.
@@ -5038,7 +5050,14 @@ async function tickVideoPromptStage(baseUrl: string, row: PipelineRow, config: E
     } else advance(row, "generate-videos", "视频独立提示词已完成审核；开始逐镜生成视频");
     return;
   }
-  const feedback = repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id].feedback : "";
+  const previousRepair = repairs[shot.id]?.sourceSignature === sourceOf(shot) ? repairs[shot.id] : undefined;
+  const feedback = dedupeVideoPromptRepairFeedback(previousRepair?.feedback ?? "");
+  if (previousRepair && previousRepair.feedback !== feedback) {
+    repairs[shot.id] = { ...previousRepair, feedback };
+    updatePipeline(row, { state: { ...state, videoPromptRepairs: repairs } });
+    row = reloadPipeline(row)!;
+    state = pipelineState(row);
+  }
   const prepared = prepareShotPromptRequest(shot.id, "video", {
     videoModel: config.jimengModel, videoProfileId: config.videoProfileId, reviewFeedback: feedback,
   });
@@ -6180,8 +6199,8 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
         state: { ...state, videoPromptRepairs: { ...state.videoPromptRepairs, [shot.id]: {
           sourceSignature,
           attempts: prior?.sourceSignature === sourceSignature ? prior.attempts : 0,
-          feedback: [prior?.sourceSignature === sourceSignature ? prior.feedback : "", instruction]
-            .filter(Boolean).join("\n\n"),
+          feedback: dedupeVideoPromptRepairFeedback([prior?.sourceSignature === sourceSignature ? prior.feedback : "", instruction]
+            .filter(Boolean).join("\n\n")),
         } } },
         message: `${task.shotCode} 旧视频提示词未通过新版就绪检查（${promptReadiness.reason}）；先自动重写并复审提示词，不绕过审核、不提交付费视频` });
       return;
@@ -9776,7 +9795,8 @@ async function tickEpisodePipelinesWork(baseUrl: string, options: PipelineTickOp
     const latest = reloadPipeline(snapshot);
     if (!latest || latest.status !== "running" || latest.run_id !== snapshot.run_id) continue;
     const parent = reconcileCompletedVideoPromptState(latest);
-    if (pipelineConfig(parent).runScope !== "assembly" && SHOT_WORK_STAGES.has(parent.stage)) {
+    if (pipelineConfig(parent).runScope !== "assembly" && SHOT_WORK_STAGES.has(parent.stage)
+      && !pipelineState(parent).directorRegeneration) {
       synchronizeShotPipelines(parent);
       const fresh = aggregateShotPipelines(parent.id);
       if (!fresh || fresh.status !== "running") continue;
