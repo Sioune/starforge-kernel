@@ -3,6 +3,8 @@ import { KEYFRAME_ROUND_REPLANS, keyframeImageLimit, newKeyframeRound, canReplan
 import { createHash } from "node:crypto";
 import { explicitPacingOverride, resolveEpisodePacing } from "../shared/episode-pacing.ts";
 import { internalApiHeaders } from "../internal-api.ts";
+import { getDirectorMode } from "../narrative/series-director.ts";
+import { directorGate, type DirectorIssue } from "../narrative/director-readiness.ts";
 
 /** 同一输入下自动重规划的上限；达到后停止自动重试，等待人工接受或修改提示词。 */
 const KEYFRAME_TEXT_REPLAN_LIMIT = 3;
@@ -1651,6 +1653,52 @@ class PipelineApiError extends Error {
     this.code = code;
     this.retryable = typeof retryable === "boolean" ? retryable : undefined;
   }
+}
+
+/** 只有项目显式选择 strict 才读取导演台门禁；默认 advisory 不增加任何检查。 */
+function strictDirectorGate(episodeId: string, stage: "video" | "assembly") {
+  const dramaId = getEpisode(episodeId)?.dramaId;
+  if (!dramaId || getDirectorMode(dramaId) !== "strict") return undefined;
+  return directorGate(episodeId, stage);
+}
+
+/** 分镜并行时，其它镜头尚未补齐关键帧只保留为提醒，不能卡死当前镜头的独立提交。 */
+function directorIssuesForShot(gate: NonNullable<ReturnType<typeof strictDirectorGate>>, shot?: Shot): DirectorIssue[] {
+  const errors = gate.issues.filter((issue) => issue.severity === "error");
+  if (!shot) return errors;
+  return errors.filter((issue) => issue.stage === "story" || issue.shotCode === shot.code);
+}
+
+function blockPipelineForDirectorReview(
+  row: PipelineRow,
+  scope: string,
+  gate: NonNullable<ReturnType<typeof strictDirectorGate>>,
+  issues: DirectorIssue[],
+): boolean {
+  if (!gate.blocked || issues.length === 0) return false;
+  const detail = issues.slice(0, 3).map((issue) => `${issue.message}${issue.action ? `（处理：${issue.action}）` : ""}`)
+    .filter(Boolean).join("；");
+  const message = `导演台严格模式阻止${scope}：${detail || gate.message || "请先处理导演检查中的硬性问题"}。`
+    + "请到项目首页「全剧导演台」复核并修复后手动续跑重查；本次未提交新任务、未自动修复或扣费，也不计失败重试次数。";
+  updatePipeline(row, {
+    status: "attention",
+    activeJobId: null,
+    message,
+    error: { code: "DIRECTOR_REVIEW_REQUIRED", message, retryable: false },
+  });
+  return true;
+}
+
+function blockVideoSubmitForDirectorReview(row: PipelineRow, shot: Shot): boolean {
+  const gate = strictDirectorGate(row.episode_id, "video");
+  if (!gate) return false;
+  return blockPipelineForDirectorReview(row, `${shot.code} 新视频提交`, gate, directorIssuesForShot(gate, shot));
+}
+
+function blockAssemblyRenderForDirectorReview(row: PipelineRow): boolean {
+  const gate = strictDirectorGate(row.episode_id, "assembly");
+  if (!gate) return false;
+  return blockPipelineForDirectorReview(row, "自动母版派发", gate, directorIssuesForShot(gate));
 }
 
 const pipelineOperationContext = new AsyncLocalStorage<PipelineRow>();
@@ -5776,6 +5824,7 @@ async function tickGenerationStage(
         setActiveJob(row, submittedJobId, "video", shot.id, `${shot.code} 正在自动接回原即梦结果`);
         return;
       }
+      if (blockVideoSubmitForDirectorReview(row, shot)) return;
       // A reference may be withdrawn or added after the keyframe stage. Repair the
       // actual dependency before rewriting video text against unavailable assets.
       // Already-submitted remote jobs above always reconnect first, never resubmit.
@@ -6177,13 +6226,18 @@ async function tickDirectorRegeneration(baseUrl: string, row: PipelineRow, confi
   }
   if (!row.active_job_id) {
     const shot = getShot(task.shotId);
-    if (!shot || !state.assemblyId || !selectedAssets(task.shotId, "image")) {
+    if (!shot || !state.assemblyId) {
       mark("failed", "分镜或优选关键帧不存在，无法发起视频重生成", undefined, "KEYFRAME_REQUIRED");
       return;
     }
     if (plan.inputVersion && plan.inputVersion !== assemblyDirectorInputVersion(state.assemblyId)) {
       updatePipeline(row, { state: { ...state, directorRegeneration: undefined, directorRunKey: undefined },
         message: "导演返工输入已被修改，保留当前剪辑并按当前内容重新审片，不执行旧指令" });
+      return;
+    }
+    if (blockVideoSubmitForDirectorReview(row, shot)) return;
+    if (!selectedAssets(task.shotId, "image")) {
+      mark("failed", "分镜或优选关键帧不存在，无法发起视频重生成", undefined, "KEYFRAME_REQUIRED");
       return;
     }
     const promptReadiness = videoPromptReadiness(shot);
@@ -6685,6 +6739,7 @@ async function tickRenderMaster(row: PipelineRow): Promise<void> {
   ensureSampleAssemblyDeliveryRoute(state.assemblyId);
   if (subtitleRecoveryBlocked(row, state)) return;
   if (!state.masterRenderId) {
+    if (blockAssemblyRenderForDirectorReview(row)) return;
     const queued = await queueAssemblyRender(state.assemblyId);
     if (!queued.ok) throw new PipelineApiError("ASSEMBLY_RENDER_BLOCKED", queued.error);
     state = { ...state, masterRenderId: queued.render.id };
@@ -6699,6 +6754,7 @@ async function tickRenderMaster(row: PipelineRow): Promise<void> {
   // master ID remains in the checkpoint. An active old render must settle first.
   if (!["queued", "running"].includes(render.status) && (!masterRenderVersionMatches(state.assemblyId, render)
     || (render.status === "succeeded" && (!render.outputPath || !existsSync(render.outputPath))))) {
+    if (blockAssemblyRenderForDirectorReview(row)) return;
     const queued = await queueAssemblyRender(state.assemblyId);
     if (!queued.ok) throw new PipelineApiError("ASSEMBLY_RENDER_BLOCKED", queued.error);
     updatePipeline(row, { state: { ...state, masterRenderId: queued.render.id, subtitleTrackId: undefined,
@@ -6710,6 +6766,7 @@ async function tickRenderMaster(row: PipelineRow): Promise<void> {
     const attempts = state.renderAttempts?.["render-master"] ?? 0;
     if (attempts >= MAX_TARGET_RETRIES && !continuousRepairEnabled()) throw new PipelineApiError("RENDER_RETRY_EXHAUSTED",
       `无字幕母版已实际重新渲染 ${attempts} 次仍失败，保留失败记录：${render.error?.message ?? "渲染失败"}`);
+    if (blockAssemblyRenderForDirectorReview(row)) return;
     const queued = await queueAssemblyRender(state.assemblyId);
     if (!queued.ok) throw new PipelineApiError("ASSEMBLY_RENDER_BLOCKED", queued.error);
     updatePipeline(row, { state: { ...state, masterRenderId: queued.render.id,

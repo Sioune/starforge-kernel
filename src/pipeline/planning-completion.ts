@@ -3,6 +3,7 @@ import { all, fromJson } from "../db.ts";
 import { getEpisode, listShots, type Shot } from "../domain.ts";
 import { assetCoverageBasis } from "../assets/asset-coverage-basis.ts";
 import { buildUserPrompt, extractJson, validateResplitPlan, type ResplitOptions } from "../import/shot-resplit.ts";
+import { seriesPromptContext } from "../narrative/series-director.ts";
 
 export type PlanningStage = "resplit" | "mount-assets";
 export type PlanningCompletion = {
@@ -14,8 +15,11 @@ const signature = (value: unknown) => createHash("sha256").update(JSON.stringify
 export function planningSource(episodeId: string) {
   const episode = getEpisode(episodeId);
   if (!episode) return;
+  const directorContext = seriesPromptContext(episodeId).trim();
   return { code: episode.code, title: episode.title, synopsis: episode.synopsis,
-    sourceScript: episode.sourceScript, durationSec: Math.round(episode.durationMs / 1000) };
+    sourceScript: episode.sourceScript, durationSec: Math.round(episode.durationMs / 1000),
+    // 缺失时不添加字段，保证旧项目规划指纹不变。
+    ...(directorContext ? { seriesPromptContext: directorContext } : {}) };
 }
 const planFields = ["title", "durationSec", "logline", "firstFrame", "beats", "performance", "camera",
   "dialogue", "narration", "lastFrame", "focusCharacters", "cognitionTasks", "imagePrompt", "videoPrompt"];

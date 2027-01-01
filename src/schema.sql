@@ -1104,3 +1104,22 @@ CREATE TABLE IF NOT EXISTS assembly_upscale_runs (
   finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_assembly_upscale_runs_lookup ON assembly_upscale_runs(assembly_id, started_at DESC);
+
+-- 跨集叙事导演：项目级提示模式（默认 advisory，不落默许行）与每集导演意图草稿。
+CREATE TABLE IF NOT EXISTS drama_director_modes (
+  drama_id   TEXT PRIMARY KEY REFERENCES dramas(id) ON DELETE CASCADE,
+  mode       TEXT NOT NULL DEFAULT 'advisory' CHECK(mode IN ('advisory','strict')),
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS episode_series_briefs (
+  episode_id          TEXT PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,
+  drama_id            TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  brief_json          TEXT NOT NULL DEFAULT '{}',
+  source_hash         TEXT NOT NULL DEFAULT '',
+  previous_episode_id TEXT,
+  previous_hash       TEXT NOT NULL DEFAULT '',
+  revision            INTEGER NOT NULL DEFAULT 1,
+  created_at          TEXT NOT NULL,
+  updated_at          TEXT NOT NULL
+);

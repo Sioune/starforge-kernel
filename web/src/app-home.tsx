@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { createDraftReadFence } from "./draft-read-fence.ts";
 import { api, type Drama, type EpisodeSummary, type ImportPreview, type ImportResult, type ProductionContract } from "./api.ts";
 import { useAsync, StudioHero, ErrorLine, useManagementConfirmation, Crumbs, prefetchEpisodeNavigation } from "./app-shared.tsx";
+import { SeriesDirectorPanel } from "./series-director.tsx";
 import { RECAP_TEMPLATES, type RecapTemplateId } from "../../src/shared/recap-template.ts";
 import { AUTOMATIC_IMAGE_LIMIT_KEY, automaticImageLimit, MAX_AUTOMATIC_IMAGE_LIMIT, parseAutomaticImageLimit } from "../../src/shared/automatic-image-limit.ts";
 
@@ -570,6 +571,13 @@ export function DramaView({ dramaId }: { dramaId: string }) {
       <p className="sub">{data?.drama.description || "还没有简介"}</p>
 
       {data?.drama && <ProjectControlCenter drama={data.drama} onSaved={reload} />}
+      {data?.drama && (
+        <SeriesDirectorPanel
+          key={data.drama.id}
+          dramaId={data.drama.id}
+          episodes={data.episodes}
+        />
+      )}
       {data?.drama && <DramaRecapTemplateSettings key={data.drama.id} dramaId={data.drama.id} />}
 
       <div className="card">

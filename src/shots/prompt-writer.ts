@@ -17,6 +17,7 @@ import { compactVideoSafety, stripVideoSystemBlocks, videoFeedbackContext, video
 import { videoPromptAudioIssues } from "./video-prompt-audio.ts";
 import { productionReviewRules } from "../workflow/review-rules.ts";
 import { sceneBackgroundPrompt, stripSceneBackgroundPrompt } from "./scene-background.ts";
+import { buildShotDirectorContext } from "../narrative/director-context.ts";
 
 /**
  * 分镜的两类 AI 提示词。
@@ -530,6 +531,8 @@ export type PreparedShotPromptRequest = {
   videoCharacterCountContract: string;
   videoCharacterIdentityContract: string;
   cognitionBlock: string;
+  /** 仅用于文本编导写作参考；绝不拼入最终生图/生视频提示词。 */
+  directorContext: string;
   videoReferencePlan?: ReturnType<typeof planShotReferences>;
   videoReferenceManifest: string;
   videoSourceSignature: string;
@@ -681,10 +684,12 @@ export function prepareShotPromptRequest(
     );
   }
 
+  const directorContext = buildShotDirectorContext(shot);
   const prompt = target === "video" ? [
     productionReviewRules("video-prompt"),
     productionContractContext(drama), videoStoryContext(shot, aspectRatio),
     sceneBackgroundPrompt("video"),
+    directorContext,
     options.videoModel ? "# 视频模型\n" + options.videoModel : "",
     "# 优选图读取规则\n只读取实际提供的图像。四格顺序为左上→右上→左下→右下，不等于等长时间段。没有视觉能力时依据确认分镜和参考映射，不宣称看到了像素。",
     videoReferenceManifest, compactVideoSafety(videoReferencePlan?.characterNames ?? []),
@@ -698,6 +703,7 @@ export function prepareShotPromptRequest(
     sceneBackgroundPrompt("keyframe"),
     "# 本镜已挂载的资产", assets.text, cognitionBlock, imageReferenceContract, avoidBlock, qcFeedbackBlock,
     safetyPresentationGuard(shot),
+    directorContext,
     "# 任务\n逐格写清四个连续状态，汇总一张2×2关键帧总图。",
   ].filter(Boolean).join("\n");
 
@@ -716,6 +722,7 @@ export function prepareShotPromptRequest(
       videoCharacterCountContract,
       videoCharacterIdentityContract,
       cognitionBlock,
+      directorContext,
       videoReferencePlan,
       videoReferenceManifest,
       videoSourceSignature: target === "video" ? videoSourceSignature(shot, options.videoModel, videoReferenceManifest) : "",

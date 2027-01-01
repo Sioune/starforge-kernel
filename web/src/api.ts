@@ -138,6 +138,67 @@ export type ProjectDashboard = {
   deliveries: { assemblies: number; rendered: number; subtitled: number };
   storage: { bytes: number; files: number };
 };
+export type DirectorMode = "advisory" | "strict";
+export type SeriesBrief = {
+  goal: string;
+  opening: string;
+  turningPoint: string;
+  ending: string;
+  hook: string;
+  carryover: string;
+  intentionalBreak: string;
+};
+export type SeriesCard = {
+  episodeId: string;
+  code: string;
+  title: string;
+  ord: number;
+  brief: SeriesBrief;
+  revision: number;
+  stale: boolean;
+  previousEpisodeId: string | null;
+  previousCode: string;
+  previousEnding: string;
+  previousHook: string;
+  handoff: "first" | "missing" | "stale" | "linked" | "intentional" | "unplanned";
+  handoffMessage: string;
+};
+export type DirectorStage = "story" | "video" | "assembly";
+export type DirectorIssue = {
+  stage: DirectorStage;
+  code: string;
+  severity: "warning" | "error";
+  message: string;
+  action: string;
+  shotCode?: string;
+  timeMs?: number;
+};
+export type DirectorReadiness = {
+  episodeId: string;
+  dramaId: string;
+  mode: DirectorMode;
+  card: SeriesCard;
+  planStatus: string;
+  shotCount: number;
+  targetMs: number;
+  plannedMs: number;
+  keyframeCount: number;
+  blindStatus: string;
+  assemblyId: string | null;
+  issues: DirectorIssue[];
+  blocked: boolean;
+};
+export type DirectorReadinessOverview = {
+  dramaId: string;
+  mode: DirectorMode;
+  episodes: DirectorReadiness[];
+};
+export type DirectorGate = {
+  blocked: boolean;
+  message: string;
+  issues: DirectorIssue[];
+  mode: DirectorMode;
+};
 export type Episode = {
   id: string; dramaId: string; code: string; title: string; ord: number;
   synopsis: string; sourceScript: string; seasonNo: number | null;
@@ -1130,6 +1191,14 @@ export const api = {
     call<{ drama: Drama }>("PATCH", `/api/dramas/${id}/engine-preferences`, { patch }),
   drama: (id: string) => call<{ drama: Drama; episodes: EpisodeSummary[] }>("GET", `/api/dramas/${id}`, undefined, { cacheMs: 15_000 }),
   dramaDashboard: (id: string) => call<{ dashboard: ProjectDashboard }>("GET", `/api/dramas/${id}/dashboard`),
+  directorReadiness: (dramaId: string) =>
+    call<{ ok: true; overview: DirectorReadinessOverview }>("GET", `/api/dramas/${dramaId}/director-readiness`),
+  episodeDirectorReadiness: (episodeId: string) =>
+    call<{ ok: true; readiness: DirectorReadiness }>("GET", `/api/episodes/${episodeId}/director-readiness`),
+  setDirectorMode: (dramaId: string, mode: DirectorMode) =>
+    call<{ ok: true; mode: DirectorMode }>("PATCH", `/api/dramas/${dramaId}/director-mode`, { mode }),
+  saveSeriesBrief: (episodeId: string, brief: SeriesBrief, expectedRevision: number) =>
+    call<{ ok: true; card: SeriesCard }>("PUT", `/api/episodes/${episodeId}/series-brief`, { brief, expectedRevision }),
   dramaManagementImpact: (id: string) =>
     call<{ impact: DramaManagementImpact }>("GET", `/api/dramas/${id}/management-impact`),
   resetDramaForManagement: (id: string, confirmTitle: string) =>

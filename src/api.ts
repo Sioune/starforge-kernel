@@ -19,8 +19,10 @@ import { manualMutationTarget, beginManualIntervention, settleManualIntervention
 import { currentSafetyAdaptation, directHarmPresentationIssue, safetyPresentationGuard } from "./shots/image-safety-adaptation.ts";
 import { annotateExisting, executeEpisodeImport, planEpisodeImport } from "./import/episode-import.ts";
 import {
-  buildSystemPrompt, buildUserPrompt, extractJson, extractSourceCharacterNames, extractSourceGenericCharacterNames, RESPLIT_OUTPUT_SCHEMA,
-  resplitEpisode, resplitSourceProblem, summarizeNarrative, validateResplitPlan, type ResplitOptions,
+  buildSystemPrompt, buildUserPrompt, DIRECTOR_CONTEXT_CLOSE, DIRECTOR_CONTEXT_OPEN, directorContextVersionFor, extractJson,
+  extractSourceCharacterNames, extractSourceGenericCharacterNames, RESPLIT_OUTPUT_SCHEMA,
+  resplitEpisode, resplitSourceProblem, sourceDirectorContext, summarizeNarrative, validateResplitPlan,
+  type ResplitOptions, type ResplitSource,
 } from "./import/shot-resplit.ts";
 import {
   buildEpisodeCognitionPlan, cognitionBriefForEpisode, getEpisodeCognitionPlan,
@@ -223,6 +225,10 @@ import { resolveEpisodePacing } from "./shared/episode-pacing.ts";
 import {
   deriveEpisodeCausalityPlan, getEpisodeCausality, reviseCausalitySegment, saveEpisodeCausalityPlan,
 } from "./narrative/story-causality.ts";
+import {
+  saveSeriesBrief, seriesPromptContext, setDirectorMode,
+} from "./narrative/series-director.ts";
+import { getDirectorReadiness, getSeriesReadiness } from "./narrative/director-readiness.ts";
 import { buildEpisodePrevisCanvas, saveEpisodePrevisManual } from "./previs/director-previs.ts";
 import {
   buildAssemblyPrevisReview, compareAssemblyVersionDiff, listAssemblyVersionEntries, prepareLocalShotRepair,
@@ -1501,6 +1507,90 @@ api.get("/episodes/:id/causality", (c) => {
   }
 });
 
+const SERIES_BRIEF_FIELDS = ["goal", "opening", "turningPoint", "ending", "hook", "carryover", "intentionalBreak"] as const;
+
+api.get("/dramas/:id/director-readiness", (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  try {
+    return c.json({ ok: true, overview: getSeriesReadiness(drama.id) });
+  } catch (error) {
+    const coded = error as Error & { code?: string; status?: number };
+    return fail(c as never, coded.status ?? 400, coded.code ?? "DIRECTOR_READINESS_FAILED", coded.message || String(error));
+  }
+});
+
+api.get("/episodes/:id/director-readiness", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  try {
+    return c.json({ ok: true, readiness: getDirectorReadiness(episode.id) });
+  } catch (error) {
+    const coded = error as Error & { code?: string; status?: number };
+    return fail(c as never, coded.status ?? 400, coded.code ?? "DIRECTOR_READINESS_FAILED", coded.message || String(error));
+  }
+});
+
+api.patch("/dramas/:id/director-mode", async (c) => {
+  const drama = getDrama(c.req.param("id"));
+  if (!drama) return fail(c as never, 404, "DRAMA_NOT_FOUND", "漫剧不存在");
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return fail(c as never, 400, "DIRECTOR_MODE_BODY_INVALID", "请求体必须是 JSON 对象");
+  }
+  if (body.dramaId !== undefined && body.dramaId !== drama.id) {
+    return fail(c as never, 400, "DRAMA_SCOPE_MISMATCH", "请求体项目与路径不一致；只允许切换路径指定项目的导演模式");
+  }
+  if (body.mode !== "advisory" && body.mode !== "strict") {
+    return fail(c as never, 400, "DIRECTOR_MODE_INVALID", "导演模式只能是 advisory 或 strict");
+  }
+  try {
+    return c.json({ ok: true, mode: setDirectorMode(drama.id, body.mode) });
+  } catch (error) {
+    const coded = error as Error & { code?: string; status?: number };
+    return fail(c as never, coded.status ?? 400, coded.code ?? "DIRECTOR_MODE_SAVE_FAILED", coded.message || String(error));
+  }
+});
+
+api.put("/episodes/:id/series-brief", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return fail(c as never, 400, "SERIES_BRIEF_BODY_INVALID", "请求体必须是 JSON 对象");
+  }
+  if (body.episodeId !== undefined && body.episodeId !== episode.id) {
+    return fail(c as never, 400, "EPISODE_SCOPE_MISMATCH", "请求体剧集与路径不一致；只允许更新路径指定的本集");
+  }
+  if (body.dramaId !== undefined && body.dramaId !== episode.dramaId) {
+    return fail(c as never, 400, "DRAMA_SCOPE_MISMATCH", "请求体项目与路径剧集归属不一致");
+  }
+  const brief = body.brief;
+  if (!brief || typeof brief !== "object" || Array.isArray(brief)) {
+    return fail(c as never, 400, "SERIES_BRIEF_REQUIRED", "缺少导演意图 brief 对象");
+  }
+  const briefRecord = brief as Record<string, unknown>;
+  if (briefRecord.episodeId !== undefined && briefRecord.episodeId !== episode.id) {
+    return fail(c as never, 400, "EPISODE_SCOPE_MISMATCH", "导演意图中的剧集归属与路径不一致");
+  }
+  if (briefRecord.dramaId !== undefined && briefRecord.dramaId !== episode.dramaId) {
+    return fail(c as never, 400, "DRAMA_SCOPE_MISMATCH", "导演意图中的项目归属与路径剧集不一致");
+  }
+  const cleanBrief: Record<string, unknown> = {};
+  for (const field of SERIES_BRIEF_FIELDS) {
+    if (briefRecord[field] !== undefined) cleanBrief[field] = briefRecord[field];
+  }
+  const expectedRevision = body.expectedRevision;
+  try {
+    return c.json({ ok: true, card: saveSeriesBrief(episode.id, cleanBrief, expectedRevision as number) });
+  } catch (error) {
+    const coded = error as Error & { code?: string; status?: number };
+    const code = typeof coded.code === "string" && coded.code ? coded.code : "SERIES_BRIEF_SAVE_FAILED";
+    const message = coded.message || String(error);
+    return fail(c as never, coded.status === 409 ? 409 : 400, code, message);
+  }
+});
+
 api.get("/episodes/:id/previs", (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
@@ -1755,13 +1845,27 @@ type CodexResplitJobOptions = {
 
 function resplitSourceFor(episode: ReturnType<typeof getEpisode>) {
   if (!episode) throw new Error("剧集不存在");
+  const directorContext = seriesPromptContext(episode.id).trim();
   return {
     code: episode.code,
     title: episode.title,
     synopsis: episode.synopsis,
     sourceScript: episode.sourceScript,
     durationSec: Math.round(episode.durationMs / 1000),
+    ...(directorContext ? { seriesPromptContext: directorContext } : {}),
   };
+}
+
+function promptSeriesDirectorContext(prompt: string): string {
+  const start = prompt.indexOf(DIRECTOR_CONTEXT_OPEN);
+  if (start < 0) return "";
+  const end = prompt.indexOf(DIRECTOR_CONTEXT_CLOSE, start + DIRECTOR_CONTEXT_OPEN.length);
+  if (end < 0) return "";
+  return prompt.slice(start + DIRECTOR_CONTEXT_OPEN.length, end).trim();
+}
+
+function resplitDirectorContextStale(storedPrompt: string, source: ResplitSource): boolean {
+  return promptSeriesDirectorContext(storedPrompt) !== sourceDirectorContext(source);
 }
 
 function repairCodexResplitPrompt(issues: string[]): string {
@@ -1869,6 +1973,19 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
   if (!options) {
     return c.json({ ok: true, status: "failed", job, error: { code: "CODEX_JOB_INPUT_MISSING", message: "本机智能体任务缺少拆镜约束" } });
   }
+  const storedPrompt = typeof stored.request.prompt === "string" ? stored.request.prompt : "";
+  if (resplitDirectorContextStale(storedPrompt, currentSource)) {
+    return c.json({
+      ok: true,
+      status: "stale",
+      job,
+      note: "等待期间项目导演意图或上集承接已变化，旧拆镜结果不再适用；请重新创建拆镜任务。",
+      error: {
+        code: "RESPLIT_DIRECTOR_CONTEXT_CHANGED",
+        message: "本机拆镜结果对应的导演意图或上集承接已变化，已阻止使用陈旧结果。",
+      },
+    });
+  }
   const text = job.output?.kind === "text" ? job.output.text : "";
   let parsed: unknown;
   let parseError: string | undefined;
@@ -1957,6 +2074,7 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
       variantLabel: options.narrativeEnhancement ? "正式工作流 · 对白优先" : "历史兼容 · 标准 EP",
       narrativeAudit: summarizeNarrative(validated.shots),
       ...(validated.storyPlan ? { storyPlan: validated.storyPlan } : {}),
+      directorContextVersion: directorContextVersionFor(currentSource),
     },
     options,
   });
@@ -1976,7 +2094,7 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
     targetSeconds?: number;
     profileId?: string;
     narrativeEnhancement?: boolean;
-    plan?: { shots?: unknown[]; storyPlan?: unknown };
+    plan?: { shots?: unknown[]; storyPlan?: unknown; directorContextVersion?: unknown };
     /** 明确确认放弃旧产出后置 true —— 素材会被保留（脱离分镜）而非销毁 */
     force?: boolean;
   };
@@ -1998,6 +2116,12 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
   let shots: unknown[] | null = Array.isArray(body.plan?.shots) ? (body.plan!.shots as unknown[]) : null;
   let storyPlanInput: unknown;
   if (shots) {
+    const requestedDirectorVersion = body.plan!.directorContextVersion;
+    if (requestedDirectorVersion !== undefined
+      && requestedDirectorVersion !== directorContextVersionFor(source)) {
+      return fail(c as never, 409, "RESPLIT_DIRECTOR_CONTEXT_CHANGED",
+        "方案生成后项目导演意图或上集承接已变化，已阻止写入陈旧结果；请重新拆镜。");
+    }
     // 调用方传入了完整方案（预览/本机智能体回执）：连同 storyPlan 一起校验，
     // 不能只校验 shots 后把原始 storyPlan 直接落库。
     storyPlanInput = body.plan!.storyPlan;

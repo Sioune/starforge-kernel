@@ -12,6 +12,7 @@ import { withMediaWork } from "../runtime/media-work.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { resolveAssemblyAdviceClip, resolveAssemblyAdviceTrim } from "../shared/assembly-advice.ts";
 import { buildAssemblyPrevisReview } from "./previs-rework.ts";
+import { episodeDirectorBinding } from "../narrative/director-context.ts";
 
 export type AssemblyAdvice = {
   clipId?: string;
@@ -433,6 +434,8 @@ export async function askAssemblyAdvisor(
   });
   const route = assertWorkflowProfileAllowed({ mode, capability: "text", profileId, channelLabel: "AI 总装导演" });
   if (!route.ok) return { ok: false, error: route.error.message, code: route.error.code, retryable: false };
+  // 请求内容与输入版本绑定同一份有效导演意图/已确认因果计划；无效或过期内容不注入。
+  const directorBinding = episodeDirectorBinding(assembly.episodeId);
 
   const now = nowIso();
   run(
@@ -550,6 +553,8 @@ export async function askAssemblyAdvisor(
   }
   const userPrompt = JSON.stringify({
     request: clean,
+    ...(directorBinding.context ? { directorContext: directorBinding.context } : {}),
+    ...(directorBinding.versionKey ? { directorBindingVersion: directorBinding.versionKey } : {}),
     assembly: {
       id: assembly.id,
       dramaTitle: assembly.dramaTitle,
@@ -674,7 +679,11 @@ export function assemblyDirectorInputVersion(assemblyId: string): string | undef
     const shot = getShot(id);
     return shot ? shotContext(shot) : { shotId: id, missing: true };
   });
-  return createHash("sha256").update(JSON.stringify([dependencies.version, story])).digest("hex");
+  const directorBinding = episodeDirectorBinding(assembly.episodeId);
+  // 未填导演意图或没有有效因果计划时不追加任何字段，输入版本与旧版完全一致。
+  const payload: unknown[] = [dependencies.version, story];
+  if (directorBinding.versionKey) payload.push({ directorBindingVersion: directorBinding.versionKey });
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
 }
 
 function markLatestAdviceApplication(
