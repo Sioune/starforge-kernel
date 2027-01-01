@@ -14,6 +14,7 @@ import { DEFAULT_BGM_VOLUME_DB } from "../../src/shared/bgm-volume.ts";
 import { ANCIENT_CHARACTER_STYLE_IDS, ANCIENT_CHARACTER_THEMES, ancientCharacterCard, isAncientCharacterStyle } from "../../src/shared/character-label-style.ts";
 import { CharacterLabelCard, LiveCharacterLabelCard } from "./CharacterLabelCard.tsx";
 import { mergeCharacterLabelCues } from "../../src/shared/character-label-cues.ts";
+import { AssemblyPrevisReworkPanel } from "./previs-panel.tsx";
 import { characterLabelChanges, reconcileCharacterLabelSave, reconcileCharacterLabelRead, missingCharacterLabelDraftIds, discardDeletedCharacterLabelDraft } from "./character-label-draft.ts";
 function statusLabel(status: string): string {
   return {
@@ -1543,6 +1544,8 @@ function AssemblyDetailPage({ assemblyId, automationMode, defaultDirectorProfile
           <span>{qc.excludedShots!.map((shot) => `${shot.code} ${shot.title}`).join("、")} 为人工移出，不计作素材缺失。</span>
         </div>
       )}
+
+      <AssemblyPrevisReworkPanel assemblyId={assemblyId} />
 
       <div className="assembly-workspace">
         <div className="card assembly-clip-list">

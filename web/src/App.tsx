@@ -1394,12 +1394,13 @@ export default function App() {
 
   // Opening, hydrating and switching projects are read-only. Mode defaults are
   // persisted only by changeAutomationMode, after an explicit user selection.
+  const activeDrama = (projects.data?.dramas ?? []).find((item) => item.id === activeDramaId);
   const projectScope = useMemo<ProjectScope>(() => ({
     dramaId: activeDramaId,
     enginePreferences,
+    productionContract: activeDrama?.productionContract ?? null,
     setEnginePreference,
-  }), [activeDramaId, enginePreferences, setEnginePreference]);
-  const activeDrama = (projects.data?.dramas ?? []).find((item) => item.id === activeDramaId);
+  }), [activeDramaId, enginePreferences, activeDrama?.productionContract, setEnginePreference]);
   const lastDramaId = activeDramaId;
 
   useEffect(() => {

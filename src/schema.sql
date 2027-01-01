@@ -60,6 +60,62 @@ CREATE TABLE IF NOT EXISTS shot_prop_continuity_decisions (
 CREATE INDEX IF NOT EXISTS idx_shot_prop_continuity_decisions
   ON shot_prop_continuity_decisions(shot_id);
 
+-- 剧情因果计划：显式记录场次、人物目标/阻碍/触发/决定/反应/结果与观众必懂事实，
+-- 以原剧本与分镜指纹校验版本，过期后必须重新核对。
+CREATE TABLE IF NOT EXISTS episode_causality_plans (
+  id          TEXT PRIMARY KEY,
+  episode_id  TEXT NOT NULL UNIQUE REFERENCES episodes(id) ON DELETE CASCADE,
+  drama_id    TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  plan_json   TEXT NOT NULL DEFAULT '{}',
+  source_hash TEXT NOT NULL DEFAULT '',
+  shots_hash  TEXT NOT NULL DEFAULT '',
+  status      TEXT NOT NULL DEFAULT 'pending',
+  derived     INTEGER NOT NULL DEFAULT 0,
+  revision    INTEGER NOT NULL DEFAULT 1,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_episode_causality_plans_drama
+  ON episode_causality_plans (drama_id, updated_at DESC);
+
+-- 导演预演画布人工编辑：关系、证据/备注、节点位置、音效标记与参考音轨标签。
+CREATE TABLE IF NOT EXISTS episode_previs_manuals (
+  episode_id  TEXT PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,
+  drama_id    TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  manual_json TEXT NOT NULL DEFAULT '{}',
+  source_hash TEXT NOT NULL DEFAULT '',
+  shots_hash  TEXT NOT NULL DEFAULT '',
+  revision    INTEGER NOT NULL DEFAULT 1,
+  updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_episode_previs_manuals_drama
+  ON episode_previs_manuals (drama_id, updated_at DESC);
+
+-- 独立观众盲审：第一步只存按顺序的可见/可听材料与复述，第二步才对照原剧本/因果事实。
+CREATE TABLE IF NOT EXISTS blind_audience_reviews (
+  id              TEXT PRIMARY KEY,
+  episode_id      TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  drama_id        TEXT NOT NULL REFERENCES dramas(id) ON DELETE CASCADE,
+  mode            TEXT NOT NULL DEFAULT 'previs',
+  status          TEXT NOT NULL DEFAULT 'draft',
+  packet_json     TEXT NOT NULL DEFAULT '{}',
+  mapping_json    TEXT NOT NULL DEFAULT '{}',
+  retelling_json  TEXT,
+  comparison_json TEXT,
+  input_hash      TEXT NOT NULL DEFAULT '',
+  plot_hash       TEXT NOT NULL DEFAULT '',
+  reviewed_visual INTEGER NOT NULL DEFAULT 0,
+  degraded_reason TEXT,
+  profile_label   TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_blind_audience_episode
+  ON blind_audience_reviews (episode_id, mode, created_at DESC);
+
 -- 人物认知系统：与既有分镜、提示词和媒体产物解耦。
 -- 档案记录“观众应如何记住角色”，剧集计划记录本集认知节奏，台账累计熟悉度。
 CREATE TABLE IF NOT EXISTS character_cognition_profiles (

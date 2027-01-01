@@ -1,6 +1,7 @@
 import { KEYFRAME_ROUND_REPLANS, keyframeImageLimit, newKeyframeRound, canReplanKeyframe,
   recordKeyframeGeneration, recordKeyframeQc, keyframeRoundFailed, canRetryKeyframeExecution, keyframeImageAttempts, type KeyframeRound } from "./keyframe-round.ts";
 import { createHash } from "node:crypto";
+import { explicitPacingOverride, resolveEpisodePacing } from "../shared/episode-pacing.ts";
 import { internalApiHeaders } from "../internal-api.ts";
 
 /** 同一输入下自动重规划的上限；达到后停止自动重试，等待人工接受或修改提示词。 */
@@ -7002,19 +7003,21 @@ function startFreshEpisodePipeline(
   const episode = getEpisode(episodeId);
   if (!episode) throw new PipelineApiError("EPISODE_NOT_FOUND", "剧集不存在");
   const projectPacing = getDrama(episode.dramaId)?.productionContract.pacing;
-  const projectDefaults = {
-    minSeconds: projectPacing?.minShotSeconds ?? DEFAULT_CONFIG.minSeconds,
-    maxSeconds: projectPacing?.maxShotSeconds ?? DEFAULT_CONFIG.maxSeconds,
-    targetSeconds: projectPacing?.targetEpisodeSeconds ?? DEFAULT_CONFIG.targetSeconds,
-  };
   const current = rowForEpisode(episodeId);
   if (current?.status === "running") return getEpisodePipeline(episodeId);
+  const pacing = resolveEpisodePacing(
+    explicitPacingOverride(input),
+    projectPacing,
+    {
+      minSeconds: DEFAULT_CONFIG.minSeconds,
+      maxSeconds: DEFAULT_CONFIG.maxSeconds,
+      targetSeconds: DEFAULT_CONFIG.targetSeconds,
+    },
+  );
   const config: EpisodePipelineConfig = {
     ...DEFAULT_CONFIG,
     ...input,
-    minSeconds: Math.max(1, Number(input.minSeconds ?? projectDefaults.minSeconds)),
-    maxSeconds: Math.max(Number(input.minSeconds ?? projectDefaults.minSeconds), Number(input.maxSeconds ?? projectDefaults.maxSeconds)),
-    targetSeconds: Math.max(1, Number(input.targetSeconds ?? projectDefaults.targetSeconds)),
+    ...pacing,
     narrativeEnhancement: true,
     autoApproveAssets: true,
     finishTarget: "subtitled-final",
@@ -7331,9 +7334,14 @@ export function resetEpisodePipeline(
     }
   }
 
+  // 旧运行的 pacing 属于历史设置；显式重置时按“本次手动覆盖 > 当前项目设置 > 默认”
+  // 重新解析。续跑仍走 resumeEpisodePipeline，原样保留已确认的历史设置。
+  const { minSeconds: _oldMin, maxSeconds: _oldMax, targetSeconds: _oldTarget, ...storedNonPacing } = pipelineConfig(row);
+  const explicitPacing = explicitPacingOverride(input);
   return startFreshEpisodePipeline(episodeId, {
-    ...pipelineConfig(row),
+    ...storedNonPacing,
     ...input,
+    ...explicitPacing,
     resplitPolicy: mode === "from-script" ? "rebuild" : "continue",
   });
 }

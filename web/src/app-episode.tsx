@@ -6,10 +6,12 @@ import { IdentityDecisionCard } from "./identity-decision-card.tsx";
 import {PipelineMessage} from "./pipeline-message.tsx";
 import { createDraftReadFence } from "./draft-read-fence.ts";
 import { type AssetListItem } from "./api.ts";
-import { api, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
+import { api, invalidateEpisodeContentReads, type EpisodePipeline, type Job, type EpisodeMountPlan, type MountedEntity, type PropRemovalPlan, type ShotAssetRef, type ReplaceBlocked, type ResplitPlan, type ResplitShot, type Shot, type ShotReference } from "./api.ts";
 import { AUTOMATION_MODE_DEFAULTS, resolveAutomationMode } from "../../src/shared/automation-mode.ts";
 import { PIPELINE_EXECUTION_MODE_LABELS, type PipelineExecutionMode } from "../../src/shared/pipeline-mode.ts";
 import { PROP_STATES, PROP_STATE_LABELS, type PropState } from "../../src/shots/prop-state-evidence.ts";
+import { DEFAULT_EPISODE_PACING, episodePacingSource, explicitPacingOverride, resolveEpisodePacing } from "../../src/shared/episode-pacing.ts";
+import { BlindAudiencePanel, DirectorPrevisPanel, StoryCausalityPanel } from "./previs-panel.tsx";
 import { stripClientReferenceManifests, ErrorLine, useEnginePreference, ProjectScopeContext, useAsync, profilesForMode, engineProfileLabel, displayErrorCode, JIMENG_VIDEO_MODELS, JIMENG_LATEST_VIDEO_MODEL, isJimengVideoAdapter, isJimengVideoProfileId, Crumbs, categoryLabel, ITEM_TYPE_LABEL, STATUS_LABEL, KIND_LABEL, categoryOptionsFor, ASSET_CATEGORY_META } from "./app-shared.tsx";
 
 export function ScriptBody({ text }: { text: string }) {
@@ -167,6 +169,10 @@ export function ShotDetail({ shot, onSaved }: { shot: Shot; onSaved: () => void 
 
 type ResplitSettings = { minSeconds: number; maxSeconds: number; targetSeconds: number; profileId?: string; narrativeEnhancement: boolean };
 type ReviewedResplit = { plan: ResplitPlan; settings: ResplitSettings };
+type PacingField = "minSeconds" | "maxSeconds" | "targetSeconds";
+type PacingDraft = Partial<Record<PacingField, string>>;
+export type EpisodeWorkspaceTab = "content" | "pipeline" | "cognition" | "causality" | "previs" | "blind";
+export type EpisodeWorkspaceFocus = "shots" | "animatic" | "canvas";
 
 export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, initialReviewJobId }: {
   episodeId: string;
@@ -179,9 +185,10 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
   useEffect(() => { draftFence.open(); return () => draftFence.close(); }, [draftFence]);
   const request = useRef<{ tokens: ReturnType<typeof draftFence.captureWrite>; settings: ResplitSettings } | null>(null);
   const restoredJob = useRef<string | null>(null);
-  const [minSeconds, setMinSeconds] = useState("10");
-  const [maxSeconds, setMaxSeconds] = useState("15");
-  const [targetSeconds, setTargetSeconds] = useState("90");
+  const project = useContext(ProjectScopeContext);
+  const projectPacing = project.productionContract?.pacing;
+  const projectPacingResolved = resolveEpisodePacing(undefined, projectPacing);
+  const [pacingDrafts, setPacingDrafts] = useState<PacingDraft>({});
   const [narrativeEnhancement, setNarrativeEnhancement] = useState(true);
   const [profileId, setProfileId] = useEnginePreference("kernel.engine.episode-resplit.text", "text-codex-local");
   const [plan, setPlan] = useState<ResplitPlan | null>(null);
@@ -195,8 +202,10 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
   const resultReadOnly = useRef(Boolean(initialReviewJobId));
   const [pendingTaskResult, setPendingTaskResult] = useState<string | null>(null);
 
-  const project = useContext(ProjectScopeContext);
   const automationMode = resolveAutomationMode(project.enginePreferences);
+  const pacingOverrides = explicitPacingOverride(pacingDrafts);
+  const effectivePacing = resolveEpisodePacing(pacingOverrides, projectPacing);
+  const pacingSource = episodePacingSource(pacingOverrides, projectPacing);
   const profiles = useAsync(() => api.profilesByCapability("text"), []);
   const allowedProfiles = profilesForMode(profiles.data?.profiles ?? [], automationMode, "text");
   const modeDefaultProfileId = AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.episode-resplit.text"];
@@ -204,20 +213,22 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
     ? profileId
     : modeDefaultProfileId;
   const usesCodex = automationMode !== "deepseek";
-  const effectiveTargetSeconds = targetSeconds.trim()
-    ? Number(targetSeconds)
-    : 90;
 
   // The effective mode-compatible profile is a read-time view. Do not persist
   // it merely because this page or the profile catalogue finished loading.
 
   const settings = (enhancement = narrativeEnhancement): ResplitSettings => ({
-    minSeconds: Number(minSeconds) || 10, maxSeconds: Number(maxSeconds) || 15,
-    targetSeconds: effectiveTargetSeconds, profileId: effectiveProfileId, narrativeEnhancement: enhancement,
+    minSeconds: effectivePacing.minSeconds,
+    maxSeconds: effectivePacing.maxSeconds,
+    targetSeconds: effectivePacing.targetSeconds, profileId: effectiveProfileId, narrativeEnhancement: enhancement,
   });
   const changeSettings = () => {
     draftFence.changed("settings"); setNote(""); setBlocked(null);
     if (plan && planSettings) { setPendingPlan({ plan, settings: planSettings }); setPlan(null); setPlanSettings(null); }
+  };
+  const updatePacingDraft = (key: PacingField, value: string) => {
+    changeSettings();
+    setPacingDrafts((current): PacingDraft => ({ ...current, [key]: value }));
   };
   const receivePlan = (reviewed: ReviewedResplit, tokens: ReturnType<typeof draftFence.captureWrite>) => {
     if (!draftFence.isActiveWrite(tokens)) return;
@@ -226,8 +237,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
       setNote("拆镜方案对应提交时的设置；你随后修改的设置已保留。可明确载入原方案及原设置，或按新设置重新生成。");
       return;
     }
-    setMinSeconds(String(reviewed.settings.minSeconds)); setMaxSeconds(String(reviewed.settings.maxSeconds));
-    setTargetSeconds(String(reviewed.settings.targetSeconds)); setNarrativeEnhancement(reviewed.settings.narrativeEnhancement);
+    setNarrativeEnhancement(reviewed.settings.narrativeEnhancement);
     setPlan(reviewed.plan); setPlanSettings(reviewed.settings); setPendingPlan(null); setBlocked(null);
     setNote("拆镜审阅方案已通过校验；当前分镜和既有素材均未改动。");
   };
@@ -236,6 +246,12 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
     draftFence.changed("settings"); draftFence.changed("plan");
     const reviewed = pendingPlan;
     if (reviewed.settings.profileId && reviewed.settings.profileId !== effectiveProfileId) setProfileId(reviewed.settings.profileId);
+    setPacingDrafts({
+      minSeconds: String(reviewed.settings.minSeconds),
+      maxSeconds: String(reviewed.settings.maxSeconds),
+      targetSeconds: String(reviewed.settings.targetSeconds),
+    });
+    setNarrativeEnhancement(reviewed.settings.narrativeEnhancement);
     receivePlan(reviewed, draftFence.captureWrite(["settings", "plan"]));
   };
   useEffect(() => {
@@ -251,7 +267,8 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
     if (busy) return;
     resultReadOnly.current = false; setPendingTaskResult(null);
     draftFence.changed("plan");
-    const submitted = { tokens: draftFence.captureWrite(["settings", "plan"]), settings: settings(true) };
+    const submittedSettings = settings(true);
+    const submitted = { tokens: draftFence.captureWrite(["settings", "plan"]), settings: submittedSettings };
     request.current = submitted;
     // 新生成任务一律进入已批准的正式规则；narrativeEnhancement=false 只用于忠实恢复历史审核稿。
     setNarrativeEnhancement(true);
@@ -262,7 +279,12 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
     setPlanSettings(null); setPendingPlan(null); setBlocked(null);
     setCodexJobId(null);
     try {
-      const body = submitted.settings;
+      // 未手动修改的时长字段不随请求提交，由后端跟随当前项目设置；方案仍绑定请求时实际生效值。
+      const body = {
+        ...explicitPacingOverride(pacingDrafts),
+        profileId: submittedSettings.profileId,
+        narrativeEnhancement: true,
+      };
       if (automationMode !== "deepseek") {
         const queued = await api.queueCodexResplit(episodeId, body);
         if (!draftFence.isActiveWrite(submitted.tokens)) return;
@@ -272,7 +294,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
         return;
       }
       const res = await api.resplitPreview(episodeId, body);
-      receivePlan({ plan: res.plan, settings: body }, submitted.tokens);
+      receivePlan({ plan: res.plan, settings: submittedSettings }, submitted.tokens);
     } catch (e) {
       if (draftFence.isActiveWrite(submitted.tokens)) { setError(e instanceof Error ? e.message : String(e)); setBusy(""); }
     } finally {
@@ -380,7 +402,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
         </span>
       </div>
       <p className="hint" style={{ marginTop: 6 }}>
-        按 EP 方法论重拆本集：<strong>单镜 {minSeconds}-{maxSeconds} 秒</strong>、
+        按 EP 方法论重拆本集：<strong>单镜 {effectivePacing.minSeconds}-{effectivePacing.maxSeconds} 秒 / 目标总时长 {effectivePacing.targetSeconds} 秒</strong>、
         一镜一个主视觉任务、至多一处情绪转折、至多一个主运镜；
         分段从 0 连续覆盖到镜头结束，台词逐字保留。
       </p>
@@ -396,20 +418,30 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
         </p>
       )}
 
+      <p className="hint" style={{ margin: "6px 0 0" }}>
+        时长优先级：手动修改 &gt; 当前项目生产设置 &gt; 系统默认（{DEFAULT_EPISODE_PACING.minSeconds}–{DEFAULT_EPISODE_PACING.maxSeconds} 秒 / 目标 {DEFAULT_EPISODE_PACING.targetSeconds} 秒）。
+        当前实际生效：<strong>单镜 {effectivePacing.minSeconds}–{effectivePacing.maxSeconds} 秒 / 目标总时长 {effectivePacing.targetSeconds} 秒</strong>
+        （当前生效来源：{pacingSource === "manual" ? "手动覆盖" : pacingSource === "project" ? "当前项目设置" : "系统默认"}；
+        未改字段跟随当前项目 {projectPacingResolved.minSeconds}–{projectPacingResolved.maxSeconds} 秒 / 目标 {projectPacingResolved.targetSeconds} 秒；留空或非法值不会冒充手动覆盖）。
+      </p>
+
       <div className="grid cols-2" style={{ marginTop: 10 }}>
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>单镜时长区间（秒）</div>
           <div className="row">
-            <input aria-label="拆镜最短时长" value={minSeconds} onChange={(e) => { changeSettings(); setMinSeconds(e.target.value); }} style={{ width: 80 }} />
+            <input aria-label="拆镜最短时长" value={pacingDrafts.minSeconds ?? String(effectivePacing.minSeconds)}
+              placeholder={String(projectPacingResolved.minSeconds)} onChange={(e) => updatePacingDraft("minSeconds", e.target.value)} style={{ width: 80 }} />
             <span className="hint">-</span>
-            <input aria-label="拆镜最长时长" value={maxSeconds} onChange={(e) => { changeSettings(); setMaxSeconds(e.target.value); }} style={{ width: 80 }} />
+            <input aria-label="拆镜最长时长" value={pacingDrafts.maxSeconds ?? String(effectivePacing.maxSeconds)}
+              placeholder={String(projectPacingResolved.maxSeconds)} onChange={(e) => updatePacingDraft("maxSeconds", e.target.value)} style={{ width: 80 }} />
           </div>
         </div>
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>
-            目标总时长（秒，硬上限；默认 90 秒）
+            目标总时长（秒，硬上限；当前项目 {projectPacingResolved.targetSeconds} 秒）
           </div>
-          <input aria-label="拆镜目标总时长" value={targetSeconds} placeholder="90" onChange={(e) => { changeSettings(); setTargetSeconds(e.target.value); }} />
+          <input aria-label="拆镜目标总时长" value={pacingDrafts.targetSeconds ?? String(effectivePacing.targetSeconds)}
+            placeholder={String(projectPacingResolved.targetSeconds)} onChange={(e) => updatePacingDraft("targetSeconds", e.target.value)} />
         </div>
         <div>
           <div className="hint" style={{ marginBottom: 3 }}>执行引擎</div>
@@ -447,7 +479,7 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
       </div>
 
       {pendingPlan && <div className="hint" style={{ marginTop: 12 }}>
-        已保留 {pendingPlan.plan.shots.length} 镜原方案（单镜 {pendingPlan.settings.minSeconds}–{pendingPlan.settings.maxSeconds} 秒）。不会按新设置自动应用。
+        已保留 {pendingPlan.plan.shots.length} 镜原方案（单镜 {pendingPlan.settings.minSeconds}–{pendingPlan.settings.maxSeconds} 秒 / 目标 {pendingPlan.settings.targetSeconds} 秒）。不会按新设置自动应用。
         <button disabled={busy !== ""} onClick={loadPendingPlan}>载入原方案及原设置</button>
         <button className="ghost" disabled={busy !== ""} onClick={() => setPendingPlan(null)}>放弃保留方案</button>
       </div>}
@@ -501,9 +533,9 @@ export function ResplitPanel({ episodeId, episodeLabel, targetSec, onApplied, in
             <span><strong>{plan.shots.length}</strong> 个镜头</span>
             <span>合计 <strong>{plan.totalSeconds}</strong> 秒</span>
             {plan.variantLabel && <span className="tag accent">{plan.variantLabel}</span>}
-            {effectiveTargetSeconds && (
-              <span className={plan.totalSeconds > effectiveTargetSeconds ? "tag err" : "tag ok"}>
-                硬上限 {effectiveTargetSeconds} 秒
+            {planSettings && (
+              <span className={plan.totalSeconds > planSettings.targetSeconds ? "tag err" : "tag ok"}>
+                方案绑定 单镜 {planSettings.minSeconds}–{planSettings.maxSeconds} 秒 / 硬上限 {planSettings.targetSeconds} 秒
               </span>
             )}
             <span className="hint">模型：{plan.profileLabel ?? "自动"}</span>
@@ -597,8 +629,9 @@ export const PIPELINE_STEPS: { stage: EpisodePipeline["stage"]; label: string }[
   { stage: "delivery-qc", label: "终检" },
 ];
 
-export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, shots: episodeShots, hasExistingAssembly = false }: {
+export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, shots: episodeShots, hasExistingAssembly = false, onOpenWorkspace }: {
   episodeId: string; onChanged: () => Promise<unknown>; onContentChanged: () => Promise<unknown>; shots?: Pick<Shot, "id" | "hasPreferredVideo">[]; hasExistingAssembly?: boolean;
+  onOpenWorkspace?: (tab: EpisodeWorkspaceTab, focus?: EpisodeWorkspaceFocus) => void;
 }) {
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const pipelineResult = useAsync(() => api.episodePipeline(episodeId, showDiagnostics), [episodeId, showDiagnostics]);
@@ -609,6 +642,16 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
     [episodeId, forceResplit, showResumePreview],
   );
   const project = useContext(ProjectScopeContext);
+  const projectPacing = project.productionContract?.pacing;
+  const [pacingDrafts, setPacingDrafts] = useState<PacingDraft>({});
+  useEffect(() => { setPacingDrafts({}); }, [episodeId]);
+  const pacingOverrides = explicitPacingOverride(pacingDrafts);
+  const projectPacingResolved = resolveEpisodePacing(undefined, projectPacing);
+  const effectivePacing = resolveEpisodePacing(pacingOverrides, projectPacing);
+  const updatePacing = (key: PacingField, value: string) => {
+    setPacingDrafts((current): PacingDraft => ({ ...current, [key]: value }));
+  };
+  const pacingSource = episodePacingSource(pacingOverrides, projectPacing);
   const automationMode = resolveAutomationMode(project.enginePreferences);
   const textProfiles = useAsync(() => api.profilesByCapability("text"), []);
   const imageProfiles = useAsync(() => api.profilesByCapability("image"), []);
@@ -637,6 +680,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
   }, [episodeId, contentReads, pipelineResult.data, onContentChanged]);
   const preview = previewResult.data?.preview ?? null;
   const running = pipeline?.status === "running";
+  const keyframeGatePaused = Boolean(pipeline && pipeline.status === "paused" && pipeline.stage === "keyframe-review");
   const chosenJimengModel = JIMENG_VIDEO_MODELS.find((model) => model === jimengModel) ?? JIMENG_LATEST_VIDEO_MODEL;
   const selectedVideoProfile = (videoProfiles.data?.profiles ?? []).find((profile) => profile.id === videoProfileId);
   const usesJimeng = isJimengVideoAdapter(selectedVideoProfile?.adapter) || isJimengVideoProfileId(videoProfileId);
@@ -663,9 +707,8 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
         imageProfileId: imageProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.image"],
         videoProfileId: videoProfileId || "video-jimeng-cli",
         jimengModel: chosenJimengModel,
-        minSeconds: 10,
-        maxSeconds: 15,
-        targetSeconds: 90,
+        // 只提交显式手动修改的时长字段；未改字段由后端跟随当前项目设置或系统默认。
+        ...pacingOverrides,
         executionMode: chosenExecutionMode,
         finishTarget: "subtitled-final" as const,
         assemblyMode: "safe-auto" as const,
@@ -757,9 +800,7 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
           imageProfileId: imageProfileId || AUTOMATION_MODE_DEFAULTS[automationMode]["kernel.engine.pipeline.image"],
           videoProfileId: videoProfileId || "video-jimeng-cli",
           jimengModel: chosenJimengModel,
-          minSeconds: 10,
-          maxSeconds: 15,
-          targetSeconds: 90,
+          ...pacingOverrides,
           executionMode: chosenExecutionMode,
           finishTarget: "subtitled-final",
           assemblyMode: "safe-auto",
@@ -848,12 +889,28 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
       {pipeline && (
         <div className="pipeline-live">
           <div className="hint">当前流水线方式：{PIPELINE_EXECUTION_MODE_LABELS[pipeline.config.executionMode ?? "end-to-end"]}</div>
+          <div className="hint">本次实际时长：单镜 {pipeline.config.minSeconds}–{pipeline.config.maxSeconds} 秒 / 目标总时长 {pipeline.config.targetSeconds} 秒</div>
+          <div className="hint">续跑沿用以上已确认的历史配置，不覆盖；修改项目设置不会改写这段历史配置。</div>
           <div className="pipeline-progress"><span style={{ width: `${Math.round(pipeline.progress * 100)}%` }} /></div>
           <div className="between">
             <strong>{pipeline.stageLabel}</strong>
             <span className="mono">{Math.round(pipeline.progress * 100)}%</span>
           </div>
           <PipelineMessage text={pipeline.message} info={pipeline.messageInfo}/>
+          {keyframeGatePaused && onOpenWorkspace && (
+            <div className="pipeline-resume-audit" style={{ borderColor: "rgba(239, 179, 79, .45)" }}>
+              <strong>关键帧分段暂停点 · 生成视频前先看动态分镜</strong>
+              <span>关键帧阶段已完成并暂停，只有你手动确认后才会继续视频生成。下方快捷入口只切换查看工作台，不发送生成请求，也不会自动继续。</span>
+              <div className="row" style={{ flexWrap: "wrap", gap: 6 }}>
+                <button className="primary" onClick={() => onOpenWorkspace("previs", "animatic")}>先看动态分镜</button>
+                <button className="ghost" onClick={() => onOpenWorkspace("previs", "canvas")}>查看导演画布</button>
+                <button className="ghost" onClick={() => onOpenWorkspace("causality")}>查看剧情因果</button>
+                <button className="ghost" onClick={() => onOpenWorkspace("blind")}>查看观众盲审</button>
+                <button className="ghost" onClick={() => onOpenWorkspace("content", "shots")}>跳到本集分镜</button>
+              </div>
+              <small>保留手动选择继续：确认无误后再点击下方“关键帧已确认，继续后半程”。未授权不会触发生成。</small>
+            </div>
+          )}
           {pipeline.shotCheckpoints?.filter(node => node.identityDecisionPending || (node.status === "attention" && node.error?.code === "ASSET_DISCOVERY_DECISION"))
             .map(node => <IdentityDecisionCard key={node.id} episodeId={episodeId} shotId={node.shotId}
               refreshKey={node.updatedAt} onChanged={() => { pipelineResult.reload(); onChanged(); }} />)}
@@ -1024,6 +1081,25 @@ export function EpisodePipelinePanel({ episodeId, onChanged, onContentChanged, s
             {JIMENG_VIDEO_MODELS.map((model) => <option key={model} value={model}>{model}</option>)}
           </select>{chosenJimengModel === "Seedance 2.5 (样片模式)" && <small>总装自动输出带字幕与 BGM 的 480P 纯正片；外部超分至 720P 后上传，再加入片头片尾正式交付。</small>}
           {chosenJimengModel === "Seedance 2.6 Flash" && <small>默认生成 720P；无需超分，直接进入正式总装。</small>}</label>}
+          <div className="pipeline-pacing-config" style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "flex-end" }}>
+            <label><span>单镜最短（秒）</span><input type="number" min={1} value={pacingDrafts.minSeconds ?? String(effectivePacing.minSeconds)}
+              placeholder={String(projectPacingResolved.minSeconds)}
+              onChange={(event) => updatePacing("minSeconds", event.target.value)} style={{ width: 84 }} /></label>
+            <label><span>单镜最长（秒）</span><input type="number" min={1} value={pacingDrafts.maxSeconds ?? String(effectivePacing.maxSeconds)}
+              placeholder={String(projectPacingResolved.maxSeconds)}
+              onChange={(event) => updatePacing("maxSeconds", event.target.value)} style={{ width: 84 }} /></label>
+            <label><span>目标总时长（秒）</span><input type="number" min={1} value={pacingDrafts.targetSeconds ?? String(effectivePacing.targetSeconds)}
+              placeholder={String(projectPacingResolved.targetSeconds)}
+              onChange={(event) => updatePacing("targetSeconds", event.target.value)} style={{ width: 96 }} /></label>
+            <small style={{ flexBasis: "100%" }}>
+              {pipeline && <>续跑历史配置（不覆盖）：<strong>单镜 {pipeline.config.minSeconds}–{pipeline.config.maxSeconds} 秒 / 目标 {pipeline.config.targetSeconds} 秒</strong>；下方输入仅在你重跑（从当前分镜或从剧本）时生效。</>}
+              {pipeline ? "重跑/重置实际生效：" : "本次启动实际生效："}
+              <strong>单镜 {effectivePacing.minSeconds}–{effectivePacing.maxSeconds} 秒 / 目标 {effectivePacing.targetSeconds} 秒</strong>（
+              {pacingSource === "manual" ? "手动覆盖" : pacingSource === "project" ? "当前项目设置" : "系统默认"}）。
+              未改字段跟随当前项目 {projectPacingResolved.minSeconds}–{projectPacingResolved.maxSeconds} 秒 / 目标 {projectPacingResolved.targetSeconds} 秒；留空或非法值回退到当前项目/默认，不会当作手动请求；窄范围（含最短=最长）合法。
+            </small>
+            {Object.keys(pacingDrafts).length > 0 && <button className="ghost" onClick={() => setPacingDrafts({})}>恢复项目设置</button>}
+          </div>
           <label className="pipeline-force-resplit">
             <input type="checkbox" checked={forceResplit} onChange={(event) => setForceResplit(event.target.checked)} />
             <span>忽略现有分镜并重新拆分</span>
@@ -1234,6 +1310,30 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
   const [contentNote, setContentNote] = useState("");
   const [createNote, setCreateNote] = useState("");
   const contentVersion = useRef("");
+  const [workspaceTab, setWorkspaceTab] = useState<EpisodeWorkspaceTab>("content");
+  const [panelNonce, setPanelNonce] = useState(0);
+  const [focusRequest, setFocusRequest] = useState<{ seq: number; focus: EpisodeWorkspaceFocus } | null>(null);
+  const focusSeq = useRef(0);
+  const panelHostRef = useRef<HTMLDivElement | null>(null);
+  const shotsAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setWorkspaceTab("content");
+    setPanelNonce(0);
+    setFocusRequest(null);
+    setShowResplit(false);
+    setShowScript(true);
+    setCompare(false);
+    setOpenShots({});
+    setEditingContent(false);
+    setSynopsisDraft("");
+    setScriptDraft("");
+    setTitle("");
+    setSavingContent(false);
+    setContentNote("");
+    setCreateNote("");
+    setLocalError("");
+  }, [episodeId]);
 
   const create = async () => {
     if (!title.trim() || busy) return;
@@ -1268,6 +1368,10 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
   }, [resplitReviewJobId]);
 
   useEffect(() => {
+    if (resplitReviewJobId || mountReviewJobId) setWorkspaceTab("content");
+  }, [resplitReviewJobId, mountReviewJobId]);
+
+  useEffect(() => {
     if (!episode) return;
     const version = `${episode.id}:${episode.updatedAt}`;
     if (contentVersion.current === version) return;
@@ -1299,6 +1403,82 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
   const shots = data?.shots ?? [];
   const totalShotSec = Math.round(shots.reduce((sum, s) => sum + s.durationMs, 0) / 1000);
   const declaredSec = Math.round((episode?.durationMs ?? 0) / 1000);
+  const workspaceTabs: Array<{ id: EpisodeWorkspaceTab; label: string; hint: string }> = [
+    { id: "content", label: "本集内容与分镜", hint: "原剧本、本集分镜、拆镜与资产挂载入口；默认保持可见。" },
+    { id: "pipeline", label: "制作流水线与验收", hint: "剧集自动化流水线、时长配置与关键帧分段暂停点。" },
+    { id: "cognition", label: "人物认知", hint: "人物认知计划与观众熟悉度台账。" },
+    { id: "causality", label: "剧情因果", hint: "场次、剧情因果节点、原剧本证据与局部修订。" },
+    { id: "previs", label: "导演画布与动态分镜", hint: "整集 Animatic 动态分镜与导演画布；切走页签时会卸载并暂停播放。" },
+    { id: "blind", label: "观众盲审", hint: "独立观众盲审：先复述，再对照原剧本。" },
+  ];
+
+  const openWorkspace = (tab: EpisodeWorkspaceTab, focus?: EpisodeWorkspaceFocus) => {
+    if (tab === "content" && workspaceTab !== "content") {
+      invalidateEpisodeContentReads(episodeId);
+      void reloadFresh();
+    }
+    setWorkspaceTab(tab);
+    if (focus) {
+      focusSeq.current += 1;
+      setFocusRequest({ seq: focusSeq.current, focus });
+    }
+  };
+
+  const refreshActivePanel = () => {
+    invalidateEpisodeContentReads(episodeId);
+    if (workspaceTab === "content") void reloadFresh();
+    else setPanelNonce((value) => value + 1);
+  };
+
+  useEffect(() => {
+    if (!focusRequest) return;
+    let cancelled = false;
+    let attempts = 0;
+    let timer: number | undefined;
+    const locate = () => {
+      if (cancelled) return;
+      if (!data) {
+        if (attempts++ < 30) timer = window.setTimeout(locate, 100);
+        return;
+      }
+      if (focusRequest.focus === "shots") {
+        const target = shotsAnchorRef.current;
+        if (!target) {
+          if (attempts++ < 40) timer = window.setTimeout(locate, 100);
+          return;
+        }
+        target.scrollIntoView({ block: "start", behavior: "smooth" });
+        setFocusRequest(null);
+        return;
+      }
+      const host = panelHostRef.current;
+      if (!host) {
+        if (attempts++ < 40) timer = window.setTimeout(locate, 100);
+        return;
+      }
+      const headings = Array.from(host.querySelectorAll("h3"));
+      const match = headings.find((node) => focusRequest.focus === "animatic"
+        ? /Animatic|动态分镜/i.test(node.textContent ?? "")
+        : /导演画布/.test(node.textContent ?? ""));
+      if (!match) {
+        if (attempts++ < 40) {
+          timer = window.setTimeout(locate, 100);
+          return;
+        }
+        host.scrollIntoView({ block: "start", behavior: "smooth" });
+        setFocusRequest(null);
+        return;
+      }
+      match.scrollIntoView({ block: "start", behavior: "smooth" });
+      setFocusRequest(null);
+    };
+    const frame = requestAnimationFrame(locate);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [focusRequest, data, workspaceTab, panelNonce]);
 
   const scriptCard = (
     <div className="card" style={{ marginBottom: 14 }}>
@@ -1392,10 +1572,11 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
         {createNote && <p className="hint">{createNote}</p>}
       </div>
 
-      {data && <MountAssetsPanel episodeId={episodeId} onApplied={reload} initialReviewJobId={mountReviewJobId} />}
+      {data && <MountAssetsPanel key={`${episodeId}:mount`} episodeId={episodeId} onApplied={reload} initialReviewJobId={mountReviewJobId} />}
 
       {showResplit && data && (
         <ResplitPanel
+          key={`${episodeId}:resplit`}
           episodeId={episodeId}
           episodeLabel={`${data.episode.code}《${data.episode.title}》`}
           targetSec={declaredSec}
@@ -1404,7 +1585,7 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
         />
       )}
 
-      <div className="between" style={{ marginBottom: 10 }}>
+      <div ref={shotsAnchorRef} className="between" style={{ marginBottom: 10 }}>
         <h2 style={{ margin: 0 }}>分镜（{shots.length}）</h2>
         <span className="hint">
           合计 {totalShotSec} 秒
@@ -1460,22 +1641,62 @@ export function EpisodeView({ episodeId, reviewJobId }: { episodeId: string; rev
         {declaredSec > 0 && ` · 原标注 ${declaredSec} 秒`}
       </p>
       <ErrorLine text={error} />
-      {data && <EpisodePipelinePanel episodeId={episodeId} shots={data.shots} hasExistingAssembly={Boolean(data.episode.assemblyComplete)} onChanged={reload} onContentChanged={reloadFresh} />}
-      {data && <CharacterCognitionPanel episodeId={episodeId} onChanged={reload} />}
+      <nav aria-label="单集工作台页签" style={{
+        display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center",
+        margin: "12px 0 8px", padding: 10, border: "1px solid var(--line)",
+        borderRadius: 12, background: "var(--panel)",
+      }}>
+        {workspaceTabs.map((tab) => (
+          <button key={tab.id} type="button"
+            aria-pressed={workspaceTab === tab.id}
+            className={workspaceTab === tab.id ? "primary" : "ghost"}
+            title={tab.hint}
+            onClick={() => openWorkspace(tab.id)}>
+            {tab.label}
+          </button>
+        ))}
+        <button type="button" className="ghost" style={{ marginLeft: "auto" }} onClick={refreshActivePanel}>
+          刷新当前面板
+        </button>
+      </nav>
+      <p className="hint" style={{ margin: "0 0 14px" }}>
+        {workspaceTabs.find((tab) => tab.id === workspaceTab)?.hint}
+      </p>
 
-      {compare ? (
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18, alignItems: "start" }}>
-          <div style={{ position: "sticky", top: 0, maxHeight: "calc(100vh - 40px)", overflowY: "auto" }}>
-            {scriptCard}
-          </div>
-          <div>{shotsCard}</div>
+      <div ref={panelHostRef}>
+        <div style={{ display: workspaceTab === "content" ? undefined : "none" }}>
+          {compare ? (
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 18, alignItems: "start" }}>
+              <div style={{ position: "sticky", top: 0, maxHeight: "calc(100vh - 40px)", overflowY: "auto" }}>
+                {scriptCard}
+              </div>
+              <div>{shotsCard}</div>
+            </div>
+          ) : (
+            <>
+              {scriptCard}
+              {shotsCard}
+            </>
+          )}
         </div>
-      ) : (
-        <>
-          {scriptCard}
-          {shotsCard}
-        </>
-      )}
+        {workspaceTab === "pipeline" && data && (
+          <EpisodePipelinePanel key={`${episodeId}:pipeline:${panelNonce}`}
+            episodeId={episodeId} shots={data.shots} hasExistingAssembly={Boolean(data.episode.assemblyComplete)}
+            onChanged={reload} onContentChanged={reloadFresh} onOpenWorkspace={openWorkspace} />
+        )}
+        {workspaceTab === "cognition" && data && (
+          <CharacterCognitionPanel key={`${episodeId}:cognition:${panelNonce}`} episodeId={episodeId} onChanged={reload} />
+        )}
+        {workspaceTab === "causality" && data && (
+          <StoryCausalityPanel key={`${episodeId}:causality:${panelNonce}`} episodeId={episodeId} onChanged={reload} />
+        )}
+        {workspaceTab === "previs" && data && (
+          <DirectorPrevisPanel key={`${episodeId}:previs:${panelNonce}`} episodeId={episodeId} />
+        )}
+        {workspaceTab === "blind" && data && (
+          <BlindAudiencePanel key={`${episodeId}:blind:${panelNonce}`} episodeId={episodeId} />
+        )}
+      </div>
     </>
   );
 }

@@ -219,6 +219,18 @@ import {
 import { distributionPoster, findBilibiliPosters, findKuaishouPoster } from "./distribution/posters.ts";
 import { DISTRIBUTION_TASK_STATUSES, type DistributionTaskStatus } from "./distribution/status.ts";
 import { JIMENG_UPLOAD_REPAIR_VERSION, JIMENG_SUBMISSION_REPAIR_VERSION } from "./shared/jimeng-recovery.ts";
+import { resolveEpisodePacing } from "./shared/episode-pacing.ts";
+import {
+  deriveEpisodeCausalityPlan, getEpisodeCausality, reviseCausalitySegment, saveEpisodeCausalityPlan,
+} from "./narrative/story-causality.ts";
+import { buildEpisodePrevisCanvas, saveEpisodePrevisManual } from "./previs/director-previs.ts";
+import {
+  buildAssemblyPrevisReview, compareAssemblyVersionDiff, listAssemblyVersionEntries, prepareLocalShotRepair,
+} from "./assembly/previs-rework.ts";
+import {
+  compareBlindAudienceReview, createBlindAudienceReview, exportBlindAudiencePacket,
+  getBlindAudienceReview, listEpisodeBlindReviews, submitBlindRetelling,
+} from "./review/blind-audience.ts";
 
 const CAPABILITIES: Capability[] = ["text", "image", "video", "voice"];
 
@@ -1471,6 +1483,181 @@ api.get("/episodes/:id/cognition", (c) => {
   });
 });
 
+api.get("/episodes/:id/causality", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  try {
+    const causality = getEpisodeCausality(episode.id, { deriveIfMissing: c.req.query("derive") !== "0" });
+    return c.json({
+      ok: true,
+      causality,
+      shots: listShots(episode.id).map((shot) => ({
+        id: shot.id, code: shot.code, title: shot.title, durationMs: shot.durationMs,
+      })),
+    });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code === "EPISODE_NOT_FOUND" ? 404 : 400, coded.code ?? "CAUSALITY_LOAD_FAILED", coded.message);
+  }
+});
+
+api.get("/episodes/:id/previs", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  try {
+    return c.json({ ok: true, canvas: buildEpisodePrevisCanvas(episode.id) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code === "EPISODE_NOT_FOUND" ? 404 : 400,
+      coded.code ?? "PREVIS_LOAD_FAILED", coded.message || String(error));
+  }
+});
+
+api.get("/episodes/:id/animatic", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  try {
+    const canvas = buildEpisodePrevisCanvas(episode.id);
+    return c.json({ ok: true, animatic: canvas.animatic, risks: canvas.risks });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 400, coded.code ?? "ANIMATIC_LOAD_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/previs/manual", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = await c.req.json().catch(() => null) as Record<string, unknown> | null;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return fail(c as never, 400, "PREVIS_PATCH_INVALID", "画布编辑内容必须是对象");
+  }
+  const allowed = new Set(["edges", "evidence", "nodeNotes", "positions", "sfxCues", "referenceAudioLabel", "protectedShotCodes"]);
+  const unknown = Object.keys(body).filter((key) => !allowed.has(key));
+  if (unknown.length > 0) {
+    return fail(c as never, 400, "PREVIS_PATCH_INVALID", `不支持修改画布字段：${unknown.join("、")}`);
+  }
+  try {
+    return c.json({ ok: true, canvas: saveEpisodePrevisManual(episode.id, body as never) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 409, coded.code ?? "PREVIS_SAVE_FAILED", coded.message || String(error));
+  }
+});
+
+api.get("/episodes/:id/blind-reviews", (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const mode = c.req.query("mode");
+  const reviews = listEpisodeBlindReviews(episode.id, mode === "final" ? "final" : mode === "previs" ? "previs" : undefined);
+  return c.json({ ok: true, reviews, latest: reviews[0] ?? null });
+});
+
+api.post("/episodes/:id/blind-reviews", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    mode?: "previs" | "final"; runStep1?: boolean; profileId?: string;
+  };
+  try {
+    const review = await createBlindAudienceReview(episode.id, {
+      mode: body.mode === "final" ? "final" : "previs",
+      runStep1: body.runStep1 === true,
+      profileId: typeof body.profileId === "string" ? body.profileId : undefined,
+    });
+    return c.json({ ok: true, review }, 201);
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 400, coded.code ?? "BLIND_REVIEW_CREATE_FAILED", coded.message || String(error));
+  }
+});
+
+api.get("/blind-reviews/:id", (c) => {
+  const review = getBlindAudienceReview(c.req.param("id"));
+  if (!review) return fail(c as never, 404, "BLIND_REVIEW_NOT_FOUND", "盲审记录不存在");
+  return c.json({ ok: true, review });
+});
+
+api.post("/blind-reviews/:id/retelling", async (c) => {
+  const body = await c.req.json().catch(() => ({})) as { retelling?: unknown };
+  try {
+    return c.json({ ok: true, review: submitBlindRetelling(c.req.param("id"), body.retelling ?? body) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, ["BLIND_REVIEW_NOT_FOUND"].includes(coded.code ?? "") ? 404 : 409,
+      coded.code ?? "BLIND_RETELLING_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/blind-reviews/:id/compare", (c) => {
+  try {
+    return c.json({ ok: true, review: compareBlindAudienceReview(c.req.param("id")) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, ["BLIND_REVIEW_NOT_FOUND"].includes(coded.code ?? "") ? 404 : 409,
+      coded.code ?? "BLIND_COMPARE_FAILED", coded.message || String(error));
+  }
+});
+
+api.get("/blind-reviews/:id/export", (c) => {
+  const exported = exportBlindAudiencePacket(c.req.param("id"));
+  if (!exported) return fail(c as never, 404, "BLIND_REVIEW_NOT_FOUND", "盲审记录不存在");
+  return c.json({ ok: true, ...exported });
+});
+
+api.post("/episodes/:id/causality/plan", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { plan?: unknown; confirm?: boolean };
+  if (!body.plan || typeof body.plan !== "object") {
+    return fail(c as never, 400, "CAUSALITY_PLAN_REQUIRED", "缺少因果计划对象");
+  }
+  try {
+    return c.json({ ok: true, causality: saveEpisodeCausalityPlan(episode.id, body.plan, { confirm: body.confirm === true }) });
+  } catch (error) {
+    const coded = error as Error & { code?: string; issues?: unknown };
+    return fail(c as never, 409, coded.code ?? "CAUSALITY_SAVE_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/causality/derive", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as { force?: boolean };
+  try {
+    return c.json({ ok: true, causality: deriveEpisodeCausalityPlan(episode.id, { force: body.force === true }) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code === "CAUSALITY_PLAN_CONFIRMED" ? 409 : 400,
+      coded.code ?? "CAUSALITY_DERIVE_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/episodes/:id/causality/revise", async (c) => {
+  const episode = getEpisode(c.req.param("id"));
+  if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    scene?: { id: string; [key: string]: unknown };
+    nodes?: Array<{ id: string; [key: string]: unknown }>;
+    removeNodeIds?: string[];
+    confirm?: boolean;
+  };
+  try {
+    return c.json({
+      ok: true,
+      causality: reviseCausalitySegment(episode.id, {
+        ...(body.scene ? { scene: body.scene as never } : {}),
+        ...(Array.isArray(body.nodes) ? { nodes: body.nodes as never } : {}),
+        ...(Array.isArray(body.removeNodeIds) ? { removeNodeIds: body.removeNodeIds } : {}),
+        confirm: body.confirm === true,
+      }),
+    });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, 409, coded.code ?? "CAUSALITY_REVISE_FAILED", coded.message || String(error));
+  }
+});
+
 api.post("/episodes/:id/cognition/plan", async (c) => {
   const episode = getEpisode(c.req.param("id"));
   if (!episode) return fail(c as never, 404, "EPISODE_NOT_FOUND", "剧集不存在");
@@ -1488,12 +1675,16 @@ api.post("/episodes/:id/cognition/plan", async (c) => {
   });
 });
 
-function episodeProductionDefaults(episode: NonNullable<ReturnType<typeof getEpisode>>) {
+function episodeProductionDefaults(
+  episode: NonNullable<ReturnType<typeof getEpisode>>,
+  input?: { minSeconds?: unknown; maxSeconds?: unknown; targetSeconds?: unknown },
+) {
   const contract = getDrama(episode.dramaId)?.productionContract;
+  const pacing = resolveEpisodePacing(input, contract?.pacing);
   return {
-    minSeconds: contract?.pacing.minShotSeconds ?? 10,
-    maxSeconds: contract?.pacing.maxShotSeconds ?? 15,
-    targetSeconds: contract?.pacing.targetEpisodeSeconds ?? 90,
+    minSeconds: pacing.minSeconds,
+    maxSeconds: pacing.maxSeconds,
+    targetSeconds: pacing.targetSeconds,
     brief: contract ? [
       "【项目生产契约】",
       `题材与节奏：${contract.genre}`,
@@ -1526,12 +1717,10 @@ api.post("/episodes/:id/resplit/preview", async (c) => {
     profileId?: string;
     narrativeEnhancement?: boolean;
   };
-  const project = episodeProductionDefaults(episode);
-  const minSeconds = Math.max(1, Number(body.minSeconds ?? project.minSeconds));
-  const maxSeconds = Math.max(minSeconds, Number(body.maxSeconds ?? project.maxSeconds));
-  const targetSeconds = Number(body.targetSeconds ?? 0) > 0
-    ? Number(body.targetSeconds)
-    : project.targetSeconds;
+  const project = episodeProductionDefaults(episode, body);
+  const minSeconds = project.minSeconds;
+  const maxSeconds = project.maxSeconds;
+  const targetSeconds = project.targetSeconds;
   const cognitionBrief = cognitionBriefForEpisode(episode.id);
   const source = resplitSourceFor(episode);
   const sourceIssue = resplitSourceProblem(source);
@@ -1600,12 +1789,10 @@ api.post("/episodes/:id/resplit/codex", async (c) => {
   if (profile.adapter !== "codex-agent" && profile.adapter !== "antigravity-agent" || profile.capability !== "text") {
     return fail(c as never, 400, "PROFILE_NOT_CODEX", "请选择本机智能体组合");
   }
-  const project = episodeProductionDefaults(episode);
-  const minSeconds = Math.max(1, Number(body.minSeconds ?? project.minSeconds));
-  const maxSeconds = Math.max(minSeconds, Number(body.maxSeconds ?? project.maxSeconds));
-  const targetSeconds = Number(body.targetSeconds ?? 0) > 0
-    ? Number(body.targetSeconds)
-    : project.targetSeconds;
+  const project = episodeProductionDefaults(episode, body);
+  const minSeconds = project.minSeconds;
+  const maxSeconds = project.maxSeconds;
+  const targetSeconds = project.targetSeconds;
   const options: ResplitOptions = {
     minSeconds,
     maxSeconds,
@@ -1753,6 +1940,9 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
     });
   }
   const totalSeconds = validated.shots.reduce((sum, shot) => sum + shot.durationSec, 0);
+  const derivedStoryPlanWarning = validated.storyPlan?.derived
+    ? "旧输出未包含 storyPlan，已按 shots 顺序自动派生兼容计划并标记待核对；请对照本集原剧本人工确认场次、因果节点与镜头证据。"
+    : null;
   return c.json({
     ok: true,
     status: "succeeded",
@@ -1760,10 +1950,13 @@ api.post("/episodes/:id/resplit/codex/:jobId", (c) => {
     plan: {
       shots: validated.shots,
       totalSeconds,
-      warnings: validated.advisories,
+      warnings: derivedStoryPlanWarning
+        ? [...validated.advisories, ...(validated.advisories.includes(derivedStoryPlanWarning) ? [] : [derivedStoryPlanWarning])]
+        : validated.advisories,
       profileLabel: job.profileLabel,
       variantLabel: options.narrativeEnhancement ? "正式工作流 · 对白优先" : "历史兼容 · 标准 EP",
       narrativeAudit: summarizeNarrative(validated.shots),
+      ...(validated.storyPlan ? { storyPlan: validated.storyPlan } : {}),
     },
     options,
   });
@@ -1783,33 +1976,37 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
     targetSeconds?: number;
     profileId?: string;
     narrativeEnhancement?: boolean;
-    plan?: { shots?: unknown[] };
+    plan?: { shots?: unknown[]; storyPlan?: unknown };
     /** 明确确认放弃旧产出后置 true —— 素材会被保留（脱离分镜）而非销毁 */
     force?: boolean;
   };
-  const project = episodeProductionDefaults(episode);
-  const minSeconds = Math.max(1, Number(body.minSeconds ?? project.minSeconds));
-  const maxSeconds = Math.max(minSeconds, Number(body.maxSeconds ?? project.maxSeconds));
-  const targetSeconds = Number(body.targetSeconds ?? 0) > 0
-    ? Number(body.targetSeconds)
-    : project.targetSeconds;
+  const project = episodeProductionDefaults(episode, body);
+  const minSeconds = project.minSeconds;
+  const maxSeconds = project.maxSeconds;
+  const targetSeconds = project.targetSeconds;
 
-  let shots = Array.isArray(body.plan?.shots) ? (body.plan!.shots as never[]) : null;
-  if (!shots) {
-    const result = await resplitEpisode(
-      source,
-    {
-      minSeconds, maxSeconds, targetSeconds, profileId: workflowProfileForMode({ mode: automationModeForEpisodeId(episode.id), key: "kernel.engine.episode-resplit.text", capability: "text", requestedProfileId: body.profileId }),
-      narrativeEnhancement: body.narrativeEnhancement !== false,
-      cognitionBrief: cognitionBriefForEpisode(episode.id),
-      productionBrief: project.brief,
-      knownCharacterNames: extractSourceCharacterNames(source),
-      allowedGenericCharacterNames: extractSourceGenericCharacterNames(source),
-      invokeScope: { dramaId: episode.dramaId, targetType: "episode", targetId: episode.id },
-    },
-    );
+  const resplitOptions: ResplitOptions = {
+    minSeconds, maxSeconds, targetSeconds,
+    profileId: workflowProfileForMode({ mode: automationModeForEpisodeId(episode.id), key: "kernel.engine.episode-resplit.text", capability: "text", requestedProfileId: body.profileId }),
+    narrativeEnhancement: body.narrativeEnhancement !== false,
+    cognitionBrief: cognitionBriefForEpisode(episode.id),
+    productionBrief: project.brief,
+    knownCharacterNames: extractSourceCharacterNames(source),
+    allowedGenericCharacterNames: extractSourceGenericCharacterNames(source),
+    invokeScope: { dramaId: episode.dramaId, targetType: "episode", targetId: episode.id },
+  };
+  let shots: unknown[] | null = Array.isArray(body.plan?.shots) ? (body.plan!.shots as unknown[]) : null;
+  let storyPlanInput: unknown;
+  if (shots) {
+    // 调用方传入了完整方案（预览/本机智能体回执）：连同 storyPlan 一起校验，
+    // 不能只校验 shots 后把原始 storyPlan 直接落库。
+    storyPlanInput = body.plan!.storyPlan;
+  } else {
+    const result = await resplitEpisode(source, resplitOptions);
     if (!result.ok) return c.json({ ok: false, error: result.error }, 502);
-    shots = result.plan.shots as never[];
+    shots = result.plan.shots as unknown[];
+    // 直连应用也必须沿用模型产出的正式因果计划，不能只存 shots 后无故降级成派生计划。
+    storyPlanInput = result.plan.storyPlan;
   }
 
   type PlanShot = {
@@ -1829,13 +2026,17 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
     return fail(c as never, 400, "PLAN_INVALID", `有 ${invalid.length} 个分镜不符合时长或缺少必要字段`);
   }
   const validation = validateResplitPlan(
-    { shots: typed },
+    {
+      shots: typed,
+      ...(storyPlanInput !== undefined && storyPlanInput !== null ? { storyPlan: storyPlanInput } : {}),
+    },
     {
       minSeconds, maxSeconds, targetSeconds,
       narrativeEnhancement: body.narrativeEnhancement !== false,
-      cognitionBrief: cognitionBriefForEpisode(episode.id),
-      knownCharacterNames: extractSourceCharacterNames(source),
-      allowedGenericCharacterNames: extractSourceGenericCharacterNames(source),
+      cognitionBrief: resplitOptions.cognitionBrief,
+      productionBrief: project.brief,
+      knownCharacterNames: resplitOptions.knownCharacterNames,
+      allowedGenericCharacterNames: resplitOptions.allowedGenericCharacterNames,
     },
     source,
   );
@@ -1852,6 +2053,7 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
     );
   }
 
+  const previousCausality = getEpisodeCausality(episode.id);
   const applied = replaceEpisodeShots(
     episode.id,
     typed.map((s) => ({
@@ -1879,6 +2081,37 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
   const cognition = getEpisodeCognitionPlan(episode.id)?.enabled
     ? buildEpisodeCognitionPlan(episode.id, { enabled: true, applyToShots: true })
     : null;
+  // 拆镜应用后同步落库显式因果计划；旧调用方没带 storyPlan 时从新分镜如实派生并标记待核对。
+  let causality = null;
+  let causalityWarning: string | null = null;
+  try {
+    const storyPlan = validation.storyPlan;
+    const hasValidFormalPlan = previousCausality.plan.nodes.length > 0
+      && !previousCausality.derived
+      && previousCausality.status !== "missing"
+      && previousCausality.status !== "stale";
+    if (storyPlan) {
+      const derivedPlan = storyPlan.derived === true;
+      if (derivedPlan && hasValidFormalPlan) {
+        // 旧格式只能派生待核对计划；本集已有有效正式计划时保留原计划并提示，
+        // 不能静默用派生结果覆盖人工维护/已确认的正式因果计划。
+        causality = getEpisodeCausality(episode.id);
+        causalityWarning = "本集已有有效正式因果计划；旧格式方案缺少 storyPlan，自动派生计划不会静默覆盖原正式计划，请人工核对后重新保存或确认因果计划。";
+      } else {
+        causality = saveEpisodeCausalityPlan(episode.id, storyPlan, {
+          confirm: false,
+          preserveDerived: derivedPlan,
+        });
+      }
+    } else if (hasValidFormalPlan) {
+      causality = getEpisodeCausality(episode.id);
+      causalityWarning = "传入方案未能解析出有效 storyPlan，已保留本集原有正式因果计划，未用自动派生计划静默覆盖。";
+    } else {
+      causality = deriveEpisodeCausalityPlan(episode.id);
+    }
+  } catch (error) {
+    causalityWarning = error instanceof Error ? error.message : String(error);
+  }
   recordEpisodePlanningCompletion(episode.id, planningRunId, "resplit", {
     minSeconds, maxSeconds, targetSeconds, narrativeEnhancement: body.narrativeEnhancement !== false,
   });
@@ -1890,6 +2123,9 @@ api.post("/episodes/:id/resplit/apply", async (c) => {
       id: s.id, code: s.code, title: s.title, durationMs: s.durationMs,
     })),
     cognition,
+    causality,
+    warnings: validation.advisories,
+    ...(causalityWarning ? { causalityWarning } : {}),
   });
 });
 
@@ -1955,6 +2191,57 @@ api.get("/assemblies/:id", (c) => {
   const assembly = getAssembly(c.req.param("id"));
   if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
   return c.json({ ok: true, assembly });
+});
+
+api.get("/assemblies/:id/previs-rework", (c) => {
+  try {
+    return c.json({ ok: true, review: buildAssemblyPrevisReview(c.req.param("id")) });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code === "ASSEMBLY_NOT_FOUND" || coded.code === "EPISODE_NOT_FOUND" ? 404 : 400,
+      coded.code ?? "PREVIS_REWORK_FAILED", coded.message || String(error));
+  }
+});
+
+api.post("/assemblies/:id/previs-rework/repair-plan", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { shotId?: unknown; instructions?: unknown };
+  if (typeof body.shotId !== "string" || !body.shotId.trim()) {
+    return fail(c as never, 400, "SHOT_REQUIRED", "缺少要修复的分镜 ID");
+  }
+  try {
+    return c.json({
+      ok: true,
+      plan: prepareLocalShotRepair(
+        c.req.param("id"),
+        body.shotId.trim(),
+        typeof body.instructions === "string" ? body.instructions : undefined,
+      ),
+    });
+  } catch (error) {
+    const coded = error as Error & { code?: string };
+    return fail(c as never, coded.code === "SHOT_NOT_FOUND" || coded.code === "ASSEMBLY_NOT_FOUND" ? 404 : 409,
+      coded.code ?? "LOCAL_REPAIR_PLAN_FAILED", coded.message || String(error));
+  }
+});
+
+api.get("/assemblies/:id/versions", (c) => {
+  const assembly = getAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const versions = listAssemblyVersionEntries(assembly.id);
+  const from = c.req.query("from") ?? versions.find((version) => !version.isCurrent)?.id ?? "current";
+  const to = c.req.query("to") ?? "current";
+  return c.json({ ok: true, versions, diff: compareAssemblyVersionDiff(versions, from, to) });
+});
+
+api.get("/assemblies/:id/versions/compare", (c) => {
+  const assembly = getAssembly(c.req.param("id"));
+  if (!assembly) return fail(c as never, 404, "ASSEMBLY_NOT_FOUND", "总装不存在");
+  const versions = listAssemblyVersionEntries(assembly.id);
+  const from = c.req.query("from") ?? versions.find((version) => !version.isCurrent)?.id ?? "current";
+  const to = c.req.query("to") ?? "current";
+  const diff = compareAssemblyVersionDiff(versions, from, to);
+  if (!diff) return fail(c as never, 404, "ASSEMBLY_VERSION_NOT_FOUND", "找不到要对比的总装版本");
+  return c.json({ ok: true, diff });
 });
 
 api.patch("/assemblies/:id", async (c) => {

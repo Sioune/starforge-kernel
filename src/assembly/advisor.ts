@@ -11,6 +11,7 @@ import { captureObservedProcess } from "../runtime/process-watchdog.ts";
 import { withMediaWork } from "../runtime/media-work.ts";
 import { FFMPEG_EXECUTABLE } from "../system-tools.ts";
 import { resolveAssemblyAdviceClip, resolveAssemblyAdviceTrim } from "../shared/assembly-advice.ts";
+import { buildAssemblyPrevisReview } from "./previs-rework.ts";
 
 export type AssemblyAdvice = {
   clipId?: string;
@@ -520,6 +521,33 @@ export async function askAssemblyAdvisor(
 - regenerate: {"reason": "需要重生成的具体问题"}
 - manual: {"note": "需要人工判断的内容"}`;
 
+  // 与导演预演共用同一套确定性相邻切点连续性/保护区检查，避免 AI 忽略已标出的风险。
+  let deterministicPrevis: {
+    risks: Array<{ kind: string; severity: string; message: string; shotCode?: string; protected?: boolean; protectionStatus?: string }>;
+    protectionZones: Array<{ shotCode: string; kind: string; reason: string; status?: string; preserved?: boolean; trimmed?: boolean }>;
+    protectionLosses: Array<{ shotCode: string; kind: string; reason: string; status: string; missingSourceRanges: Array<{ startMs: number; endMs: number }> }>;
+    manuallyProtectedShotCodes: string[];
+  } | null = null;
+  try {
+    const review = buildAssemblyPrevisReview(assemblyId);
+    deterministicPrevis = {
+      risks: review.risks.map((risk) => ({
+        kind: risk.kind, severity: risk.severity, message: risk.message,
+        shotCode: risk.shotCode, protected: risk.protected, protectionStatus: risk.protectionStatus,
+      })),
+      protectionZones: review.protectionZones.map((zone) => ({
+        shotCode: zone.shotCode, kind: zone.kind, reason: zone.reason,
+        status: zone.status, preserved: zone.preserved, trimmed: zone.trimmed,
+      })),
+      protectionLosses: review.protectionLosses.map((loss) => ({
+        shotCode: loss.shotCode, kind: loss.kind, reason: loss.reason,
+        status: loss.status, missingSourceRanges: loss.missingSourceRanges,
+      })),
+      manuallyProtectedShotCodes: review.manuallyProtectedShotCodes,
+    };
+  } catch {
+    deterministicPrevis = null;
+  }
   const userPrompt = JSON.stringify({
     request: clean,
     assembly: {
@@ -547,6 +575,7 @@ export async function askAssemblyAdvisor(
         instruction: "同时检查镜内拖沓与跨镜精神重复，区分必要铺垫和重复表达。",
       },
     },
+    deterministicPrevisContinuity: deterministicPrevis,
     conversation: history,
   }, null, 2);
 
@@ -666,13 +695,16 @@ function markLatestAdviceApplication(
   const suggestions = answer.suggestions.map((advice) => {
     const shotCode = advice.shotCode ?? assembly?.clips.find((clip) => clip.id === advice.clipId || clip.shotId === advice.shotId)?.shotCode ?? "未知分镜";
     const key = `${advice.action}\n${shotCode}\n${advice.instruction}`;
-    const status = applied.has(key) ? "applied" : skipped.has(key) ? (allowRisky ? "regeneration-requested" : "pending") : "not-evaluated";
+    const skipReason = skipped.get(key);
+    const protectionSkip = Boolean(skipReason && /保护区|手工保护/.test(skipReason));
+    const status = applied.has(key) ? "applied"
+      : skipReason ? (allowRisky && !protectionSkip ? "regeneration-requested" : "pending") : "not-evaluated";
     return {
       ...advice,
       parameters: {
         ...(advice.parameters ?? {}),
         applicationStatus: status,
-        applicationReason: skipped.get(key) ?? (status === "applied" ? "已写入总装 EDL，并保留可撤销历史版本" : "尚未评估"),
+        applicationReason: skipReason ?? (status === "applied" ? "已写入总装 EDL，并保留可撤销历史版本" : "尚未评估"),
         ...(allowRisky && (summary.reviewWarnings ?? []).some((item) => `${item.action}\n${item.shotCode}\n${item.instruction}` === key)
           ? { reviewWarning: summary.reviewWarnings!.find((item) => `${item.action}\n${item.shotCode}\n${item.instruction}` === key)?.reason } : {}),
       },
@@ -715,6 +747,133 @@ export function directorReorderTargetIndex(clipIds: string[], currentIndex: numb
   if (parameters.targetIndex === undefined || parameters.targetIndex === null || parameters.targetIndex === "") return -1;
   const targetIndex = Number(parameters.targetIndex);
   return Number.isInteger(targetIndex) ? targetIndex : -1;
+}
+
+type AdviceProtectionInterval = {
+  shotId: string;
+  shotCode: string;
+  clipId: string;
+  sourceStartMs: number;
+  sourceEndMs: number;
+  reason: string;
+  kind: string;
+  manual: boolean;
+};
+
+type AdviceProtectionSnapshot = {
+  intervals: AdviceProtectionInterval[];
+  manualShotIds: Set<string>;
+  manualShotCodes: Set<string>;
+};
+
+type AdviceProtectionTarget = {
+  id?: string;
+  shotId: string;
+  shotCode?: string;
+  sourceInMs?: number;
+  sourceOutMs?: number;
+};
+
+function buildAdviceProtectionSnapshot(
+  review: ReturnType<typeof buildAssemblyPrevisReview> | null,
+): AdviceProtectionSnapshot {
+  const snapshot: AdviceProtectionSnapshot = {
+    intervals: [], manualShotIds: new Set(), manualShotCodes: new Set(),
+  };
+  if (!review) return snapshot;
+  for (const code of review.manuallyProtectedShotCodes ?? []) snapshot.manualShotCodes.add(code);
+  for (const zone of review.protectionZones ?? []) {
+    const manual = zone.manual === true || zone.id.startsWith("zone:manual:")
+      || snapshot.manualShotCodes.has(zone.shotCode);
+    if (manual) {
+      snapshot.manualShotIds.add(zone.shotId);
+      snapshot.manualShotCodes.add(zone.shotCode);
+    }
+    const sourceStartMs = Number(zone.sourceStartMs ?? zone.zoneSourceStartMs);
+    const sourceEndMs = Number(zone.sourceEndMs ?? zone.zoneSourceEndMs);
+    if (!Number.isFinite(sourceStartMs) || !Number.isFinite(sourceEndMs) || sourceEndMs <= sourceStartMs) continue;
+    snapshot.intervals.push({
+      shotId: zone.shotId,
+      shotCode: zone.shotCode,
+      clipId: zone.clipId,
+      sourceStartMs,
+      sourceEndMs,
+      reason: zone.reason,
+      kind: zone.kind,
+      manual,
+    });
+  }
+  return snapshot;
+}
+
+function protectionIntervalsForClip(snapshot: AdviceProtectionSnapshot, clip: AdviceProtectionTarget): AdviceProtectionInterval[] {
+  return snapshot.intervals.filter((interval) =>
+    interval.shotId === clip.shotId || Boolean(clip.shotCode && interval.shotCode === clip.shotCode));
+}
+
+function clipIsManuallyProtected(snapshot: AdviceProtectionSnapshot, clip: AdviceProtectionTarget): boolean {
+  return snapshot.manualShotIds.has(clip.shotId)
+    || Boolean(clip.shotCode && snapshot.manualShotCodes.has(clip.shotCode));
+}
+
+function protectionConflictReason(
+  action: AssemblyAdvice["action"],
+  clip: AdviceProtectionTarget,
+  interval: AdviceProtectionInterval | undefined,
+  detail: string,
+): string {
+  const shotLabel = clip.shotCode ?? clip.shotId;
+  const label = interval?.manual
+    ? "人工保护的剧情关键/无声反应镜头"
+    : interval?.kind === "silent-reaction" ? "无声反应保护区" : "剧情关键保护区";
+  const zoneText = interval?.reason ? `「${interval.reason}」` : "";
+  return `${shotLabel} 的 ${action} 会${detail}，触动${label}${zoneText}，可能损害有效关键事实、无声反应或手工保护；自动剪辑（含高风险模式）已跳过该操作，请人工复核后再调整`;
+}
+
+function findProtectionRangeConflict(
+  snapshot: AdviceProtectionSnapshot,
+  action: AssemblyAdvice["action"],
+  clip: AdviceProtectionTarget,
+  removedRanges: Array<{ startMs: number; endMs: number }>,
+  detail: string,
+): string | null {
+  const intervals = protectionIntervalsForClip(snapshot, clip);
+  const manual = clipIsManuallyProtected(snapshot, clip) || intervals.some((interval) => interval.manual);
+  if (manual) return protectionConflictReason(action, clip, intervals.find((interval) => interval.manual) ?? intervals[0], detail);
+  for (const range of removedRanges) {
+    if (!Number.isFinite(range.startMs) || !Number.isFinite(range.endMs) || range.endMs <= range.startMs) continue;
+    const hit = intervals.find((interval) =>
+      Math.max(range.startMs, interval.sourceStartMs) < Math.min(range.endMs, interval.sourceEndMs));
+    if (hit) return protectionConflictReason(action, clip, hit, detail);
+  }
+  return null;
+}
+
+function findProtectionShotConflict(
+  snapshot: AdviceProtectionSnapshot,
+  action: AssemblyAdvice["action"],
+  clip: AdviceProtectionTarget,
+  detail: string,
+): string | null {
+  const intervals = protectionIntervalsForClip(snapshot, clip);
+  if (clipIsManuallyProtected(snapshot, clip) || intervals.length > 0) {
+    return protectionConflictReason(action, clip, intervals.find((interval) => interval.manual) ?? intervals[0], detail);
+  }
+  return null;
+}
+
+function trimRemovedRanges(
+  original: { sourceInMs: number; sourceOutMs: number },
+  bounds: { sourceInMs: number; sourceOutMs: number },
+): Array<{ startMs: number; endMs: number }> {
+  const ranges: Array<{ startMs: number; endMs: number }> = [];
+  if (bounds.sourceInMs > original.sourceInMs) {
+    ranges.push({ startMs: original.sourceInMs, endMs: Math.min(bounds.sourceInMs, original.sourceOutMs) });
+  }
+  if (bounds.sourceOutMs < original.sourceOutMs) {
+    ranges.push({ startMs: Math.max(bounds.sourceOutMs, original.sourceInMs), endMs: original.sourceOutMs });
+  }
+  return ranges.filter((range) => range.endMs > range.startMs);
 }
 
 async function buildSafeDirectorOverview(
@@ -859,6 +1018,12 @@ export async function runSafeAssemblyDirector(
   const skipped: SafeDirectorRunSummary["skipped"] = [];
   const reviewWarnings: NonNullable<SafeDirectorRunSummary["reviewWarnings"]> = [];
   const invalidAdvice: string[] = [];
+  let protectionSnapshot: AdviceProtectionSnapshot;
+  try {
+    protectionSnapshot = buildAdviceProtectionSnapshot(buildAssemblyPrevisReview(assemblyId));
+  } catch {
+    protectionSnapshot = buildAdviceProtectionSnapshot(null);
+  }
   const skip = (advice: AssemblyAdvice, shotCode: string, reason: string) => skipped.push({
     action: advice.action, shotCode, instruction: advice.instruction, reason,
   });
@@ -882,6 +1047,10 @@ export async function runSafeAssemblyDirector(
     const parameters = advice.parameters ?? {};
 
     if (advice.action === "transition") {
+      const protectionReason = findProtectionShotConflict(
+        protectionSnapshot, advice.action, { ...original, shotCode }, "调整入场转场/溶解，改变受保护画面的节奏或遮挡",
+      );
+      if (protectionReason) { skip(advice, shotCode, protectionReason); continue; }
       const type = parameters.type === "fade" ? "fade" : "hard-cut";
       const durationMs = type === "fade" ? Math.max(80, Math.min(400, Math.round(Number(parameters.durationMs ?? 240)))) : 0;
       clip.transitionIn = { type, durationMs };
@@ -894,6 +1063,12 @@ export async function runSafeAssemblyDirector(
       const bounds = resolveAssemblyAdviceTrim(original, parameters, targets, { allowExpansion: Boolean(options.allowRisky) });
       if (!bounds.ok) { invalidAdvice.push(`${shotCode} trim：${bounds.reason}`); continue; }
       const { sourceInMs, sourceOutMs, removedMs, restoredMs } = bounds;
+      const removedRanges = trimRemovedRanges(original, { sourceInMs, sourceOutMs });
+      const protectionReason = findProtectionRangeConflict(
+        protectionSnapshot, advice.action, { ...original, shotCode }, removedRanges,
+        `删除源区间 ${removedRanges.map((range) => `${Math.round(range.startMs)}–${Math.round(range.endMs)}ms`).join("、")}`,
+      );
+      if (protectionReason) { skip(advice, shotCode, protectionReason); continue; }
       const shot = getShot(original.shotId);
       const conflicts = shot ? [
         ...speechOverlaps(shot, original.sourceInMs, sourceInMs),
@@ -917,8 +1092,15 @@ export async function runSafeAssemblyDirector(
       const currentRate = Number(original.speed ?? 1);
       const shot = getShot(original.shotId);
       const conflicts = shot ? speechOverlaps(shot, original.sourceInMs, original.sourceOutMs) : [];
-      if (!Number.isFinite(rate) || rate < 0.25 || rate > 4 || rate === currentRate
-        || (!options.allowRisky && (rate <= currentRate || rate > 1.5 || confidence < 0.9 || conflicts.length > 0))) {
+      if (!Number.isFinite(rate) || rate < 0.25 || rate > 4 || rate === currentRate) {
+        skip(advice, shotCode, "进一步提速只允许用于无对白/旁白、速度高于当前值且不超过 1.5 倍、置信度不低于 90% 的拖沓片段");
+        continue;
+      }
+      const protectionReason = findProtectionShotConflict(
+        protectionSnapshot, advice.action, { ...original, shotCode }, `把速度从 ${currentRate}× 调整为 ${rate}×，压缩或改变受保护时段的节奏`,
+      );
+      if (protectionReason) { skip(advice, shotCode, protectionReason); continue; }
+      if (!options.allowRisky && (rate <= currentRate || rate > 1.5 || confidence < 0.9 || conflicts.length > 0)) {
         skip(advice, shotCode, "进一步提速只允许用于无对白/旁白、速度高于当前值且不超过 1.5 倍、置信度不低于 90% 的拖沓片段");
         continue;
       }
@@ -933,13 +1115,28 @@ export async function runSafeAssemblyDirector(
       const confidence = Number(parameters.confidence ?? 0);
       const targetIndex = directorReorderTargetIndex(next.map((candidate) => candidate.id), index, parameters);
       const involved = next.slice(Math.min(index, targetIndex), Math.max(index, targetIndex) + 1);
+      const shotCodeFor = (candidate: { id: string; shotId: string }) =>
+        assembly.clips.find((item) => item.id === candidate.id)?.shotCode ?? getShot(candidate.shotId)?.code;
       const speechFree = involved.every((candidate) => {
         const shot = getShot(candidate.shotId);
         return shot && speechOverlaps(shot, candidate.sourceInMs, candidate.sourceOutMs).length === 0;
       });
-      if (targetIndex < 0 || targetIndex >= next.length || targetIndex === index
-        || (!options.allowRisky && (Math.abs(targetIndex - index) !== 1
-          || confidence < 0.95 || parameters.causalityPreserved !== true || !speechFree))) {
+      if (targetIndex < 0 || targetIndex >= next.length || targetIndex === index) {
+        skip(advice, shotCode, "重排须给出相邻目标、至少 95% 置信度、明确因果不变，且涉及片段均无对白/旁白；否则需人工复核");
+        continue;
+      }
+      let reorderProtectionReason: string | null = null;
+      for (const candidate of involved) {
+        reorderProtectionReason = findProtectionShotConflict(
+          protectionSnapshot, advice.action,
+          { id: candidate.id, shotId: candidate.shotId, shotCode: shotCodeFor(candidate), sourceInMs: candidate.sourceInMs, sourceOutMs: candidate.sourceOutMs },
+          `把顺序从第 ${index + 1} 位调整到第 ${targetIndex + 1} 位，改变受保护关键事实/反应的呈现顺序`,
+        );
+        if (reorderProtectionReason) break;
+      }
+      if (reorderProtectionReason) { skip(advice, shotCode, reorderProtectionReason); continue; }
+      if (!options.allowRisky && (Math.abs(targetIndex - index) !== 1
+        || confidence < 0.95 || parameters.causalityPreserved !== true || !speechFree)) {
         skip(advice, shotCode, "重排须给出相邻目标、至少 95% 置信度、明确因果不变，且涉及片段均无对白/旁白；否则需人工复核");
         continue;
       }
@@ -960,6 +1157,14 @@ export async function runSafeAssemblyDirector(
       const endSourceMs = Math.round(Number(parameters.sourceEndMs));
       const confidence = Number(parameters.confidence ?? 0);
       const conflicts = Array.isArray(parameters.speechConflicts) ? parameters.speechConflicts : [];
+      if (Number.isFinite(startSourceMs) && Number.isFinite(endSourceMs) && endSourceMs > startSourceMs) {
+        const protectionReason = findProtectionRangeConflict(
+          protectionSnapshot, advice.action, { ...original, shotCode },
+          [{ startMs: startSourceMs, endMs: endSourceMs }],
+          `切除源区间 ${startSourceMs}–${endSourceMs}ms（${endSourceMs - startSourceMs}ms）`,
+        );
+        if (protectionReason) { skip(advice, shotCode, protectionReason); continue; }
+      }
       const safe = parameters.visualStatus === "located"
         && confidence >= 0.88
         && conflicts.length === 0

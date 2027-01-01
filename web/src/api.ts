@@ -6,6 +6,12 @@ import { ApiReadDependencies } from "./api-invalidation.ts";
 import { notifyPipelineSave } from "./pipeline-save-events.ts";
 import type { PropState } from "../../src/shots/prop-state-evidence.ts";
 import type {CheckpointMessageInfo} from "../../src/pipeline/checkpoint-messages.ts";
+import type {
+  CausalityIssue, CausalityNode, CausalityScene, StoryCausalityPlan,
+} from "../../src/narrative/story-causality.ts";
+import type { PrevisAnimatic, PrevisCanvas, PrevisManualState } from "../../src/shared/previs-model.ts";
+import type { AssemblyPrevisReview, AssemblyVersionDiff, AssemblyVersionEntry } from "../../src/assembly/previs-rework.ts";
+import type { BlindAudienceExport, BlindAudiencePacket, BlindAudienceReview, BlindRetellingInput } from "../../src/review/blind-audience.ts";
 let base = "";
 let publicToken = "";
 let sessionToken = "";
@@ -780,11 +786,32 @@ export type ResplitShot = {
 };
 export type ResplitPlan = {
   shots: ResplitShot[]; totalSeconds: number; warnings: string[]; profileLabel?: string; variantLabel?: string;
+  storyPlan?: StoryCausalityPlan;
   narrativeAudit?: {
     dialogueSeconds: number; narrationSeconds: number; speechSeconds: number;
     speechCoveragePercent: number; dialogueCoveragePercent: number; narrationCoveragePercent: number;
     narrationSharePercent: number; narrationCount: number; silentShotCount: number;
   };
+};
+export type {
+  CausalityIssue, CausalityNode, CausalityScene, StoryCausalityPlan,
+  PrevisAnimatic, PrevisCanvas, PrevisManualState,
+  AssemblyPrevisReview, AssemblyVersionDiff, AssemblyVersionEntry,
+  BlindAudienceExport, BlindAudiencePacket, BlindAudienceReview, BlindRetellingInput,
+};
+export type EpisodeCausalityState = {
+  plan: StoryCausalityPlan;
+  status: "missing" | "pending" | "confirmed" | "stale";
+  stale: boolean;
+  staleReasons: string[];
+  derived: boolean;
+  sourceHash: string;
+  shotsHash: string;
+  issues: CausalityIssue[];
+  sourceScriptAvailable: boolean;
+  shotCount: number;
+  revision: number;
+  updatedAt: string | null;
 };
 export type CodexResplitTask = {
   status: "queued" | "running" | "retrying" | "succeeded" | "failed" | "cancelled" | "pending";
@@ -1367,22 +1394,65 @@ export const api = {
     call<{ reference: ShotReference }>("POST", `/api/shots/${shotId}/references`, body),
   removeReference: (shotId: string, refId: string) =>
     call<{ ok: boolean }>("DELETE", `/api/shots/${shotId}/references/${refId}`),
+  episodeCausality: (episodeId: string) =>
+    call<{ causality: EpisodeCausalityState; shots: Array<{ id: string; code: string; title: string; durationMs: number }> }>(
+      "GET", `/api/episodes/${episodeId}/causality`),
+  saveEpisodeCausality: (episodeId: string, plan: StoryCausalityPlan, confirm = false) =>
+    call<{ causality: EpisodeCausalityState }>("POST", `/api/episodes/${episodeId}/causality/plan`, { plan, confirm }),
+  deriveEpisodeCausality: (episodeId: string, force = false) =>
+    call<{ causality: EpisodeCausalityState }>("POST", `/api/episodes/${episodeId}/causality/derive`, { force }),
+  reviseEpisodeCausality: (episodeId: string, revision: {
+    scene?: Partial<CausalityScene> & { id: string };
+    nodes?: Array<Partial<CausalityNode> & { id: string }>;
+    removeNodeIds?: string[];
+    confirm?: boolean;
+  }) => call<{ causality: EpisodeCausalityState }>("POST", `/api/episodes/${episodeId}/causality/revise`, revision),
+  episodePrevis: (episodeId: string) =>
+    call<{ canvas: PrevisCanvas }>("GET", `/api/episodes/${episodeId}/previs`),
+  saveEpisodePrevisManual: (episodeId: string, patch: Partial<PrevisManualState>) =>
+    call<{ canvas: PrevisCanvas }>("POST", `/api/episodes/${episodeId}/previs/manual`, patch, { timeoutMs: 30_000 }),
+  episodeAnimatic: (episodeId: string) =>
+    call<{ animatic: PrevisAnimatic }>("GET", `/api/episodes/${episodeId}/animatic`),
+  episodeBlindReviews: (episodeId: string, mode?: "previs" | "final") =>
+    call<{ reviews: BlindAudienceReview[]; latest: BlindAudienceReview | null }>(
+      "GET", `/api/episodes/${episodeId}/blind-reviews${mode ? `?mode=${mode}` : ""}`),
+  createBlindReview: (episodeId: string, body: { mode: "previs" | "final"; runStep1?: boolean; profileId?: string }) =>
+    call<{ review: BlindAudienceReview }>("POST", `/api/episodes/${episodeId}/blind-reviews`, body, { timeoutMs: 10 * 60 * 1000 }),
+  getBlindReview: (reviewId: string) =>
+    call<{ review: BlindAudienceReview }>("GET", `/api/blind-reviews/${reviewId}`),
+  submitBlindRetelling: (reviewId: string, retelling: BlindRetellingInput | string) =>
+    call<{ review: BlindAudienceReview }>("POST", `/api/blind-reviews/${reviewId}/retelling`, { retelling }),
+  compareBlindReview: (reviewId: string) =>
+    call<{ review: BlindAudienceReview }>("POST", `/api/blind-reviews/${reviewId}/compare`, {}),
+  exportBlindReview: (reviewId: string) =>
+    call<BlindAudienceExport>("GET", `/api/blind-reviews/${reviewId}/export`),
+  assemblyPrevisRework: (assemblyId: string) =>
+    call<{ review: AssemblyPrevisReview }>("GET", `/api/assemblies/${assemblyId}/previs-rework`),
+  prepareLocalShotRepair: (assemblyId: string, shotId: string, instructions?: string) =>
+    call<{ plan: {
+      assemblyId: string; shotId: string; shotCode: string; title: string; instructions: string; protected: boolean;
+      currentVideoAssetId: string | null; currentKeyframeAssetId: string | null; existingPrompt: string; href: string;
+      requiresExplicitConfirmation: true; willSpend: false; willOverwriteConfirmedAsset: false; note: string;
+    } }>("POST", `/api/assemblies/${assemblyId}/previs-rework/repair-plan`, { shotId, instructions }),
+  assemblyVersions: (assemblyId: string, from?: string, to?: string) =>
+    call<{ versions: AssemblyVersionEntry[]; diff: AssemblyVersionDiff | null }>(
+      "GET", `/api/assemblies/${assemblyId}/versions${from || to ? `?${new URLSearchParams({ ...(from ? { from } : {}), ...(to ? { to } : {}) })}` : ""}`),
   episodeCognition: (episodeId: string) =>
     call<CharacterCognitionResponse>("GET", `/api/episodes/${episodeId}/cognition`),
   buildEpisodeCognition: (episodeId: string, enabled = true) =>
     call<CharacterCognitionResponse & { safety: string }>(
       "POST", `/api/episodes/${episodeId}/cognition/plan`, { enabled, applyToShots: true },
     ),
-  resplitPreview: (episodeId: string, body: { minSeconds: number; maxSeconds: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
+  resplitPreview: (episodeId: string, body: { minSeconds?: number; maxSeconds?: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
     call<{ plan: ResplitPlan; current: { shots: number; codes: string[] } }>(
       "POST", `/api/episodes/${episodeId}/resplit/preview`, body,
     ),
-  queueCodexResplit: (episodeId: string, body: { minSeconds: number; maxSeconds: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
+  queueCodexResplit: (episodeId: string, body: { minSeconds?: number; maxSeconds?: number; targetSeconds?: number; profileId?: string; narrativeEnhancement?: boolean }) =>
     call<{ job: Job }>("POST", `/api/episodes/${episodeId}/resplit/codex`, body),
   codexResplitTask: (episodeId: string, jobId: string, readOnly = true) =>
     call<CodexResplitTask>(readOnly ? "GET" : "POST", `/api/episodes/${episodeId}/resplit/codex/${jobId}`),
   resplitApply: (episodeId: string, body: {
-    minSeconds: number; maxSeconds: number; targetSeconds?: number;
+    minSeconds?: number; maxSeconds?: number; targetSeconds?: number;
     profileId?: string; narrativeEnhancement?: boolean; plan?: ResplitPlan; force?: boolean;
   }) =>
     call<

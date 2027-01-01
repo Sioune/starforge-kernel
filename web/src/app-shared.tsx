@@ -2,7 +2,7 @@ import { type DistributionTask } from "./api.ts";
 import { mediaUrl } from "./media-source.ts";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { withPageReads } from "./api.ts";
-import { api, type Asset, type AssetCategory, type AssetItem, type Job, type Profile, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type ReferencePackingResponse, type Rejection, type RejectionRemediationCycle } from "./api.ts";
+import { api, type Asset, type AssetCategory, type AssetItem, type Job, type Profile, type AssemblyRenderFeedItem, type AssemblySubtitleFeedItem, type ProductionContract, type ReferencePackingResponse, type Rejection, type RejectionRemediationCycle } from "./api.ts";
 import { APP_ENVIRONMENT_LABEL } from "./environment.ts";
 import { ReviewEvidence } from "./review-evidence.ts";
 import { modeAllowsAdapter, type AutomationMode } from "../../src/shared/automation-mode.ts";
@@ -85,12 +85,14 @@ export function useAsync<T>(load: () => Promise<T>, deps: unknown[]) {
 export type ProjectScope = {
   dramaId: string;
   enginePreferences: Record<string, string>;
+  productionContract?: ProductionContract | null;
   setEnginePreference: (key: string, value: string) => void;
 };
 
 export const ProjectScopeContext = createContext<ProjectScope>({
   dramaId: "",
   enginePreferences: {},
+  productionContract: null,
   setEnginePreference: () => {},
 });
 
