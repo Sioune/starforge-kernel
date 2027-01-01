@@ -1,7 +1,11 @@
 import { all, fromJson, get } from "../db.ts";
 import { getEpisode, getShot, listShots, selectedAssets, type Shot } from "../domain.ts";
 import { getAssembly } from "./assembly.ts";
-import { getEpisodeCausality } from "../narrative/story-causality.ts";
+import {
+  getEpisodeCausality,
+  type CausalityCue,
+  type CausalityNode,
+} from "../narrative/story-causality.ts";
 import { buildEpisodePrevisCanvas, inspectPrevisContinuityRisks } from "../previs/director-previs.ts";
 import type { PrevisProtectionZone, PrevisRisk } from "../shared/previs-model.ts";
 
@@ -412,6 +416,100 @@ function sourceTimeToAssemblyMs(item: TimelineClip, sourceMs: number): number {
   return item.startMs + offsetMs;
 }
 
+type VisibleCausalityOccurrence = {
+  nodeId: string;
+  cueIndex: number;
+  cue: CausalityCue;
+  clipId: string;
+  shotId: string;
+  shotCode: string;
+  assemblyStartMs: number;
+  assemblyEndMs: number;
+  timelineIndex: number;
+};
+
+function causalityCueSourceRange(cue: CausalityCue): { startMs: number; endMs: number; point: boolean } {
+  const hasStart = typeof cue.startSec === "number" && Number.isFinite(cue.startSec);
+  const hasEnd = typeof cue.endSec === "number" && Number.isFinite(cue.endSec);
+  if (!hasStart && !hasEnd) {
+    // 未标时间时，证据绑定整镜；只要该镜在 EDL 中保留任一片段即可见。
+    return { startMs: 0, endMs: Number.POSITIVE_INFINITY, point: false };
+  }
+  const startMs = Math.max(0, (hasStart ? cue.startSec! : 0) * 1000);
+  if (!hasEnd) return { startMs, endMs: startMs, point: true };
+  const endMs = Math.max(0, cue.endSec! * 1000);
+  if (endMs <= startMs) return { startMs, endMs: startMs, point: true };
+  return { startMs, endMs, point: false };
+}
+
+function collectVisibleCausalityOccurrences(
+  node: CausalityNode,
+  timeline: TimelineClip[],
+  shotByCode: Map<string, Shot>,
+): VisibleCausalityOccurrence[] {
+  const occurrences: VisibleCausalityOccurrence[] = [];
+  node.cues.forEach((cue, cueIndex) => {
+    const shot = shotByCode.get(cue.shotCode);
+    if (!shot) return;
+    const range = causalityCueSourceRange(cue);
+    timeline.forEach((item, timelineIndex) => {
+      if (item.shotId !== shot.id) return;
+      if (item.sourceOutMs <= item.sourceInMs || item.effectiveMs <= 0) return;
+      if (range.point) {
+        const point = range.startMs;
+        if (point < item.sourceInMs - 1e-6 || point >= item.sourceOutMs - 1e-6) return;
+        const assemblyStartMs = sourceTimeToAssemblyMs(item, point);
+        occurrences.push({
+          nodeId: node.id, cueIndex, cue, clipId: item.clipId,
+          shotId: shot.id, shotCode: shot.code,
+          assemblyStartMs, assemblyEndMs: assemblyStartMs, timelineIndex,
+        });
+        return;
+      }
+      const overlapStart = Math.max(range.startMs, item.sourceInMs);
+      const overlapEnd = Math.min(range.endMs, item.sourceOutMs);
+      if (overlapEnd - overlapStart <= 1e-6) return;
+      occurrences.push({
+        nodeId: node.id, cueIndex, cue, clipId: item.clipId,
+        shotId: shot.id, shotCode: shot.code,
+        assemblyStartMs: sourceTimeToAssemblyMs(item, overlapStart),
+        assemblyEndMs: sourceTimeToAssemblyMs(item, overlapEnd),
+        timelineIndex,
+      });
+    });
+  });
+  return occurrences;
+}
+
+function earliestCausalityOccurrence(
+  occurrences: VisibleCausalityOccurrence[],
+): VisibleCausalityOccurrence | undefined {
+  let best: VisibleCausalityOccurrence | undefined;
+  for (const occurrence of occurrences) {
+    if (!best
+      || occurrence.assemblyStartMs < best.assemblyStartMs
+      || (occurrence.assemblyStartMs === best.assemblyStartMs && occurrence.timelineIndex < best.timelineIndex)) {
+      best = occurrence;
+    }
+  }
+  return best;
+}
+
+function causalityCueTimeLabel(cue: CausalityCue): string {
+  if (cue.startSec === undefined && cue.endSec === undefined) return "全镜";
+  const start = cue.startSec ?? 0;
+  if (cue.endSec === undefined) return `${start}s`;
+  return `${start}–${cue.endSec}s`;
+}
+
+function describeCausalityNodeEvidence(node: CausalityNode): string {
+  if (node.cues.length === 0) return `节点 ${node.id}「${node.summary}」`;
+  return node.cues.slice(0, 3).map((cue) => {
+    const evidence = (cue.evidence || node.summary).trim();
+    return `${cue.shotCode} ${causalityCueTimeLabel(cue)}${evidence ? `（${evidence}）` : ""}`;
+  }).join("；");
+}
+
 /** 总装相邻切点连续性、剧情关键时段/无声反应保护与补镜建议。 */
 export function buildAssemblyPrevisReview(assemblyId: string): AssemblyPrevisReview {
   const assembly = getAssembly(assemblyId);
@@ -692,6 +790,7 @@ export function buildAssemblyPrevisReview(assemblyId: string): AssemblyPrevisRev
     const protectedRisk = issue.code === "MISSING_REACTION" || isTimeProtected(clipInfo?.clipId, local);
     risks.push({
       id: `causality:${issue.code}:${issue.nodeId ?? code ?? "episode"}:${issue.message.slice(0, 24)}`,
+      code: issue.code,
       kind: "causality", severity: "error",
       message: issue.message, suggestion: issue.suggestion,
       ...(code ? { shotCode: code } : {}),
@@ -701,6 +800,60 @@ export function buildAssemblyPrevisReview(assemblyId: string): AssemblyPrevisRev
       ...(issue.nodeId ? { nodeId: issue.nodeId, causalityNodeId: issue.nodeId } : {}),
       protected: protectedRisk,
     });
+  }
+
+  // 按真实 EDL 中保留的时间重新验证依赖：先果后因或前因被删时，标在仍在的结果镜头上。
+  // 派生/陈旧/无计划旧片只作参考，不能据此误报；刻意悬念也不当作因果缺口。
+  if (!causality.stale && !causality.derived && !causality.plan.derived) {
+    const planNodeById = new Map(causality.plan.nodes.map((node) => [node.id, node]));
+    for (const node of causality.plan.nodes) {
+      if (node.derived === true || node.kind === "suspense" || node.intentionalSuspense) continue;
+      if (node.prerequisites.length === 0) continue;
+      const nodeOccurrences = collectVisibleCausalityOccurrences(node, timeline, shotByCode);
+      const dependentFirst = earliestCausalityOccurrence(nodeOccurrences);
+      if (!dependentFirst) continue;
+      for (const prerequisiteId of node.prerequisites) {
+        if (prerequisiteId === node.id) continue;
+        const prerequisite = planNodeById.get(prerequisiteId);
+        if (!prerequisite) continue;
+        if (prerequisite.kind === "suspense" || prerequisite.intentionalSuspense) continue;
+        const prerequisiteOccurrences = collectVisibleCausalityOccurrences(prerequisite, timeline, shotByCode);
+        const prerequisiteFirst = earliestCausalityOccurrence(prerequisiteOccurrences);
+        const missingPrerequisite = prerequisiteOccurrences.length === 0;
+        const hasEarlierPrerequisite = prerequisiteFirst !== undefined
+          && prerequisiteFirst.assemblyStartMs <= dependentFirst.assemblyStartMs + 0.5;
+        if (!missingPrerequisite && hasEarlierPrerequisite) continue;
+
+        const code = missingPrerequisite ? "MISSING_PREREQUISITE" : "EFFECT_BEFORE_CAUSE";
+        const dependentStart = roundMs(dependentFirst.assemblyStartMs);
+        const prerequisiteEvidence = describeCausalityNodeEvidence(prerequisite);
+        const prerequisiteDetail = missingPrerequisite
+          ? `前置节点 ${prerequisite.id}「${prerequisite.summary}」在当前 EDL 中已无可见片段（对应镜头被删/排除或证据时段被裁掉）`
+          : `前置节点 ${prerequisite.id}「${prerequisite.summary}」最早到 ${prerequisiteFirst!.shotCode}（总装 ${roundMs(prerequisiteFirst!.assemblyStartMs)}ms 起）才可见`;
+        const message = missingPrerequisite
+          ? `先果后因（前因缺失）：结果节点 ${node.id}「${node.summary}」仍在 ${dependentFirst.shotCode}（总装 ${dependentStart}ms 起），但${prerequisiteDetail}。`
+          : `先果后因（EDL 实际顺序）：结果节点 ${node.id}「${node.summary}」在 ${dependentFirst.shotCode}（总装 ${dependentStart}ms 起）已出现，但${prerequisiteDetail}。`;
+        const suggestion = missingPrerequisite
+          ? `请恢复前置节点 ${prerequisite.id}「${prerequisite.summary}」的可见原因片段（计划证据：${prerequisiteEvidence}）到结果镜头 ${dependentFirst.shotCode} 之前，或将结果镜头 ${dependentFirst.shotCode} 移出当前总装；本提示只提示恢复/重排，不会自动改 EDL。`
+          : `请将结果镜头 ${dependentFirst.shotCode}（总装 ${dependentStart}ms 起）后移到前置节点 ${prerequisite.id}「${prerequisite.summary}」之后，或恢复前置原因片段（计划证据：${prerequisiteEvidence}）到 ${dependentFirst.shotCode} 之前；本提示不会自动改 EDL。`;
+        risks.push({
+          id: `causality:${code}:${node.id}:${prerequisite.id}:${dependentFirst.clipId}:${dependentStart}`,
+          code,
+          kind: "causality",
+          severity: "error",
+          message,
+          suggestion,
+          shotCode: dependentFirst.shotCode,
+          shotId: dependentFirst.shotId,
+          clipId: dependentFirst.clipId,
+          assemblyStartMs: dependentStart,
+          nodeId: node.id,
+          causalityNodeId: node.id,
+          jumpHref: `#/shot/${dependentFirst.shotId}`,
+          protected: false,
+        });
+      }
+    }
   }
 
   // 保护区被裁/整镜缺失也是明确风险，不能只显示为已保留。
@@ -765,7 +918,8 @@ export function buildAssemblyPrevisReview(assemblyId: string): AssemblyPrevisRev
       });
       continue;
     }
-    const isMissingReaction = risk.kind === "causality" && /反应/.test(risk.message);
+    const isMissingReaction = risk.kind === "causality"
+      && (risk.code === "MISSING_REACTION" || (!risk.code && /反应/.test(risk.message)));
     if (risk.protected || isMissingReaction) {
       suggestions.push({
         id: `suggestion:${index}:${risk.id}`,

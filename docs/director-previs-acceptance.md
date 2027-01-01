@@ -44,12 +44,15 @@ node --test --import ./scripts/test-runtime-isolation.mjs \
   src/review/blind-audience.test.ts \
   src/review/blind-isolation.test.ts \
   src/assembly/previs-rework.test.ts \
+  src/assembly/previs-order.test.ts \
   src/assembly/previs-guard.test.ts \
   src/import/shot-resplit-pacing.test.ts \
   src/import/episode-causality-api.test.ts
 ```
 
-以上命令覆盖本轮全部新增的 10 个测试文件；测试使用隔离临时目录与模拟/降级路径，不连接真实数据或付费服务。新增测试及类型检查、前端构建的实际结果以最终对外报告为准，本文不预填通过数。
+EDL 实际顺序因果验证：手动重排/删除分镜、片段裁剪/变速/转场及同镜分段后，运行 `src/assembly/previs-order.test.ts`，确认先果后因与前因缺失标在仍保留的结果镜头上，且正确顺序、重复反应、刻意悬念、陈旧或无计划旧片不误报。
+
+以上命令覆盖本轮全部新增的 11 个测试文件；测试使用隔离临时目录与模拟/降级路径，不连接真实数据或付费服务。新增测试及类型检查、前端构建的实际结果以最终对外报告为准，本文不预填通过数。
 
 ## 5. 尚未完成
 
