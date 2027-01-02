@@ -18,6 +18,8 @@ export function assertHelperHashes(plan, directory) {
 const canonical = value => win32.normalize(value).replace(/[\\/]+$/u, '').toLowerCase();
 const activeFinalWriters = new WeakMap();
 const idleQualificationFiles = new WeakMap();
+const knownEmptySchemaMigrations = new Set(['shot_asset_ref_exclusions', 'blind_audience_reviews',
+  'drama_director_modes', 'episode_causality_plans', 'episode_previs_manuals', 'episode_series_briefs']);
 function fileFact(path) {
   const absolute = resolve(path);
   try {
@@ -828,7 +830,7 @@ export function verifySnapshot(before, after, { allowances = [] } = {}) {
   assert.deepEqual(after.tasks, before.tasks, 'Original browser task bytes changed');
   const names = new Set([...Object.keys(before.fingerprints), ...Object.keys(after.fingerprints)]);
   for (const name of names) if (name !== 'provider_account_leases') {
-    if (name === 'shot_asset_ref_exclusions' && !Object.hasOwn(before.fingerprints, name)) {
+    if (knownEmptySchemaMigrations.has(name) && !Object.hasOwn(before.fingerprints, name)) {
       assert.deepEqual(after.fingerprints[name], { count: 0, hash: digest('') }, `Business data changed: ${name}`);
       allowances.push({ table: name, rows: 0, reason: 'known-empty-schema-migration' });
     } else assert.deepEqual(after.fingerprints[name], before.fingerprints[name], `Business data changed: ${name}`);

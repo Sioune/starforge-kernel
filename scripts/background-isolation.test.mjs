@@ -194,6 +194,25 @@ if (process.argv.includes('--protocol-fixture-child')) {
       assert.equal(altered.allBusinessRowsUnchanged, false);
     });
   }
+  for (const [phase, compare] of [['startup', compareStartupBusiness], ['background', compareBackgroundBusiness]]) {
+    test(`${phase} records only the other known empty director-previs schema tables`, () => {
+      const now = Date.now();
+      const names = ['blind_audience_reviews', 'drama_director_modes', 'episode_causality_plans',
+        'episode_previs_manuals', 'episode_series_briefs'];
+      for (const name of names) {
+        const before = { jobs: [{ id: 'job-original', status: 'succeeded' }] };
+        const added = compare(before, { ...before, [name]: [] }, 5001, now);
+        assert.equal(added.allBusinessRowsUnchanged, true);
+        assert.deepEqual(added.allowances, [{ table: name, rows: 0, reason: 'known-empty-schema-migration' }]);
+        const populated = compare(before, { ...before, [name]: [{ id: 'row-original' }] }, 5001, now);
+        assert.equal(populated.allBusinessRowsUnchanged, false);
+        assert(populated.changedTables.includes(name));
+        const removed = compare({ ...before, [name]: [] }, before, 5001, now);
+        assert.equal(removed.allBusinessRowsUnchanged, false);
+        assert(removed.changedTables.includes(name));
+      }
+    });
+  }
   test('private background replay fences real filesystem, redirected paths, SQLite exports, sockets, processes and workers', async () => {
     const root = fs.realpathSync(tmpdir()), directory = fs.mkdtempSync(join(root, 'starforge-background-isolation-fixture-'));
     const data = join(directory, 'private'), outside = join(directory, 'outside'), redirect = join(data, 'redirect'), dangling = join(data, 'dangling');

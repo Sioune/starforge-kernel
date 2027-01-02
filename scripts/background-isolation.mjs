@@ -19,8 +19,10 @@ import { fileURLToPath } from 'node:url';
 const rowsHash = rows => createHash('sha256').update(rows.map(row => JSON.stringify(row)).sort().join('\n')).digest('hex');
 const revisionTables = new Set(['scheduling_input_revision', 'scheduling_scope_revision', 'recovery_input_revision',
   'cost_summary_revision', 'asset_navigation_branch_revision', 'closed_wait_summary_revision']);
+const knownEmptySchemaTables = new Set(['shot_asset_ref_exclusions', 'blind_audience_reviews',
+  'drama_director_modes', 'episode_causality_plans', 'episode_previs_manuals', 'episode_series_briefs']);
 export function knownEmptySchemaMigration(before, name, rows) {
-  return !Object.hasOwn(before, name) && name === 'shot_asset_ref_exclusions' && Array.isArray(rows) && rows.length === 0
+  return !Object.hasOwn(before, name) && knownEmptySchemaTables.has(name) && Array.isArray(rows) && rows.length === 0
     ? { table: name, rows: 0, reason: 'known-empty-schema-migration' } : null;
 }
 export function compareBackgroundBusiness(before, after, pid, startedAt) {

@@ -633,3 +633,21 @@ test('production snapshot permits and records only a newly created empty manual-
   assert.equal(verifySnapshot(existing, structuredClone(existing), { allowances: noMigration }), true);
   assert.deepEqual(noMigration, []);
 });
+test('production snapshot permits only newly created empty director-previs tables and rejects populated or existing tables', () => {
+  const names = ['blind_audience_reviews', 'drama_director_modes', 'episode_causality_plans',
+    'episode_previs_manuals', 'episode_series_briefs'];
+  const empty = { count: 0, hash: digest('') }, populated = { count: 1, hash: digest('director-previs row') };
+  for (const name of names) {
+    const before = { fingerprints: { jobs: { count: 1, hash: digest('original job/payment') } },
+      tasks: { 'job_original.json': 'original bytes' }, leases: {}, integrity: 'ok' };
+    const after = { ...before, fingerprints: { ...before.fingerprints, [name]: empty } }, allowances = [];
+    assert.equal(verifySnapshot(before, after, { allowances }), true);
+    assert.deepEqual(allowances, [{ table: name, rows: 0, reason: 'known-empty-schema-migration' }]);
+    assert.throws(() => verifySnapshot(before, { ...after, fingerprints: { ...before.fingerprints, [name]: populated } }),
+      new RegExp(`Business data changed: ${name}`));
+    assert.throws(() => verifySnapshot({ ...before, fingerprints: { ...before.fingerprints, [name]: populated } }, after),
+      new RegExp(`Business data changed: ${name}`));
+    assert.throws(() => verifySnapshot({ ...before, fingerprints: { ...before.fingerprints, [name]: empty } }, before),
+      new RegExp(`Business data changed: ${name}`));
+  }
+});
