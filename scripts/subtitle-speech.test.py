@@ -8,8 +8,10 @@ import tempfile
 import time
 import types
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
+import numpy as np
 
 spec = importlib.util.spec_from_file_location("subtitle_speech", Path(__file__).with_name("subtitle-speech.py"))
 speech = importlib.util.module_from_spec(spec)
@@ -83,11 +85,10 @@ class SpeechActivityTests(unittest.TestCase):
                     raise AssertionError((events[-1]["phase"], expected))
 
             def transcribe(self, audio, **options):
-                self.assert_phase("读取声音并检测语音")
+                self.assert_phase("分片识别语音")
                 calls["transcribe"] = (audio, options)
 
                 def segments():
-                    self.assert_phase("识别首段语音")
                     yield types.SimpleNamespace(end=4.0, words=[types.SimpleNamespace(word="繁", start=1.0, end=2.0, probability=.9)])
 
                 return segments(), types.SimpleNamespace(duration=10.0)
@@ -100,22 +101,33 @@ class SpeechActivityTests(unittest.TestCase):
                 return "简" if word == "繁" else word
 
         with tempfile.TemporaryDirectory(prefix="subtitle-speech-test-") as folder:
-            prompt, output = Path(folder) / "prompt.txt", Path(folder) / "words.json"
+            prompt, output, audio = (Path(folder) / "prompt.txt", Path(folder) / "words.json",
+                                     Path(folder) / "fixture-audio")
             prompt.write_text("fixture prompt", encoding="utf8")
+            with wave.open(str(audio), "wb") as handle:
+                handle.setnchannels(1)
+                handle.setsampwidth(2)
+                handle.setframerate(16000)
+                handle.writeframes(b"\x00\x00" * 16000)
             with patch.object(speech, "progress", report), patch.dict(sys.modules, {
                 "faster_whisper": types.SimpleNamespace(WhisperModel=FakeModel),
                 "opencc": types.SimpleNamespace(OpenCC=FakeOpenCC),
-            }), patch.dict(speech.os.environ):
+            }), patch.dict(speech.os.environ), contextlib.chdir(folder):
                 speech.main(["--model", "fixture-model", "--audio", "fixture-audio", "--output", str(output), "--prompt", str(prompt)])
                 self.assertEqual(speech.os.environ["HF_HUB_OFFLINE"], "1")
                 self.assertEqual(speech.os.environ["OMP_NUM_THREADS"], "2")
-            self.assertEqual(json.loads(output.read_text(encoding="utf8")), {"duration": 10.0, "words": [{"text": "简", "start": 1.0, "end": 2.0, "probability": .9}]})
+            self.assertEqual(json.loads(output.read_text(encoding="utf8")), {"duration": 1.0, "words": [{"text": "简", "start": 1.0, "end": 2.0, "probability": .9}]})
         self.assertEqual(calls["model"], ("fixture-model", {"device": "cpu", "compute_type": "int8", "cpu_threads": 2, "num_workers": 1, "local_files_only": True}))
-        self.assertEqual(calls["transcribe"], ("fixture-audio", {"language": "zh", "word_timestamps": True, "vad_filter": True,
-            "beam_size": 5, "initial_prompt": "fixture prompt", "condition_on_previous_text": False, "hallucination_silence_threshold": 1.0}))
+        audio, options = calls["transcribe"]
+        self.assertEqual(len(audio), 16000)
+        self.assertTrue(np.allclose(audio, 0.0))
+        self.assertEqual(options, {"language": "zh", "word_timestamps": True, "vad_filter": True,
+            "beam_size": 5, "initial_prompt": None, "condition_on_previous_text": False, "hallucination_silence_threshold": 1.0})
         self.assertEqual(calls["opencc"], "t2s")
-        self.assertEqual([row["phase"] for row in events], ["加载语音处理组件", "加载本地语音模型", "本地语音模型已加载", "读取声音并检测语音", "识别首段语音", "识别实际开口时间", "语音识别完成"])
-        self.assertEqual([row["progress"] for row in events[:5]], [.05] * 5)
+        self.assertEqual([row["phase"] for row in events], ["加载语音处理组件", "加载本地语音模型", "本地语音模型已加载", "读取整片声音", "分片识别语音", "分片识别语音", "语音识别完成"])
+        self.assertEqual([row["progress"] for row in events[:5]], [.05, .05, .06, .08, .1])
+        self.assertEqual(events[5]["progress"], .95)
+        self.assertEqual(events[-1]["progress"], 1)
 
 
 if __name__ == "__main__":
